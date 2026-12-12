@@ -16,7 +16,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use fgit_crypto::sha256_digest;
 #[cfg(unix)]
-use fgit_raptorq::MicrosegmentRaptorProfile;
+use fgit_raptorq::MAX_PROTECTED_WIRE_BYTES;
 use fgit_types::SegmentManifestId;
 
 use super::StorageMaintenanceRefusal;
@@ -33,20 +33,11 @@ pub(super) const MAX_CUSTODY_ENTRIES: usize = 65_536;
 #[cfg(unix)]
 pub(super) const MAX_CUSTODY_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum FGRQMS01 frame accepted by its decoder plus the custody checksum:
-/// fixed header, 256-byte namespace, 72 bounded symbols and a 32-byte digest.
+/// Maximum `FGRQMS01` / `FGRQSG02` frame accepted across all registered
+/// `RaptorQ` segment tiers (`DUR-016` microsegment through `DUR-002`
+/// `LargeSegmentV1`) plus the custody checksum.
 #[cfg(unix)]
-pub(super) const MAX_PROTECTED_BUNDLE_BYTES: usize = 8
-    + 2
-    + 256
-    + 8
-    + 32
-    + 32
-    + 4
-    + 2
-    + MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS
-        * (1 + 4 + 1 + 32 + 2 + MicrosegmentRaptorProfile::SYMBOL_BYTES as usize)
-    + 32;
+pub(super) const MAX_PROTECTED_BUNDLE_BYTES: usize = MAX_PROTECTED_WIRE_BYTES;
 
 /// Compact descriptor metadata captured only after a complete bounded read.
 /// It detects custody changes; the caller still verifies bytes cryptographically.
@@ -227,6 +218,7 @@ impl ProtectedInventory {
         self.metadata_bytes
     }
 
+    #[cfg(test)]
     pub(super) fn read_bundle(
         &self,
         name: &str,

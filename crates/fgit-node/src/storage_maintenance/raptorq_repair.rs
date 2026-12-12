@@ -1,21 +1,20 @@
-//! RaptorQ (`DUR-016` / `microsegment_v1`) protection and `ScrubWorker`
-//! authority-governed repair on `OneNode`'s real `LocalFilesystemFabric`.
+//! RaptorQ (`DUR-016` / `microsegment_v1` and multi-tier `DUR-002` /
+//! `adaptive_segment_v1`) protection and `ScrubWorker` authority-governed
+//! repair on `OneNode`'s real `LocalFilesystemFabric`.
 //!
-//! - Protection packs eligible authenticated objects (<= 8 KiB microsegments)
-//!   via `MicrosegmentBuilder`, encodes systematic + 8 repair symbols through
-//!   `fgit_raptorq::protect_microsegment`, registers immutable `SegmentManifest`s
-//!   in `LocalFilesystemFabric`, and persists authenticated symbols under
-//!   `<storage_root>/maintenance/raptorq/`.
-//! - Scrub & repair drives `fgit_repair::ScrubWorker` + `DurabilityHealthLedger`:
-//!   detects missing/corrupt stored objects, decodes in quarantine via
-//!   `fgit_raptorq::repair_microsegment`, verifies original length, Merkle root,
-//!   segment digest, and native Git object identity, revalidates the CURRENT
-//!   `RepositoryAuthorityHead` (refusing stale-authority repair!), and only
-//!   then atomically replaces damaged placements body-first.
+//! - Supports explicit external failure-domain custody (`--repair-store`,
+//!   `PlacementBackend::ExternalFailureDomain`) with distinct-path and
+//!   distinct-device checks so losing the entire primary `<storage_root>/objects/`
+//!   (and even `<storage_root>/manifests/`) volume can still reconstruct every
+//!   protected object up to 4 MiB after live `RepositoryAuthorityHead`
+//!   revalidation.
+//! - Authenticates every symbol with a secret `fgit-crypto` `KeyLifecycle` key
+//!   ring (HKDF-SHA-256 domain-separated over `(Recovery, key_epoch, tenant,
+//!   repository, incarnation)`), never public repository IDs alone.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use asupersync::Outcome;
 use fgit_crypto::sha256_digest;
@@ -27,13 +26,15 @@ use fgit_object_fabric::{
     CryptoDigest, FabricError, MicrosegmentBuilder, MicrosegmentReader, SegmentRecordInput,
 };
 use fgit_raptorq::{
-    MicrosegmentRaptorProfile, ProtectedMicrosegment, RaptorRefusal, RepairPlacementAuthority,
-    ScopedSymbol, VerifiedMicrosegment, protect_microsegment,
+    DEFAULT_REPAIR_OVERHEAD_PER_MILLE, MAX_REPAIR_OVERHEAD_PER_MILLE, MAX_SEGMENT_SOURCE_BYTES,
+    MIN_REPAIR_OVERHEAD_PER_MILLE, MicrosegmentRaptorProfile, ProtectedKeyMetadata,
+    ProtectedMicrosegment, RaptorRefusal, RaptorSegmentTier, RepairPlacementAuthority,
+    ScopedSymbol, VerifiedMicrosegment, protect_segment,
 };
 use fgit_repair::{
     AuthenticatedScrubBatch, AuthenticatedScrubSource, AuthenticatedScrubTarget, DurabilityHealth,
-    DurabilityHealthLedger, DurabilityHealthMetrics, HealthRecord, ScrubMode, ScrubObservation,
-    ScrubProfile, ScrubRefusal, ScrubReport, ScrubWorker,
+    DurabilityHealthLedger, DurabilityHealthMetrics, DurableClass, HealthRecord, ScrubMode,
+    ScrubObservation, ScrubProfile, ScrubRefusal, ScrubReport, ScrubWorker,
 };
 use fgit_resource::kinds::AuthorityRevalidation;
 use fgit_resource::{
@@ -47,12 +48,13 @@ use fgit_types::{
 
 use super::{
     StorageMaintenanceRefusal, append_line_synced, atomic_write_synced, hex_encode,
-    microsegment_limits, native_object_type, raptorq_security_context,
+    microsegment_limits, native_object_type, repair_segment_limits, segment_limits_for_tier,
 };
 use crate::{NodeRequestContext, OneNode};
 
 mod cursor;
 mod custody;
+mod keyring;
 #[cfg(all(test, unix))]
 mod publication_tests;
 mod targets;
@@ -61,16 +63,75 @@ use custody::ProtectedInventory;
 use targets::SelectedTarget;
 
 pub use cursor::{MAX_NODE_REPAIR_CURSOR_BYTES, NodeRepairCursor, NodeRepairCursorRefusal};
+pub use keyring::RaptorKeyRing;
 
 /// Maximum explicit page budget in one repair call. The inventory has the same
 /// finite target ceiling, so a larger budget cannot add coverage.
 pub const MAX_NODE_REPAIR_PAGES: u32 = 65_536;
 
+/// Segment-tier selection policy for `OneNode::protect_raptorq_microsegments_in`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RaptorSegmentProfileMode {
+    /// Legacy `DUR-016` (`microsegment_v1`, `<= 8 KiB`) single-tier mode.
+    #[default]
+    MicrosegmentOnly,
+    /// Multi-tier `DUR-016` + `DUR-002` (`adaptive_segment_v1`) mode covering
+    /// small objects (`<= 64 KiB` packed into 64 KiB `MediumSegmentV1` or `<= 8 KiB`
+    /// `MicrosegmentV1`) and large objects (`> 64 KiB..=4 MiB` packed into
+    /// striped multi-block `LargeSegmentV1`).
+    MultiTier,
+}
+
 /// Parameters for `OneNode::protect_raptorq_microsegments_in`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RaptorProtectOptions {
     /// Optional expected head pin; refuses with `StaleAuthorityBasis` if moved.
     pub expected_head: Option<RepositoryAuthorityHeadId>,
+    /// Optional external failure-domain root outside `<storage_root>`.
+    pub repair_store: Option<PathBuf>,
+    /// Optional explicit failure-domain identifier recorded in `PlacementReceipt`.
+    pub failure_domain_label: Option<String>,
+    /// Refuse unless `--repair-store` resolves outside `<storage_root>`.
+    pub require_distinct_failure_domain: bool,
+    /// Additionally refuse if `--repair-store` shares the same OS filesystem
+    /// device (`st_dev`) as `<storage_root>`.
+    pub require_distinct_device: bool,
+    /// Optional path to an operator-managed private (`0600`) key ring file.
+    pub key_file: Option<PathBuf>,
+    /// Optional in-memory secret key ring (takes precedence over `key_file`).
+    pub key_ring: Option<RaptorKeyRing>,
+    /// Segment-tier policy (`MicrosegmentOnly` or `MultiTier`).
+    pub segment_profile_mode: RaptorSegmentProfileMode,
+    /// Configurable repair overhead per source block in per-mille (`50..=500`,
+    /// default `125` = 12.5%) for multi-tier `DUR-002` segments.
+    pub repair_overhead_per_mille: u16,
+}
+
+impl Default for RaptorProtectOptions {
+    fn default() -> Self {
+        Self {
+            expected_head: None,
+            repair_store: None,
+            failure_domain_label: None,
+            require_distinct_failure_domain: false,
+            require_distinct_device: false,
+            key_file: None,
+            key_ring: None,
+            segment_profile_mode: RaptorSegmentProfileMode::MicrosegmentOnly,
+            repair_overhead_per_mille: DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+        }
+    }
+}
+
+impl RaptorProtectOptions {
+    /// Convenience constructor enabling multi-tier `DUR-016` + `DUR-002` protection.
+    #[must_use]
+    pub fn multi_tier() -> Self {
+        Self {
+            segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+            ..Self::default()
+        }
+    }
 }
 
 /// Receipt and measured storage-amplification metrics from RaptorQ protection.
@@ -79,18 +140,26 @@ pub struct RaptorProtectReport {
     pub authority_head: RepositoryAuthorityHeadId,
     pub durable_class: &'static str,
     pub coding_profile: &'static str,
+    pub key_epoch: u32,
+    pub failure_domain: String,
+    pub distinct_failure_domain_path: bool,
+    pub distinct_failure_domain_device: bool,
+    pub same_device_warning: bool,
     pub objects_in_closure: usize,
     pub objects_protected: usize,
     pub objects_oversized_skipped: usize,
     pub microsegments_created: usize,
+    pub tier0_microsegments_created: usize,
+    pub tier1_medium_segments_created: usize,
+    pub tier2_large_segments_created: usize,
     pub raw_object_bytes: u64,
     pub microsegment_bytes: u64,
     pub raptorq_symbol_bytes: u64,
     pub persisted_bundle_bytes: u64,
     pub triple_replica_bytes: u64,
-    /// Total persisted bytes (raw + RaptorQ repair symbols) vs raw bytes, in per-mille.
+    /// Total symbol bytes vs raw object bytes, in per-mille.
     pub coding_amplification_per_mille: u64,
-    /// `raptorq_symbol_bytes < triple_replica_bytes` on the protected microsegments.
+    /// `raptorq_symbol_bytes < triple_replica_bytes` on the protected segments.
     pub coding_beats_triple_replica: bool,
     pub manifest_ids: Vec<SegmentManifestId>,
 }
@@ -103,8 +172,21 @@ pub struct NodeRepairOptions {
     pub apply: bool,
     /// Optional expected head comparison; refuses stale-authority repair when moved.
     pub expected_head: Option<RepositoryAuthorityHeadId>,
-    /// Maximum microsegment targets walked per scrub page. The source also
-    /// bounds each page to 512 targets and 8 MiB of decoded target storage.
+    /// Optional external failure-domain root outside `<storage_root>`.
+    pub repair_store: Option<PathBuf>,
+    /// Optional explicit failure-domain identifier.
+    pub failure_domain_label: Option<String>,
+    /// Refuse unless `--repair-store` resolves outside `<storage_root>`.
+    pub require_distinct_failure_domain: bool,
+    /// Additionally refuse if `--repair-store` shares the same OS filesystem
+    /// device (`st_dev`) as `<storage_root>`.
+    pub require_distinct_device: bool,
+    /// Optional path to an operator-managed private (`0600`) key ring file.
+    pub key_file: Option<PathBuf>,
+    /// Optional in-memory secret key ring (takes precedence over `key_file`).
+    pub key_ring: Option<RaptorKeyRing>,
+    /// Maximum segment targets walked per scrub page. The source also bounds
+    /// each page to 512 targets and 8 MiB of decoded target storage.
     pub max_targets: u16,
     /// Optional maximum worker pages in this call; `None` walks the selected
     /// suffix completely. Every call still performs full inventory preflight.
@@ -112,8 +194,9 @@ pub struct NodeRepairOptions {
     /// Untrusted continuation selector, rebound to current authority and the
     /// complete validated inventory before any worker effects.
     pub cursor: Option<NodeRepairCursor>,
-    /// Destructive drill knob: drop this many systematic source symbols before
-    /// passing symbols to `RaptorQ` so repair symbols must reconstruct the bytes.
+    /// Destructive drill knob: drop this many systematic source symbols per
+    /// source block before passing symbols to `RaptorQ` so repair symbols must
+    /// reconstruct the bytes.
     pub drop_source_symbols_for_drill: usize,
 }
 
@@ -122,6 +205,12 @@ impl Default for NodeRepairOptions {
         Self {
             apply: false,
             expected_head: None,
+            repair_store: None,
+            failure_domain_label: None,
+            require_distinct_failure_domain: false,
+            require_distinct_device: false,
+            key_file: None,
+            key_ring: None,
             max_targets: 512,
             max_pages: None,
             cursor: None,
@@ -136,6 +225,11 @@ pub struct NodeRepairReport {
     pub authority_head: RepositoryAuthorityHeadId,
     pub generation: u64,
     pub apply: bool,
+    pub failure_domain: String,
+    pub distinct_failure_domain_path: bool,
+    pub distinct_failure_domain_device: bool,
+    pub same_device_warning: bool,
+    pub key_epochs_verified: Vec<u32>,
     pub targets_loaded: usize,
     /// Content digest of the complete owned inventory and selected bundles.
     pub inventory_digest: [u8; 32],
@@ -163,6 +257,234 @@ pub struct NodeRepairReport {
     pub dry_run_repairable_targets: usize,
     pub scrub_pages: Vec<ScrubReport>,
     pub health: DurabilityHealthMetrics,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedCustodyDomain {
+    custody_root: PathBuf,
+    rq_dir: PathBuf,
+    manifest_mirror_root: Option<PathBuf>,
+    backend: PlacementBackend,
+    failure_domain: String,
+    distinct_path: bool,
+    distinct_device: bool,
+    same_device_warning: bool,
+}
+
+fn resolve_custody_domain(
+    node: &OneNode,
+    repair_store: Option<&Path>,
+    failure_domain_label: Option<&str>,
+    require_distinct_failure_domain: bool,
+    require_distinct_device: bool,
+    create_if_missing: bool,
+) -> Result<ResolvedCustodyDomain, StorageMaintenanceRefusal> {
+    let Some(store_path) = repair_store else {
+        if require_distinct_failure_domain || require_distinct_device {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "distinct failure domain requires an explicit external repair_store outside storage_root",
+            ));
+        }
+        return Ok(ResolvedCustodyDomain {
+            custody_root: node.storage_root.clone(),
+            rq_dir: node.maintenance_root().join("raptorq"),
+            manifest_mirror_root: None,
+            backend: PlacementBackend::LocalFilesystem,
+            failure_domain: "local-node-raptorq-v1".to_owned(),
+            distinct_path: false,
+            distinct_device: false,
+            same_device_warning: false,
+        });
+    };
+
+    if store_path.as_os_str().is_empty() {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "repair_store path must not be empty",
+        ));
+    }
+    let canon_storage =
+        std::fs::canonicalize(&node.storage_root).unwrap_or_else(|_| node.storage_root.clone());
+
+    // Validate distinct-path, distinct-device, and failure-domain label BEFORE
+    // creating any directory on disk so refused calls leave zero filesystem residue.
+    let (pre_canon_store, pre_device_probe) = resolve_store_path_without_creating(store_path)?;
+    let pre_overlaps = paths_overlap(&canon_storage, &pre_canon_store);
+    let pre_distinct_path = !pre_overlaps;
+    let pre_distinct_device = check_distinct_device(&canon_storage, &pre_device_probe)?;
+
+    if require_distinct_failure_domain && !pre_distinct_path {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "repair_store overlaps primary storage_root; distinct failure domain required",
+        ));
+    }
+    if require_distinct_device && !pre_distinct_device {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "repair_store resides on the same filesystem device as primary storage_root",
+        ));
+    }
+    if let Some(label) = failure_domain_label {
+        if label.is_empty()
+            || label.len() > 32
+            || !label.bytes().all(|b| b.is_ascii_graphic())
+            || OpaqueHandle::new(label.as_bytes()).is_err()
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "failure_domain label must be 1..=32 ASCII graphic characters",
+            ));
+        }
+        if require_distinct_failure_domain && label == "local-node-raptorq-v1" {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "distinct failure_domain label must differ from local-node-raptorq-v1",
+            ));
+        }
+    }
+
+    if create_if_missing && !store_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(store_path)
+                .map_err(|error| StorageMaintenanceRefusal::Io {
+                    operation: "create_external_repair_store",
+                    detail: error.to_string(),
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(store_path).map_err(|error| StorageMaintenanceRefusal::Io {
+                operation: "create_external_repair_store",
+                detail: error.to_string(),
+            })?;
+        }
+    }
+
+    let (canon_store, device_probe_path) = match std::fs::canonicalize(store_path) {
+        Ok(canon) => (canon.clone(), canon),
+        Err(_) if !create_if_missing => (pre_canon_store, pre_device_probe),
+        Err(error) => {
+            return Err(StorageMaintenanceRefusal::Io {
+                operation: "canonicalize_external_repair_store",
+                detail: error.to_string(),
+            });
+        }
+    };
+
+    let distinct_path = !paths_overlap(&canon_storage, &canon_store);
+    let distinct_device = check_distinct_device(&canon_storage, &device_probe_path)?;
+
+    if require_distinct_failure_domain && !distinct_path {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "repair_store overlaps primary storage_root; distinct failure domain required",
+        ));
+    }
+    if require_distinct_device && !distinct_device {
+        return Err(StorageMaintenanceRefusal::InvalidQuery(
+            "repair_store resides on the same filesystem device as primary storage_root",
+        ));
+    }
+
+    let failure_domain = match failure_domain_label {
+        Some(label) => label.to_owned(),
+        None if distinct_path => {
+            let hash = hex_encode(&sha256_digest(canon_store.to_string_lossy().as_bytes()));
+            format!("ext-dom-v1:{}", &hash[..16])
+        }
+        None => "local-node-raptorq-v1".to_owned(),
+    };
+
+    let same_device_warning = distinct_path && !distinct_device;
+    let backend = if distinct_path {
+        PlacementBackend::ExternalFailureDomain
+    } else {
+        PlacementBackend::LocalFilesystem
+    };
+    let custody_root = if canon_store.exists() {
+        canon_store
+    } else {
+        store_path.to_path_buf()
+    };
+    let rq_dir = custody_root.join("raptorq");
+    let manifest_mirror_root = distinct_path.then(|| custody_root.clone());
+
+    Ok(ResolvedCustodyDomain {
+        custody_root,
+        rq_dir,
+        manifest_mirror_root,
+        backend,
+        failure_domain,
+        distinct_path,
+        distinct_device,
+        same_device_warning,
+    })
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn resolve_store_path_without_creating(
+    store_path: &Path,
+) -> Result<(PathBuf, PathBuf), StorageMaintenanceRefusal> {
+    if let Ok(canon) = std::fs::canonicalize(store_path) {
+        return Ok((canon.clone(), canon));
+    }
+    let abs = if store_path.is_absolute() {
+        store_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| StorageMaintenanceRefusal::Io {
+                operation: "resolve_repair_store_cwd",
+                detail: error.to_string(),
+            })?
+            .join(store_path)
+    };
+    let mut existing = abs.clone();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let canon_ancestor =
+        std::fs::canonicalize(&existing).map_err(|error| StorageMaintenanceRefusal::Io {
+            operation: "canonicalize_repair_store_ancestor",
+            detail: error.to_string(),
+        })?;
+    let mut resolved = canon_ancestor.clone();
+    for part in suffix.into_iter().rev() {
+        if part == ".." {
+            resolved.pop();
+        } else if part != "." {
+            resolved.push(part);
+        }
+    }
+    Ok((resolved, canon_ancestor))
+}
+
+#[cfg(unix)]
+fn check_distinct_device(a: &Path, b: &Path) -> Result<bool, StorageMaintenanceRefusal> {
+    use std::os::unix::fs::MetadataExt;
+    let meta_a = std::fs::metadata(a).map_err(|error| StorageMaintenanceRefusal::Io {
+        operation: "stat_storage_device",
+        detail: error.to_string(),
+    })?;
+    let meta_b = std::fs::metadata(b).map_err(|error| StorageMaintenanceRefusal::Io {
+        operation: "stat_repair_store_device",
+        detail: error.to_string(),
+    })?;
+    Ok(meta_a.dev() != meta_b.dev())
+}
+
+#[cfg(not(unix))]
+fn check_distinct_device(_a: &Path, _b: &Path) -> Result<bool, StorageMaintenanceRefusal> {
+    Ok(false)
 }
 
 struct FileDurabilityHealthLedger<'a> {
@@ -197,6 +519,7 @@ struct NodeScrubSource<'a, F: FnMut()> {
     node: &'a OneNode,
     request: &'a NodeRequestContext,
     inventory: Option<ProtectedInventory>,
+    manifest_mirror_root: Option<PathBuf>,
     selected: Vec<SelectedTarget>,
     drop_source_symbols_for_drill: usize,
     page_error: RefCell<Option<StorageMaintenanceRefusal>>,
@@ -214,6 +537,15 @@ struct NodeScrubSource<'a, F: FnMut()> {
 }
 
 impl<F: FnMut()> NodeScrubSource<'_, F> {
+    fn key_metadata_for(&self, id: SegmentManifestId) -> Option<ProtectedKeyMetadata> {
+        let inventory = self.inventory.as_ref()?;
+        let entries = inventory.entries();
+        let idx = self
+            .selected
+            .binary_search_by_key(&id, |target| entries[target.inventory_index()].0)
+            .ok()?;
+        self.selected[idx].key_metadata()
+    }
     fn current_authority(
         &self,
         manifest: &SegmentManifest,
@@ -272,7 +604,7 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
         if !(self.live)() {
             return Err(RaptorRefusal::PlacementPublicationRefused);
         }
-        let seg_limits = microsegment_limits(self.node);
+        let seg_limits = repair_segment_limits(self.node);
         let reader = MicrosegmentReader::open(candidate.bytes(), &CryptoDigest, &seg_limits)
             .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
         manifest
@@ -329,6 +661,17 @@ impl<F: FnMut()> RepairPlacementAuthority for NodeScrubSource<'_, F> {
             return Err(RaptorRefusal::PlacementPublicationRefused);
         }
 
+        // If the primary manifest was lost alongside primary objects during a
+        // cross-domain recovery drill, restore the verified manifest first.
+        if let Ok(manifest_id) = manifest.identity()
+            && targets::read_manifest(self.node, manifest_id).is_err()
+        {
+            self.node
+                .fabric
+                .write_manifest(manifest)
+                .map_err(|_| RaptorRefusal::PlacementPublicationRefused)?;
+        }
+
         for object in &rebuilt_objects {
             if !(self.live)() {
                 return Err(RaptorRefusal::PlacementPublicationRefused);
@@ -380,21 +723,25 @@ impl<F: FnMut()> AuthenticatedScrubSource for NodeScrubSource<'_, F> {
         if !(self.live)() {
             return Err(ScrubRefusal::ManifestIdentityUnavailable);
         }
-        // Read manifest from fabric and independently verify every Git object in it.
+        // Read manifest from primary fabric first; if missing there (even when
+        // mirrored externally), report Missing so `--apply` restores it too.
         let Ok(manifest) = targets::read_manifest(self.node, target.identity()) else {
             return Ok(ScrubObservation::Missing);
         };
         let mut saw_missing = false;
+        let max_probe_bytes = self
+            .node
+            .max_object_bytes
+            .min(u64::try_from(MAX_SEGMENT_SOURCE_BYTES).unwrap_or(u64::MAX));
         for entry in manifest.entries() {
             if !(self.live)() {
                 return Err(ScrubRefusal::ManifestIdentityUnavailable);
             }
-            match self.node.fabric.read_whole_bounded(
-                entry.object_identity(),
-                self.node
-                    .max_object_bytes
-                    .min(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES as u64),
-            ) {
+            match self
+                .node
+                .fabric
+                .read_whole_bounded(entry.object_identity(), max_probe_bytes)
+            {
                 Ok(whole) => {
                     let Ok(kind) = native_object_type(whole.object.envelope().object_kind()) else {
                         return Ok(ScrubObservation::Corrupt);
@@ -467,10 +814,36 @@ impl OneNode {
             });
         }
 
+        if options.repair_overhead_per_mille < MIN_REPAIR_OVERHEAD_PER_MILLE
+            || options.repair_overhead_per_mille > MAX_REPAIR_OVERHEAD_PER_MILLE
+        {
+            return Err(StorageMaintenanceRefusal::InvalidQuery(
+                "repair_overhead_per_mille must be in 50..=500",
+            ));
+        }
+
+        let custody = resolve_custody_domain(
+            self,
+            options.repair_store.as_deref(),
+            options.failure_domain_label.as_deref(),
+            options.require_distinct_failure_domain,
+            options.require_distinct_device,
+            true,
+        )?;
+        let key_ring = if let Some(ring) = &options.key_ring {
+            ring.clone()
+        } else if let Some(key_path) = &options.key_file {
+            RaptorKeyRing::load_private_file(key_path)?
+        } else {
+            RaptorKeyRing::load_or_init_node_managed(&self.maintenance_root(), true)?
+        };
+        let (key_meta, security) = key_ring.issuing_context(
+            self.tenant_id,
+            self.repository_id,
+            self.repository_incarnation_id,
+        )?;
+
         let closure_ids = materialized.selected_closure().closure().objects();
-        let seg_limits = microsegment_limits(self);
-        let security = raptorq_security_context(self);
-        let rq_dir = self.maintenance_root().join("raptorq");
 
         let mut objects_protected = 0_usize;
         let mut objects_oversized_skipped = 0_usize;
@@ -479,16 +852,20 @@ impl OneNode {
         let mut raptorq_symbol_bytes = 0_u64;
         let mut persisted_bundle_bytes = 0_u64;
         let mut manifest_ids = Vec::new();
-
-        let mut current_batch: Vec<SegmentRecordInput> = Vec::new();
-        let mut builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+        let mut tier0_microsegments_created = 0_usize;
+        let mut tier1_medium_segments_created = 0_usize;
+        let mut tier2_large_segments_created = 0_usize;
 
         let flush_segment = |builder: MicrosegmentBuilder<'_, CryptoDigest>,
                              batch: &mut Vec<SegmentRecordInput>,
+                             requested_tier: RaptorSegmentTier,
                              manifest_ids: &mut Vec<SegmentManifestId>,
                              microsegment_bytes: &mut u64,
                              raptorq_symbol_bytes: &mut u64,
                              persisted_bundle_bytes: &mut u64,
+                             tier0_count: &mut usize,
+                             tier1_count: &mut usize,
+                             tier2_count: &mut usize,
                              caller_live: &mut F|
          -> Result<(), StorageMaintenanceRefusal> {
             if batch.is_empty() {
@@ -497,21 +874,32 @@ impl OneNode {
             ensure_live(request, caller_live)?;
             let segment = builder.build()?;
             let seg_bytes = segment.as_bytes();
-            let reader = MicrosegmentReader::open(seg_bytes, &CryptoDigest, &seg_limits)?;
-            let protected = protect_microsegment(seg_bytes, &seg_limits, &security)?;
+            let effective_tier = if requested_tier == RaptorSegmentTier::MediumSegmentV1
+                && seg_bytes.len() <= MicrosegmentRaptorProfile::MAX_SOURCE_BYTES
+            {
+                RaptorSegmentTier::MicrosegmentV1
+            } else {
+                requested_tier
+            };
+            let tier_limits = segment_limits_for_tier(self, effective_tier);
+            let reader = MicrosegmentReader::open(seg_bytes, &CryptoDigest, &tier_limits)?;
+            let protected = protect_segment(
+                seg_bytes,
+                &tier_limits,
+                effective_tier,
+                options.repair_overhead_per_mille,
+                &security,
+            )?;
             ensure_live(request, caller_live)?;
             let locator = OpaqueHandle::new(&segment.segment_digest())
                 .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment locator"))?;
-            let failure_domain = OpaqueHandle::new(b"local-node-raptorq-v1")
+            let failure_domain = OpaqueHandle::new(custody.failure_domain.as_bytes())
                 .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("failure domain"))?;
-            let encryption_dep = OpaqueHandle::new(b"none")
+            let key_dep_label = format!("fgit-raptorq-epoch-{}", key_meta.key_epoch);
+            let encryption_dep = OpaqueHandle::new(key_dep_label.as_bytes())
                 .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("encryption handle"))?;
-            let placement = PlacementReceipt::new(
-                PlacementBackend::LocalFilesystem,
-                locator,
-                failure_domain,
-                encryption_dep,
-            );
+            let placement =
+                PlacementReceipt::new(custody.backend, locator, failure_domain, encryption_dep);
             let manifest = SegmentManifest::from_verified_segment(
                 &reader,
                 vec![placement],
@@ -519,14 +907,23 @@ impl OneNode {
             )?;
             ensure_live(request, caller_live)?;
             let manifest_id = self.fabric.write_manifest(&manifest)?;
-            let wire = wrap_protected_bundle(&protected)?;
-            let file_name = format!(
-                "{}.rq",
-                hex_encode(manifest_id.as_internal_object_id().digest().as_bytes())
-            );
+            let manifest_hex = hex_encode(manifest_id.as_internal_object_id().digest().as_bytes());
+            if let Some(mirror_root) = &custody.manifest_mirror_root {
+                let encoded_manifest = manifest.encode()?;
+                atomic_write_synced(
+                    mirror_root,
+                    &mirror_root
+                        .join("manifests")
+                        .join(format!("{manifest_hex}.manifest")),
+                    &encoded_manifest,
+                    &mut || caller_live() && request.is_live(),
+                )?;
+            }
+            let wire = wrap_protected_bundle_v2(&protected, key_meta)?;
+            let file_name = format!("{manifest_hex}.rq");
             atomic_write_synced(
-                &self.storage_root,
-                &rq_dir.join(file_name),
+                &custody.custody_root,
+                &custody.rq_dir.join(file_name),
                 &wire,
                 &mut || caller_live() && request.is_live(),
             )?;
@@ -539,69 +936,57 @@ impl OneNode {
                 .sum();
             *raptorq_symbol_bytes = raptorq_symbol_bytes.saturating_add(sym_bytes);
             *persisted_bundle_bytes = persisted_bundle_bytes.saturating_add(wire.len() as u64);
+            match effective_tier {
+                RaptorSegmentTier::MicrosegmentV1 => *tier0_count += 1,
+                RaptorSegmentTier::MediumSegmentV1 => *tier1_count += 1,
+                RaptorSegmentTier::LargeSegmentV1 => *tier2_count += 1,
+            }
             manifest_ids.push(manifest_id);
             batch.clear();
             Ok(())
         };
 
-        let maximum_segment_body = u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
-            .expect("microsegment profile fits u64");
-        for oid in closure_ids {
-            ensure_live(request, caller_live)?;
-            // Header metadata can exclude bodies which cannot fit the coding
-            // profile. It grants no integrity/protection credit. Every included
-            // body still takes the verified read below, under the smaller bound
-            // even if the file changes after this metadata read.
-            let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
-            ensure_live(request, caller_live)?;
-            if header.payload_length > maximum_segment_body {
-                // Preserve the existing identity-ordered segment boundaries:
-                // an oversized record ends the preceding non-empty segment.
-                if !current_batch.is_empty() {
-                    flush_segment(
-                        builder,
-                        &mut current_batch,
-                        &mut manifest_ids,
-                        &mut microsegment_bytes,
-                        &mut raptorq_symbol_bytes,
-                        &mut persisted_bundle_bytes,
-                        caller_live,
+        match options.segment_profile_mode {
+            RaptorSegmentProfileMode::MicrosegmentOnly => {
+                let seg_limits = microsegment_limits(self);
+                let mut current_batch: Vec<SegmentRecordInput> = Vec::new();
+                let mut builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                let maximum_segment_body =
+                    u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
+                        .expect("microsegment profile fits u64");
+                for oid in closure_ids {
+                    ensure_live(request, caller_live)?;
+                    let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
+                    ensure_live(request, caller_live)?;
+                    if header.payload_length > maximum_segment_body {
+                        if !current_batch.is_empty() {
+                            flush_segment(
+                                builder,
+                                &mut current_batch,
+                                RaptorSegmentTier::MicrosegmentV1,
+                                &mut manifest_ids,
+                                &mut microsegment_bytes,
+                                &mut raptorq_symbol_bytes,
+                                &mut persisted_bundle_bytes,
+                                &mut tier0_microsegments_created,
+                                &mut tier1_medium_segments_created,
+                                &mut tier2_large_segments_created,
+                                caller_live,
+                            )?;
+                            builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                        }
+                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                        continue;
+                    }
+                    let whole = self.fabric.read_whole_bounded(
+                        *oid,
+                        self.max_object_bytes.min(maximum_segment_body),
                     )?;
-                    builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
-                }
-                objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
-                continue;
-            }
-            let whole = self
-                .fabric
-                .read_whole_bounded(*oid, self.max_object_bytes.min(maximum_segment_body))?;
-            ensure_live(request, caller_live)?;
-            let record = SegmentRecordInput {
-                envelope: whole.object.envelope().clone(),
-                payload: whole.object.payload().to_vec(),
-            };
-            // Try adding to current microsegment; if it overflows 8 KiB, flush first!
-            match builder.push(record.clone()) {
-                Ok(()) => {
-                    raw_object_bytes = raw_object_bytes.saturating_add(record.payload.len() as u64);
-                    objects_protected = objects_protected.saturating_add(1);
-                    current_batch.push(record);
-                }
-                Err(
-                    FabricError::SegmentTooLarge
-                    | FabricError::RecordTooLarge
-                    | FabricError::TooManyRecords,
-                ) if !current_batch.is_empty() => {
-                    flush_segment(
-                        builder,
-                        &mut current_batch,
-                        &mut manifest_ids,
-                        &mut microsegment_bytes,
-                        &mut raptorq_symbol_bytes,
-                        &mut persisted_bundle_bytes,
-                        caller_live,
-                    )?;
-                    builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                    ensure_live(request, caller_live)?;
+                    let record = SegmentRecordInput {
+                        envelope: whole.object.envelope().clone(),
+                        payload: whole.object.payload().to_vec(),
+                    };
                     match builder.push(record.clone()) {
                         Ok(()) => {
                             raw_object_bytes =
@@ -609,28 +994,266 @@ impl OneNode {
                             objects_protected = objects_protected.saturating_add(1);
                             current_batch.push(record);
                         }
+                        Err(
+                            FabricError::SegmentTooLarge
+                            | FabricError::RecordTooLarge
+                            | FabricError::TooManyRecords,
+                        ) if !current_batch.is_empty() => {
+                            flush_segment(
+                                builder,
+                                &mut current_batch,
+                                RaptorSegmentTier::MicrosegmentV1,
+                                &mut manifest_ids,
+                                &mut microsegment_bytes,
+                                &mut raptorq_symbol_bytes,
+                                &mut persisted_bundle_bytes,
+                                &mut tier0_microsegments_created,
+                                &mut tier1_medium_segments_created,
+                                &mut tier2_large_segments_created,
+                                caller_live,
+                            )?;
+                            builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
+                            match builder.push(record.clone()) {
+                                Ok(()) => {
+                                    raw_object_bytes = raw_object_bytes
+                                        .saturating_add(record.payload.len() as u64);
+                                    objects_protected = objects_protected.saturating_add(1);
+                                    current_batch.push(record);
+                                }
+                                Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
+                                    objects_oversized_skipped =
+                                        objects_oversized_skipped.saturating_add(1);
+                                }
+                                Err(refusal) => return Err(refusal.into()),
+                            }
+                        }
                         Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
                             objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
                         }
                         Err(refusal) => return Err(refusal.into()),
                     }
                 }
-                Err(FabricError::SegmentTooLarge | FabricError::RecordTooLarge) => {
-                    // Single object exceeds the 8 KiB microsegment_v1 profile ceiling.
-                    objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                flush_segment(
+                    builder,
+                    &mut current_batch,
+                    RaptorSegmentTier::MicrosegmentV1,
+                    &mut manifest_ids,
+                    &mut microsegment_bytes,
+                    &mut raptorq_symbol_bytes,
+                    &mut persisted_bundle_bytes,
+                    &mut tier0_microsegments_created,
+                    &mut tier1_medium_segments_created,
+                    &mut tier2_large_segments_created,
+                    caller_live,
+                )?;
+            }
+            RaptorSegmentProfileMode::MultiTier => {
+                let small_limits =
+                    segment_limits_for_tier(self, RaptorSegmentTier::MediumSegmentV1);
+                let large_limits = segment_limits_for_tier(self, RaptorSegmentTier::LargeSegmentV1);
+                let small_payload_ceiling: u64 = 64 * 1024;
+                let large_payload_ceiling =
+                    u64::try_from(RaptorSegmentTier::LargeSegmentV1.max_source_bytes())
+                        .expect("large tier fits u64")
+                        .min(self.max_object_bytes);
+
+                let mut small_batch: Vec<SegmentRecordInput> = Vec::new();
+                let mut small_builder =
+                    MicrosegmentBuilder::new(&CryptoDigest, small_limits.clone());
+                let mut large_batch: Vec<SegmentRecordInput> = Vec::new();
+                let mut large_builder =
+                    MicrosegmentBuilder::new(&CryptoDigest, large_limits.clone());
+
+                for oid in closure_ids {
+                    ensure_live(request, caller_live)?;
+                    let header = self.fabric.read_header_bounded(*oid, u64::MAX)?;
+                    ensure_live(request, caller_live)?;
+                    if header.payload_length > large_payload_ceiling {
+                        objects_oversized_skipped = objects_oversized_skipped.saturating_add(1);
+                        continue;
+                    }
+                    let whole = self
+                        .fabric
+                        .read_whole_bounded(*oid, large_payload_ceiling)?;
+                    ensure_live(request, caller_live)?;
+                    let record = SegmentRecordInput {
+                        envelope: whole.object.envelope().clone(),
+                        payload: whole.object.payload().to_vec(),
+                    };
+                    if (record.payload.len() as u64) <= small_payload_ceiling {
+                        match small_builder.push(record.clone()) {
+                            Ok(()) => {
+                                raw_object_bytes =
+                                    raw_object_bytes.saturating_add(record.payload.len() as u64);
+                                objects_protected = objects_protected.saturating_add(1);
+                                small_batch.push(record);
+                            }
+                            Err(
+                                FabricError::SegmentTooLarge
+                                | FabricError::RecordTooLarge
+                                | FabricError::TooManyRecords,
+                            ) => {
+                                flush_segment(
+                                    small_builder,
+                                    &mut small_batch,
+                                    RaptorSegmentTier::MediumSegmentV1,
+                                    &mut manifest_ids,
+                                    &mut microsegment_bytes,
+                                    &mut raptorq_symbol_bytes,
+                                    &mut persisted_bundle_bytes,
+                                    &mut tier0_microsegments_created,
+                                    &mut tier1_medium_segments_created,
+                                    &mut tier2_large_segments_created,
+                                    caller_live,
+                                )?;
+                                small_builder =
+                                    MicrosegmentBuilder::new(&CryptoDigest, small_limits.clone());
+                                match small_builder.push(record.clone()) {
+                                    Ok(()) => {
+                                        raw_object_bytes = raw_object_bytes
+                                            .saturating_add(record.payload.len() as u64);
+                                        objects_protected = objects_protected.saturating_add(1);
+                                        small_batch.push(record);
+                                    }
+                                    Err(
+                                        FabricError::SegmentTooLarge | FabricError::RecordTooLarge,
+                                    ) => {
+                                        // Falls through to large builder if framing tipped over 68 KiB.
+                                        match large_builder.push(record.clone()) {
+                                            Ok(()) => {
+                                                raw_object_bytes = raw_object_bytes
+                                                    .saturating_add(record.payload.len() as u64);
+                                                objects_protected =
+                                                    objects_protected.saturating_add(1);
+                                                large_batch.push(record);
+                                            }
+                                            Err(
+                                                FabricError::SegmentTooLarge
+                                                | FabricError::RecordTooLarge
+                                                | FabricError::TooManyRecords,
+                                            ) => {
+                                                flush_segment(
+                                                    large_builder,
+                                                    &mut large_batch,
+                                                    RaptorSegmentTier::LargeSegmentV1,
+                                                    &mut manifest_ids,
+                                                    &mut microsegment_bytes,
+                                                    &mut raptorq_symbol_bytes,
+                                                    &mut persisted_bundle_bytes,
+                                                    &mut tier0_microsegments_created,
+                                                    &mut tier1_medium_segments_created,
+                                                    &mut tier2_large_segments_created,
+                                                    caller_live,
+                                                )?;
+                                                large_builder = MicrosegmentBuilder::new(
+                                                    &CryptoDigest,
+                                                    large_limits.clone(),
+                                                );
+                                                match large_builder.push(record.clone()) {
+                                                    Ok(()) => {
+                                                        raw_object_bytes = raw_object_bytes
+                                                            .saturating_add(
+                                                                record.payload.len() as u64
+                                                            );
+                                                        objects_protected =
+                                                            objects_protected.saturating_add(1);
+                                                        large_batch.push(record);
+                                                    }
+                                                    Err(
+                                                        FabricError::SegmentTooLarge
+                                                        | FabricError::RecordTooLarge,
+                                                    ) => {
+                                                        objects_oversized_skipped =
+                                                            objects_oversized_skipped
+                                                                .saturating_add(1);
+                                                    }
+                                                    Err(refusal) => return Err(refusal.into()),
+                                                }
+                                            }
+                                            Err(refusal) => return Err(refusal.into()),
+                                        }
+                                    }
+                                    Err(refusal) => return Err(refusal.into()),
+                                }
+                            }
+                            Err(refusal) => return Err(refusal.into()),
+                        }
+                    } else {
+                        match large_builder.push(record.clone()) {
+                            Ok(()) => {
+                                raw_object_bytes =
+                                    raw_object_bytes.saturating_add(record.payload.len() as u64);
+                                objects_protected = objects_protected.saturating_add(1);
+                                large_batch.push(record);
+                            }
+                            Err(
+                                FabricError::SegmentTooLarge
+                                | FabricError::RecordTooLarge
+                                | FabricError::TooManyRecords,
+                            ) => {
+                                flush_segment(
+                                    large_builder,
+                                    &mut large_batch,
+                                    RaptorSegmentTier::LargeSegmentV1,
+                                    &mut manifest_ids,
+                                    &mut microsegment_bytes,
+                                    &mut raptorq_symbol_bytes,
+                                    &mut persisted_bundle_bytes,
+                                    &mut tier0_microsegments_created,
+                                    &mut tier1_medium_segments_created,
+                                    &mut tier2_large_segments_created,
+                                    caller_live,
+                                )?;
+                                large_builder =
+                                    MicrosegmentBuilder::new(&CryptoDigest, large_limits.clone());
+                                match large_builder.push(record.clone()) {
+                                    Ok(()) => {
+                                        raw_object_bytes = raw_object_bytes
+                                            .saturating_add(record.payload.len() as u64);
+                                        objects_protected = objects_protected.saturating_add(1);
+                                        large_batch.push(record);
+                                    }
+                                    Err(
+                                        FabricError::SegmentTooLarge | FabricError::RecordTooLarge,
+                                    ) => {
+                                        objects_oversized_skipped =
+                                            objects_oversized_skipped.saturating_add(1);
+                                    }
+                                    Err(refusal) => return Err(refusal.into()),
+                                }
+                            }
+                            Err(refusal) => return Err(refusal.into()),
+                        }
+                    }
                 }
-                Err(refusal) => return Err(refusal.into()),
+                flush_segment(
+                    small_builder,
+                    &mut small_batch,
+                    RaptorSegmentTier::MediumSegmentV1,
+                    &mut manifest_ids,
+                    &mut microsegment_bytes,
+                    &mut raptorq_symbol_bytes,
+                    &mut persisted_bundle_bytes,
+                    &mut tier0_microsegments_created,
+                    &mut tier1_medium_segments_created,
+                    &mut tier2_large_segments_created,
+                    caller_live,
+                )?;
+                flush_segment(
+                    large_builder,
+                    &mut large_batch,
+                    RaptorSegmentTier::LargeSegmentV1,
+                    &mut manifest_ids,
+                    &mut microsegment_bytes,
+                    &mut raptorq_symbol_bytes,
+                    &mut persisted_bundle_bytes,
+                    &mut tier0_microsegments_created,
+                    &mut tier1_medium_segments_created,
+                    &mut tier2_large_segments_created,
+                    caller_live,
+                )?;
             }
         }
-        flush_segment(
-            builder,
-            &mut current_batch,
-            &mut manifest_ids,
-            &mut microsegment_bytes,
-            &mut raptorq_symbol_bytes,
-            &mut persisted_bundle_bytes,
-            caller_live,
-        )?;
         ensure_live(request, caller_live)?;
         manifest_ids.sort();
 
@@ -645,15 +1268,34 @@ impl OneNode {
         };
         let coding_beats_triple_replica =
             raw_object_bytes > 0 && raptorq_symbol_bytes < triple_replica_bytes;
+        let uses_multi_tier = tier1_medium_segments_created > 0 || tier2_large_segments_created > 0;
+        let durable_class = if uses_multi_tier {
+            fgit_raptorq::REPOSITORY_SEGMENT_CLASS
+        } else {
+            MicrosegmentRaptorProfile.durable_class()
+        };
+        let coding_profile = if uses_multi_tier {
+            fgit_raptorq::ADAPTIVE_SEGMENT_PROFILE_ID
+        } else {
+            MicrosegmentRaptorProfile.profile_id()
+        };
 
         Ok(RaptorProtectReport {
             authority_head,
-            durable_class: MicrosegmentRaptorProfile.durable_class(),
-            coding_profile: MicrosegmentRaptorProfile.profile_id(),
+            durable_class,
+            coding_profile,
+            key_epoch: key_meta.key_epoch,
+            failure_domain: custody.failure_domain,
+            distinct_failure_domain_path: custody.distinct_path,
+            distinct_failure_domain_device: custody.distinct_device,
+            same_device_warning: custody.same_device_warning,
             objects_in_closure: closure_ids.len(),
             objects_protected,
             objects_oversized_skipped,
             microsegments_created: manifest_ids.len(),
+            tier0_microsegments_created,
+            tier1_medium_segments_created,
+            tier2_large_segments_created,
             raw_object_bytes,
             microsegment_bytes,
             raptorq_symbol_bytes,
@@ -772,14 +1414,26 @@ impl OneNode {
                     });
                 }
 
+                let custody = resolve_custody_domain(
+                    self,
+                    options.repair_store.as_deref(),
+                    options.failure_domain_label.as_deref(),
+                    options.require_distinct_failure_domain,
+                    options.require_distinct_device,
+                    false,
+                )?;
                 let retained: BTreeSet<GitOid> =
                     materialized.selected_closure().closure().objects().clone();
-                let rq_dir = self.maintenance_root().join("raptorq");
-                let inventory = ProtectedInventory::open(&self.storage_root, &rq_dir, &mut live)?;
+                let inventory = if custody.custody_root.exists() {
+                    ProtectedInventory::open(&custody.custody_root, &custody.rq_dir, &mut live)?
+                } else {
+                    None
+                };
                 let selected = match inventory.as_ref() {
                     Some(inventory) => targets::preflight(
                         self,
                         inventory,
+                        custody.manifest_mirror_root.as_deref(),
                         &retained,
                         authority_head,
                         options.drop_source_symbols_for_drill,
@@ -819,6 +1473,11 @@ impl OneNode {
                             authority_head,
                             generation,
                             apply: options.apply,
+                            failure_domain: custody.failure_domain,
+                            distinct_failure_domain_path: custody.distinct_path,
+                            distinct_failure_domain_device: custody.distinct_device,
+                            same_device_warning: custody.same_device_warning,
+                            key_epochs_verified: Vec::new(),
                             targets_loaded: 0,
                             inventory_digest,
                             skipped_before_cursor,
@@ -838,6 +1497,14 @@ impl OneNode {
                         ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]),
                     ));
                 }
+
+                let key_ring = if let Some(ring) = &options.key_ring {
+                    ring.clone()
+                } else if let Some(key_path) = &options.key_file {
+                    RaptorKeyRing::load_private_file(key_path)?
+                } else {
+                    RaptorKeyRing::load_or_init_node_managed(&self.maintenance_root(), false)?
+                };
 
                 let worker_budget = ResourceVector::from_grades(&[
                     (Grade::Bytes, granted_budget.get(Grade::Bytes).max(1)),
@@ -859,10 +1526,11 @@ impl OneNode {
                 // Foreground protection is enforced across all controllers by OneNode's
                 // shared JointBudgetController prior to entering this bounded walk.
                 let foreground_floor = ResourceVector::ZERO;
-                let profile = ScrubProfile::new(
+                let profile = ScrubProfile::for_class(
+                    DurableClass::RepositorySegmentV1,
                     ScrubMode::Full,
                     options.max_targets,
-                    u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES).unwrap_or(8192),
+                    u64::try_from(MAX_SEGMENT_SOURCE_BYTES).unwrap_or(u64::MAX),
                     foreground_floor,
                     worker_budget,
                     repair_budget,
@@ -872,8 +1540,7 @@ impl OneNode {
                     LeakDisposition::FailFast,
                     worker_budget,
                 );
-                let worker = ScrubWorker::new(profile, microsegment_limits(self));
-                let security = raptorq_security_context(self);
+                let worker = ScrubWorker::new(profile, repair_segment_limits(self));
                 let health_ledger = FileDurabilityHealthLedger {
                     storage_root: self.storage_root.clone(),
                     log_path: self.maintenance_root().join("health.log"),
@@ -885,6 +1552,7 @@ impl OneNode {
                     node: self,
                     request,
                     inventory,
+                    manifest_mirror_root: custody.manifest_mirror_root.clone(),
                     selected,
                     drop_source_symbols_for_drill: options.drop_source_symbols_for_drill,
                     page_error: RefCell::new(None),
@@ -905,6 +1573,22 @@ impl OneNode {
                     self.runtime
                         .request_cx(fgit_runtime::BudgetClass::BackgroundController)
                 });
+                let verified_epochs = RefCell::new(BTreeSet::<u32>::new());
+                let resolve_target_security = |target: &AuthenticatedScrubTarget| {
+                    let meta = source
+                        .key_metadata_for(target.identity())
+                        .ok_or(RaptorRefusal::AuthenticationRejected)?;
+                    let ctx = key_ring
+                        .verifying_context(
+                            self.tenant_id,
+                            self.repository_id,
+                            self.repository_incarnation_id,
+                            meta,
+                        )
+                        .map_err(|_| RaptorRefusal::AuthenticationRejected)?;
+                    verified_epochs.borrow_mut().insert(meta.key_epoch);
+                    Ok(ctx)
+                };
                 let mut after = options.cursor.as_ref().map(NodeRepairCursor::after);
                 let mut scrub_pages = Vec::new();
                 let walk_result: Result<(), StorageMaintenanceRefusal> = loop {
@@ -915,13 +1599,13 @@ impl OneNode {
                         Ok(grant) => grant,
                         Err(err) => break Err(ScrubRefusal::Resource(err).into()),
                     };
-                    let outcome = worker.walk_with_budget(
+                    let outcome = worker.walk_with_budget_and_resolver(
                         &cx,
                         &source,
                         &ledger,
                         page_budget,
                         &health_ledger,
-                        &security,
+                        &resolve_target_security,
                         after,
                     );
                     let report = match outcome {
@@ -1007,11 +1691,18 @@ impl OneNode {
                     ),
                     (Grade::FailureDomainSlots, 1),
                 ]);
+                let key_epochs_verified: Vec<u32> =
+                    verified_epochs.into_inner().into_iter().collect();
                 Ok((
                     NodeRepairReport {
                         authority_head,
                         generation,
                         apply: options.apply,
+                        failure_domain: custody.failure_domain,
+                        distinct_failure_domain_path: custody.distinct_path,
+                        distinct_failure_domain_device: custody.distinct_device,
+                        same_device_warning: custody.same_device_warning,
+                        key_epochs_verified,
                         targets_loaded,
                         inventory_digest,
                         skipped_before_cursor,
@@ -1087,10 +1778,11 @@ fn ensure_live(
     Ok(())
 }
 
-fn wrap_protected_bundle(
+fn wrap_protected_bundle_v2(
     protected: &ProtectedMicrosegment,
+    key_meta: ProtectedKeyMetadata,
 ) -> Result<Vec<u8>, StorageMaintenanceRefusal> {
-    let mut body = protected.encode_wire()?;
+    let mut body = protected.encode_wire_v2(key_meta)?;
     let digest = sha256_digest(&body);
     body.extend_from_slice(&digest);
     Ok(body)
@@ -1098,7 +1790,7 @@ fn wrap_protected_bundle(
 
 fn unwrap_protected_bundle(
     bytes: &[u8],
-) -> Result<ProtectedMicrosegment, StorageMaintenanceRefusal> {
+) -> Result<(ProtectedMicrosegment, Option<ProtectedKeyMetadata>), StorageMaintenanceRefusal> {
     if bytes.len() < 40 {
         return Err(StorageMaintenanceRefusal::Raptor(
             RaptorRefusal::CandidateStructureMismatch,
@@ -1110,7 +1802,7 @@ fn unwrap_protected_bundle(
             RaptorRefusal::AuthenticationRejected,
         ));
     }
-    Ok(ProtectedMicrosegment::decode_wire(&bytes[..split])?)
+    Ok(ProtectedMicrosegment::decode_wire_v2(&bytes[..split])?)
 }
 
 pub(super) fn read_manifest_bounded_for_gc(

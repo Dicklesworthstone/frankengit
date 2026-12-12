@@ -8,12 +8,10 @@ use std::path::PathBuf;
 
 use fgit_node::storage_maintenance::{
     MAX_NODE_REPAIR_PAGES, NodeCompactionOptions, NodeGcOptions, NodeRepairCursor,
-    NodeRepairOptions, RaptorProtectOptions,
+    NodeRepairOptions, RaptorKeyRing, RaptorProtectOptions, RaptorSegmentProfileMode,
 };
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{
-    GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, TenantId,
-};
+use fgit_types::{GitHashAlgorithm, GitOid, RepositoryAuthorityHeadId, RepositoryId, TenantId};
 
 use super::fsck::{head_token, parse_head};
 use super::publication_support::{quote, set_once};
@@ -30,24 +28,35 @@ search-index bodies that no live index head or reader pin retains. Legacy stagin
 and other derived caches without an ownership-aware eviction path are retained.
 Exit 0: ok; 2: error or refusal.";
 
-const REPAIR_USAGE: &str =
-    "usage: fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
-  [--object-format sha1|sha256] [--expected-head <snapshot-token>]
-usage: fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
-  [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
-  [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
-  [--drop-source-symbols <N>]
+const REPAIR_USAGE: &str = "usage: fg repair keygen <private-key-file>
+       fg repair rotate-key <private-key-file>
+       fg repair revoke-key <private-key-file> --epoch <N>
+       fg repair erase-key <private-key-file> --epoch <N>
+       fg repair protect <storage-root> <tenant-id> <repository-id> --trusted-local
+         [--object-format sha1|sha256] [--expected-head <snapshot-token>]
+         [--repair-store <external-dir>] [--failure-domain <label>]
+         [--require-distinct-failure-domain] [--require-distinct-device]
+         [--key-file <private-key-file>] [--profile multi-tier|microsegment]
+         [--repair-overhead-per-mille <50..500>]
+       fg repair run <storage-root> <tenant-id> <repository-id> --trusted-local
+         [--object-format sha1|sha256] [--apply] [--expected-head <snapshot-token>]
+         [--repair-store <external-dir>] [--failure-domain <label>]
+         [--require-distinct-failure-domain] [--require-distinct-device]
+         [--key-file <private-key-file>]
+         [--max-targets <1..65535>] [--max-pages <1..65536>] [--cursor <fgrq1-token>]
+         [--drop-source-symbols <N>]
 
-`protect` encodes eligible node objects (<=8 KiB microsegments) using fgit-raptorq
-(DUR-016 / microsegment_v1) and prints exact storage-amplification metrics.
+`protect` encodes node objects across DUR-016 (<=8 KiB microsegments) and
+multi-tier DUR-002 (<=68 KiB medium / <=4.125 MiB striped large segments)
+using secret fgit-crypto KeyLifecycle HMAC keys and optional separate
+failure-domain custody (--repair-store).
 `run` drives fgit-repair's ScrubWorker + RaptorQ quarantine repair (dry-run by
 default). Pass --apply to restore damaged/missing objects only after verifying
-original commitments and revalidating the current RepositoryAuthorityHead.
-Repair validates the complete inventory (at most 65536 entries), then loads
+symbol MACs, original commitments, and revalidating the live RepositoryAuthorityHead.
+Repair validates the complete sorted inventory (at most 65536 entries), then loads
 at most 512 targets and 8 MiB of decoded target storage per page. --max-targets
-is an additional upper bound. A moved head or changed custody refuses success.
---max-pages bounds this call; --cursor resumes the same head, inventory and
-repair settings. Every call still validates the complete inventory first.
+is an additional upper bound. A moved head, revoked/unknown key epoch, or changed
+custody refuses success.
 Exit 0: selected suffix complete and clean/repaired; 4: more targets remain;
 3: suspect targets remain or dry-run repairable (takes precedence over 4); 2: error.";
 
@@ -74,7 +83,8 @@ fn open_service_node(
         NodeConfig::new(storage, tenant, repository).with_object_format(format),
     )
     .map_err(|e| e.to_string())?;
-    node.bring_into_service_at_current_head().map(|_| ())
+    node.bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|e| e.to_string())?;
     Ok(node)
 }
@@ -211,12 +221,109 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+fn format_keyring_epochs_json(ring: &RaptorKeyRing) -> String {
+    let mut out = String::from("[");
+    for (idx, (epoch, lifecycle)) in ring.epochs().into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"epoch\":{},\"lifecycle\":{}}}",
+            epoch.get(),
+            quote(lifecycle.token())
+        ));
+    }
+    out.push(']');
+    out
+}
+
+fn run_repair_key_command(action: &str, args: &[String]) -> Result<u8, String> {
+    if args.len() == 1 && args[0] == "--help" {
+        writeln!(std::io::stdout().lock(), "{REPAIR_USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    if args.is_empty() || args[0].is_empty() {
+        return Err(REPAIR_USAGE.into());
+    }
+    let path = PathBuf::from(&args[0]);
+    match action {
+        "keygen" => {
+            if args.len() != 1 {
+                return Err("fg repair keygen takes exactly <private-key-file>".into());
+            }
+            if path.symlink_metadata().is_ok() {
+                return Err("refusing to overwrite existing repair key file".into());
+            }
+            let ring = RaptorKeyRing::generate_random().map_err(|e| e.to_string())?;
+            ring.save_private_file(&path).map_err(|e| e.to_string())?;
+            let active = ring.active_epoch().map_err(|e| e.to_string())?.get();
+            writeln!(
+                std::io::stdout().lock(),
+                "{{\"schema\":\"frankengit.cli.repair_key.v1\",\"action\":\"keygen\",\"active_epoch\":{active},\"epochs\":{}}}",
+                format_keyring_epochs_json(&ring)
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        "rotate-key" => {
+            if args.len() != 1 {
+                return Err("fg repair rotate-key takes exactly <private-key-file>".into());
+            }
+            let mut ring = RaptorKeyRing::load_private_file(&path).map_err(|e| e.to_string())?;
+            let next = ring.rotate_random().map_err(|e| e.to_string())?.get();
+            ring.save_private_file(&path).map_err(|e| e.to_string())?;
+            writeln!(
+                std::io::stdout().lock(),
+                "{{\"schema\":\"frankengit.cli.repair_key.v1\",\"action\":\"rotate-key\",\"active_epoch\":{next},\"epochs\":{}}}",
+                format_keyring_epochs_json(&ring)
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        "revoke-key" | "erase-key" => {
+            if args.len() != 3 || args[1] != "--epoch" {
+                return Err(format!(
+                    "usage: fg repair {action} <private-key-file> --epoch <N>"
+                ));
+            }
+            let raw_epoch: u32 = args[2]
+                .parse()
+                .map_err(|_| "invalid --epoch integer".to_owned())?;
+            let epoch = fgit_crypto::KeyEpoch::new(raw_epoch)
+                .ok_or_else(|| "--epoch must be >= 1".to_owned())?;
+            let mut ring = RaptorKeyRing::load_private_file(&path).map_err(|e| e.to_string())?;
+            if action == "revoke-key" {
+                ring.revoke(epoch).map_err(|e| e.to_string())?;
+            } else {
+                ring.erase(epoch).map_err(|e| e.to_string())?;
+            }
+            ring.save_private_file(&path).map_err(|e| e.to_string())?;
+            let active_json = ring
+                .active_epoch()
+                .map_or_else(|_| "null".to_owned(), |e| e.get().to_string());
+            writeln!(
+                std::io::stdout().lock(),
+                "{{\"schema\":\"frankengit.cli.repair_key.v1\",\"action\":{},\"target_epoch\":{},\"active_epoch\":{active_json},\"epochs\":{}}}",
+                quote(action),
+                epoch.get(),
+                format_keyring_epochs_json(&ring)
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(0)
+        }
+        _ => Err(REPAIR_USAGE.into()),
+    }
+}
+
 pub fn run_repair(args: &[String]) -> Result<u8, String> {
     if args == ["--help"] || args.is_empty() {
         writeln!(std::io::stdout().lock(), "{REPAIR_USAGE}").map_err(|e| e.to_string())?;
         return Ok(if args == ["--help"] { 0 } else { 2 });
     }
     let protect_mode = match args[0].as_str() {
+        "keygen" | "rotate-key" | "revoke-key" | "erase-key" => {
+            return run_repair_key_command(&args[0], &args[1..]);
+        }
         "protect" => true,
         "run" => false,
         _ => return Err(REPAIR_USAGE.into()),
@@ -235,6 +342,13 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let mut trusted = false;
     let mut apply = false;
     let mut expected_head: Option<RepositoryAuthorityHeadId> = None;
+    let mut repair_store: Option<PathBuf> = None;
+    let mut failure_domain_label: Option<String> = None;
+    let mut require_distinct_failure_domain = false;
+    let mut require_distinct_device = false;
+    let mut key_file: Option<PathBuf> = None;
+    let mut segment_profile_mode: Option<RaptorSegmentProfileMode> = None;
+    let mut repair_overhead_per_mille: Option<u16> = None;
     let mut max_targets = None;
     let mut max_pages = None;
     let mut cursor = None;
@@ -250,11 +364,26 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                 }
                 trusted = true;
             }
+            "--apply" if protect_mode => {
+                return Err("--apply is only valid for fg repair run".into());
+            }
             "--apply" if !protect_mode => {
                 if apply {
                     return Err("duplicate --apply".into());
                 }
                 apply = true;
+            }
+            "--require-distinct-failure-domain" => {
+                if require_distinct_failure_domain {
+                    return Err("duplicate --require-distinct-failure-domain".into());
+                }
+                require_distinct_failure_domain = true;
+            }
+            "--require-distinct-device" => {
+                if require_distinct_device {
+                    return Err("duplicate --require-distinct-device".into());
+                }
+                require_distinct_device = true;
             }
             _ => {
                 let value = args
@@ -272,6 +401,44 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
                         flag,
                     )?,
                     "--expected-head" => set_once(&mut expected_head, parse_head(value)?, flag)?,
+                    "--repair-store" => {
+                        if value.is_empty() {
+                            return Err("--repair-store must not be empty".into());
+                        }
+                        set_once(&mut repair_store, PathBuf::from(value), flag)?;
+                    }
+                    "--failure-domain" => {
+                        if value.is_empty() {
+                            return Err("--failure-domain must not be empty".into());
+                        }
+                        set_once(&mut failure_domain_label, value.clone(), flag)?;
+                    }
+                    "--key-file" => {
+                        if value.is_empty() {
+                            return Err("--key-file must not be empty".into());
+                        }
+                        set_once(&mut key_file, PathBuf::from(value), flag)?;
+                    }
+                    "--profile" if protect_mode => set_once(
+                        &mut segment_profile_mode,
+                        match value.as_str() {
+                            "multi-tier" => RaptorSegmentProfileMode::MultiTier,
+                            "microsegment" => RaptorSegmentProfileMode::MicrosegmentOnly,
+                            _ => {
+                                return Err("--profile must be multi-tier or microsegment".into());
+                            }
+                        },
+                        flag,
+                    )?,
+                    "--repair-overhead-per-mille" if protect_mode => {
+                        let parsed: u16 = value.parse().map_err(|_| {
+                            "invalid --repair-overhead-per-mille integer".to_owned()
+                        })?;
+                        if !(50..=500).contains(&parsed) {
+                            return Err("--repair-overhead-per-mille must be in 50..=500".into());
+                        }
+                        set_once(&mut repair_overhead_per_mille, parsed, flag)?;
+                    }
                     "--max-targets" if !protect_mode => {
                         let parsed: u16 = value
                             .parse()
@@ -316,24 +483,43 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let request = fgit_cli::command_request_context(&node);
 
     if protect_mode {
-        let result =
-            node.runtime()
-                .block_on(node.protect_raptorq_microsegments_in(
-                    &request,
-                    RaptorProtectOptions { expected_head },
-                ));
+        let mut protect_opts = RaptorProtectOptions {
+            expected_head,
+            repair_store,
+            failure_domain_label,
+            require_distinct_failure_domain,
+            require_distinct_device,
+            key_file,
+            segment_profile_mode: segment_profile_mode
+                .unwrap_or(RaptorSegmentProfileMode::MultiTier),
+            ..RaptorProtectOptions::default()
+        };
+        if let Some(overhead) = repair_overhead_per_mille {
+            protect_opts.repair_overhead_per_mille = overhead;
+        }
+        let result = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(&request, protect_opts));
         let close = node.shutdown().err().map(|e| e.to_string());
         let report = result.map_err(|e| e.to_string())?;
         let line = format!(
-            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"microsegments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
+            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
             quote(&report.authority_head.to_string()),
             quote(&head_token(report.authority_head)),
             quote(report.durable_class),
             quote(report.coding_profile),
+            report.key_epoch,
+            quote(&report.failure_domain),
+            report.distinct_failure_domain_path,
+            report.distinct_failure_domain_device,
+            report.same_device_warning,
             report.objects_in_closure,
             report.objects_protected,
             report.objects_oversized_skipped,
             report.microsegments_created,
+            report.tier0_microsegments_created,
+            report.tier1_medium_segments_created,
+            report.tier2_large_segments_created,
             report.raw_object_bytes,
             report.microsegment_bytes,
             report.raptorq_symbol_bytes,
@@ -353,6 +539,12 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
     let options = NodeRepairOptions {
         apply,
         expected_head,
+        repair_store,
+        failure_domain_label,
+        require_distinct_failure_domain,
+        require_distinct_device,
+        key_file,
+        key_ring: None,
         max_targets: max_targets.unwrap_or(512),
         max_pages,
         cursor,
@@ -363,12 +555,25 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         .block_on(node.scrub_and_repair_in(&request, options));
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
+    let epochs_json = format!(
+        "[{}]",
+        report
+            .key_epochs_verified
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"targets_loaded\":{},\"inventory_digest\":{},\"skipped_before_cursor\":{},\"remaining_targets\":{},\"inventory_complete\":{},\"next_cursor\":{},\"inventory_entries\":{},\"inventory_metadata_bytes\":{},\"peak_loaded_targets\":{},\"peak_loaded_bundle_bytes\":{},\"peak_loaded_target_bytes\":{},\"scrub_pages\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"repairs_deferred\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.repair_run.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"key_epochs_verified\":{epochs_json},\"targets_loaded\":{},\"inventory_digest\":{},\"skipped_before_cursor\":{},\"remaining_targets\":{},\"inventory_complete\":{},\"next_cursor\":{},\"inventory_entries\":{},\"inventory_metadata_bytes\":{},\"peak_loaded_targets\":{},\"peak_loaded_bundle_bytes\":{},\"peak_loaded_target_bytes\":{},\"scrub_pages\":{},\"checked_targets\":{},\"suspect_targets\":{},\"repairs_published\":{},\"repairs_refused\":{},\"repairs_deferred\":{},\"objects_repaired\":{},\"dry_run_repairable_targets\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
         report.apply,
+        quote(&report.failure_domain),
+        report.distinct_failure_domain_path,
+        report.distinct_failure_domain_device,
+        report.same_device_warning,
         report.targets_loaded,
         quote(&fgit_crypto::lowercase_hex(&report.inventory_digest)),
         report.skipped_before_cursor,
@@ -497,7 +702,9 @@ pub fn run_compact(args: &[String]) -> Result<u8, String> {
     let line = format!(
         "{{\"schema\":\"frankengit.cli.compact.v1\",\"authority_head\":{},\"successor_head\":{successor_json},\"snapshot_token\":{},\"generation_id\":{},\"compaction_sequence\":{sequence_json},\"apply\":{},\"published\":{},\"durable\":{},\"objects_in_closure\":{},\"objects_packed\":{},\"objects_documented_oversized\":{},\"output_segments\":{},\"tier1_segments\":{},\"tier2_segments\":{},\"raw_object_bytes\":{},\"compacted_segment_bytes\":{},\"reclaimed_loose_objects\":{},\"reclaimed_loose_bytes\":{},\"logical_equivalence_verified\":{},\"totality_entries\":{},\"toolchain_identity\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
-        quote(&head_token(report.successor_head.unwrap_or(report.authority_head))),
+        quote(&head_token(
+            report.successor_head.unwrap_or(report.authority_head)
+        )),
         quote(&report.generation_id.to_string()),
         report.apply,
         report.published,
@@ -522,4 +729,92 @@ pub fn run_compact(args: &[String]) -> Result<u8, String> {
         return Err(error);
     }
     Ok(0)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-maint-unit-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn repair_key_lifecycle_commands_enforce_private_custody_and_refusals() {
+        let dir = temp_dir("key-cli");
+        let key_path = dir.join("operator.key");
+        let key_str = key_path.to_str().expect("utf8");
+
+        assert_eq!(run_repair(&s(&["keygen", key_str])).expect("keygen"), 0);
+        assert_eq!(
+            std::fs::symlink_metadata(&key_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(run_repair(&s(&["keygen", key_str])).is_err());
+
+        // Dangling symlink must also be refused by keygen.
+        let dangling = dir.join("dangling.key");
+        std::os::unix::fs::symlink(dir.join("missing-target"), &dangling).expect("symlink");
+        assert!(run_repair(&s(&["keygen", dangling.to_str().unwrap()])).is_err());
+
+        assert_eq!(
+            run_repair(&s(&["rotate-key", key_str])).expect("rotate-key"),
+            0
+        );
+        assert!(run_repair(&s(&["revoke-key", key_str, "--epoch", "0"])).is_err());
+        assert!(run_repair(&s(&["revoke-key", key_str, "--epoch", "99"])).is_err());
+        assert_eq!(
+            run_repair(&s(&["revoke-key", key_str, "--epoch", "1"])).expect("revoke-key"),
+            0
+        );
+        assert_eq!(
+            run_repair(&s(&["erase-key", key_str, "--epoch", "1"])).expect("erase-key"),
+            0
+        );
+        let ring = RaptorKeyRing::load_private_file(&key_path).expect("reload ring");
+        assert_eq!(ring.active_epoch().unwrap().get(), 2);
+        assert!(
+            std::fs::read_to_string(&key_path)
+                .unwrap()
+                .contains("epoch 1 erased -")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_flag_validation_rejects_invalid_profile_overhead_and_protect_apply() {
+        let base = [
+            "protect",
+            "/tmp/unused",
+            "11111111111111111111111111111111",
+            "22222222222222222222222222222222",
+            "--trusted-local",
+        ];
+        let mut with_apply = s(&base);
+        with_apply.push("--apply".to_owned());
+        assert!(run_repair(&with_apply).is_err());
+
+        let mut bad_profile = s(&base);
+        bad_profile.extend(s(&["--profile", "unknown"]));
+        assert!(run_repair(&bad_profile).is_err());
+
+        let mut bad_overhead = s(&base);
+        bad_overhead.extend(s(&["--repair-overhead-per-mille", "10"]));
+        assert!(run_repair(&bad_overhead).is_err());
+    }
 }

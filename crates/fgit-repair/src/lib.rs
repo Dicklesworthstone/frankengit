@@ -38,11 +38,13 @@ pub mod repository_deletion;
 /// Authenticated root-mark-grace-revalidate GC over immutable object fabric.
 pub mod gc;
 
-/// The sole durable class this first repair slice can scrub.
+/// Durable classes scrubbed and repaired by [`ScrubWorker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DurableClass {
-    /// `DUR-016`, the `microsegment_v1` `RaptorQ` profile.
+    /// `DUR-016`, the `microsegment_v1` `RaptorQ` profile (`<= 8 KiB`).
     MicrosegmentV1,
+    /// `DUR-002`, the multi-tier `adaptive_segment_v1` `RaptorQ` profile (`<= 4.125 MiB`).
+    RepositorySegmentV1,
 }
 
 impl DurableClass {
@@ -51,6 +53,16 @@ impl DurableClass {
     pub const fn registry_id(self) -> &'static str {
         match self {
             Self::MicrosegmentV1 => fgit_raptorq::DURABLE_CLASS,
+            Self::RepositorySegmentV1 => fgit_raptorq::REPOSITORY_SEGMENT_CLASS,
+        }
+    }
+
+    /// Maximum canonical source byte length permitted for this durable class.
+    #[must_use]
+    pub const fn max_source_bytes(self) -> u64 {
+        match self {
+            Self::MicrosegmentV1 => MicrosegmentRaptorProfile::MAX_SOURCE_BYTES as u64,
+            Self::RepositorySegmentV1 => fgit_raptorq::MAX_SEGMENT_SOURCE_BYTES as u64,
         }
     }
 }
@@ -108,6 +120,7 @@ impl ScrubMode {
 /// Static bounds for one background scrub walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrubProfile {
+    durable_class: DurableClass,
     mode: ScrubMode,
     max_targets: u16,
     max_target_bytes: u64,
@@ -117,8 +130,31 @@ pub struct ScrubProfile {
 }
 
 impl ScrubProfile {
-    /// Creates a profile after checking the bounds that must hold before work starts.
+    /// Creates a `DUR-016` (`microsegment_v1`, `<= 8 KiB`) profile after
+    /// checking the bounds that must hold before work starts.
     pub fn new(
+        mode: ScrubMode,
+        max_targets: u16,
+        max_target_bytes: u64,
+        foreground_floor: ResourceVector,
+        worker_budget: ResourceVector,
+        repair_budget: ResourceVector,
+    ) -> Result<Self, ScrubRefusal> {
+        Self::for_class(
+            DurableClass::MicrosegmentV1,
+            mode,
+            max_targets,
+            max_target_bytes,
+            foreground_floor,
+            worker_budget,
+            repair_budget,
+        )
+    }
+
+    /// Creates a profile bound to an explicit [`DurableClass`] (`DUR-016` or
+    /// multi-tier `DUR-002`) after checking all finite bounds before work starts.
+    pub fn for_class(
+        durable_class: DurableClass,
         mode: ScrubMode,
         max_targets: u16,
         max_target_bytes: u64,
@@ -129,8 +165,7 @@ impl ScrubProfile {
         if max_targets == 0 {
             return Err(ScrubRefusal::ZeroTargetLimit);
         }
-        let profile_limit =
-            u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES).unwrap_or(u64::MAX);
+        let profile_limit = durable_class.max_source_bytes();
         if max_target_bytes == 0 || max_target_bytes > profile_limit {
             return Err(ScrubRefusal::TargetBytesOutOfProfile {
                 offered: max_target_bytes,
@@ -146,6 +181,7 @@ impl ScrubProfile {
             return Err(ScrubRefusal::WorkerBudgetCannotFundRepair(error));
         }
         Ok(Self {
+            durable_class,
             mode,
             max_targets,
             max_target_bytes,
@@ -153,6 +189,12 @@ impl ScrubProfile {
             worker_budget,
             repair_budget,
         })
+    }
+
+    /// Registered durable class enforced by this scrub profile.
+    #[must_use]
+    pub const fn durable_class(&self) -> DurableClass {
+        self.durable_class
     }
 
     /// Whether this profile samples or verifies every authenticated target.
@@ -243,6 +285,12 @@ impl AuthenticatedScrubTarget {
     #[must_use]
     pub const fn source_len(&self) -> u64 {
         self.expected.source_len()
+    }
+
+    /// Authenticated segment scope (including coding tier and digest).
+    #[must_use]
+    pub const fn scope(&self) -> &MicrosegmentScope {
+        &self.expected
     }
 
     const fn repair_plan(&self) -> RepairPlan<'_> {
@@ -725,9 +773,33 @@ impl ScrubWorker {
         cx: &Cx<Caps>,
         source: &impl AuthenticatedScrubSource,
         ledger: &ObligationLedger,
-        mut worker_budget: BudgetGrant,
+        worker_budget: BudgetGrant,
         health: &impl DurabilityHealthLedger,
         security: &SecurityContext,
+        after: Option<SegmentManifestId>,
+    ) -> Outcome<ScrubReport, ScrubRefusal> {
+        self.walk_with_budget_and_resolver(
+            cx,
+            source,
+            ledger,
+            worker_budget,
+            health,
+            |_| Ok(security.clone()),
+            after,
+        )
+    }
+
+    /// Drives one bounded scrub page with per-target `SecurityContext` resolution
+    /// (supporting `fgit-crypto` `KeyLifecycle` epoch rotation and refusing
+    /// revoked/erased/unknown epochs before symbols enter the decoder).
+    pub fn walk_with_budget_and_resolver<Caps>(
+        &self,
+        cx: &Cx<Caps>,
+        source: &impl AuthenticatedScrubSource,
+        ledger: &ObligationLedger,
+        mut worker_budget: BudgetGrant,
+        health: &impl DurabilityHealthLedger,
+        resolve_security: impl Fn(&AuthenticatedScrubTarget) -> Result<SecurityContext, RaptorRefusal>,
         after: Option<SegmentManifestId>,
     ) -> Outcome<ScrubReport, ScrubRefusal> {
         if let Some(outcome) = checkpoint(cx) {
@@ -749,6 +821,7 @@ impl ScrubWorker {
             });
         }
 
+        let walk_class = self.profile.durable_class();
         let mut checked_targets = 0_u32;
         let mut skipped_targets = 0_u32;
         let mut suspect_targets = 0_u32;
@@ -774,6 +847,13 @@ impl ScrubWorker {
                 skipped_targets = skipped_targets.saturating_add(1);
                 continue;
             }
+            let target_class = match target.scope().tier() {
+                fgit_raptorq::RaptorSegmentTier::MicrosegmentV1 => DurableClass::MicrosegmentV1,
+                fgit_raptorq::RaptorSegmentTier::MediumSegmentV1
+                | fgit_raptorq::RaptorSegmentTier::LargeSegmentV1 => {
+                    DurableClass::RepositorySegmentV1
+                }
+            };
             let observation = match source.probe(target) {
                 Ok(observation) => observation,
                 Err(refusal) => {
@@ -783,7 +863,7 @@ impl ScrubWorker {
             };
             checked_targets = checked_targets.saturating_add(1);
             if let Err(refusal) = health.append(HealthRecord::TargetChecked {
-                class: DurableClass::MicrosegmentV1,
+                class: target_class,
                 sequence: batch.schedule_sequence(),
                 target: target.identity(),
                 observation,
@@ -797,7 +877,7 @@ impl ScrubWorker {
 
             suspect_targets = suspect_targets.saturating_add(1);
             if let Err(refusal) = health.append(HealthRecord::Suspect {
-                class: DurableClass::MicrosegmentV1,
+                class: target_class,
                 sequence: batch.schedule_sequence(),
                 target: target.identity(),
                 observation,
@@ -805,12 +885,28 @@ impl ScrubWorker {
                 let _released = worker_budget.release();
                 return Outcome::Err(refusal);
             }
+            let target_security = match resolve_security(target) {
+                Ok(ctx) => ctx,
+                Err(refusal) => {
+                    repairs_refused = repairs_refused.saturating_add(1);
+                    if let Err(health_refusal) = health.append(HealthRecord::Repair {
+                        class: target_class,
+                        sequence: batch.schedule_sequence(),
+                        target: target.identity(),
+                        outcome: RepairOutcome::Refused(refusal),
+                    }) {
+                        let _released = worker_budget.release();
+                        return Outcome::Err(health_refusal);
+                    }
+                    continue;
+                }
+            };
             let repair_budget = match worker_budget.split_off(&self.profile.repair_budget()) {
                 Ok(budget) => budget,
                 Err(_) => {
                     repairs_deferred = repairs_deferred.saturating_add(1);
                     if let Err(refusal) = health.append(HealthRecord::Repair {
-                        class: DurableClass::MicrosegmentV1,
+                        class: target_class,
                         sequence: batch.schedule_sequence(),
                         target: target.identity(),
                         outcome: RepairOutcome::DeferredForBudget,
@@ -825,7 +921,7 @@ impl ScrubWorker {
                 target.repair_plan(),
                 &target.symbols,
                 &self.segment_limits,
-                security,
+                &target_security,
                 ledger,
                 repair_budget,
                 source,
@@ -833,7 +929,7 @@ impl ScrubWorker {
                 Ok(_) => {
                     repairs_published = repairs_published.saturating_add(1);
                     if let Err(refusal) = health.append(HealthRecord::Repair {
-                        class: DurableClass::MicrosegmentV1,
+                        class: target_class,
                         sequence: batch.schedule_sequence(),
                         target: target.identity(),
                         outcome: RepairOutcome::Published,
@@ -845,7 +941,7 @@ impl ScrubWorker {
                 Err(refusal) => {
                     repairs_refused = repairs_refused.saturating_add(1);
                     if let Err(health_refusal) = health.append(HealthRecord::Repair {
-                        class: DurableClass::MicrosegmentV1,
+                        class: target_class,
                         sequence: batch.schedule_sequence(),
                         target: target.identity(),
                         outcome: RepairOutcome::Refused(refusal),
@@ -858,7 +954,7 @@ impl ScrubWorker {
         }
 
         if let Err(refusal) = health.append(HealthRecord::WalkCompleted {
-            class: DurableClass::MicrosegmentV1,
+            class: walk_class,
             sequence: batch.schedule_sequence(),
             checked_targets,
             skipped_targets,

@@ -15,7 +15,8 @@ use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_node::source_retrieval::integrity::scrub::ScrubQuery;
 use fgit_node::storage_maintenance::{
     COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint, NodeCompactionOptions, NodeGcOptions,
-    NodeRepairOptions, RaptorProtectOptions, StorageMaintenanceRefusal,
+    NodeRepairOptions, RaptorKeyRing, RaptorProtectOptions, RaptorSegmentProfileMode,
+    StorageMaintenanceRefusal,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, NodeRefusal, OneNode, StoredObject};
 use fgit_object_fabric::fabric::StoreRefusal;
@@ -2573,4 +2574,932 @@ fn gc_deduplicates_compacted_batch_segment_immediately_with_readback_verificatio
         .expect("bundle after compacted batch seg dedup");
     assert_eq!(after_bundle.bytes(), expected_bundle.bytes());
     reopened.shutdown().expect("shutdown reopened");
+}
+
+#[cfg(unix)]
+fn remove_all_files_under(dir: &Path) -> usize {
+    let mut removed = 0_usize;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            removed += remove_all_files_under(&p);
+        } else if p.is_file() {
+            fs::remove_file(&p).expect("remove file in destructive drill");
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(unix)]
+fn copy_dir_tree(src: &Path, dst: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    if !dst.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dst)
+            .expect("create dir");
+    }
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_tree(&p, &target);
+        } else {
+            fs::copy(&p, &target).expect("copy file");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_repairs() {
+    use asupersync::security::{AuthKey, SecurityContext};
+    use fgit_crypto::sha256_digest;
+    use fgit_raptorq::{ProtectedMicrosegment, protect_segment};
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("raptorq-forgery");
+        let (node, config) = open_node(&scratch.0, "node", format);
+        let git_dir = scratch.0.join("git");
+        init_bare_git_dir(&git_dir, format);
+        let payload = b"secret-keyed raptorq payload that must reject public-id forgery\n";
+        let blob = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", payload);
+        let tree = write_tree(
+            &git_dir,
+            format,
+            vec![("100644", "secret.txt".to_owned(), blob)],
+        );
+        let commit = write_commit(&git_dir, format, tree, &[], "forgery seed", 700);
+        fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
+        seed_node(&node, &git_dir, b"forgery-seed");
+
+        let external_store = scratch.0.join("external-domain");
+        let key_path = scratch.0.join("operator.key");
+        let ring = RaptorKeyRing::generate_random().expect("random key ring");
+        ring.save_private_file(&key_path).expect("save key file");
+
+        let protected = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(
+                &node.request_context(),
+                RaptorProtectOptions {
+                    repair_store: Some(external_store.clone()),
+                    failure_domain_label: Some("secondary-rack-b".to_owned()),
+                    require_distinct_failure_domain: true,
+                    key_file: Some(key_path.clone()),
+                    segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                    ..RaptorProtectOptions::default()
+                },
+            ))
+            .expect("protect with secret key file");
+        assert_eq!(protected.key_epoch, 1);
+        assert!(protected.distinct_failure_domain_path);
+        assert_eq!(protected.objects_oversized_skipped, 0);
+
+        // Delete the blob on primary storage so repair MUST decode from custody.
+        let blob_path = node.local_object_file_path(blob);
+        fs::remove_file(&blob_path).expect("delete primary blob");
+
+        // Adversarial twin 1: attacker knows ALL public IDs (tenant, repo, incarnation)
+        // and uses the legacy public-ID formula to re-sign symbols in a forged store.
+        let forged_store = scratch.0.join("forged-domain");
+        copy_dir_tree(&external_store, &forged_store);
+        let mut legacy_preimage = Vec::new();
+        legacy_preimage.extend_from_slice(b"fgit.raptorq.microsegment_v1.auth.v1\0");
+        legacy_preimage.extend_from_slice(TENANT.as_bytes());
+        legacy_preimage.extend_from_slice(REPO.as_bytes());
+        legacy_preimage.extend_from_slice(node.repository_incarnation_id().as_bytes());
+        let attacker_ctx = SecurityContext::new(
+            AuthKey::from_bytes(sha256_digest(&legacy_preimage)).expect("32-byte key"),
+        );
+
+        let rq_dir = forged_store.join("raptorq");
+        for entry in fs::read_dir(&rq_dir).expect("read forged rq dir") {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|e| e.to_str()) != Some("rq") {
+                continue;
+            }
+            let raw = fs::read(&p).expect("read bundle");
+            let body_end = raw.len() - 32;
+            let (orig_prot, meta) =
+                ProtectedMicrosegment::decode_wire_v2(&raw[..body_end]).expect("decode bundle");
+            let meta = meta.expect("FGRQSG02 key metadata");
+            // Re-encode with the legitimate key to extract canonical bytes, then forge
+            // MACs with the attacker's public-ID SecurityContext!
+            let legit_ctx = ring
+                .verifying_context(TENANT, REPO, node.repository_incarnation_id(), meta)
+                .expect("legit context");
+            let verified = fgit_raptorq::reconstruct_microsegment(
+                orig_prot.scope(),
+                orig_prot.symbols(),
+                &fgit_object_fabric::SegmentLimits::default(),
+                &legit_ctx,
+            )
+            .expect("legit reconstruct");
+            let forged_prot = protect_segment(
+                verified.bytes(),
+                &fgit_object_fabric::SegmentLimits::default(),
+                orig_prot.scope().tier(),
+                fgit_raptorq::DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+                &attacker_ctx,
+            )
+            .expect("attacker encodes forged symbols");
+            let mut forged_wire = forged_prot
+                .encode_wire_v2(meta)
+                .expect("encode forged FGRQSG02");
+            let digest = sha256_digest(&forged_wire);
+            forged_wire.extend_from_slice(&digest);
+            fs::write(&p, forged_wire).expect("overwrite forged bundle");
+        }
+
+        let forged_rep = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: true,
+                    repair_store: Some(forged_store),
+                    key_file: Some(key_path.clone()),
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("repair walk completes with typed refusal count");
+        assert!(
+            forged_rep.health.repairs_refused >= 1,
+            "public-ID forged symbols must be refused at MAC check before decode"
+        );
+        assert_eq!(forged_rep.objects_repaired, 0);
+        assert!(
+            !blob_path.exists(),
+            "forged symbols must NEVER write repaired bytes to primary fabric"
+        );
+
+        // Adversarial twin 2: flip a byte inside source symbol 0's payload (preserving
+        // its MAC tag and recomputing the outer custody SHA-256) — must be refused at
+        // symbol MAC authentication BEFORE decoding completes!
+        let tampered_store = scratch.0.join("tampered-domain");
+        copy_dir_tree(&external_store, &tampered_store);
+        for entry in fs::read_dir(tampered_store.join("raptorq")).expect("read tampered rq dir") {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|e| e.to_str()) != Some("rq") {
+                continue;
+            }
+            let mut raw = fs::read(&p).expect("read bundle");
+            let split = raw.len() - 32;
+            let (decoded, meta_opt) =
+                fgit_raptorq::ProtectedMicrosegment::decode_wire_v2(&raw[..split])
+                    .expect("decode valid bundle");
+            let sym0_len = decoded.symbols()[0].symbol().len();
+            // Locate symbol 0 payload bytes inside the wire frame: right after
+            // header + namespace + scope + count + symbol[0] metadata (1+4+1+32+2).
+            let ns_len = usize::from(u16::from_be_bytes([raw[47], raw[48]]));
+            let sym0_payload_offset = 49 + ns_len + 8 + 32 + 32 + 4 + 2 + (1 + 4 + 1 + 32 + 2);
+            assert!(
+                sym0_payload_offset < split && sym0_len > 0 && meta_opt.is_some(),
+                "wire offsets in bounds"
+            );
+            raw[sym0_payload_offset] ^= 0x01;
+            let new_digest = sha256_digest(&raw[..split]);
+            raw[split..].copy_from_slice(&new_digest);
+            fs::write(&p, raw).expect("write tampered bundle");
+        }
+        let tampered_rep = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: true,
+                    repair_store: Some(tampered_store),
+                    key_file: Some(key_path.clone()),
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("tampered repair walk completes with refusal");
+        assert!(tampered_rep.health.repairs_refused >= 1);
+        assert_eq!(tampered_rep.objects_repaired, 0);
+        assert!(!blob_path.exists());
+
+        // Permitted twin: genuine secret-keyed bundle reconstructs cleanly!
+        let genuine_rep = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: true,
+                    repair_store: Some(external_store),
+                    key_file: Some(key_path),
+                    drop_source_symbols_for_drill: 2,
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("valid secret-keyed bundle must repair cleanly");
+        assert_eq!(genuine_rep.health.repairs_refused, 0);
+        assert_eq!(genuine_rep.objects_repaired, 1);
+        assert_eq!(genuine_rep.key_epochs_verified, vec![1]);
+        assert!(blob_path.exists());
+
+        node.shutdown().expect("shutdown");
+        let reopened = reopen_node(&config);
+        reopened.shutdown().expect("reopen shutdown");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn raptorq_key_lifecycle_rotation_verifies_historical_and_new_epochs_while_revoked_and_unknown_refuse()
+ {
+    let format = GitHashAlgorithm::Sha256;
+    let scratch = Scratch::new("raptorq-key-rotation");
+    let (node, _config) = open_node(&scratch.0, "node", format);
+
+    // Commit 1 -> protect under Epoch 1 (Active).
+    let git1 = scratch.0.join("git1");
+    init_bare_git_dir(&git1, format);
+    let blob_e1 = write_loose_object(
+        &git1,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        &vec![b'1'; 24 * 1024],
+    );
+    let tree1 = write_tree(
+        &git1,
+        format,
+        vec![("100644", "e1.bin".to_owned(), blob_e1)],
+    );
+    let commit1 = write_commit(&git1, format, tree1, &[], "epoch 1 commit", 800);
+    fs::write(git1.join("refs/heads/main"), format!("{commit1}\n")).expect("main");
+    seed_node(&node, &git1, b"rot-e1");
+
+    let external_store = scratch.0.join("external-rot");
+    let key_path = scratch.0.join("rot.key");
+    let mut ring = RaptorKeyRing::generate_random().expect("gen epoch 1");
+    ring.save_private_file(&key_path).expect("save epoch 1");
+
+    let prot1 = node
+        .runtime()
+        .block_on(node.protect_raptorq_microsegments_in(
+            &node.request_context(),
+            RaptorProtectOptions {
+                repair_store: Some(external_store.clone()),
+                require_distinct_failure_domain: true,
+                key_file: Some(key_path.clone()),
+                segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                ..RaptorProtectOptions::default()
+            },
+        ))
+        .expect("protect under epoch 1");
+    assert_eq!(prot1.key_epoch, 1);
+
+    // Rotate key to Epoch 2 (Epoch 1 -> Retired, Epoch 2 -> Active), then protect commit 2
+    // on a separate branch (`refs/heads/v2`) containing ONLY new objects so Epoch 1 bundles
+    // cover blob_e1 while Epoch 2 bundles cover blob_e2!
+    let epoch2 = ring.rotate_random().expect("rotate to epoch 2");
+    assert_eq!(epoch2.get(), 2);
+    ring.save_private_file(&key_path)
+        .expect("save rotated ring");
+
+    let git2 = scratch.0.join("git2");
+    init_bare_git_dir(&git2, format);
+    let blob_e2 = write_loose_object(
+        &git2,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        &vec![b'2'; 72 * 1024],
+    );
+    let tree2 = write_tree(
+        &git2,
+        format,
+        vec![("100644", "e2.bin".to_owned(), blob_e2)],
+    );
+    let commit2 = write_commit(&git2, format, tree2, &[], "epoch 2 commit", 810);
+    fs::write(git2.join("refs/heads/v2"), format!("{commit2}\n")).expect("v2");
+    seed_node(&node, &git2, b"rot-e2");
+
+    // Protect again under Epoch 2 into the same external store (note: Epoch 1 bundles
+    // stay on disk alongside newly written Epoch 2 manifests!).
+    let prot2 = node
+        .runtime()
+        .block_on(node.protect_raptorq_microsegments_in(
+            &node.request_context(),
+            RaptorProtectOptions {
+                repair_store: Some(external_store.clone()),
+                require_distinct_failure_domain: true,
+                key_file: Some(key_path.clone()),
+                segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                ..RaptorProtectOptions::default()
+            },
+        ))
+        .expect("protect under epoch 2");
+    assert_eq!(prot2.key_epoch, 2);
+
+    // Keep ONLY the Epoch-1 bundle for blob_e1 (remove any Epoch-2 bundle covering blob_e1
+    // so blob_e1 depends strictly on Retired Epoch 1, while blob_e2 depends on Active Epoch 2).
+    let epoch1_set: BTreeSet<_> = prot1.manifest_ids.iter().copied().collect();
+    for id in &prot2.manifest_ids {
+        if epoch1_set.contains(id) {
+            continue;
+        }
+        // Only remove Epoch-2 manifests that contain blob_e1 (keep blob_e2's Epoch-2 manifest).
+        let rq_file = external_store.join("raptorq").join(format!(
+            "{}.rq",
+            fgit_crypto::lowercase_hex(id.as_internal_object_id().digest().as_bytes())
+        ));
+        let manifest_file = external_store.join("manifests").join(format!(
+            "{}.manifest",
+            fgit_crypto::lowercase_hex(id.as_internal_object_id().digest().as_bytes())
+        ));
+        let manifest_bytes = fs::read(&manifest_file).expect("read mirrored manifest");
+        let manifest = fgit_object_fabric::fabric::SegmentManifest::decode(
+            &manifest_bytes,
+            &fgit_object_fabric::fabric::ManifestLimits::default(),
+        )
+        .expect("decode manifest");
+        if manifest
+            .entries()
+            .iter()
+            .any(|e| e.object_identity() == blob_e1)
+        {
+            fs::remove_file(&rq_file).expect("remove redundant e2 bundle for e1 blob");
+        }
+    }
+
+    // Delete BOTH blob_e1 (protected ONLY by Retired Epoch 1) AND blob_e2 (Active Epoch 2)!
+    let path_e1 = node.local_object_file_path(blob_e1);
+    let path_e2 = node.local_object_file_path(blob_e2);
+    fs::remove_file(&path_e1).expect("delete e1 blob");
+    fs::remove_file(&path_e2).expect("delete e2 blob");
+
+    let rep_both = node
+        .runtime()
+        .block_on(node.scrub_and_repair_in(
+            &node.request_context(),
+            NodeRepairOptions {
+                apply: true,
+                repair_store: Some(external_store.clone()),
+                key_file: Some(key_path.clone()),
+                ..NodeRepairOptions::default()
+            },
+        ))
+        .expect("both Retired epoch 1 and Active epoch 2 must repair cleanly");
+    assert_eq!(rep_both.health.repairs_refused, 0);
+    assert!(rep_both.objects_repaired >= 2);
+    assert!(rep_both.key_epochs_verified.contains(&1));
+    assert!(rep_both.key_epochs_verified.contains(&2));
+    assert!(path_e1.exists() && path_e2.exists());
+
+    // Now REVOKE Epoch 1! Delete both blobs again: Epoch 1 MUST refuse before decode,
+    // while Active Epoch 2 MUST still repair cleanly!
+    ring.revoke(fgit_crypto::KeyEpoch::FIRST)
+        .expect("revoke epoch 1");
+    ring.save_private_file(&key_path)
+        .expect("save revoked ring");
+    fs::remove_file(&path_e1).expect("delete e1 blob after revocation");
+    fs::remove_file(&path_e2).expect("delete e2 blob after revocation");
+
+    let rep_revoked = node
+        .runtime()
+        .block_on(node.scrub_and_repair_in(
+            &node.request_context(),
+            NodeRepairOptions {
+                apply: true,
+                repair_store: Some(external_store.clone()),
+                key_file: Some(key_path.clone()),
+                ..NodeRepairOptions::default()
+            },
+        ))
+        .expect("walk runs per-target lifecycle enforcement");
+    assert!(
+        rep_revoked.health.repairs_refused >= 1,
+        "revoked epoch 1 bundle must refuse"
+    );
+    assert!(
+        !path_e1.exists(),
+        "blob protected only by revoked epoch 1 must NOT be restored"
+    );
+    assert!(
+        path_e2.exists(),
+        "blob protected by active epoch 2 must STILL repair cleanly"
+    );
+
+    // Unknown / foreign key ring must refuse all suspect targets before decode!
+    let foreign_key_path = scratch.0.join("foreign.key");
+    let foreign_ring = RaptorKeyRing::generate_random().expect("foreign ring");
+    foreign_ring
+        .save_private_file(&foreign_key_path)
+        .expect("save foreign ring");
+    fs::remove_file(&path_e2).expect("delete e2 blob for foreign key test");
+    let rep_foreign = node
+        .runtime()
+        .block_on(node.scrub_and_repair_in(
+            &node.request_context(),
+            NodeRepairOptions {
+                apply: true,
+                repair_store: Some(external_store.clone()),
+                key_file: Some(foreign_key_path),
+                ..NodeRepairOptions::default()
+            },
+        ))
+        .expect("foreign key walk completes with refusals");
+    assert!(rep_foreign.health.repairs_refused >= 2);
+    assert_eq!(rep_foreign.objects_repaired, 0);
+    assert!(!path_e2.exists());
+
+    // Cryptographically erase Epoch 2 -> MaterialErased refuses repair too!
+    ring.erase(epoch2).expect("erase epoch 2");
+    ring.save_private_file(&key_path).expect("save erased ring");
+    let rep_erased = node
+        .runtime()
+        .block_on(node.scrub_and_repair_in(
+            &node.request_context(),
+            NodeRepairOptions {
+                apply: true,
+                repair_store: Some(external_store),
+                key_file: Some(key_path),
+                ..NodeRepairOptions::default()
+            },
+        ))
+        .expect("erased epoch walk completes with refusals");
+    assert!(rep_erased.health.repairs_refused >= 2);
+    assert_eq!(rep_erased.objects_repaired, 0);
+    assert!(!path_e2.exists());
+
+    node.shutdown().expect("shutdown");
+}
+
+#[cfg(unix)]
+#[test]
+fn raptorq_external_failure_domain_survives_full_primary_object_and_manifest_loss_sha1_and_sha256()
+{
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("raptorq-cross-domain");
+        let (node, config) = open_node(&scratch.0, "primary", format);
+        let git_dir = scratch.0.join("git");
+        init_bare_git_dir(&git_dir, format);
+
+        let mut entries = Vec::new();
+        // Mix of small (<8 KiB), medium (32 KiB, 64 KiB), and large (256 KiB, 1 MiB) blobs.
+        for i in 0..8_u32 {
+            let small = format!("small-file-{i}-content-line\n").repeat(8);
+            let oid = write_loose_object(
+                &git_dir,
+                format,
+                GitObjectKind::Blob,
+                "blob",
+                small.as_bytes(),
+            );
+            entries.push(("100644", format!("small_{i}.txt"), oid));
+        }
+        let med_32k: Vec<u8> = (0..(32 * 1024_usize))
+            .map(|i| ((i.wrapping_mul(17) + 3) & 0xff) as u8)
+            .collect();
+        let med_64k: Vec<u8> = (0..(64 * 1024_usize))
+            .map(|i| ((i.wrapping_mul(29) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let large_256k: Vec<u8> = (0..(256 * 1024_usize))
+            .map(|i| ((i.wrapping_mul(43) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let large_1m: Vec<u8> = (0..(1024 * 1024_usize))
+            .map(|i| ((i.wrapping_mul(71) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+
+        entries.push((
+            "100644",
+            "med_32k.bin".to_owned(),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &med_32k),
+        ));
+        entries.push((
+            "100644",
+            "med_64k.bin".to_owned(),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &med_64k),
+        ));
+        entries.push((
+            "100644",
+            "large_256k.bin".to_owned(),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &large_256k),
+        ));
+        entries.push((
+            "100644",
+            "large_1m.bin".to_owned(),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &large_1m),
+        ));
+        let tree = write_tree(&git_dir, format, entries);
+        let commit = write_commit(&git_dir, format, tree, &[], "cross-domain 1MiB", 900);
+        fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
+        seed_node(&node, &git_dir, b"cross-domain-seed");
+
+        // Refusal twins: require_distinct_failure_domain refuses default in-tree or nested store!
+        let err_missing = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(
+                &node.request_context(),
+                RaptorProtectOptions {
+                    require_distinct_failure_domain: true,
+                    segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                    ..RaptorProtectOptions::default()
+                },
+            ));
+        assert!(matches!(
+            err_missing,
+            Err(StorageMaintenanceRefusal::InvalidQuery(_))
+        ));
+
+        let nested_store = node.storage_root().join("nested-raptorq");
+        let err_nested = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(
+                &node.request_context(),
+                RaptorProtectOptions {
+                    repair_store: Some(nested_store.clone()),
+                    require_distinct_failure_domain: true,
+                    segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                    ..RaptorProtectOptions::default()
+                },
+            ));
+        assert!(matches!(
+            err_nested,
+            Err(StorageMaintenanceRefusal::InvalidQuery(_))
+        ));
+        assert!(
+            !nested_store.exists(),
+            "refused nested repair_store must not be created on disk"
+        );
+
+        // Permitted twin: external failure domain outside storage_root + private key file!
+        let external_store = scratch.0.join("secondary-failure-domain");
+        let key_path = scratch.0.join("domain-key.secret");
+        let ring = RaptorKeyRing::generate_random().expect("random key");
+        ring.save_private_file(&key_path).expect("save key");
+
+        let protected = node
+            .runtime()
+            .block_on(node.protect_raptorq_microsegments_in(
+                &node.request_context(),
+                RaptorProtectOptions {
+                    repair_store: Some(external_store.clone()),
+                    failure_domain_label: Some("az-secondary-vol2".to_owned()),
+                    require_distinct_failure_domain: true,
+                    key_file: Some(key_path.clone()),
+                    segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                    ..RaptorProtectOptions::default()
+                },
+            ))
+            .expect("multi-tier external domain protection must succeed");
+        assert!(protected.distinct_failure_domain_path);
+        assert_eq!(protected.failure_domain, "az-secondary-vol2");
+        assert_eq!(protected.objects_oversized_skipped, 0);
+        assert!(protected.tier1_medium_segments_created >= 1);
+        assert!(protected.tier2_large_segments_created >= 1);
+        assert!(
+            protected.coding_amplification_per_mille < 1_500,
+            "mixed 1 MiB corpus amplification must be < 1.5x, saw {}/1000",
+            protected.coding_amplification_per_mille
+        );
+        assert!(protected.coding_beats_triple_replica);
+
+        // Export baseline Git bundle before catastrophic primary fabric loss!
+        let (_, before_bundle) = node
+            .runtime()
+            .block_on(node.export_full_git_bundle_in(
+                &node.request_context(),
+                &RefVisibility::new(),
+                None,
+            ))
+            .expect("baseline full bundle");
+
+        // TOTAL PRIMARY FABRIC DESTRUCTION: wipe EVERY object AND manifest in primary storage_root!
+        let objects_deleted = remove_all_files_under(&node.storage_root().join("objects"));
+        let manifests_deleted = remove_all_files_under(&node.storage_root().join("manifests"));
+        assert!(objects_deleted >= 14, "expected >=14 objects deleted");
+        assert!(manifests_deleted >= 2, "expected >=2 manifests deleted");
+
+        // Stale-authority head pin must refuse BEFORE touching disk!
+        let fake_head = fgit_types::RepositoryAuthorityHeadId::from_digest(
+            fgit_types::DigestAlgorithmId::try_new(2).unwrap(),
+            fgit_types::CANONICAL_CODEC_VERSION,
+            fgit_types::DigestBytes::try_new(&[0xEE; 32]).unwrap(),
+        );
+        let stale_err = node.runtime().block_on(node.scrub_and_repair_in(
+            &node.request_context(),
+            NodeRepairOptions {
+                apply: true,
+                expected_head: Some(fake_head),
+                repair_store: Some(external_store.clone()),
+                key_file: Some(key_path.clone()),
+                ..NodeRepairOptions::default()
+            },
+        ));
+        assert!(matches!(
+            stale_err,
+            Err(StorageMaintenanceRefusal::StaleAuthorityBasis { .. })
+        ));
+
+        // Reconstruct EVERYTHING (including 64 KiB, 256 KiB, and 1 MiB blobs + manifests)
+        // from the external failure-domain custody with 2 source symbols dropped per block!
+        let repaired = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: true,
+                    expected_head: Some(protected.authority_head),
+                    repair_store: Some(external_store.clone()),
+                    failure_domain_label: Some("az-secondary-vol2".to_owned()),
+                    require_distinct_failure_domain: true,
+                    key_file: Some(key_path.clone()),
+                    drop_source_symbols_for_drill: 2,
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("full primary fabric loss must reconstruct cleanly from secondary domain");
+        assert_eq!(repaired.health.repairs_refused, 0);
+        assert_eq!(repaired.objects_repaired, protected.objects_protected);
+        assert!(repaired.inventory_complete);
+
+        // Verify post-repair dry-run scrub reports 0 suspect targets and 100% bundle parity!
+        let post_scrub = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: false,
+                    repair_store: Some(external_store),
+                    key_file: Some(key_path),
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("post-repair dry-run scrub");
+        assert_eq!(post_scrub.health.suspect_targets, 0);
+
+        node.shutdown().expect("shutdown");
+        let reopened = reopen_node(&config);
+        let (_, after_bundle) = reopened
+            .runtime()
+            .block_on(reopened.export_full_git_bundle_in(
+                &reopened.request_context(),
+                &RefVisibility::new(),
+                None,
+            ))
+            .expect("post-recovery full bundle");
+        assert_eq!(
+            after_bundle.bytes(),
+            before_bundle.bytes(),
+            "post-recovery bundle must match pre-destruction bundle byte-for-byte ({format:?})"
+        );
+        reopened.shutdown().expect("reopened shutdown");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn raptorq_multi_tier_mixed_corpus_achieves_under_1500_per_mille_and_deterministic_4097_pagination()
+{
+    let format = GitHashAlgorithm::Sha1;
+    let scratch = Scratch::new("raptorq-mixed-corpus");
+    let (node, _config) = open_node(&scratch.0, "corpus", format);
+    let git_dir = scratch.0.join("git");
+    init_bare_git_dir(&git_dir, format);
+
+    let mut entries = Vec::new();
+    // 40 small blobs (200 B .. 2 KiB)
+    for i in 0..40_u32 {
+        let len = 200 + (i as usize) * 45;
+        let body: Vec<u8> = (0..len)
+            .map(|b| ((b.wrapping_mul(13) + i as usize) & 0xff) as u8)
+            .collect();
+        entries.push((
+            "100644",
+            format!("src/small_{i:02}.rs"),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &body),
+        ));
+    }
+    // 8 medium blobs (16 KiB .. 64 KiB)
+    for i in 0..8_u32 {
+        let len = (16 + (i as usize) * 6) * 1024;
+        let body: Vec<u8> = (0..len)
+            .map(|b| ((b.wrapping_mul(23) ^ (i as usize * 7)) & 0xff) as u8)
+            .collect();
+        entries.push((
+            "100644",
+            format!("assets/med_{i}.bin"),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &body),
+        ));
+    }
+    // 2 large blobs (512 KiB and 2 MiB)
+    for (idx, len) in [(0_u8, 512 * 1024_usize), (1_u8, 2 * 1024 * 1024_usize)] {
+        let body: Vec<u8> = (0..len)
+            .map(|b| ((b.wrapping_mul(37) ^ (b >> 9) ^ idx as usize) & 0xff) as u8)
+            .collect();
+        entries.push((
+            "100644",
+            format!("blobs/large_{idx}.bin"),
+            write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &body),
+        ));
+    }
+    let tree = write_tree(&git_dir, format, entries);
+    let commit = write_commit(&git_dir, format, tree, &[], "mixed 100B-2MiB corpus", 950);
+    fs::write(git_dir.join("refs/heads/main"), format!("{commit}\n")).expect("main");
+    seed_node(&node, &git_dir, b"mixed-corpus-seed");
+
+    let external_store = scratch.0.join("mixed-domain");
+    let key_path = scratch.0.join("mixed.key");
+    let ring = RaptorKeyRing::generate_random().expect("gen key");
+    ring.save_private_file(&key_path).expect("save key");
+
+    let t0 = Instant::now();
+    let prot = node
+        .runtime()
+        .block_on(node.protect_raptorq_microsegments_in(
+            &node.request_context(),
+            RaptorProtectOptions {
+                repair_store: Some(external_store.clone()),
+                require_distinct_failure_domain: true,
+                key_file: Some(key_path.clone()),
+                segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                ..RaptorProtectOptions::default()
+            },
+        ))
+        .expect("mixed corpus multi-tier protect");
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    let persisted_amp_per_mille = prot.persisted_bundle_bytes * 1_000 / prot.raw_object_bytes;
+    println!(
+        "\nRAPTORQ_HARDENING_AMP_BENCH: raw_bytes={} segment_bytes={} symbol_bytes={} persisted_bytes={} triple_replica_bytes={} symbol_amp_per_mille={} persisted_amp_per_mille={} tier0={} tier1={} tier2={} oversized_skipped={} elapsed_ms={}",
+        prot.raw_object_bytes,
+        prot.microsegment_bytes,
+        prot.raptorq_symbol_bytes,
+        prot.persisted_bundle_bytes,
+        prot.triple_replica_bytes,
+        prot.coding_amplification_per_mille,
+        persisted_amp_per_mille,
+        prot.tier0_microsegments_created,
+        prot.tier1_medium_segments_created,
+        prot.tier2_large_segments_created,
+        prot.objects_oversized_skipped,
+        elapsed_ms,
+    );
+    assert_eq!(prot.objects_oversized_skipped, 0);
+    assert!(prot.tier1_medium_segments_created >= 1);
+    assert!(prot.tier2_large_segments_created >= 1);
+    assert!(
+        prot.coding_amplification_per_mille < 1_500,
+        "multi-tier mixed corpus symbol amplification must be < 1.5x, saw {}/1000",
+        prot.coding_amplification_per_mille
+    );
+    assert!(
+        persisted_amp_per_mille < 1_500,
+        "multi-tier mixed corpus persisted amplification must be < 1.5x, saw {persisted_amp_per_mille}/1000"
+    );
+    assert!(prot.coding_beats_triple_replica);
+
+    // Now verify deterministic cursor-paginated walk across >4,096 (4,097) sorted
+    // manifests in an external failure-domain store (zero dropped targets!).
+    let (node_pag, _cfg_pag) = open_node(&scratch.0, "pag4097", GitHashAlgorithm::Sha256);
+    let git_pag = scratch.0.join("git-pag");
+    init_bare_git_dir(&git_pag, GitHashAlgorithm::Sha256);
+    let p_blob = write_loose_object(
+        &git_pag,
+        GitHashAlgorithm::Sha256,
+        GitObjectKind::Blob,
+        "blob",
+        b"deterministic-4097-pagination-payload\n",
+    );
+    let p_tree = write_tree(
+        &git_pag,
+        GitHashAlgorithm::Sha256,
+        vec![("100644", "p.txt".to_owned(), p_blob)],
+    );
+    let p_commit = write_commit(
+        &git_pag,
+        GitHashAlgorithm::Sha256,
+        p_tree,
+        &[],
+        "pag seed",
+        960,
+    );
+    fs::write(git_pag.join("refs/heads/main"), format!("{p_commit}\n")).expect("main");
+    seed_node(&node_pag, &git_pag, b"pag-seed");
+
+    let pag_store = scratch.0.join("pag-external-store");
+    let pag_key = scratch.0.join("pag.key");
+    ring.save_private_file(&pag_key).expect("save pag key");
+    let pag_prot = node_pag
+        .runtime()
+        .block_on(node_pag.protect_raptorq_microsegments_in(
+            &node_pag.request_context(),
+            RaptorProtectOptions {
+                repair_store: Some(pag_store.clone()),
+                require_distinct_failure_domain: true,
+                key_file: Some(pag_key.clone()),
+                segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                ..RaptorProtectOptions::default()
+            },
+        ))
+        .expect("protect pagination seed");
+    assert_eq!(pag_prot.manifest_ids.len(), 1);
+    let seed_id = pag_prot.manifest_ids[0];
+    let seed_hex = fgit_crypto::lowercase_hex(seed_id.as_internal_object_id().digest().as_bytes());
+    let seed_manifest_bytes = fs::read(
+        pag_store
+            .join("manifests")
+            .join(format!("{seed_hex}.manifest")),
+    )
+    .expect("seed mirrored manifest");
+    let seed_manifest = fgit_object_fabric::fabric::SegmentManifest::decode(
+        &seed_manifest_bytes,
+        &fgit_object_fabric::fabric::ManifestLimits::default(),
+    )
+    .expect("decode seed manifest");
+    let seed_wire =
+        fs::read(pag_store.join("raptorq").join(format!("{seed_hex}.rq"))).expect("seed rq bundle");
+
+    // Populate 4,096 additional distinct manifests in both primary fabric and
+    // external mirror + external .rq custody so every probe returns Verified
+    // while proving full >4,096 deterministic cursor pagination.
+    let primary_manifests_dir = node_pag.storage_root().join("manifests");
+    fs::create_dir_all(&primary_manifests_dir).expect("primary manifests dir");
+    const TOTAL_MANIFESTS: usize = 4097;
+    for ordinal in 1..TOTAL_MANIFESTS {
+        let placement = fgit_object_fabric::fabric::PlacementReceipt::new(
+            fgit_object_fabric::fabric::PlacementBackend::ExternalFailureDomain,
+            fgit_resource::OpaqueHandle::new(format!("ext-pag-{ordinal}").as_bytes()).unwrap(),
+            fgit_resource::OpaqueHandle::new(b"external-pag-domain").unwrap(),
+            fgit_resource::OpaqueHandle::new(b"fgit-raptorq-epoch-1").unwrap(),
+        );
+        let manifest = fgit_object_fabric::fabric::SegmentManifest::new(
+            seed_manifest.namespace().to_vec(),
+            seed_manifest.segment_digest(),
+            seed_manifest.entries().to_vec(),
+            vec![placement],
+            &fgit_object_fabric::fabric::ManifestLimits::default(),
+        )
+        .expect("build distinct manifest");
+        let mid = manifest.identity().expect("manifest identity");
+        let hex = fgit_crypto::lowercase_hex(mid.as_internal_object_id().digest().as_bytes());
+        let encoded = manifest.encode().expect("encode manifest");
+        fs::write(
+            primary_manifests_dir.join(format!("{hex}.manifest")),
+            &encoded,
+        )
+        .expect("write primary manifest");
+        fs::write(
+            pag_store.join("manifests").join(format!("{hex}.manifest")),
+            &encoded,
+        )
+        .expect("write mirrored manifest");
+        fs::write(
+            pag_store.join("raptorq").join(format!("{hex}.rq")),
+            &seed_wire,
+        )
+        .expect("write external rq bundle");
+    }
+
+    // Walk all 4,097 targets across bounded cursor pages (max_pages=2, max_targets=512 -> 1024/call)
+    // and assert deterministic total coverage with zero dropped targets!
+    let mut cursor = None;
+    let mut total_checked = 0_usize;
+    let mut windows = 0_usize;
+    loop {
+        let rep = node_pag
+            .runtime()
+            .block_on(node_pag.scrub_and_repair_in(
+                &node_pag.request_context(),
+                NodeRepairOptions {
+                    apply: false,
+                    repair_store: Some(pag_store.clone()),
+                    key_file: Some(pag_key.clone()),
+                    max_targets: 512,
+                    max_pages: Some(2),
+                    cursor,
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("paginated cursor window over 4097 external targets");
+        assert_eq!(rep.targets_loaded, TOTAL_MANIFESTS);
+        assert_eq!(rep.skipped_before_cursor, total_checked);
+        total_checked += rep.health.checked_targets as usize;
+        windows += 1;
+        if rep.inventory_complete {
+            assert_eq!(rep.remaining_targets, 0);
+            assert!(rep.next_cursor.is_none());
+            break;
+        }
+        cursor = rep.next_cursor;
+        assert!(cursor.is_some());
+    }
+    assert_eq!(total_checked, TOTAL_MANIFESTS);
+    assert!(
+        windows >= 4,
+        "expected >=4 bounded cursor windows, got {windows}"
+    );
+
+    node.shutdown().expect("shutdown mixed corpus node");
+    node_pag.shutdown().expect("shutdown pagination node");
 }

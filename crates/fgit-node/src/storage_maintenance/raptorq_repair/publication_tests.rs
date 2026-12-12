@@ -109,13 +109,22 @@ fn candidate(node: &OneNode) -> (VerifiedMicrosegment, SegmentManifest) {
     .unwrap();
     let (manifest_id, name) = &directory.entries()[0];
     let manifest = node.fabric.read_manifest(*manifest_id).unwrap();
-    let protected =
+    let (protected, key_meta) =
         unwrap_protected_bundle(&directory.read_bundle(name, &mut || true).unwrap()).unwrap();
+    let ring = RaptorKeyRing::load_or_init_node_managed(&node.maintenance_root(), false).unwrap();
+    let security = ring
+        .verifying_context(
+            node.tenant_id,
+            node.repository_id,
+            node.repository_incarnation_id,
+            key_meta.expect("FGRQSG02 key metadata present"),
+        )
+        .unwrap();
     let candidate = fgit_raptorq::reconstruct_microsegment(
         protected.scope(),
         protected.symbols(),
         &microsegment_limits(node),
-        &raptorq_security_context(node),
+        &security,
     )
     .unwrap();
     (candidate, manifest)
@@ -131,6 +140,7 @@ fn repair_source<'a>(
         node,
         request,
         inventory: None,
+        manifest_mirror_root: None,
         selected: Vec::new(),
         drop_source_symbols_for_drill: 0,
         page_error: RefCell::new(None),

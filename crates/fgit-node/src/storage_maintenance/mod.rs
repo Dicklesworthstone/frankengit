@@ -19,12 +19,11 @@ pub mod raptorq_repair;
 
 use std::path::{Path, PathBuf};
 
-use asupersync::security::{AuthKey, SecurityContext};
 use fgit_compaction::{CompactionPublicationRefusal, CompactionRefusal};
 use fgit_crypto::sha256_digest;
 use fgit_object_fabric::fabric::StoreRefusal;
 use fgit_object_fabric::{FabricError, ObjectKind, SegmentLimits};
-use fgit_raptorq::{MicrosegmentRaptorProfile, RaptorRefusal};
+use fgit_raptorq::{MAX_SEGMENT_SOURCE_BYTES, RaptorRefusal, RaptorSegmentTier};
 use fgit_repair::ScrubRefusal;
 use fgit_repair::gc::GcRefusal;
 use fgit_types::hash::{Digest, DigestAlgorithmId, DigestBytes};
@@ -42,7 +41,8 @@ pub use derived_index_store::{
 pub use gc::{NodeGcOptions, NodeGcReport};
 pub use raptorq_repair::{
     MAX_NODE_REPAIR_CURSOR_BYTES, MAX_NODE_REPAIR_PAGES, NodeRepairCursor, NodeRepairCursorRefusal,
-    NodeRepairOptions, NodeRepairReport, RaptorProtectOptions, RaptorProtectReport,
+    NodeRepairOptions, NodeRepairReport, RaptorKeyRing, RaptorProtectOptions, RaptorProtectReport,
+    RaptorSegmentProfileMode,
 };
 
 /// Typed refusal across GC, RaptorQ protection, scrub/repair, and compaction.
@@ -61,6 +61,7 @@ pub enum StorageMaintenanceRefusal {
     StagingGc(fgit_object_fabric::local::StagingSweepRefusal),
     Scrub(ScrubRefusal),
     Raptor(RaptorRefusal),
+    KeyLifecycle(fgit_crypto::KeyLifecycleError),
     Compaction(CompactionRefusal),
     CompactionPublication(CompactionPublicationRefusal),
     JointBudget(fgit_resource::JointBudgetRefusal),
@@ -88,6 +89,7 @@ impl std::fmt::Display for StorageMaintenanceRefusal {
             Self::StagingGc(err) => write!(f, "staging reclamation refusal: {err:?}"),
             Self::Scrub(err) => write!(f, "scrub refusal: {err}"),
             Self::Raptor(err) => write!(f, "RaptorQ refusal: {err}"),
+            Self::KeyLifecycle(err) => write!(f, "RaptorQ key lifecycle refusal: {err}"),
             Self::Compaction(err) => write!(f, "compaction refusal: {err}"),
             Self::CompactionPublication(err) => {
                 write!(f, "compaction publication refusal: {err}")
@@ -131,6 +133,12 @@ impl From<ScrubRefusal> for StorageMaintenanceRefusal {
 impl From<RaptorRefusal> for StorageMaintenanceRefusal {
     fn from(value: RaptorRefusal) -> Self {
         Self::Raptor(value)
+    }
+}
+
+impl From<fgit_crypto::KeyLifecycleError> for StorageMaintenanceRefusal {
+    fn from(value: fgit_crypto::KeyLifecycleError) -> Self {
+        Self::KeyLifecycle(value)
     }
 }
 
@@ -211,21 +219,22 @@ impl OneNode {
     }
 }
 
-pub(crate) fn raptorq_security_context(node: &OneNode) -> SecurityContext {
-    let mut preimage = Vec::new();
-    preimage.extend_from_slice(b"fgit.raptorq.microsegment_v1.auth.v1\0");
-    preimage.extend_from_slice(node.tenant_id.as_bytes());
-    preimage.extend_from_slice(node.repository_id.as_bytes());
-    preimage.extend_from_slice(node.repository_incarnation_id.as_bytes());
-    let key_bytes = sha256_digest(&preimage);
-    let key = AuthKey::from_bytes(key_bytes).expect("32-byte SHA-256 key is valid");
-    SecurityContext::new(key)
+pub(crate) fn microsegment_limits(node: &OneNode) -> SegmentLimits {
+    segment_limits_for_tier(node, RaptorSegmentTier::MicrosegmentV1)
 }
 
-pub(crate) fn microsegment_limits(node: &OneNode) -> SegmentLimits {
+pub(crate) fn segment_limits_for_tier(node: &OneNode, tier: RaptorSegmentTier) -> SegmentLimits {
     let mut limits = node.segment_limits.clone();
-    limits.max_segment_bytes = MicrosegmentRaptorProfile::MAX_SOURCE_BYTES;
-    limits.max_record_bytes = MicrosegmentRaptorProfile::MAX_SOURCE_BYTES;
+    let max_bytes = tier.max_source_bytes();
+    limits.max_segment_bytes = max_bytes;
+    limits.max_record_bytes = max_bytes;
+    limits
+}
+
+pub(crate) fn repair_segment_limits(node: &OneNode) -> SegmentLimits {
+    let mut limits = node.segment_limits.clone();
+    limits.max_segment_bytes = MAX_SEGMENT_SOURCE_BYTES;
+    limits.max_record_bytes = MAX_SEGMENT_SOURCE_BYTES;
     limits
 }
 
