@@ -24,7 +24,7 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 const STOP_POLL: Duration = Duration::from_millis(10);
@@ -438,15 +438,40 @@ impl WorkflowWatchConfig {
 /// Irreversible cooperative stop. The executable owns signals and stop files;
 /// this library only observes its listener or embedding owner's explicit token.
 #[derive(Clone, Debug, Default)]
-pub struct WorkflowWatchControl(Arc<AtomicBool>);
+pub struct WorkflowWatchControl(Arc<AtomicU8>);
 
 impl WorkflowWatchControl {
+    const DRAIN: u8 = 1;
+    const STOP: u8 = 2;
+
+    /// End polling and let the current trusted step return under its original
+    /// limits. Cancel its job at the step boundary before admitting another
+    /// step. This does not establish closure or extend any deadline.
+    pub fn request_drain(&self) {
+        self.0.fetch_max(Self::DRAIN, Ordering::Release);
+    }
+
+    /// Interrupt even an active step. Escalation is irreversible and can
+    /// require operator reconciliation if descendant closure is unproved.
     pub fn request_stop(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.store(Self::STOP, Ordering::Release);
     }
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn interrupt_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::STOP
+    }
+}
+
+impl OneNode {
+    /// Control trusted workflow steps on this open node. Stop submitting new
+    /// polls when requesting shutdown. Reopening creates a fresh control.
+    #[must_use]
+    pub fn workflow_watch_control(&self) -> WorkflowWatchControl {
+        self.workflow_control.clone()
     }
 }
 
@@ -632,6 +657,7 @@ pub fn run_service_with_ready(
         .map_err(|error| WorkflowWatchError::Configuration(error.to_string()))?;
     let mut node = OneNode::open_existing(node_config.with_object_format(config.format))
         .map_err(|error| WorkflowWatchError::Open(error.to_string()))?;
+    node.workflow_control = control.clone();
     let mut custody = None;
     let mut receipt = WorkflowWatchReceipt {
         source_policy: config.check_source_policy(),
@@ -738,7 +764,9 @@ fn controlled_operation<T>(
     let (result, cleanup) = parent
         .run_until_stopped(
             node.runtime(),
-            move || stopping.is_stopped(),
+            // Draining stops selection immediately. Only an immediate stop
+            // interrupts a step while the runner still owns live processes.
+            move || stopping.interrupt_requested(),
             |request| {
                 let result = work(request);
                 // Idle source/custody observation and completed publication

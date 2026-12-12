@@ -10346,6 +10346,10 @@ pub struct OneNode {
     /// it re-authenticates the repository through this same configuration and
     /// closes its own node before the parent service reports it drained.
     service_config: NodeConfig,
+    /// Local to this open owner. Cloning the configuration for a new node
+    /// must never carry a previous owner's workflow shutdown request.
+    #[cfg(target_os = "linux")]
+    workflow_control: workflow_watch::WorkflowWatchControl,
     /// Abuse-skeleton state (plan 36.6) for push intake.
     pub(crate) push_quota: PushQuota,
     /// Shared joint foreground/repair/checkpoint/outbox budget controller
@@ -10846,6 +10850,8 @@ impl OneNode {
             git_daemon_receive_principal: config.git_daemon_receive_principal,
             serving_cell: config.serving_cell,
             service_config,
+            #[cfg(target_os = "linux")]
+            workflow_control: workflow_watch::WorkflowWatchControl::default(),
             push_quota: PushQuota::default(),
             joint_budget,
         })

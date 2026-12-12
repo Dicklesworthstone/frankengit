@@ -4,39 +4,51 @@ use std::time::Instant;
 
 fn cancellable_fixture(format: GitHashAlgorithm, mode: Mode) -> Fixture {
     fixture_with_command(format, mode, |root| {
+        // The operator requests a drain while the first process is alive,
+        // then lets it finish normally. A second step must never slip through.
         format!(
-            "printf x >> '{}'; if test ! -f '{}'; then printf ready > '{}'; sleep 30 & wait; fi",
+            "printf x >> '{}'; printf ready > '{}'; while test ! -f '{}'; do sleep 0.01; done; printf done > '{}'\n      - run: printf later > '{}'",
             root.join("executed").display(),
-            root.join("release").display(),
             root.join("ready-to-cancel").display(),
+            root.join("release").display(),
+            root.join("finished").display(),
+            root.join("next-step").display(),
         )
     })
 }
 
+fn drain_active(control: &WorkflowWatchControl, root: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read(root.join("ready-to-cancel")).is_ok_and(|bytes| bytes == b"ready") {
+        if Instant::now() >= deadline {
+            control.request_stop();
+            panic!("a real workflow process must start before the drain");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    control.request_drain();
+    assert!(control.is_stopped());
+    fs::write(root.join("release"), b"continue").unwrap();
+}
+
+fn assert_drained(f: &Fixture) {
+    assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
+    assert_eq!(fs::read(f.root.join("finished")).unwrap(), b"done");
+    assert!(!f.root.join("next-step").exists());
+}
+
 fn cancel_active(f: &Fixture, mode: Mode) -> Retained {
     let request = f.node().command_request_context(None);
-    let ready = f.root.join("ready-to-cancel");
+    let control = f.node().workflow_watch_control();
+    let root = &f.root;
     let (json, retained) = std::thread::scope(|scope| {
-        let observer = scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut started = false;
-            while Instant::now() < deadline {
-                if fs::read(&ready).is_ok_and(|bytes| bytes == b"ready") {
-                    started = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            request.cancel();
-            assert!(
-                started,
-                "a real workflow process must start before the stop"
-            );
-        });
+        let observer = scope.spawn(|| drain_active(&control, root));
         let result = poll_with_request(f, mode, &request);
         observer.join().unwrap();
         result.unwrap()
     });
+    assert!(!request.is_live());
+    assert_drained(f);
     assert!(json.contains("\"execution_settled\":true"), "{json}");
     assert!(json.contains("\"request_interrupted\":true"), "{json}");
     assert!(json.contains("\"workspaces_closed\":true"), "{json}");
@@ -50,6 +62,52 @@ fn cancel_active(f: &Fixture, mode: Mode) -> Retained {
     assert!(retained.manifest.contains("\"conclusion\":\"cancelled\""));
     assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
     retained
+}
+
+#[test]
+fn cancelling_a_live_process_does_not_certify_a_clean_stop() {
+    let f = fixture_with_command(GitHashAlgorithm::Sha1, Mode::Ref, |root| {
+        format!(
+            "printf x >> '{}'; printf ready > '{}'; sleep 30 & wait",
+            root.join("executed").display(),
+            root.join("ready-to-cancel").display(),
+        )
+    });
+    let request = f.node().command_request_context(None);
+    let ready = f.root.join("ready-to-cancel");
+    let observed = std::thread::scope(|scope| {
+        let observer = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if fs::read(&ready).is_ok_and(|bytes| bytes == b"ready") {
+                    request.cancel();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            request.cancel();
+            panic!("the real process did not start");
+        });
+        let node = f.node();
+        let result = node.runtime().block_on(node.poll_trusted_ref_workflows_in(
+            &request,
+            &source_ref(),
+            b"ci",
+            &f.parent(),
+            &[b"ci".to_vec()],
+            Default::default(),
+            None,
+        ));
+        observer.join().unwrap();
+        result.unwrap()
+    });
+    assert!(!observed.execution_settled());
+    assert!(observed.requires_reconciliation());
+    let event = observed.dispatch().unwrap().run_directory.parent().unwrap();
+    assert!(!event.join("settled").exists());
+    assert!(!event.join("check-sources").exists());
+    assert!(observed.to_json().contains("\"workspaces_closed\":false"));
+    assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
 }
 
 #[test]
@@ -251,6 +309,7 @@ fn the_same_ref_watch_can_execute_a_later_event_after_a_clean_stop() {
                 .any(|line| line.contains("\"conclusion\":\"success\""))
         );
         assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"xx");
+        assert_eq!(fs::read(f.root.join("next-step")).unwrap(), b"later");
     }
 }
 
@@ -269,21 +328,9 @@ fn service_stop_retains_cancelled_publication_without_an_execution_reconciliatio
         .unwrap()
         .with_publisher(OWNER);
         let control = WorkflowWatchControl::default();
-        let ready = f.root.join("ready-to-cancel");
+        let root = &f.root;
         let receipt = std::thread::scope(|scope| {
-            let observer = scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let mut started = false;
-                while Instant::now() < deadline {
-                    if fs::read(&ready).is_ok_and(|bytes| bytes == b"ready") {
-                        started = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                control.request_stop();
-                assert!(started, "the owned service must start its real workflow");
-            });
+            let observer = scope.spawn(|| drain_active(&control, root));
             let result =
                 run_service_with_ready(f.config.clone(), watch.clone(), control.clone(), || Ok(()));
             observer.join().unwrap();
@@ -295,7 +342,7 @@ fn service_stop_retains_cancelled_publication_without_an_execution_reconciliatio
         assert!(!receipt.requires_reconciliation, "{receipt:?}");
         assert!(receipt.publication_pending);
         assert_eq!(receipt.checks_committed, 0);
-        assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
+        assert_drained(&f);
         let control = WorkflowWatchControl::default();
         let restarted = run_service_with_ready(f.config.clone(), watch, control.clone(), || {
             control.request_stop();
