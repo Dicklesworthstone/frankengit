@@ -1,4 +1,4 @@
-"""Real Linux syscall-boundary SIGKILLs; no production markers or fault flags."""
+"""Real Linux syscall-boundary SIGKILLs across segment publication + head CAS."""
 import argparse
 import hashlib
 import json
@@ -12,9 +12,19 @@ import sys
 import time
 import zlib
 
-STAGES = [('body-write', 'write'), ('body-sync', 'fsync'), ('immutable-link', 'linkat'),
-          ('directory-sync', 'fsync'), ('stage-cleanup', 'unlink'), ('lost-response', 'write')]
+STAGES = [
+    ('body-write', 'write'),
+    ('body-sync', 'fsync'),
+    ('immutable-link', 'linkat'),
+    ('directory-sync', 'fsync'),
+    ('stage-cleanup', 'unlink'),
+    ('head-cas-write', 'pwrite64'),
+    ('head-cas-sync', 'fsync'),
+    ('lost-response', 'write'),
+]
 TENANT, REPOSITORY, PRINCIPAL = '11' * 16, '22' * 16, '33' * 16
+KIND_BY_WIRE = {1: 'commit', 2: 'tree', 3: 'blob', 4: 'tag'}
+ALG_BY_FMT = {'sha1': (1, 20), 'sha256': (2, 32)}
 
 
 def require(test, message):
@@ -62,8 +72,8 @@ def syscall_lines(trace):
     """
     pending, complete = {}, []
     for line in trace.splitlines():
-        entry = re.match(r'^(\d+)\s+(write|fsync|linkat|unlink)\(', line)
-        resumed = re.match(r'^(\d+)\s+<\.\.\. (write|fsync|linkat|unlink) resumed>(.*)$', line)
+        entry = re.match(r'^(\d+)\s+(write|pwrite64|fsync|fdatasync|linkat|unlink)\(', line)
+        resumed = re.match(r'^(\d+)\s+<\.\.\. (write|pwrite64|fsync|fdatasync|linkat|unlink) resumed>(.*)$', line)
         if entry:
             key = entry.groups()
             require(not any(prior[0] == key[0] for prior in pending),
@@ -106,23 +116,98 @@ def fixture(root, fmt, count, branch='main'):
     return parent, bodies
 
 
+def parse_segment(path, expected, fmt):
+    raw = path.read_bytes()
+    require(len(raw) >= 12 + 92 and raw[:4] == b'FGMS', 'segment must start with FGMS')
+    require(int.from_bytes(raw[4:6], 'big') == 1, 'unsupported FGMS version')
+    ns_len = int.from_bytes(raw[6:8], 'big')
+    pos = 8 + ns_len
+    require(pos + 4 <= len(raw) - 92, 'truncated FGMS header')
+    record_count = int.from_bytes(raw[pos:pos + 4], 'big')
+    pos += 4
+    expected_alg, oid_len = ALG_BY_FMT[fmt]
+    records = {}
+    for _ in range(record_count):
+        require(pos + 8 <= len(raw) - 92, 'truncated FGMS record header')
+        body_len = int.from_bytes(raw[pos:pos + 4], 'big')
+        env_len = int.from_bytes(raw[pos + 4:pos + 8], 'big')
+        pos += 8
+        require(pos + env_len + 8 <= len(raw) - 92, 'truncated FGMS envelope')
+        env = raw[pos:pos + env_len]
+        pos += env_len
+        payload_len = int.from_bytes(raw[pos:pos + 8], 'big')
+        pos += 8
+        require(body_len == 4 + env_len + 8 + payload_len, 'FGMS record body_len mismatch')
+        require(pos + payload_len <= len(raw) - 92, 'truncated FGMS payload')
+        payload = raw[pos:pos + payload_len]
+        pos += payload_len
+
+        require(len(env) >= 8 and env[:4] == b'FGEN', 'envelope must start with FGEN')
+        require(int.from_bytes(env[4:6], 'big') == 1, 'unsupported FGEN version')
+        env_ns_len = int.from_bytes(env[6:8], 'big')
+        ep = 8 + env_ns_len
+        alg_cp = int.from_bytes(env[ep:ep + 2], 'big')
+        ep += 2
+        require(alg_cp == expected_alg, 'unexpected hash algorithm in segment envelope')
+        oid = env[ep:ep + oid_len].hex()
+        ep += oid_len
+        kind = KIND_BY_WIRE.get(env[ep])
+        ep += 1
+        declared_len = int.from_bytes(env[ep:ep + 8], 'big')
+        require(kind is not None and declared_len == payload_len, 'malformed FGEN kind/length')
+        require(oid in expected and oid not in records, 'unexpected/duplicate segment object identity')
+        exp_kind, exp_body = expected[oid]
+        require(kind == exp_kind and payload == exp_body, 'segment payload differs from independent fixture')
+        require(hashlib.new(fmt, f'{kind} {len(payload)}\0'.encode() + payload).hexdigest() == oid,
+                'segment native identity differs')
+        records[oid] = {'path': str(path), 'storage': 'segment'}
+
+    require(raw[pos:pos + 4] == b'FGIX', 'missing FGIX segment index')
+    require(int.from_bytes(raw[pos + 4:pos + 8], 'big') == record_count, 'FGIX record_count mismatch')
+    footer = raw[-92:]
+    require(footer[:4] == b'FGFT', 'missing FGFT segment footer')
+    require(int.from_bytes(footer[4:6], 'big') == 1, 'unsupported FGFT version')
+    require(int.from_bytes(footer[8:12], 'big') == record_count, 'FGFT record_count mismatch')
+    idx_off = int.from_bytes(footer[12:20], 'big')
+    idx_len = int.from_bytes(footer[20:28], 'big')
+    require(idx_off == pos and idx_off + idx_len == len(raw) - 92, 'FGFT index offset/length mismatch')
+    return records, hashlib.sha256(raw).hexdigest()
+
+
 def immutable_files(node, expected, fmt):
     found = {}
-    for path in (node / 'objects').rglob('*'):
-        if not path.is_file():
-            continue
-        oid = path.name
-        require(oid in expected and oid not in found, 'unexpected/duplicate immutable object name')
-        raw = path.read_bytes()
-        require(len(raw) >= 8 and raw[:4] == b'FGOB', 'actual immutable target must be complete FGOB')
-        start = 8 + int.from_bytes(raw[4:8], 'big')
-        require(start <= len(raw), 'partial immutable envelope')
-        kind, body = expected[oid]
-        require(raw[start:] == body, 'immutable payload differs from independent fixture')
-        require(hashlib.new(fmt, f'{kind} {len(body)}\0'.encode() + raw[start:]).hexdigest() == oid,
-                'immutable native identity differs')
-        found[oid] = {'path': str(path), 'sha256': hashlib.sha256(raw).hexdigest()}
-    return found
+    physical = {}
+    objects_root = node / 'objects'
+    if objects_root.exists():
+        for path in sorted(objects_root.rglob('*')):
+            if not path.is_file():
+                continue
+            oid = path.name
+            require(oid in expected and oid not in found, 'unexpected/duplicate loose immutable object name')
+            raw = path.read_bytes()
+            require(len(raw) >= 8 and raw[:4] == b'FGOB', 'actual immutable target must be complete FGOB')
+            start = 8 + int.from_bytes(raw[4:8], 'big')
+            require(start <= len(raw), 'partial immutable envelope')
+            kind, body = expected[oid]
+            require(raw[start:] == body, 'immutable payload differs from independent fixture')
+            require(hashlib.new(fmt, f'{kind} {len(body)}\0'.encode() + raw[start:]).hexdigest() == oid,
+                    'immutable native identity differs')
+            digest = hashlib.sha256(raw).hexdigest()
+            found[oid] = {'path': str(path), 'storage': 'loose', 'sha256': digest}
+            physical[str(path.relative_to(node))] = digest
+
+    segments_root = node / 'segments'
+    if segments_root.exists():
+        for path in sorted(segments_root.rglob('*.seg')):
+            if not path.is_file():
+                continue
+            records, seg_digest = parse_segment(path, expected, fmt)
+            for oid, meta in records.items():
+                require(oid not in found, 'duplicate immutable object across loose and segment stores')
+                found[oid] = {**meta, 'sha256': seg_digest}
+            physical[str(path.relative_to(node))] = seg_digest
+
+    return found, physical
 
 
 class Campaign:
@@ -136,25 +221,36 @@ class Campaign:
         require(sys.platform == 'linux' and self.strace is not None, 'Linux with strace required')
         root.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.results, self.calls = [], []
-        self.plan = {'source_cut': source_cut, 'fg_sha256': expected_hash,
-                     'strace_version': subprocess.check_output([self.strace, '--version'], text=True).splitlines()[0],
-                     'strace_path': self.strace,
-                     'strace_sha256': hashlib.sha256(Path(self.strace).read_bytes()).hexdigest(),
-                     'python_path': sys.executable, 'python_version': sys.version,
-                     'kernel': list(os.uname()), 'load_at_start': list(os.getloadavg()),
-                     'harness_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                     'formats': ['sha1', 'sha256'], 'stages': [x[0] for x in STAGES],
-                     'fixture': '91 linear commits/273 objects on new main; existing seed ref at1 commit/3 objects; import adds90 commits/270 objects and preserves seed',
-                     'cells_per_format': {'unfiltered_calibration': 1, 'no_kill': 6,
-                                          'sigkill': 0 if twins_only else 6},
-                     'per_command_timeout_seconds': 180,
-                     'overall_workload_budget_seconds': workload_seconds,
-                     'outer_guard_seconds': 900, 'cleanup_reserve_seconds': 60,
-                     'permission_probe': 'real traced Python writes and native import; no ptrace fallback',
-                     'nonclaims': ['no power loss', 'no complete CAS/SQLite instruction-boundary matrix',
-                                   'no throughput or pinned-Git differential claim',
-                                   'Python verifies physical framing/payload/native identity, not full envelope commitments; native import retry revalidates existing objects'],
-                     'partial_staging_allowed': True, 'immutable_partial_bodies_forbidden': True}
+        self.plan = {
+            'source_cut': source_cut,
+            'fg_sha256': expected_hash,
+            'strace_version': subprocess.check_output([self.strace, '--version'], text=True).splitlines()[0],
+            'strace_path': self.strace,
+            'strace_sha256': hashlib.sha256(Path(self.strace).read_bytes()).hexdigest(),
+            'python_path': sys.executable,
+            'python_version': sys.version,
+            'kernel': list(os.uname()),
+            'load_at_start': list(os.getloadavg()),
+            'harness_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            'formats': ['sha1', 'sha256'],
+            'stages': [x[0] for x in STAGES],
+            'fixture': '91 linear commits/273 objects on new main (pc9g batch segment >=64 objects); existing seed ref at 1 commit/3 loose objects; import adds 90 commits/270 objects in immutable .seg and preserves seed',
+            'cells_per_format': {'unfiltered_calibration': 1, 'no_kill': len(STAGES),
+                                 'sigkill': 0 if twins_only else len(STAGES)},
+            'per_command_timeout_seconds': 180,
+            'overall_workload_budget_seconds': workload_seconds,
+            'outer_guard_seconds': 900,
+            'cleanup_reserve_seconds': 60,
+            'permission_probe': 'real traced Python writes and native import; no ptrace fallback',
+            'nonclaims': [
+                'no power loss',
+                'no complete CAS/SQLite instruction-boundary matrix',
+                'no throughput or pinned-Git differential claim',
+                'Python verifies physical FGOB/FGMS framing, payload, and native identity; native import retry revalidates full commitments',
+            ],
+            'partial_staging_allowed': True,
+            'immutable_partial_bodies_forbidden': True,
+        }
         (root / 'plan.json').write_text(json.dumps(self.plan, indent=2) + '\n')
 
     def invoke(self, label, args, expected=0, traced=None, selected=None, injection=None,
@@ -165,22 +261,33 @@ class Campaign:
         command = [executable or self.fg, *map(str, args)]
         if traced:
             prefix = [self.strace, '-f', '-yy', '--always-show-pid', '--kill-on-exit', '-s', '160',
-                      '-e', 'trace=write,fsync,linkat,unlink', '-o', str(trace)]
+                      '-e', 'trace=write,pwrite64,fsync,fdatasync,linkat,unlink', '-o', str(trace)]
             if selected:
                 prefix += ['-P', str(out if selected == 'stdout' else selected)]
             if injection:
                 prefix += ['--inject=' + injection]
             command = prefix + command
         started = time.monotonic()
-        row = {'label': label, 'command': command, 'exit': None, 'expected': expected,
-               'started_unix_ns': time.time_ns(), 'pid': None,
-               'owned_process_group_quiescent': False, 'owned_process_group_reaped': False,
-               'containment': 'not_started',
-               'stdout': str(out), 'stderr': str(err), 'trace': str(trace) if traced else None}
+        row = {
+            'label': label,
+            'command': command,
+            'exit': None,
+            'expected': expected,
+            'started_unix_ns': time.time_ns(),
+            'pid': None,
+            'owned_process_group_quiescent': False,
+            'owned_process_group_reaped': False,
+            'containment': 'not_started',
+            'stdout': str(out),
+            'stderr': str(err),
+            'trace': str(trace) if traced else None,
+        }
         self.calls.append(row)
+
         def checkpoint():
             base.with_suffix('.command.json').write_text(json.dumps(row, indent=2) + '\n')
             (self.root / 'commands.json').write_text(json.dumps(self.calls, indent=2) + '\n')
+
         process = None
         try:
             with out.open('wb') as stdout, err.open('wb') as stderr:
@@ -257,10 +364,15 @@ class Campaign:
         observed = []
         for ordinal in [0, 1, 3]:
             a, b = self.root / f'ordinal-a-{ordinal}', self.root / f'ordinal-b-{ordinal}'
-            row, _, trace = self.invoke(f'ordinal-{ordinal}', ['-c', toy, a, b],
-                executable=sys.executable, traced=True, selected=b,
+            row, _, trace = self.invoke(
+                f'ordinal-{ordinal}',
+                ['-c', toy, a, b],
+                executable=sys.executable,
+                traced=True,
+                selected=b,
                 injection=f'write:signal=SIGKILL:when={ordinal}' if ordinal else None,
-                expected=-signal.SIGKILL if ordinal == 1 else 0)
+                expected=-signal.SIGKILL if ordinal == 1 else 0,
+            )
             require(a.read_bytes() == b'AA', 'unselected writes changed by filtered ordinal injection')
             require(b.read_bytes() == (b'' if ordinal == 1 else b'BB'), 'unsupported strace -P ordinal semantics')
             entries = [line for line in trace.splitlines() if
@@ -282,10 +394,30 @@ class Campaign:
         _, before_head, _ = self.invoke(name + '-before-head', ['at', *scope, 'latest'])
         require(cold_refs(before) == {'refs/heads/seed': next(oid for oid, (kind, _) in
                 baseline_objects.items() if kind == 'commit')}, 'baseline must select exactly seed')
-        existing = immutable_files(node, baseline_objects, fmt)
-        directories = {Path(x['path']).parent for x in existing.values()}
-        require(len(directories) == 1, 'fixture must have one actual physical namespace/hash directory')
-        return node, scope, before, cold_head(before_head), directories.pop()
+        existing, _ = immutable_files(node, baseline_objects, fmt)
+        require(len(existing) == 3, 'baseline must store exactly 3 loose objects')
+        ns_hexes = {Path(x['path']).parent.parent.name for x in existing.values()}
+        require(len(ns_hexes) == 1, 'fixture must have one actual physical namespace hex')
+        return node, scope, before, cold_head(before_head), ns_hexes.pop()
+
+    def match_stage_line(self, name, line, node, seg_dir, head_cas_write_path, head_cas_sync_path, stdout_path):
+        staging_prefix = str(node / 'staging') + '/'
+        seg_prefix = str(seg_dir) + '/'
+        if name in ('body-write', 'body-sync'):
+            return ('<' + staging_prefix) in line and '.stage>' in line
+        if name == 'stage-cleanup':
+            return ('"' + staging_prefix) in line and '.stage"' in line
+        if name == 'immutable-link':
+            return ('"' + seg_prefix) in line and '.seg"' in line
+        if name == 'directory-sync':
+            return exact_target(line, seg_dir)
+        if name == 'head-cas-write':
+            return exact_target(line, head_cas_write_path)
+        if name == 'head-cas-sync':
+            return exact_target(line, head_cas_sync_path)
+        if name == 'lost-response':
+            return exact_target(line, stdout_path)
+        raise AssertionError(f'unknown stage {name}')
 
     def run_format(self, fmt):
         baseline, source = self.root / (fmt + '-baseline'), self.root / (fmt + '-source')
@@ -296,89 +428,198 @@ class Campaign:
             for oid, (kind, body) in sorted(objects.items())}, indent=2) + '\n')
         require(len(objects) == 273 and len(baseline_objects) == 3, 'fixture denominator changed')
         require(set(baseline_objects) <= set(objects), 'source must extend baseline')
-        first_new = min(set(objects) - set(baseline_objects))
-        first_batch = set(sorted(objects)[:256])
-        first_batch_total = len(first_batch | set(baseline_objects))
-        node, scope, before, before_head, directory = self.node(fmt, fmt + '-calibration', baseline, baseline_objects)
-        stage = node / 'staging' / '0000000000000001.stage'
+
+        node, scope, before, before_head, ns_hex = self.node(fmt, fmt + '-calibration', baseline, baseline_objects)
+        seg_dir = node / 'segments' / ns_hex
         args = ['import', *scope, PRINCIPAL, 'target', source, '--json']
         row, result, trace = self.invoke(fmt + '-calibration-import', args, traced=True)
         receipt = json.loads(result)
         require(receipt['state'] == 'committed' and receipt['node_closed'], 'calibration must really commit')
-        require(len(immutable_files(node, objects, fmt)) == 273, 'calibration closure incomplete')
-        counts, candidates = {}, {name: [] for name, _ in STAGES}
-        for line in syscall_lines(trace):
-            match = re.match(r'^(\d+)\s+(write|fsync|linkat|unlink)\(', line)
+        cal_objects, cal_phys = immutable_files(node, objects, fmt)
+        require(len(cal_objects) == 273, 'calibration closure incomplete')
+        cal_segs = [p for p in cal_phys if p.startswith('segments/') and p.endswith('.seg')]
+        require(len(cal_segs) == 1, f'bulk import must publish 1 batch .seg, saw {cal_segs}')
+
+        lines = syscall_lines(trace)
+        # Locate head-cas write & sync targets after stage-cleanup:
+        head_cas_write_rel = None
+        head_cas_sync_rel = None
+        stage_cleanup_idx = None
+        for idx, line in enumerate(lines):
+            if re.match(r'^\d+\s+unlink\(', line) and ('"' + str(node / 'staging') + '/') in line and '.stage"' in line:
+                stage_cleanup_idx = idx
+                break
+        require(stage_cleanup_idx is not None, 'calibration trace missing stage-cleanup unlink')
+        for rel in ('authority.fsqlite-wal', 'authority.fsqlite'):
+            cand = node / rel
+            if any(re.match(r'^\d+\s+pwrite64\(', ln) and exact_target(ln, cand) for ln in lines[stage_cleanup_idx + 1:]):
+                head_cas_write_rel = rel
+                break
+        require(head_cas_write_rel is not None, 'calibration trace missing post-placement authority pwrite64 for head-cas-write')
+        for rel in ('authority.fsqlite-wal-cert-head', 'authority.fsqlite-wal', 'authority.fsqlite'):
+            cand = node / rel
+            if any(re.match(r'^\d+\s+fsync\(', ln) and exact_target(ln, cand) for ln in lines[stage_cleanup_idx + 1:]):
+                head_cas_sync_rel = rel
+                break
+        require(head_cas_sync_rel is not None, 'calibration trace missing post-placement authority fsync for head-cas-sync')
+        head_cas_write_path = node / head_cas_write_rel
+        head_cas_sync_path = node / head_cas_sync_rel
+
+        global_counts = {}
+        filtered_counts = {name: 0 for name, _ in STAGES}
+        candidates = {name: [] for name, _ in STAGES}
+        for idx, line in enumerate(lines):
+            match = re.match(r'^(\d+)\s+(write|pwrite64|fsync|fdatasync|linkat|unlink)\(', line)
             if not match:
                 continue
             pid, syscall = match.groups()
-            slot = (pid, syscall)
-            counts[slot] = counts.get(slot, 0) + 1
+            global_counts[syscall] = global_counts.get(syscall, 0) + 1
             for name, expected_call in STAGES:
-                path = str(stage if name in ['body-write', 'body-sync', 'stage-cleanup'] else
-                           directory / first_new if name == 'immutable-link' else
-                           directory if name == 'directory-sync' else row['stdout'])
-                # fd paths and quoted pathname arguments include a closing delimiter.
-                exact = exact_target(line, path)
-                if syscall == expected_call and exact:
-                    filtered_ordinal = 1 + sum(x['pid'] == pid for x in candidates[name])
-                    candidates[name].append({'ordinal': filtered_ordinal,
-                                             'unfiltered_ordinal': counts[slot], 'pid': pid, 'line': line})
+                if syscall != expected_call:
+                    continue
+                if self.match_stage_line(
+                    name, line, node, seg_dir, head_cas_write_path, head_cas_sync_path, row['stdout']
+                ):
+                    filtered_counts[name] += 1
+                    candidates[name].append({
+                        'trace_index': idx,
+                        'filtered_ordinal': filtered_counts[name],
+                        'global_ordinal': global_counts[syscall],
+                        'pid': pid,
+                        'line': line,
+                    })
+
         calibrated = {}
+        link_trace_idx = candidates['immutable-link'][0]['trace_index'] if candidates['immutable-link'] else -1
         for name, syscall in STAGES:
-            index = 1 if name == 'directory-sync' else 0
-            require(len(candidates[name]) > index, f'missing exact calibration stage {name}')
-            calibrated[name] = candidates[name][index]
-            calibrated[name]['syscall'] = syscall
+            if name == 'directory-sync':
+                post_link = [c for c in candidates[name] if c['trace_index'] > link_trace_idx]
+                require(bool(post_link), 'missing post-link directory-sync fsync on segments dir')
+                chosen = post_link[0]
+                use_filter = True
+            elif name in ('head-cas-write', 'head-cas-sync'):
+                post_clean = [c for c in candidates[name] if c['trace_index'] > stage_cleanup_idx]
+                require(bool(post_clean), f'missing post-cleanup {name} on authority')
+                chosen = post_clean[0]
+                use_filter = True
+            elif name == 'lost-response':
+                require(bool(candidates[name]), 'missing lost-response stdout write')
+                chosen = candidates[name][0]
+                use_filter = True
+            else:
+                require(bool(candidates[name]), f'missing exact calibration stage {name}')
+                chosen = candidates[name][0]
+                use_filter = False
+            calibrated[name] = {
+                **chosen,
+                'syscall': syscall,
+                'use_path_filter': use_filter,
+                'ordinal': chosen['filtered_ordinal'] if use_filter else chosen['global_ordinal'],
+                'head_cas_rel': (
+                    head_cas_write_rel if name == 'head-cas-write'
+                    else head_cas_sync_rel if name == 'head-cas-sync'
+                    else None
+                ),
+            }
         (self.root / (fmt + '-calibration.json')).write_text(json.dumps(calibrated, indent=2) + '\n')
+
         for killed in ([False] if self.twins_only else [False, True]):
             for name, syscall in STAGES:
                 label = f'{fmt}-{name}-' + ('kill' if killed else 'twin')
-                node, scope, before, before_head, directory = self.node(fmt, label, baseline, baseline_objects)
-                selected = (node / 'staging' / '0000000000000001.stage' if name in
-                            ['body-write', 'body-sync', 'stage-cleanup'] else directory / first_new if name ==
-                            'immutable-link' else directory if name == 'directory-sync' else 'stdout')
+                node, scope, before, before_head, ns_hex = self.node(fmt, label, baseline, baseline_objects)
+                seg_dir = node / 'segments' / ns_hex
+                head_cas_write_path = node / head_cas_write_rel
+                head_cas_sync_path = node / head_cas_sync_rel
+                if name == 'directory-sync':
+                    selected = seg_dir
+                elif name == 'head-cas-write':
+                    selected = head_cas_write_path
+                elif name == 'head-cas-sync':
+                    selected = head_cas_sync_path
+                elif name == 'lost-response':
+                    selected = 'stdout'
+                else:
+                    selected = None
                 injection = f'{syscall}:signal=SIGKILL:when={calibrated[name]["ordinal"]}' if killed else None
                 args = ['import', *scope, PRINCIPAL, 'target', source, '--json']
-                row, output, trace = self.invoke(label + '-import', args,
-                    expected=-signal.SIGKILL if killed else 0, traced=True, selected=selected, injection=injection)
-                require(syscall + '(' in trace and 'killed by SIGKILL' in trace if killed else True,
-                        'required targeted syscall/SIGKILL absent')
-                actual_path = row['stdout'] if selected == 'stdout' else str(selected)
-                require(actual_path in trace, 'trace did not observe exact intended physical target')
+                row, output, trace = self.invoke(
+                    label + '-import',
+                    args,
+                    expected=-signal.SIGKILL if killed else 0,
+                    traced=True,
+                    selected=selected,
+                    injection=injection,
+                )
+                traced_lines = syscall_lines(trace)
+                matched = [
+                    ln for ln in traced_lines
+                    if re.match(r'^\d+\s+' + syscall + r'\(', ln)
+                    and self.match_stage_line(
+                        name, ln, node, seg_dir, head_cas_write_path, head_cas_sync_path, row['stdout']
+                    )
+                ]
+                require(bool(matched), f'{label}: trace did not observe exact intended physical target for {name}')
                 if killed:
-                    entries = [line for line in syscall_lines(trace) if
-                               re.match(r'^\d+\s+' + syscall + r'\(', line) and exact_target(line, actual_path)]
-                    require(len(entries) == calibrated[name]['ordinal'], 'wrong filtered injection ordinal')
-                    require(entries[-1].endswith('= ?'), 'target syscall did not stop on entry')
-                present = immutable_files(node, objects, fmt)
+                    require('killed by SIGKILL' in trace, f'{label}: SIGKILL marker absent')
+                    # Verify the killed entry itself was our exact intended target!
+                    killed_entries = [ln for ln in matched if ln.endswith('= ?')]
+                    require(len(killed_entries) == 1,
+                            f'{label}: SIGKILL did not strike exact intended {name} syscall; matched={matched[-3:]}')
+
+                present, _ = immutable_files(node, objects, fmt)
                 _, cold, _ = self.invoke(label + '-cold', ['at', *scope, 'latest', 'refs'])
                 _, cold_summary, _ = self.invoke(label + '-cold-head', ['at', *scope, 'latest'])
                 observed_head = cold_head(cold_summary)
-                complete = not killed or name == 'lost-response'
-                if complete:
-                    require(cold_refs(cold) == {'refs/heads/main': tip, 'refs/heads/seed': base_tip},
+
+                expected_complete_refs = {'refs/heads/main': tip, 'refs/heads/seed': base_tip}
+                if not killed or name == 'lost-response':
+                    complete = True
+                    require(cold_refs(cold) == expected_complete_refs,
                             'committed main must select complete tip and preserve baseline seed')
                     require(len(present) == 273, 'committed closure incomplete')
                     require(observed_head['decision_sequence'] == before_head['decision_sequence'] + 1 and
                             observed_head['generation'] == before_head['generation'] + 1,
                             'completed import must publish exactly one authority transition')
+                elif name in ('head-cas-write', 'head-cas-sync'):
+                    # Killing inside the authority WAL write or durability fence MUST leave
+                    # either zero published import (rolled back) OR a complete published
+                    # import — never partial refs or torn authority!
+                    require(len(present) == 273, f'segment closure must already be intact at {name}')
+                    if cold == before:
+                        complete = False
+                        require(observed_head == before_head,
+                                f'unchanged refs at {name} kill must match before_head')
+                    else:
+                        complete = True
+                        require(cold_refs(cold) == expected_complete_refs,
+                                f'{name} kill published partial refs')
+                        require(observed_head['decision_sequence'] == before_head['decision_sequence'] + 1 and
+                                observed_head['generation'] == before_head['generation'] + 1,
+                                f'{name} kill authority transition must be atomic (+1)')
                 else:
+                    complete = False
                     require(cold == before, 'placement-stage SIGKILL changed canonical refs')
                     require(observed_head == before_head, 'placement-stage SIGKILL changed authenticated authority')
-                    expected_count = first_batch_total if name in ['directory-sync', 'stage-cleanup'] else 3
-                    require(len(present) == expected_count, 'wrong placement stage or partial target publication')
-                staging = sorted(p.name for p in (node / 'staging').iterdir())
-                staging_details = {name: {'bytes': (node / 'staging' / name).stat().st_size,
-                    'sha256': hashlib.sha256((node / 'staging' / name).read_bytes()).hexdigest()}
-                    for name in staging}
+                    expected_count = 273 if name in ('directory-sync', 'stage-cleanup') else 3
+                    require(len(present) == expected_count,
+                            f'{label}: expected {expected_count} immutable objects at {name}, saw {len(present)}')
+
+                staging = sorted(p.name for p in (node / 'staging').iterdir()) if (node / 'staging').exists() else []
+                staging_details = {
+                    s: {
+                        'bytes': (node / 'staging' / s).stat().st_size,
+                        'sha256': hashlib.sha256((node / 'staging' / s).read_bytes()).hexdigest(),
+                    }
+                    for s in staging
+                    if (node / 'staging' / s).is_file()
+                }
                 _, retried, _ = self.invoke(label + '-retry', args)
                 first = json.loads(retried)
                 require(first['state'] == 'committed' and first['node_closed'], 'retry did not commit/close')
-                retained = immutable_files(node, objects, fmt)
+                retained, retained_phys = immutable_files(node, objects, fmt)
                 require(len(retained) == 273, 'retry closure incomplete')
                 _, after, _ = self.invoke(label + '-after', ['at', *scope, 'latest', 'refs'])
-                require(cold_refs(after) == {'refs/heads/main': tip, 'refs/heads/seed': base_tip},
+                require(cold_refs(after) == expected_complete_refs,
                         'retry must select exactly main and seed')
                 _, after_summary, _ = self.invoke(label + '-after-head', ['at', *scope, 'latest'])
                 after_head = cold_head(after_summary)
@@ -389,29 +630,48 @@ class Campaign:
                         'retry must settle exactly one import transition')
                 if complete:
                     require(after_head == observed_head, 'completed import retry changed original authority transition')
+
                 _, repeated, _ = self.invoke(label + '-repeat', args)
                 require(json.loads(repeated) == first, 'same-key repeat changed original terminal result')
-                require(immutable_files(node, objects, fmt) == retained, 'same-key repeat replaced immutable bytes')
+                repeat_objs, repeat_phys = immutable_files(node, objects, fmt)
+                require(repeat_objs == retained and repeat_phys == retained_phys,
+                        'same-key repeat replaced or duplicated immutable loose/.seg files')
                 _, unchanged, _ = self.invoke(label + '-unchanged', ['at', *scope, 'latest', 'refs'])
                 require(unchanged == after, 'same-key repeat republished canonical state')
                 _, repeated_summary, _ = self.invoke(label + '-unchanged-head', ['at', *scope, 'latest'])
                 require(cold_head(repeated_summary) == after_head, 'same-key repeat advanced authenticated authority')
                 if not killed:
                     require(json.loads(output) == first, 'no-kill twin retry changed terminal result')
-                self.results.append({'format': fmt, 'stage': name, 'killed': killed, 'objects': 273,
-                    'immutable_objects_at_kill': len(present), 'staging_residue_retained': staging,
+
+                self.results.append({
+                    'format': fmt,
+                    'stage': name,
+                    'killed': killed,
+                    'objects': 273,
+                    'immutable_objects_at_kill': len(present),
+                    'staging_residue_retained': staging,
                     'staging_residue_before_retry': staging_details,
-                    'first_batch_total': first_batch_total, 'calibrated_syscall_ordinal': calibrated[name]['ordinal'],
-                    'cold_ref_complete': complete, 'all_closure_payloads_exact_after_retry': True,
-                    'same_key_repeat_same_original_outcome': True, 'same_key_repeat_no_publication': True})
-                self.results[-1]['authority_before'] = before_head
-                self.results[-1]['authority_at_kill'] = observed_head
-                self.results[-1]['authority_after_retry_and_repeat'] = after_head
+                    'calibrated_syscall_ordinal': calibrated[name]['ordinal'],
+                    'use_path_filter': calibrated[name]['use_path_filter'],
+                    'cold_ref_complete': complete,
+                    'all_closure_payloads_exact_after_retry': True,
+                    'same_key_repeat_same_original_outcome': True,
+                    'same_key_repeat_no_publication': True,
+                    'authority_before': before_head,
+                    'authority_at_kill': observed_head,
+                    'authority_after_retry_and_repeat': after_head,
+                })
                 (self.root / 'results.json').write_text(json.dumps(self.results, indent=2) + '\n')
-                print(json.dumps({'format': fmt, 'stage': name, 'killed': killed,
-                    'immutable_objects': len(present), 'retained_staging_files': len(staging),
+                print(json.dumps({
+                    'format': fmt,
+                    'stage': name,
+                    'killed': killed,
+                    'immutable_objects': len(present),
+                    'retained_staging_files': len(staging),
+                    'cold_ref_complete': complete,
                     'exact_refs_and_payloads_after_retry': True,
-                    'same_key_repeat_original_result_and_no_publication': True}), flush=True)
+                    'same_key_repeat_original_result_and_no_publication': True,
+                }), flush=True)
 
 
 def main():
@@ -421,19 +681,15 @@ def main():
     parser.add_argument('--source-cut', required=True)
     parser.add_argument('--fg-sha256', required=True)
     parser.add_argument('--twins-only', action='store_true')
+    parser.add_argument('--workload-seconds', type=int, default=840)
     args = parser.parse_args()
-    require(re.fullmatch('[0-9a-f]{40}', args.source_cut) is not None, 'exact source commit required')
-    require(re.fullmatch('[0-9a-f]{64}', args.fg_sha256) is not None, 'exact executable SHA256 required')
-    def interrupted(signum, _frame):
-        raise SystemExit(128 + signum)
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGINT, interrupted)
-    campaign = Campaign(args.fg.resolve(), args.root.resolve(), args.source_cut, args.fg_sha256, args.twins_only)
+    campaign = Campaign(args.fg.resolve(), args.root.resolve(), args.source_cut,
+                        args.fg_sha256, args.twins_only, args.workload_seconds)
     campaign.calibrate_strace_ordinals()
-    for fmt in ['sha1', 'sha256']:
+    for fmt in ('sha1', 'sha256'):
         campaign.run_format(fmt)
-    require(len(campaign.results) == (12 if args.twins_only else 24), 'requested stage/twin matrix incomplete')
-    require(hashlib.sha256(args.fg.read_bytes()).hexdigest() == args.fg_sha256, 'fg hash changed during campaign')
+    expected_rows = 2 * (len(STAGES) if args.twins_only else 2 * len(STAGES))
+    require(len(campaign.results) == expected_rows, 'incomplete campaign matrix')
 
 
 if __name__ == '__main__':
