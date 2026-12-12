@@ -218,6 +218,27 @@ impl NodeGcAuthority<'_> {
             !self.initial_retained.contains(&id) && !self.held_objects.contains(&id)
         })
     }
+
+    fn page_has_unretained_candidates_after_revalidation(
+        &self,
+        after: Option<GitOid>,
+        limit: u16,
+    ) -> bool {
+        let start = after.map_or(0, |cursor| {
+            self.candidates
+                .partition_point(|candidate| candidate.identity() <= cursor)
+        });
+        let end = start
+            .saturating_add(usize::from(limit))
+            .min(self.candidates.len());
+        let revalidated = self.revalidated_retained.borrow();
+        self.candidates[start..end].iter().any(|candidate| {
+            let id = candidate.identity();
+            !self.initial_retained.contains(&id)
+                && !revalidated.contains(&id)
+                && !self.held_objects.contains(&id)
+        })
+    }
 }
 
 impl AuthenticatedRetentionRegistry for NodeGcAuthority<'_> {
@@ -527,11 +548,35 @@ impl OneNode {
             // Acquire the exclusive publication fence ONLY on pages that
             // actually contain unretained physical object candidates so normal
             // GC runs (e.g. derived-index GC with zero orphan Git objects)
-            // never contend with concurrent durable writers (frankengit-i4ot),
-            // while still fencing async revalidation + unlink with zero nested
-            // `block_on` calls whenever physical deletion is possible.
-            let page_needs_delete_fence = options.apply
+            // never contend with concurrent durable writers (frankengit-i4ot).
+            // Before acquiring the exclusive lease, pre-warm the authority
+            // projection without holding LOCK_EX so the locked final
+            // revalidation does an O(1) head check instead of a full catch-up
+            // replay while blocking writers; if catch-up shows every candidate
+            // on the page is already retained, skip the exclusive lease.
+            let mut page_needs_delete_fence = options.apply
                 && authority.page_has_unretained_candidates(after, options.max_candidates);
+            let mut prewarmed = false;
+            if page_needs_delete_fence {
+                let prewarm = self.materialize_admission_in(request).await.map_err(|_| {
+                    StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
+                })?;
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let mut prewarm_retained = prewarm.selected_closure().closure().objects().clone();
+                for &held in &options.held_objects {
+                    prewarm_retained.insert(held);
+                }
+                *authority.revalidated_head.borrow_mut() = prewarm.basis().id();
+                *authority.revalidated_retained.borrow_mut() = prewarm_retained;
+                prewarmed = true;
+                page_needs_delete_fence = authority
+                    .page_has_unretained_candidates_after_revalidation(
+                        after,
+                        options.max_candidates,
+                    );
+            }
             let (_lease_guard, lease_failure) = if page_needs_delete_fence {
                 match self.try_object_gc_lease() {
                     Ok(lease) => (Some(lease), None),
@@ -547,7 +592,7 @@ impl OneNode {
                 // unlink is permitted on this page.
                 (None, Some(LeaseFailure::Busy))
             };
-            if page_needs_delete_fence || hook_ran {
+            if _lease_guard.is_some() || (hook_ran && !prewarmed) {
                 let fresh = self.materialize_admission_in(request).await.map_err(|_| {
                     StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
                 })?;
@@ -789,8 +834,7 @@ impl OneNode {
                 }
                 if self.fabric.verify_compacted_object_readback(oid).is_ok() {
                     summary.reclaimable_objects = summary.reclaimable_objects.saturating_add(1);
-                    summary.reclaimable_bytes =
-                        summary.reclaimable_bytes.saturating_add(loose_len);
+                    summary.reclaimable_bytes = summary.reclaimable_bytes.saturating_add(loose_len);
                 }
             }
             return Ok(summary);
@@ -1021,9 +1065,9 @@ impl OneNode {
             if oids.is_empty() {
                 continue;
             }
-            let all_superseded = oids.iter().all(|oid| {
-                !initial_retained.contains(oid) || initial_compacted_oids.contains(oid)
-            });
+            let all_superseded = oids
+                .iter()
+                .all(|oid| !initial_retained.contains(oid) || initial_compacted_oids.contains(oid));
             if all_superseded {
                 superseded_batch_segs.push((name, len, oids));
             }
@@ -1195,20 +1239,18 @@ impl OneNode {
             use std::time::Duration;
 
             use crate::releases_attachments::custody::{
-                CustodyDomain, ForgeCustodyStore, HARD_MAX_CUSTODY_BYTES,
-                custody_root_if_present,
+                CustodyDomain, ForgeCustodyStore, HARD_MAX_CUSTODY_BYTES, custody_root_if_present,
             };
 
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            let Some(_root) =
-                custody_root_if_present(self.storage_root()).map_err(|err| {
-                    StorageMaintenanceRefusal::Io {
-                        operation: "inspect_forge_custody_root",
-                        detail: err.to_string(),
-                    }
-                })?
+            let Some(_root) = custody_root_if_present(self.storage_root()).map_err(|err| {
+                StorageMaintenanceRefusal::Io {
+                    operation: "inspect_forge_custody_root",
+                    detail: err.to_string(),
+                }
+            })?
             else {
                 return Ok(ForgeCustodyGcSummary::default());
             };

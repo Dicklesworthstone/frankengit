@@ -985,3 +985,174 @@ fn abandoned_tmp_crash_residue_is_reclaimed_and_symlink_lock_fails_closed() {
 
     node.shutdown().expect("shutdown");
 }
+
+#[test]
+fn durable_apply_races_gc_apply_with_real_orphan_candidates_and_no_orphan_twin() {
+    use fgit_git_object::ObjectType;
+    use fgit_node::StoredObject;
+
+    fn run_race(format: GitHashAlgorithm, orphan_count: usize) {
+        let scratch = Scratch::new();
+        let config = scratch.config(format);
+        let (node, mut tip) = fixture(&scratch, format);
+
+        let mut orphan_oids = Vec::with_capacity(orphan_count);
+        for idx in 0..orphan_count {
+            let payload = format!("real-unretained-orphan-payload-{format:?}-{idx}").into_bytes();
+            let oid = match node
+                .put_git_object(ObjectType::Blob, payload)
+                .expect("seed orphan blob")
+            {
+                StoredObject::Created(id) | StoredObject::AlreadyPresent(id) => id,
+            };
+            orphan_oids.push(oid);
+        }
+        for oid in &orphan_oids {
+            assert!(
+                node.read_git_object(*oid).is_ok(),
+                "seeded orphan {oid} must exist before GC race"
+            );
+        }
+
+        let done = Arc::new(AtomicBool::new(false));
+        let deleted_objects = Arc::new(AtomicUsize::new(0));
+        let gc_attempts = Arc::new(AtomicUsize::new(0));
+        let gc_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let gc_cfg = config.clone();
+        let gc_done = Arc::clone(&done);
+        let gc_deleted_ref = Arc::clone(&deleted_objects);
+        let gc_attempts_ref = Arc::clone(&gc_attempts);
+        let gc_err_ref = Arc::clone(&gc_errors);
+        let gc_worker = thread::spawn(move || {
+            let gc_node = reopen(&gc_cfg);
+            while !gc_done.load(Ordering::Acquire) {
+                gc_attempts_ref.fetch_add(1, Ordering::Relaxed);
+                match gc_node.runtime().block_on(gc_node.run_gc_in(
+                    &gc_node.request_context(),
+                    NodeGcOptions {
+                        apply: true,
+                        grace_generations: 0,
+                        // Small page size forces multiple real LOCK_EX revalidation
+                        // + unlink pages across the orphan set while writers apply.
+                        max_candidates: 2,
+                        ..NodeGcOptions::default()
+                    },
+                )) {
+                    Ok(report) => {
+                        gc_deleted_ref
+                            .fetch_add(report.physically_deleted_objects, Ordering::Relaxed);
+                    }
+                    Err(StorageMaintenanceRefusal::Gc(GcRefusal::RootRevalidation(
+                        StoreRefusal::RetentionRevalidationFailed,
+                    )))
+                    | Err(StorageMaintenanceRefusal::Gc(GcRefusal::PhysicalDeletion(
+                        StoreRefusal::DeletionRetained,
+                    ))) => {}
+                    Err(StorageMaintenanceRefusal::Fabric(err))
+                        if matches!(
+                            *err,
+                            StoreRefusal::RetentionRevalidationFailed
+                                | StoreRefusal::DeletionRetained
+                        ) => {}
+                    Err(err) => {
+                        gc_err_ref.lock().unwrap().push(format!(
+                            "unexpected gc error (orphans={orphan_count}): {err:?}"
+                        ));
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            gc_node.shutdown().expect("shutdown gc worker");
+        });
+
+        // Apply 10 durable patches while GC --apply races across real orphan pages
+        // (or the near-identical zero-orphan twin). Every apply must succeed without
+        // DurabilityProfileUnavailable.
+        let mut applied_tips = Vec::with_capacity(10);
+        for step in 1..=10u8 {
+            tip = add_file(
+                &node,
+                tip,
+                &format!("src/orphan_race_{orphan_count}_{step}.rs"),
+                &format!("pub const STEP_{step}: u8 = {step};"),
+                100 + step,
+            );
+            applied_tips.push(tip);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        done.store(true, Ordering::Release);
+        gc_worker.join().expect("join gc worker");
+
+        let errs = gc_errors.lock().unwrap();
+        assert!(
+            errs.is_empty(),
+            "concurrent gc errors (format={format:?}, orphans={orphan_count}): {errs:?}"
+        );
+
+        // Final GC pass sweeps any orphans whose unlink was deferred by an active writer.
+        let final_gc = node
+            .runtime()
+            .block_on(node.run_gc_in(
+                &node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    grace_generations: 0,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("final gc pass");
+        // Note: a multi-page concurrent `run_gc_in` that unlinks earlier pages and
+        // then defers a later page on an active writer returns `DeletionRetained`
+        // without reporting the earlier pages' count, so exact physical absence of
+        // every orphan + bounded deletion count + retained-commit readability is the
+        // ground-truth invariant.
+        let reported_deleted =
+            deleted_objects.load(Ordering::Relaxed) + final_gc.physically_deleted_objects;
+        assert!(
+            reported_deleted <= orphan_count,
+            "format={format:?} orphans={orphan_count}: reported_deleted ({reported_deleted}) must never exceed seeded orphans"
+        );
+        if orphan_count == 0 {
+            assert_eq!(
+                reported_deleted, 0,
+                "format={format:?}: zero-orphan twin must delete zero objects"
+            );
+            assert_eq!(
+                final_gc.physically_deleted_objects, 0,
+                "format={format:?}: final gc on zero-orphan twin must delete zero objects"
+            );
+        }
+        for oid in &orphan_oids {
+            let read = node.read_git_object(*oid);
+            assert!(
+                matches!(
+                    read,
+                    Err(fgit_node::NodeRefusal::Fabric(ref err))
+                        if **err == StoreRefusal::ObjectAbsent
+                ),
+                "deleted orphan {oid} must be physically ObjectAbsent, got {read:?}"
+            );
+        }
+        for committed in &applied_tips {
+            assert!(
+                node.read_git_object(*committed).is_ok(),
+                "format={format:?} orphans={orphan_count}: applied commit {committed} must remain intact after GC"
+            );
+        }
+        assert!(
+            gc_attempts.load(Ordering::Relaxed) >= 1,
+            "gc worker must execute during race (format={format:?}, orphans={orphan_count})"
+        );
+        node.shutdown().expect("shutdown main node");
+    }
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // Real orphan candidates racing durable applies (exercises LOCK_EX fence + cooperative wait).
+        run_race(format, 16);
+        // Near-identical zero-orphan twin.
+        run_race(format, 0);
+    }
+}

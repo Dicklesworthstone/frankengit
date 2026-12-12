@@ -219,6 +219,75 @@ impl Placements<'_> {
             (Grade::Bytes, reserved_bytes),
             (Grade::Objects, self.objects.len() as u64),
         ]);
+        let pending_objects = std::mem::take(&mut self.objects);
+        self.bytes = 0;
+        if self.segment_batches {
+            let mut is_live = || control.is_live();
+            if let Some(staging) = self.deferred {
+                let staged =
+                    crate::receive_staging::retry_while_staging_busy(&mut is_live, |live| {
+                        let ledger = ObligationLedger::root(
+                            RegionId::new(1),
+                            LeakDisposition::RecordAndContinue,
+                            resources,
+                        );
+                        let grant = match ledger.grant(resources) {
+                            Ok(grant) => grant,
+                            Err(error) => {
+                                return if ledger.close().is_quiescent() {
+                                    Err(NodeRefusal::from(error))
+                                } else {
+                                    Err(NodeRefusal::ResourceContainment)
+                                };
+                            }
+                        };
+                        match self.node.fabric.stage_synced_segment_if_absent(
+                            &pending_objects,
+                            PlacementAdmission::new(&ledger, grant),
+                            live,
+                        ) {
+                            Ok(segment) => Ok((ledger, segment)),
+                            Err(error) => {
+                                if !ledger.close().is_quiescent() {
+                                    return Err(NodeRefusal::ResourceContainment);
+                                }
+                                Err(NodeRefusal::from(error))
+                            }
+                        }
+                    });
+                return match staged {
+                    Ok(pair) => control.after(staging.retain_synced_segment(pair), node_error),
+                    Err(error) => control.after(Err(error), node_error),
+                };
+            }
+            let result = crate::receive_staging::retry_while_staging_busy(&mut is_live, |live| {
+                let ledger = ObligationLedger::root(
+                    RegionId::new(1),
+                    LeakDisposition::RecordAndContinue,
+                    resources,
+                );
+                let grant = match ledger.grant(resources) {
+                    Ok(grant) => grant,
+                    Err(error) => {
+                        return if ledger.close().is_quiescent() {
+                            Err(NodeRefusal::from(error))
+                        } else {
+                            Err(NodeRefusal::ResourceContainment)
+                        };
+                    }
+                };
+                let outcome = self.node.fabric.put_segment_batch_if_absent(
+                    &pending_objects,
+                    PlacementAdmission::new(&ledger, grant),
+                    live,
+                );
+                if !ledger.close().is_quiescent() {
+                    return Err(NodeRefusal::ResourceContainment);
+                }
+                outcome.map(|_| ()).map_err(NodeRefusal::from)
+            });
+            return control.after(result, node_error);
+        }
         let ledger = ObligationLedger::root(
             RegionId::new(1),
             LeakDisposition::RecordAndContinue,
@@ -234,38 +303,6 @@ impl Placements<'_> {
                 return Err(node_error(NodeRefusal::from(error)));
             }
         };
-        let pending_objects = std::mem::take(&mut self.objects);
-        self.bytes = 0;
-        if self.segment_batches {
-            if let Some(staging) = self.deferred {
-                return match self.node.fabric.stage_synced_segment_if_absent(
-                    &pending_objects,
-                    PlacementAdmission::new(&ledger, grant),
-                    &mut || control.is_live(),
-                ) {
-                    Ok(segment) => {
-                        control.after(staging.retain_synced_segment((ledger, segment)), node_error)
-                    }
-                    Err(error) => {
-                        if !ledger.close().is_quiescent() {
-                            return Err(node_error(NodeRefusal::ResourceContainment));
-                        }
-                        control.after(Err(error), |e| node_error(NodeRefusal::from(e)))
-                    }
-                };
-            }
-            let result = self.node.fabric.put_segment_batch_if_absent(
-                &pending_objects,
-                PlacementAdmission::new(&ledger, grant),
-                &mut || control.is_live(),
-            );
-            if !ledger.close().is_quiescent() {
-                return Err(node_error(NodeRefusal::ResourceContainment));
-            }
-            return control
-                .after(result, |e| node_error(NodeRefusal::from(e)))
-                .map(|_| ());
-        }
         let staged = self.node.fabric.stage_batch_if_absent(
             pending_objects,
             PlacementAdmission::new(&ledger, grant),

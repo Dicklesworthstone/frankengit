@@ -32,8 +32,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use fgit_object_fabric::fabric::{PlacementAdmission, StoreRefusal, VerifiedObject};
+use fgit_object_fabric::fabric::{
+    PlacementAdmission, StorageOperation, StoreRefusal, VerifiedObject,
+};
 use fgit_object_fabric::local::{LocalFilesystemFabric, SyncedBatch, SyncedBlob, SyncedSegment};
 use fgit_pack::{CanonicalObjectSource, CanonicalPackObject, PackWriteError};
 use fgit_resource::{Grade, LeakDisposition, ObligationLedger, RegionId, ResourceVector};
@@ -403,6 +406,73 @@ fn settle_abandoned_blob((ledger, blob): (ObligationLedger, SyncedBlob)) {
     let _closed = ledger.close();
 }
 
+const STAGING_CUSTODY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const STAGING_CUSTODY_MAX_BACKOFF: Duration = Duration::from_millis(25);
+const STAGING_CUSTODY_MAX_WAIT: Duration = Duration::from_secs(5);
+
+pub(crate) fn is_staging_custody_busy(error: &StoreRefusal) -> bool {
+    matches!(
+        error,
+        StoreRefusal::StorageIo {
+            operation: StorageOperation::WriteStage,
+            kind: std::io::ErrorKind::WouldBlock,
+        }
+    )
+}
+
+/// Retries a staging attempt while GC's bounded abandoned-staging sweep holds
+/// the exclusive `staging-owner-v1.lock` custody anchor (`frankengit-i4ot`).
+///
+/// Only `StorageIo { WriteStage, WouldBlock }` is retried (which occurs before
+/// any stage file is created or any stream byte is read). Non-busy I/O, unsafe
+/// path, quota, and containment errors fail closed immediately. Waiting stops
+/// promptly on caller cancellation/deadline expiry (`!live()` ->
+/// `RuntimeCheckpointRejected`) or at the bounded `STAGING_CUSTODY_MAX_WAIT`
+/// ceiling (returning the original `WouldBlock` refusal).
+pub(crate) fn retry_while_staging_busy<T, F>(
+    live: &mut F,
+    attempt: impl FnMut(&mut F) -> Result<T, NodeRefusal>,
+) -> Result<T, NodeRefusal>
+where
+    F: FnMut() -> bool,
+{
+    retry_while_staging_busy_within(live, STAGING_CUSTODY_MAX_WAIT, attempt)
+}
+
+pub(crate) fn retry_while_staging_busy_within<T, F>(
+    live: &mut F,
+    max_wait: Duration,
+    mut attempt: impl FnMut(&mut F) -> Result<T, NodeRefusal>,
+) -> Result<T, NodeRefusal>
+where
+    F: FnMut() -> bool,
+{
+    let started = Instant::now();
+    let mut backoff = STAGING_CUSTODY_INITIAL_BACKOFF;
+    loop {
+        match attempt(live) {
+            Ok(value) => return Ok(value),
+            Err(NodeRefusal::Fabric(error)) if is_staging_custody_busy(&error) => {
+                if !live() {
+                    return Err(NodeRefusal::from(StoreRefusal::RuntimeCheckpointRejected));
+                }
+                let Some(remaining) = max_wait.checked_sub(started.elapsed()) else {
+                    return Err(NodeRefusal::Fabric(error));
+                };
+                if remaining.is_zero() {
+                    return Err(NodeRefusal::Fabric(error));
+                }
+                std::thread::sleep(backoff.min(remaining));
+                if !live() {
+                    return Err(NodeRefusal::from(StoreRefusal::RuntimeCheckpointRejected));
+                }
+                backoff = backoff.saturating_mul(2).min(STAGING_CUSTODY_MAX_BACKOFF);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
 impl OneNode {
     /// Retain a streamed blob and its reservation in synced private custody.
     /// The ordinary admission projection owns the later publication decision.
@@ -434,37 +504,42 @@ impl OneNode {
         )
         .map_err(|error| NodeRefusal::from(StoreRefusal::Fabric(error)))?;
         let resources = crate::placement_resources(length);
-        let ledger = ObligationLedger::root(
-            RegionId::new(1),
-            LeakDisposition::RecordAndContinue,
-            resources,
-        );
-        let grant = match ledger.grant(resources) {
-            Ok(grant) => grant,
-            Err(error) => {
-                return if ledger.close().is_quiescent() {
-                    Err(NodeRefusal::from(error))
-                } else {
-                    Err(NodeRefusal::ResourceContainment)
-                };
-            }
-        };
-        match self.fabric.stage_synced_blob_stream_if_absent(
-            envelope,
-            reader,
-            maximum_payload_bytes,
-            PlacementAdmission::new(&ledger, grant),
-            live,
-        ) {
-            Ok(blob) => Ok((ledger, blob)),
-            Err(error) => {
-                if ledger.close().is_quiescent() {
-                    Err(NodeRefusal::from(error))
-                } else {
-                    Err(NodeRefusal::ResourceContainment)
+        // `stage_synced_blob_stream_if_absent` acquires `staging-owner-v1.lock`
+        // before creating any stage file or reading a byte from `reader`, so a
+        // retry on `WriteStage`/`WouldBlock` is lossless and idempotent.
+        retry_while_staging_busy(live, |live| {
+            let ledger = ObligationLedger::root(
+                RegionId::new(1),
+                LeakDisposition::RecordAndContinue,
+                resources,
+            );
+            let grant = match ledger.grant(resources) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    return if ledger.close().is_quiescent() {
+                        Err(NodeRefusal::from(error))
+                    } else {
+                        Err(NodeRefusal::ResourceContainment)
+                    };
+                }
+            };
+            match self.fabric.stage_synced_blob_stream_if_absent(
+                envelope.clone(),
+                reader,
+                maximum_payload_bytes,
+                PlacementAdmission::new(&ledger, grant),
+                live,
+            ) {
+                Ok(blob) => Ok((ledger, blob)),
+                Err(error) => {
+                    if ledger.close().is_quiescent() {
+                        Err(NodeRefusal::from(error))
+                    } else {
+                        Err(NodeRefusal::ResourceContainment)
+                    }
                 }
             }
-        }
+        })
     }
 
     /// [`Self::put_verified_git_objects`] without linking: the identity-sorted
@@ -487,36 +562,38 @@ impl OneNode {
         let count = u64::try_from(objects.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
         let resources =
             ResourceVector::from_grades(&[(Grade::Bytes, bytes), (Grade::Objects, count)]);
-        let ledger = ObligationLedger::root(
-            RegionId::new(1),
-            LeakDisposition::RecordAndContinue,
-            resources,
-        );
-        let grant = match ledger.grant(resources) {
-            Ok(grant) => grant,
-            Err(error) => {
-                return if ledger.close().is_quiescent() {
-                    Err(NodeRefusal::from(error))
-                } else {
-                    Err(NodeRefusal::ResourceContainment)
-                };
-            }
-        };
-        match self.fabric.stage_synced_batch_if_absent(
-            objects,
-            PlacementAdmission::new(&ledger, grant),
-            live,
-        ) {
-            Ok(batch) => Ok((ledger, batch)),
-            Err(error) => {
-                // As for a single placement: a leaked region outranks the
-                // fabric's own refusal.
-                if !ledger.close().is_quiescent() {
-                    return Err(NodeRefusal::ResourceContainment);
+        retry_while_staging_busy(live, |live| {
+            let ledger = ObligationLedger::root(
+                RegionId::new(1),
+                LeakDisposition::RecordAndContinue,
+                resources,
+            );
+            let grant = match ledger.grant(resources) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    return if ledger.close().is_quiescent() {
+                        Err(NodeRefusal::from(error))
+                    } else {
+                        Err(NodeRefusal::ResourceContainment)
+                    };
                 }
-                Err(NodeRefusal::from(error))
+            };
+            match self.fabric.stage_synced_batch_if_absent(
+                objects,
+                PlacementAdmission::new(&ledger, grant),
+                live,
+            ) {
+                Ok(batch) => Ok((ledger, batch)),
+                Err(error) => {
+                    // As for a single placement: a leaked region outranks the
+                    // fabric's own refusal.
+                    if !ledger.close().is_quiescent() {
+                        return Err(NodeRefusal::ResourceContainment);
+                    }
+                    Err(NodeRefusal::from(error))
+                }
             }
-        }
+        })
     }
 }
 

@@ -334,3 +334,289 @@ fn failed_authority_shutdown_returns_node_with_quarantined_custody() {
         .expect("fresh context drains retained worker");
     ObjectPublicationLease::deletion(&fabric_root).unwrap();
 }
+
+#[test]
+fn writer_waits_for_gc_lease_under_deadline_and_cancels_when_expired() {
+    use fgit_admission::{AsyncAdmissionProjection, AsyncProjectionFailure};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let root = Scratch::new();
+    let (node, _) = open(&root);
+    let fabric_root = node.fabric.root().to_path_buf();
+    let context = AdmissionContext {
+        head_key: node.head_key.clone(),
+        tenant_id: node.tenant_id,
+        repository_id: node.repository_id,
+        principal_id: PrincipalId::from_bytes([0xd4; 16]),
+        idempotency_key: IdempotencyKey::new(b"wait-gc-lease".to_vec()).unwrap(),
+        object_format: node.object_format,
+    };
+
+    // 1. Permitted twin: GC holds the exclusive deletion lease for 60ms; a writer
+    //    with a live deadline defers custody acquisition into async admission,
+    //    waits cooperatively, acquires shared custody, and snapshots cleanly.
+    let head = node
+        .runtime()
+        .block_on(node.authenticate_authority_head())
+        .unwrap();
+    let basis = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&node.request_context()))
+        .unwrap()
+        .basis()
+        .clone();
+
+    let held = Arc::new(Barrier::new(2));
+    let held_bg = Arc::clone(&held);
+    let bg_root = fabric_root.clone();
+    let gc_holder = thread::spawn(move || {
+        let lease = ObjectPublicationLease::deletion(&bg_root).unwrap();
+        held_bg.wait();
+        thread::sleep(Duration::from_millis(60));
+        drop(lease);
+    });
+    held.wait();
+
+    // Construction succeeds while GC holds LOCK_EX instead of failing immediately
+    // with DurabilityProfileUnavailable.
+    let projection = node
+        .durable_admission_projection(&context)
+        .expect("busy GC lease defers into async wait");
+    let live_request = node.request_context();
+    let snapshot = node
+        .runtime()
+        .block_on(projection.snapshot_async(
+            &node.authority,
+            live_request.authority(),
+            &basis,
+            &head,
+        ))
+        .expect("writer waits for GC release and succeeds");
+    assert!(snapshot.refs.is_empty());
+    // Shared custody is now held by the projection, excluding a new GC lease.
+    assert!(matches!(
+        node.try_object_gc_lease(),
+        Err(ObjectPublicationFenceRefusal::Busy)
+    ));
+    drop(projection);
+    gc_holder.join().unwrap();
+
+    // 2. Expired-deadline negative twin: GC holds LOCK_EX longer than the
+    //    writer's bounded timeout -> writer returns CancellationInProgress
+    //    without waiting past its own deadline.
+    let held2 = Arc::new(Barrier::new(2));
+    let held2_bg = Arc::clone(&held2);
+    let bg_root2 = fabric_root.clone();
+    let gc_long = thread::spawn(move || {
+        let lease = ObjectPublicationLease::deletion(&bg_root2).unwrap();
+        held2_bg.wait();
+        thread::sleep(Duration::from_millis(250));
+        drop(lease);
+    });
+    held2.wait();
+
+    let started = Instant::now();
+    let projection = node
+        .durable_admission_projection(&context)
+        .expect("busy GC lease defers into async wait");
+    let short_request = node.session_request_context_with_timeout(Duration::from_millis(30));
+    let expired = node.runtime().block_on(projection.snapshot_async(
+        &node.authority,
+        short_request.authority(),
+        &basis,
+        &head,
+    ));
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            expired,
+            Err(AsyncProjectionFailure::Unavailable(
+                RefusalCode::CancellationInProgress
+            ))
+        ),
+        "expired deadline while waiting for GC lease must return CancellationInProgress, got {expired:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(220),
+        "writer must stop at its own deadline rather than outliving GC hold (elapsed={elapsed:?})"
+    );
+    drop(projection);
+    gc_long.join().unwrap();
+
+    // 3. Real non-busy custody I/O failure still fails closed immediately with
+    //    DurabilityProfileUnavailable rather than spinning.
+    #[cfg(unix)]
+    {
+        let lock_path = fabric_root.join("object-publication-v1.lock");
+        let _ = fs::remove_file(&lock_path);
+        let outside = root.0.join("decoy-lock-target");
+        std::os::unix::fs::symlink(&outside, &lock_path).unwrap();
+        let io_err = node.durable_admission_projection(&context).unwrap_err();
+        assert!(
+            matches!(
+                io_err,
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable
+                )
+            ),
+            "symlink custody lock must fail closed immediately with DurabilityProfileUnavailable, got {io_err:?}"
+        );
+        let _ = fs::remove_file(&lock_path);
+    }
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn staging_custody_waits_for_gc_sweep_and_honors_cancellation_and_bounds() {
+    use fgit_object_fabric::fabric::StorageOperation;
+    use std::fs::OpenOptions;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let root = Scratch::new();
+    let (node, _) = open(&root);
+    let fabric_root = node.fabric.root().to_path_buf();
+    // Initialize the canonical 0o600 staging-owner-v1.lock anchor.
+    node.fabric
+        .sweep_abandoned_staging_controlled(true, 16, &mut || true)
+        .expect("initial staging sweep initializes custody anchor");
+    let staging_lock = fabric_root.join("staging-owner-v1.lock");
+    let verified = node
+        .verified_git_object(ObjectType::Blob, b"staging-wait-payload".to_vec())
+        .unwrap();
+
+    // 1. Permitted twin: GC's abandoned-staging sweep holds LOCK_EX on
+    //    staging-owner-v1.lock for 60ms; a concurrent writer waits
+    //    cooperatively and stages cleanly without DurabilityProfileUnavailable.
+    let held = Arc::new(Barrier::new(2));
+    let held_bg = Arc::clone(&held);
+    let lock_path1 = staging_lock.clone();
+    let gc_sweep = thread::spawn(move || {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path1)
+            .unwrap();
+        file.lock().unwrap();
+        held_bg.wait();
+        thread::sleep(Duration::from_millis(60));
+        file.unlock().unwrap();
+    });
+    held.wait();
+
+    let (ledger, batch) = node
+        .stage_synced_git_objects(std::slice::from_ref(&verified), &mut || true)
+        .expect("writer waits cooperatively for bounded GC staging sweep");
+    batch.abandon().unwrap();
+    assert!(ledger.close().is_quiescent());
+    gc_sweep.join().unwrap();
+
+    // 2. Cancelled-deadline negative twin: live() turns false at 30ms while
+    //    GC holds staging-owner-v1.lock for 250ms -> returns
+    //    RuntimeCheckpointRejected promptly without waiting out GC.
+    let held2 = Arc::new(Barrier::new(2));
+    let held2_bg = Arc::clone(&held2);
+    let lock_path2 = staging_lock.clone();
+    let gc_long = thread::spawn(move || {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path2)
+            .unwrap();
+        file.lock().unwrap();
+        held2_bg.wait();
+        thread::sleep(Duration::from_millis(250));
+        file.unlock().unwrap();
+    });
+    held2.wait();
+
+    let started = Instant::now();
+    let cancelled = node.stage_synced_git_objects(std::slice::from_ref(&verified), &mut || {
+        started.elapsed() < Duration::from_millis(30)
+    });
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(
+            cancelled,
+            Err(NodeRefusal::Fabric(ref error))
+                if **error == StoreRefusal::RuntimeCheckpointRejected
+        ),
+        "cancelled writer waiting on staging custody must return RuntimeCheckpointRejected, got {cancelled:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "cancelled writer must stop at its own deadline rather than outliving GC hold (elapsed={elapsed:?})"
+    );
+
+    // 3. Bounded fallback wait: even when live() remains true, the helper's
+    //    ceiling returns the original WouldBlock refusal rather than hanging.
+    let bounded_start = Instant::now();
+    let mut always_live = || true;
+    let bounded = crate::receive_staging::retry_while_staging_busy_within::<(), _>(
+        &mut always_live,
+        Duration::from_millis(25),
+        |_| {
+            Err(NodeRefusal::from(StoreRefusal::StorageIo {
+                operation: StorageOperation::WriteStage,
+                kind: std::io::ErrorKind::WouldBlock,
+            }))
+        },
+    );
+    let bounded_elapsed = bounded_start.elapsed();
+    assert!(
+        matches!(
+            bounded,
+            Err(NodeRefusal::Fabric(ref error))
+                if matches!(
+                    **error,
+                    StoreRefusal::StorageIo {
+                        operation: StorageOperation::WriteStage,
+                        kind: std::io::ErrorKind::WouldBlock,
+                    }
+                )
+        ),
+        "bounded staging wait ceiling must return original WouldBlock refusal, got {bounded:?}"
+    );
+    assert!(
+        bounded_elapsed < Duration::from_millis(150),
+        "bounded staging wait must honor max_wait ceiling (elapsed={bounded_elapsed:?})"
+    );
+    gc_long.join().unwrap();
+
+    // 4. Non-busy staging custody failure (symlink anchor) fails closed
+    //    immediately without waiting.
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(&staging_lock);
+        let outside = root.0.join("decoy-staging-lock-target");
+        std::os::unix::fs::symlink(&outside, &staging_lock).unwrap();
+        let io_start = Instant::now();
+        let io_err = node.stage_synced_git_objects(std::slice::from_ref(&verified), &mut || true);
+        let io_elapsed = io_start.elapsed();
+        assert!(
+            matches!(
+                io_err,
+                Err(NodeRefusal::Fabric(ref error))
+                    if matches!(
+                        **error,
+                        StoreRefusal::StorageIo {
+                            operation: StorageOperation::WriteStage,
+                            kind: std::io::ErrorKind::InvalidInput,
+                        }
+                    )
+            ),
+            "symlink staging lock must fail closed immediately with InvalidInput, got {io_err:?}"
+        );
+        assert!(
+            io_elapsed < Duration::from_millis(100),
+            "non-busy staging I/O failure must not spin (elapsed={io_elapsed:?})"
+        );
+        let _ = fs::remove_file(&staging_lock);
+    }
+
+    node.shutdown().unwrap();
+}

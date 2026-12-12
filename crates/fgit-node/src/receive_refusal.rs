@@ -88,6 +88,9 @@ pub fn request_cause(error: &NodeSmartHttpRefusal) -> Option<String> {
         NodeSmartHttpRefusal::ReceiveTransport(transport) => match transport.as_ref() {
             NodeReceiveTransportRefusal::Admission(admission) => match admission.as_ref() {
                 AdmissionError::Receive(error) => return storage_cause(error),
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                ) => return Some(durability_unavailable_cause()),
                 _ => return None,
             },
             _ => return None,
@@ -127,6 +130,9 @@ fn transport_cause(error: &NodeReceiveTransportRefusal) -> Option<String> {
         }
         NodeReceiveTransportRefusal::Admission(error) => match error.as_ref() {
             AdmissionError::Receive(error) => storage_cause(error),
+            AdmissionError::AsyncProjectionUnavailable(
+                RefusalCode::DurabilityProfileUnavailable,
+            ) => Some(durability_unavailable_cause()),
             _ => None,
         },
         _ => None,
@@ -136,17 +142,19 @@ fn transport_cause(error: &NodeReceiveTransportRefusal) -> Option<String> {
 /// Verified objects that this node could not write or sync (a full disk, a
 /// descriptor or quota limit, an I/O error) are its own durability failure.
 /// The pusher is told so rather than that its objects failed validation; the
-/// failure names no path (frankengit-vp29).
+/// failure names no path (frankengit-vp29, frankengit-i4ot).
+fn durability_unavailable_cause() -> String {
+    "this server could not durably store the pushed objects \
+     (DurabilityProfileUnavailable); retry later"
+        .to_owned()
+}
+
 fn storage_cause(error: &ReceiveError) -> Option<String> {
     matches!(
         error,
         ReceiveError::AuthoritativeRefusal(RefusalCode::DurabilityProfileUnavailable)
     )
-    .then(|| {
-        "this server could not durably store the pushed objects \
-         (DurabilityProfileUnavailable); retry later"
-            .to_owned()
-    })
+    .then(durability_unavailable_cause)
 }
 
 fn receive_cause(error: &ReceiveError) -> Option<String> {
@@ -332,7 +340,17 @@ mod tests {
                 NodeReceiveTransportRefusal::Admission(Box::new(AdmissionError::Receive(error))),
             ))
         };
-        for error in [receive(storage.clone()), admission(storage)] {
+        for error in [
+            receive(storage.clone()),
+            admission(storage),
+            NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                )),
+            )),
+        ] {
             assert_eq!(client_cause(&error).as_deref(), Some(expected), "{error:?}");
             assert_eq!(
                 request_cause(&error).as_deref(),
@@ -340,6 +358,14 @@ mod tests {
                 "{error:?}"
             );
         }
+        // Other non-durability async projection refusals keep the generic line.
+        let other_projection = NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceInvalid),
+            )),
+        ));
+        assert_eq!(client_cause(&other_projection), None);
+        assert_eq!(request_cause(&other_projection), None);
         let verdict = ReceiveError::AuthoritativeRefusal(RefusalCode::EvidenceInvalid);
         for error in [receive(verdict.clone()), admission(verdict)] {
             assert_eq!(client_cause(&error), None, "{error:?}");

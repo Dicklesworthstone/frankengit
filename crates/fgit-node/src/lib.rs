@@ -2995,9 +2995,13 @@ struct AsyncMaterializedBasis {
 #[derive(Debug)]
 pub struct DurableAsyncAdmissionProjection<'materializer> {
     materializer: &'materializer DurableAdmissionMaterializer,
+    /// Owning node used to wait cooperatively for shared publication custody
+    /// under the caller's request deadline when physical GC momentarily holds
+    /// the exclusive deletion lease (frankengit-i4ot).
+    custody_owner: Option<&'materializer OneNode>,
     /// Shared native publication custody survives preparation, every CAS/replan
     /// and outcome resolution. GC cannot unlink additions in this interval.
-    object_publication: Option<object_publication::PublicationCustody<'materializer>>,
+    object_publication: Mutex<Option<object_publication::PublicationCustody<'materializer>>>,
     outcome_checkpoint_fabric: Option<&'materializer LocalFilesystemFabric>,
     context: AdmissionContext,
     authentication: Option<AdmissionAuthentication>,
@@ -3029,7 +3033,8 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
     ) -> Self {
         Self {
             materializer,
-            object_publication: None,
+            custody_owner: None,
+            object_publication: Mutex::new(None),
             outcome_checkpoint_fabric: None,
             context,
             authentication: None,
@@ -3113,6 +3118,34 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         self.publication = publication;
         self
     }
+    async fn ensure_object_publication_custody(
+        &self,
+        cx: &FsqliteCx,
+    ) -> Result<(), AsyncProjectionFailure> {
+        {
+            let guard = self.object_publication.lock().map_err(|_| {
+                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+            })?;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let Some(node) = self.custody_owner else {
+            return Ok(());
+        };
+        let custody = node
+            .wait_object_publication_custody_in(cx, || self.source_publication_checkpoint(cx))
+            .await
+            .map_err(AsyncProjectionFailure::Unavailable)?;
+        let mut guard = self.object_publication.lock().map_err(|_| {
+            AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+        })?;
+        if guard.is_none() {
+            *guard = Some(custody);
+        }
+        Ok(())
+    }
+
     /// Stages a ref-only decision against an authenticated head and its
     /// driver-owned ref overlay. Both single-command and microbatch entrypoints
     /// use this path, preserving protection, evidence and durable staging.
@@ -3129,6 +3162,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         closure: &ValidatedClosure,
         pending: Option<&mut evidence_staging::PendingRefEvidence>,
     ) -> Result<CommitMaterialization, AsyncProjectionFailure> {
+        self.ensure_object_publication_custody(cx).await?;
         self.source_publication_checkpoint(cx)
             .map_err(AsyncProjectionFailure::Unavailable)?;
         let bodies = if let Some(proof) = self.source_publication {
@@ -3235,12 +3269,17 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 .publish(publication.fabric, &mut || !is_cancelled())
                 .map_err(|error| AsyncProjectionFailure::Unavailable(publication_refusal(error)))?;
         }
-        if let Some(custody) = &self.object_publication {
-            custody
-                .verify_additions(&closure.objects, inherited_closure, &mut || !is_cancelled())
-                .map_err(|error| {
-                    AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                })?;
+        {
+            let custody_guard = self.object_publication.lock().map_err(|_| {
+                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+            })?;
+            if let Some(custody) = custody_guard.as_ref() {
+                custody
+                    .verify_additions(&closure.objects, inherited_closure, &mut || !is_cancelled())
+                    .map_err(|error| {
+                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                    })?;
+            }
         }
         // Stage the opaque preparation's exact evidence, ref state and closure
         // together where the existing immutable batch envelope permits. No
@@ -3378,6 +3417,7 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
         basis: &'a PublicationBasis,
         authenticated: &'a AuthenticatedHead,
     ) -> Result<AdmissionSnapshot, AsyncProjectionFailure> {
+        self.ensure_object_publication_custody(cx).await?;
         let catch_up = cx.create_child();
         let is_cancelled = || catch_up.checkpoint().is_err();
         let materialized = self
@@ -3615,6 +3655,7 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
                 RefusalCode::EvidenceInvalid,
             ));
         }
+        self.ensure_object_publication_custody(cx).await?;
         let prepared_basis = self
             .prepared
             .lock()
@@ -3667,16 +3708,21 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
             &is_cancelled,
         )
         .await?;
-        if let Some(custody) = &self.object_publication {
-            custody
-                .verify_additions(
-                    prepared.closure.objects(),
-                    Some(&resolved.selected_closure),
-                    &mut || !is_cancelled(),
-                )
-                .map_err(|error| {
-                    AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                })?;
+        {
+            let custody_guard = self.object_publication.lock().map_err(|_| {
+                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+            })?;
+            if let Some(custody) = custody_guard.as_ref() {
+                custody
+                    .verify_additions(
+                        prepared.closure.objects(),
+                        Some(&resolved.selected_closure),
+                        &mut || !is_cancelled(),
+                    )
+                    .map_err(|error| {
+                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                    })?;
+            }
         }
         self.materializer
             .stage_evidence_bodies_in(authority, cx, &prepared.evidence, &is_cancelled)
@@ -11652,7 +11698,22 @@ impl OneNode {
             DurableAsyncAdmissionProjection::new(&self.admission_materializer, context.clone())
                 .with_authentication(AdmissionAuthentication::OperatorAssertion)
                 .with_outcome_checkpoint_fabric(&self.outcome_checkpoint_fabric);
-        projection.object_publication = Some(self.object_publication_custody()?);
+        projection.custody_owner = Some(self);
+        match self.try_object_publication_custody() {
+            Ok(custody) => {
+                projection.object_publication = Mutex::new(Some(custody));
+            }
+            // If physical GC currently holds the exclusive deletion fence, defer
+            // acquisition into the async admission boundary so the writer waits
+            // cooperatively under its own request deadline instead of failing
+            // immediately with DurabilityProfileUnavailable (frankengit-i4ot).
+            Err(object_publication::ObjectPublicationFenceRefusal::Busy) => {}
+            Err(object_publication::ObjectPublicationFenceRefusal::Io(_)) => {
+                return Err(AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                ));
+            }
+        }
         Ok(projection)
     }
 
@@ -14152,30 +14213,34 @@ impl OneNode {
         let count = u64::try_from(objects.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
         let resources =
             ResourceVector::from_grades(&[(Grade::Bytes, bytes), (Grade::Objects, count)]);
-        let ledger = ObligationLedger::root(
-            RegionId::new(1),
-            LeakDisposition::RecordAndContinue,
-            resources,
-        );
-        let grant = match ledger.grant(resources) {
-            Ok(grant) => grant,
-            Err(error) => {
-                return if ledger.close().is_quiescent() {
-                    Err(NodeRefusal::from(error))
-                } else {
-                    Err(NodeRefusal::ResourceContainment)
-                };
+        receive_staging::retry_while_staging_busy(live, |live| {
+            let ledger = ObligationLedger::root(
+                RegionId::new(1),
+                LeakDisposition::RecordAndContinue,
+                resources,
+            );
+            let grant = match ledger.grant(resources) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    return if ledger.close().is_quiescent() {
+                        Err(NodeRefusal::from(error))
+                    } else {
+                        Err(NodeRefusal::ResourceContainment)
+                    };
+                }
+            };
+            let outcome = self.fabric.put_batch_if_absent(
+                objects,
+                PlacementAdmission::new(&ledger, grant),
+                live,
+            );
+            // As for a single placement: a leaked region outranks the fabric's own
+            // refusal.
+            if !ledger.close().is_quiescent() {
+                return Err(NodeRefusal::ResourceContainment);
             }
-        };
-        let outcome =
-            self.fabric
-                .put_batch_if_absent(objects, PlacementAdmission::new(&ledger, grant), live);
-        // As for a single placement: a leaked region outranks the fabric's own
-        // refusal.
-        if !ledger.close().is_quiescent() {
-            return Err(NodeRefusal::ResourceContainment);
-        }
-        outcome.map(|_| ()).map_err(NodeRefusal::from)
+            outcome.map(|_| ()).map_err(NodeRefusal::from)
+        })
     }
 
     /// Reads one exact immutable Git object under the node's buffered limit.

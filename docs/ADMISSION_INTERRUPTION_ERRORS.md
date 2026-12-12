@@ -24,9 +24,24 @@ timeout or a lost immutable-write response is not malformed revocation evidence.
 | Lost authority response without a known cancellation cause | `ExternalEffectIndeterminate` |
 | Explicit authority throttling or capacity/body-size limit | `ResourceBudgetExceeded` |
 | Decision-history replay bound exhausted | `ResourceBudgetExceeded` |
-| Unavailable or unsupported authority service | `DurabilityProfileUnavailable` |
+| Unavailable or unsupported authority service, or custody-fence I/O failure (retryable) | `DurabilityProfileUnavailable` |
 | Already classified projection error | Its existing code |
 | Actual malformed receipt, invalid evidence or absent selected body | The existing boundary-specific integrity code |
+
+When physical GC (`gc --apply`) holds an exclusive local custody fence to
+revalidate and unlink real unretained orphan objects (`object-publication-v1.lock`)
+or sweep abandoned staging entries (`staging-owner-v1.lock`, `frankengit-i4ot`),
+GC pre-warms its authority projection before acquiring the exclusive object
+publication lease and concurrent durable writers wait cooperatively for shared
+custody within their own request deadline (plus a bounded fallback ceiling when
+no request deadline is attached) instead of failing immediately with
+`DurabilityProfileUnavailable`. If a writer's request deadline expires or is
+cancelled while waiting, it returns `CancellationInProgress` without advancing
+the authority head; real custody-fence I/O failures (or exhaustion of a
+deadline-less fallback bound) fail closed with retryable
+`DurabilityProfileUnavailable`, and receive transports surface the same
+retryable client-visible cause for both `ReceiveError::AuthoritativeRefusal`
+and `AdmissionError::AsyncProjectionUnavailable` durability failures.
 
 The conversion inspects the error that actually occurred. It does not poll the
 current clock to relabel a detected corrupt frame as cancellation. Exact native

@@ -22,8 +22,11 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use fgit_admission::{AdmissionError, PermittedObjectClosure};
+#[cfg(test)]
+use fgit_admission::AdmissionError;
+use fgit_admission::PermittedObjectClosure;
 use fgit_authority::{AsyncAuthorityStore, AuthenticatedHead, ImmutableRead};
 use fgit_chronicle::VerifiedPublication;
 use fgit_object_fabric::fabric::{StorageOperation, StoreRefusal};
@@ -202,6 +205,7 @@ impl OneNode {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn object_publication_custody(
         &self,
     ) -> Result<PublicationCustody<'_>, AdmissionError> {
@@ -220,6 +224,70 @@ impl OneNode {
             lease: Some(lease),
             verified_additions: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// Acquire shared publication custody, waiting cooperatively on the node's
+    /// Asupersync runtime while a concurrent physical GC sweep holds the
+    /// exclusive deletion lease (frankengit-i4ot). Bounded strictly by the
+    /// request's own cancellation/deadline context and optional extra
+    /// checkpoint; non-busy I/O failures fail closed immediately without
+    /// waiting.
+    pub(crate) async fn wait_object_publication_custody_in(
+        &self,
+        cx: &crate::FsqliteCx,
+        extra_checkpoint: impl Fn() -> Result<(), RefusalCode>,
+    ) -> Result<PublicationCustody<'_>, RefusalCode> {
+        const INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+        const MAX_BACKOFF: Duration = Duration::from_millis(25);
+        // Hard upper bound for callers without an attached request deadline so
+        // no caller can wait indefinitely behind an external maintenance lock.
+        const FALLBACK_MAX_WAIT: Duration = Duration::from_secs(10);
+        let started_at = self.runtime.now();
+        let mut backoff = INITIAL_BACKOFF;
+        loop {
+            match crate::checkpoint_pack_context(cx) {
+                crate::PackContextCheckpoint::Live => {}
+                crate::PackContextCheckpoint::Stopped {
+                    budget_exhaustion: Some(fgit_runtime::Exhaustion::Deadline) | None,
+                } => return Err(RefusalCode::CancellationInProgress),
+                crate::PackContextCheckpoint::Stopped {
+                    budget_exhaustion: Some(_),
+                } => return Err(RefusalCode::ResourceBudgetExceeded),
+            }
+            extra_checkpoint()?;
+            match self.try_object_publication_custody() {
+                Ok(custody) => return Ok(custody),
+                Err(ObjectPublicationFenceRefusal::Io(_)) => {
+                    return Err(RefusalCode::DurabilityProfileUnavailable);
+                }
+                Err(ObjectPublicationFenceRefusal::Busy) => {}
+            }
+            let now = self.runtime.now();
+            let step = if let Some(deadline) = cx
+                .attached_native_cx()
+                .and_then(|native| native.budget().deadline)
+            {
+                if now >= deadline {
+                    return Err(RefusalCode::CancellationInProgress);
+                }
+                let remaining = Duration::from_nanos(deadline.duration_since(now));
+                backoff.min(remaining)
+            } else {
+                let elapsed = Duration::from_nanos(now.duration_since(started_at));
+                let Some(remaining) = FALLBACK_MAX_WAIT.checked_sub(elapsed) else {
+                    return Err(RefusalCode::DurabilityProfileUnavailable);
+                };
+                if remaining.is_zero() {
+                    return Err(RefusalCode::DurabilityProfileUnavailable);
+                }
+                backoff.min(remaining)
+            };
+            if step.is_zero() {
+                return Err(RefusalCode::CancellationInProgress);
+            }
+            asupersync::time::sleep(now, step).await;
+            backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+        }
     }
 
     pub(crate) fn try_object_publication_lease(
