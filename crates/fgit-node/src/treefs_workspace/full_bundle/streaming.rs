@@ -190,7 +190,7 @@ impl PermittedClosureTraversalSource for BoundedStreamSelectionSource<'_, '_> {
         self.source.session_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         let (kind, length) = self.source.read_object_header_within(id, usize::MAX)?;
         let maximum = if kind == ObjectType::Blob {
             self.maximum_blob_bytes

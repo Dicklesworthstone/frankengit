@@ -4932,7 +4932,7 @@ impl PermittedClosureTraversalSource for CeiledFabricSource<'_, '_> {
         self.inner.session_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.inner.object_references_within(id, self.ceiling)
     }
 }
@@ -5205,7 +5205,9 @@ trait PermittedClosureTraversalSource {
     fn object_format(&self) -> GitHashAlgorithm;
 
     fn selection_checkpoint(&self) -> Result<(), PackWriteError>;
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError>;
+    /// Retain native order and multiplicity. Verified graph adapters can
+    /// borrow their edge slices, while fabric readers own the parsed IDs.
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError>;
 }
 
 impl PermittedClosureTraversalSource for VerifiedFabricPackSource<'_> {
@@ -5217,7 +5219,7 @@ impl PermittedClosureTraversalSource for VerifiedFabricPackSource<'_> {
         self.session_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.object_references(id)
     }
 }
@@ -5339,7 +5341,10 @@ fn reachable_within_permitted_closure_bounded(
                 )
                 .into());
             }
-            if !closure.objects().contains(&reference) || visited.contains(&reference) {
+            // Only permitted IDs enter this walk's visited set. A shared
+            // child still pays the edge budget and checkpoint above, but
+            // needs no second lookup in the authenticated closure.
+            if visited.contains(&reference) || !closure.objects().contains(&reference) {
                 continue;
             }
             let next_nodes = visited.len().saturating_add(1);
@@ -14879,6 +14884,7 @@ mod tests {
         edges: BTreeMap<GitOid, Vec<GitOid>>,
         checkpoints: Cell<usize>,
         reference_reads: Cell<usize>,
+        edges_yielded: Cell<usize>,
     }
 
     impl super::PermittedClosureTraversalSource for GraphTraversalSource {
@@ -14892,10 +14898,21 @@ mod tests {
             Ok(())
         }
 
-        fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, fgit_pack::PackWriteError> {
+        fn references(
+            &self,
+            id: &GitOid,
+        ) -> Result<impl IntoIterator<Item = GitOid>, fgit_pack::PackWriteError> {
             self.reference_reads
                 .set(self.reference_reads.get().saturating_add(1));
-            Ok(self.edges.get(id).cloned().unwrap_or_default())
+            Ok(self
+                .edges
+                .get(id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .inspect(|_| {
+                    self.edges_yielded.set(self.edges_yielded.get() + 1);
+                }))
         }
     }
 
@@ -15184,6 +15201,7 @@ mod tests {
             ]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         let limits = fgit_pack::PackLimits {
             max_entries: 4,
@@ -15209,6 +15227,7 @@ mod tests {
             source.checkpoints.get() > 0,
             "selection probes liveness even before reads"
         );
+        assert_eq!(source.edges_yielded.get(), 5);
 
         let absent = graph_oid(0x7f);
         assert!(matches!(
@@ -15231,6 +15250,7 @@ mod tests {
             edges: BTreeMap::from([(a, vec![b])]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert!(matches!(
             super::reachable_within_permitted_closure(
@@ -15254,6 +15274,7 @@ mod tests {
             edges: BTreeMap::from([(a, vec![b])]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert!(matches!(
             super::reachable_within_permitted_closure(
@@ -15280,6 +15301,7 @@ mod tests {
             edges: BTreeMap::from([(a, vec![b])]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert!(
             super::reachable_within_permitted_closure(
@@ -15306,6 +15328,7 @@ mod tests {
             edges: BTreeMap::from([(a, Vec::new())]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert_eq!(
             super::reachable_within_permitted_closure(
@@ -15366,6 +15389,20 @@ mod tests {
                 "{expected} refuses at N+1 rather than borrowing another traversal dimension"
             );
         }
+
+        // Stop on the duplicate edge that exceeds the budget, before
+        // consuming the rest of the current object's adjacency list.
+        source.edges_yielded.set(0);
+        assert!(matches!(
+            super::selected_pack_ids_and_held_with_edge_limit(
+                &source, &closure, Some(&[a]), &[], &limits, 1
+            ),
+            Err(super::NodePackMaterializationRefusal::Pack(error))
+                if matches!(error.as_ref(), fgit_pack::PackWriteError::Pack(
+                    fgit_pack::PackError::EntryCountLimit { actual: 2, limit: 1 }
+                ))
+        ));
+        assert_eq!(source.edges_yielded.get(), 2);
 
         let node_scratch = ScratchDirectory::new();
         let (node, _) = OneNode::init(test_config(node_scratch.path().to_path_buf()))

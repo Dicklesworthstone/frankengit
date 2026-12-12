@@ -909,6 +909,47 @@ fn selection_honors_configured_graph_edge_budget_above_pack_entry_cap_with_refus
             .unwrap();
         assert_eq!(actual, prior);
 
+        // Both want and have walks visit the same eight tree entries. A
+        // repeated child consumes an edge and a poll but only one held ID.
+        // The foreign have must not widen that set.
+        let mut incremental = fetch(commit);
+        incremental.haves = vec![git_object_id(format, GitObjectKind::Blob, b"foreign"), tree];
+        let select = |mut live: &mut dyn FnMut() -> bool| {
+            scope.prepare_selection(
+                &incremental,
+                &node.selected_pack_limits,
+                usize::MAX,
+                &mut |_, _| panic!("unfiltered fetch"),
+                &mut live,
+            )
+        };
+        let mut polls = 0;
+        let (keys, held, expanded) = select(&mut || {
+            polls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(selected_ids(&keys), BTreeSet::from([commit]));
+        assert_eq!(held, BTreeSet::from([tree, blob]));
+        assert_eq!(expanded, scope.objects[&commit].size);
+        assert!(polls >= 9 + 8);
+        for stop in 1..=polls {
+            let mut seen = 0;
+            let result = select(&mut || {
+                seen += 1;
+                seen < stop
+            });
+            assert!(
+                matches!(result, Err(NodePackMaterializationRefusal::Pack(error))
+                if matches!(error.as_ref(), PackWriteError::Pack(PackError::DeadlineExceeded)))
+            );
+            assert_eq!(seen, stop);
+        }
+        let (retry, retry_held, retry_bytes) = select(&mut || true).unwrap();
+        assert_eq!(retry, keys);
+        assert_eq!(retry_held, held);
+        assert_eq!(retry_bytes, expanded);
+
         // Paired refusal twin at exact - 1 edges: both selection paths refuse
         // with the true configured edge ceiling rather than max_entries.
         scope.max_edges = 8;

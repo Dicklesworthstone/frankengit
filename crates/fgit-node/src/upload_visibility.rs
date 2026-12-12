@@ -792,14 +792,22 @@ impl<F: FnMut() -> bool> PermittedClosureTraversalSource for PreparedGraphSelect
         }
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.selection_checkpoint()?;
-        let object = self
-            .objects
-            .get(id)
-            .ok_or(PackWriteError::MissingCanonicalObject(*id))?;
-        Ok(object.edges.iter().map(|(child, _)| *child).collect())
+        graph_references(self.objects, id)
     }
+}
+
+/// Read each edge only as the bounded selection walk advances. In
+/// particular, a refusal partway through a wide tree leaves its tail alone.
+fn graph_references<'a>(
+    objects: &'a BTreeMap<GitOid, partial_clone::FilterObject>,
+    id: &GitOid,
+) -> Result<impl Iterator<Item = GitOid> + 'a, PackWriteError> {
+    let object = objects
+        .get(id)
+        .ok_or(PackWriteError::MissingCanonicalObject(*id))?;
+    Ok(object.edges.iter().map(|(child, _)| *child))
 }
 
 #[cfg(test)]
@@ -1447,13 +1455,9 @@ impl<S: PermittedClosureTraversalSource> PermittedClosureTraversalSource
         self.source.selection_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.source.selection_checkpoint()?;
-        let object = self
-            .objects
-            .get(id)
-            .ok_or(PackWriteError::MissingCanonicalObject(*id))?;
-        Ok(object.edges.iter().map(|(child, _)| *child).collect())
+        graph_references(self.objects, id)
     }
 }
 
