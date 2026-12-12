@@ -414,11 +414,17 @@ fn restore_lock_waits_out_a_transient_holder_and_refuses_a_persistent_one() {
     let holder = open();
     holder.lock().unwrap();
     let waiter = open();
+    assert!(
+        matches!(waiter.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "a second description must not share the holder's lock"
+    );
+    // Taken before the spawn, so the release is at least 150 ms after it
+    // however the two threads are scheduled.
+    let started = Instant::now();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
         drop(holder);
     });
-    let started = Instant::now();
     lock_restore_custody(&waiter, Duration::from_secs(5)).unwrap();
     assert!(
         started.elapsed() >= Duration::from_millis(100),
