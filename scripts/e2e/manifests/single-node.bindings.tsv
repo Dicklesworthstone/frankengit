@@ -1,0 +1,75 @@
+# franken-suite-bindings-v1
+# Independently reviewed suite-to-owner, claim, execution-method, target, and
+# shared-attribution bindings for the single-node release profile (frankengit-d8bn).
+# Consumer: frankengit-fxol and scripts/verify_release_single_node.py.
+#
+# Columns (tab-separated):
+#   suite_id                exact derived suite ID matching scripts/e2e/manifests/single-node.tsv
+#   owning_bead             authorized kept FG-091 owner bead in registries/release_profiles.tsv
+#   gate                    allowed release gate (g0..g6)
+#   targets                 allowed target class expression (any | comma-separated linux/macos/windows)
+#   proof_class             declared claim class (mechanism | differential | fault | security)
+#   expected_evidence_kind  permitted execution method(s) from FGE_KINDS (comma-separated)
+#   script_bead             emitted fge_context bead ID, or "-" for direct_script_unannotated
+#   attribution_kind        direct | direct_script_unannotated | shared
+#   attribution_reason      explicit reviewed rationale for shared attribution, else "-"
+#   consumer                reviewing consumer bead for shared attribution, else "-"
+suite_id	owning_bead	gate	targets	proof_class	expected_evidence_kind	script_bead	attribution_kind	attribution_reason	consumer
+suites-account_security-account_security_corpus	frankengit-fg042c-account-security-evidence-9xq9	g5	linux	security	cargo-test-wrapper	frankengit-fg042c-account-security-evidence-9xq9	direct	-	-
+suites-account_security-auth_recovery_races	frankengit-fg042c-account-security-evidence-9xq9	g5	linux	security	cargo-test-wrapper	frankengit-fg042c-account-security-evidence-9xq9	direct	-	-
+suites-adr-adr0010_reconciliation	frankengit-root-doctrine-x2mv.4.84	g0	any	mechanism	static-check,cargo-test-wrapper	frankengit-root-doctrine-x2mv.4.84	direct	-	-
+suites-agent-agent_adversarial	frankengit-fg030c-agent-adversarial-diw	g4	linux	security	cargo-test-wrapper	frankengit-fg030c-agent-adversarial-diw	direct	-	-
+suites-agent-effect_broker_ledger	frankengit-fg073-effect-broker-ledger-7kh3	g4	any	security	cargo-test-wrapper	frankengit-fg073-effect-broker-ledger-7kh3	direct	-	-
+suites-agent-verifier_independence	frankengit-fg072-verifier-independence-0vuk	g4	any	security	cargo-test-wrapper	frankengit-fg072-verifier-independence-0vuk	direct	-	-
+suites-authority-sqlite_crash_equivalence	frankengit-fg005b-sqlite-crash-equiv-gda	g1	linux	mechanism	cargo-test-wrapper	frankengit-fg005b-sqlite-crash-equiv-gda	direct	-	-
+suites-calm-calm_conformance	frankengit-fg070-calm-conformance-0ttf	g1	any	mechanism	static-check	frankengit-fg070-calm-conformance-0ttf	direct	-	-
+suites-checker-constellation_gate	frankengit-fg001b-checker-version-universe-hcs	g0	any	mechanism	cargo-test-wrapper	frankengit-fg001b-checker-version-universe-hcs	direct	-	-
+suites-checker-crate_graph_constitution	frankengit-fg001c-checker-crate-graph-vvr	g0	any	mechanism	cargo-test-wrapper	frankengit-fg001c-checker-crate-graph-vvr	direct	-	-
+suites-checker-dependency_shadowing_gate	frankengit-root-doctrine-x2mv.4.83	g0	any	mechanism	e2e-binary	frankengit-root-doctrine-x2mv.4.83	direct	-	-
+suites-checker-layer_constitution_gate	frankengit-fg087-layer-checker-m1fv	g0	any	mechanism	e2e-binary	frankengit-fg087-layer-checker-m1fv	direct	-	-
+suites-constitution-settled_decisions_gate	frankengit-root-doctrine-x2mv.4.85	g0	any	mechanism	static-check	frankengit-root-doctrine-x2mv.4.85	direct	-	-
+suites-crypto-key_abuse	frankengit-fg057b-crypto-keyabuse-mh89	g5	any	security	cargo-test-wrapper	frankengit-fg057b-crypto-keyabuse-mh89	direct	-	-
+suites-deflate-inflate_bomb_corpus	frankengit-fg092-inflate-codec-ff3u	g2	any	security	cargo-test-wrapper	frankengit-fg092-inflate-codec-ff3u	direct	-	-
+suites-diff-merge_differential	frankengit-fg044c-merge-evidence-utkg	g3	linux	differential	cargo-test-wrapper	frankengit-fg044c-merge-evidence-utkg	direct	-	-
+suites-doc-doc_equivalence	frankengit-fg027b-doc-evidence-vsx	g2	any	mechanism	static-check	frankengit-fg027b-doc-evidence-vsx	direct	-	-
+suites-forge-forge_merge_races	frankengit-fg029b-forge-evidence-bkk	g3	linux	mechanism	cargo-test-wrapper	frankengit-fg029b-forge-evidence-bkk	direct	-	-
+suites-git-object-notes_differential	frankengit-fg084-git-notes-9tos	g2	linux	differential	pinned-oracle	-	direct_script_unannotated	-	-
+suites-harness-harness_json	frankengit-fg000a-e2e-harness-4ci	g0	any	mechanism	static-check	-	direct_script_unannotated	-	-
+suites-harness-harness_mechanics	frankengit-fg000a-e2e-harness-4ci	g0	any	mechanism	static-check	-	direct_script_unannotated	-	-
+suites-harness-harness_portability	frankengit-fg000a-e2e-harness-4ci	g0	any	mechanism	static-check	-	direct_script_unannotated	-	-
+suites-license-license_consistency	frankengit-fg062-license-decision-cr5e	g6	any	mechanism	static-check	frankengit-fg062-license-decision-cr5e	direct	-	-
+suites-node-first_clone	frankengit-fg028b-e2e-campaign-ld7	g2	linux	mechanism	e2e-binary	-	direct_script_unannotated	-	-
+suites-node-incremental_fetch	frankengit-fg028b-e2e-campaign-ld7	g2	linux	differential	e2e-binary	-	direct_script_unannotated	-	-
+suites-node-tag_lifecycle	frankengit-fg097-tags-wsi1	g2	linux	mechanism	e2e-binary	frankengit-fg097-tags-wsi1	direct	-	-
+suites-obligations-runtime_evidence	frankengit-fg011b-runtime-evidence-ng0l	g1	any	mechanism	cargo-test-wrapper	frankengit-fg011b-runtime-evidence-ng0l	direct	-	-
+suites-policy-degradation_matrix	frankengit-fg088-degradation-matrix-3rvu	g6	any	mechanism	cargo-test-wrapper,e2e-binary	frankengit-fg088-degradation-matrix-3rvu	direct	-	-
+suites-policy-policy_rollout_replay	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	static-check	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
+suites-policy-protected_refs_breakglass	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	static-check	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
+suites-projection-projection_crash_rebuild	frankengit-fg093c-projection-evidence-5qky	g2	linux	mechanism	cargo-test-wrapper	frankengit-fg093c-projection-evidence-5qky	direct	-	-
+suites-projection-projection_substrate	frankengit-fg093c-projection-evidence-5qky	g2	linux	mechanism	cargo-test-wrapper	frankengit-fg093c-projection-evidence-5qky	direct	-	-
+suites-raptorq-raptorq_failure_domain	frankengit-fg077-raptorq-permeation-2zav.1	g3	linux	fault	cargo-test-wrapper,e2e-binary	frankengit-fg077-raptorq-permeation-2zav.1	direct	-	-
+suites-recovery-doctor_evidence	frankengit-fg051b-doctor-evidence-hpw5	g6	linux	mechanism	e2e-binary,cargo-test-wrapper	frankengit-fg051b-doctor-evidence-hpw5	direct	-	-
+suites-recovery-recovery_incident_matrix	frankengit-fg033c-recovery-campaign-q7v	g3	linux	fault	cargo-test-wrapper	frankengit-fg033c-recovery-campaign-q7v	direct	-	-
+suites-release-compat_ledger	frankengit-fg090-compat-ledger-u9y9	g6	linux	mechanism	e2e-binary,cargo-test-wrapper	frankengit-fg090-compat-ledger-u9y9	direct	-	-
+suites-release-dsr_policy_hygiene	frankengit-fg035-dsr-release-crz.1	g6	any	mechanism	e2e-binary	frankengit-fg035-dsr-release-crz.1	direct	-	-
+suites-release-dsr_release_contract	frankengit-fg035-dsr-release-crz	g6	linux	mechanism	cargo-test-wrapper	frankengit-fg035b-dsr-evidence-c6l	shared	child_blocker_evidence: fg035b is a direct blocking dependency of fg035 covering the DSR release contract	frankengit-fxol
+suites-release-fast_lane_baseline	frankengit-root-doctrine-x2mv.4.82	g0	linux	mechanism	cargo-test-wrapper,e2e-binary	frankengit-root-doctrine-x2mv.4.82	direct	-	-
+suites-repair-compaction_e2e	frankengit-root-doctrine-x2mv.4.87	g3	linux	mechanism	e2e-binary	frankengit-root-doctrine-x2mv.4.87	direct	-	-
+suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	linux	mechanism	cargo-test-wrapper	frankengit-fg078-scrub-scheduler-k57b	direct	-	-
+suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	linux	mechanism	e2e-binary	frankengit-root-doctrine-x2mv.4.10	shared	related_storage_maintenance_campaign: x2mv.4.10 storage maintenance E2E exercises the GC/compaction/scrub custody gated by x2mv.4.86	frankengit-fxol
+suites-runner-hostile_corpus	frankengit-fg034b-ci-corpus-kzi	g4	linux	security	cargo-test-wrapper	frankengit-fg034b-ci-corpus-kzi	direct	-	-
+suites-security-account_security_corpus	frankengit-fg042c-account-security-evidence-9xq9	g5	linux	security	cargo-test-wrapper	frankengit-fg042c-account-security-evidence-9xq9	direct	-	-
+suites-security-auth_recovery_races	frankengit-fg042c-account-security-evidence-9xq9	g5	linux	security	cargo-test-wrapper	frankengit-fg042c-account-security-evidence-9xq9	direct	-	-
+suites-security-resource_ceilings	frankengit-fg066-security-campaign-soby	g5	linux	security	cargo-test-wrapper	frankengit-fg066b-resource-ceilings-n221	shared	child_blocker_evidence: fg066b is a direct blocking dependency of fg066 covering resource ceiling security limits	frankengit-fxol
+suites-security-submodule_nondelegation	frankengit-fg085b-submodule-nondelegation-s87u	g5	linux	security	pinned-oracle	frankengit-fg085b-submodule-nondelegation-s87u	direct	-	-
+suites-security-webhook_ssrf_corpus	frankengit-fg046b-webhook-ssrf-rdro	g5	linux	security	cargo-test-wrapper	frankengit-fg046b-webhook-ssrf-rdro	direct	-	-
+suites-transport-ssh_transport_security	frankengit-fg047b-ssh-security-m9rr	g5	linux	security	e2e-binary	frankengit-fg047b-ssh-security-m9rr	direct	-	-
+suites-treefs-crash_matrix	frankengit-fg076-treefs-crash-matrix-mnmu	g2	linux	fault	cargo-test-wrapper	-	direct_script_unannotated	-	-
+suites-treefs-export_crash	frankengit-fg076-treefs-crash-matrix-mnmu	g2	linux	fault	cargo-test-wrapper	frankengit-fg026d-treefs-export-evidence-5hsh	shared	shared_treefs_export_crash_coverage: fg026d export crash harness co-gating TreeFS crash/atomicity matrix for fg076	frankengit-fxol
+suites-wire-receivepack_adversarial	frankengit-fg019c-receivepack-adversarial-sht	g2	linux	differential	cargo-test-wrapper	frankengit-fg019c-receivepack-adversarial-sht	direct	-	-
+suites-wire-receivepack_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	linux	differential	pinned-oracle	frankengit-fg019c-receivepack-adversarial-sht	direct	-	-
+suites-wire-receivepack_push_differential	frankengit-fg019c-receivepack-adversarial-sht	g2	linux	differential	pinned-oracle	frankengit-fg019c-receivepack-adversarial-sht	direct	-	-
+suites-workflow-merge_queue_races	frankengit-fg083b-merge-queue-races-ipfh	g3	linux	fault	cargo-test-wrapper,e2e-binary	frankengit-fg083b-merge-queue-races-ipfh	direct	-	-
+suites-workflow-workflow_crash_cancel	frankengit-fg095c-workflow-evidence-6opd	g2	any	mechanism	cargo-test-wrapper	frankengit-fg095c-workflow-evidence-6opd	direct	-	-
+suites-workflow-workflow_execution	frankengit-fg095c-workflow-evidence-6opd	g2	any	mechanism	cargo-test-wrapper	frankengit-fg095c-workflow-evidence-6opd	direct	-	-
+suites-workflow-workflow_lowering	frankengit-fg095c-workflow-evidence-6opd	g2	any	mechanism	cargo-test-wrapper	frankengit-fg095c-workflow-evidence-6opd	direct	-	-

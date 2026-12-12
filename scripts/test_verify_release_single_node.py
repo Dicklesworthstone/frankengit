@@ -26,14 +26,20 @@ import unittest
 from pathlib import Path
 
 from verify_release_single_node import (
+    BINDINGS_COLUMNS,
+    BINDINGS_HEADER,
     FG091_BEAD_ID,
     ProfileValidationError,
     derive_suite_id,
-    sha256_file,
+    detect_host_target,
     load_beads_jsonl,
     parse_manifest,
     parse_release_profiles,
+    parse_suite_bindings,
+    sha256_file,
     verify_owner_graph,
+    verify_suite_bindings,
+    verify_target_applicability,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -46,16 +52,25 @@ def write_beads_jsonl(path: Path, records: list[dict]) -> None:
             handle.write(json.dumps(rec) + "\n")
 
 
-def make_passing_suite(path: Path, aid: str) -> None:
+def make_passing_suite(
+    path: Path,
+    aid: str,
+    *,
+    kind: str = "e2e-binary",
+    bead: str | None = None,
+    extra_setup: str = "",
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    bead_line = f"fge_context bead {bead}\n" if bead else ""
+    extra_block = f"{extra_setup}\n" if extra_setup else ""
     path.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
 E2E_ROOT="$(cd "$(dirname "${{BASH_SOURCE[0]}}")/../.." && pwd)"
 . "${{FGE_LIB:-$E2E_ROOT/lib.sh}}"
 fge_init fixture-{aid.lower()}
-fge_kind e2e-binary
-fge_phase assert
+fge_kind {kind}
+{bead_line}{extra_block}fge_phase assert
 fge_assert_eq {aid} ok ok 'fixture assertion passed'
 fge_phase teardown
 """,
@@ -109,6 +124,20 @@ def build_fixture_workspace(root: Path, *, owner_statuses: dict[str, str] | None
         encoding="utf-8",
     )
 
+    bindings = e2e_dir / "manifests" / "single-node.bindings.tsv"
+    bindings.write_text(
+        "\n".join(
+            [
+                BINDINGS_HEADER,
+                "\t".join(BINDINGS_COLUMNS),
+                "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary\t-\tdirect_script_unannotated\t-\t-",
+                "suites-beta-check_b\tfrankengit-owner-b\tg0\tany\tmechanism\te2e-binary\t-\tdirect_script_unannotated\t-\t-",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     profiles = root / "registries" / "release_profiles.tsv"
     profiles.parent.mkdir(parents=True, exist_ok=True)
     profiles.write_text(
@@ -144,6 +173,7 @@ def build_fixture_workspace(root: Path, *, owner_statuses: dict[str, str] | None
     return {
         "root": root,
         "manifest": manifest,
+        "bindings": bindings,
         "profiles": profiles,
         "beads": beads_jsonl,
         "run_all": e2e_dir / "run_all.sh",
@@ -319,7 +349,11 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
         )
         manifest = parse_manifest(REPO_ROOT / "scripts" / "e2e" / "manifests" / "single-node.tsv")
         beads = load_beads_jsonl(REPO_ROOT / ".beads" / "issues.jsonl")
+        bindings = parse_suite_bindings(
+            REPO_ROOT / "scripts" / "e2e" / "manifests" / "single-node.bindings.tsv"
+        )
         result = verify_owner_graph(profiles, manifest, beads)
+        verify_suite_bindings(manifest, bindings, beads, REPO_ROOT)
 
         self.assertEqual(result.owners_expected, 45)
         self.assertEqual(result.owners_reached, 45)
@@ -333,6 +367,36 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
                 "frankengit-root-doctrine-x2mv.4.88",
             },
         )
+        required = [r for r in manifest if r.classification == "required"]
+        self.assertEqual(len(bindings), len(required))
+        shared = {sid: b for sid, b in bindings.items() if b.attribution_kind == "shared"}
+        self.assertEqual(
+            set(shared),
+            {
+                "suites-release-dsr_release_contract",
+                "suites-repair-storage_maintenance_e2e",
+                "suites-security-resource_ceilings",
+                "suites-treefs-export_crash",
+            },
+        )
+        for b in shared.values():
+            self.assertEqual(b.consumer, "frankengit-fxol")
+            self.assertNotEqual(b.attribution_reason, "-")
+            self.assertNotEqual(b.script_bead, b.owning_bead)
+
+        # Target applicability checks on real single-node manifest.
+        host_linux = "x86_64-unknown-linux-gnu"
+        t_triple = verify_target_applicability(manifest, host_linux, host_linux)
+        self.assertEqual(t_triple.target_class, "linux")
+        t_os = verify_target_applicability(manifest, "linux", host_linux)
+        self.assertEqual(t_os.target_class, "linux")
+        with self.assertRaises(ProfileValidationError) as ctx_mac:
+            verify_target_applicability(manifest, "macos", "aarch64-apple-darwin")
+        self.assertEqual(ctx_mac.exception.cause, "inapplicable_target")
+        with self.assertRaises(ProfileValidationError) as ctx_host:
+            verify_target_applicability(manifest, "aarch64-unknown-linux-gnu", host_linux)
+        self.assertEqual(ctx_host.exception.cause, "incompatible_host_target")
+
         # Every excluded owner must appear verbatim in docs/SINGLE_NODE_RELEASE_PROFILE.md
         doc = (REPO_ROOT / "docs" / "SINGLE_NODE_RELEASE_PROFILE.md").read_text(encoding="utf-8")
         for row in profiles:
@@ -585,6 +649,11 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
                     "suites-alpha-check_a", "suites-repair-compaction_e2e"
                 ).replace("alpha/check_a.sh", "repair/compaction_e2e.sh").splitlines()
                 paths["manifest"].write_text("\n".join(rows[::-1] if reverse else rows) + "\n")
+                paths["bindings"].write_text(
+                    paths["bindings"].read_text().replace(
+                        "suites-alpha-check_a", "suites-repair-compaction_e2e"
+                    )
+                )
 
                 def run(code, cause, missing, passed):
                     p = subprocess.run(
@@ -627,6 +696,531 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             derive_suite_id("scripts/e2e/suites/release/single_node_profile.sh"),
             "suites-release-single_node_profile",
         )
+
+    def test_seven_reproduced_controls_plus_gate_target_and_equal_size_substitution(self) -> None:
+        """Exercise all 7 December 11 fixture controls + unknown gate, inapplicable/incompatible targets,
+        and equal-size owner substitution via the real CLI driver and real shell runner."""
+        # 1. Clean baseline -> pass with 2/2 suites and preserved per-suite claim/method/target records.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-clean-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            rec = self.diagnostic(root, code=0)
+            self.assertEqual(rec["outcome"], "pass")
+            self.assertIsNone(rec["refusal_cause"])
+            self.assertEqual(rec["suites_passed"], 2)
+            self.assertEqual(rec["bindings_digest"], sha256_file(paths["bindings"]))
+            suites = {s["suite_id"]: s for s in rec["campaign"]["suites"]}
+            self.assertEqual(set(suites), {"suites-alpha-check_a", "suites-beta-check_b"})
+            self.assertEqual(suites["suites-alpha-check_a"]["owning_bead"], "frankengit-owner-a")
+            self.assertEqual(suites["suites-alpha-check_a"]["proof_class"], "mechanism")
+            self.assertEqual(suites["suites-alpha-check_a"]["actual_evidence_kind"], "e2e-binary")
+            self.assertEqual(suites["suites-alpha-check_a"]["expected_evidence_kinds"], ["e2e-binary"])
+            self.assertEqual(suites["suites-alpha-check_a"]["declared_targets"], "any")
+            self.assertEqual(suites["suites-alpha-check_a"]["passed_assertions"], 1)
+            self.assertEqual(suites["suites-alpha-check_a"]["orphans_count"], 0)
+            self.assertEqual(suites["suites-alpha-check_a"]["outstanding_obligations"], 0)
+
+        # 2. Swap both retained owners across their required rows -> owner_binding_mismatch, 0 suites.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-swap-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            text = paths["manifest"].read_text(encoding="utf-8")
+            swapped = (
+                text.replace("frankengit-owner-a", "__TMP_OWNER__")
+                .replace("frankengit-owner-b", "frankengit-owner-a")
+                .replace("__TMP_OWNER__", "frankengit-owner-b")
+            )
+            paths["manifest"].write_text(swapped, encoding="utf-8")
+            rec = self.diagnostic(root, code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "owner_binding_mismatch")
+            self.assertEqual(rec["suites_passed"], 0)
+
+        # 3. Unknown proof class (and benchmark on required row) -> invalid_proof_class, 0 suites.
+        for bad_proof in ("magic_proof", "benchmark"):
+            with self.subTest(bad_proof=bad_proof), tempfile.TemporaryDirectory(prefix="fg-d8bn-proof-") as tmp:
+                root = Path(tmp)
+                paths = build_fixture_workspace(root)
+                paths["manifest"].write_text(
+                    paths["manifest"].read_text().replace("\tmechanism\tpass", f"\t{bad_proof}\tpass", 1),
+                    encoding="utf-8",
+                )
+                rec = self.diagnostic(root, code=1)
+                self.assertEqual(rec["outcome"], "refused")
+                self.assertEqual(rec["refusal_cause"], "invalid_proof_class")
+                self.assertEqual(rec["suites_passed"], 0)
+
+        # 4. Unknown target (and invalid any,linux mix) -> invalid_target, 0 suites.
+        for bad_target in ("solaris", "any,linux"):
+            with self.subTest(bad_target=bad_target), tempfile.TemporaryDirectory(prefix="fg-d8bn-target-") as tmp:
+                root = Path(tmp)
+                paths = build_fixture_workspace(root)
+                paths["manifest"].write_text(
+                    paths["manifest"].read_text().replace("\tany\trequired", f"\t{bad_target}\trequired", 1),
+                    encoding="utf-8",
+                )
+                rec = self.diagnostic(root, code=1)
+                self.assertEqual(rec["outcome"], "refused")
+                self.assertEqual(rec["refusal_cause"], "invalid_target")
+                self.assertEqual(rec["suites_passed"], 0)
+
+        # 5. Unattainable expected terminal on required row vs unknown terminal -> refused before execution.
+        for bad_term, expected_cause in (
+            ("unsupported", "unattainable_expected_terminal"),
+            ("fail", "unattainable_expected_terminal"),
+            ("bogus_term", "invalid_expected_terminal"),
+        ):
+            with self.subTest(bad_term=bad_term), tempfile.TemporaryDirectory(prefix="fg-d8bn-term-") as tmp:
+                root = Path(tmp)
+                paths = build_fixture_workspace(root)
+                paths["manifest"].write_text(
+                    paths["manifest"].read_text().replace("\tmechanism\tpass", f"\tmechanism\t{bad_term}", 1),
+                    encoding="utf-8",
+                )
+                rec = self.diagnostic(root, code=1)
+                self.assertEqual(rec["outcome"], "refused")
+                self.assertEqual(rec["refusal_cause"], expected_cause)
+                self.assertEqual(rec["suites_passed"], 0)
+
+        # 6. Duplicate suite ID -> duplicate_suite_id, 0 suites.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-dup-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            lines = paths["manifest"].read_text().splitlines()
+            lines.append(lines[1])
+            paths["manifest"].write_text("\n".join(lines) + "\n", encoding="utf-8")
+            rec = self.diagnostic(root, code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "duplicate_suite_id")
+            self.assertEqual(rec["suites_passed"], 0)
+
+        # 7. Graph only -> graph_checked, 0 suites executed, release_evidence=False.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-graph-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            rec = self.diagnostic(root, "--graph-only", code=0)
+            self.assertEqual(rec["outcome"], "graph_checked")
+            self.assertEqual(rec["suites_passed"], 0)
+            self.assertFalse(rec["release_evidence"])
+
+        # 8. Unknown gate (and optional-only gate 'single-node' on required row) -> invalid_gate.
+        for bad_gate in ("g99", "single-node"):
+            with self.subTest(bad_gate=bad_gate), tempfile.TemporaryDirectory(prefix="fg-d8bn-gate-") as tmp:
+                root = Path(tmp)
+                paths = build_fixture_workspace(root)
+                paths["manifest"].write_text(
+                    paths["manifest"].read_text().replace("\tg0\t", f"\t{bad_gate}\t", 1),
+                    encoding="utf-8",
+                )
+                rec = self.diagnostic(root, code=1)
+                self.assertEqual(rec["outcome"], "refused")
+                self.assertEqual(rec["refusal_cause"], "invalid_gate")
+                self.assertEqual(rec["suites_passed"], 0)
+
+        # 9. Valid but inapplicable target (linux suite targeted at macos / aarch64-apple-darwin).
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-inapp-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            paths["manifest"].write_text(
+                paths["manifest"].read_text().replace("\tany\trequired", "\tlinux\trequired", 1),
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text().replace("\tany\tmechanism", "\tlinux\tmechanism", 1),
+                encoding="utf-8",
+            )
+            for target_arg in ("macos", "aarch64-apple-darwin"):
+                rec = self.diagnostic(
+                    root, "--target", target_arg, "--host-target", "aarch64-apple-darwin", code=1
+                )
+                self.assertEqual(rec["outcome"], "refused")
+                self.assertEqual(rec["refusal_cause"], "inapplicable_target")
+                self.assertEqual(rec["suites_passed"], 0)
+
+        # 10. Valid host paired with incompatible target -> incompatible_host_target.
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-incompat-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            for target_arg in ("aarch64-unknown-linux-gnu", "macos"):
+                rec = self.diagnostic(
+                    root,
+                    "--target",
+                    target_arg,
+                    "--host-target",
+                    "x86_64-unknown-linux-gnu",
+                    code=1,
+                )
+                self.assertEqual(rec["outcome"], "refused")
+                self.assertEqual(rec["refusal_cause"], "incompatible_host_target")
+                self.assertEqual(rec["suites_passed"], 0)
+
+        # 11. Equal-size owner substitution (2 owners, 2 suites, one owner swapped for impostor).
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-subst-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            beads = load_beads_jsonl(paths["beads"])
+            beads["frankengit-owner-impostor"] = {
+                "id": "frankengit-owner-impostor",
+                "title": "Impostor",
+                "status": "closed",
+            }
+            write_beads_jsonl(paths["beads"], list(beads.values()))
+            # (a) Manifest-only substitution.
+            paths["manifest"].write_text(
+                paths["manifest"].read_text().replace("frankengit-owner-b", "frankengit-owner-impostor"),
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, code=1)
+            self.assertEqual(rec["outcome"], "refused")
+            self.assertEqual(rec["refusal_cause"], "substituted_owner")
+            self.assertEqual(rec["suites_passed"], 0)
+            # (b) Manifest + registry + bindings substitution against unchanged FG-091 gate.
+            paths["profiles"].write_text(
+                paths["profiles"].read_text().replace("frankengit-owner-b", "frankengit-owner-impostor"),
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text().replace("frankengit-owner-b", "frankengit-owner-impostor"),
+                encoding="utf-8",
+            )
+            rec2 = self.diagnostic(root, code=1)
+            self.assertEqual(rec2["outcome"], "refused")
+            self.assertEqual(rec2["refusal_cause"], "substituted_owner")
+            self.assertEqual(rec2["suites_passed"], 0)
+
+    def test_shared_attribution_reviewed_vs_unreviewed_and_evidence_kind_checks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-shared-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            beads = load_beads_jsonl(paths["beads"])
+            beads["frankengit-child-a"] = {"id": "frankengit-child-a", "title": "Child A", "status": "closed"}
+            beads["frankengit-fxol"] = {"id": "frankengit-fxol", "title": "Consumer", "status": "open"}
+            write_beads_jsonl(paths["beads"], list(beads.values()))
+
+            # Suite A emits child bead frankengit-child-a; Suite B is valid static-check for mechanism.
+            make_passing_suite(paths["suite_a"], "FIX-A-001", kind="e2e-binary", bead="frankengit-child-a")
+            make_passing_suite(paths["suite_b"], "FIX-B-001", kind="static-check", bead="frankengit-owner-b")
+
+            # (a) Unreviewed shared attribution -> refused statically before execution.
+            rec_unrev = self.diagnostic(root, code=1)
+            self.assertEqual(rec_unrev["outcome"], "refused")
+            self.assertEqual(rec_unrev["refusal_cause"], "unreviewed_shared_attribution")
+            self.assertEqual(rec_unrev["suites_passed"], 0)
+
+            # (b) Reviewed shared attribution + valid static-check mechanism -> passes with full metadata.
+            paths["bindings"].write_text(
+                "\n".join(
+                    [
+                        BINDINGS_HEADER,
+                        "\t".join(BINDINGS_COLUMNS),
+                        "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary\tfrankengit-child-a\tshared\tchild_blocker_evidence: child-a covers owner-a\tfrankengit-fxol",
+                        "suites-beta-check_b\tfrankengit-owner-b\tg0\tany\tmechanism\tstatic-check\tfrankengit-owner-b\tdirect\t-\t-",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rec_ok = self.diagnostic(root, code=0)
+            self.assertEqual(rec_ok["outcome"], "pass")
+            self.assertEqual(rec_ok["suites_passed"], 2)
+            suites = {s["suite_id"]: s for s in rec_ok["campaign"]["suites"]}
+            sa = suites["suites-alpha-check_a"]
+            sb = suites["suites-beta-check_b"]
+            self.assertEqual(sa["attribution_kind"], "shared")
+            self.assertEqual(sa["owning_bead"], "frankengit-owner-a")
+            self.assertEqual(sa["script_bead"], "frankengit-child-a")
+            self.assertEqual(sa["actual_bead"], "frankengit-child-a")
+            self.assertEqual(sa["consumer"], "frankengit-fxol")
+            self.assertIn("child_blocker_evidence", sa["attribution_reason"])
+            self.assertEqual(sb["actual_evidence_kind"], "static-check")
+            self.assertEqual(sb["attribution_kind"], "direct")
+
+            # (c) Incomplete shared attribution (missing reason) -> invalid_shared_attribution.
+            paths["bindings"].write_text(
+                paths["bindings"].read_text().replace("child_blocker_evidence: child-a covers owner-a", "-"),
+                encoding="utf-8",
+            )
+            rec_inc = self.diagnostic(root, code=1)
+            self.assertEqual(rec_inc["refusal_cause"], "invalid_shared_attribution")
+
+            # (d) Restore valid binding, then test runtime dynamic spoofing of fge_context bead.
+            paths["bindings"].write_text(
+                "\n".join(
+                    [
+                        BINDINGS_HEADER,
+                        "\t".join(BINDINGS_COLUMNS),
+                        "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tmechanism\te2e-binary\tfrankengit-child-a\tshared\tchild_blocker_evidence: child-a covers owner-a\tfrankengit-fxol",
+                        "suites-beta-check_b\tfrankengit-owner-b\tg0\tany\tmechanism\tstatic-check\tfrankengit-owner-b\tdirect\t-\t-",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            make_passing_suite(
+                paths["suite_a"],
+                "FIX-A-001",
+                kind="e2e-binary",
+                extra_setup='DYN_BEAD="frankengit-rogue-child"\nfge_context bead "$DYN_BEAD"',
+            )
+            rec_dyn_bead = self.diagnostic(root, code=1)
+            self.assertEqual(rec_dyn_bead["refusal_cause"], "unreviewed_shared_attribution")
+            self.assertEqual(rec_dyn_bead["suites_passed"], 0)
+
+            # (e) Restore valid bead, then test static AND runtime dynamic evidence_kind mismatch.
+            make_passing_suite(paths["suite_a"], "FIX-A-001", kind="static-check", bead="frankengit-child-a")
+            rec_static_kind = self.diagnostic(root, code=1)
+            self.assertEqual(rec_static_kind["refusal_cause"], "evidence_kind_mismatch")
+            self.assertEqual(rec_static_kind["suites_passed"], 0)
+
+            make_passing_suite(
+                paths["suite_a"],
+                "FIX-A-001",
+                kind='"$DYN_KIND"',
+                bead="frankengit-child-a",
+                extra_setup="",
+            )
+            paths["suite_a"].write_text(
+                paths["suite_a"].read_text().replace(
+                    'fge_kind "$DYN_KIND"',
+                    'DYN_KIND="static-check"\nfge_kind "$DYN_KIND"',
+                ),
+                encoding="utf-8",
+            )
+            rec_dyn_kind = self.diagnostic(root, code=1)
+            self.assertEqual(rec_dyn_kind["refusal_cause"], "evidence_kind_mismatch")
+            self.assertEqual(rec_dyn_kind["suites_passed"], 0)
+
+            # (f) Invalid proof_class <-> evidence_kind pairing in bindings (static-check for security).
+            bad_bind = root / "bad.bindings.tsv"
+            bad_bind.write_text(
+                "\n".join(
+                    [
+                        BINDINGS_HEADER,
+                        "\t".join(BINDINGS_COLUMNS),
+                        "suites-alpha-check_a\tfrankengit-owner-a\tg0\tany\tsecurity\tstatic-check\t-\tdirect_script_unannotated\t-\t-",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ProfileValidationError) as ctx_map:
+                parse_suite_bindings(bad_bind)
+            self.assertEqual(ctx_map.exception.cause, "invalid_evidence_mapping")
+
+    def test_two_target_declarations_preserve_per_suite_results(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-targets-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            host = detect_host_target()
+            os_class = "linux" if "linux" in host else "macos" if "darwin" in host else "windows"
+            records = []
+            for target_decl in (host, os_class):
+                rec = self.diagnostic(root, "--target", target_decl, code=0)
+                self.assertEqual(rec["outcome"], "pass")
+                self.assertEqual(rec["declared_target"], target_decl)
+                self.assertEqual(rec["target_class"], os_class)
+                self.assertEqual(rec["host_target"], host)
+                self.assertEqual(rec["suites_passed"], 2)
+                for s in rec["campaign"]["suites"]:
+                    self.assertEqual(s["env_target"], target_decl)
+                    self.assertEqual(s["actual_evidence_kind"], "e2e-binary")
+                    self.assertEqual(s["actual_terminal"], "pass")
+                records.append(rec)
+            self.assertNotEqual(records[0]["campaign"]["receipt"], records[1]["campaign"]["receipt"])
+            self.assertEqual(records[0]["manifest_digest"], records[1]["manifest_digest"])
+            self.assertEqual(records[0]["bindings_digest"], records[1]["bindings_digest"])
+            self.assertEqual(records[0]["bindings_digest"], sha256_file(paths["bindings"]))
+
+    def test_cancellation_between_validation_and_execution_and_retry_distinguishes_changed_bindings(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-preexec-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            wrapper = root / "run_all_wrap.sh"
+            wrapper.write_text(
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [[ "$arg" == "--list" ]]; then
+    touch "{root}/post_val.ready"
+    for i in {{1..200}}; do
+      [[ -e "{root}/continue" ]] && break
+      sleep 0.02
+    done
+    break
+  fi
+done
+exec "{paths['run_all']}" "$@"
+""",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            env = {**os.environ, "VERIFY_ARTIFACT_DIR": str(root / "audit")}
+            with subprocess.Popen(
+                [
+                    "python3",
+                    REPO_ROOT / "scripts/verify_release_single_node.py",
+                    "--skip-prereqs",
+                    "--repo-root",
+                    root,
+                    "--run-all",
+                    wrapper,
+                    "--sha",
+                    "fixture",
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as driver:
+                for _ in range(250):
+                    if (root / "post_val.ready").exists() or driver.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((root / "post_val.ready").exists())
+                driver.send_signal(signal.SIGTERM)
+                (root / "continue").touch()
+                out, err = driver.communicate(timeout=20)
+            self.assertEqual(driver.returncode, 1, err[-1000:])
+            cancelled = json.loads(out.splitlines()[-1])
+            self.assertEqual(cancelled["outcome"], "failed")
+            self.assertEqual(cancelled["refusal_cause"], "campaign_cancelled")
+            self.assertEqual(cancelled["campaign"]["cancelled_stage"], "pre_execution")
+            self.assertEqual(cancelled["suites_passed"], 0)
+            self.assertFalse((root / "audit").exists())
+
+            # Retry with the exact same manifest and bindings -> clean pass.
+            retry = self.diagnostic(root, code=0)
+            self.assertEqual(retry["outcome"], "pass")
+            self.assertEqual(retry["suites_passed"], 2)
+            self.assertEqual(retry["manifest_digest"], cancelled["manifest_digest"])
+            self.assertEqual(retry["bindings_digest"], cancelled["bindings_digest"])
+
+            # Distinguish mid-run bindings mutation -> bindings_changed.
+            orig_suite_a = paths["suite_a"].read_text(encoding="utf-8")
+            orig_bindings = paths["bindings"].read_text(encoding="utf-8")
+            paths["suite_a"].write_text(
+                orig_suite_a.replace(
+                    "fge_phase assert",
+                    f'printf "# mutated\\n" >> "{paths["bindings"]}"\nfge_phase assert',
+                ),
+                encoding="utf-8",
+            )
+            mutated = self.diagnostic(root, code=1)
+            self.assertEqual(mutated["refusal_cause"], "bindings_changed")
+            self.assertEqual(mutated["suites_passed"], 0)
+            paths["suite_a"].write_text(orig_suite_a, encoding="utf-8")
+
+            # Distinguish changed bindings on retry vs missing bindings vs missing manifest vs missing suite.
+            paths["bindings"].write_text(
+                orig_bindings.replace("frankengit-owner-a", "frankengit-owner-b", 1),
+                encoding="utf-8",
+            )
+            changed_bind = self.diagnostic(root, code=1)
+            self.assertEqual(changed_bind["refusal_cause"], "owner_binding_mismatch")
+            self.assertEqual(changed_bind["manifest_digest"], retry["manifest_digest"])
+            self.assertNotEqual(changed_bind["bindings_digest"], retry["bindings_digest"])
+
+            paths["bindings"].unlink()
+            missing_bind = self.diagnostic(root, code=1)
+            self.assertEqual(missing_bind["refusal_cause"], "missing_suite_bindings")
+            self.assertEqual(missing_bind["bindings_digest"], "missing")
+            self.assertEqual(missing_bind["manifest_digest"], retry["manifest_digest"])
+
+            paths["bindings"].write_text(orig_bindings, encoding="utf-8")
+            orig_manifest = paths["manifest"].read_text(encoding="utf-8")
+            paths["manifest"].unlink()
+            missing_man = self.diagnostic(root, code=1)
+            self.assertEqual(missing_man["refusal_cause"], "missing_manifest")
+            self.assertEqual(missing_man["manifest_digest"], "missing")
+
+            paths["manifest"].write_text(orig_manifest, encoding="utf-8")
+            paths["suite_b"].unlink()
+            missing_suite = self.diagnostic(root, code=1)
+            self.assertEqual(missing_suite["refusal_cause"], "manifest_missing")
+            self.assertEqual(missing_suite["suites_missing"], 1)
+            self.assertEqual(missing_suite["bindings_digest"], retry["bindings_digest"])
+
+    def test_finite_log_budget_refusal_end_to_end(self) -> None:
+        from single_node_campaign import MAX_LOG
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-budget-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            self.assertEqual(
+                self.diagnostic(root, "--max-log-bytes", "0")["refusal_cause"],
+                "invalid_log_budget",
+            )
+            self.assertEqual(
+                self.diagnostic(root, "--max-log-bytes", str(MAX_LOG + 1))["refusal_cause"],
+                "invalid_log_budget",
+            )
+            paths["suite_a"].write_text(
+                paths["suite_a"].read_text().replace(
+                    "fge_phase assert",
+                    'python3 -c "print(\'X\' * 4096)" >&2\nfge_phase assert',
+                ),
+                encoding="utf-8",
+            )
+            rec = self.diagnostic(root, "--max-log-bytes", "512", code=1)
+            self.assertEqual(rec["refusal_cause"], "log_budget")
+            self.assertEqual(rec["suites_passed"], 0)
+
+    def test_release_mode_retains_prerequisite_failure_and_refuses_input_overrides(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fg-d8bn-relguard-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            lic = root / "scripts" / "license_gate.sh"
+            lic.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            lic.chmod(0o755)
+            # Release mode (no --skip-prereqs) retains prerequisite failure as such.
+            proc = subprocess.run(
+                [
+                    "python3",
+                    REPO_ROOT / "scripts/verify_release_single_node.py",
+                    "--repo-root",
+                    root,
+                    "--sha",
+                    "fixture",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            rec = json.loads(proc.stdout.splitlines()[-1])
+            self.assertEqual(rec["mode"], "release")
+            self.assertEqual(rec["outcome"], "failed")
+            self.assertEqual(rec["refusal_cause"], "prerequisite_license_gate_failed")
+            self.assertEqual(rec["suites_passed"], 0)
+            self.assertFalse(rec["release_evidence"])
+
+            # Release mode refuses bindings, host-target, and log-budget overrides before prerequisites.
+            for override_args in (
+                ("--bindings", str(paths["bindings"])),
+                ("--host-target", "x86_64-unknown-linux-gnu"),
+                ("--max-log-bytes", "1024"),
+            ):
+                with self.subTest(override=override_args):
+                    p2 = subprocess.run(
+                        [
+                            "python3",
+                            REPO_ROOT / "scripts/verify_release_single_node.py",
+                            "--repo-root",
+                            root,
+                            "--sha",
+                            "fixture",
+                            *override_args,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(p2.returncode, 1, p2.stderr + p2.stdout)
+                    r2 = json.loads(p2.stdout.splitlines()[-1])
+                    self.assertEqual(r2["mode"], "release")
+                    self.assertEqual(r2["outcome"], "refused")
+                    self.assertEqual(r2["refusal_cause"], "release_input_override")
+                    self.assertEqual(r2["suites_passed"], 0)
+                    self.assertFalse(r2["release_evidence"])
 
 
 if __name__ == "__main__":

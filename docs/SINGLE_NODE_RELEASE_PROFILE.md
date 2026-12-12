@@ -3,6 +3,7 @@
 Owner bead: `frankengit-epic-zy8q.56`  
 Ratified by: `frankengit-epic-zy8q.2` (2026-12-09 owner ruling)  
 Profile manifest: [`scripts/e2e/manifests/single-node.tsv`](../scripts/e2e/manifests/single-node.tsv)  
+Reviewed suite bindings: [`scripts/e2e/manifests/single-node.bindings.tsv`](../scripts/e2e/manifests/single-node.bindings.tsv)  
 Profile registry: [`registries/release_profiles.tsv`](../registries/release_profiles.tsv)  
 Verification lane: `./scripts/verify.sh release-single-node` (`LANE-012` in [`registries/verification_lanes.tsv`](../registries/verification_lanes.tsv))
 
@@ -71,19 +72,19 @@ The lane runs in order:
 1. `./scripts/license_gate.sh`
 2. `./scripts/verify.sh docs`
 3. `./scripts/verify.sh constitution`
-4. Read-only bead-graph verification against `.beads/issues.jsonl`
+4. Read-only bead-graph verification against `.beads/issues.jsonl`, closed manifest vocabulary validation (`gate` in `g0..g6`, `targets` in `any`/`linux`/`macos`/`windows`, `proof_class` in `mechanism`/`differential`/`fault`/`security`, `expected_terminal=pass` on required rows), reconciliation against [`scripts/e2e/manifests/single-node.bindings.tsv`](../scripts/e2e/manifests/single-node.bindings.tsv) (exact suite-to-owner, tuple, `FGE_KINDS` evidence mapping, and explicit reviewed shared-attribution reason/consumer checks), and target applicability / host-target compatibility checks (`--target`).
 5. `scripts/e2e/run_all.sh --profile single-node --list` for exact discovery before the candidate build
 6. A native-host release build of `fg` through [the shared native tools](../scripts/verify_native_tools.sh) and an [owner-private executable copy](../scripts/prepare_operator_native.py) under the caller's private `CARGO_TARGET_DIR`
 7. `scripts/e2e/run_all.sh --profile single-node` with the selected executable in `FG_BIN`
 
-The driver requires the same clean commit before and after compilation and after execution. It checks executable identity and SHA-256 at entry and exit. Clone, incremental fetch, tags, maintenance and compaction record the digest they used. The driver compares the exact required, selected, started and passed IDs with the individual script records and their retained child logs. A later success cannot replace a failed first attempt. These checks depend on trusted build delivery and do not authenticate release signatures or exclude transient changes between inspections.
+The driver requires the same clean commit before and after compilation and after execution, and verifies that neither the manifest nor the reviewed bindings table changes during execution. It checks executable identity and SHA-256 at entry and exit. Clone, incremental fetch, tags, maintenance and compaction record the digest they used. The driver compares the exact required, selected, started and passed IDs with the individual script records and their retained child logs, checking each suite's emitted `evidence_kind`, `fge_context bead`, `env.target`, and terminal outcome against its reviewed binding before awarding credit. A later success cannot replace a failed first attempt. These checks depend on trusted build delivery and do not authenticate release signatures or exclude transient changes between inspections.
 
-Each execution gets a private `single-node-*` directory under `VERIFY_ARTIFACT_DIR` (default `evidence/verify`). Keep the receipt and logs for replay, including failures. A stop request drains the active script under its timeout and prevents dispatch of the next one. The driver bounds its combined output and each inspected child log at 64 MiB and its suite receipt at 16 MiB. A retry uses a fresh directory.
+Each execution gets a private `single-node-*` directory under `VERIFY_ARTIFACT_DIR` (default `evidence/verify`). Keep the receipt and logs for replay, including failures. A stop request between structural validation and execution aborts cleanly (`campaign_cancelled`, `cancelled_stage=pre_execution`) without launching suites; a stop request during execution drains the active script under its timeout and prevents dispatch of the next one. The driver bounds its combined output and each inspected child log at 64 MiB and its suite receipt at 16 MiB. A retry uses a fresh directory.
 
-`--graph-only` checks the owner graph and declared file presence without invoking a build or suites. An intact all-closed fixture returns `graph_checked` with zero executions. `--skip-prereqs` selects diagnostic mode. Native diagnostics require an explicit `--diagnostic-fg` and matching `--diagnostic-sha256`. Both modes set `release_evidence` to false. An ambient `FG_BIN` cannot select a release candidate.
+`--graph-only` checks the owner graph, manifest vocabulary, reviewed bindings, target applicability, and declared file presence without invoking a build or suites. An intact all-closed fixture returns `graph_checked` with zero executions. `--skip-prereqs` selects diagnostic mode. Native diagnostics require an explicit `--diagnostic-fg` and matching `--diagnostic-sha256`. Both modes set `release_evidence` to false. An ambient `FG_BIN` cannot select a release candidate, and `--bindings`, `--host-target`, or `--max-log-bytes` overrides are refused in release mode (`release_input_override`).
 
 Every run emits a structured NDJSON record carrying:
-`sha`, `profile`, `manifest_digest`, `owners_expected`, `owners_reached`, `owners_open`, `suites_required`, `suites_passed`, `suites_missing`, `outcome`, `refusal_cause`, `elapsed_ms`, `mode`, `release_evidence`, `campaign`. The campaign records missing and optional IDs separately and includes the receipt location, digest and executable identity when available.
+`sha`, `profile`, `manifest_digest`, `bindings_digest`, `declared_target`, `target_class`, `host_target`, `owners_expected`, `owners_reached`, `owners_open`, `suites_required`, `suites_passed`, `suites_missing`, `outcome`, `refusal_cause`, `elapsed_ms`, `mode`, `release_evidence`, `campaign`. The campaign records missing and optional IDs separately and includes the receipt location, digest, executable identity, build time, aborted attempts, orphan counts, per-kind totals, and per-suite claim/execution-method/target/attribution records when available.
 
 Exit codes:
 

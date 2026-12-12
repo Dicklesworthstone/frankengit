@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Single-node release profile lane and FG-091 owner-graph checker (frankengit-epic-zy8q.56).
+"""Single-node release profile lane and FG-091 owner-graph checker (frankengit-epic-zy8q.56, frankengit-d8bn).
 
 Validates:
   1. `registries/release_profiles.tsv` (exact schema, dispositions, non-claims).
-  2. `scripts/e2e/manifests/<profile>.tsv` (exact schema, derived suite IDs, no duplicates).
+  2. `scripts/e2e/manifests/<profile>.tsv` (exact schema, derived suite IDs, no duplicates,
+     closed gate/target/proof-class/terminal vocabularies, attainable required terminals).
   3. Read-only bead-graph set equality between FG-091 (`frankengit-fg091-release-gate-vem2`)
      blocking dependencies, `registries/release_profiles.tsv`, and the manifest's required
      owner set — catching detached, substituted, tombstoned, duplicate, and unexpected owners
      each with its own typed refusal cause.
-  4. Executes prerequisite lanes (license gate, docs, constitution) and
+  4. Independently reviewed suite bindings (`scripts/e2e/manifests/<profile>.bindings.tsv`)
+     reconciling every required suite's exact `(suite_id, owning_bead, gate, targets, proof_class)`
+     tuple, allowed execution method (`FGE_KINDS`), static & runtime `fge_context bead`
+     attribution (requiring explicit reviewed `attribution_reason` and `consumer` for every
+     shared attribution), and target applicability / host-target compatibility.
+  5. Executes prerequisite lanes (license gate, docs, constitution) and
      `scripts/e2e/run_all.sh --profile <profile>`, exiting 3 with every open kept owner
      listed only after successful suite checks, and exiting 0 only when every kept owner
-     is closed and every required suite passes.
+     is closed and every required suite passes with verified per-suite evidence.
 """
 
 from __future__ import annotations
@@ -19,6 +25,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import platform
+import re
 import subprocess
 import sys
 import time
@@ -26,18 +34,94 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
-from single_node_campaign import CampaignError, execute, read_records, MAX_RECEIPT
+from single_node_campaign import (
+    CampaignError,
+    CancelController,
+    MAX_LOG,
+    _summarize_partial_scripts,
+    execute,
+)
 
 FG091_BEAD_ID = "frankengit-fg091-release-gate-vem2"
 DEFAULT_PROFILE = "single-node"
 REGISTRY_HEADER = "# franken-registry-v1"
 RELEASE_PROFILES_COLUMNS = ["profile", "owner_bead", "disposition", "non_claim"]
-VALID_DISPOSITIONS = {"kept", "excluded"}
-VALID_CLASSIFICATIONS = {"required", "optional"}
+VALID_DISPOSITIONS = frozenset({"kept", "excluded"})
+VALID_CLASSIFICATIONS = frozenset({"required", "optional"})
+
+VALID_REQUIRED_GATES = frozenset({"g0", "g1", "g2", "g3", "g4", "g5", "g6"})
+VALID_OPTIONAL_GATES = VALID_REQUIRED_GATES | frozenset({"single-node"})
+VALID_OS_TARGETS = frozenset({"linux", "macos", "windows"})
+VALID_TARGET_CLASSES = VALID_OS_TARGETS | frozenset({"any"})
+VALID_REQUIRED_PROOF_CLASSES = frozenset({"mechanism", "differential", "fault", "security"})
+VALID_PROOF_CLASSES = VALID_REQUIRED_PROOF_CLASSES | frozenset({"benchmark"})
+VALID_TERMINALS = frozenset({"pass", "fail", "skip", "unsupported"})
+
+VALID_EVIDENCE_KINDS = frozenset({
+    "e2e-binary",
+    "real-browser",
+    "pinned-oracle",
+    "cargo-test-wrapper",
+    "js-unit",
+    "static-check",
+    "benchmark",
+})
+ALLOWED_EVIDENCE_KINDS_BY_PROOF: dict[str, frozenset[str]] = {
+    "mechanism": frozenset({
+        "e2e-binary",
+        "real-browser",
+        "pinned-oracle",
+        "cargo-test-wrapper",
+        "js-unit",
+        "static-check",
+    }),
+    "differential": frozenset({
+        "pinned-oracle",
+        "e2e-binary",
+        "cargo-test-wrapper",
+    }),
+    "fault": frozenset({
+        "e2e-binary",
+        "cargo-test-wrapper",
+        "pinned-oracle",
+    }),
+    "security": frozenset({
+        "e2e-binary",
+        "real-browser",
+        "pinned-oracle",
+        "cargo-test-wrapper",
+        "js-unit",
+    }),
+    "benchmark": frozenset({"benchmark"}),
+}
+
+BINDINGS_HEADER = "# franken-suite-bindings-v1"
+BINDINGS_COLUMNS = [
+    "suite_id",
+    "owning_bead",
+    "gate",
+    "targets",
+    "proof_class",
+    "expected_evidence_kind",
+    "script_bead",
+    "attribution_kind",
+    "attribution_reason",
+    "consumer",
+]
+VALID_ATTRIBUTION_KINDS = frozenset({"direct", "direct_script_unannotated", "shared"})
+MAX_INPUT_BYTES = 64 * 1024 * 1024
+
+_TRIPLE_RE = re.compile(r"^[a-zA-Z0-9_]+(-[a-zA-Z0-9_]+){2,3}$")
+_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))")
+_FGE_INIT_RE = re.compile(r"^\s*fge_init\b")
+_FGE_KIND_LINE_RE = re.compile(r"^\s*fge_kind\s+(.+?)\s*(?:#.*)?$")
+_FGE_KIND_LITERAL_RE = re.compile(r"^(['\"]?)([a-z0-9-]+)\1$")
+_FGE_BEAD_LINE_RE = re.compile(r"^\s*fge_context\s+bead\s+(.+?)\s*(?:#.*)?$")
+_FGE_BEAD_LITERAL_RE = re.compile(r"^(['\"]?)([^\s'\"$]+)\1$")
 
 
 class ProfileValidationError(Exception):
-    """Typed failure during manifest, registry, or owner-graph validation."""
+    """Typed failure during manifest, registry, binding, target, or owner-graph validation."""
 
     def __init__(self, cause: str, message: str) -> None:
         super().__init__(message)
@@ -66,6 +150,30 @@ class ManifestRow:
 
 
 @dataclass(frozen=True)
+class SuiteBindingRow:
+    suite_id: str
+    owning_bead: str
+    gate: str
+    targets: str
+    target_classes: tuple[str, ...]
+    proof_class: str
+    expected_evidence_kinds: tuple[str, ...]
+    script_bead: str
+    attribution_kind: str
+    attribution_reason: str
+    consumer: str
+
+
+@dataclass(frozen=True)
+class TargetCheckResult:
+    declared_target: str
+    target_class: str
+    host_target: str
+    host_target_class: str
+    is_triple: bool
+
+
+@dataclass(frozen=True)
 class GraphCheckResult:
     owners_expected: int
     owners_reached: int
@@ -84,8 +192,137 @@ def derive_suite_id(script_path: str) -> str:
     return rel.replace("/", "-")
 
 
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def sha256_file(path: Path, limit: int = MAX_INPUT_BYTES) -> str:
+    hasher = hashlib.sha256()
+    total = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            total += len(chunk)
+            if total > limit:
+                raise ProfileValidationError(
+                    "input_budget",
+                    f"{path}: file exceeds bounded input limit ({limit} bytes)",
+                )
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _read_text_bounded(path: Path, limit: int = MAX_INPUT_BYTES) -> str:
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ProfileValidationError(
+            "input_budget",
+            f"{path}: file exceeds bounded input limit ({limit} bytes)",
+        )
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProfileValidationError(
+            "malformed_input",
+            f"{path}: invalid UTF-8: {exc}",
+        ) from exc
+
+
+def parse_target_classes(raw: str, *, context: str = "targets") -> tuple[str, ...]:
+    """Validate and canonicalize a manifest/binding target-class expression."""
+    tokens = [tok.strip() for tok in raw.split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise ProfileValidationError(
+            "invalid_target",
+            f"{context}: empty target token in {raw!r}",
+        )
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok not in VALID_TARGET_CLASSES:
+            raise ProfileValidationError(
+                "invalid_target",
+                f"{context}: unknown target class {tok!r} (allowed: {sorted(VALID_TARGET_CLASSES)})",
+            )
+        if tok in seen:
+            raise ProfileValidationError(
+                "invalid_target",
+                f"{context}: duplicate target class {tok!r} in {raw!r}",
+            )
+        seen.add(tok)
+    if "any" in seen and len(seen) > 1:
+        raise ProfileValidationError(
+            "invalid_target",
+            f"{context}: wildcard target 'any' cannot be combined with specific OS targets in {raw!r}",
+        )
+    return ("any",) if seen == {"any"} else tuple(sorted(seen))
+
+
+def parse_declared_target(raw: str, *, context: str = "declared target") -> tuple[str, str, bool]:
+    """Validate a declared target triple or target OS class -> (normalized, target_class, is_triple)."""
+    val = raw.strip()
+    if not val:
+        raise ProfileValidationError("invalid_target", f"{context}: empty target value")
+    if val in VALID_OS_TARGETS:
+        return val, val, False
+    if val == "any":
+        raise ProfileValidationError(
+            "invalid_target",
+            f"{context}: 'any' is a suite wildcard, not a concrete execution target",
+        )
+    if not _TRIPLE_RE.match(val):
+        raise ProfileValidationError(
+            "invalid_target",
+            f"{context}: invalid target {val!r} (expected linux/macos/windows or a Rust target triple)",
+        )
+    parts = val.split("-")
+    os_part = parts[2].lower()
+    if os_part == "linux":
+        return val, "linux", True
+    if os_part == "darwin" and parts[1].lower() == "apple":
+        return val, "macos", True
+    if os_part == "windows":
+        return val, "windows", True
+    raise ProfileValidationError(
+        "invalid_target",
+        f"{context}: unsupported target OS in triple {val!r}",
+    )
+
+
+def detect_host_target() -> str:
+    """Detect the executing host target triple via `rustc -vV`, falling back to `platform`."""
+    try:
+        proc = subprocess.run(
+            ["rustc", "-vV"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("host: "):
+                    host = line[len("host: ") :].strip()
+                    if _TRIPLE_RE.match(host):
+                        return host
+    except (OSError, subprocess.SubprocessError):
+        pass
+    machine = platform.machine().lower()
+    arch = {
+        "amd64": "x86_64",
+        "x86_64": "x86_64",
+        "arm64": "aarch64",
+        "aarch64": "aarch64",
+    }.get(machine, machine or "unknown")
+    system = platform.system().lower()
+    if system == "linux":
+        return f"{arch}-unknown-linux-gnu"
+    if system == "darwin":
+        return f"{arch}-apple-darwin"
+    if system == "windows":
+        return f"{arch}-pc-windows-msvc"
+    return f"{arch}-unknown-{system or 'unknown'}"
+
+
+def default_bindings_path(manifest_path: Path) -> Path:
+    if manifest_path.name.endswith(".tsv"):
+        return manifest_path.with_name(manifest_path.name[:-4] + ".bindings.tsv")
+    return manifest_path.with_name(manifest_path.name + ".bindings.tsv")
 
 
 def parse_release_profiles(path: Path, profile: str) -> list[ProfileOwnerRow]:
@@ -94,7 +331,7 @@ def parse_release_profiles(path: Path, profile: str) -> list[ProfileOwnerRow]:
             "missing_release_profiles_registry",
             f"release profiles registry not found: {path}",
         )
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = _read_text_bounded(path).splitlines()
     if not lines or lines[0].strip() != REGISTRY_HEADER:
         raise ProfileValidationError(
             "malformed_release_profiles_registry",
@@ -179,7 +416,7 @@ def parse_manifest(path: Path) -> list[ManifestRow]:
         )
     rows: list[ManifestRow] = []
     seen_ids: set[str] = set()
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for lineno, raw in enumerate(_read_text_bounded(path).splitlines(), start=1):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -216,6 +453,33 @@ def parse_manifest(path: Path) -> list[ManifestRow]:
                 f"{path}:{lineno}: duplicate suite_id {suite_id!r}",
             )
         seen_ids.add(suite_id)
+
+        allowed_gates = VALID_REQUIRED_GATES if classification == "required" else VALID_OPTIONAL_GATES
+        if gate not in allowed_gates:
+            raise ProfileValidationError(
+                "invalid_gate",
+                f"{path}:{lineno}: invalid gate {gate!r} for {classification} suite {suite_id!r}",
+            )
+        parse_target_classes(targets, context=f"{path}:{lineno} ({suite_id})")
+        allowed_proofs = (
+            VALID_REQUIRED_PROOF_CLASSES if classification == "required" else VALID_PROOF_CLASSES
+        )
+        if proof_class not in allowed_proofs:
+            raise ProfileValidationError(
+                "invalid_proof_class",
+                f"{path}:{lineno}: invalid proof_class {proof_class!r} for {classification} suite {suite_id!r}",
+            )
+        if expected_terminal not in VALID_TERMINALS:
+            raise ProfileValidationError(
+                "invalid_expected_terminal",
+                f"{path}:{lineno}: unknown expected_terminal {expected_terminal!r} for {suite_id!r}",
+            )
+        if classification == "required" and expected_terminal != "pass":
+            raise ProfileValidationError(
+                "unattainable_expected_terminal",
+                f"{path}:{lineno}: required suite {suite_id!r} declares non-pass expected_terminal {expected_terminal!r}",
+            )
+
         rows.append(
             ManifestRow(
                 suite_id=suite_id,
@@ -236,6 +500,334 @@ def parse_manifest(path: Path) -> list[ManifestRow]:
     return rows
 
 
+def parse_suite_bindings(path: Path) -> dict[str, SuiteBindingRow]:
+    if not path.is_file():
+        raise ProfileValidationError(
+            "missing_suite_bindings",
+            f"reviewed suite bindings table not found: {path}",
+        )
+    lines = _read_text_bounded(path).splitlines()
+    if not lines or lines[0].strip() != BINDINGS_HEADER:
+        raise ProfileValidationError(
+            "malformed_suite_bindings",
+            f"{path}: missing required header {BINDINGS_HEADER!r}",
+        )
+    header_found = False
+    bindings: dict[str, SuiteBindingRow] = {}
+    for lineno, raw in enumerate(lines[1:], start=2):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        fields = raw.split("\t")
+        if not header_found:
+            if fields != BINDINGS_COLUMNS:
+                raise ProfileValidationError(
+                    "malformed_suite_bindings",
+                    f"{path}:{lineno}: expected columns {BINDINGS_COLUMNS!r}, got {fields!r}",
+                )
+            header_found = True
+            continue
+        if len(fields) != len(BINDINGS_COLUMNS) or any(not f.strip() for f in fields):
+            raise ProfileValidationError(
+                "malformed_suite_bindings",
+                f"{path}:{lineno}: expected {len(BINDINGS_COLUMNS)} non-empty tab-separated columns",
+            )
+        (
+            suite_id,
+            owning_bead,
+            gate,
+            targets,
+            proof_class,
+            expected_evidence_raw,
+            script_bead,
+            attribution_kind,
+            attribution_reason,
+            consumer,
+        ) = (f.strip() for f in fields)
+        if suite_id in bindings:
+            raise ProfileValidationError(
+                "duplicate_suite_binding",
+                f"{path}:{lineno}: duplicate binding for suite_id {suite_id!r}",
+            )
+        if gate not in VALID_REQUIRED_GATES:
+            raise ProfileValidationError(
+                "invalid_gate",
+                f"{path}:{lineno}: invalid gate {gate!r} in binding for {suite_id!r}",
+            )
+        target_classes = parse_target_classes(targets, context=f"{path}:{lineno} ({suite_id})")
+        if proof_class not in VALID_REQUIRED_PROOF_CLASSES:
+            raise ProfileValidationError(
+                "invalid_proof_class",
+                f"{path}:{lineno}: invalid proof_class {proof_class!r} in binding for {suite_id!r}",
+            )
+        kind_tokens = [tok.strip() for tok in expected_evidence_raw.split(",")]
+        if not kind_tokens or any(not tok for tok in kind_tokens) or len(kind_tokens) != len(set(kind_tokens)):
+            raise ProfileValidationError(
+                "invalid_evidence_mapping",
+                f"{path}:{lineno}: malformed expected_evidence_kind {expected_evidence_raw!r} for {suite_id!r}",
+            )
+        allowed_for_proof = ALLOWED_EVIDENCE_KINDS_BY_PROOF[proof_class]
+        for kind in kind_tokens:
+            if kind not in VALID_EVIDENCE_KINDS or kind not in allowed_for_proof:
+                raise ProfileValidationError(
+                    "invalid_evidence_mapping",
+                    f"{path}:{lineno}: evidence kind {kind!r} is not valid for proof_class {proof_class!r} ({suite_id!r})",
+                )
+        if attribution_kind not in VALID_ATTRIBUTION_KINDS:
+            raise ProfileValidationError(
+                "invalid_shared_attribution",
+                f"{path}:{lineno}: invalid attribution_kind {attribution_kind!r} for {suite_id!r}",
+            )
+        if attribution_kind == "direct":
+            if script_bead != owning_bead or attribution_reason != "-" or consumer != "-":
+                raise ProfileValidationError(
+                    "invalid_shared_attribution",
+                    f"{path}:{lineno}: direct binding {suite_id!r} must have script_bead==owning_bead and '-' reason/consumer",
+                )
+        elif attribution_kind == "direct_script_unannotated":
+            if script_bead != "-" or attribution_reason != "-" or consumer != "-":
+                raise ProfileValidationError(
+                    "invalid_shared_attribution",
+                    f"{path}:{lineno}: unannotated direct binding {suite_id!r} must use '-' for script_bead, reason, and consumer",
+                )
+        else:  # shared
+            if (
+                script_bead == "-"
+                or script_bead == owning_bead
+                or attribution_reason == "-"
+                or consumer == "-"
+            ):
+                raise ProfileValidationError(
+                    "invalid_shared_attribution",
+                    f"{path}:{lineno}: shared binding {suite_id!r} must declare distinct script_bead, attribution_reason, and consumer",
+                )
+        bindings[suite_id] = SuiteBindingRow(
+            suite_id=suite_id,
+            owning_bead=owning_bead,
+            gate=gate,
+            targets=targets,
+            target_classes=target_classes,
+            proof_class=proof_class,
+            expected_evidence_kinds=tuple(kind_tokens),
+            script_bead=script_bead,
+            attribution_kind=attribution_kind,
+            attribution_reason=attribution_reason,
+            consumer=consumer,
+        )
+    if not header_found or not bindings:
+        raise ProfileValidationError(
+            "malformed_suite_bindings",
+            f"{path}: missing column header or empty suite bindings table",
+        )
+    return bindings
+
+
+def _scan_script_metadata(path: Path) -> tuple[bool, list[str], bool, list[str], bool]:
+    """Statically inspect non-heredoc lines of a shell suite for fge_init, fge_kind, and fge_context bead."""
+    text = _read_text_bounded(path)
+    has_fge_init = False
+    literal_kinds: set[str] = set()
+    has_dynamic_kind = False
+    literal_beads: set[str] = set()
+    has_dynamic_bead = False
+    heredoc_end: str | None = None
+    heredoc_strip_tabs = False
+
+    for line in text.splitlines():
+        if heredoc_end is not None:
+            candidate = line.lstrip("\t") if heredoc_strip_tabs else line
+            if candidate == heredoc_end:
+                heredoc_end = None
+                heredoc_strip_tabs = False
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        hm = _HEREDOC_RE.search(line)
+        if hm:
+            heredoc_strip_tabs = hm.group(1) == "-"
+            heredoc_end = hm.group(2) or hm.group(3) or hm.group(4)
+        if _FGE_INIT_RE.match(line):
+            has_fge_init = True
+        km = _FGE_KIND_LINE_RE.match(line)
+        if km:
+            raw_arg = km.group(1).strip()
+            lm = _FGE_KIND_LITERAL_RE.match(raw_arg)
+            if lm:
+                literal_kinds.add(lm.group(2))
+            else:
+                has_dynamic_kind = True
+        bm = _FGE_BEAD_LINE_RE.match(line)
+        if bm:
+            raw_arg = bm.group(1).strip()
+            lm = _FGE_BEAD_LITERAL_RE.match(raw_arg)
+            if lm:
+                literal_beads.add(lm.group(2))
+            else:
+                has_dynamic_bead = True
+    return (
+        has_fge_init,
+        sorted(literal_kinds),
+        has_dynamic_kind,
+        sorted(literal_beads),
+        has_dynamic_bead,
+    )
+
+
+def verify_suite_bindings(
+    manifest_rows: list[ManifestRow],
+    bindings: dict[str, SuiteBindingRow],
+    beads: dict[str, dict],
+    repo_root: Path,
+) -> None:
+    """Reconcile every required suite against its reviewed binding, owner, evidence kind, and attribution."""
+    required_by_id = {r.suite_id: r for r in manifest_rows if r.classification == "required"}
+    missing_bindings = sorted(set(required_by_id) - set(bindings))
+    if missing_bindings:
+        raise ProfileValidationError(
+            "missing_suite_binding",
+            f"required suite(s) absent from reviewed bindings table: {missing_bindings}",
+        )
+    unexpected_bindings = sorted(set(bindings) - set(required_by_id))
+    if unexpected_bindings:
+        raise ProfileValidationError(
+            "unexpected_suite_binding",
+            f"reviewed bindings table names suite(s) not required by manifest: {unexpected_bindings}",
+        )
+
+    for sid, row in sorted(required_by_id.items()):
+        binding = bindings[sid]
+        if binding.owning_bead != row.owning_bead:
+            raise ProfileValidationError(
+                "owner_binding_mismatch",
+                f"suite {sid!r} manifest owner {row.owning_bead!r} disagrees with reviewed binding owner {binding.owning_bead!r}",
+            )
+        manifest_targets = parse_target_classes(row.targets, context=sid)
+        if (binding.gate, binding.target_classes, binding.proof_class) != (
+            row.gate,
+            manifest_targets,
+            row.proof_class,
+        ):
+            raise ProfileValidationError(
+                "binding_tuple_mismatch",
+                f"suite {sid!r} manifest tuple {(row.gate, manifest_targets, row.proof_class)!r} "
+                f"disagrees with reviewed binding {(binding.gate, binding.target_classes, binding.proof_class)!r}",
+            )
+        if binding.attribution_kind == "shared":
+            script_rec = beads.get(binding.script_bead)
+            if script_rec is None or str(script_rec.get("status", "")) == "tombstone":
+                raise ProfileValidationError(
+                    "invalid_shared_attribution",
+                    f"shared binding {sid!r} script_bead {binding.script_bead!r} is absent or tombstoned",
+                )
+            consumer_rec = beads.get(binding.consumer)
+            if consumer_rec is None or str(consumer_rec.get("status", "")) == "tombstone":
+                raise ProfileValidationError(
+                    "invalid_shared_attribution",
+                    f"shared binding {sid!r} consumer {binding.consumer!r} is absent or tombstoned",
+                )
+
+        script_file = repo_root / row.script_path
+        if not script_file.is_file():
+            continue
+        has_init, lit_kinds, dyn_kind, lit_beads, dyn_bead = _scan_script_metadata(script_file)
+        allowed_for_proof = ALLOWED_EVIDENCE_KINDS_BY_PROOF[row.proof_class]
+        if lit_kinds:
+            if len(lit_kinds) != 1 or any(
+                k not in binding.expected_evidence_kinds or k not in allowed_for_proof
+                for k in lit_kinds
+            ):
+                raise ProfileValidationError(
+                    "evidence_kind_mismatch",
+                    f"suite {sid!r} declares fge_kind {lit_kinds!r}, incompatible with reviewed "
+                    f"expected_evidence_kind {list(binding.expected_evidence_kinds)!r} and proof_class {row.proof_class!r}",
+                )
+        elif has_init and not dyn_kind:
+            raise ProfileValidationError(
+                "evidence_kind_mismatch",
+                f"suite {sid!r} initializes fge_init without declaring an allowed fge_kind",
+            )
+
+        if lit_beads:
+            if len(lit_beads) != 1:
+                raise ProfileValidationError(
+                    "unreviewed_shared_attribution",
+                    f"suite {sid!r} declares multiple distinct fge_context bead IDs: {lit_beads!r}",
+                )
+            declared_bead = lit_beads[0]
+            if binding.attribution_kind == "direct_script_unannotated":
+                if declared_bead != binding.owning_bead:
+                    raise ProfileValidationError(
+                        "unreviewed_shared_attribution",
+                        f"suite {sid!r} emits fge_context bead {declared_bead!r} differing from owner "
+                        f"{binding.owning_bead!r} without a reviewed shared attribution",
+                    )
+            elif declared_bead != binding.script_bead:
+                raise ProfileValidationError(
+                    "unreviewed_shared_attribution",
+                    f"suite {sid!r} emits fge_context bead {declared_bead!r}, expected reviewed "
+                    f"{binding.attribution_kind} script_bead {binding.script_bead!r}",
+                )
+        elif has_init and not dyn_bead and binding.attribution_kind in {"direct", "shared"}:
+            raise ProfileValidationError(
+                "unreviewed_shared_attribution",
+                f"suite {sid!r} ({binding.attribution_kind}) omits expected fge_context bead {binding.script_bead!r}",
+            )
+
+
+def verify_target_applicability(
+    manifest_rows: list[ManifestRow],
+    declared_target_raw: str | None,
+    host_target_raw: str,
+) -> TargetCheckResult:
+    """Validate declared target applicability against every required suite and host compatibility."""
+    host_target, host_target_class, _ = parse_declared_target(
+        host_target_raw, context="host target"
+    )
+    if declared_target_raw is None:
+        declared_target, target_class, is_triple = host_target, host_target_class, True
+    else:
+        declared_target, target_class, is_triple = parse_declared_target(
+            declared_target_raw, context="--target"
+        )
+
+    inapplicable: list[str] = []
+    for row in manifest_rows:
+        if row.classification != "required":
+            continue
+        supported = parse_target_classes(row.targets, context=row.suite_id)
+        if "any" not in supported and target_class not in supported:
+            inapplicable.append(f"{row.suite_id}(targets={row.targets})")
+    if inapplicable:
+        raise ProfileValidationError(
+            "inapplicable_target",
+            f"declared target {declared_target!r} (class {target_class!r}) is not supported by "
+            f"required suite(s): {inapplicable}",
+        )
+
+    if is_triple:
+        if declared_target != host_target:
+            raise ProfileValidationError(
+                "incompatible_host_target",
+                f"declared target triple {declared_target!r} is incompatible with executing host {host_target!r}",
+            )
+    else:
+        if target_class != host_target_class:
+            raise ProfileValidationError(
+                "incompatible_host_target",
+                f"declared target class {target_class!r} is incompatible with executing host "
+                f"{host_target!r} (class {host_target_class!r})",
+            )
+
+    return TargetCheckResult(
+        declared_target=declared_target,
+        target_class=target_class,
+        host_target=host_target,
+        host_target_class=host_target_class,
+        is_triple=is_triple,
+    )
+
+
 def load_beads_jsonl(path: Path) -> dict[str, dict]:
     if not path.is_file():
         raise ProfileValidationError(
@@ -243,30 +835,29 @@ def load_beads_jsonl(path: Path) -> dict[str, dict]:
             f"beads JSONL not found: {path}",
         )
     issues: dict[str, dict] = {}
-    with path.open("r", encoding="utf-8") as handle:
-        for lineno, raw in enumerate(handle, start=1):
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ProfileValidationError(
-                    "malformed_beads_jsonl",
-                    f"{path}:{lineno}: invalid JSON: {exc}",
-                ) from exc
-            if not isinstance(rec, dict) or not isinstance(rec.get("id"), str):
-                raise ProfileValidationError(
-                    "malformed_beads_jsonl",
-                    f"{path}:{lineno}: bead record missing string 'id'",
-                )
-            bid = rec["id"]
-            if bid in issues:
-                raise ProfileValidationError(
-                    "duplicate_owner",
-                    f"{path}:{lineno}: duplicate bead record {bid!r}",
-                )
-            issues[bid] = rec
+    for lineno, raw in enumerate(_read_text_bounded(path).splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ProfileValidationError(
+                "malformed_beads_jsonl",
+                f"{path}:{lineno}: invalid JSON: {exc}",
+            ) from exc
+        if not isinstance(rec, dict) or not isinstance(rec.get("id"), str):
+            raise ProfileValidationError(
+                "malformed_beads_jsonl",
+                f"{path}:{lineno}: bead record missing string 'id'",
+            )
+        bid = rec["id"]
+        if bid in issues:
+            raise ProfileValidationError(
+                "duplicate_owner",
+                f"{path}:{lineno}: duplicate bead record {bid!r}",
+            )
+        issues[bid] = rec
     return issues
 
 
@@ -392,6 +983,10 @@ def emit_log(
     sha: str,
     profile: str,
     manifest_digest: str,
+    bindings_digest: str = "missing",
+    declared_target: str | None = None,
+    target_class: str | None = None,
+    host_target: str | None = None,
     owners_expected: int,
     owners_reached: int,
     owners_open: list[str],
@@ -413,6 +1008,10 @@ def emit_log(
         "sha": sha,
         "profile": profile,
         "manifest_digest": manifest_digest,
+        "bindings_digest": bindings_digest,
+        "declared_target": declared_target,
+        "target_class": target_class,
+        "host_target": host_target,
         "owners_expected": owners_expected,
         "owners_reached": owners_reached,
         "owners_open": owners_open,
@@ -436,6 +1035,11 @@ def run_lane(args: argparse.Namespace) -> int:
         if args.manifest
         else repo_root / "scripts" / "e2e" / "manifests" / f"{profile}.tsv"
     )
+    bindings_path = (
+        args.bindings.resolve()
+        if args.bindings
+        else default_bindings_path(manifest_path)
+    )
     profiles_path = (
         args.profiles_registry.resolve()
         if args.profiles_registry
@@ -452,10 +1056,59 @@ def run_lane(args: argparse.Namespace) -> int:
         else repo_root / "scripts" / "e2e" / "run_all.sh"
     )
     sha = args.sha or git_head_sha(repo_root)
-    manifest_digest = sha256_file(manifest_path) if manifest_path.is_file() else "missing"
+    mode = "graph_only" if args.graph_only else "diagnostic" if args.skip_prereqs else "release"
 
     def elapsed() -> int:
         return int((time.monotonic() - started) * 1000)
+
+    def safe_digest(p: Path) -> str:
+        if not p.is_file():
+            return "missing"
+        try:
+            return sha256_file(p)
+        except (ProfileValidationError, OSError):
+            return "unreadable"
+
+    manifest_digest = safe_digest(manifest_path)
+    bindings_digest = safe_digest(bindings_path)
+    host_target_raw = args.host_target if args.host_target is not None else detect_host_target()
+
+    # 0. In release mode, refuse any diagnostic/test input override before running prerequisites.
+    if mode == "release" and (
+        args.run_all
+        or args.manifest
+        or args.bindings
+        or args.profiles_registry
+        or args.beads_jsonl
+        or args.host_target is not None
+        or args.max_log_bytes != MAX_LOG
+        or args.gate_bead != FG091_BEAD_ID
+        or profile != DEFAULT_PROFILE
+    ):
+        print(
+            "verify: release-single-node: refusal [release_input_override]: "
+            "custom manifest/bindings/registry/host-target/log-budget overrides are forbidden in release mode",
+            file=sys.stderr,
+        )
+        emit_log(
+            sha=sha,
+            profile=profile,
+            manifest_digest=manifest_digest,
+            bindings_digest=bindings_digest,
+            declared_target=args.target or host_target_raw,
+            host_target=host_target_raw,
+            owners_expected=0,
+            owners_reached=0,
+            owners_open=[],
+            suites_required=0,
+            suites_passed=0,
+            suites_missing=0,
+            outcome="refused",
+            mode=mode,
+            refusal_cause="release_input_override",
+            elapsed_ms=elapsed(),
+        )
+        return 1
 
     # 1. Prerequisite lanes (license_gate, docs, constitution).
     if not args.skip_prereqs and not args.graph_only:
@@ -478,6 +1131,9 @@ def run_lane(args: argparse.Namespace) -> int:
                     sha=sha,
                     profile=profile,
                     manifest_digest=manifest_digest,
+                    bindings_digest=bindings_digest,
+                    declared_target=args.target or host_target_raw,
+                    host_target=host_target_raw,
                     owners_expected=0,
                     owners_reached=0,
                     owners_open=[],
@@ -485,18 +1141,25 @@ def run_lane(args: argparse.Namespace) -> int:
                     suites_passed=0,
                     suites_missing=0,
                     outcome="failed",
+                    mode=mode,
                     refusal_cause=f"prerequisite_{name}_failed",
                     elapsed_ms=elapsed(),
                 )
                 return 1
 
-    # 2. Parse registry, manifest, and beads JSONL and enforce exact owner-graph equality.
+    # 2. Structural validation: registry, manifest vocabulary, bead owner graph, reviewed
+    #    bindings (owner/tuple/evidence/shared-attribution), and target applicability.
     try:
         profile_rows = parse_release_profiles(profiles_path, profile)
         manifest_rows = parse_manifest(manifest_path)
         beads = load_beads_jsonl(beads_path)
         graph = verify_owner_graph(
             profile_rows, manifest_rows, beads, gate_bead_id=args.gate_bead
+        )
+        bindings = parse_suite_bindings(bindings_path)
+        verify_suite_bindings(manifest_rows, bindings, beads, repo_root)
+        target_check = verify_target_applicability(
+            manifest_rows, args.target, host_target_raw
         )
     except ProfileValidationError as exc:
         print(
@@ -507,6 +1170,9 @@ def run_lane(args: argparse.Namespace) -> int:
             sha=sha,
             profile=profile,
             manifest_digest=manifest_digest,
+            bindings_digest=bindings_digest,
+            declared_target=args.target or host_target_raw,
+            host_target=host_target_raw,
             owners_expected=0,
             owners_reached=0,
             owners_open=[],
@@ -514,6 +1180,7 @@ def run_lane(args: argparse.Namespace) -> int:
             suites_passed=0,
             suites_missing=0,
             outcome="refused",
+            mode=mode,
             refusal_cause=exc.cause,
             elapsed_ms=elapsed(),
         )
@@ -524,50 +1191,107 @@ def run_lane(args: argparse.Namespace) -> int:
     suites_passed = 0
     missing = [r.suite_id for r in required_rows if not (repo_root / r.script_path).is_file()]
     suites_missing = len(missing)
-    mode = "graph_only" if args.graph_only else "diagnostic" if args.skip_prereqs else "release"
-    campaign = {"missing": missing, "optional": [r.suite_id for r in manifest_rows
-                                                if r.classification == "optional"]}
+    campaign: dict = {
+        "missing": missing,
+        "optional": [r.suite_id for r in manifest_rows if r.classification == "optional"],
+        "bindings_digest": bindings_digest,
+        "declared_target": target_check.declared_target,
+        "target_class": target_check.target_class,
+        "host_target": target_check.host_target,
+    }
     open_ids = [bid for bid, _ in graph.owners_open]
     cause = "manifest_missing" if missing else None
+
     if not args.graph_only:
-        # Require the real discovery set before preparing an executable. A
-        # renamed script can be both missing and unregistered in one run.
+        cancel_ctrl = CancelController()
+        cancel_ctrl.install()
         try:
-            proc = subprocess.run([run_all_path, "--profile", profile, "--list"],
-                                  cwd=repo_root, capture_output=True, text=True, timeout=60)
-            sys.stderr.write(proc.stderr)
-            if "unregistered:[" in proc.stderr and "unregistered:[]" not in proc.stderr:
-                cause = "manifest_unregistered"
-            elif not missing:
-                selected = [line.split("\t", 1)[0] for line in proc.stdout.splitlines()]
-                if proc.returncode or sorted(selected) != sorted(r.suite_id for r in required_rows):
-                    cause = "manifest_discovery"
-                elif mode == "release" and (args.run_all or args.manifest or args.profiles_registry
-                                            or args.beads_jsonl or args.gate_bead != FG091_BEAD_ID
-                                            or profile != DEFAULT_PROFILE):
-                    cause = "release_input_override"
-                else:
-                    execute(repo_root, run_all_path, args, manifest_rows, sha, campaign)
-                    if sha256_file(manifest_path) != manifest_digest:
-                        cause = "manifest_changed"
+            if cancel_ctrl.cancelled:
+                campaign["cancelled_stage"] = cancel_ctrl.stage or "pre_execution"
+                cause = "campaign_cancelled"
+            else:
+                # Require the real discovery set before preparing an executable. A
+                # renamed script can be both missing and unregistered in one run.
+                proc = subprocess.run(
+                    [run_all_path, "--profile", profile, "--list"],
+                    cwd=repo_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                sys.stderr.write(proc.stderr)
+                if cancel_ctrl.cancelled:
+                    campaign["cancelled_stage"] = cancel_ctrl.stage or "pre_execution"
+                    cause = "campaign_cancelled"
+                elif "unregistered:[" in proc.stderr and "unregistered:[]" not in proc.stderr:
+                    cause = "manifest_unregistered"
+                elif not missing:
+                    selected = [line.split("\t", 1)[0] for line in proc.stdout.splitlines()]
+                    if proc.returncode or sorted(selected) != sorted(r.suite_id for r in required_rows):
+                        cause = "manifest_discovery"
+                    elif mode == "release" and (
+                        args.run_all
+                        or args.manifest
+                        or args.bindings
+                        or args.profiles_registry
+                        or args.beads_jsonl
+                        or args.host_target is not None
+                        or args.max_log_bytes != MAX_LOG
+                        or args.gate_bead != FG091_BEAD_ID
+                        or profile != DEFAULT_PROFILE
+                    ):
+                        cause = "release_input_override"
                     else:
-                        suites_passed = suites_required
+                        execute(
+                            repo_root,
+                            run_all_path,
+                            args,
+                            manifest_rows,
+                            sha,
+                            campaign,
+                            bindings=bindings,
+                            allowed_kinds_by_proof=ALLOWED_EVIDENCE_KINDS_BY_PROOF,
+                            target_check=target_check,
+                            cancel_ctrl=cancel_ctrl,
+                            max_log=args.max_log_bytes,
+                        )
+                        if not manifest_path.is_file() or sha256_file(manifest_path) != manifest_digest:
+                            cause = "manifest_changed"
+                        elif not bindings_path.is_file() or sha256_file(bindings_path) != bindings_digest:
+                            cause = "bindings_changed"
+                        else:
+                            suites_passed = suites_required
         except CampaignError as exc:
             cause = str(exc)
             if cause == "run_all_failed" and "receipt_sha256" in campaign:
                 # Partial dispositions are diagnostic only. Do not turn a
                 # malformed or stale terminal into any successful execution.
                 try:
-                    records, _ = read_records(Path(campaign["receipt"]), MAX_RECEIPT)
-                    suites_passed = len({r["script_id"] for r in records
-                                         if r.get("kind") == "suite_script" and
-                                         r.get("disposition") == "ok" and "script_id" in r}
-                                        & {r.suite_id for r in required_rows})
+                    passed_ok, partial_suites, aborted, orphans_total = _summarize_partial_scripts(
+                        Path(campaign["receipt"]),
+                        manifest_rows,
+                        bindings,
+                        max_log=args.max_log_bytes,
+                    )
+                    suites_passed = len(passed_ok)
+                    campaign["suites"] = partial_suites
+                    campaign["aborted_attempts"] = aborted
+                    campaign["orphans_total"] = orphans_total
                 except (CampaignError, OSError, TypeError):
                     campaign["partial_receipt"] = "unreadable"
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.SubprocessError) as exc:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            subprocess.SubprocessError,
+            ProfileValidationError,
+        ) as exc:
             cause = "campaign_io"
             print(f"verify: release-single-node: {type(exc).__name__}", file=sys.stderr)
+        finally:
+            cancel_ctrl.restore()
 
     # Dormancy is meaningful only for an intact profile. A missing suite, a
     # cancelled runner or an incomplete receipt must survive an open owner.
@@ -586,6 +1310,10 @@ def run_lane(args: argparse.Namespace) -> int:
             sha=sha,
             profile=profile,
             manifest_digest=manifest_digest,
+            bindings_digest=bindings_digest,
+            declared_target=target_check.declared_target,
+            target_class=target_check.target_class,
+            host_target=target_check.host_target,
             owners_expected=graph.owners_expected,
             owners_reached=graph.owners_reached,
             owners_open=open_ids,
@@ -593,7 +1321,8 @@ def run_lane(args: argparse.Namespace) -> int:
             suites_passed=suites_passed,
             suites_missing=suites_missing,
             outcome="dormant_open_owners",
-            mode=mode, campaign=campaign,
+            mode=mode,
+            campaign=campaign,
             refusal_cause="open_kept_owners",
             elapsed_ms=elapsed(),
         )
@@ -610,6 +1339,10 @@ def run_lane(args: argparse.Namespace) -> int:
             sha=sha,
             profile=profile,
             manifest_digest=manifest_digest,
+            bindings_digest=bindings_digest,
+            declared_target=target_check.declared_target,
+            target_class=target_check.target_class,
+            host_target=target_check.host_target,
             owners_expected=graph.owners_expected,
             owners_reached=graph.owners_reached,
             owners_open=open_ids,
@@ -617,7 +1350,8 @@ def run_lane(args: argparse.Namespace) -> int:
             suites_passed=suites_passed,
             suites_missing=suites_missing,
             outcome="failed",
-            mode=mode, campaign=campaign,
+            mode=mode,
+            campaign=campaign,
             refusal_cause=cause,
             elapsed_ms=elapsed(),
         )
@@ -627,6 +1361,10 @@ def run_lane(args: argparse.Namespace) -> int:
         sha=sha,
         profile=profile,
         manifest_digest=manifest_digest,
+        bindings_digest=bindings_digest,
+        declared_target=target_check.declared_target,
+        target_class=target_check.target_class,
+        host_target=target_check.host_target,
         owners_expected=graph.owners_expected,
         owners_reached=graph.owners_reached,
         owners_open=[],
@@ -634,7 +1372,8 @@ def run_lane(args: argparse.Namespace) -> int:
         suites_passed=suites_passed,
         suites_missing=0,
         outcome="graph_checked" if args.graph_only else "pass",
-        mode=mode, campaign=campaign,
+        mode=mode,
+        campaign=campaign,
         refusal_cause=None,
         elapsed_ms=elapsed(),
     )
@@ -648,12 +1387,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
     parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument(
+        "--bindings",
+        type=Path,
+        default=None,
+        help="Reviewed suite bindings TSV (defaults to <manifest_stem>.bindings.tsv; refused as override in release mode).",
+    )
     parser.add_argument("--profiles-registry", type=Path, default=None)
     parser.add_argument("--beads-jsonl", type=Path, default=None)
     parser.add_argument("--run-all", type=Path, default=None)
     parser.add_argument("--gate-bead", default=FG091_BEAD_ID)
     parser.add_argument("--sha", default=None)
+    parser.add_argument(
+        "--target",
+        default=None,
+        help="Declared target triple (e.g. x86_64-unknown-linux-gnu) or OS class (linux/macos/windows). Defaults to host target.",
+    )
+    parser.add_argument(
+        "--host-target",
+        default=None,
+        help="Simulated executing host target for controlled diagnostic/unit tests (refused in release mode).",
+    )
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument(
+        "--max-log-bytes",
+        type=int,
+        default=MAX_LOG,
+        help=f"Finite log budget cap in bytes (1..{MAX_LOG}; refused as override in release mode).",
+    )
     parser.add_argument("--diagnostic-fg", type=Path, help="Explicit prebuilt executable for --skip-prereqs only.")
     parser.add_argument("--diagnostic-sha256", help="Expected SHA-256 of --diagnostic-fg.")
     parser.add_argument(
@@ -664,7 +1425,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--graph-only",
         action="store_true",
-        help="Check manifest, registry, and bead graph without executing run_all.sh.",
+        help="Check manifest, registry, bindings, target applicability, and bead graph without executing run_all.sh.",
     )
     return parser.parse_args(argv)
 
