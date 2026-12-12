@@ -2616,6 +2616,31 @@ fn copy_dir_tree(src: &Path, dst: &Path) {
     }
 }
 
+/// Mirrors the private `RAPTORQ_SYMBOL_AUTH_SALT` in
+/// `storage_maintenance/raptorq_repair/keyring.rs`. The real-secret permitted
+/// twin in the forgery test fails if the two ever drift apart.
+#[cfg(unix)]
+const RAPTORQ_SYMBOL_AUTH_SALT: &[u8] = b"frankengit/raptorq/symbol-auth/v1";
+
+/// The root secret of `epoch` from a serialized `frankengit-raptorq-keyring-v1`
+/// document (`epoch <n> <lifecycle> <64 hex>` lines).
+#[cfg(unix)]
+fn root_secret_for_epoch(serialized: &str, epoch: u32) -> [u8; 32] {
+    let epoch = epoch.to_string();
+    let hex = serialized
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .find(|fields| fields.len() == 4 && fields[0] == "epoch" && fields[1] == epoch)
+        .map(|fields| fields[3])
+        .expect("serialized key ring holds the epoch's root secret");
+    assert_eq!(hex.len(), 64, "root secret is 64 hex digits");
+    let mut secret = [0_u8; 32];
+    for (index, byte) in secret.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * index..2 * index + 2], 16).expect("hex digit pair");
+    }
+    secret
+}
+
 #[cfg(unix)]
 #[test]
 fn raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_repairs() {
@@ -2785,8 +2810,37 @@ fn raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_r
             info.extend_from_slice(REPO.as_bytes());
             info.extend_from_slice(node.repository_incarnation_id().as_bytes());
             info.extend_from_slice(&meta.key_commitment);
+            // Permitted twin: this exact test-side derivation, keyed with the
+            // ring's real root secret, must verify under the product context.
+            // The forgery below then differs from a legitimate key ONLY by the
+            // missing secret, and a drifted salt or info layout fails here
+            // instead of making the forgery fail for the wrong reason.
+            let real_secret = root_secret_for_epoch(&ring.serialize(), meta.key_epoch);
+            let real_ctx = SecurityContext::new(
+                AuthKey::from_bytes(fgit_crypto::derive_key(
+                    RAPTORQ_SYMBOL_AUTH_SALT,
+                    &real_secret,
+                    &info,
+                ))
+                .expect("32-byte key"),
+            );
+            let real_prot = protect_segment(
+                verified.bytes(),
+                &fgit_object_fabric::SegmentLimits::default(),
+                orig_prot.scope().tier(),
+                fgit_raptorq::DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+                &real_ctx,
+            )
+            .expect("encode with the real secret");
+            fgit_raptorq::reconstruct_microsegment(
+                real_prot.scope(),
+                real_prot.symbols(),
+                &fgit_object_fabric::SegmentLimits::default(),
+                &legit_ctx,
+            )
+            .expect("test-side HKDF with the real root secret must equal the product key");
             let zero_secret_key =
-                fgit_crypto::derive_key(b"fgit.raptorq.symbol.auth.v1", &[0_u8; 32], &info);
+                fgit_crypto::derive_key(RAPTORQ_SYMBOL_AUTH_SALT, &[0_u8; 32], &info);
             let secretless_ctx =
                 SecurityContext::new(AuthKey::from_bytes(zero_secret_key).expect("32-byte key"));
             let forged_prot = protect_segment(
