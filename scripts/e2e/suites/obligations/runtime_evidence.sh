@@ -21,9 +21,10 @@ fge_obligation_open runtime-tests RunnerSlot
 fge_capture runtime-tests cargo test -p fgit-runtime --all-targets --locked -- --test-threads=1 --color=never || :
 fge_obligation_close runtime-tests
 rc=$FGE_LAST_EXIT
-transcript=$FGE_LAST_STDOUT_FILE
-fge_artifact "$transcript" runtime-test-output
-fge_artifact "$FGE_LAST_STDERR_FILE" runtime-build-output
+stdout=$FGE_LAST_STDOUT_FILE
+stderr=$FGE_LAST_STDERR_FILE
+fge_artifact "$stdout" runtime-test-output
+fge_artifact "$stderr" runtime-build-output
 
 # A clean Cargo exit (or an ignored or filtered test) cannot stand in for
 # either half of the cancellation experiment. Require each terminal once.
@@ -31,7 +32,7 @@ fge_phase assert
 fge_assert_exit RUNTIME-CX-001 0 "$rc" 'fgit-runtime all targets complete'
 require_case() {
   local id=$1 name=$2 detail=$3 count
-  count=$(grep -Fxc "test $name ... ok" "$transcript" || [[ $? == 1 ]])
+  count=$(awk -v name="$name" -f "$ROOT/scripts/e2e/helpers/runtime_lifecycle.awk" "$stdout" "$stderr")
   fge_assert_eq "$id" 1 "$count" "$detail"
 }
 require_case RUNTIME-CX-002 live_ledger_service_drains_before_its_long_work_completes \

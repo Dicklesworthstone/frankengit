@@ -199,6 +199,25 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("FG_BIN must name a prebuilt executable", run.stderr + run.stdout)
 
+    def test_runtime_terminals_may_use_either_stream_but_must_be_unique(self):
+        reader = REPO_ROOT / "scripts/e2e/helpers/runtime_lifecycle.awk"
+        name = "live_ledger_service_drains_before_its_long_work_completes"
+        ok = f"test {name} ... ok\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = Path(tmp) / "stdout", Path(tmp) / "stderr"
+            for stdout, stderr, expected in (
+                (ok, "remote progress\n", 1), ("", ok, 1), (ok, ok, 2), ("", "", 0),
+                (ok.replace("... ok", "... ignored"), "", 0),
+                (ok.replace(name, name + "_other"), "test result: ok. 1 passed\n", 0),
+                ("", "prefix: " + ok, 0),
+            ):
+                with self.subTest(stdout=stdout, stderr=stderr):
+                    out.write_text(stdout)
+                    err.write_text(stderr)
+                    count = subprocess.check_output(
+                        ["awk", "-v", f"name={name}", "-f", reader, out, err], text=True)
+                    self.assertEqual(int(count), expected)
+
     def test_receipt_storage_and_candidate_refusals_precede_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
