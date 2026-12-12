@@ -43,7 +43,9 @@ def projection(storage):
 
 
 class Campaign:
-    def __init__(self, fg, revision, prefix, work, profile, advance):
+    def __init__(self, fg, revision, prefix, work, profile, advance, layout="shared"):
+        require(layout in ("shared", "grouped", "alternating", "distinct"),
+                "expected shared, grouped, alternating or distinct blob layout")
         self.fg = Path(fg).resolve(strict=True)
         self.git = Path(prefix).resolve(strict=True) / "bin/git"
         self.work = Path(work).resolve(strict=True)
@@ -54,7 +56,7 @@ class Campaign:
             "GIT_EXEC_PATH": str(self.git.parents[1] / "libexec/git-core"),
         }
         require(advance in ("1", "8"), "unsupported advance")
-        self.info = dict(profile=profile, advance=int(advance), fg_source=revision,
+        self.info = dict(profile=profile, advance=int(advance), layout=layout, fg_source=revision,
                          fg_sha256=digest(self.fg.read_bytes()), git_sha256=digest(self.git.read_bytes()))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
         self.step = "client"
@@ -87,8 +89,15 @@ class Campaign:
 
     def corpus(self, source, fmt, width, depth):
         self.init(source, fmt)
-        # One new marker per tree. The wide, shared content is constant.
-        stream = bytearray(b"blob\nmark :1\ndata 1\nx\n")
+        # Retain the original shared corpus byte for byte. Grouped and
+        # alternating use the same two blobs equally often. Only the map
+        # from fixed-width filenames to object IDs differs.
+        layout = self.info["layout"]
+        blobs = {"shared": 1, "grouped": 2, "alternating": 2, "distinct": width}[layout]
+        stream = bytearray()
+        for mark in range(1, blobs + 1):
+            value = "x" if mark == 1 else f"x{mark}"
+            stream.extend(f"blob\nmark :{mark}\ndata {len(value)}\n{value}\n".encode())
         # Some campaigns stop at the first advance. The checkpoint case also
         # crosses a cumulative replay boundary after a cold restart.
         checkpoint = self.info["profile"] == "checkpoint"
@@ -99,7 +108,8 @@ class Campaign:
                            f"data 1\nm\nM 100644 inline marker\ndata {len(marker)}\n{marker}\n").encode())
             if not step:
                 for i in range(width):
-                    stream.extend(f"M 100644 :1 file-{i:05}\n".encode())
+                    mark = (i // (width // 2) if layout == "grouped" else i % blobs) + 1
+                    stream.extend(f"M 100644 :{mark} file-{i:05}\n".encode())
             stream.extend(b"\n")
         stream.extend(b"done\n")
         self.info.update(input_sha256=digest(stream))
@@ -113,8 +123,23 @@ class Campaign:
         # Count real distinct trees, including every edge in each tree.
         trees = self.client(source, "log", "--format=%T", base).splitlines()
         require(len(set(trees)) == len(trees) == depth, "unexpected source depth")
-        require(len(self.client(source, "ls-tree", "-z", base).split(b"\0")) == width + 2,
-                "unexpected tree width")
+        entries = self.client(source, "ls-tree", "-z", base).split(b"\0")
+        require(len(entries) == width + 2 and entries[-1] == b"" and entries[-2].endswith(b"\tmarker"),
+                "unexpected tree width or marker")
+        ids = []
+        for index, entry in enumerate(entries[:-2]):
+            meta, name = entry.split(b"\t")
+            require(name == f"file-{index:05}".encode() and meta.startswith(b"100644 blob "),
+                    "unexpected file name or mode")
+            ids.append(meta.split()[2])
+        adjacent = sum(a == b for a, b in zip(ids, ids[1:]))
+        require(len(set(ids)) == blobs and entries[-2].split()[2] not in ids,
+                "unexpected distinct blob count")
+        if blobs == 2:
+            require(ids.count(ids[0]) == width // 2, "unbalanced two-blob corpus")
+        require(adjacent == (0 if layout == "alternating" else width - blobs),
+                "unexpected adjacent references")
+        self.info.update(fixed_blobs=blobs, adjacent_per_tree=adjacent)
         require(self.client(source, "diff", "--name-only", base, tip) == b"marker\n",
                 "advance must change exactly one file")
         self.client(source, "update-ref", REF, base, last)
@@ -306,8 +331,10 @@ class Campaign:
             self.record("wire", stage=label, pack_bytes=pack.stat().st_size, sent=sent,
                         pack_sha256=pack_digest, needed=needed, redundant=sent-needed, negotiation_sha256=order,
                         negotiation_packets=len(negotiation))
-            require(controls.setdefault(label, (order, sent)) == (order, sent),
-                    "negotiation or pack count changed across controls")
+            require(sent == needed, "redundant pack entries for this exact history")
+            wire = (order, sent, pack_digest)
+            require(controls.setdefault(label, wire) == wire,
+                    "negotiation, pack count or pack bytes changed across controls")
             inventory = self.inventory(client, REF)
             require(inventory == self.inventory(source, expected), "object/name inventory mismatch")
             # Do not accept an identical reachable set with extra unreachable objects.

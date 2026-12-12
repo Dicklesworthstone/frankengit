@@ -140,6 +140,27 @@ the larger histories, including the 10,242,500-tree-edge case. The cold reader s
 the base and the incremental walk still checks retained membership and
 copies object maps. Neither operation has constant total cost.
 
+To isolate repeated object IDs during fetch, keep the profile, advance and
+binary fixed and change `VISIBILITY_LAYOUT`. The default `shared` keeps
+the original input bytes. The `grouped` and `alternating` histories use
+the same two blobs, each in half the fixed file entries. A 4,096-file tree
+has 4,094 adjacent equal pairs in the grouped case and zero when alternating.
+The `distinct` control uses a different blob at every fixed path. Every
+layout also has one changing marker.
+
+```sh
+for layout in shared grouped alternating distinct; do
+  VISIBILITY_PROFILE=smoke VISIBILITY_LAYOUT="$layout" \
+    scripts/e2e/suites/benchmark/visibility_scaling.sh || exit 1
+done
+```
+
+The pinned client checks the actual base tree before measuring. For each
+layout, fetch stage and hash format, persistence on, off and repeated runs
+must agree on negotiation, object count and exact pack bytes. The received
+pack must contain exactly the missing objects. Compare timings within a
+layout across builds. Smoke runs establish correctness on small histories.
+
 The benchmark requests the same diagnostics as the clone ladder. A writer
 that reaches temporary-file staging reports `upload_visibility_write` after
 releasing the commit lock. `index_us` covers dense IDs and name interning,
