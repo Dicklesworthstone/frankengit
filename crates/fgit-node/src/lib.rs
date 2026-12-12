@@ -1639,25 +1639,44 @@ fn admission_stopped_by_context(error: &AdmissionMaterializationRefusal) -> bool
     )
 }
 
+/// Whether the request's own deadline has passed at `now`.
+///
+/// The context's native cause is not enough on its own. During admission
+/// catch-up, `FrankenSQLite`'s checkpoint bridge can see the expired clock
+/// first: it sets the context's local cancellation flag, and from then on
+/// `checkpoint_pack_context` reports a stop with no dimension. Which side sees
+/// it first depends on scheduling, so under load the export lost the clock
+/// intermittently. The deadline in the request's native budget is the same
+/// fact, and that bookkeeping does not change it.
+fn request_deadline_passed(request: &NodeRequestContext, now: asupersync::Time) -> bool {
+    matches!(
+        checkpoint_pack_context(request.authority()),
+        PackContextCheckpoint::Stopped {
+            budget_exhaustion: Some(Exhaustion::Deadline)
+        }
+    ) || request
+        .authority()
+        .attached_native_cx()
+        .is_some_and(|native| {
+            native
+                .budget()
+                .deadline
+                .is_some_and(|deadline| now >= deadline)
+        })
+}
+
 /// The command clock can run out during materializer catch-up, before any
 /// pack work. Catch-up then stops as cancelled, or an authority read as timed
 /// out or cancelled, and none of those names the clock. When the request's own
-/// context reports an exhausted deadline, report it as the pack phase does, so
-/// `fg export` can say which clock stopped it (frankengit-oyq1). Every other
-/// admission refusal, and any stop the context does not attribute to its
-/// deadline, is returned unchanged.
+/// deadline has passed, report it as the pack phase does, so `fg export` can
+/// say which clock stopped it (frankengit-oyq1). Every other admission refusal,
+/// and any stop before the request's deadline, is returned unchanged.
 fn selected_pack_admission_refusal(
     request: &NodeRequestContext,
+    now: asupersync::Time,
     error: AdmissionMaterializationRefusal,
 ) -> NodePackMaterializationRefusal {
-    if admission_stopped_by_context(&error)
-        && matches!(
-            checkpoint_pack_context(request.authority()),
-            PackContextCheckpoint::Stopped {
-                budget_exhaustion: Some(Exhaustion::Deadline)
-            }
-        )
-    {
+    if admission_stopped_by_context(&error) && request_deadline_passed(request, now) {
         return NodePackMaterializationRefusal::BudgetClassExhausted {
             class: AUTHORITY_CONTEXT_BUDGET_CLASS,
             dimension: Exhaustion::Deadline,
@@ -12135,7 +12154,13 @@ impl OneNode {
     ) -> Result<AuthoritySelectedPackPayload, NodePackMaterializationRefusal> {
         let materialized = match self.materialize_admission_in(request).await {
             Ok(materialized) => materialized,
-            Err(error) => return Err(selected_pack_admission_refusal(request, error)),
+            Err(error) => {
+                return Err(selected_pack_admission_refusal(
+                    request,
+                    self.runtime.now(),
+                    error,
+                ));
+            }
         };
         let pack_context = self.pack_materialization_context_for_request(request);
         let database_exhaustion = Cell::new(None);
@@ -15560,6 +15585,37 @@ mod tests {
         );
         assert!(expired.ended_at_deadline(), "{expired}");
 
+        // Which side sees the expired clock first depends on scheduling. When
+        // FrankenSQLite's checkpoint bridge sees it first, it sets the local
+        // cancellation flag, and the context then reports a stop without a
+        // dimension. The export still names the deadline: the request's own
+        // deadline has passed.
+        let bridged_request = node.command_request_context(Some(tiny));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(bridged_request.authority().checkpoint().is_err());
+        assert!(matches!(
+            checkpoint_pack_context(bridged_request.authority()),
+            PackContextCheckpoint::Stopped {
+                budget_exhaustion: None
+            }
+        ));
+        let bridged = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload_in(&bridged_request))
+            .err()
+            .expect("an expired request refuses");
+        assert!(
+            matches!(
+                bridged,
+                super::NodePackMaterializationRefusal::BudgetClassExhausted {
+                    class: BudgetClass::Database,
+                    dimension: Exhaustion::Deadline,
+                    ..
+                }
+            ),
+            "{bridged:?}"
+        );
+
         // The same stop can reach export one level down: as the interrupted
         // step of an immutable batch, of a decision-history read or of a
         // delivery read, or as a cancellation-in-progress root. On the expired
@@ -15590,11 +15646,13 @@ mod tests {
         };
         for stop in nested_stops() {
             assert!(super::admission_stopped_by_context(&stop), "{stop:?}");
-            let refusal = super::selected_pack_admission_refusal(&expired_request, stop);
+            let refusal =
+                super::selected_pack_admission_refusal(&expired_request, node.runtime.now(), stop);
             assert!(refusal.ended_at_deadline(), "{refusal:?}");
         }
         for stop in nested_stops() {
-            let refusal = super::selected_pack_admission_refusal(&long_request, stop);
+            let refusal =
+                super::selected_pack_admission_refusal(&long_request, node.runtime.now(), stop);
             assert!(!refusal.ended_at_deadline(), "{refusal:?}");
         }
         for not_a_stop in [
@@ -15616,7 +15674,11 @@ mod tests {
                 !super::admission_stopped_by_context(&not_a_stop),
                 "{not_a_stop:?}"
             );
-            let refusal = super::selected_pack_admission_refusal(&expired_request, not_a_stop);
+            let refusal = super::selected_pack_admission_refusal(
+                &expired_request,
+                node.runtime.now(),
+                not_a_stop,
+            );
             assert!(!refusal.ended_at_deadline(), "{refusal:?}");
         }
 
@@ -15645,6 +15707,7 @@ mod tests {
             expired_pack,
             expired_request,
             expired_admission,
+            bridged_request,
             cancelled_pack,
             cancelled_request,
         ));
