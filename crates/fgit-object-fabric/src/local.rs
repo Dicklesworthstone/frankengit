@@ -45,6 +45,7 @@ pub use segments::{
     BATCH_SEGMENT_MAX_RECORDS, SyncedSegment,
 };
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -290,6 +291,134 @@ impl LocalFilesystemFabric {
         // high-water mark exists and is corrupt or rolled back (INV-012).
         fabric.ensure_compacted_index_fresh()?;
         Ok(fabric)
+    }
+
+    /// Opens an existing namespace-scoped local fabric strictly read-only.
+    ///
+    /// Unlike [`Self::open`], this never creates or modifies any directory or
+    /// file inside `config.root`, making it safe for read-only inspection tools
+    /// and unwritable storage trees while still enforcing anti-rollback checks
+    /// (`INV-012`) and verified object readback across loose, batch-segment,
+    /// and compacted storage tiers.
+    pub fn open_read_only(config: LocalFilesystemConfig) -> Result<Self, StoreRefusal> {
+        if config.namespace.is_empty() {
+            return Err(StoreRefusal::EmptyNamespace);
+        }
+        if config.namespace.len() > config.envelope_limits.max_namespace_bytes {
+            return Err(StoreRefusal::NamespaceTooLarge);
+        }
+        if config.max_stored_object_bytes == 0 {
+            return Err(StoreRefusal::StoredObjectTooLarge {
+                offered: 1,
+                maximum: 0,
+            });
+        }
+        let root_meta = fs::symlink_metadata(&config.root)
+            .map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+        if !root_meta.file_type().is_dir() {
+            return Err(StoreRefusal::StorageIo {
+                operation: StorageOperation::ReadBody,
+                kind: std::io::ErrorKind::NotADirectory,
+            });
+        }
+        let fabric = Self {
+            root: config.root,
+            namespace: config.namespace,
+            failure_domain: config.failure_domain,
+            encryption_dependency: config.encryption_dependency,
+            max_stored_object_bytes: config.max_stored_object_bytes,
+            envelope_limits: config.envelope_limits,
+            crash_point: config.crash_point,
+            staging_leases: Arc::default(),
+            compacted_cache: Arc::new(Self::new_compacted_cache()),
+            segments_cache: Arc::new(Self::new_batch_segments_cache()),
+        };
+        fabric.ensure_compacted_index_fresh()?;
+        Ok(fabric)
+    }
+
+    /// Opens an existing local fabric root strictly read-only for inspection
+    /// tools that do not carry write-side failure-domain or encryption handles.
+    pub fn open_read_only_for_inspection(
+        root: PathBuf,
+        namespace: Vec<u8>,
+        max_stored_object_bytes: u64,
+        envelope_limits: SegmentLimits,
+    ) -> Result<Self, StoreRefusal> {
+        let inspection = OpaqueHandle::new(b"read-only-inspection")?;
+        Self::open_read_only(LocalFilesystemConfig::new(
+            root,
+            namespace,
+            inspection.clone(),
+            inspection,
+            max_stored_object_bytes,
+            envelope_limits,
+        ))
+    }
+
+    /// Discovers physical storage namespaces present under `root` across
+    /// loose (`objects/`), batch-segment (`segments/`), and compacted
+    /// (`compacted/`) directories strictly read-only, without creating or
+    /// modifying any path. Physical presence is never authority.
+    pub fn discover_namespaces_read_only(
+        root: &Path,
+        max_namespaces: usize,
+    ) -> Result<Vec<Vec<u8>>, StoreRefusal> {
+        let root_meta = fs::symlink_metadata(root)
+            .map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+        if !root_meta.file_type().is_dir() {
+            return Err(StoreRefusal::StorageIo {
+                operation: StorageOperation::ReadBody,
+                kind: std::io::ErrorKind::NotADirectory,
+            });
+        }
+        let max_hex_len = SegmentLimits::default()
+            .max_namespace_bytes
+            .saturating_mul(2);
+        let mut found = BTreeSet::new();
+        for tier in ["objects", "segments", "compacted"] {
+            let dir = root.join(tier);
+            let meta = match fs::symlink_metadata(&dir) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
+            };
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+                let child_meta = fs::symlink_metadata(entry.path())
+                    .map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+                if !child_meta.file_type().is_dir() {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.is_empty() || name.len() > max_hex_len {
+                    continue;
+                }
+                let Some(namespace) = decode_lowercase_hex(&name) else {
+                    continue;
+                };
+                if !found.contains(&namespace) {
+                    if found.len() >= max_namespaces {
+                        return Err(StoreRefusal::PhysicalInventoryLimitExceeded {
+                            maximum: max_namespaces,
+                        });
+                    }
+                    found.insert(namespace);
+                }
+            }
+        }
+        Ok(found.into_iter().collect())
     }
 
     /// Returns the configured filesystem root without using it as authority.
@@ -1394,6 +1523,25 @@ fn hex(source: &[u8]) -> String {
     encoded
 }
 
+fn decode_lowercase_hex(encoded: &str) -> Option<Vec<u8>> {
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = nibble(pair[0])?;
+        let lo = nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
 impl LocalFilesystemFabric {
     const fn envelope_limits_to_manifest_limits(&self) -> crate::fabric::ManifestLimits {
         crate::fabric::ManifestLimits {
@@ -2464,5 +2612,116 @@ mod tests {
                 .exists()
         );
         assert!(fabric.retention_root_path(&proposal).exists());
+    }
+
+    #[test]
+    fn open_read_only_and_discover_namespaces_read_batch_segments_without_mutation() {
+        let root = TestRoot::new();
+        let writer = LocalFilesystemFabric::open(LocalFilesystemConfig::new(
+            root.path(),
+            b"seg-ro-ns".to_vec(),
+            OpaqueHandle::new(b"rack-a").expect("rack"),
+            OpaqueHandle::new(b"key-a").expect("key"),
+            1024 * 1024,
+            SegmentLimits::default(),
+        ))
+        .expect("writer fabric opens");
+
+        let mut objs = Vec::new();
+        for idx in 0..4usize {
+            let payload = format!("read-only-batch-seg-{idx}\n").into_bytes();
+            let oid = fgit_crypto::git_object_id(
+                GitHashAlgorithm::Sha1,
+                fgit_crypto::GitObjectKind::Blob,
+                &payload,
+            );
+            let commitment = fgit_crypto::git_payload_commitment(
+                fgit_crypto::GitObjectKind::Blob,
+                &payload,
+                CANONICAL_CODEC_VERSION,
+            );
+            let mut commit_bytes = [0u8; 32];
+            commit_bytes.copy_from_slice(commitment.digest().as_bytes());
+            let env = ObjectEnvelope::new(
+                b"seg-ro-ns".to_vec(),
+                oid,
+                ObjectKind::Blob,
+                u64::try_from(payload.len()).expect("len"),
+                commit_bytes,
+                b"raw".to_vec(),
+                commit_bytes,
+                None,
+                &SegmentLimits::default(),
+            )
+            .expect("envelope");
+            objs.push(VerifiedObject::new(env, payload).expect("verified"));
+        }
+        objs.sort_by_key(VerifiedObject::identity);
+        let total_bytes: u64 = objs
+            .iter()
+            .map(|obj| (obj.payload().len() as u64).max(1))
+            .sum();
+        let resources = ResourceVector::from_grades(&[
+            (Grade::Bytes, total_bytes),
+            (Grade::Objects, objs.len() as u64),
+        ]);
+        let batch_ledger = ObligationLedger::root(
+            RegionId::new(1),
+            LeakDisposition::RecordAndContinue,
+            resources,
+        );
+        let grant = batch_ledger.grant(resources).expect("grant resources");
+        writer
+            .put_segment_batch_if_absent(
+                &objs,
+                PlacementAdmission::new(&batch_ledger, grant),
+                &mut || true,
+            )
+            .expect("publish batch microsegment");
+        assert_quiescent(batch_ledger);
+
+        // Remove empty mutable/loose dirs to prove open_read_only neither needs nor recreates them.
+        for empty_dir in ["objects", "staging", "manifests", "retention"] {
+            let path = root.path().join(empty_dir);
+            if path.exists() {
+                fs::remove_dir_all(&path).expect("remove empty non-segment dir");
+            }
+            assert!(!path.exists());
+        }
+
+        let discovered = LocalFilesystemFabric::discover_namespaces_read_only(&root.path(), 16)
+            .expect("discover");
+        assert_eq!(discovered, vec![b"seg-ro-ns".to_vec()]);
+
+        let reader = LocalFilesystemFabric::open_read_only_for_inspection(
+            root.path(),
+            b"seg-ro-ns".to_vec(),
+            1024 * 1024,
+            SegmentLimits::default(),
+        )
+        .expect("open_read_only succeeds without objects/staging/manifests/retention");
+        for absent_dir in ["objects", "staging", "manifests", "retention"] {
+            assert!(
+                !root.path().join(absent_dir).exists(),
+                "open_read_only must never create directory {absent_dir}"
+            );
+        }
+
+        let segs = reader
+            .list_batch_segment_candidates(64)
+            .expect("list batch segments");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].3.len(), 4);
+        for obj in &objs {
+            let hdr = reader
+                .read_header_bounded(obj.identity(), 1024 * 1024)
+                .expect("read header from batch segment");
+            assert_eq!(hdr.kind, ObjectKind::Blob);
+            assert_eq!(hdr.payload_length, obj.payload().len() as u64);
+            let whole = reader
+                .read_whole_bounded(obj.identity(), 1024 * 1024)
+                .expect("read whole verified object from batch segment");
+            assert_eq!(whole.object.payload(), obj.payload());
+        }
     }
 }
