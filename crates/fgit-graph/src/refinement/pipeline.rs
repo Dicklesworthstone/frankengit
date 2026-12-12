@@ -13,7 +13,10 @@ use fgit_statistics::fallback::PolicySelection;
 use fgit_types::Digest;
 
 use super::authorization::{CandidateAuthorizer, RefinementCacheKey, TenantScopedRefinementCache};
-use super::graph_channel::{GraphRefinementInput, run_graph_refinement};
+use super::graph_channel::{
+    GraphRefinementInput, ProjectedAuthorizedGraph, execute_projected_graph_refinement,
+    project_authorized_graph,
+};
 use super::semantic_channel::{
     SemanticChannelOutcome, SemanticFallbackReason, SemanticModelPolicy, run_semantic_refinement,
 };
@@ -28,6 +31,7 @@ use super::{
 fn compute_channels_config_digest(
     options: RefinementOptions,
     graph_input: Option<&GraphRefinementInput>,
+    projected_graph: Option<&ProjectedAuthorizedGraph>,
     semantic_policy: &SemanticModelPolicy<'_>,
     authorized_candidates: &[InitialCandidate],
 ) -> Result<Digest, CodecRefusal> {
@@ -35,16 +39,17 @@ fn compute_channels_config_digest(
     encoder.write_bool(options.allow_graph_only_refinement);
     encoder.write_bool(options.require_semantic_channel);
 
-    match graph_input {
-        Some(graph) => {
+    match (graph_input, projected_graph) {
+        (Some(graph), Some(projected)) => {
             encoder.write_bool(true);
             encoder.write_bool(graph.directed);
+            encoder.write_digest(&projected.authorized_view_digest)?;
             encoder.write_scalar(u64::from(graph.pagerank.iterations()));
             encoder.write_scalar(u64::from(graph.pagerank.damping_parts_per_million()));
             encoder.write_digest(&graph.resource_receipt_root)?;
             encoder.write_scalar(u64::from(graph.weight.multiplier));
         }
-        None => encoder.write_bool(false),
+        _ => encoder.write_bool(false),
     }
 
     match semantic_policy {
@@ -82,6 +87,17 @@ fn compute_channels_config_digest(
                 PolicySelection::Fallback(trigger) => 1 + trigger.index() as u64,
             };
             encoder.write_scalar(gate_tag);
+            match spec.regime_config {
+                Some(cfg) => {
+                    encoder.write_bool(true);
+                    encoder.write_scalar(cfg.target);
+                    encoder.write_scalar(cfg.slack);
+                    encoder.write_scalar(cfg.threshold);
+                    encoder.write_scalar(cfg.max_deviation);
+                    encoder.write_scalar(u64::from(cfg.max_observations));
+                }
+                None => encoder.write_bool(false),
+            }
             spec.statistical_evidence.write_payload(&mut encoder)?;
         }
     }
@@ -209,40 +225,57 @@ impl RefinementPipeline {
         } = request;
         let mut stream = ProgressiveRefinementStream::new();
 
-        // Authorization precedes Initial emission, counts, and any channel work.
-        // Bound raw candidate admission before cloning so an adversarial input
-        // cannot force unbounded allocation (`AGENTS.md` §14).
-        let hard_raw_cap = super::RefinementBudget::HARD_MAX_CANDIDATES.saturating_mul(16);
-        let raw_cap_exceeded = raw_initial_candidates.len() > hard_raw_cap;
-        let bounded_raw = if raw_cap_exceeded {
-            &raw_initial_candidates[..hard_raw_cap]
-        } else {
-            raw_initial_candidates
-        };
+        // Checkpoint 1: BeforeAuthorize — checked BEFORE invoking `authorizer`
+        // so cancellation stops immediately with zero candidate authorization calls.
+        let mut cancelled_before_initial: Option<CancellationPoint> = None;
+        let mut authorized_initial: Vec<InitialCandidate> = Vec::new();
+        let mut hard_candidate_cap_exceeded = false;
 
+        if cancelled_at(CancellationPoint::BeforeAuthorize) {
+            cancelled_before_initial = Some(CancellationPoint::BeforeAuthorize);
+        } else {
+            // Authorization precedes Initial emission, counts, and any channel work.
+            // Bound raw candidate admission before cloning so an adversarial input
+            // cannot force unbounded allocation (`AGENTS.md` §14).
+            let hard_raw_cap = super::RefinementBudget::HARD_MAX_CANDIDATES.saturating_mul(16);
+            let raw_cap_exceeded = raw_initial_candidates.len() > hard_raw_cap;
+            let bounded_raw = if raw_cap_exceeded {
+                &raw_initial_candidates[..hard_raw_cap]
+            } else {
+                raw_initial_candidates
+            };
+
+            authorized_initial.reserve(
+                bounded_raw
+                    .len()
+                    .min(super::RefinementBudget::HARD_MAX_CANDIDATES.saturating_add(1)),
+            );
+            hard_candidate_cap_exceeded = raw_cap_exceeded;
+            for candidate in bounded_raw {
+                // Checkpoint 2: DuringAuthorize — checked inside the candidate
+                // authorization loop so cancellation drains before running up to
+                // `hard_raw_cap` authorization calls.
+                if cancelled_at(CancellationPoint::DuringAuthorize) {
+                    cancelled_before_initial = Some(CancellationPoint::DuringAuthorize);
+                    break;
+                }
+                if !authorizer.authorizes_candidate(
+                    &identity.capability_scope,
+                    &candidate.candidate_id,
+                    candidate.blob_id,
+                ) {
+                    continue;
+                }
+                if authorized_initial.len() > super::RefinementBudget::HARD_MAX_CANDIDATES {
+                    hard_candidate_cap_exceeded = true;
+                    break;
+                }
+                authorized_initial.push(candidate.clone());
+            }
+        }
         // Deduplicate & order authorized initial candidates deterministically
         // by `(initial_rank ASC, initial_score_q16 DESC, candidate_id ASC, blob_id ASC)`
         // so input permutation cannot perturb Initial digest, ranks, or scores.
-        let mut authorized_initial: Vec<InitialCandidate> = Vec::with_capacity(
-            bounded_raw
-                .len()
-                .min(super::RefinementBudget::HARD_MAX_CANDIDATES.saturating_add(1)),
-        );
-        let mut hard_candidate_cap_exceeded = raw_cap_exceeded;
-        for candidate in bounded_raw {
-            if !authorizer.authorizes_candidate(
-                &identity.capability_scope,
-                &candidate.candidate_id,
-                candidate.blob_id,
-            ) {
-                continue;
-            }
-            if authorized_initial.len() > super::RefinementBudget::HARD_MAX_CANDIDATES {
-                hard_candidate_cap_exceeded = true;
-                break;
-            }
-            authorized_initial.push(candidate.clone());
-        }
         authorized_initial.sort_by(|left, right| {
             left.initial_rank
                 .cmp(&right.initial_rank)
@@ -322,24 +355,21 @@ impl RefinementPipeline {
 
         let mut work_units: u64 = 0;
 
+        if let Some(point) = cancelled_before_initial {
+            return fail(
+                &mut stream,
+                RefinementFailureReason::Cancelled { at: point },
+                None,
+                work_units,
+            );
+        }
+
         if conflicting_source {
             return fail(
                 &mut stream,
                 RefinementFailureReason::MixedGeneration {
                     channel: "initial",
                     detail: "duplicate candidate_id carried conflicting blob_ids".into(),
-                },
-                None,
-                work_units,
-            );
-        }
-
-        // Checkpoint 1: BeforeAuthorize
-        if cancelled_at(CancellationPoint::BeforeAuthorize) {
-            return fail(
-                &mut stream,
-                RefinementFailureReason::Cancelled {
-                    at: CancellationPoint::BeforeAuthorize,
                 },
                 None,
                 work_units,
@@ -391,16 +421,6 @@ impl RefinementPipeline {
                     work_units,
                 );
             }
-            if cancelled_at(CancellationPoint::DuringAuthorize) {
-                return fail(
-                    &mut stream,
-                    RefinementFailureReason::Cancelled {
-                        at: CancellationPoint::DuringAuthorize,
-                    },
-                    None,
-                    work_units,
-                );
-            }
             let feature_bytes = candidate
                 .semantic_features
                 .as_ref()
@@ -423,11 +443,50 @@ impl RefinementPipeline {
             }
         }
 
+        // Project the generation-root-verified, post-authorization graph view
+        // BEFORE cache lookup so `RefinementCacheKey` commits to the exact
+        // authorized vertices and edges under the current `authorizer` (preventing
+        // cross-authorization cache serving after an access revocation within the
+        // same generation and principal).
+        let projected_graph = if let Some(graph) = graph_input {
+            let remaining_work = identity.budget.max_work_units.saturating_sub(work_units);
+            if remaining_work == 0 {
+                return fail(
+                    &mut stream,
+                    RefinementFailureReason::BudgetExceeded {
+                        dimension: BudgetDimension::WorkUnits,
+                        limit: identity.budget.max_work_units,
+                        observed: work_units.saturating_add(1),
+                    },
+                    None,
+                    work_units,
+                );
+            }
+            let mut graph_budget = identity.budget;
+            graph_budget.max_work_units = remaining_work;
+            match project_authorized_graph(
+                &identity.generation_vector,
+                &identity.capability_scope,
+                &graph_budget,
+                memory_bytes,
+                graph,
+                authorizer,
+                cancelled_at,
+            ) {
+                Ok(projected) => Some(projected),
+                Err(reason) => return fail(&mut stream, reason, None, work_units),
+            }
+        } else {
+            None
+        };
+
         // Tenant-scoped cache lookup (strictly keyed on tenant/repo/principal/
-        // scope/query/genvec/profile/budget/initial_digest/channels_config_digest).
+        // scope/query/genvec/profile/budget/initial_digest/channels_config_digest,
+        // where channels_config_digest commits to `projected_graph.authorized_view_digest`).
         let channels_config_digest = match compute_channels_config_digest(
             options,
             graph_input,
+            projected_graph.as_ref(),
             &semantic_policy,
             &candidates,
         ) {
@@ -480,10 +539,8 @@ impl RefinementPipeline {
         }
 
         let mut graph_output = None;
-        if let Some(graph) = graph_input {
+        if let (Some(graph), Some(projected)) = (graph_input, projected_graph.as_ref()) {
             let remaining_work = identity.budget.max_work_units.saturating_sub(work_units);
-            let mut graph_budget = identity.budget;
-            graph_budget.max_work_units = remaining_work.max(1);
             if remaining_work == 0 {
                 return fail(
                     &mut stream,
@@ -496,14 +553,9 @@ impl RefinementPipeline {
                     work_units,
                 );
             }
-            match run_graph_refinement(
-                &identity.generation_vector,
-                &identity.capability_scope,
-                &graph_budget,
-                &candidates,
-                graph,
-                authorizer,
-            ) {
+            let mut graph_budget = identity.budget;
+            graph_budget.max_work_units = remaining_work;
+            match execute_projected_graph_refinement(&graph_budget, &candidates, graph, projected) {
                 Ok(output) => {
                     work_units = work_units.saturating_add(output.work_units);
                     if work_units > identity.budget.max_work_units {
@@ -513,6 +565,19 @@ impl RefinementPipeline {
                                 dimension: BudgetDimension::WorkUnits,
                                 limit: identity.budget.max_work_units,
                                 observed: work_units,
+                            },
+                            None,
+                            work_units,
+                        );
+                    }
+                    memory_bytes = memory_bytes.saturating_add(output.memory_bytes);
+                    if memory_bytes > identity.budget.max_memory_bytes {
+                        return fail(
+                            &mut stream,
+                            RefinementFailureReason::BudgetExceeded {
+                                dimension: BudgetDimension::MemoryBytes,
+                                limit: identity.budget.max_memory_bytes as u64,
+                                observed: memory_bytes as u64,
                             },
                             None,
                             work_units,
@@ -568,8 +633,10 @@ impl RefinementPipeline {
             &identity.generation_vector,
             &identity.profile,
             &semantic_budget,
+            memory_bytes,
             &candidates,
             &semantic_policy,
+            cancelled_at,
         ) {
             Ok(outcome) => outcome,
             Err(reason) => return fail(&mut stream, reason, None, work_units),
@@ -595,6 +662,7 @@ impl RefinementPipeline {
                     evidence,
                     work_units: sem_work,
                     tokens_consumed: _,
+                    memory_bytes: sem_memory,
                 } => {
                     work_units = work_units.saturating_add(sem_work);
                     if work_units > identity.budget.max_work_units {
@@ -604,6 +672,19 @@ impl RefinementPipeline {
                                 dimension: BudgetDimension::WorkUnits,
                                 limit: identity.budget.max_work_units,
                                 observed: work_units,
+                            },
+                            Some(evidence),
+                            work_units,
+                        );
+                    }
+                    memory_bytes = memory_bytes.saturating_add(sem_memory);
+                    if memory_bytes > identity.budget.max_memory_bytes {
+                        return fail(
+                            &mut stream,
+                            RefinementFailureReason::BudgetExceeded {
+                                dimension: BudgetDimension::MemoryBytes,
+                                limit: identity.budget.max_memory_bytes as u64,
+                                observed: memory_bytes as u64,
                             },
                             Some(evidence),
                             work_units,

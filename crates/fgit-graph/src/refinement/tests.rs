@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fgit_crypto::{
     GitObjectKind, IdentityDomain, git_object_id, internal_algorithm_id, internal_digest_value,
@@ -76,7 +77,16 @@ fn profile(target: &str) -> RefinementProfileId {
     }
 }
 
-fn graph_body(rcr: RepositoryCommitId, forge_root: Digest, view: &str) -> GraphGenerationBody {
+fn graph_body(
+    rcr: RepositoryCommitId,
+    forge_root: Digest,
+    view: &str,
+    directed: bool,
+    nodes: &[GraphNodeId],
+    edges: &[GraphEdge],
+) -> GraphGenerationBody {
+    let vertices_root = canonical_vertices_root(nodes).expect("canonical vertices root");
+    let edges_root = canonical_edges_root(directed, edges).expect("canonical edges root");
     GraphGenerationBody::new(
         GraphViewId::try_new(view.as_bytes()).expect("view id"),
         GraphSchemaId::new(SchemaFamily::from_static("code-graph"), 1, 0),
@@ -87,8 +97,8 @@ fn graph_body(rcr: RepositoryCommitId, forge_root: Digest, view: &str) -> GraphG
             builder_profile: BuilderProfileId::try_new(b"fg031-ppr-v1").expect("builder profile"),
             parser_model_root: test_digest(b"deterministic-no-model"),
         },
-        test_digest(b"vertices-root"),
-        test_digest(b"edges-root"),
+        vertices_root,
+        edges_root,
         test_digest(b"manifest-root"),
         test_digest(b"evidence-root"),
         None,
@@ -292,7 +302,16 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let rcr = test_rcr(10);
         let forge = test_digest(b"forge-10");
-        let gbody = graph_body(rcr, forge, "code-deps");
+        let nodes = vec![
+            GraphNodeId::new(1),
+            GraphNodeId::new(2),
+            GraphNodeId::new(3),
+        ];
+        let edges = vec![
+            GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
+            GraphEdge::new(GraphNodeId::new(3), GraphNodeId::new(2), 1),
+        ];
+        let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
         let graph_gen = gbody.generation_id().expect("graph gen");
         let sem_gen = test_gen_id(9);
         let id = fixture_identity(rcr, forge, Some(graph_gen), Some(sem_gen));
@@ -302,15 +321,8 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
         let graph = GraphRefinementInput {
             generation: gbody,
             directed: true,
-            nodes: vec![
-                GraphNodeId::new(1),
-                GraphNodeId::new(2),
-                GraphNodeId::new(3),
-            ],
-            edges: vec![
-                GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
-                GraphEdge::new(GraphNodeId::new(3), GraphNodeId::new(2), 1),
-            ],
+            nodes,
+            edges,
             pagerank: PageRankConfig::new(16, 850_000),
             resource_receipt_root: test_digest(b"resource-receipt"),
             weight: GraphRefinementWeight { multiplier: 2 },
@@ -341,6 +353,7 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
                         reranker: &reranker,
                         query_features: query_vec.clone(),
                         policy_gate: PolicyGate::all_clear(),
+                        regime_config: None,
                         statistical_evidence: healthy_evidence(PolicySelection::Candidate),
                     }),
                     authorizer: &AllowAllAuthorizer,
@@ -413,6 +426,7 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
                     reranker: &reranker,
                     query_features: query_vec,
                     policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
                     statistical_evidence: healthy_evidence(PolicySelection::Candidate),
                 }),
                 authorizer: &AllowAllAuthorizer,
@@ -435,7 +449,13 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
 fn d10_lexical_first_no_model_and_disabled_policies_preserve_initial_and_emit_typed_fallback() {
     let rcr = test_rcr(20);
     let forge = test_digest(b"forge-20");
-    let gbody = graph_body(rcr, forge, "code-deps");
+    let nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
     let graph_gen = gbody.generation_id().expect("graph gen");
     let cands = fixture_candidates(GitHashAlgorithm::Sha256);
 
@@ -470,12 +490,8 @@ fn d10_lexical_first_no_model_and_disabled_policies_preserve_initial_and_emit_ty
     let graph = GraphRefinementInput {
         generation: gbody,
         directed: true,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-        ],
-        edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+        nodes,
+        edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -556,6 +572,7 @@ fn d10_offline_manifest_refuses_network_uris_unsupported_targets_corrupt_digests
                 reranker: &net_reranker,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -588,6 +605,7 @@ fn d10_offline_manifest_refuses_network_uris_unsupported_targets_corrupt_digests
                 reranker: &wrong_target,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -620,6 +638,7 @@ fn d10_offline_manifest_refuses_network_uris_unsupported_targets_corrupt_digests
                 reranker: &corrupt,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -656,6 +675,7 @@ fn d10_offline_manifest_refuses_network_uris_unsupported_targets_corrupt_digests
                 reranker: &malformed,
                 query_features: q,
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -719,6 +739,7 @@ fn statistical_regime_drift_and_every_fallback_trigger_selects_deterministic_fal
                     reranker: &reranker,
                     query_features: q.clone(),
                     policy_gate: gate,
+                    regime_config: None,
                     statistical_evidence: evidence,
                 }),
                 authorizer: &AllowAllAuthorizer,
@@ -746,9 +767,39 @@ fn statistical_regime_drift_and_every_fallback_trigger_selects_deterministic_fal
 
 #[test]
 fn cancellation_at_every_channel_and_merge_step_drains_cleanly_skips_cache_and_preserves_initial() {
+    struct CountingAuthorizer {
+        candidate_calls: AtomicUsize,
+        node_calls: AtomicUsize,
+    }
+    impl CandidateAuthorizer for CountingAuthorizer {
+        fn authorizes_candidate(
+            &self,
+            _scope: &TenantAuthorizationScope,
+            _candidate_id: &[u8],
+            _blob_id: GitOid,
+        ) -> bool {
+            self.candidate_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn authorizes_graph_node(
+            &self,
+            _scope: &TenantAuthorizationScope,
+            _node: GraphNodeId,
+        ) -> bool {
+            self.node_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
     let rcr = test_rcr(50);
     let forge = test_digest(b"forge-50");
-    let gbody = graph_body(rcr, forge, "code-deps");
+    let nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
     let graph_gen = gbody.generation_id().expect("graph gen");
     let sem_gen = test_gen_id(51);
     let id = fixture_identity(rcr, forge, Some(graph_gen), Some(sem_gen));
@@ -756,12 +807,8 @@ fn cancellation_at_every_channel_and_merge_step_drains_cleanly_skips_cache_and_p
     let graph = GraphRefinementInput {
         generation: gbody,
         directed: true,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-        ],
-        edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+        nodes,
+        edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -782,6 +829,10 @@ fn cancellation_at_every_channel_and_merge_step_drains_cleanly_skips_cache_and_p
 
     let mut cache = TenantScopedRefinementCache::new(8, 64 * 1024);
     for target_point in all_points {
+        let auth = CountingAuthorizer {
+            candidate_calls: AtomicUsize::new(0),
+            node_calls: AtomicUsize::new(0),
+        };
         let exec = RefinementPipeline::execute(
             RefinementRequest {
                 identity: id.clone(),
@@ -791,9 +842,10 @@ fn cancellation_at_every_channel_and_merge_step_drains_cleanly_skips_cache_and_p
                     reranker: &reranker,
                     query_features: q.clone(),
                     policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
                     statistical_evidence: healthy_evidence(PolicySelection::Candidate),
                 }),
-                authorizer: &AllowAllAuthorizer,
+                authorizer: &auth,
                 options: RefinementOptions::default(),
             },
             Some(&mut cache),
@@ -801,8 +853,24 @@ fn cancellation_at_every_channel_and_merge_step_drains_cleanly_skips_cache_and_p
         )
         .expect("cancelled execution completes cleanly");
 
-        // Initial is always preserved intact; cache stays empty; drained=true.
-        assert_eq!(exec.stream.initial().unwrap().candidates.len(), 3);
+        match target_point {
+            CancellationPoint::BeforeAuthorize | CancellationPoint::DuringAuthorize => {
+                // Early cancellation short-circuits BEFORE candidate authorization!
+                assert_eq!(auth.candidate_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(auth.node_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(exec.stream.initial().unwrap().candidates.len(), 0);
+            }
+            CancellationPoint::BeforeGraphChannel => {
+                // Candidates authorized; graph projection cancelled BEFORE node auth!
+                assert_eq!(auth.candidate_calls.load(Ordering::Relaxed), 3);
+                assert_eq!(auth.node_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(exec.stream.initial().unwrap().candidates.len(), 3);
+            }
+            _ => {
+                // Initial is always preserved intact after authorization completes.
+                assert_eq!(exec.stream.initial().unwrap().candidates.len(), 3);
+            }
+        }
         assert_eq!(
             cache.stats().entries,
             0,
@@ -816,13 +884,68 @@ fn cancellation_at_every_channel_and_merge_step_drains_cleanly_skips_cache_and_p
                     && f.reason == RefinementFailureReason::Cancelled { at: target_point }
         ));
     }
+
+    // Mid-loop cancellation during DuringAuthorize stops after exactly 1 candidate!
+    let mid_auth = CountingAuthorizer {
+        candidate_calls: AtomicUsize::new(0),
+        node_calls: AtomicUsize::new(0),
+    };
+    let mut during_seen = 0_usize;
+    let mid_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id,
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q,
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
+                statistical_evidence: healthy_evidence(PolicySelection::Candidate),
+            }),
+            authorizer: &mid_auth,
+            options: RefinementOptions::default(),
+        },
+        Some(&mut cache),
+        &mut |point| {
+            if point == CancellationPoint::DuringAuthorize {
+                during_seen += 1;
+                during_seen >= 2
+            } else {
+                false
+            }
+        },
+    )
+    .expect("mid-loop DuringAuthorize cancel drains cleanly");
+    assert_eq!(mid_auth.candidate_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(mid_auth.node_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(mid_exec.stream.initial().unwrap().candidates.len(), 1);
+    assert_eq!(cache.stats().entries, 0);
+    assert!(matches!(
+        mid_exec.stream.terminal(),
+        Some(RefinementTerminal::RefinementFailed(f))
+            if f.initial_preserved
+                && f.drained
+                && f.reason == RefinementFailureReason::Cancelled {
+                    at: CancellationPoint::DuringAuthorize
+                }
+    ));
 }
 
 #[test]
 fn budget_exhaustion_is_typed_across_candidates_graph_fanout_tokens_memory_and_work_units() {
     let rcr = test_rcr(60);
     let forge = test_digest(b"forge-60");
-    let gbody = graph_body(rcr, forge, "code-deps");
+    let nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let edges = vec![
+        GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
+        GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(3), 1),
+    ];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
     let graph_gen = gbody.generation_id().expect("graph gen");
     let sem_gen = test_gen_id(61);
     let cands = fixture_candidates(GitHashAlgorithm::Sha256);
@@ -831,15 +954,8 @@ fn budget_exhaustion_is_typed_across_candidates_graph_fanout_tokens_memory_and_w
     let graph = GraphRefinementInput {
         generation: gbody,
         directed: true,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-        ],
-        edges: vec![
-            GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
-            GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(3), 1),
-        ],
+        nodes,
+        edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -885,6 +1001,7 @@ fn budget_exhaustion_is_typed_across_candidates_graph_fanout_tokens_memory_and_w
                     reranker: &reranker,
                     query_features: q.clone(),
                     policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
                     statistical_evidence: healthy_evidence(PolicySelection::Candidate),
                 }),
                 authorizer: &AllowAllAuthorizer,
@@ -915,24 +1032,26 @@ fn budget_exhaustion_is_typed_across_candidates_graph_fanout_tokens_memory_and_w
 fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_isolation() {
     let rcr = test_rcr(70);
     let forge = test_digest(b"forge-70");
-    let gbody = graph_body(rcr, forge, "code-deps");
-    let graph_gen = gbody.generation_id().expect("graph gen");
     let sem_gen = test_gen_id(71);
-    let id = fixture_identity(rcr, forge, Some(graph_gen), Some(sem_gen));
     let reranker = build_reranker(sem_gen, rcr, forge, "linux-x86-64", None, false);
     let q = SemanticFeatureVector::new([(0, 65_536), (1, 65_536)], 8);
 
     // Baseline world: ONLY authorized candidates + authorized graph nodes/edges.
     let clean_cands = fixture_candidates(GitHashAlgorithm::Sha256);
+    let clean_nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let clean_edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let clean_gbody = graph_body(rcr, forge, "code-deps", true, &clean_nodes, &clean_edges);
+    let clean_graph_gen = clean_gbody.generation_id().expect("clean graph gen");
+    let id_clean = fixture_identity(rcr, forge, Some(clean_graph_gen), Some(sem_gen));
     let clean_graph = GraphRefinementInput {
-        generation: gbody.clone(),
+        generation: clean_gbody,
         directed: true,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-        ],
-        edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+        nodes: clean_nodes,
+        edges: clean_edges,
         pagerank: PageRankConfig::new(16, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -940,7 +1059,8 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
 
     // Planted secret world: adds an unauthorized secret candidate at rank 1 with
     // huge score & huge semantic features, PLUS unauthorized secret graph hubs
-    // (nodes 99 & 100) pointing directly into authorized node 3!
+    // (nodes 99 & 100) pointing directly into authorized node 3, committed under
+    // its own authentic generation body roots!
     let mut secret_cands = clean_cands.clone();
     secret_cands.insert(
         0,
@@ -956,23 +1076,28 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
             )),
         },
     );
+    let secret_nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+        GraphNodeId::new(99),
+        GraphNodeId::new(100),
+    ];
+    let secret_edges = vec![
+        GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
+        // Planted unauthorized edges that WOULD boost node 3 if filtered post-PPR!
+        GraphEdge::new(GraphNodeId::new(99), GraphNodeId::new(3), 1),
+        GraphEdge::new(GraphNodeId::new(100), GraphNodeId::new(3), 1),
+        GraphEdge::new(GraphNodeId::new(99), GraphNodeId::new(100), 1),
+    ];
+    let secret_gbody = graph_body(rcr, forge, "code-deps", true, &secret_nodes, &secret_edges);
+    let secret_graph_gen = secret_gbody.generation_id().expect("secret graph gen");
+    let id_secret = fixture_identity(rcr, forge, Some(secret_graph_gen), Some(sem_gen));
     let secret_graph = GraphRefinementInput {
-        generation: gbody,
+        generation: secret_gbody,
         directed: true,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-            GraphNodeId::new(99),
-            GraphNodeId::new(100),
-        ],
-        edges: vec![
-            GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
-            // Planted unauthorized edges that WOULD boost node 3 if filtered post-PPR!
-            GraphEdge::new(GraphNodeId::new(99), GraphNodeId::new(3), 1),
-            GraphEdge::new(GraphNodeId::new(100), GraphNodeId::new(3), 1),
-            GraphEdge::new(GraphNodeId::new(99), GraphNodeId::new(100), 1),
-        ],
+        nodes: secret_nodes,
+        edges: secret_edges,
         pagerank: PageRankConfig::new(16, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -986,13 +1111,14 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
     let mut cache_clean = TenantScopedRefinementCache::new(8, 64 * 1024);
     let exec_clean = RefinementPipeline::execute(
         RefinementRequest {
-            identity: id.clone(),
+            identity: id_clean.clone(),
             initial_candidates: &clean_cands,
             graph_input: Some(&clean_graph),
             semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
                 reranker: &reranker,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &authorizer,
@@ -1005,13 +1131,14 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
 
     let exec_with_secrets = RefinementPipeline::execute(
         RefinementRequest {
-            identity: id.clone(),
+            identity: id_secret,
             initial_candidates: &secret_cands,
             graph_input: Some(&secret_graph),
             semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
                 reranker: &reranker,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &authorizer,
@@ -1022,14 +1149,17 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
     )
     .expect("secret-planted run");
 
-    // Metamorphic zero-leak proof: Initial frame digest, candidate count, rank
-    // numbering, refined scores, explanations, GraphDecisionWitness (vertex/edge
-    // counts, decision_path_root, result_root), AND AdvisoryRefinementReceipt
-    // (including work_units_consumed and memory_bytes_used) are BIT-FOR-BIT
-    // IDENTICAL across clean and secret-planted worlds!
+    // Metamorphic zero-leak proof: Initial candidates & contiguous ranks,
+    // refined scores & explanations, GraphDecisionWitness (authorized vertex/edge
+    // counts, observed_operations, and result_root), statistical evidence,
+    // AND AdvisoryRefinementReceipt (work_units_consumed, memory_bytes_used) are
+    // BIT-FOR-BIT IDENTICAL across clean and secret-planted worlds!
+    // (`graph_generation_ids` and `decision_path_root` intentionally bind each
+    // world's authentic `GraphGenerationId`, whose roots commit to the complete
+    // unprojected graph before authorization projection.)
     assert_eq!(
-        exec_clean.stream.initial(),
-        exec_with_secrets.stream.initial()
+        exec_clean.stream.initial().unwrap().candidates,
+        exec_with_secrets.stream.initial().unwrap().candidates
     );
     let Some(RefinementTerminal::Refined(clean_ref)) = exec_clean.stream.terminal() else {
         panic!("expected clean Refined");
@@ -1037,16 +1167,30 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
     let Some(RefinementTerminal::Refined(secret_ref)) = exec_with_secrets.stream.terminal() else {
         panic!("expected secret-filtered Refined");
     };
-    assert_eq!(clean_ref, secret_ref);
-    assert_eq!(clean_ref.graph_witness.as_ref().unwrap().vertices, 3);
-    assert_eq!(clean_ref.graph_witness.as_ref().unwrap().edges, 1);
+    assert_eq!(clean_ref.candidates, secret_ref.candidates);
+    assert_eq!(
+        clean_ref.statistical_evidence,
+        secret_ref.statistical_evidence
+    );
+    assert_eq!(clean_ref.semantic_fallback, secret_ref.semantic_fallback);
+    assert_eq!(clean_ref.receipt, secret_ref.receipt);
+    let cw = clean_ref.graph_witness.as_ref().unwrap();
+    let sw = secret_ref.graph_witness.as_ref().unwrap();
+    assert_eq!(cw.graph_generation_ids, vec![clean_graph_gen]);
+    assert_eq!(sw.graph_generation_ids, vec![secret_graph_gen]);
+    assert_eq!(cw.vertices, 3);
+    assert_eq!(cw.edges, 1);
+    assert_eq!(cw.vertices, sw.vertices);
+    assert_eq!(cw.edges, sw.edges);
+    assert_eq!(cw.observed_operations, sw.observed_operations);
+    assert_eq!(cw.result_root, sw.result_root);
 
     // Cross-tenant, cross-principal, and cross-scope cache lookups MUST miss!
-    let mut other_tenant = id.clone();
+    let mut other_tenant = id_clean.clone();
     other_tenant.capability_scope = scope(99, 2, 3, b"read-scope-a");
-    let mut other_principal = id.clone();
+    let mut other_principal = id_clean.clone();
     other_principal.capability_scope = scope(1, 2, 99, b"read-scope-a");
-    let mut other_scope = id;
+    let mut other_scope = id_clean;
     other_scope.capability_scope = scope(1, 2, 3, b"read-scope-b");
 
     for isolated_id in [other_tenant, other_principal, other_scope] {
@@ -1059,6 +1203,7 @@ fn planted_authorization_leak_metamorphic_invariance_and_tenant_scoped_cache_iso
                     reranker: &reranker,
                     query_features: q.clone(),
                     policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
                     statistical_evidence: healthy_evidence(PolicySelection::Candidate),
                 }),
                 authorizer: &authorizer,
@@ -1085,7 +1230,13 @@ fn planted_mixed_generation_channels_fail_closed_beside_exact_generation_permitt
     let rcr_b = test_rcr(81);
     let forge_a = test_digest(b"forge-a");
     let forge_b = test_digest(b"forge-b");
-    let gbody_a = graph_body(rcr_a, forge_a, "code-deps");
+    let good_nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let good_edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody_a = graph_body(rcr_a, forge_a, "code-deps", true, &good_nodes, &good_edges);
     let graph_gen_a = gbody_a.generation_id().expect("graph gen a");
     let sem_gen_a = test_gen_id(82);
     let sem_gen_b = test_gen_id(83);
@@ -1093,14 +1244,23 @@ fn planted_mixed_generation_channels_fail_closed_beside_exact_generation_permitt
     let q = SemanticFeatureVector::new([(0, 65_536)], 8);
 
     // 1. Graph channel from wrong RCR -> MixedGeneration (Initial preserved).
-    let wrong_rcr_gbody = graph_body(rcr_b, forge_a, "code-deps");
+    let bad_rcr_nodes = vec![GraphNodeId::new(1), GraphNodeId::new(2)];
+    let bad_rcr_edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let wrong_rcr_gbody = graph_body(
+        rcr_b,
+        forge_a,
+        "code-deps",
+        true,
+        &bad_rcr_nodes,
+        &bad_rcr_edges,
+    );
     let wrong_rcr_gen = wrong_rcr_gbody.generation_id().unwrap();
     let id_bad_rcr = fixture_identity(rcr_a, forge_a, Some(wrong_rcr_gen), None);
     let bad_graph_rcr = GraphRefinementInput {
         generation: wrong_rcr_gbody,
         directed: true,
-        nodes: vec![GraphNodeId::new(1), GraphNodeId::new(2)],
-        edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+        nodes: bad_rcr_nodes,
+        edges: bad_rcr_edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -1137,6 +1297,7 @@ fn planted_mixed_generation_channels_fail_closed_beside_exact_generation_permitt
                 reranker: &bad_sem,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -1165,6 +1326,7 @@ fn planted_mixed_generation_channels_fail_closed_beside_exact_generation_permitt
                 reranker: &bad_forge_sem,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -1186,12 +1348,8 @@ fn planted_mixed_generation_channels_fail_closed_beside_exact_generation_permitt
     let good_graph = GraphRefinementInput {
         generation: gbody_a,
         directed: true,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-        ],
-        edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+        nodes: good_nodes,
+        edges: good_edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -1206,6 +1364,7 @@ fn planted_mixed_generation_channels_fail_closed_beside_exact_generation_permitt
                 reranker: &good_sem,
                 query_features: q,
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: healthy_evidence(PolicySelection::Candidate),
             }),
             authorizer: &AllowAllAuthorizer,
@@ -1240,23 +1399,33 @@ fn hardening_covers_cache_eviction_undirected_edges_saturated_cusum_remote_uris_
  {
     let rcr = test_rcr(90);
     let forge = test_digest(b"forge-90");
-    let gbody = graph_body(rcr, forge, "undirected-deps");
+    let undirected_nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let undirected_edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody = graph_body(
+        rcr,
+        forge,
+        "undirected-deps",
+        false,
+        &undirected_nodes,
+        &undirected_edges,
+    );
     let graph_gen = gbody.generation_id().expect("graph gen");
     let sem_gen = test_gen_id(91);
     let cands = fixture_candidates(GitHashAlgorithm::Sha256);
     let q = SemanticFeatureVector::new([(0, 65_536)], 8);
 
     // 1. Undirected graph canonicalization: reversed duplicate edges (1,2) and
-    //    (2,1) deduplicate identically to a single canonical edge (1,2).
+    //    (2,1) deduplicate identically to a single canonical edge (1,2) and
+    //    share the exact same canonical edges_root.
     let undirected_clean = GraphRefinementInput {
-        generation: gbody.clone(),
+        generation: gbody,
         directed: false,
-        nodes: vec![
-            GraphNodeId::new(1),
-            GraphNodeId::new(2),
-            GraphNodeId::new(3),
-        ],
-        edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+        nodes: undirected_nodes,
+        edges: undirected_edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr"),
         weight: GraphRefinementWeight::default(),
@@ -1368,6 +1537,7 @@ fn hardening_covers_cache_eviction_undirected_edges_saturated_cusum_remote_uris_
                 reranker: &reranker,
                 query_features: q.clone(),
                 policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
                 statistical_evidence: sat_evidence,
             }),
             authorizer: &AllowAllAuthorizer,
@@ -1403,6 +1573,7 @@ fn hardening_covers_cache_eviction_undirected_edges_saturated_cusum_remote_uris_
                     reranker: &remote,
                     query_features: q.clone(),
                     policy_gate: PolicyGate::all_clear(),
+                    regime_config: None,
                     statistical_evidence: healthy_evidence(PolicySelection::Candidate),
                 }),
                 authorizer: &AllowAllAuthorizer,
@@ -1577,5 +1748,583 @@ fn hardening_covers_cache_eviction_undirected_edges_saturated_cusum_remote_uris_
     assert_eq!(
         proto_stream.emit_refined(bad_refined),
         Err(RefinementProtocolError::ForbiddenAuthorityPromotion)
+    );
+}
+
+#[test]
+fn cross_authorization_cache_isolation_prevents_stale_hits_after_graph_node_revocation() {
+    let rcr = test_rcr(101);
+    let forge = test_digest(b"forge-101");
+    let nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let edges = vec![
+        GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
+        GraphEdge::new(GraphNodeId::new(3), GraphNodeId::new(2), 1),
+    ];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
+    let graph_gen = gbody.generation_id().expect("graph gen");
+    let id = fixture_identity(rcr, forge, Some(graph_gen), None);
+    let cands = fixture_candidates(GitHashAlgorithm::Sha256);
+    let graph = GraphRefinementInput {
+        generation: gbody,
+        directed: true,
+        nodes,
+        edges,
+        pagerank: PageRankConfig::new(16, 850_000),
+        resource_receipt_root: test_digest(b"rr-101"),
+        weight: GraphRefinementWeight { multiplier: 2 },
+    };
+
+    let mut cache = TenantScopedRefinementCache::new(8, 64 * 1024);
+
+    // Authorizer A allows all graph nodes {1, 2, 3}.
+    let auth_a = ScopedAuthorizer {
+        denied_paths: BTreeSet::new(),
+        denied_nodes: BTreeSet::new(),
+    };
+    let run_a1 = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &auth_a,
+            options: RefinementOptions::default(),
+        },
+        Some(&mut cache),
+        &mut |_| false,
+    )
+    .expect("run A1");
+    let Some(RefinementTerminal::Refined(frame_a1)) = run_a1.stream.terminal() else {
+        panic!("expected Refined for A1");
+    };
+    assert!(!frame_a1.receipt.served_from_cache);
+    assert_eq!(frame_a1.graph_witness.as_ref().unwrap().vertices, 3);
+    assert_eq!(frame_a1.graph_witness.as_ref().unwrap().edges, 2);
+
+    // Same authorizer A hits cache cleanly.
+    let run_a2 = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &auth_a,
+            options: RefinementOptions::default(),
+        },
+        Some(&mut cache),
+        &mut |_| false,
+    )
+    .expect("run A2");
+    assert!(matches!(
+        run_a2.stream.terminal(),
+        Some(RefinementTerminal::Refined(frame)) if frame.receipt.served_from_cache
+    ));
+
+    // Authorizer B revokes graph node 2 while keeping the EXACT same scope,
+    // principal, generation, and candidate list: cache MUST MISS and recompute
+    // strictly over {1, 3} with zero boost for node 2!
+    let auth_b = ScopedAuthorizer {
+        denied_paths: BTreeSet::new(),
+        denied_nodes: BTreeSet::from([GraphNodeId::new(2)]),
+    };
+    let run_b = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id,
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &auth_b,
+            options: RefinementOptions::default(),
+        },
+        Some(&mut cache),
+        &mut |_| false,
+    )
+    .expect("run B");
+    let Some(RefinementTerminal::Refined(frame_b)) = run_b.stream.terminal() else {
+        panic!("expected Refined for B");
+    };
+    assert!(
+        !frame_b.receipt.served_from_cache,
+        "revoking graph node 2 must invalidate cache hit even within same scope/generation"
+    );
+    assert_eq!(frame_b.graph_witness.as_ref().unwrap().vertices, 2);
+    assert_eq!(frame_b.graph_witness.as_ref().unwrap().edges, 0);
+    let beta_b = frame_b
+        .candidates
+        .iter()
+        .find(|c| c.candidate_id == b"src/beta.rs")
+        .expect("beta present");
+    assert_eq!(beta_b.explanation.graph_boost_q16, 0);
+    assert_eq!(beta_b.explanation.graph_ppr_raw, None);
+    assert_ne!(frame_a1.candidates, frame_b.candidates);
+}
+
+#[test]
+fn per_tenant_cache_eviction_isolation_prevents_tenant_a_from_evicting_tenant_b() {
+    let rcr = test_rcr(102);
+    let forge = test_digest(b"forge-102");
+    let nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
+    let graph_gen = gbody.generation_id().expect("graph gen");
+    let cands = fixture_candidates(GitHashAlgorithm::Sha256);
+    let graph = GraphRefinementInput {
+        generation: gbody,
+        directed: true,
+        nodes,
+        edges,
+        pagerank: PageRankConfig::new(8, 850_000),
+        resource_receipt_root: test_digest(b"rr-102"),
+        weight: GraphRefinementWeight::default(),
+    };
+
+    let mut cache = TenantScopedRefinementCache::new(2, 64 * 1024);
+
+    // Tenant B caches one query.
+    let mut id_b = fixture_identity(rcr, forge, Some(graph_gen), None);
+    id_b.capability_scope = scope(20, 2, 3, b"tenant-b");
+    id_b.query_digest = test_digest(b"tenant-b-query");
+    let _ = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id_b.clone(),
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        Some(&mut cache),
+        &mut |_| false,
+    )
+    .expect("tenant B seed");
+
+    // Tenant A floods 5 distinct queries into its own partition (max_entries=2).
+    for idx in 0_u8..5 {
+        let mut id_a = fixture_identity(rcr, forge, Some(graph_gen), None);
+        id_a.capability_scope = scope(10, 2, 3, b"tenant-a");
+        id_a.query_digest = test_digest(&[b'a', idx]);
+        let _ = RefinementPipeline::execute(
+            RefinementRequest {
+                identity: id_a,
+                initial_candidates: &cands,
+                graph_input: Some(&graph),
+                semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+                authorizer: &AllowAllAuthorizer,
+                options: RefinementOptions::default(),
+            },
+            Some(&mut cache),
+            &mut |_| false,
+        )
+        .expect("tenant A flood");
+    }
+
+    let stats_a = cache.partition_stats(
+        TenantId::from_bytes([10; 16]),
+        RepositoryId::from_bytes([2; 16]),
+    );
+    let stats_b = cache.partition_stats(
+        TenantId::from_bytes([20; 16]),
+        RepositoryId::from_bytes([2; 16]),
+    );
+    assert_eq!(stats_a.entries, 2);
+    assert_eq!(stats_a.evictions, 3);
+    assert_eq!(stats_b.entries, 1);
+    assert_eq!(stats_b.evictions, 0);
+
+    // Tenant B's cached entry MUST still hit!
+    let hit_b = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id_b,
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        Some(&mut cache),
+        &mut |_| false,
+    )
+    .expect("tenant B hit after A storm");
+    assert!(matches!(
+        hit_b.stream.terminal(),
+        Some(RefinementTerminal::Refined(frame)) if frame.receipt.served_from_cache
+    ));
+}
+
+#[test]
+fn planted_tampered_graph_vertices_edges_or_direction_fail_closed_against_generation_roots() {
+    let rcr = test_rcr(103);
+    let forge = test_digest(b"forge-103");
+    let valid_nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let valid_edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &valid_nodes, &valid_edges);
+    let graph_gen = gbody.generation_id().expect("graph gen");
+    let id = fixture_identity(rcr, forge, Some(graph_gen), None);
+    let cands = fixture_candidates(GitHashAlgorithm::Sha256);
+
+    let valid_graph = GraphRefinementInput {
+        generation: gbody.clone(),
+        directed: true,
+        nodes: valid_nodes.clone(),
+        edges: valid_edges.clone(),
+        pagerank: PageRankConfig::new(8, 850_000),
+        resource_receipt_root: test_digest(b"rr-103"),
+        weight: GraphRefinementWeight::default(),
+    };
+
+    // Permitted exact-root twin succeeds.
+    let ok_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &cands,
+            graph_input: Some(&valid_graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("permitted exact root twin");
+    assert_eq!(ok_exec.stream.phase(), StreamPhase::Refined);
+
+    // 1. Tampered vertex set under exact same valid generation_id.
+    let mut bad_vertices = valid_graph.clone();
+    bad_vertices.nodes.push(GraphNodeId::new(4));
+    // 2. Tampered edge set under exact same valid generation_id.
+    let mut bad_edges = valid_graph.clone();
+    bad_edges
+        .edges
+        .push(GraphEdge::new(GraphNodeId::new(3), GraphNodeId::new(2), 1));
+    // 3. Tampered directed flag under exact same valid generation_id.
+    let mut bad_direction = valid_graph;
+    bad_direction.directed = false;
+
+    for (label, tampered) in [
+        ("vertices", bad_vertices),
+        ("edges", bad_edges),
+        ("directed", bad_direction),
+    ] {
+        let exec = RefinementPipeline::execute(
+            RefinementRequest {
+                identity: id.clone(),
+                initial_candidates: &cands,
+                graph_input: Some(&tampered),
+                semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+                authorizer: &AllowAllAuthorizer,
+                options: RefinementOptions::default(),
+            },
+            None,
+            &mut |_| false,
+        )
+        .expect("tampered graph returns typed RefinementFailed");
+        assert!(
+            matches!(
+                exec.stream.terminal(),
+                Some(RefinementTerminal::RefinementFailed(f))
+                    if f.initial_preserved
+                        && matches!(
+                            f.reason,
+                            RefinementFailureReason::MixedGeneration { channel: "graph", .. }
+                        )
+            ),
+            "tampered {label} must fail closed with MixedGeneration(graph), got {:?}",
+            exec.stream.terminal()
+        );
+    }
+}
+
+#[test]
+fn live_cusum_upward_and_downward_alarms_trigger_fallback_without_manual_policy_gate() {
+    let rcr = test_rcr(104);
+    let forge = test_digest(b"forge-104");
+    let sem_gen = test_gen_id(104);
+    let id = fixture_identity(rcr, forge, None, Some(sem_gen));
+    let cands = fixture_candidates(GitHashAlgorithm::Sha256);
+    let reranker = build_reranker(sem_gen, rcr, forge, "linux-x86-64", None, false);
+    let q = SemanticFeatureVector::new([(0, 65_536), (1, 65_536)], 8);
+
+    let cfg = CusumConfig {
+        target: 1_000,
+        slack: 100,
+        threshold: 500,
+        max_deviation: 2_000,
+        max_observations: 100,
+    };
+
+    // 1. Permitted twin: in-regime CUSUM observations with PolicyGate::all_clear() -> Refined!
+    let mut calm_detector = Cusum::new(cfg).expect("valid cusum");
+    for obs in [1_050, 950, 1_020] {
+        assert_eq!(calm_detector.observe(obs), None);
+    }
+    let mut calm_evidence = healthy_evidence(PolicySelection::Candidate);
+    calm_evidence.regime = RegimeBinding::from_detector(10, &calm_detector);
+    let calm_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &cands,
+            graph_input: None,
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q.clone(),
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: Some(cfg),
+                statistical_evidence: calm_evidence,
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("in-regime permitted twin");
+    assert_eq!(calm_exec.stream.phase(), StreamPhase::Refined);
+
+    // 2. Live upward shift alarm triggers FallbackTrigger::RegimeAlarm AUTOMATICALLY
+    //    even though PolicyGate::all_clear() and evidence.policy == Candidate!
+    let mut up_detector = Cusum::new(cfg).expect("valid cusum");
+    let mut up_shift = None;
+    for _ in 0..4 {
+        up_shift = up_detector.observe(1_400);
+    }
+    assert_eq!(up_shift, Some(Shift::Upward));
+    let mut up_evidence = healthy_evidence(PolicySelection::Candidate);
+    up_evidence.regime = RegimeBinding::from_detector(11, &up_detector);
+    let up_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &cands,
+            graph_input: None,
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q.clone(),
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: Some(cfg),
+                statistical_evidence: up_evidence,
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("upward drift executes");
+    assert!(matches!(
+        up_exec.stream.terminal(),
+        Some(RefinementTerminal::RefinementFailed(f))
+            if f.initial_preserved
+                && f.reason == RefinementFailureReason::RegimeDrift {
+                    trigger: FallbackTrigger::RegimeAlarm
+                }
+                && f.statistical_evidence.as_ref().map(|e| e.policy)
+                    == Some(PolicySelection::Fallback(FallbackTrigger::RegimeAlarm))
+    ));
+
+    // 3. Live downward shift alarm ALSO triggers FallbackTrigger::RegimeAlarm!
+    let mut down_detector = Cusum::new(cfg).expect("valid cusum");
+    let mut down_shift = None;
+    for _ in 0..4 {
+        down_shift = down_detector.observe(600);
+    }
+    assert_eq!(down_shift, Some(Shift::Downward));
+    let mut down_evidence = healthy_evidence(PolicySelection::Candidate);
+    down_evidence.regime = RegimeBinding::from_detector(12, &down_detector);
+    let down_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id.clone(),
+            initial_candidates: &cands,
+            graph_input: None,
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q.clone(),
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: Some(cfg),
+                statistical_evidence: down_evidence,
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("downward drift executes");
+    assert!(matches!(
+        down_exec.stream.terminal(),
+        Some(RefinementTerminal::RefinementFailed(f))
+            if f.initial_preserved
+                && f.reason == RefinementFailureReason::RegimeDrift {
+                    trigger: FallbackTrigger::RegimeAlarm
+                }
+                && f.statistical_evidence.as_ref().map(|e| e.policy)
+                    == Some(PolicySelection::Fallback(FallbackTrigger::RegimeAlarm))
+    ));
+
+    // 4. Invalid CusumConfig assumptions (slack=0) fail closed as NumericBoundViolation.
+    let bad_cfg = CusumConfig { slack: 0, ..cfg };
+    let bad_cfg_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id,
+            initial_candidates: &cands,
+            graph_input: None,
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q,
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: Some(bad_cfg),
+                statistical_evidence: healthy_evidence(PolicySelection::Candidate),
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("invalid cusum assumptions execute");
+    assert!(matches!(
+        bad_cfg_exec.stream.terminal(),
+        Some(RefinementTerminal::RefinementFailed(f))
+            if f.initial_preserved
+                && f.reason == RefinementFailureReason::RegimeDrift {
+                    trigger: FallbackTrigger::NumericBoundViolation
+                }
+    ));
+}
+
+#[test]
+fn memory_budget_accounts_for_authorized_graph_and_semantic_working_sets() {
+    let rcr = test_rcr(105);
+    let forge = test_digest(b"forge-105");
+    let nodes = vec![
+        GraphNodeId::new(1),
+        GraphNodeId::new(2),
+        GraphNodeId::new(3),
+    ];
+    let edges = vec![
+        GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1),
+        GraphEdge::new(GraphNodeId::new(3), GraphNodeId::new(2), 1),
+    ];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
+    let graph_gen = gbody.generation_id().expect("graph gen");
+    let sem_gen = test_gen_id(105);
+    let cands = fixture_candidates(GitHashAlgorithm::Sha256);
+    let reranker = build_reranker(sem_gen, rcr, forge, "linux-x86-64", None, false);
+    let q = SemanticFeatureVector::new([(0, 65_536), (1, 65_536)], 8);
+    let graph = GraphRefinementInput {
+        generation: gbody,
+        directed: true,
+        nodes,
+        edges,
+        pagerank: PageRankConfig::new(8, 850_000),
+        resource_receipt_root: test_digest(b"rr-105"),
+        weight: GraphRefinementWeight::default(),
+    };
+
+    // 3 candidates alone consume 931 bytes; 1000 bytes allows candidates through
+    // but MUST fail once authorized graph nodes/edges (+384 bytes) are charged.
+    let mut id_tight_graph = fixture_identity(rcr, forge, Some(graph_gen), None);
+    id_tight_graph.budget.max_memory_bytes = 1_000;
+    let graph_oom = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id_tight_graph,
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("tight graph memory check");
+    assert!(matches!(
+        graph_oom.stream.terminal(),
+        Some(RefinementTerminal::RefinementFailed(f))
+            if f.initial_preserved
+                && matches!(
+                    f.reason,
+                    RefinementFailureReason::BudgetExceeded {
+                        dimension: BudgetDimension::MemoryBytes,
+                        ..
+                    }
+                )
+    ));
+
+    // With graph_input=None, 1000 bytes allows candidates (931 bytes) through
+    // but MUST fail once semantic query features + score outputs are charged.
+    let mut id_tight_sem = fixture_identity(rcr, forge, None, Some(sem_gen));
+    id_tight_sem.budget.max_memory_bytes = 1_000;
+    let sem_oom = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id_tight_sem,
+            initial_candidates: &cands,
+            graph_input: None,
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q.clone(),
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
+                statistical_evidence: healthy_evidence(PolicySelection::Candidate),
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("tight semantic memory check");
+    assert!(matches!(
+        sem_oom.stream.terminal(),
+        Some(RefinementTerminal::RefinementFailed(f))
+            if f.initial_preserved
+                && matches!(
+                    f.reason,
+                    RefinementFailureReason::BudgetExceeded {
+                        dimension: BudgetDimension::MemoryBytes,
+                        ..
+                    }
+                )
+    ));
+
+    // Generous budget twin succeeds and reports combined candidate + graph + semantic memory.
+    let mut id_ok = fixture_identity(rcr, forge, Some(graph_gen), Some(sem_gen));
+    id_ok.budget.max_memory_bytes = 4_096;
+    let ok_exec = RefinementPipeline::execute(
+        RefinementRequest {
+            identity: id_ok,
+            initial_candidates: &cands,
+            graph_input: Some(&graph),
+            semantic_policy: SemanticModelPolicy::OfflinePureRust(SemanticRerankerSpec {
+                reranker: &reranker,
+                query_features: q,
+                policy_gate: PolicyGate::all_clear(),
+                regime_config: None,
+                statistical_evidence: healthy_evidence(PolicySelection::Candidate),
+            }),
+            authorizer: &AllowAllAuthorizer,
+            options: RefinementOptions::default(),
+        },
+        None,
+        &mut |_| false,
+    )
+    .expect("generous budget twin");
+    let Some(RefinementTerminal::Refined(ok_frame)) = ok_exec.stream.terminal() else {
+        panic!("expected Refined");
+    };
+    assert!(
+        ok_frame.receipt.memory_bytes_used > 1_300,
+        "expected combined candidate+graph+semantic memory > 1300, got {}",
+        ok_frame.receipt.memory_bytes_used
     );
 }

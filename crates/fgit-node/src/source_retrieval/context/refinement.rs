@@ -237,7 +237,7 @@ mod tests {
     use fgit_crypto::{GitObjectKind, git_object_id};
     use fgit_graph::refinement::{
         AllowAllAuthorizer, GraphRefinementWeight, RefinementFailureReason, RefinementTerminal,
-        SemanticFallbackReason, StreamPhase,
+        SemanticFallbackReason, StreamPhase, canonical_edges_root, canonical_vertices_root,
     };
     use fgit_graph::{
         BuilderProfileId, GraphAuthorityClass, GraphEdge, GraphGenerationBody, GraphSchemaId,
@@ -441,6 +441,10 @@ mod tests {
             assert_eq!(report.content().results.hits.len(), 2);
 
             let source = report.source();
+            let nodes = vec![GraphNodeId::new(1), GraphNodeId::new(2)];
+            let edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+            let vertices_root = canonical_vertices_root(&nodes).expect("vertices root");
+            let edges_root = canonical_edges_root(true, &edges).expect("edges root");
             let gbody = GraphGenerationBody::new(
                 GraphViewId::try_new(b"node-deps").expect("view"),
                 GraphSchemaId::new(SchemaFamily::from_static("code-graph"), 1, 0),
@@ -451,8 +455,8 @@ mod tests {
                     builder_profile: BuilderProfileId::try_new(b"fg031-ppr-v1").expect("profile"),
                     parser_model_root: node_digest(b"no-model"),
                 },
-                node_digest(b"v"),
-                node_digest(b"e"),
+                vertices_root,
+                edges_root,
                 node_digest(b"m"),
                 node_digest(b"ev"),
                 None,
@@ -460,8 +464,8 @@ mod tests {
             let graph = GraphRefinementInput {
                 generation: gbody,
                 directed: true,
-                nodes: vec![GraphNodeId::new(1), GraphNodeId::new(2)],
-                edges: vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)],
+                nodes,
+                edges,
                 pagerank: PageRankConfig::new(12, 850_000),
                 resource_receipt_root: node_digest(b"rcpt"),
                 weight: GraphRefinementWeight { multiplier: 2 },
@@ -555,15 +559,15 @@ mod tests {
                     builder_profile: BuilderProfileId::try_new(b"fg031-ppr-v1").expect("profile"),
                     parser_model_root: node_digest(b"no-model"),
                 },
-                node_digest(b"v"),
-                node_digest(b"e"),
+                vertices_root,
+                edges_root,
                 node_digest(b"m"),
                 node_digest(b"ev"),
                 None,
             );
             let bad_graph = GraphRefinementInput {
                 generation: bad_gbody,
-                ..graph
+                ..graph.clone()
             };
             let bad_exec = node
                 .refine_source_initial_local_in(
@@ -586,6 +590,41 @@ mod tests {
                 .expect("mixed generation returns typed RefinementFailed");
             assert!(matches!(
                 bad_exec.stream.terminal(),
+                Some(RefinementTerminal::RefinementFailed(f))
+                    if f.initial_preserved
+                        && matches!(
+                            f.reason,
+                            RefinementFailureReason::MixedGeneration { channel: "graph", .. }
+                        )
+            ));
+
+            // 4. Planted tampered-edges negative: substituting edges under a valid
+            //    generation_id fails closed against generation.edges_root().
+            let mut tampered_graph = graph;
+            tampered_graph
+                .edges
+                .push(GraphEdge::new(GraphNodeId::new(2), GraphNodeId::new(1), 1));
+            let tampered_exec = node
+                .refine_source_initial_local_in(
+                    &read,
+                    &report,
+                    NodeRefinementConfig {
+                        query_digest: node_digest(b"needle_shared"),
+                        target,
+                        context_limits: ContextLimits::default(),
+                        refinement_budget: RefinementBudget::default(),
+                        graph_input: Some(&tampered_graph),
+                        semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+                        authorizer: &AllowAllAuthorizer,
+                        candidate_inputs: &inputs,
+                        options: RefinementOptions::default(),
+                    },
+                    None,
+                    &mut |_| false,
+                )
+                .expect("tampered graph returns typed RefinementFailed");
+            assert!(matches!(
+                tampered_exec.stream.terminal(),
                 Some(RefinementTerminal::RefinementFailed(f))
                     if f.initial_preserved
                         && matches!(

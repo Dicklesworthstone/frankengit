@@ -1,14 +1,19 @@
-//! Local pure-Rust semantic reranking path selected by `ADR-0006` (D10).
+//! Local pure-Rust semantic reranking contract selected by `ADR-0006` (D10).
 //!
 //! Key constitutional invariants enforced here:
-//! - **Lexical-first / interim conservative default:** `SemanticModelPolicy::LexicalFirstNoModel`
-//!   adds zero dependencies, zero model downloads, and zero runtime network calls.
-//! - **Offline-only pinned artifacts:** any admitted reranker must carry a
-//!   non-network manifest, a pinned digest verified against its canonical bytes,
-//!   a recorded license, declared supported targets, and bounded dimensions.
+//! - **Lexical-first / shipped conservative default:** `SemanticModelPolicy::LexicalFirstNoModel`
+//!   is the shipped interim profile per `ADR-0006` — zero bundled neural weights,
+//!   zero model downloads, and zero runtime network calls.
+//! - **Contract shape for future admitted offline artifacts (`OfflinePureRust`):**
+//!   any caller-supplied pure-Rust reranker must carry a non-network manifest,
+//!   a canonical parameter digest matching its weights, a recorded license,
+//!   declared supported targets, and bounded dimensions. (No disk model loader or
+//!   bundled neural weights ship today; `SparseIntegerReranker` provides the
+//!   deterministic Q16 contract implementation.)
 //! - **Calibrated statistical fallback (`AGENTS.md` §8 / `fgit-statistics`):**
-//!   any regime drift, support failure, evidence gap, stale window, or numeric
-//!   bound violation (`PolicyGate::select() -> Fallback(trigger)`) selects the
+//!   any regime drift (live `CusumConfig` threshold crossing or `PolicyGate`
+//!   trigger), support failure, evidence gap, stale window, or numeric bound
+//!   violation (`RegimeBinding::saturated` or `check_assumptions`) selects the
 //!   deterministic fallback rather than guessing.
 //! - **No floats:** all scoring uses exact integer Q16 arithmetic.
 
@@ -17,13 +22,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use fgit_codec::Encoder;
 use fgit_statistics::evidence::StatisticalEvidenceBody;
 use fgit_statistics::fallback::{FallbackTrigger, PolicyGate, PolicySelection};
+use fgit_statistics::regime::CusumConfig;
 use fgit_types::{AsciiSlug, Digest};
 
 use crate::generation::GraphGenerationId;
 
 use super::{
-    BudgetDimension, InitialCandidate, RefinementBudget, RefinementFailureReason,
-    RefinementProfileId, SearchGenerationVector, refinement_digest,
+    BudgetDimension, CancellationPoint, InitialCandidate, RefinementBudget,
+    RefinementFailureReason, RefinementProfileId, SearchGenerationVector, refinement_digest,
 };
 
 /// Returns `true` when `uri` specifies any network, remote, or non-local
@@ -306,12 +312,18 @@ impl PureRustSemanticReranker for SparseIntegerReranker {
 /// Complete specification for running an offline pure-Rust D10 reranker under
 /// explicit statistical governance (`fgit-statistics`).
 pub struct SemanticRerankerSpec<'a> {
-    /// Offline pure-Rust reranker implementation.
+    /// Offline pure-Rust reranker implementation (contract shape for a future
+    /// admitted offline artifact).
     pub reranker: &'a dyn PureRustSemanticReranker,
     /// Query sparse feature vector (authorized query material).
     pub query_features: SemanticFeatureVector,
     /// Section 33 fail-closed statistical policy gate (all 5 triggers checked).
     pub policy_gate: PolicyGate,
+    /// Optional CUSUM detector configuration evaluated directly against
+    /// `statistical_evidence.regime` so an alarmed detector (`detector_high > threshold`
+    /// or `detector_low < -threshold`) triggers `FallbackTrigger::RegimeAlarm`
+    /// automatically even if `policy_gate` is all-clear.
+    pub regime_config: Option<CusumConfig>,
     /// Identity-bound statistical evidence carrying all 7 `AGENTS.md` §8 bindings.
     pub statistical_evidence: StatisticalEvidenceBody,
 }
@@ -337,7 +349,7 @@ pub enum SemanticChannelOutcome {
     Applied {
         /// Map from `candidate_id` to Q16 boost.
         scores: BTreeMap<Vec<u8>, u64>,
-        /// Pinned digest of the verified offline artifact.
+        /// Canonical parameter digest of the verified pure-Rust reranker.
         artifact_digest: Digest,
         /// Identity-bound statistical evidence authorizing candidate selection.
         evidence: StatisticalEvidenceBody,
@@ -345,6 +357,8 @@ pub enum SemanticChannelOutcome {
         work_units: u64,
         /// Total tokens consumed across query and authorized candidates.
         tokens_consumed: u64,
+        /// Working memory bytes accounted for query features and score outputs.
+        memory_bytes: usize,
     },
     /// Semantic channel abstained cleanly; `Initial` remains completely usable.
     Fallback {
@@ -358,8 +372,10 @@ pub(crate) fn run_semantic_refinement(
     generation_vector: &SearchGenerationVector,
     profile: &RefinementProfileId,
     budget: &RefinementBudget,
+    memory_already_used: usize,
     authorized_candidates: &[InitialCandidate],
     policy: &SemanticModelPolicy<'_>,
+    cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
 ) -> Result<SemanticChannelOutcome, RefinementFailureReason> {
     match policy {
         SemanticModelPolicy::LexicalFirstNoModel => Ok(SemanticChannelOutcome::Fallback {
@@ -371,6 +387,11 @@ pub(crate) fn run_semantic_refinement(
             evidence: None,
         }),
         SemanticModelPolicy::OfflinePureRust(spec) => {
+            if cancelled_at(CancellationPoint::BeforeSemanticChannel) {
+                return Err(RefinementFailureReason::Cancelled {
+                    at: CancellationPoint::BeforeSemanticChannel,
+                });
+            }
             let manifest = spec.reranker.manifest();
 
             // 1. Offline-only enforcement (`ADR-0006` §5): refuse any remote/network URI.
@@ -435,9 +456,9 @@ pub(crate) fn run_semantic_refinement(
             }
 
             // 5. Statistical regime-drift / support gate (`AGENTS.md` §8 & `fgit-statistics`).
-            //    Check the live `PolicyGate`, the stored `StatisticalEvidenceBody.policy`,
-            //    AND `regime.saturated` (which `fgit-statistics` classifies as
-            //    `NumericBoundViolation`); any trigger selects deterministic fallback.
+            //    Check the live `PolicyGate`, stored `StatisticalEvidenceBody.policy`,
+            //    `regime.saturated` (`NumericBoundViolation`), AND any attached
+            //    `CusumConfig` assumptions + live threshold crossing (`RegimeAlarm`).
             if let PolicySelection::Fallback(trigger) = spec.policy_gate.select() {
                 let mut evidence = spec.statistical_evidence.clone();
                 evidence.policy = PolicySelection::Fallback(trigger);
@@ -461,8 +482,46 @@ pub(crate) fn run_semantic_refinement(
                     evidence: Some(evidence),
                 });
             }
+            if let Some(cusum_cfg) = spec.regime_config {
+                if cusum_cfg.check_assumptions().is_err() {
+                    let trigger = FallbackTrigger::NumericBoundViolation;
+                    let mut evidence = spec.statistical_evidence.clone();
+                    evidence.policy = PolicySelection::Fallback(trigger);
+                    return Ok(SemanticChannelOutcome::Fallback {
+                        reason: SemanticFallbackReason::StatisticalFallback { trigger },
+                        evidence: Some(evidence),
+                    });
+                }
+                let regime = spec.statistical_evidence.regime;
+                let alarmed = regime.detector_high > cusum_cfg.threshold
+                    || regime.detector_low < cusum_cfg.threshold.saturating_neg();
+                if alarmed {
+                    let trigger = FallbackTrigger::RegimeAlarm;
+                    let mut evidence = spec.statistical_evidence.clone();
+                    evidence.policy = PolicySelection::Fallback(trigger);
+                    return Ok(SemanticChannelOutcome::Fallback {
+                        reason: SemanticFallbackReason::StatisticalFallback { trigger },
+                        evidence: Some(evidence),
+                    });
+                }
+            }
 
-            // 6. Token budget check BEFORE scoring authorized candidates.
+            // 6. Memory and token budget checks BEFORE scoring authorized candidates.
+            let mut semantic_memory_bytes = spec
+                .query_features
+                .weights
+                .len()
+                .saturating_mul(16)
+                .saturating_add(128);
+            let total_mem = memory_already_used.saturating_add(semantic_memory_bytes);
+            if total_mem > budget.max_memory_bytes {
+                return Err(RefinementFailureReason::BudgetExceeded {
+                    dimension: BudgetDimension::MemoryBytes,
+                    limit: budget.max_memory_bytes as u64,
+                    observed: total_mem as u64,
+                });
+            }
+
             let token_limit = budget.max_model_tokens.min(manifest.max_tokens);
             let mut tokens_consumed = spec.query_features.token_count;
             if tokens_consumed > token_limit {
@@ -473,10 +532,16 @@ pub(crate) fn run_semantic_refinement(
                 });
             }
 
-            // 7. Score each pre-authorized candidate deterministically.
+            // 7. Score each pre-authorized candidate deterministically with
+            //    internal cancellation and memory checkpoints.
             let mut scores = BTreeMap::new();
             let mut work_units: u64 = 0;
             for candidate in authorized_candidates {
+                if cancelled_at(CancellationPoint::BeforeSemanticChannel) {
+                    return Err(RefinementFailureReason::Cancelled {
+                        at: CancellationPoint::BeforeSemanticChannel,
+                    });
+                }
                 let Some(features) = &candidate.semantic_features else {
                     continue;
                 };
@@ -499,6 +564,17 @@ pub(crate) fn run_semantic_refinement(
                         observed: work_units,
                     });
                 }
+                semantic_memory_bytes = semantic_memory_bytes
+                    .saturating_add(candidate.candidate_id.len())
+                    .saturating_add(32);
+                let total_mem = memory_already_used.saturating_add(semantic_memory_bytes);
+                if total_mem > budget.max_memory_bytes {
+                    return Err(RefinementFailureReason::BudgetExceeded {
+                        dimension: BudgetDimension::MemoryBytes,
+                        limit: budget.max_memory_bytes as u64,
+                        observed: total_mem as u64,
+                    });
+                }
                 scores.insert(candidate.candidate_id.clone(), boost);
             }
 
@@ -508,6 +584,7 @@ pub(crate) fn run_semantic_refinement(
                 evidence: spec.statistical_evidence.clone(),
                 work_units,
                 tokens_consumed,
+                memory_bytes: semantic_memory_bytes,
             })
         }
     }

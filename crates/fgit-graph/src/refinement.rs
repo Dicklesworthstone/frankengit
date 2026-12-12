@@ -49,7 +49,8 @@ pub use authorization::{
     TenantScopedRefinementCache,
 };
 pub use graph_channel::{
-    GraphChannelOutput, GraphRefinementInput, GraphRefinementWeight, run_graph_refinement,
+    GraphChannelOutput, GraphRefinementInput, GraphRefinementWeight, canonical_edges_root,
+    canonical_vertices_root, run_graph_refinement,
 };
 pub use pipeline::{RefinementExecution, RefinementOptions, RefinementPipeline, RefinementRequest};
 pub use semantic_channel::{
@@ -737,6 +738,6 @@ pub const fn refuse_authority_promotion(
 pub const fn check_forbidden_authority_target(target: ForbiddenTarget) -> DecisionRefusal {
     match refuse_authority_promotion(ProposedTarget::Forbidden(target)) {
         Err(refusal) => refusal,
-        Ok(_) => unreachable!(),
+        Ok(_) => DecisionRefusal::ForbiddenTarget { target },
     }
 }
