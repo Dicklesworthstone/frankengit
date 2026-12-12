@@ -390,3 +390,93 @@ fn lost_success_output_can_be_resolved_without_reimporting_or_minting() {
     );
     assert_eq!(observed(&root), committed);
 }
+
+/// frankengit-rhbj: the custody lock waits out a transient holder, such as a
+/// subprocess forked by another thread that still shares the descriptor, and
+/// still refuses a holder that outlasts the bound.
+#[test]
+fn restore_lock_waits_out_a_transient_holder_and_refuses_a_persistent_one() {
+    use super::super::super::lock_restore_custody;
+    use std::time::{Duration, Instant};
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("lock");
+    fs::write(&path, b"").unwrap();
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+    };
+
+    // Released after 150 ms, inside the bound: the waiter gets the lock.
+    let holder = open();
+    holder.lock().unwrap();
+    let waiter = open();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(holder);
+    });
+    let started = Instant::now();
+    lock_restore_custody(&waiter, Duration::from_secs(5)).unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "the holder must really have held the lock"
+    );
+    release.join().unwrap();
+    drop(waiter);
+
+    // Held past the bound: refused with the original message.
+    let holder = open();
+    holder.lock().unwrap();
+    let waiter = open();
+    let started = Instant::now();
+    let error = lock_restore_custody(&waiter, Duration::from_millis(120)).unwrap_err();
+    assert!(started.elapsed() >= Duration::from_millis(120));
+    assert!(
+        error.contains("restore already running or lock unavailable"),
+        "{error}"
+    );
+    drop(holder);
+}
+
+/// frankengit-rhbj: the shape of the full-binary flake. After a refused attempt
+/// the restore lock is still briefly held by a second description; the resume
+/// waits it out instead of refusing "restore already running".
+#[test]
+fn resume_waits_out_a_brief_extra_holder_of_the_restore_lock() {
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let source = source();
+    let (archive, pin) = scratch.archive(&source);
+    let root = scratch.0.join("target");
+    let error = execute_with(&archive, &root, pin, target(), false, |stage| {
+        if stage == Stage::Imported {
+            Err("deliberate interruption".into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert!(error.contains("deliberate interruption"));
+
+    // `.restore-lock` is the custody lock file of multihead_state.rs.
+    let extra = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".restore-lock"))
+        .unwrap();
+    extra.lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(extra);
+    });
+    let receipt = execute(&archive, &root, pin, target(), true).unwrap();
+    release.join().unwrap();
+    assert!(receipt.contains("\"resume_requested\":true"));
+    let restored = observed(&root);
+    assert_eq!(restored.bodies, source.bodies);
+    assert_eq!(restored.issuance.len(), source.issuance.len());
+}

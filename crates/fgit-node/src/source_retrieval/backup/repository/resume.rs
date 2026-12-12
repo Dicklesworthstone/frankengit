@@ -139,8 +139,10 @@ impl Intent {
             .write(true)
             .open(lock_path)
             .map_err(|e| e.to_string())?;
-        lock.try_lock()
-            .map_err(|e| format!("restore already running or lock unavailable: {e}"))?;
+        crate::source_retrieval::authority_backup::lock_restore_custody(
+            &lock,
+            crate::source_retrieval::authority_backup::RESTORE_LOCK_WAIT,
+        )?;
         Ok(Self {
             root: root.to_path_buf(),
             _lock: lock,

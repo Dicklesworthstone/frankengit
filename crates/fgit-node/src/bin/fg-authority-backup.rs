@@ -486,6 +486,44 @@ fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Longest wait for a restore's custody lock before a concurrent restore is
+/// reported (frankengit-rhbj).
+pub(crate) const RESTORE_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes a restore's custody lock, waiting at most `bound` for a transient
+/// holder before refusing (frankengit-rhbj).
+///
+/// The lock excludes cooperating restorers, and a real concurrent restore holds
+/// it for its whole run, so it is still refused once `bound` passes. A brief
+/// holder is not a restore: a subprocess forked by another thread while an
+/// earlier attempt held the descriptor shares that open file description until
+/// it execs, so the lock can outlive the earlier attempt's drop.
+pub(crate) fn lock_restore_custody(lock: &File, bound: Duration) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                let elapsed = started.elapsed();
+                if elapsed >= bound {
+                    return Err(format!(
+                        "restore already running or lock unavailable: {}",
+                        fs::TryLockError::WouldBlock
+                    ));
+                }
+                std::thread::sleep(backoff.min(bound.saturating_sub(elapsed)));
+                backoff = backoff.saturating_mul(2).min(Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "restore already running or lock unavailable: {error}"
+                ));
+            }
+        }
+    }
+}
+
 /// Same-directory complete-file/no-replace publication. No delete-before-write.
 fn publish_new(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     require_absent(destination)?;

@@ -5,7 +5,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::super::super::{parent, publish_new, regular, require_absent, sync_directory};
+use super::super::super::{
+    RESTORE_LOCK_WAIT, lock_restore_custody, parent, publish_new, regular, require_absent,
+    sync_directory,
+};
 use fgit_authority::StoreInstanceId;
 #[cfg(test)]
 use fgit_authority_fsqlite::companions::WAL;
@@ -52,8 +55,7 @@ impl Custody {
         let lock = options
             .open(&lock_path)
             .map_err(|e| format!("restore lock open failed: {e}"))?;
-        lock.try_lock()
-            .map_err(|e| format!("restore already running or lock unavailable: {e}"))?;
+        lock_restore_custody(&lock, RESTORE_LOCK_WAIT)?;
         let custody = Self {
             root: root.to_path_buf(),
             lock,
