@@ -22,111 +22,58 @@ fn execute(
     request: &fgit_node::NodeRequestContext,
 ) -> io::Result<(String, bool)> {
     let incarnation = node.repository_incarnation_id();
-    match &options.command {
+    let mut saved = None;
+    let mut recording_error = None;
+    let mut record_candidate = |path: &std::path::Path, predecessor, candidate| {
+        output::candidate(options, incarnation, candidate, predecessor)
+            .and_then(|json| checkpoint::record(path, json.as_bytes()))
+            .map(|()| saved = Some(candidate))
+            .map_err(|error| {
+                // Keep the exact I/O failure. A failed barrier prevents all index effects.
+                recording_error = Some(error);
+                NodeWorkspaceRefusal::RefUnavailable
+            })
+    };
+    let publication = match &options.command {
         Command::Build {
             predecessor,
             record,
             limits,
-        } => {
-            let mut saved = None;
-            let mut recording_error = None;
-            let result = node
-                .runtime()
-                .block_on(node.build_scoped_source_index_guarded_local_in(
-                    request,
-                    &options.reference,
-                    &options.scope,
-                    options.head,
-                    options.commit,
-                    *predecessor,
-                    *limits,
-                    &mut |candidate| {
-                        let result =
-                            output::candidate(options, incarnation, candidate, *predecessor)
-                                .and_then(|json| checkpoint::record(record, json.as_bytes()));
-                        match result {
-                            Ok(()) => {
-                                saved = Some(candidate);
-                                Ok(())
-                            }
-                            Err(error) => {
-                                recording_error = Some(error);
-                                // The exact I/O error remains owned by this command.
-                                // Any barrier error prevents native index effects.
-                                Err(NodeWorkspaceRefusal::RefUnavailable)
-                            }
-                        }
-                    },
-                ));
-            if let Some(error) = recording_error {
-                return Err(error);
-            }
-            let (source, activation) = result.map_err(failure)?;
-            if saved != Some(activation.generation_id) {
-                return Err(io::Error::other(
-                    "Confirmed index differs from the recorded candidate; inspect the retained record.",
-                ));
-            }
-            Ok((
-                output::built(options, incarnation, &source, &activation)?,
-                true,
+        } => node
+            .runtime()
+            .block_on(node.build_scoped_source_index_with_coverage_local_in(
+                request,
+                &options.reference,
+                &options.scope,
+                options.head,
+                options.commit,
+                *predecessor,
+                *limits,
+                &mut |candidate| record_candidate(record, *predecessor, candidate),
+                fgit_graph::lexical::LexicalTokenProfile::AsciiWordV1,
             ))
-        }
+            .map(|(source, activation, coverage)| (source, activation, None, coverage)),
         Command::Refresh {
             predecessor,
             record,
             limits,
             reads,
-        } => {
-            let mut saved = None;
-            let mut recording_error = None;
-            let result =
-                node.runtime()
-                    .block_on(node.refresh_scoped_source_index_guarded_local_in(
-                        request,
-                        &options.reference,
-                        &options.scope,
-                        options.head,
-                        options.commit,
-                        *predecessor,
-                        *limits,
-                        *reads,
-                        &mut |candidate| {
-                            let result = output::candidate(
-                                options,
-                                incarnation,
-                                candidate,
-                                Some(*predecessor),
-                            )
-                            .and_then(|json| checkpoint::record(record, json.as_bytes()));
-                            match result {
-                                Ok(()) => {
-                                    saved = Some(candidate);
-                                    Ok(())
-                                }
-                                Err(error) => {
-                                    recording_error = Some(error);
-                                    // The exact I/O error remains owned by this command.
-                                    // Any barrier error prevents native index effects.
-                                    Err(NodeWorkspaceRefusal::RefUnavailable)
-                                }
-                            }
-                        },
-                    ));
-            if let Some(error) = recording_error {
-                return Err(error);
-            }
-            let (source, activation, stats) = result.map_err(failure)?;
-            if saved != Some(activation.generation_id) {
-                return Err(io::Error::other(
-                    "Confirmed index differs from the recorded candidate; inspect the retained record.",
-                ));
-            }
-            Ok((
-                output::refreshed(options, incarnation, &source, &activation, &stats)?,
-                true,
+        } => node
+            .runtime()
+            .block_on(node.refresh_scoped_source_index_with_coverage_local_in(
+                request,
+                &options.reference,
+                &options.scope,
+                options.head,
+                options.commit,
+                *predecessor,
+                *limits,
+                *reads,
+                &mut |candidate| record_candidate(record, Some(*predecessor), candidate),
             ))
-        }
+            .map(|(source, activation, stats, coverage)| {
+                (source, activation, Some(stats), coverage)
+            }),
         Command::Search {
             query,
             generation,
@@ -151,10 +98,10 @@ fn execute(
                     *reads,
                 ))
                 .map_err(failure)?;
-            Ok((
+            return Ok((
                 output::searched(options, incarnation, &report, *after)?,
                 true,
-            ))
+            ));
         }
         Command::Recover { candidate, minimum } => {
             let result = node
@@ -168,9 +115,29 @@ fn execute(
                     Default::default(),
                 ))
                 .map_err(failure)?;
-            output::recovered(options, incarnation, *candidate, &result)
+            return output::recovered(options, incarnation, *candidate, &result);
         }
+    };
+    if let Some(error) = recording_error {
+        return Err(error);
     }
+    let (source, activation, stats, coverage) = publication.map_err(failure)?;
+    if saved != Some(activation.generation_id) {
+        return Err(io::Error::other(
+            "Confirmed index differs from the recorded candidate; inspect the retained record.",
+        ));
+    }
+    Ok((
+        output::published(
+            options,
+            incarnation,
+            &source,
+            &activation,
+            stats.as_ref(),
+            coverage,
+        )?,
+        true,
+    ))
 }
 fn run(options: &Options, budget: OperatorDeadline) -> io::Result<(String, bool)> {
     budget.checkpoint().map_err(failure)?;

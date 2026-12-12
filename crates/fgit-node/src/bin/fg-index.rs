@@ -6,7 +6,8 @@ use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{LexicalChannel, LexicalQuery, LexicalTokenProfile};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::command_budget::{
-    OperatorDeadline, index_node_config, lexical_writer_diagnostic, split_index_blob_limit,
+    OperatorDeadline, index_coverage_fields, index_node_config, lexical_writer_diagnostic,
+    split_index_blob_limit,
 };
 use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
@@ -201,19 +202,21 @@ fn execute(
 ) -> Result<String, NodeWorkspaceRefusal> {
     match &command.action {
         Action::Build(predecessor) => {
-            let (source, activation) =
+            let (source, activation, coverage) =
                 node.runtime()
-                    .block_on(node.build_source_index_with_profile_local_in(
+                    .block_on(node.build_source_index_with_coverage_local_in(
                         context,
                         &command.reference,
                         None,
                         None,
                         *predecessor,
                         SearchLimits::default(),
+                        &mut |_| Ok(()),
                         command.token_profile,
                     ))?;
+            let coverage = index_coverage_fields(coverage);
             Ok(format!(
-                "{{\"type\":\"index_activation\",{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"repository_transaction_created\":false{}}}",
+                "{{\"type\":\"index_activation\",{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"repository_transaction_created\":false{}{coverage}}}",
                 activation_fields(&activation),
                 token(source.source_head.as_internal_object_id()),
                 source.commit,
@@ -226,18 +229,21 @@ fn execute(
             ))
         }
         Action::Refresh(predecessor) => {
-            let (source, activation, stats) =
-                node.runtime().block_on(node.refresh_source_index_local_in(
-                    context,
-                    &command.reference,
-                    None,
-                    None,
-                    *predecessor,
-                    SearchLimits::default(),
-                    Default::default(),
-                ))?;
+            let (source, activation, stats, coverage) =
+                node.runtime()
+                    .block_on(node.refresh_source_index_with_coverage_local_in(
+                        context,
+                        &command.reference,
+                        None,
+                        None,
+                        *predecessor,
+                        SearchLimits::default(),
+                        Default::default(),
+                        &mut |_| Ok(()),
+                    ))?;
+            let coverage = index_coverage_fields(coverage);
             Ok(format!(
-                "{{\"type\":\"index_refresh\",{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"reused_documents\":{},\"rebuilt_documents\":{},\"reused_source_bytes\":{},\"rebuilt_source_bytes\":{},\"prior_documents_not_reused\":{},\"previous_payload_bytes_read\":{},\"previous_generation_bytes_read\":{},\"build_work_bytes\":{},\"repository_transaction_created\":false}}",
+                "{{\"type\":\"index_refresh\",{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"reused_documents\":{},\"rebuilt_documents\":{},\"reused_source_bytes\":{},\"rebuilt_source_bytes\":{},\"prior_documents_not_reused\":{},\"previous_payload_bytes_read\":{},\"previous_generation_bytes_read\":{},\"build_work_bytes\":{},\"repository_transaction_created\":false{coverage}}}",
                 activation_fields(&activation),
                 token(source.source_head.as_internal_object_id()),
                 source.commit,

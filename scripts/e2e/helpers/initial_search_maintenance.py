@@ -173,6 +173,29 @@ def main():
                       "reader": 200, "restricted_reader": denied_status, "progressive": ["Initial", "Refined", "RefinementFailed"], "controllers_drained": 2}))
 
 
+def writer_receipts(binary, scope, fmt, ref, private, predecessors):
+    """After both workers stop, compare each direct publication with its own query."""
+    source = [*scope, fmt, ref]
+
+    def run(*args):
+        return json.loads(subprocess.check_output([binary, *args], timeout=60))
+
+    for kind, channel, previous in (("index", "content", predecessors[0]),
+                                    ("symbol-index", "exact", predecessors[1])):
+        for action in ("refresh", "build"):
+            published = run(kind, *source, action, previous, "--pack-max-blob-mib", "64")
+            previous = published["index_token"]
+            yield kind, action, published, run(kind, *source, "query", channel, "NextNeedle")
+
+    union = [*source, "--trusted-local", "--prefix", "src"]
+    predecessor = []
+    for action in ("build", "refresh"):
+        published = run("index", "scope", action, *union, *predecessor,
+                        "--candidate-file", private / action, "--pack-max-blob-mib", "64")
+        predecessor = ["--predecessor-token", published["index_token"]]
+        yield "scope", action, published, run("index", "scope", "search", *union, "--term", "NextNeedle")
+
+
 def oversized(binary, work, fmt, git):
     """frankengit-v3wo: exercise the actual receive and automatic maintenance path."""
     from active_repo_index import isolated_env, remote_git
@@ -190,6 +213,7 @@ def oversized(binary, work, fmt, git):
     # Match the observed Asupersync ledger size with synthetic content. The
     # .rs suffix exercises the same per-file bound in both indexing workers.
     large_bytes = 48_666_137
+    many = b"pub fn repeated() {}\n" * 20_001
     observations = []
     with tempfile.TemporaryDirectory(dir=work) as private:
         root = Path(private)
@@ -209,7 +233,6 @@ def oversized(binary, work, fmt, git):
             else:
                 body.extend(f"M 100644 inline src/big.rs\ndata {large_bytes}\n".encode())
                 body.extend(b"x" * large_bytes)
-                many = b"pub fn repeated() {}\n" * 20_001
                 body.extend(f"\nM 100644 inline src/many.rs\ndata {len(many)}\n".encode() + many + b"\n")
             good = b"pub fn " + word + b"() {}\n"
             body.extend(f"M 100644 inline src/good.rs\ndata {len(good)}\n".encode() + good + b"\n\ndone\n")
@@ -275,7 +298,20 @@ def oversized(binary, work, fmt, git):
         with listening(binary, scope, work, fmt, "resume", credentials, receive=True) as endpoint:
             resumed = observe(endpoint, b"NextNeedle", second, 2)
             assert resumed == changed
-    print(json.dumps({"format": fmt, "large_bytes": large_bytes, "observations": observations}))
+        writers = []
+        for kind, action, published, page in writer_receipts(binary, scope, fmt, ref, root, resumed):
+            assert published["source_commit"] == page["source_commit"] == second[0]
+            assert published["index_token"] == page["index_token"]
+            assert published.get("coverage_complete") is False, (kind, action, published)
+            assert published["schema_version"] == 2 and page["coverage_complete"] is False
+            expected = [second[2], second[3]] if kind == "symbol-index" else [second[2]]
+            assert [row["blob"] for row in page["omissions"]] == expected
+            for key in ("omitted_files", "omitted_source_bytes"):
+                assert published[key] == page[key]
+            assert int(published["omitted_files"]) == len(expected)
+            assert int(published["omitted_source_bytes"]) == large_bytes + (len(many) if kind == "symbol-index" else 0)
+            writers.append([kind, action, published["index_token"], published["omitted_files"]])
+    print(json.dumps({"format": fmt, "large_bytes": large_bytes, "observations": observations, "writers": writers}))
 
 
 if __name__ == "__main__":

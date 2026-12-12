@@ -194,7 +194,7 @@ PYTHON
   fge_run_timeout 300 "search-oversized-push-$format" python3 "$E2E_ROOT/helpers/initial_search_maintenance.py" \
     --oversized "$FG_BIN" "$WORK/oversized" "$format" "${run%/runs/*}/installs/$PIN/bin/git" || true
   fge_assert_exit "SEARCH-INITIAL-018$suffix" 0 "$FGE_LAST_EXIT" \
-    'both HTTP indexes expose the healthy sibling and exact omissions across two Git pushes and restart'
+    'both HTTP indexes retain healthy hits across two pushes and restart, and six direct writer receipts match indexed omissions'
   other=sha256
   if [[ "$format" == sha256 ]]; then other=sha1; fi
   for mode in initial context; do

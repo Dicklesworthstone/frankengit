@@ -41,6 +41,12 @@ Host limits, corruption and exhausted aggregate limits refuse the build.
 Build limits can be reduced with `--max-file-bytes`,
 `--max-source-bytes`, `--max-files`, `--max-entries` and `--max-depth`.
 
+When the selected union has omissions, build and refresh return schema 2
+with `coverage_complete: false`, `omitted_files` and `omitted_source_bytes`.
+Both counts are decimal strings. Search the same scope and check the
+`index_token` to inspect the paths and reasons for that generation.
+Complete publications and pre-publication candidate files retain schema 1.
+
 ### When the snapshot exceeds whole-tree limits
 
 For a file-count or total-source refusal, choose a smaller explicit scope.

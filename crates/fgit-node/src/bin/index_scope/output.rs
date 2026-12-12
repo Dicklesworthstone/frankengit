@@ -3,6 +3,7 @@ use super::options::{Options, invalid};
 use fgit_graph::lexical::scoped::ScopedLexicalReport;
 use fgit_graph::lexical::{LexicalChannel, LexicalRefreshStats, LexicalSource, OMISSION_PROFILE};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
+use fgit_node::source_retrieval::IndexCoverage;
 use fgit_types::{InternalObjectId, RepositoryIncarnationId};
 use std::fmt::Write as _;
 use std::io;
@@ -151,33 +152,33 @@ pub fn candidate(
     }
     out.finish()
 }
-pub fn built(
+pub fn published(
     options: &Options,
     incarnation: RepositoryIncarnationId,
     source: &LexicalSource,
     activation: &GenerationActivation,
+    stats: Option<&LexicalRefreshStats>,
+    coverage: IndexCoverage,
 ) -> io::Result<String> {
-    let mut out = start("scoped_index_build", options, incarnation)?;
+    let kind = if stats.is_some() {
+        "scoped_index_refresh"
+    } else {
+        "scoped_index_build"
+    };
+    let partial = coverage.omitted_files != 0;
+    let mut out = start_version(kind, options, incarnation, if partial { 2 } else { 1 })?;
     out.source(source)?;
     out.activation("index", activation)?;
     out.flag("index_published", true)?;
     out.flag("freshness_at_delivery_claimed", false)?;
-    out.finish()
-}
-/// Completed native preparation counters, not a speedup or source freshness claim.
-pub fn refreshed(
-    options: &Options,
-    incarnation: RepositoryIncarnationId,
-    source: &LexicalSource,
-    activation: &GenerationActivation,
-    stats: &LexicalRefreshStats,
-) -> io::Result<String> {
-    let mut out = start("scoped_index_refresh", options, incarnation)?;
-    out.source(source)?;
-    out.activation("index", activation)?;
-    out.flag("index_published", true)?;
-    out.flag("freshness_at_delivery_claimed", false)?;
-    refresh_counts(&mut out, stats)?;
+    if partial {
+        out.flag("coverage_complete", false)?;
+        out.number("omitted_files", coverage.omitted_files as u64)?;
+        out.number("omitted_source_bytes", coverage.omitted_source_bytes as u64)?;
+    }
+    if let Some(stats) = stats {
+        refresh_counts(&mut out, stats)?;
+    }
     out.finish()
 }
 fn refresh_counts(out: &mut Output, stats: &LexicalRefreshStats) -> io::Result<()> {

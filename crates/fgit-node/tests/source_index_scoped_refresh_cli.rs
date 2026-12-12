@@ -128,6 +128,15 @@ fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
         options.extend(args(&["--pack-max-blob-mib", "64"]));
         let (status, out, err) = cli(&root, action, action, format, &options);
         assert!(status.success(), "{err}");
+        assert!(out.contains("\"schema_version\":2"));
+        assert!(out.contains("\"coverage_complete\":false"));
+        assert_eq!(field(&out, "omitted_files"), "1");
+        assert_eq!(field(&out, "omitted_source_bytes"), text.len().to_string());
+        assert!(
+            !fs::read_to_string(&record)
+                .unwrap()
+                .contains("omitted_files")
+        );
         predecessor = Some(field(&out, "index_token"));
         let (status, page, err) = cli(
             &root,
@@ -145,12 +154,61 @@ fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
             hex(b"alpha.txt")
         )));
         assert_eq!(field(&page, "omitted_files"), "1");
+        assert_eq!(
+            field(&page, "omitted_source_bytes"),
+            field(&out, "omitted_source_bytes")
+        );
         assert_eq!(field(&page, "source_bytes"), text.len().to_string());
         assert_eq!(field(&page, "reason"), "file_bytes");
         assert_eq!(field(&page, "limit"), "8388608");
         assert!(page.contains("\"coverage_complete\":false"));
     }
     let node = reopen(&config);
+    assert_eq!(generation(&node), before);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn whole_lexical_activation_reports_the_omissions_of_its_own_generation() {
+    let root = Scratch::new();
+    let format = GitHashAlgorithm::Sha256;
+    // This omission only appears during packing, after source enumeration.
+    let words = (0..=32_768)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (node, _) = fixture_with_text(&root, format, root.config(format), words.as_bytes());
+    let before = generation(&node);
+    node.shutdown().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fg-index"))
+            .arg(root.0.join("node"))
+            .args(["31".repeat(16), "32".repeat(16)])
+            .args([format.as_str(), "refs/heads/main"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mut predecessor = "genesis".to_owned();
+    for action in ["build", "refresh"] {
+        let out = run(&[action, &predecessor]);
+        predecessor = field(&out, "index_token");
+        let page = run(&["query", "content", "needle"]);
+        assert_eq!(field(&page, "index_token"), predecessor);
+        assert_eq!(field(&page, "reason"), "segment_terms");
+        for report in [&out, &page] {
+            assert!(report.contains("\"coverage_complete\":false"));
+            assert_eq!(number(report, "omitted_files"), 1);
+            assert_eq!(number(report, "omitted_source_bytes"), words.len() as u64);
+        }
+    }
+    let node = reopen(&root.config(format));
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();
 }
@@ -200,6 +258,10 @@ fn native_command_build_refresh_search_and_candidate_recovery_survive_reopen_in_
         );
         assert!(status.success(), "{error}");
         assert_eq!(field(&refreshed, "type"), "scoped_index_refresh");
+        for out in [&built, &refreshed] {
+            assert!(out.contains("\"schema_version\":1"));
+            assert!(!out.contains("omitted_files"));
+        }
         assert_eq!(
             field(&refreshed, "source_commit"),
             source_commit.to_string()

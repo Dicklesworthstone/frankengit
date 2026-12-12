@@ -40,6 +40,12 @@ index; later builds and `refresh` require its exact active predecessor. There
 is no implicit `latest`, force, or retry with a different basis. Retain returned
 tokens for subsequent operations and read-only recovery.
 
+If a build or refresh omits any Rust files, its successful activation JSON
+includes `schema_version: 2`, `coverage_complete: false`, `omitted_files`
+and `omitted_source_bytes`. Two paths sharing one blob count separately.
+Complete activations retain their original output. Query the same
+`index_token` to inspect the full list of paths and reasons.
+
 For explicitly scheduled, checkpointed local maintenance, use
 [`fg-index-maintain --symbols`](SYMBOL_INDEX_MAINTENANCE.md). That foreground
 controller owns a separate private state directory, bounded passes, write-ahead
@@ -58,8 +64,9 @@ budget exhaustion refuse preparation before publication.
 ### Authenticated file omissions
 
 An omission records the current raw path, exact native blob ID and format,
-source-byte count, closed reason, and one diagnostic: the source-byte offset
-for a scanner failure or the applicable byte limit for a file/table overflow.
+source-byte count and reason. Scanner failures give a byte offset. File and
+table overflows give a byte limit. A declaration overflow gives both the
+offset and the declaration limit.
 Current path authorization and native blob verification precede an omission.
 This is part of the immutable manifest commitment, not an operator-provided
 skip list or an unverified filesystem warning.

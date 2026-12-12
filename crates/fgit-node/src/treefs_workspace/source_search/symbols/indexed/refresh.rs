@@ -7,6 +7,7 @@ use super::{
     SearchLimits, Sha1, Sha256, SourceQuery, admits_read, admits_staging_intake, data, live,
     symbol_manifest_root, view, workspace_request_live,
 };
+use crate::source_retrieval::IndexCoverage;
 
 mod reconcile;
 
@@ -48,6 +49,39 @@ impl OneNode {
         limits: SearchLimits,
         barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(data::Source, GenerationActivation, data::RefreshStats), Failure> {
+        self.refresh_source_symbol_index_with_coverage_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            barrier,
+        )
+        .await
+        .map(|(source, activation, stats, _)| (source, activation, stats))
+    }
+
+    /// Same guarded publication as [`Self::refresh_source_symbol_index_guarded_local_in`],
+    /// with omission totals from the exact generation that was activated.
+    pub async fn refresh_source_symbol_index_with_coverage_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            data::Source,
+            GenerationActivation,
+            data::RefreshStats,
+            IndexCoverage,
+        ),
+        Failure,
+    > {
         live(request)?;
         limits.validate().map_err(|e| Failure::Index(e.into()))?;
         admits_staging_intake(self.cell_state())
@@ -193,7 +227,7 @@ impl OneNode {
         stats.reused_files = corpus.reused_files();
         stats.source_blobs_read = corpus.source().files_read;
         stats.source_bytes_read = corpus.source().bytes_read;
-        let (source, activation) = self
+        let (source, activation, coverage) = self
             .publish_symbol_corpus_in(
                 request,
                 reference,
@@ -203,6 +237,6 @@ impl OneNode {
             )
             .await?;
         // Confirmed publication wins; no await or cancellation probe follows.
-        Ok((source, activation, stats))
+        Ok((source, activation, stats, coverage))
     }
 }

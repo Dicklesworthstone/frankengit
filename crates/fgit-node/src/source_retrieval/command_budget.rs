@@ -16,6 +16,18 @@ use crate::{
     GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode,
 };
 
+/// Fixed-size summary for whole-index build and refresh. Preserve the original
+/// complete response and keep the per-path inventory on the bounded query path.
+pub fn index_coverage_fields(coverage: super::IndexCoverage) -> String {
+    if coverage.omitted_files == 0 {
+        return String::new();
+    }
+    format!(
+        ",\"schema_version\":2,\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{}",
+        coverage.omitted_files, coverage.omitted_source_bytes
+    )
+}
+
 // Whole-tree writers share the default search limits. An explicit scope has
 // its own head and possibly stricter limits, so this advice is only for the
 // whole-tree build, refresh and maintenance entrypoints.
