@@ -34,7 +34,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 pub(crate) mod object_info;
 mod partial_clone;
 pub use partial_clone::unserved_filter_name;
@@ -42,6 +42,10 @@ mod persistence;
 pub mod shallow;
 pub mod tags;
 pub(crate) mod warmup;
+
+fn trace_visibility() -> bool {
+    std::env::var_os("FGIT_TRACE_UPLOAD_VISIBILITY").as_deref() == Some("1".as_ref())
+}
 
 /// The default ceiling on typed edges (tree entries, commit tree and parent
 /// headers, tag targets) one visible-graph proof may charge. The proof walks the
@@ -1040,6 +1044,8 @@ impl OneNode {
             });
 
         let mut prior_checkpoint = None;
+        let mut load_us = 0;
+        let mut walk_started = None;
         let (projection, guard, computed_now, loaded_exact_from_disk) = if let Some(key) =
             key.as_ref()
         {
@@ -1075,13 +1081,16 @@ impl OneNode {
                         let admitted = materialized.selected_closure().closure();
                         let mut seed = cache.seed(key);
                         if seed.is_none() && persist_enabled {
-                            match persistence::load_persisted_projection(
+                            let started = Instant::now();
+                            let loaded = persistence::load_persisted_projection(
                                 &self.service_config.storage_root,
                                 persistence_scope,
                                 key,
                                 admitted,
                                 &|| source.checkpoint(),
-                            ) {
+                            );
+                            load_us = started.elapsed().as_micros();
+                            match loaded {
                                 Ok(persistence::PersistedLoad::ExactHit(loaded)) => {
                                     cache.record_persisted_hit();
                                     break (Ok(loaded), Some(guard), true, true);
@@ -1096,6 +1105,7 @@ impl OneNode {
                                 }
                             }
                         }
+                        walk_started = Some(Instant::now());
                         let walked = if let Some(prev) = seed.as_deref() {
                             match try_incremental_delta_walk(
                                 &source,
@@ -1152,6 +1162,7 @@ impl OneNode {
             }
         } else {
             cache.record_full_walk();
+            walk_started = Some(Instant::now());
             let walked = walk_visible_graph(
                 &source,
                 materialized.selected_closure().closure(),
@@ -1164,6 +1175,7 @@ impl OneNode {
             (walked, None, true, false)
         };
 
+        let walk_us = walk_started.map_or(0, |start| start.elapsed().as_micros());
         let derived = projection.and_then(|projection| {
             tags::TagProjection::new(
                 &projection.tag_targets,
@@ -1173,9 +1185,8 @@ impl OneNode {
             .map(|tags| (projection, tags))
         });
         if computed_now
-            && !loaded_exact_from_disk
             && let Some(ceiling) = &ceiling
-            && std::env::var_os("FGIT_TRACE_UPLOAD_VISIBILITY").as_deref() == Some("1".as_ref())
+            && trace_visibility()
         {
             use std::io::Write;
             let state = if deadline.expired() {
@@ -1189,7 +1200,7 @@ impl OneNode {
             };
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "{{\"type\":\"upload_visibility_reads\",\"state\":\"{state}\",\"elapsed_us\":{},\"armed_us\":{},\"verified_bytes\":{},\"body_reads\":{},\"blob_headers\":{},\"credited_headers\":{}}}",
+                "{{\"type\":\"upload_visibility_reads\",\"state\":\"{state}\",\"load_us\":{load_us},\"walk_us\":{walk_us},\"elapsed_us\":{},\"armed_us\":{},\"verified_bytes\":{},\"body_reads\":{},\"blob_headers\":{},\"credited_headers\":{}}}",
                 deadline.started.elapsed().as_micros(),
                 ceiling
                     .armed

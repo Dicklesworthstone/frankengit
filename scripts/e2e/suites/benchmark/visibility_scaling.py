@@ -125,6 +125,46 @@ class Campaign:
         rows = self.client(repo, "rev-list", "--objects", start).splitlines()
         return digest(b"\n".join(sorted(rows))), len(rows)
 
+    def collect_timings(self, stage):
+        # One request at a time and no warmup. Each read consumes the new
+        # lines only. Always replay server diagnostics, even for old binaries.
+        for line in self.diagnostics:
+            sys.stderr.buffer.write(line)
+            if not line.startswith(b'{"type":"upload_visibility_'):
+                continue
+            entry = json.loads(line)
+            if entry["type"] == "upload_visibility_reads":
+                keys = ("elapsed_us", "body_reads", "blob_headers")
+                # Earlier instrumented servers lack both split read times.
+                if "walk_us" in entry or "load_us" in entry:
+                    keys += ("load_us", "walk_us")
+                states = ("complete", "refused", "session_deadline", "database_deadline")
+            elif entry["type"] == "upload_visibility_write":
+                keys = ("index_us", "encode_us", "encoded_bytes", "file_sync_us", "total_us")
+                states = ("replaced", "stopped", "failed")
+            else:
+                continue
+            require(entry["state"] in states, "unexpected visibility event")
+            fields = {key: entry[key] for key in keys}
+            require(all(type(v) is int and v >= 0 for v in fields.values()), "invalid timing")
+            if "walk_us" in fields:
+                require(fields["load_us"] + fields["walk_us"] <= fields["elapsed_us"],
+                        "graph phases exceed elapsed time")
+            if "index_us" in fields:
+                require(fields["index_us"] + fields["encode_us"] + fields["file_sync_us"]
+                        <= fields["total_us"], "write phases exceed total time")
+            self.record(entry["type"], stage=stage, state=entry["state"], **fields)
+
+    @contextmanager
+    def server_log(self, path):
+        # Separate descriptors keep the reader from changing the child's
+        # offset. A full pipe must never stall a timed operation.
+        with path.open("xb") as sink, path.open("rb") as self.diagnostics:
+            try:
+                yield sink
+            finally:
+                self.collect_timings("drain")
+
     @contextmanager
     def server(self, storage, persist, phase):
         stop = storage.parent / (phase + ".stop")
@@ -135,7 +175,9 @@ class Campaign:
             flags.append("--no-persistent-upload-visibility")
         command = [self.fg, "serve", storage, TENANT, REPO, "127.0.0.1:0", *flags]
         start = time.monotonic_ns()
-        with subprocess.Popen(command, cwd=self.work, env=self.env, stdout=subprocess.PIPE) as proc:
+        env = {**self.env, "FGIT_TRACE_UPLOAD_VISIBILITY": "1"}
+        with self.server_log(storage.parent / (phase + ".stderr")) as log, \
+                subprocess.Popen(command, cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=log) as proc:
             try:
                 with selectors.DefaultSelector() as selector:
                     selector.register(proc.stdout, selectors.EVENT_READ)
@@ -199,7 +241,7 @@ class Campaign:
         checkpoint = self.info["profile"] == "checkpoint"
 
         def expect_file(label, previous, replace):
-            if not persist or not checkpoint:
+            if not persist:
                 return
             actual = projection(storage)
             require(actual.get("bytes", 0) > 0, "missing checkpoint")
@@ -214,8 +256,11 @@ class Campaign:
             self.step = label
             before = projection(storage)
             start = time.monotonic_ns()
-            result = self.client(repo, *args, trace=trace)
-            elapsed = time.monotonic_ns() - start
+            try:
+                result = self.client(repo, *args, trace=trace)
+            finally:
+                elapsed = time.monotonic_ns() - start
+                self.collect_timings(label)
             after = projection(storage)
             self.record("request", stage=label, elapsed_ns=elapsed,
                         projection_bytes=after.get("bytes", 0), file_replaced=after != before,
@@ -280,17 +325,23 @@ class Campaign:
             measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
             refs("after-push", target, tip)
             fetch("incremental-fetch", target, mirror, tip)
-            expect_file("after-push", initial, False)
+            # For the fixed corpus the two larger full rungs and the
+            # checkpoint rung qualify for either advance. Small histories
+            # still replace immediately. Check both sides on disk.
+            base_edges = self.info["base_tree_edges"] + 2 * self.info["depth"] - 1
+            reuse = base_edges >= 65_536
+            expect_file("after-push", initial, not reuse)
+            after_push = projection(storage)
         with self.server(storage, persist, "restart") as target:
             refs("restart", target, tip)
             fresh = folder / "fresh"
             self.init(fresh, fmt)
             fetch("fresh-fetch", target, fresh, tip)
+            expect_file("restart", initial if reuse else after_push, False)
             if checkpoint:
                 # 256 trees of width 257 and 511 commit edges give 66,303
                 # edges. Each new tree + commit adds 259. Fifteen commits
                 # fit the 4,143 edge allowance, sixteen exceed it by one.
-                expect_file("restart", initial, False)
                 previous = projection(storage)
                 for stage, expected, replace in [
                     ("prior", self.info["prior"], False),
@@ -328,10 +379,9 @@ class Campaign:
                         for case in ("enabled", "disabled", "repeat"):
                             self.series(root, source, base, tip, fmt, case, controls)
                     self.record("rung-complete", private_nodes_removed=True)
-            if profile == "checkpoint":
-                self.step = "checkpoint"
-                self.record("checkpoint-summary", mismatches=self.checkpoint_mismatches)
-                require(self.checkpoint_mismatches == 0, "checkpoint replacement policy differs")
+            self.step = "checkpoint"
+            self.record("checkpoint-summary", mismatches=self.checkpoint_mismatches)
+            require(self.checkpoint_mismatches == 0, "checkpoint replacement policy differs")
         except Exception as error:
             self.record("failed", stage=self.step, cause=type(error).__name__)
             raise

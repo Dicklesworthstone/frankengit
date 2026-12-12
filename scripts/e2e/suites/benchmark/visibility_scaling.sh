@@ -16,7 +16,7 @@ advance="${VISIBILITY_ADVANCE:-1}"
 [[ $advance == 1 || $advance == 8 ]] || fge_die 'expected VISIBILITY_ADVANCE=1 or 8'
 fge_context profile "$profile"
 fge_context advance "$advance"
-fge_context non_claim 'Loopback external timings and derived file sizes only. No attribution to individual encode or sync calls.'
+fge_context non_claim 'Loopback measurements. Internal durations are available only when emitted by the supplied server. Missing events do not establish zero cost.'
 fge_phase setup
 : "${FG_BIN:?prebuilt fg required}" "${FG_SOURCE:?supply source SHA}"
 [[ $FG_SOURCE =~ ^[0-9a-f]{40}$ ]] || fge_die 'provide a full source revision for the supplied binary'

@@ -19,6 +19,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_pack::basename_path_hash;
@@ -221,9 +222,12 @@ pub(super) fn store_persisted_projection(
     can_commit: impl Fn() -> bool,
 ) -> Result<bool, String> {
     let live = || can_commit() && peer_alive();
-    let Some(encoded) = encode_projection(scope, projection, &live)? else {
+    let started = Instant::now();
+    let mut indexed = started;
+    let Some(encoded) = encode_projection(scope, projection, &live, &mut indexed)? else {
         return Ok(false);
     };
+    let encoded_at = Instant::now();
     if !live() {
         return Ok(false);
     }
@@ -247,6 +251,7 @@ pub(super) fn store_persisted_projection(
         .create_new(true)
         .open(&tmp_path)
         .map_err(|err| format!("create temp file: {err}"))?;
+    let mut sync_us = 0;
     let write_result = (|| -> Result<bool, String> {
         for chunk in encoded.chunks(PERSISTENCE_CHUNK_BYTES) {
             if !live() {
@@ -258,8 +263,10 @@ pub(super) fn store_persisted_projection(
         if !live() {
             return Ok(false);
         }
-        file.sync_all()
-            .map_err(|err| format!("sync temp file: {err}"))?;
+        let sync_started = Instant::now();
+        let synced = file.sync_all();
+        sync_us = sync_started.elapsed().as_micros();
+        synced.map_err(|err| format!("sync temp file: {err}"))?;
         drop(file);
         if !peer_alive() {
             return Ok(false);
@@ -277,6 +284,23 @@ pub(super) fn store_persisted_projection(
     })();
     if !matches!(write_result, Ok(true)) {
         fs::remove_file(&tmp_path).map_err(|err| format!("clean up stopped projection: {err}"))?;
+    }
+    // Report only after dropping the publication lock. A stopped writer
+    // may have encoded everything without replacing the checkpoint.
+    if super::trace_visibility() {
+        let state = match &write_result {
+            Ok(true) => "replaced",
+            Ok(false) => "stopped",
+            Err(_) => "failed",
+        };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{{\"type\":\"upload_visibility_write\",\"state\":\"{state}\",\"index_us\":{},\"encode_us\":{},\"encoded_bytes\":{},\"file_sync_us\":{sync_us},\"total_us\":{}}}",
+            indexed.duration_since(started).as_micros(),
+            encoded_at.duration_since(indexed).as_micros(),
+            encoded.len(),
+            started.elapsed().as_micros(),
+        );
     }
     write_result
 }
@@ -352,6 +376,7 @@ fn encode_projection(
     scope: PersistenceScope,
     projection: &VisibleProjection,
     current: &impl Fn() -> bool,
+    indexed: &mut Instant,
 ) -> Result<Option<Vec<u8>>, String> {
     if !current() {
         return Ok(None);
@@ -440,6 +465,7 @@ fn encode_projection(
         }
     }
 
+    *indexed = Instant::now();
     let estimated_bytes = 4096_usize
         .saturating_add(object_count.saturating_mul(36))
         .saturating_add(projection.totals.total_edges.saturating_mul(5))

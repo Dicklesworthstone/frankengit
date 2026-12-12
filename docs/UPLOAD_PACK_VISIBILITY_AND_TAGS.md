@@ -49,6 +49,9 @@ For cold discovery diagnostics, set `FGIT_TRACE_UPLOAD_VISIBILITY=1` on
 the server. The walk owner writes an `upload_visibility_reads` JSON line to
 standard error at the end of graph and tag derivation, including refusals.
 `elapsed_us` and `armed_us` are measured from the same session start.
+`load_us` measures the file probe and verification. `walk_us` measures
+graph construction, including a delta attempt and any fallback. An exact
+disk hit has zero walk time. A memory hit does not own another proof.
 `body_reads` and `blob_headers` count completed reads during this proof,
 including retries. `verified_bytes` and `credited_headers` are the session
 counters used to compute the allowance. The event contains no identities
@@ -132,9 +135,20 @@ on again. Its 66,303-edge history admits another 4,143 edges. The sixteenth
 commit brings the cumulative change to 4,144 edges. The check requires
 replacement there and after a rewind, while still comparing the advertised
 tip, negotiated wants, fetched objects and names with stock Git. The full
-profile measures larger inputs separately. The cold reader still decodes
+profile checks immediate replacement on its small history and reuse on
+the larger histories, including the 10,242,500-tree-edge case. The cold reader still decodes
 the base and the incremental walk still checks retained membership and
 copies object maps. Neither operation has constant total cost.
+
+The benchmark requests the same diagnostics as the clone ladder. A writer
+that reaches temporary-file staging reports `upload_visibility_write` after
+releasing the commit lock. `index_us` covers dense IDs and name interning,
+`encode_us` covers encoding through the checksum, and `file_sync_us` covers
+the temporary file's sync call alone. `total_us` includes all of those
+intervals and the remaining publication work. `encoded_bytes` measures the
+prepared buffer, even on a stopped write. Earlier exits can produce no
+event. The benchmark also compares file metadata independently and keeps
+end-to-end request durations separate from these component timings.
 
 ## Partial-clone extension
 
