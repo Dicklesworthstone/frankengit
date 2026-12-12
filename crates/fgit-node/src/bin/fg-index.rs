@@ -6,7 +6,7 @@ use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{LexicalChannel, LexicalQuery, LexicalTokenProfile};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::command_budget::{
-    OperatorDeadline, index_node_config, split_index_blob_limit,
+    OperatorDeadline, index_node_config, lexical_writer_diagnostic, split_index_blob_limit,
 };
 use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
@@ -187,6 +187,13 @@ fn activation_fields(activation: &GenerationActivation) -> String {
         activation.authority_generation.get()
     )
 }
+fn operation_diagnostic(action: &Action, error: &NodeWorkspaceRefusal) -> String {
+    match action {
+        Action::Build(_) | Action::Refresh(_) => lexical_writer_diagnostic(error),
+        Action::Query(_) | Action::Recover(_) => error.to_string(),
+    }
+}
+
 fn execute(
     node: &OneNode,
     command: &Command,
@@ -437,7 +444,10 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             false
         }
         Err(e) => {
-            eprintln!("Operation failed: {e}");
+            eprintln!(
+                "Operation failed: {}",
+                operation_diagnostic(&command.action, &e)
+            );
             false
         }
     };
@@ -470,6 +480,31 @@ mod tests {
         out.extend(action.iter().map(|s| OsString::from(*s)));
         out
     }
+    #[test]
+    fn whole_build_and_refresh_explain_scope_but_queries_keep_the_original_cause() {
+        use fgit_forge::source_search::SearchError;
+        let cause =
+            NodeWorkspaceRefusal::SourceSearch(Box::new(SearchError::Budget("index files")));
+        let token = format!("alg:2:{}", "a".repeat(64));
+        for op in [["build", "genesis"], ["refresh", token.as_str()]] {
+            let action = parse(&args(&op)).unwrap().action;
+            let text = operation_diagnostic(&action, &cause);
+            assert!(text.starts_with(&cause.to_string()));
+            assert!(text.contains("20000 regular files") && text.contains("fg index scope build"));
+            assert!(!text.contains("--pack-max-blob-mib"));
+        }
+        let query = parse(&args(&["query", "content", "needle"])).unwrap();
+        assert_eq!(
+            operation_diagnostic(&query.action, &cause),
+            cause.to_string()
+        );
+        let cancelled = NodeWorkspaceRefusal::SourceSearch(Box::new(SearchError::Cancelled));
+        assert_eq!(
+            operation_diagnostic(&Action::Build(None), &cancelled),
+            cancelled.to_string()
+        );
+    }
+
     #[test]
     fn storage_profile_is_a_writer_option_independent_of_word_profile() {
         let key = "--pack-max-blob-mib";

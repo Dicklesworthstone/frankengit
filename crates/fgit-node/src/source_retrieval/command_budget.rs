@@ -5,11 +5,62 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use fgit_forge::source_search::{SearchError, SearchLimits};
+use fgit_forge::source_symbols::index as symbols;
+use fgit_graph::GenerationAuthorityError;
 use fgit_runtime::{BudgetClass, boot::NodeRuntime};
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 use fsqlite_types::cx::Cx;
 
-use crate::{GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, OneNode};
+use crate::{
+    GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode,
+};
+
+// Whole-tree writers share the default search limits. An explicit scope has
+// its own head and possibly stricter limits, so this advice is only for the
+// whole-tree build, refresh and maintenance entrypoints.
+fn snapshot_limit(cause: impl std::fmt::Display, limit: usize, unit: &str) -> String {
+    format!(
+        "{cause}. Whole-snapshot limit of {limit} {unit} exceeded. A larger blob allowance will not help. \
+         For selected paths use fg index scope build (lexical only, separate index)."
+    )
+}
+
+/// Explain aggregate lexical limits without converting a per-file failure
+/// or an uncertain publication into a suggestion to retry.
+pub fn lexical_writer_diagnostic(error: &NodeWorkspaceRefusal) -> String {
+    let NodeWorkspaceRefusal::SourceSearch(cause) = error else {
+        return error.to_string();
+    };
+    match cause.as_ref() {
+        SearchError::Budget("index files") => {
+            snapshot_limit(error, SearchLimits::default().max_files, "regular files")
+        }
+        SearchError::Budget("index source bytes") => snapshot_limit(
+            error,
+            SearchLimits::default().max_total_bytes,
+            "source bytes",
+        ),
+        _ => error.to_string(),
+    }
+}
+
+/// The symbol scanner charges all regular files, including non-Rust files.
+pub fn symbol_writer_diagnostic(
+    error: &symbols::AccessError<NodeWorkspaceRefusal, GenerationAuthorityError>,
+) -> String {
+    match error {
+        symbols::AccessError::Index(symbols::Error::Source(SearchError::Budget("files"))) => {
+            snapshot_limit(error, SearchLimits::default().max_files, "regular files")
+        }
+        symbols::AccessError::Index(symbols::Error::Limit("source bytes")) => snapshot_limit(
+            error,
+            SearchLimits::default().max_total_bytes,
+            "source bytes",
+        ),
+        _ => error.to_string(),
+    }
+}
 
 /// Parse a canonical MiB allowance. No blob larger than the entire v1
 /// source corpus can be admitted, even for a verified omission.

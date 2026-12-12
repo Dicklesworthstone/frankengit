@@ -48,19 +48,20 @@ For example, to search `src` and `tests` independently, select the same
 authority head and commit for both builds. The following Bash example
 uses a SHA-1 node and requires `jq`. It stops if the first branch page
 does not contain main. Use the branch listing's continuation for a larger
-inventory and keep the head fixed across pages.
+inventory and keep the head fixed across pages. Use `env fg` to select
+the executable on PATH because Bash also has an `fg` job-control builtin.
 
 ```bash
 set -euo pipefail
 node=("$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX")
-page=$(fg branch list "${node[@]}" --trusted-local --object-format sha1 --limit 100)
+page=$(env fg branch list "${node[@]}" --trusted-local --object-format sha1 --limit 100)
 head=$(jq -er '.snapshot_token' <<<"$page")
 tip=$(jq -er '.branches[] | select(.reference_hex == "726566732f68656164732f6d61696e") | .tip' <<<"$page")
 base=("${node[@]}" sha1 refs/heads/main --trusted-local --expected-head "$head" --expected-commit "$tip")
 for scope in src tests; do
-  fg index scope build "${base[@]}" --prefix "$scope" \
+  env fg index scope build "${base[@]}" --prefix "$scope" \
     --candidate-file "$CANDIDATE_DIR/$scope-first.json"
-  fg index scope search "${base[@]}" --prefix "$scope" --term runtimebuilder --limit 100
+  env fg index scope search "${base[@]}" --prefix "$scope" --term runtimebuilder --limit 100
 done
 ```
 
@@ -69,6 +70,59 @@ prints the first page per scope. It leaves whole-tree lexical and symbol heads
 unchanged. A second build needs the corresponding predecessor and a fresh
 record. To reuse postings, use `fg index scope refresh` with the same scope,
 `--predecessor-token` and a new `--candidate-file`.
+
+### Include the other root entries and read every page
+
+Use the same `node`, `head`, `tip` and `base` as above. This alternative
+builds one union for `src` and `tests` together and a second for the remaining
+root entries, including dotfiles. Use fresh candidate paths and previously
+unpublished scopes. Both groups must fit their own budgets. The example
+requires a single complete root page with both directories and at least one
+other entry. For larger roots, finish paging the pinned tree before grouping
+entries. Keep names in hex throughout.
+
+```bash
+root=$(env fg --timeout-secs 300 tree "${node[@]}" --trusted-local --object-format sha1 \
+  --ref refs/heads/main --expected-head "$head" --expected-commit "$tip" --limit 100)
+jq -e '(.has_more == false) and (.next_after_hex == null) and
+  (.entries | length > 2) and
+  (any(.entries[]; .name_hex == "737263" and .kind == "directory")) and
+  (any(.entries[]; .name_hex == "7465737473" and .kind == "directory"))' \
+  <<<"$root" >/dev/null
+names=$(jq -er '.entries[].name_hex' <<<"$root")
+code=()
+rest=()
+while IFS= read -r hex; do
+  case "$hex" in
+    737263|7465737473) code+=(--prefix-hex "$hex") ;;
+    *) rest+=(--prefix-hex "$hex") ;;
+  esac
+done <<<"$names"
+for group in code rest; do
+  if [[ $group == code ]]; then paths=("${code[@]}"); else paths=("${rest[@]}"); fi
+  built=$(env fg --timeout-secs 300 index scope build "${base[@]}" "${paths[@]}" \
+    --candidate-file "$CANDIDATE_DIR/$group-union.json" --pack-max-blob-mib 64)
+  token=$(jq -er '.index_token' <<<"$built")
+  number=$(jq -er '.index_number' <<<"$built")
+  cursor=()
+  while true; do
+    result=$(env fg --timeout-secs 300 index scope search "${base[@]}" "${paths[@]}" \
+      --term runtimebuilder --limit 100 --index-token "$token" --index-number "$number" \
+      "${cursor[@]}")
+    jq -c '{scope_sha256, hits, omissions, complete_within_scope, next_after}' <<<"$result"
+    after=$(jq -r '.next_after // empty' <<<"$result")
+    [[ -n $after ]] || break
+    cursor=(--after "$after")
+  done
+done
+```
+
+An empty cursor ends pagination for that group. Check the omissions on
+each scope before interpreting missing matches. Even if every root name
+was selected, a verified oversized file can still contain the term.
+These two publications are independent. If one fails, retain the other
+receipt and recover the failed candidate before retrying. Enumerate the
+root again at a new source selection so newly added entries are visible.
 
 ### When one selected blob exceeds the local storage allowance
 

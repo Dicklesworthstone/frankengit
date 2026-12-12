@@ -6,8 +6,12 @@ use super::{
 };
 #[cfg(test)]
 use super::{OsString, State, generation, parse};
+#[cfg(test)]
 use fgit_forge::source_search::{SearchError, SearchLimits};
 use fgit_forge::source_symbols::index as symbols;
+use fgit_node::source_retrieval::command_budget::{
+    lexical_writer_diagnostic, symbol_writer_diagnostic,
+};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
 
 type SymbolFailure = symbols::AccessError<NodeWorkspaceRefusal, GenerationAuthorityError>;
@@ -29,15 +33,6 @@ pub enum AttemptFailure {
         definite_race: bool,
     },
 }
-// Both maintenance profiles reconcile with SearchLimits::default(). Explain
-// the exhausted budget without changing the refusal or starting a scoped job.
-fn snapshot_limit(cause: impl std::fmt::Display, limit: usize, unit: &str) -> AttemptFailure {
-    AttemptFailure::Refused(format!(
-        "{cause}. Whole-snapshot limit of {limit} {unit} exceeded. A larger blob allowance will not help. \
-         For selected paths use fg index scope build (lexical only, separate index)."
-    ))
-}
-
 impl From<NodeWorkspaceRefusal> for AttemptFailure {
     fn from(error: NodeWorkspaceRefusal) -> Self {
         match error {
@@ -48,18 +43,7 @@ impl From<NodeWorkspaceRefusal> for AttemptFailure {
                     error: error.to_string(),
                 }
             }
-            NodeWorkspaceRefusal::SourceSearch(ref cause) => match cause.as_ref() {
-                SearchError::Budget("index files") => {
-                    snapshot_limit(&error, SearchLimits::default().max_files, "regular files")
-                }
-                SearchError::Budget("index source bytes") => snapshot_limit(
-                    &error,
-                    SearchLimits::default().max_total_bytes,
-                    "source bytes",
-                ),
-                _ => Self::Refused(error.to_string()),
-            },
-            error => Self::Refused(error.to_string()),
+            error => Self::Refused(lexical_writer_diagnostic(&error)),
         }
     }
 }
@@ -91,15 +75,7 @@ impl From<SymbolFailure> for AttemptFailure {
                     error: cause.to_string(),
                 }
             }
-            SymbolFailure::Index(symbols::Error::Source(SearchError::Budget("files"))) => {
-                snapshot_limit(error, SearchLimits::default().max_files, "regular files")
-            }
-            SymbolFailure::Index(symbols::Error::Limit("source bytes")) => snapshot_limit(
-                error,
-                SearchLimits::default().max_total_bytes,
-                "source bytes",
-            ),
-            error => Self::Refused(error.to_string()),
+            error => Self::Refused(symbol_writer_diagnostic(&error)),
         }
     }
 }

@@ -109,6 +109,12 @@ within those independent limits still refuses the whole operation. Omission
 handling does not increase those inventory/storage bounds, and no metadata
 list is silently truncated.
 
+The standalone symbol build and refresh commands report the aggregate limit
+when the file count or source bytes run out. Every regular file counts toward
+the file limit, including files outside the Rust corpus. The suggested
+[scoped search](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
+finds lexical matches only. It leaves the persistent declaration index unchanged.
+
 Paths in the omission list use strict raw-byte order, have valid `.rs` paths and
 nonzero native IDs in the source format, and cannot duplicate or overlap a
 successful document. Count, source-byte, path, reason, offset, limit and codec

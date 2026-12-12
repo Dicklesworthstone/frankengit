@@ -38,16 +38,18 @@ intake; metadata retains its separate 8 MiB ceiling.
 
 For standalone `fg index` build and refresh, append `--pack-max-blob-mib N`
 after any token profile to select the [stored-blob allowance](SCOPED_INDEX_COMMAND.md#when-one-selected-blob-exceeds-the-local-storage-allowance).
-The server's settings do not persist into a separate command. For aggregate
-limits, [select explicit paths](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
-if partial lexical coverage is useful.
+The server's settings do not persist into a separate command. When build or
+refresh exhausts the regular file count or total source bytes, the command
+reports the whole-snapshot limit alongside the cause. Increasing the blob
+allowance cannot help. You can [select explicit paths](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
+and search each published scope separately.
 
 When planning a long refresh, set the [foreground index deadline](OPERATOR_INDEX_DEADLINES.md)
 explicitly. Without an override these commands keep their runtime class's
 finite budget. Put the time option before `index` and the storage option last.
 
 ```sh
-fg --timeout-secs 300 index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
+env fg --timeout-secs 300 index "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" \
   sha256 refs/heads/main refresh "$INDEX_TOKEN" --pack-max-blob-mib 64
 ```
 

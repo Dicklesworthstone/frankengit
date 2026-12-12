@@ -7,7 +7,7 @@ use fgit_forge::source_symbols::index::{AccessError, MAX_INDEX_BYTES};
 use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};
 use fgit_graph::{GenerationAuthorityError, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::command_budget::{
-    OperatorDeadline, index_node_config, split_index_blob_limit,
+    OperatorDeadline, index_node_config, split_index_blob_limit, symbol_writer_diagnostic,
 };
 use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
@@ -144,6 +144,13 @@ fn parse(args: &[OsString]) -> Result<Options, String> {
         action,
     })
 }
+fn operation_diagnostic(action: &Action, error: &Failure) -> String {
+    match action {
+        Action::Build(_) | Action::Refresh(_) => symbol_writer_diagnostic(error),
+        Action::Query(_) | Action::Recover(_) => error.to_string(),
+    }
+}
+
 fn execute(
     node: &OneNode,
     options: &Options,
@@ -349,7 +356,10 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
             false
         }
         Err(e) => {
-            eprintln!("Symbol index operation failed: {e}");
+            eprintln!(
+                "Symbol index operation failed: {}",
+                operation_diagnostic(&options.action, &e)
+            );
             false
         }
     };
@@ -380,6 +390,31 @@ mod tests {
         out.extend(tail.iter().map(|s| OsString::from(*s)));
         out
     }
+    #[test]
+    fn whole_symbol_writers_identify_the_limit_without_promising_scoped_symbols() {
+        use fgit_forge::source_search::SearchError;
+        use fgit_forge::source_symbols::index::Error;
+        let cause = AccessError::Index(Error::Source(SearchError::Budget("files")));
+        let token = format!("alg:2:{}", "a".repeat(64));
+        for op in [["build", "genesis"], ["refresh", token.as_str()]] {
+            let action = parse(&args(&op)).unwrap().action;
+            let text = operation_diagnostic(&action, &cause);
+            assert!(text.starts_with(&cause.to_string()));
+            assert!(text.contains("20000 regular files") && text.contains("lexical only"));
+            assert!(!text.contains("--pack-max-blob-mib"));
+        }
+        let query = parse(&args(&["query", "exact", "Foo"])).unwrap();
+        assert_eq!(
+            operation_diagnostic(&query.action, &cause),
+            cause.to_string()
+        );
+        let unrelated = AccessError::Index(Error::Limit("index bytes"));
+        assert_eq!(
+            operation_diagnostic(&Action::Build(None), &unrelated),
+            unrelated.to_string()
+        );
+    }
+
     #[test]
     fn only_symbol_writers_can_request_streamed_blob_storage() {
         let key = "--pack-max-blob-mib";
