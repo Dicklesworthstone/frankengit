@@ -394,20 +394,32 @@ run_offloaded_cargo_mode() {
 
   fge_phase action
   # 1. Offloaded real-binary CLI test executing the compiled `fg` binary end-to-end.
-  fge_run_timeout 1800 cli-raptorq-hardening \
-    cargo test --locked -p fgit-cli --test raptorq_hardening_cli -- --nocapture || true
-  cli_exit="${FGE_LAST_EXIT}"
-  cli_out="$(capture_combined "${FGE_LAST_STDOUT}" "${FGE_LAST_STDERR}")"
+  fge_capture 'cli-raptorq-hardening' \
+    cargo test --locked -p fgit-cli --test raptorq_hardening_cli -- --nocapture \
+    || cli_exit=$?
+  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
+    fge_artifact "${FGE_LAST_STDOUT_FILE}" cli-raptorq-hardening-stdout
+  fi
+  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
+    fge_artifact "${FGE_LAST_STDERR_FILE}" cli-raptorq-hardening-stderr
+  fi
+  cli_out="$(capture_combined "${FGE_LAST_STDOUT_FILE:-}" "${FGE_LAST_STDERR_FILE:-}")"
   fge_assert_exit 'FG-2ZAV1-E2E-010' 0 "${cli_exit}" \
     'fgit-cli real-binary raptorq_hardening_cli passed across SHA-1 and SHA-256'
   fge_assert_contains 'FG-2ZAV1-E2E-011' "${cli_out}" 'test result: ok. 1 passed; 0 failed' \
     'raptorq_hardening_cli executed 1 real-binary campaign test with zero failures'
 
   # 2. Offloaded node hardening suite (forgery, lifecycle, cross-domain, <1.5x mixed corpus, 4097 pagination).
-  fge_run_timeout 1800 node-raptorq-hardening \
-    cargo test --locked -p fgit-node --test storage_maintenance raptorq_ -- --nocapture || true
-  node_exit="${FGE_LAST_EXIT}"
-  node_out="$(capture_combined "${FGE_LAST_STDOUT}" "${FGE_LAST_STDERR}")"
+  fge_capture 'node-raptorq-hardening' \
+    cargo test --locked -p fgit-node --test storage_maintenance raptorq_ -- --nocapture \
+    || node_exit=$?
+  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
+    fge_artifact "${FGE_LAST_STDOUT_FILE}" node-raptorq-hardening-stdout
+  fi
+  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
+    fge_artifact "${FGE_LAST_STDERR_FILE}" node-raptorq-hardening-stderr
+  fi
+  node_out="$(capture_combined "${FGE_LAST_STDOUT_FILE:-}" "${FGE_LAST_STDERR_FILE:-}")"
   fge_assert_exit 'FG-2ZAV1-E2E-020' 0 "${node_exit}" \
     'fgit-node storage_maintenance raptorq_ hardening suite passed'
   fge_assert_contains 'FG-2ZAV1-E2E-021' "${node_out}" 'raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_repairs ... ok' \
@@ -422,7 +434,7 @@ run_offloaded_cargo_mode() {
     'mixed-corpus amplification measurement emitted'
 
   fge_phase assert
-  printf '%s\n' "${cli_out}" | sed -n "s/^${CLI_RECEIPT_PREFIX}//p" > "${receipt_path}"
+  printf '%s\n' "${cli_out}" | sed -n "s/.*${CLI_RECEIPT_PREFIX}//p" | tr -d '\r' > "${receipt_path}"
   fge_assert_file 'FG-2ZAV1-E2E-030' "${receipt_path}" 'structured CLI hardening NDJSON receipt extracted'
   fge_assert_ndjson 'FG-2ZAV1-E2E-031' "${receipt_path}" 'CLI hardening receipt is valid NDJSON'
   if [[ -f "${receipt_path}" ]]; then
