@@ -58,6 +58,7 @@ class Campaign:
                          fg_sha256=digest(self.fg.read_bytes()), git_sha256=digest(self.git.read_bytes()))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
         self.step = "client"
+        self.checkpoint_mismatches = 0
         require(self.run(self.git, "--version") == b"git version 2.54.0\n", "unexpected Git version")
 
     def record(self, event, **fields):
@@ -88,7 +89,11 @@ class Campaign:
         self.init(source, fmt)
         # One new marker per tree. The wide, shared content is constant.
         stream = bytearray(b"blob\nmark :1\ndata 1\nx\n")
-        for step in range(depth + self.info["advance"]):
+        # Some campaigns stop at the first advance. The checkpoint case also
+        # crosses a cumulative replay boundary after a cold restart.
+        checkpoint = self.info["profile"] == "checkpoint"
+        changes = 16 if checkpoint else self.info["advance"]
+        for step in range(depth + changes):
             marker = str(step)
             stream.extend((f"commit {REF}\ncommitter Test <fixture@example.invalid> {1700000000+step} +0000\n"
                            f"data 1\nm\nM 100644 inline marker\ndata {len(marker)}\n{marker}\n").encode())
@@ -99,8 +104,12 @@ class Campaign:
         stream.extend(b"done\n")
         self.info.update(input_sha256=digest(stream))
         self.client(source, "fast-import", "--quiet", "--done", data=bytes(stream))
-        tip = self.client(source, "rev-parse", REF).strip().decode()
-        base = self.client(source, "rev-parse", REF + "~" + str(self.info["advance"])).strip().decode()
+        last = self.client(source, "rev-parse", REF).strip().decode()
+        base = self.client(source, "rev-parse", f"{REF}~{changes}").strip().decode()
+        tip = last
+        if checkpoint:
+            self.info.update(rollover=last, prior=self.client(source, "rev-parse", REF + "^").strip().decode())
+            tip = self.client(source, "rev-parse", f"{REF}~{changes-self.info['advance']}").strip().decode()
         # Count real distinct trees, including every edge in each tree.
         trees = self.client(source, "log", "--format=%T", base).splitlines()
         require(len(set(trees)) == len(trees) == depth, "unexpected source depth")
@@ -108,7 +117,7 @@ class Campaign:
                 "unexpected tree width")
         require(self.client(source, "diff", "--name-only", base, tip) == b"marker\n",
                 "advance must change exactly one file")
-        self.client(source, "update-ref", REF, base, tip)
+        self.client(source, "update-ref", REF, base, last)
         self.info.update(base=base, tip=tip, base_tree_edges=depth * (width + 1))
         return base, tip
 
@@ -187,6 +196,19 @@ class Campaign:
         self.prepare(storage, source, base, fmt, self.info["depth"])
         mirror = folder / "mirror"
         self.init(mirror, fmt)
+        checkpoint = self.info["profile"] == "checkpoint"
+
+        def expect_file(label, previous, replace):
+            if not persist or not checkpoint:
+                return
+            actual = projection(storage)
+            require(actual.get("bytes", 0) > 0, "missing checkpoint")
+            changed = previous != actual
+            self.record("checkpoint", stage=label, expected_replacement=replace, replaced=changed)
+            # Retain every discrepancy and finish the independent inventory
+            # and reversal controls before failing the campaign.
+            if changed != replace:
+                self.checkpoint_mismatches += 1
 
         def measured(label, repo, *args, trace=None):
             self.step = label
@@ -252,23 +274,46 @@ class Campaign:
 
         with self.server(storage, persist, "initial") as target:
             refs("cold", target, base)
+            initial = projection(storage)
             refs("hot", target, base)
             fetch("base-fetch", target, mirror, base)
             measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
             refs("after-push", target, tip)
             fetch("incremental-fetch", target, mirror, tip)
+            expect_file("after-push", initial, False)
         with self.server(storage, persist, "restart") as target:
             refs("restart", target, tip)
             fresh = folder / "fresh"
             self.init(fresh, fmt)
             fetch("fresh-fetch", target, fresh, tip)
+            if checkpoint:
+                # 256 trees of width 257 and 511 commit edges give 66,303
+                # edges. Each new tree + commit adds 259. Fifteen commits
+                # fit the 4,143 edge allowance, sixteen exceed it by one.
+                expect_file("restart", initial, False)
+                previous = projection(storage)
+                for stage, expected, replace in [
+                    ("prior", self.info["prior"], False),
+                    ("rollover", self.info["rollover"], True),
+                    ("rewind", base, True),
+                ]:
+                    measured(stage + "-push", source, "push", "--quiet",
+                             f"--force-with-lease={REF}:{tip}", target, f"{expected}:{REF}")
+                    refs(stage, target, expected)
+                    client = folder / stage
+                    self.init(client, fmt)
+                    fetch(stage + "-fetch", target, client, expected)
+                    expect_file(stage, previous, replace)
+                    tip, previous = expected, projection(storage)
 
     def campaign(self):
         profile = self.info["profile"]
-        require(profile in ("smoke", "full", "top"), "expected smoke, full or top")
+        require(profile in ("smoke", "full", "top", "checkpoint"), "expected smoke, full, top or checkpoint")
         rungs = [(8, 2), (32, 8)] if profile == "smoke" else [(4096, 8), (4096, 256), (4096, 2500)]
         if profile == "top":
             rungs = rungs[-1:]
+        if profile == "checkpoint":
+            rungs = [(256, 256)]
         self.record("begin", rungs=rungs)
         try:
             for width, depth in rungs:
@@ -283,6 +328,10 @@ class Campaign:
                         for case in ("enabled", "disabled", "repeat"):
                             self.series(root, source, base, tip, fmt, case, controls)
                     self.record("rung-complete", private_nodes_removed=True)
+            if profile == "checkpoint":
+                self.step = "checkpoint"
+                self.record("checkpoint-summary", mismatches=self.checkpoint_mismatches)
+                require(self.checkpoint_mismatches == 0, "checkpoint replacement policy differs")
         except Exception as error:
             self.record("failed", stage=self.step, cause=type(error).__name__)
             raise

@@ -57,6 +57,54 @@ adapter replacement, and independent deadlines. A component test builds a
 membership allocation; it is an ownership check, not a transport throughput or
 process-RSS measurement.
 
+### Bounded reuse of the on-disk checkpoint
+
+With persistence enabled, the listener can leave an earlier `.fguv1` file in
+place after a small advance. The live projection always names the requested
+head. On restart the node verifies the whole file, checks the current
+admitted closure and proves reachability from the current advertised roots
+before it can reuse any earlier facts. An older file counts as a seed.
+Only an exact match can count as a persisted hit.
+
+The node may skip a rewrite only after a successful incremental walk from
+a saved or fully decoded checkpoint with at least 65,536 charged edges.
+The allowance is cumulative from that checkpoint, including across process
+restarts. All four limits apply together.
+
+| Growth since the saved generation | Maximum |
+| --- | ---: |
+| Head generations | 64 |
+| Objects | 1,024 |
+| Charged edges | The smaller of 65,536 and one sixteenth of the base |
+| Charged body bytes | 4 MiB |
+
+A full walk, a missing file, a changed length or trailer, or exceeding
+any allowance takes the ordinary guarded save path. A matching length and
+trailer influence write scheduling only. The reader recomputes the checksum
+even if the file length and trailer stayed the same. Cancellation can stop
+reads and hashing between 1 MiB chunks and decoding during a wide tree.
+A cancelled or failed save leaves the exact in-memory result independent
+of the file. The existing `--no-persistent-upload-visibility` option disables
+both disk reads and writes.
+
+To check the boundary with a prebuilt candidate and the pinned Git client,
+set `FG_BIN` and `FG_SOURCE` to the executable and its full source revision.
+Run the following from the checkout.
+
+```sh
+VISIBILITY_PROFILE=checkpoint VISIBILITY_ADVANCE=8 \
+  scripts/e2e/suites/benchmark/visibility_scaling.sh
+```
+
+This profile compares both Git hash formats with persistence on, off and
+on again. Its 66,303-edge history admits another 4,143 edges. The sixteenth
+commit brings the cumulative change to 4,144 edges. The check requires
+replacement there and after a rewind, while still comparing the advertised
+tip, negotiated wants, fetched objects and names with stock Git. The full
+profile measures larger inputs separately. The cold reader still decodes
+the base and the incremental walk still checks retained membership and
+copies object maps. Neither operation has constant total cost.
+
 ## Partial-clone extension
 
 The current node adds filtered packs and capability-gated lazy retrieval as

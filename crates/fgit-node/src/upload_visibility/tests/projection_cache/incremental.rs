@@ -193,6 +193,224 @@ fn assert_bit_identical_to_fresh_oracle(
     oracle_node.shutdown().unwrap();
 }
 
+fn assert_interruptible_checkpoint_read(node: &OneNode, root: &Path, format: GitHashAlgorithm) {
+    let current = node
+        .service_config
+        .upload_visibility_cache
+        .entry
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    let key = current.key.as_ref().unwrap();
+    let probe = |stop: usize| {
+        let count = Cell::new(0);
+        let result = persistence::load_persisted_projection(
+            root,
+            persistence::PersistenceScope {
+                tenant_id: node.tenant_id(),
+                repository_id: node.repository_id(),
+                incarnation_id: node.repository_incarnation_id(),
+            },
+            &ProjectionKey {
+                binding: key.binding,
+                format,
+                limits: &key.limits,
+                maximum_object_bytes: key.maximum_object_bytes,
+                max_edges: key.max_edges,
+                roots: &key.roots,
+            },
+            &current.closure,
+            &|| {
+                count.set(count.get() + 1);
+                if count.get() == stop {
+                    return Err(PackWriteError::from(PackError::DeadlineExceeded).into());
+                }
+                Ok(())
+            },
+        );
+        (count.get(), result)
+    };
+    let (polls, loaded) = probe(usize::MAX);
+    assert!(matches!(
+        loaded,
+        Ok(persistence::PersistedLoad::ExactHit(_))
+    ));
+    // Both file chunks, checksum and decoded adjacency lists must
+    // observe a stop. It must propagate, never trigger a second walk.
+    assert!(polls >= 2 * (65_536 / 4096) + 5);
+    for stop in [1, 3, 5, polls / 2, polls] {
+        let (count, stopped) = probe(stop);
+        assert_eq!(count, stop);
+        assert!(matches!(stopped, Err(error) if error.ended_at_deadline()));
+    }
+}
+
+#[test]
+fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            public,
+            ancestor,
+            ..
+        } = super::super::fixture_with_configuration(format, b"old".to_vec(), |cfg| {
+            cfg.with_persistent_upload_visibility(true)
+        });
+        let path = persistence::persisted_projection_path(
+            &scratch.0,
+            node.repository_id(),
+            node.repository_incarnation_id,
+        );
+        // Distinct, bounded trees sharing a blob. The tiny pushes below must
+        // not serialize these 65,536 edges again on either side of restart.
+        let id = |kind, body: &[u8]| git_object_id(format, crypto_object_kind(kind), body);
+        let blob = b"shared".to_vec();
+        let shared = id(ObjectType::Blob, &blob);
+        let mut initial = vec![(ObjectType::Blob, blob)];
+        let mut root = Vec::new();
+        for group in 0..64 {
+            let mut tree = Vec::new();
+            for file in 0..1024 {
+                tree.extend_from_slice(format!("100644 entry-{group:02}-{file:04}\0").as_bytes());
+                tree.extend_from_slice(shared.as_bytes());
+            }
+            root.extend_from_slice(format!("40000 tree-{group:02}\0").as_bytes());
+            root.extend_from_slice(id(ObjectType::Tree, &tree).as_bytes());
+            initial.push((ObjectType::Tree, tree));
+        }
+        let root_id = id(ObjectType::Tree, &root);
+        let base_commit = commit_bytes(root_id, &[public]);
+        let base = id(ObjectType::Commit, &base_commit);
+        initial.push((ObjectType::Tree, root));
+        initial.push((ObjectType::Commit, base_commit));
+        let branch = b"refs/heads/public";
+        push_ref_with_objects(&node, public, base, branch, &initial, b"checkpoint-base");
+        let original = prepare(&node).unwrap();
+        assert!(original.closure.objects().contains(&shared));
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved.len() > 1024 * 1024);
+        assert_interruptible_checkpoint_read(&node, &scratch.0, format);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        assert_eq!(
+            node.upload_visibility_persistence_stats().persisted_writes,
+            1
+        );
+
+        let advance = |owner: &OneNode, before, key: &[u8]| {
+            let blob = id(ObjectType::Blob, key);
+            let tree = tree_bytes(&[(b"100644", b"marker", blob)]);
+            let body = commit_bytes(id(ObjectType::Tree, &tree), &[before]);
+            let after = id(ObjectType::Commit, &body);
+            push_ref_with_objects(
+                owner,
+                before,
+                after,
+                branch,
+                &[
+                    (ObjectType::Blob, key.to_vec()),
+                    (ObjectType::Tree, tree),
+                    (ObjectType::Commit, body),
+                ],
+                key,
+            );
+            after
+        };
+        let first = advance(&node, base, b"small-first");
+        let selected = prepare(&node).unwrap();
+        assert!(selected.closure.objects().contains(&first));
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &selected, "first delta");
+        let second = advance(&node, first, b"small-second");
+        let warm = prepare(&node).unwrap();
+        assert_eq!(
+            node.upload_visibility_persistence_stats()
+                .incremental_deltas,
+            2
+        );
+        assert_eq!(
+            node.upload_visibility_persistence_stats().persisted_writes,
+            1
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        node.shutdown().unwrap();
+
+        let mut restarted = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        restarted.bring_into_service_at_current_head().unwrap();
+        let hidden = Hidden::object(&scratch.0, ancestor);
+        let cold = prepare(&restarted).unwrap();
+        drop(hidden);
+        assert_same_projection(&warm, &cold);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &cold, "two deltas after restart");
+        assert_eq!(
+            restarted.upload_visibility_persistence_stats(),
+            VisibleProjectionPersistenceStats {
+                persisted_hits: 0,
+                persisted_seeds: 1,
+                incremental_deltas: 1,
+                persisted_writes: 0,
+                full_walks: 0,
+            }
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+
+        // A disappearing seed must not prevent a new checkpoint. With the
+        // old file absent, the next tiny push pays the full replacement.
+        std::fs::rename(&path, path.with_extension("absent")).unwrap();
+        let third = advance(&restarted, second, b"small-third");
+        let recovered = prepare(&restarted).unwrap();
+        assert!(recovered.closure.objects().contains(&third));
+        assert_eq!(
+            restarted
+                .upload_visibility_persistence_stats()
+                .persisted_writes,
+            1
+        );
+        assert_ne!(std::fs::read(&path).unwrap(), saved);
+        // A divergent commit removes the entire large tree from visibility.
+        let final_blob = b"replaced".to_vec();
+        let final_tree = tree_bytes(&[(b"100644", b"new", id(ObjectType::Blob, &final_blob))]);
+        let replacement = commit_bytes(id(ObjectType::Tree, &final_tree), &[public]);
+        let rewritten = id(ObjectType::Commit, &replacement);
+        push_ref_with_objects(
+            &restarted,
+            third,
+            rewritten,
+            branch,
+            &[
+                (ObjectType::Blob, final_blob),
+                (ObjectType::Tree, final_tree),
+                (ObjectType::Commit, replacement),
+            ],
+            b"rewrite-branch",
+        );
+        let pruned = prepare(&restarted).unwrap();
+        for old in [shared, root_id, base, first, second, third] {
+            assert!(!pruned.closure.objects().contains(&old));
+        }
+        assert_eq!(
+            restarted.upload_visibility_persistence_stats().full_walks,
+            1
+        );
+        assert_eq!(
+            restarted
+                .upload_visibility_persistence_stats()
+                .persisted_writes,
+            2
+        );
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &pruned, "reversal");
+        restarted.shutdown().unwrap();
+        let check = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        assert_same_projection(&pruned, &prepare(&check).unwrap());
+        assert_eq!(
+            check.upload_visibility_persistence_stats().persisted_hits,
+            1
+        );
+        check.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn differential_push_sequence_including_force_push_and_ref_deletions() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

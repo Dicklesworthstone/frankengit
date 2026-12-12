@@ -491,6 +491,9 @@ struct VisibleProjection {
     objects: Arc<BTreeMap<GitOid, partial_clone::FilterObject>>,
     facts: Arc<BTreeMap<GitOid, WalkFacts>>,
     totals: WalkTotals,
+    /// Write scheduling only. A concurrent delta that beats the first
+    /// completed save sees no checkpoint and conservatively writes its own.
+    checkpoint: std::sync::OnceLock<persistence::Checkpoint>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -545,6 +548,7 @@ impl VisibleProjection {
             objects: Arc::new(objects),
             facts: Arc::new(facts),
             totals,
+            checkpoint: std::sync::OnceLock::new(),
         }
     }
 
@@ -1035,6 +1039,7 @@ impl OneNode {
                 roots: &roots,
             });
 
+        let mut prior_checkpoint = None;
         let (projection, guard, computed_now, loaded_exact_from_disk) = if let Some(key) =
             key.as_ref()
         {
@@ -1102,6 +1107,14 @@ impl OneNode {
                             ) {
                                 Ok(Some(graph)) => {
                                     cache.record_incremental_delta();
+                                    // Only a proven monotone delta may inherit a disk
+                                    // checkpoint. A seeded full walk always replaces it.
+                                    if prev
+                                        .generation()
+                                        .is_some_and(|g| g < key.binding.generation())
+                                    {
+                                        prior_checkpoint = prev.checkpoint.get().copied();
+                                    }
                                     Ok(Arc::new(VisibleProjection::new(Some(key), graph)))
                                 }
                                 Ok(None) => {
@@ -1176,6 +1189,16 @@ impl OneNode {
             && published_by_this_caller
             && !loaded_exact_from_disk
             && cache.is_current_generation(materialized.basis().generation())
+            && !deadline.expired()
+            && !request.authority().is_cancel_requested()
+            && peer_alive()
+            && !prior_checkpoint.is_some_and(|base| {
+                base.retain_for_delta(
+                    &self.service_config.storage_root,
+                    persistence_scope,
+                    &projection,
+                )
+            })
             && matches!(
                 persistence::store_persisted_projection(
                     &self.service_config.storage_root,

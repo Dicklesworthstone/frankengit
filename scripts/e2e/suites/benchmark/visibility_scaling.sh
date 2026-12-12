@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # cr3p. Repeat with VISIBILITY_ADVANCE=8 to vary the delta at each fixed base.
 # Full uses >10M tree edges. Smoke is a harness and correctness check only.
+# VISIBILITY_PROFILE=checkpoint tests both sides of bounded checkpoint reuse
+# across restart, cumulative advances and a rewind on generated repositories.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 # shellcheck source=../../lib.sh

@@ -15,12 +15,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fgit_crypto::{DigestHasher, Sha256Hasher, sha256_digest};
+use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_pack::basename_path_hash;
 use fgit_types::{
     CodecVersion, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, GitOidSha1,
@@ -49,6 +49,98 @@ const CHECKPOINT_STRIDE: usize = 4096;
 const PERSISTENCE_CHUNK_BYTES: usize = 1024 * 1024;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Totals at the actual file, never a rolling allowance reset on every
+/// in-memory publication. Only the incremental walk proves monotonicity.
+#[derive(Clone, Copy, Debug)]
+struct ReplayCost {
+    generation: u64,
+    objects: usize,
+    edges: usize,
+    bytes: usize,
+}
+
+impl ReplayCost {
+    fn of(projection: &VisibleProjection) -> Option<Self> {
+        Some(Self {
+            generation: projection.generation()?.get(),
+            objects: projection.objects.len(),
+            edges: projection.totals.total_edges,
+            bytes: projection.totals.total_bytes,
+        })
+    }
+
+    fn covers(self, next: Self) -> bool {
+        // Keep exact restart for small histories. For larger ones limit
+        // cumulative replay to 1/16 of the base edges and independent hard
+        // caps on generations, edge visits, object opens and verified bytes.
+        self.edges >= 65_536
+            && matches!(next.generation.checked_sub(self.generation), Some(1..=64))
+            && matches!(next.objects.checked_sub(self.objects), Some(0..=1024))
+            && next
+                .edges
+                .checked_sub(self.edges)
+                .is_some_and(|n| n <= (self.edges / 16).min(65_536))
+            && next
+                .bytes
+                .checked_sub(self.bytes)
+                .is_some_and(|n| n <= 4 * 1024 * 1024)
+    }
+}
+
+/// A fixed-size hint carried by a verified disk load or successful rename.
+/// It never participates in cache selection, reachability or admission.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Checkpoint {
+    base: ReplayCost,
+    len: u64,
+    trailer: [u8; TRAILER_SHA256_BYTES],
+}
+
+impl Checkpoint {
+    fn record(projection: &VisibleProjection, encoded: &[u8]) {
+        let Some(base) = ReplayCost::of(projection) else {
+            return;
+        };
+        let Some(trailer) = encoded.last_chunk() else {
+            return;
+        };
+        let Ok(len) = u64::try_from(encoded.len()) else {
+            return;
+        };
+        let _ = projection.checkpoint.set(Self {
+            base,
+            len,
+            trailer: *trailer,
+        });
+    }
+
+    /// A changed or vanished file is a reason to save a fresh checkpoint.
+    /// Matching length and trailer only avoids a redundant write. On reopen
+    /// the regular reader must still verify the entire body and current basis.
+    pub(super) fn retain_for_delta(
+        self,
+        root: &Path,
+        scope: PersistenceScope,
+        next: &VisibleProjection,
+    ) -> bool {
+        if !ReplayCost::of(next).is_some_and(|cost| self.base.covers(cost)) {
+            return false;
+        }
+        let path = persisted_projection_path(root, scope.repository_id, scope.incarnation_id);
+        let Some(mut file) = open_regular_readonly(&path) else {
+            return false;
+        };
+        let mut trailer = [0; TRAILER_SHA256_BYTES];
+        file.metadata().is_ok_and(|m| m.len() == self.len)
+            && file
+                .seek(SeekFrom::Start(self.len - TRAILER_SHA256_BYTES as u64))
+                .is_ok()
+            && file.read_exact(&mut trailer).is_ok()
+            && trailer == self.trailer
+            && next.checkpoint.set(self).is_ok()
+    }
+}
 
 /// Identity scope binding one persisted upload-visibility projection file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,7 +193,7 @@ pub(super) fn load_persisted_projection(
 ) -> Result<PersistedLoad, NodePackMaterializationRefusal> {
     checkpoint()?;
     let path = persisted_projection_path(storage_root, scope.repository_id, scope.incarnation_id);
-    let Some(bytes) = read_bounded_regular_file(&path) else {
+    let Some(bytes) = read_bounded_regular_file(&path, checkpoint)? else {
         return Ok(PersistedLoad::Miss);
     };
     checkpoint()?;
@@ -177,6 +269,7 @@ pub(super) fn store_persisted_projection(
             return Ok(false);
         }
         fs::rename(&tmp_path, &path).map_err(|err| format!("rename persisted file: {err}"))?;
+        Checkpoint::record(projection, &encoded);
         if let Ok(dir_file) = File::open(dir) {
             let _ = dir_file.sync_all();
         }
@@ -517,7 +610,12 @@ fn decode_and_verify_projection(
     let split = bytes.len() - TRAILER_SHA256_BYTES;
     let payload = &bytes[..split];
     let trailer = &bytes[split..];
-    if sha256_digest(payload).as_slice() != trailer {
+    let mut digest = Sha256Hasher::new();
+    for chunk in payload.chunks(PERSISTENCE_CHUNK_BYTES) {
+        checkpoint()?;
+        digest.update(chunk);
+    }
+    if digest.finish().as_slice() != trailer {
         return Ok(PersistedLoad::Miss);
     }
     checkpoint()?;
@@ -877,6 +975,7 @@ fn decode_and_verify_projection(
         if next_decoded_edges > edge_budget {
             return Ok(PersistedLoad::Miss);
         }
+        let start = total_decoded_edges;
         total_decoded_edges = next_decoded_edges;
 
         let mut target_indices: Vec<usize> = Vec::new();
@@ -886,7 +985,10 @@ fn decode_and_verify_projection(
         {
             return Ok(PersistedLoad::Miss);
         }
-        for _ in 0..edge_count {
+        for offset in start..total_decoded_edges {
+            if offset.is_multiple_of(CHECKPOINT_STRIDE) {
+                checkpoint()?;
+            }
             let Some(target_idx_u32) = reader.read_varint_u32() else {
                 return Ok(PersistedLoad::Miss);
             };
@@ -930,7 +1032,10 @@ fn decode_and_verify_projection(
             {
                 return Ok(PersistedLoad::Miss);
             }
-            for &target_idx in &target_indices {
+            for (offset, &target_idx) in (start..total_decoded_edges).zip(&target_indices) {
+                if offset.is_multiple_of(CHECKPOINT_STRIDE) {
+                    checkpoint()?;
+                }
                 let Some(name_idx_u32) = reader.read_varint_u32() else {
                     return Ok(PersistedLoad::Miss);
                 };
@@ -973,7 +1078,10 @@ fn decode_and_verify_projection(
     if reader.remaining() != 0 {
         return Ok(PersistedLoad::Miss);
     }
-    for root in &stored_roots {
+    for (idx, root) in stored_roots.iter().enumerate() {
+        if idx.is_multiple_of(CHECKPOINT_STRIDE) {
+            checkpoint()?;
+        }
         if oids.binary_search(root).is_err() {
             return Ok(PersistedLoad::Miss);
         }
@@ -981,7 +1089,10 @@ fn decode_and_verify_projection(
     checkpoint()?;
 
     let mut path_hashes = BTreeMap::new();
-    for (oid, hint_opt) in oids.iter().copied().zip(path_hashes_vec) {
+    for (idx, (oid, hint_opt)) in oids.iter().copied().zip(path_hashes_vec).enumerate() {
+        if idx.is_multiple_of(CHECKPOINT_STRIDE) {
+            checkpoint()?;
+        }
         if let Some(hint) = hint_opt {
             path_hashes.insert(oid, hint);
         }
@@ -1009,6 +1120,7 @@ fn decode_and_verify_projection(
     let closure = PermittedObjectClosure::new(oids.into_iter().collect());
     let projection = Arc::new(VisibleProjection {
         key: Some(stored_key),
+        checkpoint: std::sync::OnceLock::new(),
         closure: Arc::new(closure),
         tag_targets,
         path_hashes: Arc::new(path_hashes),
@@ -1021,6 +1133,7 @@ fn decode_and_verify_projection(
         },
     });
 
+    Checkpoint::record(&projection, bytes);
     if exact_key_match && subset_ok {
         Ok(PersistedLoad::ExactHit(projection))
     } else {
@@ -1028,25 +1141,35 @@ fn decode_and_verify_projection(
     }
 }
 
-fn read_bounded_regular_file(path: &Path) -> Option<Vec<u8>> {
-    let file = open_regular_readonly(path)?;
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let len = usize::try_from(meta.len()).ok()?;
-    if len > MAX_PERSISTED_PROJECTION_BYTES {
-        return None;
-    }
+fn read_bounded_regular_file(
+    path: &Path,
+    checkpoint: &dyn Fn() -> Result<(), NodePackMaterializationRefusal>,
+) -> Result<Option<Vec<u8>>, NodePackMaterializationRefusal> {
+    let Some(mut file) = open_regular_readonly(path) else {
+        return Ok(None);
+    };
+    let Some(len) = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+    else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).ok()?;
-    let limit = u64::try_from(MAX_PERSISTED_PROJECTION_BYTES).ok()?;
-    let mut limited = file.take(limit.saturating_add(1));
-    limited.read_to_end(&mut bytes).ok()?;
-    if bytes.len() > MAX_PERSISTED_PROJECTION_BYTES {
-        return None;
+    if len > MAX_PERSISTED_PROJECTION_BYTES || bytes.try_reserve_exact(len).is_err() {
+        return Ok(None);
     }
-    Some(bytes)
+    // The writer replaces whole files by rename. A change of size on
+    // this open descriptor is a miss, never a reason to grow the buffer.
+    while bytes.len() < len {
+        checkpoint()?;
+        let start = bytes.len();
+        bytes.resize(len.min(start + PERSISTENCE_CHUNK_BYTES), 0);
+        if file.read_exact(&mut bytes[start..]).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(matches!(file.read(&mut [0]), Ok(0)).then_some(bytes))
 }
 
 fn open_regular_readonly(path: &Path) -> Option<File> {
@@ -1285,4 +1408,101 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_cost_is_cumulative_and_bounded_in_every_dimension() {
+        let base = ReplayCost {
+            generation: 77,
+            objects: 105,
+            edges: 1 << 20,
+            bytes: 32 << 20,
+        };
+        let last = ReplayCost {
+            generation: base.generation + 64,
+            objects: base.objects + 1024,
+            edges: base.edges + 65_536,
+            bytes: base.bytes + (4 << 20),
+        };
+        assert!(base.covers(last));
+        for outside in [
+            ReplayCost {
+                generation: last.generation + 1,
+                ..last
+            },
+            ReplayCost {
+                objects: last.objects + 1,
+                ..last
+            },
+            ReplayCost {
+                edges: last.edges + 1,
+                ..last
+            },
+            ReplayCost {
+                bytes: last.bytes + 1,
+                ..last
+            },
+            ReplayCost {
+                generation: base.generation,
+                ..last
+            },
+            ReplayCost {
+                generation: base.generation - 1,
+                ..last
+            },
+            ReplayCost {
+                objects: base.objects - 1,
+                ..last
+            },
+            ReplayCost {
+                edges: base.edges - 1,
+                ..last
+            },
+            ReplayCost {
+                bytes: base.bytes - 1,
+                ..last
+            },
+            ReplayCost {
+                bytes: usize::MAX,
+                ..last
+            },
+        ] {
+            assert!(!base.covers(outside), "{outside:?}");
+        }
+        let small = ReplayCost {
+            edges: 65_535,
+            ..base
+        };
+        assert!(!small.covers(ReplayCost {
+            generation: 78,
+            ..small
+        }));
+        let minimum = ReplayCost {
+            edges: 65_536,
+            ..base
+        };
+        assert!(minimum.covers(ReplayCost {
+            generation: 78,
+            edges: 65_536 + 4096,
+            ..minimum
+        }));
+        assert!(!minimum.covers(ReplayCost {
+            generation: 78,
+            edges: 65_536 + 4097,
+            ..minimum
+        }));
+        let large = ReplayCost {
+            edges: 1 << 24,
+            ..base
+        };
+        assert!(!large.covers(ReplayCost {
+            generation: 78,
+            edges: large.edges + 65_537,
+            ..large
+        }));
+    }
 }
