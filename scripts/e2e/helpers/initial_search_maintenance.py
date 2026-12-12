@@ -232,6 +232,25 @@ def writer_receipts(binary, scope, fmt, ref, private, predecessors):
         predecessor = ["--predecessor-token", published["index_token"]]
         yield "scope", action, published, run("index", "scope", "search", *union, "--term", "NextNeedle")
 
+    # Migrate the same partial scope. This ASCII word occurs under both
+    # tokenizers, so a default query must still refuse the Unicode generation.
+    profile = ["--token-profile", "unicode-word-postings-v1"]
+    for action in ("build", "refresh"):
+        published = run("index", "scope", action, *union, *predecessor,
+                        "--candidate-file", private / ("unicode-" + action),
+                        "--pack-max-blob-mib", "64", *(profile if action == "build" else []))
+        assert published["index_token"] != predecessor[1]
+        predecessor = ["--predecessor-token", published["index_token"]]
+        query = [binary, "index", "scope", "search", *union, "--term", "NextNeedle",
+                 "--index-token", published["index_token"], "--index-number", published["index_number"]]
+        refused = subprocess.run(query, stdout=subprocess.PIPE, timeout=60)
+        assert refused.returncode == 1 and not refused.stdout
+        page = run(*query[1:], *profile)
+        assert published["token_profile"] == page["token_profile"] == profile[1]
+        assert page["index_profile"] == "unicode-word-postings-omissions-v1"
+        assert page["page_complete"] and not page["complete_within_scope"]
+        yield "scope-unicode", action, published, page
+
 
 def oversized(binary, work, fmt, git):
     """frankengit-v3wo: exercise the actual receive and automatic maintenance path."""
@@ -341,7 +360,13 @@ def oversized(binary, work, fmt, git):
             assert published["source_commit"] == page["source_commit"] == second[0]
             assert published["index_token"] == page["index_token"]
             assert published.get("coverage_complete") is False, (kind, action, published)
-            assert published["schema_version"] == 2 and page["coverage_complete"] is False
+            assert page["coverage_complete"] is False
+            if kind == "scope-unicode":
+                assert published["schema_version"] == page["schema_version"] == 4
+                hit, = page["hits"]
+                assert hit["blob"] == second[1] and bytes.fromhex(hit["path_hex"]) == b"src/good.rs"
+            else:
+                assert published["schema_version"] == 2
             expected = [second[2], second[3]] if kind == "symbol-index" else [second[2]]
             assert [row["blob"] for row in page["omissions"]] == expected
             for key in ("omitted_files", "omitted_source_bytes"):

@@ -1,7 +1,9 @@
 //! Bounded lossless operator JSON; raw repository paths never become JSON text.
 use super::options::{Options, invalid};
 use fgit_graph::lexical::scoped::ScopedLexicalReport;
-use fgit_graph::lexical::{LexicalChannel, LexicalRefreshStats, LexicalSource, OMISSION_PROFILE};
+use fgit_graph::lexical::{
+    LexicalChannel, LexicalRefreshStats, LexicalSource, LexicalTokenProfile,
+};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::IndexCoverage;
 use fgit_types::{InternalObjectId, RepositoryIncarnationId};
@@ -152,6 +154,27 @@ pub fn candidate(
     }
     out.finish()
 }
+// Match the native indexed-search schemas. Candidate records and recovery
+// describe identity only and keep their existing version.
+fn start_lexical(
+    kind: &str,
+    options: &Options,
+    incarnation: RepositoryIncarnationId,
+    profile: LexicalTokenProfile,
+    partial: bool,
+) -> io::Result<Output> {
+    let version = match (profile, partial) {
+        (LexicalTokenProfile::AsciiWordV1, false) => 1,
+        (LexicalTokenProfile::AsciiWordV1, true) => 2,
+        (LexicalTokenProfile::UnicodeWordV1, false) => 3,
+        (LexicalTokenProfile::UnicodeWordV1, true) => 4,
+    };
+    let mut out = start_version(kind, options, incarnation, version)?;
+    if profile == LexicalTokenProfile::UnicodeWordV1 {
+        out.pair("token_profile", profile.as_str())?;
+    }
+    Ok(out)
+}
 pub fn published(
     options: &Options,
     incarnation: RepositoryIncarnationId,
@@ -159,6 +182,7 @@ pub fn published(
     activation: &GenerationActivation,
     stats: Option<&LexicalRefreshStats>,
     coverage: IndexCoverage,
+    profile: LexicalTokenProfile,
 ) -> io::Result<String> {
     let kind = if stats.is_some() {
         "scoped_index_refresh"
@@ -166,7 +190,7 @@ pub fn published(
         "scoped_index_build"
     };
     let partial = coverage.omitted_files != 0;
-    let mut out = start_version(kind, options, incarnation, if partial { 2 } else { 1 })?;
+    let mut out = start_lexical(kind, options, incarnation, profile, partial)?;
     out.source(source)?;
     out.activation("index", activation)?;
     out.flag("index_published", true)?;
@@ -218,11 +242,13 @@ pub fn searched(
     let omitted_bytes = report
         .validate_coverage()
         .map_err(|_| invalid("Invalid source coverage."))?;
-    let mut out = start_version(
+    let profile = report.query.token_profile();
+    let mut out = start_lexical(
         "scoped_index_search",
         options,
         incarnation,
-        if report.coverage_complete { 1 } else { 2 },
+        profile,
+        !report.coverage_complete,
     )?;
     out.flag("read_only", true)?;
     out.source(&report.source)?;
@@ -285,7 +311,7 @@ pub fn searched(
     }
     out.push("]")?;
     if !report.coverage_complete {
-        out.pair("index_profile", OMISSION_PROFILE)?;
+        out.pair("index_profile", profile.omission_profile())?;
         out.flag("page_complete", report.results.complete)?;
         out.flag("coverage_complete", false)?;
         out.number("omitted_files", report.omissions.len() as u64)?;

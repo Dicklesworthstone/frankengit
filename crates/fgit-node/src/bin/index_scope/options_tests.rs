@@ -15,6 +15,92 @@ fn args(op: &str, flags: &[&str]) -> Vec<OsString> {
     values
 }
 #[test]
+fn token_profile_is_explicit_for_build_and_search_and_inherited_on_refresh() {
+    let unicode = "unicode-word-postings-v1";
+    for (flags, expected) in [
+        (vec![], LexicalTokenProfile::AsciiWordV1),
+        (
+            vec!["--token-profile", "ascii-word-postings-v1"],
+            LexicalTokenProfile::AsciiWordV1,
+        ),
+        (
+            vec!["--token-profile", unicode],
+            LexicalTokenProfile::UnicodeWordV1,
+        ),
+    ] {
+        let mut build = args("build", &["--candidate-file", "private/new"]);
+        build.extend(flags.iter().map(OsString::from));
+        assert!(
+            matches!(parse(&build).unwrap().command, Command::Build { token_profile, .. } if token_profile == expected)
+        );
+        let mut search = args("search", &["--term", "Word"]);
+        search.extend(flags.iter().map(OsString::from));
+        assert!(
+            matches!(parse(&search).unwrap().command, Command::Search { query, .. } if query.token_profile() == expected)
+        );
+    }
+    // 128 input bytes expand to 192. Never parse normalized bytes again.
+    let raw = "İ".repeat(64);
+    let encoded = "c4b0".repeat(64);
+    let input = args(
+        "search",
+        &[
+            "--term",
+            &raw,
+            "--term-hex",
+            &encoded,
+            "--token-profile",
+            unicode,
+        ],
+    );
+    let Command::Search { query, .. } = parse(&input).unwrap().command else {
+        panic!("expected search");
+    };
+    assert_eq!(query.terms(), &["i\u{307}".repeat(64).into_bytes()]);
+    let token = format!("alg:2:{}", "a".repeat(64));
+    for bad in [
+        args(
+            "refresh",
+            &[
+                "--candidate-file",
+                "c",
+                "--predecessor-token",
+                &token,
+                "--token-profile",
+                unicode,
+            ],
+        ),
+        args(
+            "recover",
+            &["--candidate", &token, "--token-profile", unicode],
+        ),
+        args(
+            "build",
+            &["--candidate-file", "c", "--token-profile", "unicode"],
+        ),
+        args(
+            "search",
+            &[
+                "--term",
+                "a",
+                "--token-profile",
+                unicode,
+                "--token-profile",
+                unicode,
+            ],
+        ),
+        args("search", &["--term-hex", "ff", "--token-profile", unicode]),
+        args("search", &["--term", &raw]),
+        args(
+            "search",
+            &["--term", &"İ".repeat(65), "--token-profile", unicode],
+        ),
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn scope_input_is_copied_and_canonicalized_but_remains_separate_from_query_filters() {
     let mut input = args(
         "search",

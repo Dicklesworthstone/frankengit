@@ -9,6 +9,7 @@ use super::{
     admits_read, admits_staging_intake, index_error, live, search_error, workspace_request_live,
 };
 use crate::source_retrieval::IndexCoverage;
+use fgit_graph::lexical::LexicalTokenProfile;
 use fgit_graph::lexical::scoped::{LexicalScope, ScopedLexicalIndexStore};
 
 impl OneNode {
@@ -104,6 +105,45 @@ impl OneNode {
             GenerationActivation,
             LexicalRefreshStats,
             IndexCoverage,
+        ),
+        NodeWorkspaceRefusal,
+    > {
+        self.refresh_scoped_source_index_with_metadata_local_in(
+            request,
+            reference,
+            scope,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            read_limits,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, stats, coverage, _)| (source, activation, stats, coverage))
+    }
+
+    /// Report the inherited token profile alongside coverage from the same
+    /// prepared generation. Reading the head again after activation could
+    /// describe a concurrent rebuild under a different profile.
+    pub async fn refresh_scoped_source_index_with_metadata_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        scope: &LexicalScope,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            LexicalRefreshStats,
+            IndexCoverage,
+            LexicalTokenProfile,
         ),
         NodeWorkspaceRefusal,
     > {
@@ -281,6 +321,12 @@ impl OneNode {
                 candidate,
                 error: Box::new(error),
             })?;
-        Ok((source, activation, stats, coverage))
+        Ok((
+            source,
+            activation,
+            stats,
+            coverage,
+            prepared.token_profile(),
+        ))
     }
 }

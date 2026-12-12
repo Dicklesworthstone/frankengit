@@ -1,22 +1,22 @@
 # Explicit path-scoped lexical indexes
 
-A whole-repository index still requires every selected regular file to fit its
-existing limits. An oversized unrelated file can therefore block a whole-tree
-build. The scoped native API instead selects an explicit union of paths and
+A whole-repository index requires the complete inventory to fit its aggregate
+limits, including verified omissions. The scoped native API selects an explicit union of paths and
 subtrees BEFORE reading source blobs, then publishes a separately identified
 index of every regular file in that union. It does not silently skip a failing
 selected file, read an ignore file, or pretend the resulting corpus covers the
 whole repository.
 
-This is lexical content/path search under `ascii-word-postings-v1`, not Rust
-symbol indexing. File, source-byte, document, segment, posting, query-work and
-payload limits are unchanged. A scope containing an oversized file still
-refuses; large selected subtrees still need smaller explicit scopes. This is
-not automatic sharding, whole-repository coverage, or an index GC policy.
+Scoped lexical content and path search defaults to `ascii-word-postings-v1`
+and supports explicit [Unicode words](UNICODE_SOURCE_SEARCH.md). Verified
+per-file [omissions](PERSISTENT_LEXICAL_INDEX.md) count against the selected
+inventory. Storage failures and aggregate exhaustion still refuse publication.
+Large subtrees may need smaller explicit scopes. These indexes leave Rust
+declaration tables and whole-repository coverage unchanged.
 
 ## Native operator API
 
-The [`fg-index-scope` operator command](SCOPED_INDEX_COMMAND.md) exposes build,
+The [`fg-index-scope` operator command](SCOPED_INDEX_COMMAND.md) exposes build, refresh,
 search, exact continuation and original-candidate recovery over these methods.
 It requires write-ahead candidate recording for builds and emits explicit scope
 coverage; it does not change the existing whole-repository command paths.
@@ -57,7 +57,9 @@ Reads remain strict: even a metadata-only repository change can make the scoped
 index stale. There is no implicit build, refresh, revalidation, fallback or
 retry. The existing whole-tree HTTP, browser, CLI search and maintenance APIs
 keep their original index heads and cannot consume a scoped index by accident.
-An explicit scoped rebuild is currently required after source changes.
+After source changes, explicitly refresh or rebuild the scope against its
+exact predecessor. Refresh preserves the token profile. A profile migration
+requires a rebuild and retains the same scoped head and generation history.
 
 ## Coverage identity and compatibility
 

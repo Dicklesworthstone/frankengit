@@ -67,6 +67,12 @@ Incremental `refresh` inherits its predecessor's token profile. It does not
 silently switch an ASCII generation to Unicode or rewrite the original source
 provenance. An explicit rebuild performs a profile migration.
 
+For [explicit path unions](SCOPED_INDEX_COMMAND.md#search-unicode-words-in-a-large-repository),
+`fg index scope build` and `fg index scope search` take the same selector.
+Scoped refresh reports the profile of the activated generation, including
+when oversized files have been omitted. Scope tokens and candidate records
+belong to that path union alone.
+
 ## Query from the CLI
 
 ```bash

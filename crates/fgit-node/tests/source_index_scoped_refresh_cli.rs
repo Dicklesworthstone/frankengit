@@ -89,6 +89,154 @@ fn private(root: &Scratch) {
 }
 
 #[test]
+fn scoped_unicode_spans_paging_and_partial_refresh_remain_bound_to_their_generation() {
+    const PROFILE: &str = "unicode-word-postings-v1";
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        private(&root);
+        let config = root.config(format);
+        let text = "İSTANBUL needle";
+        let (node, tip) = fixture_with_text(&root, format, config.clone(), text.as_bytes());
+        let before = generation(&node);
+        node.shutdown().unwrap();
+        let invoke = |label: &str, op: &str, flags: &[&str]| {
+            let mut options = args(&["--prefix", "alpha.txt"]);
+            options.extend(args(flags));
+            cli(&root, label, op, format, &options)
+        };
+        let success = |label: &str, op: &str, flags: &[&str]| {
+            let (status, out, err) = invoke(label, op, flags);
+            assert!(status.success(), "{label}: {err}");
+            out
+        };
+        let built = success(
+            "build",
+            "build",
+            &[
+                "--candidate-file",
+                &candidate(&root, "first"),
+                "--token-profile",
+                PROFILE,
+            ],
+        );
+        assert!(built.contains("\"schema_version\":3"));
+        assert_eq!(field(&built, "token_profile"), PROFILE);
+        let first = field(&built, "index_token");
+        let head = field(&built, "snapshot_token");
+        let number = field(&built, "index_number");
+        let commit = tip.to_string();
+        let page = success(
+            "page",
+            "search",
+            &[
+                "--term",
+                "needle",
+                "--limit",
+                "1",
+                "--token-profile",
+                PROFILE,
+            ],
+        );
+        assert_eq!(field(&page, "index_token"), first);
+        assert!(page.contains("\"schema_version\":3"));
+        assert!(page.contains(&format!("\"path_hex\":\"{}\"", hex(b"alpha.txt"))));
+        let cursor = field(&page, "next_after");
+        let pins = [
+            "--term",
+            "needle",
+            "--limit",
+            "1",
+            "--after",
+            &cursor,
+            "--index-token",
+            &first,
+            "--index-number",
+            &number,
+            "--expected-head",
+            &head,
+            "--expected-commit",
+            &commit,
+        ];
+        let (status, out, err) = invoke("wrong-profile", "search", &pins);
+        assert!(!status.success() && out.is_empty(), "{err}");
+        let continuation = [pins.as_slice(), &["--token-profile", PROFILE]].concat();
+        let last = success("last", "search", &continuation);
+        assert_eq!(field(&last, "index_token"), first);
+        assert!(last.contains(&format!("\"path_hex\":\"{}\"", hex(b"dir/nested.txt"))));
+        assert!(last.contains("\"next_after\":null"));
+
+        // Keep the 16-byte source and exclude the 17-byte nested document.
+        let file = candidate(&root, "updated");
+        let updated = success(
+            "update",
+            "refresh",
+            &[
+                "--predecessor-token",
+                &first,
+                "--candidate-file",
+                &file,
+                "--max-file-bytes",
+                &text.len().to_string(),
+                "--expected-head",
+                &head,
+                "--expected-commit",
+                &commit,
+            ],
+        );
+        let active = field(&updated, "index_token");
+        assert_ne!(first, active);
+        assert_eq!(field(&updated, "reused_documents"), "1");
+        assert_eq!(field(&updated, "rebuilt_documents"), "0");
+        let found = success(
+            "content",
+            "search",
+            &["--term", "İSTANBUL", "--token-profile", PROFILE],
+        );
+        for result in [&updated, &found] {
+            assert_eq!(field(result, "token_profile"), PROFILE);
+            assert_eq!(field(result, "index_token"), active);
+            assert!(result.contains("\"schema_version\":4"));
+            assert_eq!(field(result, "omitted_files"), "1");
+            assert_eq!(field(result, "omitted_source_bytes"), "17");
+        }
+        assert_eq!(
+            field(&found, "index_profile"),
+            "unicode-word-postings-omissions-v1"
+        );
+        assert_eq!(field(&found, "byte_offset"), "0");
+        assert_eq!(field(&found, "byte_length"), "9");
+        assert!(found.contains("\"page_complete\":true"));
+        assert!(found.contains("\"complete_within_scope\":false"));
+        assert!(found.contains(&format!(
+            "\"omissions\":[{{\"path_hex\":\"{}\"",
+            hex(b"dir/nested.txt")
+        )));
+        assert_eq!(
+            success(
+                "repeat",
+                "search",
+                &[
+                    "--term-hex",
+                    &hex("İSTANBUL".as_bytes()),
+                    "--token-profile",
+                    PROFILE,
+                ]
+            ),
+            found
+        );
+        let saved = fs::read_to_string(file).unwrap();
+        assert_eq!(field(&saved, "candidate"), active);
+        assert!(saved.contains("\"schema_version\":1"));
+        let recovered = success("recover", "recover", &["--candidate", &active]);
+        assert_eq!(field(&recovered, "state"), "active");
+        assert_eq!(field(&recovered, "selected_index_token"), active);
+        let node = reopen(&config);
+        assert_eq!(generation(&node), before);
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
     let root = Scratch::new();
     private(&root);

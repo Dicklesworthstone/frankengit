@@ -2,7 +2,9 @@
 use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::scoped::LexicalScope;
-use fgit_graph::lexical::{LexicalChannel, LexicalQuery, LexicalQueryLimits, LexicalReadLimits};
+use fgit_graph::lexical::{
+    LexicalChannel, LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalTokenProfile,
+};
 use fgit_graph::{GenerationActivation, GraphGenerationId};
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DigestBytes, GitHashAlgorithm, GitOid, HeadGeneration,
@@ -17,6 +19,7 @@ pub const USAGE: &str = "fg-index-scope build|refresh|search|recover ROOT TENANT
 Build: --candidate-file NEW_PRIVATE_FILE [--predecessor-token TOKEN] [--max-file-bytes N --max-source-bytes N --max-files N --max-entries N --max-depth N]\n\
 Refresh: --candidate-file NEW_PRIVATE_FILE --predecessor-token TOKEN [build limits] [--max-payload-bytes N]\n\
 Build/refresh: [--pack-max-blob-mib 1..256] match the node's stored-blob profile for streaming verification. Index limits still apply.\n\
+Build/search: [--token-profile ascii-word-postings-v1|unicode-word-postings-v1] default ASCII. Refresh inherits the predecessor profile.\n\
 Search: --term WORD [--term WORD | --term-hex HEX ...] [--channel content|path] [--filter-prefix PATH | --filter-prefix-hex HEX ...] [--limit N --max-work N --max-payload-bytes N]\n\
 Search continuation: --after ID --expected-head TOKEN --expected-commit HEX --index-token TOKEN --index-number N\n\
 Search/recover floor: --minimum-index-token TOKEN --minimum-index-number N\n\
@@ -103,6 +106,7 @@ pub enum Command {
         predecessor: Option<GraphGenerationId>,
         record: PathBuf,
         limits: SearchLimits,
+        token_profile: LexicalTokenProfile,
     },
     Refresh {
         predecessor: GraphGenerationId,
@@ -141,6 +145,13 @@ fn take(map: &mut Scalars, key: &str) -> io::Result<Option<String>> {
     map.remove(key)
         .map(|v| text(&v).map(str::to_owned))
         .transpose()
+}
+fn token_profile(map: &mut Scalars) -> io::Result<LexicalTokenProfile> {
+    match take(map, "--token-profile")?.as_deref() {
+        None | Some("ascii-word-postings-v1") => Ok(LexicalTokenProfile::AsciiWordV1),
+        Some("unicode-word-postings-v1") => Ok(LexicalTokenProfile::UnicodeWordV1),
+        _ => Err(invalid("Unsupported lexical token profile.")),
+    }
 }
 fn number(map: &mut Scalars, key: &str, default: u64, maximum: u64) -> io::Result<u64> {
     let n = take(map, key)?.map_or(Ok(default), |v| decimal(&v))?;
@@ -337,6 +348,7 @@ pub fn parse(args: &[OsString]) -> io::Result<Options> {
                     predecessor,
                     record,
                     limits,
+                    token_profile: token_profile(&mut scalars)?,
                 }
             }
         }
@@ -349,7 +361,13 @@ pub fn parse(args: &[OsString]) -> io::Result<Options> {
                 "path" => LexicalChannel::Path,
                 _ => return Err(invalid("Expected content or path channel.")),
             };
-            let query = LexicalQuery::new(channel, &terms, &filters).map_err(failure)?;
+            let query = LexicalQuery::new_with_profile(
+                token_profile(&mut scalars)?,
+                channel,
+                &terms,
+                &filters,
+            )
+            .map_err(failure)?;
             let generation = checkpoint(&mut scalars, "index")?;
             let minimum = checkpoint(&mut scalars, "minimum-index")?;
             let after = take(&mut scalars, "--after")?

@@ -39,6 +39,7 @@ fn execute(
             predecessor,
             record,
             limits,
+            token_profile,
         } => node
             .runtime()
             .block_on(node.build_scoped_source_index_with_coverage_local_in(
@@ -50,9 +51,11 @@ fn execute(
                 *predecessor,
                 *limits,
                 &mut |candidate| record_candidate(record, *predecessor, candidate),
-                fgit_graph::lexical::LexicalTokenProfile::AsciiWordV1,
+                *token_profile,
             ))
-            .map(|(source, activation, coverage)| (source, activation, None, coverage)),
+            .map(|(source, activation, coverage)| {
+                (source, activation, None, coverage, *token_profile)
+            }),
         Command::Refresh {
             predecessor,
             record,
@@ -60,7 +63,7 @@ fn execute(
             reads,
         } => node
             .runtime()
-            .block_on(node.refresh_scoped_source_index_with_coverage_local_in(
+            .block_on(node.refresh_scoped_source_index_with_metadata_local_in(
                 request,
                 &options.reference,
                 &options.scope,
@@ -71,8 +74,8 @@ fn execute(
                 *reads,
                 &mut |candidate| record_candidate(record, Some(*predecessor), candidate),
             ))
-            .map(|(source, activation, stats, coverage)| {
-                (source, activation, Some(stats), coverage)
+            .map(|(source, activation, stats, coverage, profile)| {
+                (source, activation, Some(stats), coverage, profile)
             }),
         Command::Search {
             query,
@@ -121,7 +124,7 @@ fn execute(
     if let Some(error) = recording_error {
         return Err(error);
     }
-    let (source, activation, stats, coverage) = publication.map_err(failure)?;
+    let (source, activation, stats, coverage, profile) = publication.map_err(failure)?;
     if saved != Some(activation.generation_id) {
         return Err(io::Error::other(
             "Confirmed index differs from the recorded candidate; inspect the retained record.",
@@ -135,6 +138,7 @@ fn execute(
             &activation,
             stats.as_ref(),
             coverage,
+            profile,
         )?,
         true,
     ))
