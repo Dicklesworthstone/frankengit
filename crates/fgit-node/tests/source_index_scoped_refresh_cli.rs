@@ -95,7 +95,7 @@ fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
     let format = GitHashAlgorithm::Sha1;
     let config = root.config(format).with_max_object_bytes(64 << 20);
     let text = vec![b'x'; (32 << 20) + 17];
-    let (node, _) = fixture_with_text(&root, format, config.clone(), &text);
+    let (node, tip) = fixture_with_text(&root, format, config.clone(), &text);
     let before = generation(&node);
     node.shutdown().unwrap();
 
@@ -128,6 +128,7 @@ fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
         options.extend(args(&["--pack-max-blob-mib", "64"]));
         let (status, out, err) = cli(&root, action, action, format, &options);
         assert!(status.success(), "{err}");
+        assert_eq!(field(&out, "source_commit"), tip.to_string());
         assert!(out.contains("\"schema_version\":2"));
         assert!(out.contains("\"coverage_complete\":false"));
         assert_eq!(field(&out, "omitted_files"), "1");
@@ -146,6 +147,7 @@ fn scoped_writers_verify_streamed_omissions_without_raising_index_budgets() {
             &args(&["--prefix", "alpha.txt", "--term", "needle"]),
         );
         assert!(status.success(), "{err}");
+        assert_eq!(field(&page, "source_commit"), tip.to_string());
         assert_eq!(field(&page, "index_token"), *predecessor.as_ref().unwrap());
         assert_eq!(field(&page, "indexed_documents"), "1");
         assert!(page.contains(&format!("\"path_hex\":\"{}\"", hex(b"dir/nested.txt"))));
