@@ -11,7 +11,7 @@ fge_init release-single-node-profile
 fge_kind e2e-binary
 fge_context bead frankengit-epic-zy8q.56
 fge_context evidence_class e2e_release_profile_gate
-fge_context non_claim 'Verifies single-node profile manifest/registry/graph checks, planted defects, clean all-closed fixture pass, real-repo exit-3 open-owner listing, and unchanged full release refusal; does not claim all 45 kept single-node owners are closed.'
+fge_context non_claim 'Checks discovery and graph diagnostics, controlled closed and dormant cases, and the full release refusal. This suite does not authorize a release.'
 
 fge_phase setup
 WORK="$(fge_tempdir release-single-node-profile)"
@@ -41,11 +41,36 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/verify_release_single_node
   --repo-root "$REPO_ROOT" --skip-prereqs >"$REAL_OUT" 2>"$REAL_ERR"
 REAL_RC=$?
 set -e
-fge_assert_exit SNP-004 3 "$REAL_RC" 'real repository single-node profile lane exits 3 while kept owners remain open'
+# Compute the missing set independently. Only an open owner's absent suite
+# can explain a structural refusal here. An undeclared sibling always fails.
+EXPECTED_RC=$(python3 -B - "$REPO_ROOT" "$REAL_OUT" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+from verify_release_single_node import load_beads_jsonl, parse_manifest
+rows = parse_manifest(root / "scripts/e2e/manifests/single-node.tsv")
+required = [r for r in rows if r.classification == "required"]
+missing = [r for r in required if not (root / r.script_path).is_file()]
+rec = json.loads(Path(sys.argv[2]).read_text().splitlines()[-1])
+owners = {r.owning_bead for r in required}
+beads = load_beads_jsonl(root / ".beads/issues.jsonl")
+open_ids = sorted(oid for oid in owners if beads[oid]["status"] != "closed")
+if sorted(rec["owners_open"]) != open_ids:
+    sys.exit("owner status mismatch")
+if rec["suites_missing"] != len(missing) or rec["suites_required"] != len(required):
+    sys.exit("manifest count mismatch")
+for row in missing:
+    if row.owning_bead not in rec["owners_open"]:
+        sys.exit(f"missing closed-owner campaign {row.suite_id}")
+print(1 if missing else 3 if rec["owners_open"] else 0)
+PY
+)
+fge_assert_exit SNP-004 "$EXPECTED_RC" "$REAL_RC" 'profile exit agrees with required paths and owner status'
 
 # 3. Validate all 12 required NDJSON log fields and real-repo owner counts.
 LOG_CHECK_RC=0
-python3 - "$REAL_OUT" "$REAL_ERR" <<'PY' || LOG_CHECK_RC=$?
+python3 - "$REAL_OUT" "$REAL_ERR" "$EXPECTED_RC" <<'PY' || LOG_CHECK_RC=$?
 import json, sys
 out_lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
 err_text = open(sys.argv[2]).read()
@@ -60,12 +85,20 @@ assert not missing, f"missing log fields: {missing}"
 assert rec["profile"] == "single-node", rec
 assert rec["owners_expected"] == 45, rec
 assert rec["owners_reached"] == 45, rec
-assert len(rec["owners_open"]) > 0, rec
-assert rec["outcome"] == "dormant_open_owners", rec
-assert rec["refusal_cause"] == "open_kept_owners", rec
 assert "unregistered:[]" in err_text or "unregistered" not in err_text, err_text
-for oid in rec["owners_open"]:
-    assert oid in err_text, f"open owner {oid} not listed on stderr"
+if sys.argv[3] == "1":
+    assert rec["outcome"] == "failed" and rec["refusal_cause"] == "manifest_missing", rec
+    assert rec["suites_passed"] == 0 and rec["suites_missing"] > 0, rec
+    assert "set mismatch -- missing:[" in err_text, err_text
+else:
+    assert rec["suites_passed"] == rec["suites_required"] > 0, rec
+    if sys.argv[3] == "3":
+        assert rec["owners_open"] and rec["outcome"] == "dormant_open_owners", rec
+        assert rec["refusal_cause"] == "open_kept_owners", rec
+        for oid in rec["owners_open"]:
+            assert oid in err_text, f"open owner {oid} not listed on stderr"
+    else:
+        assert not rec["owners_open"] and rec["outcome"] == "pass", rec
 PY
 fge_assert_exit SNP-005 0 "$LOG_CHECK_RC" 'real-repo NDJSON record carries all 12 log fields, 45/45 kept owners reached, zero unregistered suites, and every open owner named'
 

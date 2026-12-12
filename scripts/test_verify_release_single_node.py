@@ -9,8 +9,7 @@ Exercises:
   - Full `run_all.sh --profile` integration with real passing scripts (exits 0),
     open kept owner (exits 3 naming the open owner), missing required suite
     (exits 1), and unregistered suite in a claimed area (exits 1).
-  - Real repository graph check (exits 3 and names open kept owners) and
-    `./scripts/verify.sh release` unchanged exit code and refusal text.
+  - Real repository graph, required owner bindings and profile discovery.
 """
 
 from __future__ import annotations
@@ -378,6 +377,79 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             rec_open = json.loads(proc_open.stdout.strip().splitlines()[-1])
             self.assertEqual(rec_open["outcome"], "dormant_open_owners")
             self.assertEqual(rec_open["owners_open"], ["frankengit-owner-b"])
+
+    def test_closed_owner_campaigns_are_discovered_once(self) -> None:
+        e2e = REPO_ROOT / "scripts/e2e"
+        manifest = parse_manifest(e2e / "manifests/single-node.tsv")
+        expected = {
+            "repair/compaction_e2e": "frankengit-root-doctrine-x2mv.4.87",
+            "checker/layer_constitution_gate": "frankengit-fg087-layer-checker-m1fv",
+            "constitution/settled_decisions_gate": "frankengit-root-doctrine-x2mv.4.85",
+            "obligations/runtime_evidence": "frankengit-fg011b-runtime-evidence-ng0l",
+        }
+        discovered = subprocess.run(
+            [e2e / "run_all.sh", "--list"], cwd=REPO_ROOT, check=True,
+            text=True, capture_output=True,
+        )
+        ids = [line.split("\t")[0] for line in discovered.stdout.splitlines()]
+        for name, owner in expected.items():
+            path = f"scripts/e2e/suites/{name}.sh"
+            sid = derive_suite_id(path)
+            rows = [r for r in manifest if r.owning_bead == owner and r.classification == "required"]
+            self.assertEqual([(r.suite_id, r.script_path, r.proof_class, r.expected_terminal)
+                              for r in rows], [(sid, path, "mechanism", "pass")])
+            self.assertEqual(ids.count(sid), 1, sid)
+            self.assertTrue(os.access(REPO_ROOT / path, os.X_OK), path)
+
+    def test_repair_discovery_precedes_dormancy_in_either_order(self) -> None:
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse), tempfile.TemporaryDirectory(prefix="fg-snp-repair-") as tmp:
+                root = Path(tmp)
+                paths = build_fixture_workspace(root, owner_statuses={
+                    "frankengit-owner-a": "closed", "frankengit-owner-b": "open",
+                    "frankengit-owner-excl": "open",
+                })
+                repair = root / "scripts/e2e/suites/repair/compaction_e2e.sh"
+                repair.parent.mkdir()
+                paths["suite_a"].rename(repair)
+                rows = paths["manifest"].read_text().replace(
+                    "suites-alpha-check_a", "suites-repair-compaction_e2e"
+                ).replace("alpha/check_a.sh", "repair/compaction_e2e.sh").splitlines()
+                paths["manifest"].write_text("\n".join(rows[::-1] if reverse else rows) + "\n")
+
+                def run(code, cause, missing, passed):
+                    p = subprocess.run(
+                        ["python3", REPO_ROOT / "scripts/verify_release_single_node.py",
+                         "--repo-root", root, "--sha", "fixture", "--skip-prereqs"],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(p.returncode, code, p.stderr + p.stdout)
+                    rec = json.loads(p.stdout.splitlines()[-1])
+                    self.assertEqual(rec["refusal_cause"], cause)
+                    self.assertEqual(rec["suites_missing"], missing)
+                    self.assertEqual(rec["suites_passed"], passed)
+                    self.assertEqual(rec["owners_open"], ["frankengit-owner-b"])
+                    return p.stderr
+
+                run(3, "open_kept_owners", 0, 2)
+                sibling = repair.with_name("other.sh")
+                make_passing_suite(sibling, "FIX-OTHER")
+                self.assertIn("unregistered:[suites-repair-other]",
+                              run(1, "manifest_unregistered", 0, 0))
+                sibling.unlink()
+                repair.rename(sibling)
+                err = run(1, "manifest_unregistered", 1, 0)
+                self.assertIn("suites-repair-compaction_e2e appears renamed to suites-repair-other", err)
+                sibling.rename(root / "parked.sh")
+                for _ in range(2):
+                    self.assertIn("missing:[suites-repair-compaction_e2e] unregistered:[]",
+                                  run(1, "manifest_missing", 1, 0))
+                # A killed suite must not inherit either of the first run's terminals.
+                repair.write_text('#!/usr/bin/env bash\nkill -TERM "$$"\n')
+                repair.chmod(0o755)
+                run(1, "run_all_failed", 0, 1)
+                (root / "parked.sh").replace(repair)
+                run(3, "open_kept_owners", 0, 2)
 
     def test_derive_suite_id_matches_run_all(self) -> None:
         self.assertEqual(

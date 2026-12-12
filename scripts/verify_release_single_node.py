@@ -10,7 +10,7 @@ Validates:
      each with its own typed refusal cause.
   4. Executes prerequisite lanes (license gate, docs, constitution) and
      `scripts/e2e/run_all.sh --profile <profile>`, exiting 3 with every open kept owner
-     listed while any kept owner is not closed, and exiting 0 only when every kept owner
+     listed only after successful suite checks, and exiting 0 only when every kept owner
      is closed and every required suite passes.
 """
 
@@ -599,8 +599,12 @@ def run_lane(args: argparse.Namespace) -> int:
         )
         return 1
 
-    # 4. While any kept owner is open, exit 3 and list every open owner.
-    if graph.owners_open:
+    # Dormancy is meaningful only for an intact profile. A missing suite, a
+    # cancelled runner or an incomplete receipt must survive an open owner.
+    complete = run_all_exit == 0 and not suites_missing and (
+        args.graph_only or suites_passed == suites_required
+    )
+    if graph.owners_open and complete:
         print(
             f"verify: release-single-node: dormant at {sha} — "
             f"{len(graph.owners_open)}/{graph.owners_expected} kept single-node owners remain open:",
@@ -624,8 +628,7 @@ def run_lane(args: argparse.Namespace) -> int:
         )
         return 3
 
-    # 5. All kept owners are closed: require run_all --profile to have passed cleanly.
-    if run_all_exit != 0 or suites_missing > 0 or (not args.graph_only and suites_passed != suites_required):
+    if not complete:
         cause = "manifest_missing" if suites_missing > 0 else "run_all_failed"
         print(
             f"verify: release-single-node: failed [{cause}] "
@@ -638,7 +641,7 @@ def run_lane(args: argparse.Namespace) -> int:
             manifest_digest=manifest_digest,
             owners_expected=graph.owners_expected,
             owners_reached=graph.owners_reached,
-            owners_open=[],
+            owners_open=open_ids,
             suites_required=suites_required,
             suites_passed=suites_passed,
             suites_missing=suites_missing,

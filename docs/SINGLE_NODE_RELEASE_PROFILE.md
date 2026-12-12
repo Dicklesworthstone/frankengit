@@ -20,7 +20,7 @@ When `./scripts/verify.sh release-single-node` exits `0` at a clean, named commi
 2. Every one of the **45 kept FG-091 release-gate owners** recorded as `kept` in [`registries/release_profiles.tsv`](../registries/release_profiles.tsv) is closed in `.beads/issues.jsonl` with exact set equality against `frankengit-fg091-release-gate-vem2` minus the four owner-ruled exclusions below.
 3. Every `required` suite in [`scripts/e2e/manifests/single-node.tsv`](../scripts/e2e/manifests/single-node.tsv) is discovered and passes under `scripts/e2e/run_all.sh --profile single-node`, with zero missing required suites and zero unregistered suites in any claimed area.
 
-While any kept owner remains open (or in `rework` / `in_progress` / `batch_pending`), `./scripts/verify.sh release-single-node` exits **`3`** and lists every open kept owner.
+An intact campaign with open owners exits **`3`** and lists each open owner. A missing required script, an unregistered sibling or an incomplete run takes precedence and exits **`1`**. The terminal record retains the open owner IDs in both cases.
 
 ## 3. Published Non-Claims (Owner-Ruled Exclusions)
 
@@ -39,17 +39,20 @@ No other FG-091 blocker is excluded. All 16 single-node blockers that were open 
 
 `scripts/e2e/run_all.sh --profile single-node` enforces set equality on every top-level suite directory under `scripts/e2e/suites/` that contains at least one `required` row in [`scripts/e2e/manifests/single-node.tsv`](../scripts/e2e/manifests/single-node.tsv).
 
-### Claimed Areas (30)
+### Claimed Areas (29)
 
-`account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `compaction`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `policy`, `projection`, `raptorq`, `recovery`, `release`, `repair`, `runner`, `security`, `transport`, `treefs`, `wire`, `workflow`.
+`account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `policy`, `projection`, `raptorq`, `recovery`, `release`, `repair`, `runner`, `security`, `transport`, `treefs`, `wire`, `workflow`.
 
-Every discovered executable `.sh` suite inside these 30 areas is explicitly accounted for in `scripts/e2e/manifests/single-node.tsv` as either `required` (the 58 required suites covering all 45 kept FG-091 owners, including expected script paths for owners whose suites have not yet landed) or `optional` (sibling suites in the same directories that belong to non-FG-091 slices or excluded distributed/ATP scope, recorded in `manifest_optional` for auditability). Any newly added undeclared `.sh` file in a claimed area causes `run_all.sh --profile single-node` to fail closed as `unregistered`.
+The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 58 required campaigns covering 45 kept owners and records 104 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
 
-### Unclaimed Areas (36) and Reasons
+The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) runs under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
+
+### Unclaimed Areas (37) and Reasons
 
 | Area(s) | Reason Not Claimed by `single-node` |
 | --- | --- |
 | `git-lfs` | Excluded by owner ruling (`frankengit-fg053-lfs-i3h` non-claim). |
+| `compaction` | The separate protocol suite is optional. The required persisted-node campaign lives in `repair`. |
 | `federation` | Multi-node federation is outside single-node scope. |
 | `benchmark`, `statistics` | Performance and statistical benchmark campaigns run on dedicated benchmark hardware/lanes rather than the functional single-node gate. |
 | `browser`, `ftui`, `mcp`, `operator`, `packages`, `product`, `smokes`, `workspace` | UI, operator, TUI, MCP, and exploratory smoke suites are governed by their own lanes (`operator`, `e2e`) rather than FG-091's 45-owner set. |
@@ -68,8 +71,8 @@ The lane runs in order:
 1. `./scripts/license_gate.sh`
 2. `./scripts/verify.sh docs`
 3. `./scripts/verify.sh constitution`
-4. `scripts/e2e/run_all.sh --profile single-node`
-5. Read-only bead-graph verification against `.beads/issues.jsonl`
+4. Read-only bead-graph verification against `.beads/issues.jsonl`
+5. `scripts/e2e/run_all.sh --profile single-node`
 
 Every run emits a structured NDJSON record carrying:
 `sha`, `profile`, `manifest_digest`, `owners_expected`, `owners_reached`, `owners_open`, `suites_required`, `suites_passed`, `suites_missing`, `outcome`, `refusal_cause`, `elapsed_ms`.
@@ -77,5 +80,5 @@ Every run emits a structured NDJSON record carrying:
 Exit codes:
 
 - `0`: All prerequisite lanes passed, all 45 kept owners are closed with exact FG-091 set equality, and all required suites passed.
-- `3`: Structural checks passed, but one or more kept owners remain open (every open owner is listed with its current status).
-- `1` / `2`: Prerequisite failure, manifest/registry parse error, planted or accidental owner-graph defect (`detached_owner`, `substituted_owner`, `tombstoned_owner`, `duplicate_owner`, `unexpected_owner`), unregistered suite in a claimed area, or required suite missing/failing after all owners close.
+- `3` requires a complete campaign with at least one open kept owner.
+- `1` or `2` indicates a prerequisite failure, manifest or registry error, owner-graph defect, undeclared suite in a claimed area, missing required suite, or failed or interrupted campaign.

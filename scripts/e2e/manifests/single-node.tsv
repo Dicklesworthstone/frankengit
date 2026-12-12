@@ -1,7 +1,7 @@
 # Single-node release profile expected-suite manifest -- profile: single-node
 # Owner bead: frankengit-epic-zy8q.56 (ratified by frankengit-epic-zy8q.2 on 2026-12-09)
 #
-# Required rows map 1:1 to the 45 kept FG-091 release-gate owners (all 49 FG-091
+# Required rows cover the 45 kept FG-091 release-gate owners (all 49 FG-091
 # blocking dependencies minus the 4 owner-ruled single-node exclusions recorded in
 # registries/release_profiles.tsv and docs/SINGLE_NODE_RELEASE_PROFILE.md).
 #
@@ -46,7 +46,6 @@ suites-checker-layer_constitution_gate	frankengit-fg087-layer-checker-m1fv	g0	sc
 suites-checker-native_linkage_observation	frankengit-audit-native-linkage-l0xt	single-node	scripts/e2e/suites/checker/native_linkage_observation.sh	linux	optional	mechanism	pass
 suites-checker-sqlmodel_admission_gate	frankengit-fg093a-sqlmodel-admission-cm7y	single-node	scripts/e2e/suites/checker/sqlmodel_admission_gate.sh	linux	optional	mechanism	pass
 suites-compaction-compaction_protocol	frankengit-fg079-compaction-protocol-8v5g	single-node	scripts/e2e/suites/compaction/compaction_protocol.sh	linux	optional	mechanism	pass
-suites-compaction-compaction_root_last_e2e	frankengit-root-doctrine-x2mv.4.87	g3	scripts/e2e/suites/compaction/compaction_root_last_e2e.sh	linux	required	mechanism	pass
 suites-constitution-derive_expansion_golden	frankengit-fg069-procmacro-audit-0gse	single-node	scripts/e2e/suites/constitution/derive_expansion_golden.sh	linux	optional	mechanism	pass
 suites-constitution-settled_decisions_gate	frankengit-root-doctrine-x2mv.4.85	g0	scripts/e2e/suites/constitution/settled_decisions_gate.sh	any	required	mechanism	pass
 suites-crypto-key_abuse	frankengit-fg057b-crypto-keyabuse-mh89	g5	scripts/e2e/suites/crypto/key_abuse.sh	any	required	security	pass
@@ -115,6 +114,7 @@ suites-release-dsr_release_contract	frankengit-fg035-dsr-release-crz	g6	scripts/
 suites-release-fast_lane_baseline	frankengit-root-doctrine-x2mv.4.82	g0	scripts/e2e/suites/release/fast_lane_baseline.sh	linux	required	mechanism	pass
 suites-release-install_single_node	frankengit-epic-zy8q.57	single-node	scripts/e2e/suites/release/install_single_node.sh	linux	optional	mechanism	pass
 suites-release-single_node_profile	frankengit-epic-zy8q.56	single-node	scripts/e2e/suites/release/single_node_profile.sh	linux	optional	mechanism	pass
+suites-repair-compaction_e2e	frankengit-root-doctrine-x2mv.4.87	g3	scripts/e2e/suites/repair/compaction_e2e.sh	linux	required	mechanism	pass
 suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	scripts/e2e/suites/repair/scrub_scheduler.sh	linux	required	mechanism	pass
 suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	scripts/e2e/suites/repair/storage_maintenance_e2e.sh	linux	required	mechanism	pass
 suites-runner-hostile_corpus	frankengit-fg034b-ci-corpus-kzi	g4	scripts/e2e/suites/runner/hostile_corpus.sh	linux	required	security	pass
