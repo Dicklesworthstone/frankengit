@@ -32,6 +32,12 @@ The client validates the versioned omission inventory, shared corpus/result
 bounds and unchanged coverage across continuation and Initial channels before
 rendering it. Omission paths are rendered as text and never treated as commands.
 
+In [progressive search](BROWSER_SOURCE_CONTEXT.md#progressive-results), the
+first page of omitted files appears with the initial matches. A declaration
+limit shows both the byte offset and the declaration ceiling. File navigation
+and local paging wait for the stream to finish. If refinement fails, you can
+still inspect the retained omissions without repeating the search.
+
 Open a result to fetch its complete file in snapshot-pinned bounded pages. Only
 regular/executable files are accepted; symlinks are not followed. Every page must
 retain the original path, blob, source snapshot, commit, root tree and mode. The

@@ -351,18 +351,28 @@ export function mount(document, location, options = {}) {
       element('p', lexical
         ? 'No matching indexed documents does not establish absence in omitted files. The recorded limits describe the index build, independently of this query’s file-navigation limit. Valid indexed results remain usable.'
         : 'No matching declarations does not establish absence in omitted files. A bounded index refresh rescans them; valid results remain usable.'), rows, paging);
+    function pageButton(label, at) {
+      const control = button(label, () => {
+        if (version === resultVersion && !busy) page(at);
+      });
+      resultButtons.add(control);
+      paging.append(control);
+    }
     function page(at) {
-      if (version !== resultVersion || busy) return;
+      // Initial already owns the validated inventory. Only navigation waits for refinement.
+      for (const control of paging.children) resultButtons.delete(control);
       rows.replaceChildren(); paging.replaceChildren();
       const end = Math.min(omissions.length, at + PAGE_MATCHES);
       for (let i = at; i < end; i++) {
-        const entry = omissions[i], diagnostic = entry.offset !== null ? `byte ${entry.offset}`
+        const entry = omissions[i], diagnostic = entry.reason === 'declaration_limit'
+          ? `byte ${entry.offset} · limit ${entry.limit} declarations`
+          : entry.offset !== null ? `byte ${entry.offset}`
           : entry.reason === 'segment_terms' ? `limit ${entry.limit} distinct words in one index segment`
           : entry.reason === 'segment_bytes' ? `limit ${entry.limit} bytes in one index segment` : `limit ${entry.limit} bytes`;
         rows.append(element('li', `${display(unhex(entry.pathHex))} · ${entry.reason.replaceAll('_', ' ')} · ${entry.sourceBytes} bytes · ${diagnostic} · native blob ${entry.blob}`));
       }
-      if (at > 0) paging.append(button('Previous omitted files', () => page(Math.max(0, at - PAGE_MATCHES))));
-      if (end < omissions.length) paging.append(button('Next omitted files', () => page(end)));
+      if (at > 0) pageButton('Previous omitted files', Math.max(0, at - PAGE_MATCHES));
+      if (end < omissions.length) pageButton('Next omitted files', end);
       paging.append(element('span', ` ${at + 1}–${end} of ${omissions.length} · local display pages; no new server request`));
     }
     region.append(section); page(0);
