@@ -1,6 +1,8 @@
 //! First-fit packing over the real segment builder, plus synthetic builders for
 //! the encode-time, attempt and segment-count boundaries.
 use super::*;
+#[path = "scattered_tests.rs"]
+mod scattered;
 use crate::lexical::{
     LexicalNamespace, LexicalOmissionReason, LexicalTokenProfile, MAX_SEGMENT_BYTES, MAX_TERMS,
     SEGMENT_FRAME_BYTES, SourceDocument, document_frame_bytes, term_frame_bytes,

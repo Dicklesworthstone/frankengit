@@ -12,7 +12,7 @@ use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalError, LexicalIndexStore, LexicalNamespace,
     LexicalOmission, LexicalQuery, LexicalQueryLimits, LexicalReadLimits, LexicalSegment,
     LexicalSource, LexicalTokenProfile, MAX_INDEX_BYTES, MAX_SEGMENT_BUILD_WORK,
-    PreparedLexicalIndex, SegmentRefusal, SourceDocument, pack_segments,
+    PreparedLexicalIndex, SegmentRefusal, SourceDocument, pack_segments_with_live,
 };
 use fgit_graph::{
     GenerationActivation, GenerationReadLimits, GenerationRecovery, GraphGenerationId,
@@ -30,7 +30,7 @@ fn live(request: &NodeRequestContext) -> Result<(), NodeWorkspaceRefusal> {
     }
 }
 
-/// Pack the inventory into segments first-fit (fgit_graph::lexical::pack_segments).
+/// Pack the inventory with the same cancellable first-fit packer as refresh.
 /// Only segment-capacity refusals cut a window, never malformed content or
 /// missing source. Tree bytes are read once. Packing is deterministic; its
 /// additional hashing/tokenization is bounded by MAX_SEGMENT_BUILD_WORK, charged
@@ -53,9 +53,9 @@ fn segments(
     }
     let cost = |input: &Document| input.bytes.len() + input.path.len();
     let mut rescanned = 0usize;
-    let packing = pack_segments(
+    let packing = pack_segments_with_live(
         documents,
-        |window, position| {
+        |window, position, request_live| {
             let offered: usize = window.iter().map(cost).sum();
             rescanned = rescanned
                 .checked_add(offered)
@@ -85,6 +85,7 @@ fn segments(
         |input, error| {
             LexicalOmission::for_segment_capacity(error, &input.path, input.blob, input.bytes.len())
         },
+        request_live,
     )?;
     omissions.extend(packing.omissions);
     omissions.sort_unstable_by(|left, right| left.path.cmp(&right.path));

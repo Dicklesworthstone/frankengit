@@ -19,7 +19,10 @@ mod encoding;
 mod packing;
 mod stored;
 mod tokenizer;
-pub use packing::{SegmentPacking, SegmentRefusal, is_segment_capacity_refusal, pack_segments};
+pub use packing::{
+    SegmentPacking, SegmentRefusal, is_segment_capacity_refusal, pack_segments,
+    pack_segments_with_live,
+};
 pub use stored::scoped;
 pub use stored::{
     DEFAULT_LEXICAL_CACHE_BYTES, IndexError, IndexedLexicalReport, LexicalIndexStore,

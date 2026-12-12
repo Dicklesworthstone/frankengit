@@ -12,8 +12,11 @@ use super::{
     SourceDocument, StoreInstanceId, Term, before_read, bounded_add, check, omissions, path_valid,
     payload, payload_key,
 };
+#[cfg(test)]
+use crate::lexical::pack_segments;
 use crate::lexical::{
-    SEGMENT_FRAME_BYTES, SegmentRefusal, document_frame_bytes, pack_segments, term_frame_bytes,
+    SEGMENT_FRAME_BYTES, SegmentRefusal, document_frame_bytes, pack_segments_with_live,
+    term_frame_bytes,
 };
 
 /// A complete new inventory row. `None` explicitly requests the exact prior
@@ -399,9 +402,9 @@ impl LexicalReuse {
         stats.prior_documents_not_reused = self.documents.len() - stats.reused_documents;
         // First-fit packing shared with the full build, so a refresh cuts a
         // corpus exactly as a rebuild of it does (frankengit-1v5k).
-        let packing = pack_segments(
+        let packing = pack_segments_with_live(
             rows,
-            |window, position| {
+            |window, position, live| {
                 let mut admitted = 0;
                 self.segment(
                     window,
@@ -421,6 +424,7 @@ impl LexicalReuse {
                     LexicalOmission::for_segment_capacity(error, row.path, row.blob, bytes.len())
                 })
             },
+            live,
         )?;
         let mut encoded_bytes = 0;
         for segment in &packing.segments {

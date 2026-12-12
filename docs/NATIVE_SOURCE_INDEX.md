@@ -47,11 +47,11 @@ An unborn reference still refuses because it does not select a commit.
 
 Files are sorted by raw path bytes, and each takes the positive document ID of
 its position in that order within this generation. Documents are packed into
-segments first-fit, by the same `fgit_graph::lexical::pack_segments` in the full
+segments first-fit, by the same `fgit_graph::lexical::pack_segments_with_live` in the full
 build and the incremental refresh, so both cut a corpus identically. Each attempt
 offers up to 2,048 documents from the current position. When a segment-capacity
-bound refuses document k, the first k documents fit together and become the
-segment, and packing resumes at k. No other refusal cuts a window, so no
+bound refuses document k, the first k documents fit together and form a
+prefix. Packing resumes at k. No other refusal cuts a window, so no
 malformed document can be skipped by splitting. A document is processed at most
 three times. The earlier left-first bisection re-read a large file once per
 halving level, and on beads_rust (21 files of 1-8 MiB) it exceeded the 1 GiB
@@ -61,6 +61,24 @@ over every attempt including the first pass, are admitted, alongside the
 before the asynchronous staging phase. This is bounded
 whole-tree rebuilding, not incremental/tombstone indexing or a claim of bounded
 peak RSS/throughput.
+
+When an individual file exceeds segment capacity, the packer retains the
+preceding prefix and tries the previous run length after the gap. This avoids
+a failed large window at every other path in an alternating tree. Ordinary
+windows resume after the probe. Sparse prefixes separated by omissions and
+the continuation of a probe can share one segment. The builder joins their
+ordered posting columns once, with cancellation checks and no source reread.
+It preserves absolute IDs across gaps. Readers already require increasing IDs
+and verify membership in the document table.
+
+The sum of the input frame sizes bounds the joined frame size because shared
+terms need only one dictionary entry. The packer charges both inputs and
+output against 1 MiB of encoded work space. Prefixes that cannot share that
+budget keep separate cuts. Each output still obeys the document and source
+ceilings. The 256-segment limit counts final outputs. The 1,024-attempt limit
+includes probes and isolated refusals. This fixes the case where hundreds of
+small sources separated by generated files exhausted the segment count
+despite very few indexed terms (frankengit-aq57).
 
 A file can exceed a segment by itself: it is refused even as the first
 document of a window, so no packing can place it. Its own distinct terms pass

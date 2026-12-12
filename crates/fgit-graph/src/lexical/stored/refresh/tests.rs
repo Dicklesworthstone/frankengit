@@ -1,6 +1,8 @@
 //! Reference-store/codecs are real; source stamps and the async adapter below
 //! are explicit fixtures. These tests do not establish durable-backend behavior.
 use super::*;
+#[path = "scattered_tests.rs"]
+mod scattered;
 use crate::GenerationAuthority;
 use crate::lexical::{LexicalChannel, LexicalNamespace, LexicalOmissionReason, LexicalQuery};
 use fgit_authority::{

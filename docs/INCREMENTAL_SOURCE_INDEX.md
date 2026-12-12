@@ -107,7 +107,10 @@ The preparation still obeys 20,000 documents, 256 MiB total source, 8 MiB per
 file, 256 segments and 128 MiB encoded index data. Segments are cut by the
 same deterministic first-fit packing as a full build, so a refresh and a
 rebuild of one corpus agree; it is bounded to 1,024 attempts and 1 GiB of
-modeled source/copy work.
+modeled source/copy work. Both paths [join sparse prefixes across omissions](NATIVE_SOURCE_INDEX.md)
+using the same frame charges and absolute document IDs. A refresh may join
+verified postings on either side of an omitted file, even when one side was
+reused and the other was rebuilt. The omitted path retains its own receipt.
 
 Native source-size limits include reused files. Fetch counters and fetch quota
 charges instead count bytes actually read. A word longer than the profile's
