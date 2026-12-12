@@ -198,54 +198,65 @@ impl LocalFilesystemFabric {
         expected_kind: Option<ObjectKind>,
     ) -> Result<LocalBlobStream, StoreRefusal> {
         self.ensure_compacted_index_fresh()?;
-        let (file, envelope, stored, is_segment_slice) = match bounded_read::open_envelope(
-            &self.object_path(identity),
-            self.max_stored_object_bytes,
-            self.envelope_limits.max_envelope_bytes,
-        ) {
-            Ok((file, bytes, stored)) => {
-                let envelope = ObjectEnvelope::decode(&bytes, &self.envelope_limits)?;
-                if envelope.namespace() != self.namespace {
-                    return Err(StoreRefusal::NamespaceMismatch);
-                }
-                if envelope.object_identity() != identity {
-                    return Err(StoreRefusal::StoredObjectReconstructionMismatch {
-                        requested: identity,
-                        reconstructed: envelope.object_identity(),
-                    });
-                }
-                if expected_kind.is_some_and(|kind| envelope.object_kind() != kind) {
-                    return Err(StoreRefusal::NativeObjectIdentityMismatch);
-                }
-                if envelope.declared_length() != stored {
-                    return Err(StoreRefusal::MalformedStoredObject);
-                }
-                if stored > maximum_payload_bytes {
-                    return Err(StoreRefusal::StreamingBudgetExceeded {
-                        offered: stored,
-                        maximum: maximum_payload_bytes,
-                    });
-                }
-                (file, envelope, stored, false)
-            }
-            Err(StoreRefusal::ObjectAbsent) => {
-                let (file, envelope, stored) = match self.open_compacted_payload_slice(
+        let (file, envelope, stored, is_segment_slice) =
+            if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
+                let (file, envelope, stored) = self.open_segment_payload_slice_at(
+                    &loc,
                     identity,
                     maximum_payload_bytes,
                     expected_kind,
-                ) {
-                    Ok(opened) => opened,
-                    Err(StoreRefusal::ObjectAbsent) => self.open_batch_segment_payload_slice(
-                        identity,
-                        maximum_payload_bytes,
-                        expected_kind,
-                    )?,
-                    Err(error) => return Err(error),
-                };
+                )?;
                 (file, envelope, stored, true)
-            }
-            Err(error) => return Err(error),
-        };
+            } else if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
+                let (file, envelope, stored) = self.open_segment_payload_slice_at(
+                    &loc,
+                    identity,
+                    maximum_payload_bytes,
+                    expected_kind,
+                )?;
+                (file, envelope, stored, true)
+            } else {
+                match bounded_read::open_envelope(
+                    &self.object_path(identity),
+                    self.max_stored_object_bytes,
+                    self.envelope_limits.max_envelope_bytes,
+                ) {
+                    Ok((file, bytes, stored)) => {
+                        let envelope = ObjectEnvelope::decode(&bytes, &self.envelope_limits)?;
+                        if envelope.namespace() != self.namespace {
+                            return Err(StoreRefusal::NamespaceMismatch);
+                        }
+                        if envelope.object_identity() != identity {
+                            return Err(StoreRefusal::StoredObjectReconstructionMismatch {
+                                requested: identity,
+                                reconstructed: envelope.object_identity(),
+                            });
+                        }
+                        if expected_kind.is_some_and(|kind| envelope.object_kind() != kind) {
+                            return Err(StoreRefusal::NativeObjectIdentityMismatch);
+                        }
+                        if envelope.declared_length() != stored {
+                            return Err(StoreRefusal::MalformedStoredObject);
+                        }
+                        if stored > maximum_payload_bytes {
+                            return Err(StoreRefusal::StreamingBudgetExceeded {
+                                offered: stored,
+                                maximum: maximum_payload_bytes,
+                            });
+                        }
+                        (file, envelope, stored, false)
+                    }
+                    Err(StoreRefusal::ObjectAbsent) => {
+                        let (file, envelope, stored) = self.open_batch_segment_payload_slice(
+                            identity,
+                            maximum_payload_bytes,
+                            expected_kind,
+                        )?;
+                        (file, envelope, stored, true)
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
         let kind = native_kind(envelope.object_kind())?;
         let strong = strong_hasher_for_kind(kind, stored)?;
         Ok(LocalBlobStream {

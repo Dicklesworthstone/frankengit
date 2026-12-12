@@ -28,14 +28,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use fgit_resource::BudgetGrant;
 use fgit_types::GitOid;
 
 use super::compacted::{
     COMPACTED_MAX_OBJECT_PAYLOAD_BYTES, COMPACTED_MAX_RECORDS, COMPACTED_MAX_SEGMENT_BYTES,
-    CompactedObjectLocation, compacted_segment_limits,
+    CompactedObjectLocation, MAX_CACHED_SEGMENT_HANDLES, compacted_segment_limits,
+    open_regular_segment_file,
 };
 use super::{
     AdmissionAbandoned, AdmissionAbortReason, AdmittedObject, DeletionReceipt, Grade,
@@ -350,6 +351,7 @@ impl LocalFilesystemFabric {
                 .ok_or(StoreRefusal::MalformedStoredObject)?;
             let loc = CompactedObjectLocation {
                 segment_path: stage_path.clone(),
+                open_file: None,
                 envelope_offset: u64::try_from(rec.envelope_offset)
                     .map_err(|_| StoreRefusal::LengthOverflow)?,
                 envelope_len: rec.envelope_len,
@@ -494,11 +496,17 @@ impl LocalFilesystemFabric {
         drop(stage);
 
         // Register verified locations immediately in the in-memory cache so
-        // same-handle reads incur zero directory rescans.
+        // same-handle reads incur zero directory rescans and zero repeated openat(2).
         if let Ok(mut cache) = self.segments_cache.write() {
+            let cached_file = if cache.indexed_filenames.len() < MAX_CACHED_SEGMENT_HANDLES {
+                open_regular_segment_file(&final_path).ok().map(Arc::new)
+            } else {
+                None
+            };
             cache.indexed_filenames.insert(filename);
             for (oid, mut loc) in locations {
                 loc.segment_path = final_path.clone();
+                loc.open_file = cached_file.clone();
                 cache.locations.entry(oid).or_insert(loc);
             }
         }
@@ -516,7 +524,7 @@ impl LocalFilesystemFabric {
         Ok(None)
     }
 
-    fn lookup_compacted_location_cached(
+    pub(super) fn lookup_compacted_location_cached(
         &self,
         identity: GitOid,
     ) -> Result<Option<CompactedObjectLocation>, StoreRefusal> {
@@ -527,7 +535,7 @@ impl LocalFilesystemFabric {
         Ok(cache.locations.get(&identity).cloned())
     }
 
-    fn lookup_batch_segment_location_cached(
+    pub(super) fn lookup_batch_segment_location_cached(
         &self,
         identity: GitOid,
     ) -> Result<Option<CompactedObjectLocation>, StoreRefusal> {
@@ -626,6 +634,13 @@ impl LocalFilesystemFabric {
                 return Err(StoreRefusal::CompactionStateCorrupt);
             }
             let mut locs = Vec::with_capacity(reader.len());
+            let cached_file = if known.len().saturating_add(newly_indexed.len())
+                < MAX_CACHED_SEGMENT_HANDLES
+            {
+                open_regular_segment_file(&path).ok().map(Arc::new)
+            } else {
+                None
+            };
             for idx in 0..reader.len() {
                 let rec = reader
                     .record_location(idx)
@@ -634,6 +649,7 @@ impl LocalFilesystemFabric {
                     rec.identity,
                     CompactedObjectLocation {
                         segment_path: path.clone(),
+                        open_file: cached_file.clone(),
                         envelope_offset: u64::try_from(rec.envelope_offset)
                             .map_err(|_| StoreRefusal::LengthOverflow)?,
                         envelope_len: rec.envelope_len,

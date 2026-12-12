@@ -539,16 +539,16 @@ impl LocalFilesystemFabric {
         maximum_payload: Option<u64>,
     ) -> Result<VerifiedObject, StoreRefusal> {
         self.ensure_compacted_index_fresh()?;
+        if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
+            return self.load_segment_location_within(&loc, identity, maximum_payload);
+        }
+        if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
+            return self.load_segment_location_within(&loc, identity, maximum_payload);
+        }
         match self.load_object_path_within(&self.object_path(identity), identity, maximum_payload) {
             Ok(object) => Ok(object),
             Err(StoreRefusal::ObjectAbsent) => {
-                match self.load_compacted_object_within(identity, maximum_payload) {
-                    Ok(object) => Ok(object),
-                    Err(StoreRefusal::ObjectAbsent) => {
-                        self.load_batch_segment_object_within(identity, maximum_payload)
-                    }
-                    Err(error) => Err(error),
-                }
+                self.load_batch_segment_object_within(identity, maximum_payload)
             }
             Err(error) => Err(error),
         }
@@ -648,6 +648,12 @@ impl LocalFilesystemFabric {
         maximum_payload_bytes: u64,
     ) -> Result<StoredObjectHeader, StoreRefusal> {
         self.ensure_compacted_index_fresh()?;
+        if let Some(loc) = self.lookup_compacted_location_cached(identity)? {
+            return self.read_segment_header_at(&loc, identity, maximum_payload_bytes);
+        }
+        if let Some(loc) = self.lookup_batch_segment_location_cached(identity)? {
+            return self.read_segment_header_at(&loc, identity, maximum_payload_bytes);
+        }
         let (bytes, stored) = match bounded_read::read_envelope(
             &self.object_path(identity),
             self.max_stored_object_bytes,
@@ -655,13 +661,7 @@ impl LocalFilesystemFabric {
         ) {
             Ok(pair) => pair,
             Err(StoreRefusal::ObjectAbsent) => {
-                return match self.read_compacted_header_bounded(identity, maximum_payload_bytes) {
-                    Ok(header) => Ok(header),
-                    Err(StoreRefusal::ObjectAbsent) => {
-                        self.read_batch_segment_header_bounded(identity, maximum_payload_bytes)
-                    }
-                    Err(error) => Err(error),
-                };
+                return self.read_batch_segment_header_bounded(identity, maximum_payload_bytes);
             }
             Err(error) => return Err(error),
         };
