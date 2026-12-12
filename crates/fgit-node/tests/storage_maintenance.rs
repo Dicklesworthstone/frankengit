@@ -2734,11 +2734,99 @@ fn raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_r
             forged_rep.health.repairs_refused >= 1,
             "public-ID forged symbols must be refused at MAC check before decode"
         );
+        assert!(
+            forged_rep
+                .repair_refusals
+                .iter()
+                .any(|r| matches!(r, fgit_raptorq::RaptorRefusal::AuthenticationRejected)),
+            "legacy public-ID forgery must report RaptorRefusal::AuthenticationRejected, got {:?}",
+            forged_rep.repair_refusals
+        );
         assert_eq!(forged_rep.objects_repaired, 0);
         assert!(
             !blob_path.exists(),
             "forged symbols must NEVER write repaired bytes to primary fabric"
         );
+
+        // Adversarial twin 1b: attacker knows the EXACT HKDF salt and public
+        // context (purpose, epoch, tenant, repository, incarnation, key_commitment)
+        // and derives the MAC key using an all-zero secret (no root secret).
+        // Must fail closed with RaptorRefusal::AuthenticationRejected!
+        let hkdf_forged_store = scratch.0.join("hkdf-secretless-domain");
+        copy_dir_tree(&external_store, &hkdf_forged_store);
+        for entry in fs::read_dir(hkdf_forged_store.join("raptorq")).expect("read hkdf forged dir")
+        {
+            let p = entry.expect("entry").path();
+            if p.extension().and_then(|e| e.to_str()) != Some("rq") {
+                continue;
+            }
+            let raw = fs::read(&p).expect("read bundle");
+            let body_end = raw.len() - 32;
+            let (orig_prot, meta) =
+                ProtectedMicrosegment::decode_wire_v2(&raw[..body_end]).expect("decode bundle");
+            let meta = meta.expect("FGRQSG02 key metadata");
+            let legit_ctx = ring
+                .verifying_context(TENANT, REPO, node.repository_incarnation_id(), meta)
+                .expect("legit context");
+            let verified = fgit_raptorq::reconstruct_microsegment(
+                orig_prot.scope(),
+                orig_prot.symbols(),
+                &fgit_object_fabric::SegmentLimits::default(),
+                &legit_ctx,
+            )
+            .expect("legit reconstruct");
+            let purpose_tag = fgit_crypto::KeyPurpose::Recovery.tag().as_bytes();
+            let mut info = Vec::new();
+            info.push(u8::try_from(purpose_tag.len()).unwrap());
+            info.extend_from_slice(purpose_tag);
+            info.extend_from_slice(&fgit_crypto::KeyPurpose::Recovery.code_point().to_be_bytes());
+            info.extend_from_slice(&meta.key_epoch.to_be_bytes());
+            info.extend_from_slice(TENANT.as_bytes());
+            info.extend_from_slice(REPO.as_bytes());
+            info.extend_from_slice(node.repository_incarnation_id().as_bytes());
+            info.extend_from_slice(&meta.key_commitment);
+            let zero_secret_key =
+                fgit_crypto::derive_key(b"fgit.raptorq.symbol.auth.v1", &[0_u8; 32], &info);
+            let secretless_ctx =
+                SecurityContext::new(AuthKey::from_bytes(zero_secret_key).expect("32-byte key"));
+            let forged_prot = protect_segment(
+                verified.bytes(),
+                &fgit_object_fabric::SegmentLimits::default(),
+                orig_prot.scope().tier(),
+                fgit_raptorq::DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+                &secretless_ctx,
+            )
+            .expect("attacker encodes secret-less HKDF bundle");
+            let mut forged_wire = forged_prot
+                .encode_wire_v2(meta)
+                .expect("encode secret-less forged FGRQSG02");
+            let digest = sha256_digest(&forged_wire);
+            forged_wire.extend_from_slice(&digest);
+            fs::write(&p, forged_wire).expect("overwrite secret-less forged bundle");
+        }
+        let hkdf_forged_rep = node
+            .runtime()
+            .block_on(node.scrub_and_repair_in(
+                &node.request_context(),
+                NodeRepairOptions {
+                    apply: true,
+                    repair_store: Some(hkdf_forged_store),
+                    key_file: Some(key_path.clone()),
+                    ..NodeRepairOptions::default()
+                },
+            ))
+            .expect("secret-less HKDF repair walk completes with typed refusal");
+        assert!(hkdf_forged_rep.health.repairs_refused >= 1);
+        assert!(
+            hkdf_forged_rep
+                .repair_refusals
+                .iter()
+                .any(|r| matches!(r, fgit_raptorq::RaptorRefusal::AuthenticationRejected)),
+            "secret-less HKDF forgery must report RaptorRefusal::AuthenticationRejected, got {:?}",
+            hkdf_forged_rep.repair_refusals
+        );
+        assert_eq!(hkdf_forged_rep.objects_repaired, 0);
+        assert!(!blob_path.exists());
 
         // Adversarial twin 2: flip a byte inside source symbol 0's payload (preserving
         // its MAC tag and recomputing the outer custody SHA-256) — must be refused at
@@ -2782,6 +2870,14 @@ fn raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_r
             ))
             .expect("tampered repair walk completes with refusal");
         assert!(tampered_rep.health.repairs_refused >= 1);
+        assert!(
+            tampered_rep
+                .repair_refusals
+                .iter()
+                .any(|r| matches!(r, fgit_raptorq::RaptorRefusal::AuthenticationRejected)),
+            "tampered symbol byte must report RaptorRefusal::AuthenticationRejected, got {:?}",
+            tampered_rep.repair_refusals
+        );
         assert_eq!(tampered_rep.objects_repaired, 0);
         assert!(!blob_path.exists());
 
@@ -3502,4 +3598,133 @@ fn raptorq_multi_tier_mixed_corpus_achieves_under_1500_per_mille_and_determinist
 
     node.shutdown().expect("shutdown mixed corpus node");
     node_pag.shutdown().expect("shutdown pagination node");
+}
+
+#[cfg(unix)]
+#[test]
+fn raptorq_recovers_pc9g_segment_stored_repository_after_segments_and_manifests_loss() {
+    let format = GitHashAlgorithm::Sha256;
+    let scratch = Scratch::new("raptorq-pc9g-seg-loss");
+    let (node, config) = open_node(&scratch.0, "node", format);
+    let git_dir = scratch.0.join("git");
+    init_bare_git_dir(&git_dir, format);
+
+    // Build 8 commits + a 512 KiB pseudo-random blob so import stores the
+    // batch inside a pc9g `.seg` under `segments/` rather than loose objects.
+    let mut parent: Option<GitOid> = None;
+    let mut tracked_blobs: Vec<(GitOid, Vec<u8>)> = Vec::new();
+    for idx in 0_u32..24 {
+        let body = if idx == 23 {
+            let mut big = Vec::with_capacity(512 * 1024);
+            let mut state: u64 = 0x5E67_1234_ABCD_EF01;
+            for _ in 0..(512 * 1024) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                big.push((state & 0xFF) as u8);
+            }
+            big
+        } else {
+            format!("pc9g-segment-commit-{idx:02}-payload\n").into_bytes()
+        };
+        let blob = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &body);
+        tracked_blobs.push((blob, body));
+        let tree = write_tree(
+            &git_dir,
+            format,
+            vec![("100644", format!("file-{idx:02}.bin"), blob)],
+        );
+        let parents: Vec<GitOid> = parent.into_iter().collect();
+        let commit = write_commit(
+            &git_dir,
+            format,
+            tree,
+            &parents,
+            &format!("segment commit {idx}"),
+            900 + u64::from(idx),
+        );
+        parent = Some(commit);
+    }
+    let tip = parent.expect("tip commit");
+    fs::write(git_dir.join("refs/heads/main"), format!("{tip}\n")).expect("main ref");
+    seed_node(&node, &git_dir, b"pc9g-segment-seed");
+
+    let storage_root = scratch.0.join("node");
+    let segments_dir = storage_root.join("segments");
+    assert!(
+        segments_dir.is_dir(),
+        "batch import of 72 objects (>= SEGMENT_BATCH_MIN_OBJECTS=64) must store objects in pc9g segments/"
+    );
+
+    let external_store = scratch.0.join("external-seg-domain");
+    let key_path = scratch.0.join("external-seg.key");
+    let ring = RaptorKeyRing::generate_random().expect("generate key ring");
+    ring.save_private_file(&key_path).expect("save key file");
+
+    let prot = node
+        .runtime()
+        .block_on(node.protect_raptorq_microsegments_in(
+            &node.request_context(),
+            RaptorProtectOptions {
+                repair_store: Some(external_store.clone()),
+                failure_domain_label: Some("seg-rack-b".to_owned()),
+                require_distinct_failure_domain: true,
+                key_file: Some(key_path.clone()),
+                segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
+                ..RaptorProtectOptions::default()
+            },
+        ))
+        .expect("protect pc9g segment-stored repository");
+    assert_eq!(prot.objects_oversized_skipped, 0);
+    assert_eq!(prot.objects_protected, prot.objects_in_closure);
+    assert!(prot.total_storage_amplification_per_mille > prot.coding_amplification_per_mille);
+    node.shutdown()
+        .expect("shutdown before primary segment loss");
+
+    // Simulate catastrophic primary loss: move BOTH `segments/` and `manifests/`
+    // (and any `objects/`) out of `<storage_root>`.
+    let displaced = scratch.0.join("displaced-primary");
+    fs::create_dir_all(&displaced).expect("displaced dir");
+    for sub in ["segments", "manifests", "objects"] {
+        let p = storage_root.join(sub);
+        if p.exists() {
+            fs::rename(&p, displaced.join(sub)).expect("move primary dir aside");
+        }
+    }
+
+    let damaged = reopen_node(&config);
+    assert!(
+        damaged.read_git_object(tip).is_err(),
+        "primary read must fail after segments/ and manifests/ loss"
+    );
+
+    // Recover 100% of closure objects from the external RaptorQ custody domain!
+    let repaired = damaged
+        .runtime()
+        .block_on(damaged.scrub_and_repair_in(
+            &damaged.request_context(),
+            NodeRepairOptions {
+                apply: true,
+                repair_store: Some(external_store),
+                key_file: Some(key_path),
+                drop_source_symbols_for_drill: 1,
+                ..NodeRepairOptions::default()
+            },
+        ))
+        .expect("repair pc9g segment-stored repo from external domain");
+    assert_eq!(repaired.health.repairs_refused, 0);
+    assert!(repaired.repair_refusals.is_empty());
+    assert_eq!(repaired.objects_repaired, prot.objects_in_closure);
+    damaged.shutdown().expect("shutdown after repair");
+
+    // Cold reopen must read every blob and commit byte-for-byte identically!
+    let verified = reopen_node(&config);
+    assert!(verified.read_git_object(tip).is_ok());
+    for (oid, expected_body) in &tracked_blobs {
+        let obj = verified
+            .read_git_object(*oid)
+            .expect("repaired segment object must read cleanly after cold reopen");
+        assert_eq!(obj.payload(), expected_body.as_slice());
+    }
+    verified.shutdown().expect("shutdown verified node");
 }

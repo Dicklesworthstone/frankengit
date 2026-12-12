@@ -503,7 +503,7 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
         let close = node.shutdown().err().map(|e| e.to_string());
         let report = result.map_err(|e| e.to_string())?;
         let line = format!(
-            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
+            "{{\"schema\":\"frankengit.cli.repair_protect.v1\",\"authority_head\":{},\"snapshot_token\":{},\"durable_class\":{},\"coding_profile\":{},\"key_epoch\":{},\"failure_domain\":{},\"distinct_failure_domain_path\":{},\"distinct_failure_domain_device\":{},\"same_device_warning\":{},\"objects_in_closure\":{},\"objects_protected\":{},\"objects_oversized_skipped\":{},\"microsegments_created\":{},\"tier0_microsegments_created\":{},\"tier1_medium_segments_created\":{},\"tier2_large_segments_created\":{},\"raw_object_bytes\":{},\"microsegment_bytes\":{},\"raptorq_symbol_bytes\":{},\"persisted_bundle_bytes\":{},\"triple_replica_bytes\":{},\"coding_amplification_per_mille\":{},\"total_storage_amplification_per_mille\":{},\"coding_beats_triple_replica\":{},\"node_closed\":{}}}",
             quote(&report.authority_head.to_string()),
             quote(&head_token(report.authority_head)),
             quote(report.durable_class),
@@ -526,9 +526,17 @@ pub fn run_repair(args: &[String]) -> Result<u8, String> {
             report.persisted_bundle_bytes,
             report.triple_replica_bytes,
             report.coding_amplification_per_mille,
+            report.total_storage_amplification_per_mille,
             report.coding_beats_triple_replica,
             close.is_none(),
         );
+        if report.objects_oversized_skipped > 0 {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "warning: fg repair protect skipped {} object(s) exceeding the 4.125 MiB multi-tier RaptorQ segment ceiling; primary loss of those objects will NOT be recoverable from external custody",
+                report.objects_oversized_skipped
+            );
+        }
         writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
         if let Some(error) = close {
             return Err(error);

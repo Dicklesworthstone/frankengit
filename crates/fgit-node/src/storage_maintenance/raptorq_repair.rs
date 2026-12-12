@@ -157,8 +157,12 @@ pub struct RaptorProtectReport {
     pub raptorq_symbol_bytes: u64,
     pub persisted_bundle_bytes: u64,
     pub triple_replica_bytes: u64,
-    /// Total symbol bytes vs raw object bytes, in per-mille.
+    /// External custody symbol bytes vs raw object bytes, in per-mille.
     pub coding_amplification_per_mille: u64,
+    /// Total storage (primary raw object bytes + persisted external custody
+    /// bundle bytes) vs raw object bytes, in per-mille (honest total overhead
+    /// while the full primary copy is retained alongside external custody).
+    pub total_storage_amplification_per_mille: u64,
     /// `raptorq_symbol_bytes < triple_replica_bytes` on the protected segments.
     pub coding_beats_triple_replica: bool,
     pub manifest_ids: Vec<SegmentManifestId>,
@@ -256,6 +260,8 @@ pub struct NodeRepairReport {
     pub objects_repaired: usize,
     pub dry_run_repairable_targets: usize,
     pub scrub_pages: Vec<ScrubReport>,
+    /// Typed per-target `RaptorRefusal` reasons observed during this walk.
+    pub repair_refusals: Vec<RaptorRefusal>,
     pub health: DurabilityHealthMetrics,
 }
 
@@ -491,6 +497,7 @@ struct FileDurabilityHealthLedger<'a> {
     storage_root: PathBuf,
     log_path: PathBuf,
     health: RefCell<DurabilityHealth>,
+    refusals: RefCell<Vec<RaptorRefusal>>,
     apply: bool,
     live: &'a dyn Fn() -> bool,
 }
@@ -502,6 +509,13 @@ impl DurabilityHealthLedger for FileDurabilityHealthLedger<'_> {
         }
         let mut next = self.health.borrow().clone();
         next.apply(&record)?;
+        if let HealthRecord::Repair {
+            outcome: fgit_repair::RepairOutcome::Refused(ref refusal),
+            ..
+        } = record
+        {
+            self.refusals.borrow_mut().push(refusal.clone());
+        }
         if self.apply {
             let line = format!(
                 "{{\"schema\":\"frankengit.durability_health.v1\",\"sequence\":{},\"record\":\"{record:?}\"}}",
@@ -1266,6 +1280,15 @@ impl OneNode {
                 .checked_div(raw_object_bytes)
                 .unwrap_or(0)
         };
+        let total_storage_amplification_per_mille = if raw_object_bytes == 0 {
+            0
+        } else {
+            raw_object_bytes
+                .saturating_add(persisted_bundle_bytes)
+                .saturating_mul(1_000)
+                .checked_div(raw_object_bytes)
+                .unwrap_or(0)
+        };
         let coding_beats_triple_replica =
             raw_object_bytes > 0 && raptorq_symbol_bytes < triple_replica_bytes;
         let uses_multi_tier = tier1_medium_segments_created > 0 || tier2_large_segments_created > 0;
@@ -1302,6 +1325,7 @@ impl OneNode {
             persisted_bundle_bytes,
             triple_replica_bytes,
             coding_amplification_per_mille,
+            total_storage_amplification_per_mille,
             coding_beats_triple_replica,
             manifest_ids,
         })
@@ -1492,6 +1516,7 @@ impl OneNode {
                             objects_repaired: 0,
                             dry_run_repairable_targets: 0,
                             scrub_pages: Vec::new(),
+                            repair_refusals: Vec::new(),
                             health: DurabilityHealth::default().metrics(),
                         },
                         ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]),
@@ -1545,6 +1570,7 @@ impl OneNode {
                     storage_root: self.storage_root.clone(),
                     log_path: self.maintenance_root().join("health.log"),
                     health: RefCell::new(DurabilityHealth::default()),
+                    refusals: RefCell::new(Vec::new()),
                     apply: options.apply,
                     live: &live,
                 };
@@ -1693,6 +1719,7 @@ impl OneNode {
                 ]);
                 let key_epochs_verified: Vec<u32> =
                     verified_epochs.into_inner().into_iter().collect();
+                let repair_refusals = health_ledger.refusals.into_inner();
                 Ok((
                     NodeRepairReport {
                         authority_head,
@@ -1717,6 +1744,7 @@ impl OneNode {
                         objects_repaired: source.objects_repaired.get(),
                         dry_run_repairable_targets: source.dry_run_repairable.get(),
                         scrub_pages,
+                        repair_refusals,
                         health,
                     },
                     consumed,

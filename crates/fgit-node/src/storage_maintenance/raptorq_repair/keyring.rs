@@ -856,4 +856,167 @@ mod tests {
         assert!(RaptorKeyRing::load_private_file(&key_path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn symbol_mac_depends_on_secret_and_refuses_secretless_hkdf_forgery() {
+        use fgit_object_fabric::{
+            CryptoDigest, DigestAlgorithm, MicrosegmentBuilder, ObjectEnvelope, ObjectKind,
+            SegmentLimits, SegmentRecordInput,
+        };
+        use fgit_raptorq::{
+            DEFAULT_REPAIR_OVERHEAD_PER_MILLE, RaptorRefusal, RaptorSegmentTier, protect_segment,
+            reconstruct_microsegment,
+        };
+        use fgit_types::GitHashAlgorithm;
+
+        let (tenant, repo, incarnation) = ids();
+        let ring_a = RaptorKeyRing::from_root_secret(KeyEpoch::FIRST, [0xA1; 32]);
+        let ring_b = RaptorKeyRing::from_root_secret(KeyEpoch::FIRST, [0xB2; 32]);
+        let (meta_a, ctx_a) = ring_a
+            .issuing_context(tenant, repo, incarnation)
+            .expect("issue context A");
+        // Derive two contexts with IDENTICAL public inputs (epoch, tenant, repo,
+        // incarnation, key_commitment) differing ONLY in the root secret!
+        let ctx_b_same_public = derive_symbol_security_context(
+            &[0xB2; 32],
+            KeyEpoch::FIRST,
+            tenant,
+            repo,
+            incarnation,
+            &meta_a.key_commitment,
+        );
+        // Secret-less attacker uses all-zero secret (and empty-secret HKDF)
+        // with the EXACT same public HKDF info bytes and salt!
+        let attacker_zero_secret = derive_symbol_security_context(
+            &[0x00; 32],
+            KeyEpoch::FIRST,
+            tenant,
+            repo,
+            incarnation,
+            &meta_a.key_commitment,
+        );
+        let purpose_tag = KeyPurpose::Recovery.tag().as_bytes();
+        let mut exact_public_info = Vec::new();
+        exact_public_info.push(u8::try_from(purpose_tag.len()).unwrap());
+        exact_public_info.extend_from_slice(purpose_tag);
+        exact_public_info.extend_from_slice(&KeyPurpose::Recovery.code_point().to_be_bytes());
+        exact_public_info.extend_from_slice(&KeyEpoch::FIRST.get().to_be_bytes());
+        exact_public_info.extend_from_slice(tenant.as_bytes());
+        exact_public_info.extend_from_slice(repo.as_bytes());
+        exact_public_info.extend_from_slice(incarnation.as_bytes());
+        exact_public_info.extend_from_slice(&meta_a.key_commitment);
+        let attacker_empty_secret = SecurityContext::new(
+            AuthKey::from_bytes(derive_key(
+                RAPTORQ_SYMBOL_AUTH_SALT,
+                &[],
+                &exact_public_info,
+            ))
+            .expect("32-byte key"),
+        );
+
+        let limits = SegmentLimits::default();
+        let payload = b"secret-dependent-mac-test-payload\n";
+        let oid = fgit_crypto::git_object_id(
+            GitHashAlgorithm::Sha256,
+            fgit_crypto::GitObjectKind::Blob,
+            payload,
+        );
+        let payload_commitment = CryptoDigest
+            .payload_commitment(ObjectKind::Blob, payload)
+            .expect("payload commitment");
+        let envelope = ObjectEnvelope::new(
+            b"ns-mac-test".to_vec(),
+            oid,
+            ObjectKind::Blob,
+            u64::try_from(payload.len()).expect("len fits u64"),
+            payload_commitment,
+            b"canonical-codec".to_vec(),
+            payload_commitment,
+            None,
+            &limits,
+        )
+        .expect("valid envelope");
+        let mut builder = MicrosegmentBuilder::new(&CryptoDigest, limits.clone());
+        builder
+            .push(SegmentRecordInput {
+                envelope,
+                payload: payload.to_vec(),
+            })
+            .expect("push record");
+        let seg = builder.build().expect("build segment");
+
+        let prot_a = protect_segment(
+            seg.as_bytes(),
+            &limits,
+            RaptorSegmentTier::MicrosegmentV1,
+            DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+            &ctx_a,
+        )
+        .expect("protect with secret A");
+        let prot_b = protect_segment(
+            seg.as_bytes(),
+            &limits,
+            RaptorSegmentTier::MicrosegmentV1,
+            DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+            &ctx_b_same_public,
+        )
+        .expect("protect with secret B on identical public inputs");
+        assert_eq!(
+            prot_a.symbols()[0].symbol().data(),
+            prot_b.symbols()[0].symbol().data(),
+            "encoded symbol payload bytes must be identical for the same segment"
+        );
+        let wire_a = prot_a.encode_wire_v2(meta_a).expect("encode wire A");
+        let wire_b = prot_b.encode_wire_v2(meta_a).expect("encode wire B");
+        assert_ne!(
+            wire_a, wire_b,
+            "two different root secrets with identical public inputs MUST produce distinct MAC tags"
+        );
+
+        // Both secret-less HKDF forgeries and wrong-secret bundle MUST fail
+        // closed with AuthenticationRejected!
+        let verify_a = ring_a
+            .verifying_context(tenant, repo, incarnation, meta_a)
+            .expect("verify context A");
+        let err_b = reconstruct_microsegment(prot_b.scope(), prot_b.symbols(), &limits, &verify_a)
+            .expect_err("different root secret with identical public inputs must reject");
+        assert!(
+            matches!(err_b, RaptorRefusal::AuthenticationRejected),
+            "different root secret must return AuthenticationRejected, got {err_b:?}"
+        );
+        for (label, attacker_ctx) in [
+            ("all-zero secret HKDF", attacker_zero_secret),
+            ("empty secret HKDF", attacker_empty_secret),
+        ] {
+            let forged = protect_segment(
+                seg.as_bytes(),
+                &limits,
+                RaptorSegmentTier::MicrosegmentV1,
+                DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+                &attacker_ctx,
+            )
+            .expect("attacker encodes forged bundle");
+            let err =
+                reconstruct_microsegment(forged.scope(), forged.symbols(), &limits, &verify_a)
+                    .expect_err("secret-less HKDF forgery must be rejected");
+            assert!(
+                matches!(err, RaptorRefusal::AuthenticationRejected),
+                "{label} must return AuthenticationRejected, got {err:?}"
+            );
+        }
+
+        // Cross-ring verification (ring_b verifying ring_a's bundle) also rejects!
+        assert!(matches!(
+            ring_b.verifying_context(tenant, repo, incarnation, meta_a),
+            Err(StorageMaintenanceRefusal::Raptor(
+                RaptorRefusal::AuthenticationRejected
+            ))
+        ));
+
+        // Permitted twin: genuine secret A verifies and reconstructs cleanly!
+        let verified =
+            reconstruct_microsegment(prot_a.scope(), prot_a.symbols(), &limits, &verify_a)
+                .expect("genuine secret A must verify and reconstruct");
+        assert_eq!(verified.bytes(), seg.as_bytes());
+    }
 }
