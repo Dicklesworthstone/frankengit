@@ -21,6 +21,7 @@
 //!    state (all 33 canonical scopes + expiry), and non-vacuous elimination of
 //!    file-only rogue entries on both HTTP and SSH.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,7 +39,9 @@ use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_ALL, DeployKeyAction, Deplo
 use fgit_forge::{AccountNumber, DeployKeyNumber, ExpectedVersion, PrincipalTokenNumber};
 use fgit_identity::deploy_key::DeployKeyRefusal;
 use fgit_identity::session::AuthenticationStrength;
-use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
+use fgit_node::smart_http::server::{
+    HttpRepositoryRoute, HttpRepositoryServices, LoadedHttpCredentialGrant,
+};
 use fgit_node::{
     AccountOperationRefusal, CanonicalDeployKeyAuthorizer, CreateAccountAgentCredentialRequest,
     CreateAccountTokenRequest, FileDeployKeyAuthorizer, IdentityAuthorityConfig,
@@ -1179,11 +1182,13 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
 
     // Issue 4 tokens:
     // #1 active with ALL 7 previously-v3-dropped scopes (`source-*`, `milestones-*`)
-    //    plus `read`/`receive`/`issues-read` and explicit `expires_at`,
-    // #2 active never-expiring with ONLY `source-read,milestones-read` (no `read`),
+    //    plus `read`/`receive`/`issues-read`, a non-trivial `ref_scope_spec`, and explicit `expires_at`,
+    // #2 active never-expiring with ONLY `source-read,milestones-read` (no `read`), unrestricted ref scope,
     // #3 revoked,
     // #4 already expired.
     let active_exp_ts = now + 3600;
+    let feature_prefix_hex = fgit_crypto::lowercase_hex(b"refs/heads/feature/");
+    let active_ref_scope_spec = format!("prefix:{feature_prefix_hex}");
     let active_tok = node
         .runtime()
         .block_on(node.create_account_token_in(
@@ -1204,7 +1209,7 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
                     "source-publish".into(),
                     "source-read".into(),
                 ],
-                ref_scope_spec: String::new(),
+                ref_scope_spec: active_ref_scope_spec.clone(),
                 expires_at: Some(active_exp_ts),
                 label: "active-full".into(),
             },
@@ -1405,23 +1410,210 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     assert!(ssh_1.contains(&hex_32(&ssh_active)));
     assert!(!ssh_1.contains(&hex_32(&ssh_removed)));
     assert_eq!(ssh_1.lines().count(), 2); // header + 1 active key
+
+    // Build the exact canonical expected-grant map from live canonical token state
+    // BEFORE moving `node` into the HTTP server thread, then verify the regenerated
+    // v4 file through the REAL production `CredentialSource::File` loader and pure
+    // file authenticator (bypassing canonical_tokens interception completely!).
+    let canonical_tokens = node
+        .runtime()
+        .block_on(node.list_account_tokens_in(&req, AccountNumber::FIRST))
+        .unwrap();
+    let expected_canonical_grants: BTreeMap<[u8; 32], LoadedHttpCredentialGrant> = canonical_tokens
+        .into_iter()
+        .filter(|tok| tok.is_active() && tok.expires_at.is_none_or(|exp| now < exp))
+        .map(|tok| {
+            let ref_field = if tok.ref_scope_spec.is_empty() {
+                "all"
+            } else {
+                tok.ref_scope_spec.as_str()
+            };
+            let parsed_ref_scope =
+                fgit_types::ref_write_scope::RefWriteScope::parse(ref_field).unwrap();
+            (
+                tok.token_sha256,
+                LoadedHttpCredentialGrant {
+                    token_sha256: tok.token_sha256,
+                    principal: tok.principal,
+                    scopes: tok.scopes.into_iter().collect::<BTreeSet<String>>(),
+                    ref_write_scope: parsed_ref_scope,
+                    expires_at: tok.expires_at,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(expected_canonical_grants.len(), 2);
     drop(req);
+
+    // Helper: parse a candidate derived file through the REAL production
+    // `CredentialSource::File` loader + pure file authenticator (never touching
+    // canonical state) and compare every loaded grant verbatim against canonical state.
+    let verify_file_matches_canonical = |candidate_path: &Path,
+                                         active_raw: &[(&str, [u8; 32])],
+                                         refused_raw: &[&str]|
+     -> Result<(), String> {
+        let loaded = node
+            .load_smart_http_credentials_file_grants(candidate_path)
+            .map_err(|e| format!("file loader rejected table: {e}"))?;
+        let loaded_map: BTreeMap<[u8; 32], LoadedHttpCredentialGrant> = loaded
+            .into_iter()
+            .map(|grant| (grant.token_sha256, grant))
+            .collect();
+        if loaded_map.len() != expected_canonical_grants.len() {
+            return Err(format!(
+                "loaded grant count {} != canonical count {}",
+                loaded_map.len(),
+                expected_canonical_grants.len()
+            ));
+        }
+        for (digest, expected) in &expected_canonical_grants {
+            let actual = loaded_map
+                .get(digest)
+                .ok_or_else(|| format!("missing canonical token {}", hex_32(digest)))?;
+            if actual != expected {
+                return Err(format!(
+                    "grant mismatch for {}: actual={actual:?} expected={expected:?}",
+                    hex_32(digest)
+                ));
+            }
+        }
+        for &(raw_secret, digest) in active_raw {
+            let expected = expected_canonical_grants
+                .get(&digest)
+                .ok_or_else(|| format!("test bug: missing expected {}", hex_32(&digest)))?;
+            let auth_header = format!("Bearer {raw_secret}");
+            let authed = node
+                .authenticate_smart_http_credentials_file_at(
+                    candidate_path,
+                    Some(&auth_header),
+                    now,
+                )
+                .map_err(|e| format!("file auth refused active token {}: {e}", hex_32(&digest)))?;
+            if &authed != expected {
+                return Err(format!(
+                    "authenticated grant mismatch for {}: actual={authed:?} expected={expected:?}",
+                    hex_32(&digest)
+                ));
+            }
+            match expected.expires_at {
+                Some(exp) => {
+                    if node
+                        .authenticate_smart_http_credentials_file_at(
+                            candidate_path,
+                            Some(&auth_header),
+                            exp,
+                        )
+                        .is_ok()
+                    {
+                        return Err(format!(
+                            "file auth failed to enforce expiry at now=={exp} for {}",
+                            hex_32(&digest)
+                        ));
+                    }
+                }
+                None => {
+                    node.authenticate_smart_http_credentials_file_at(
+                        candidate_path,
+                        Some(&auth_header),
+                        now + 10_000_000,
+                    )
+                    .map_err(|e| format!("never-expiring token refused in future: {e}"))?;
+                }
+            }
+        }
+        for &raw_secret in refused_raw {
+            let auth_header = format!("Bearer {raw_secret}");
+            if node
+                .authenticate_smart_http_credentials_file_at(
+                    candidate_path,
+                    Some(&auth_header),
+                    now,
+                )
+                .is_ok()
+            {
+                return Err("file auth accepted a refused/revoked/expired/rogue token".into());
+            }
+        }
+        Ok(())
+    };
 
     // Plant a rogue file-only HTTP token (64-hex file token, since `fg_pat_`
     // tokens are always intercepted and verified live against canonical state)
     // and a rogue SSH key, PROVE BOTH ARE ACCEPTED BEFORE REGENERATION
     // (non-vacuous negative control!), THEN regenerate atomically from canonical
-    // state and verify the live file-backed HTTP server and FileDeployKeyAuthorizer
-    // reproduce exact canonical grants and reject every rogue/revoked/expired credential!
+    // state and verify BOTH the real `CredentialSource::File` loader/authenticator
+    // AND the live file-backed HTTP server / FileDeployKeyAuthorizer!
     let http_file = dir.path().join("http.creds");
     let ssh_file = dir.path().join("ssh.keys");
     let rogue_http_token = "9999999999999999999999999999999999999999999999999999999999999999";
     let rogue_http_hash = sha256_digest(rogue_http_token.as_bytes());
     let rogue_key = test_pubkey(0x99);
-    // Validate the clean regenerated v4 table parses cleanly through `OneNode`.
+    let active_raw_pairs = [
+        (active_tok.raw_token.as_str(), active_tok.token_sha256),
+        (
+            never_source_tok.raw_token.as_str(),
+            never_source_tok.token_sha256,
+        ),
+    ];
+    let refused_raw_list = [
+        rogue_http_token,
+        revoked_tok.raw_token.as_str(),
+        expired_tok.raw_token.as_str(),
+    ];
+
+    // 1. Permitted twin: clean regenerated v4 file parses through the real
+    //    `CredentialSource::File` loader and matches EVERY canonical grant verbatim
+    //    (principal, exact scope set, non-trivial RefWriteScope, and expiry).
     write_private_derived_file_atomic(&http_file, http_1.as_bytes()).unwrap();
     node.validate_smart_http_credentials_file(&http_file)
         .unwrap();
+    verify_file_matches_canonical(&http_file, &active_raw_pairs, &refused_raw_list).expect(
+        "regenerated v4 file must reproduce exact canonical grants via CredentialSource::File",
+    );
+
+    // 2. Negative twins (catching M1 zero-grant, M2 per-token scope drift, M3 ref-scope
+    //    drift, and M4 expiry drift through the exact same real loader comparison!):
+    let mutated_file = dir.path().join("http.mutated.creds");
+    let header_only = format!("{}\n", http_1.lines().next().unwrap());
+    write_private_derived_file_atomic(&mutated_file, header_only.as_bytes()).unwrap();
+    assert!(
+        verify_file_matches_canonical(&mutated_file, &active_raw_pairs, &refused_raw_list).is_err(),
+        "M1 negative twin: header-only zero-grant v4 file must fail canonical grant comparison"
+    );
+
+    let m2_scope_drift = http_1.replace("source-read,milestones-read", "read");
+    assert_ne!(
+        m2_scope_drift, http_1,
+        "M2 fixture must mutate token #2 scope"
+    );
+    write_private_derived_file_atomic(&mutated_file, m2_scope_drift.as_bytes()).unwrap();
+    assert!(
+        verify_file_matches_canonical(&mutated_file, &active_raw_pairs, &refused_raw_list).is_err(),
+        "M2 negative twin: per-token scope drift (source-read,milestones-read -> read) must be caught"
+    );
+
+    let m3_ref_scope_drift = http_1.replace(&active_ref_scope_spec, "all");
+    assert_ne!(
+        m3_ref_scope_drift, http_1,
+        "M3 fixture must mutate token #1 ref scope"
+    );
+    write_private_derived_file_atomic(&mutated_file, m3_ref_scope_drift.as_bytes()).unwrap();
+    assert!(
+        verify_file_matches_canonical(&mutated_file, &active_raw_pairs, &refused_raw_list).is_err(),
+        "M3 negative twin: ref-scope drift on token #1 must be caught"
+    );
+
+    let m4_expiry_drift = http_1.replace(&format!("expires:{active_exp_ts}"), "never");
+    assert_ne!(
+        m4_expiry_drift, http_1,
+        "M4 fixture must mutate token #1 expiry"
+    );
+    write_private_derived_file_atomic(&mutated_file, m4_expiry_drift.as_bytes()).unwrap();
+    assert!(
+        verify_file_matches_canonical(&mutated_file, &active_raw_pairs, &refused_raw_list).is_err(),
+        "M4 negative twin: expiry drift (expires:<ts> -> never) must be caught"
+    );
+
     write_private_derived_file_atomic(
         &http_file,
         format!(
@@ -1432,6 +1624,10 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
         .as_bytes(),
     )
     .unwrap();
+    assert!(
+        verify_file_matches_canonical(&http_file, &active_raw_pairs, &refused_raw_list).is_err(),
+        "rogue-tainted derived file must fail canonical grant comparison before regeneration"
+    );
     write_private_derived_file_atomic(
         &ssh_file,
         format!("{ssh_1}{} {} read,write all\n", hex_32(&rogue_key), BOB).as_bytes(),
@@ -1525,8 +1721,9 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     );
     assert_eq!(st_src1, 200, "{body_src1}");
     // - Active token #2 (ONLY `source-read,milestones-read`, NO `read`!):
-    //   REFUSED 403 on Git upload-pack, PERMITTED 200 on `/api/v1/default-branch`!
-    //   This directly proves `source-read` survived v4 regeneration end-to-end.
+    //   Live HTTP requests authenticate `fg_pat_` tokens against canonical state
+    //   (403 on Git upload-pack, 200 on `/api/v1/default-branch`); exact derived v4
+    //   file grant parity is independently verified above via `CredentialSource::File`.
     let (st_src2_git, body_src2_git) = http_call(
         addr,
         "GET",
@@ -1536,7 +1733,7 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     );
     assert_eq!(
         st_src2_git, 403,
-        "source-only token must not gain Git read: {body_src2_git}"
+        "source-only canonical token must not gain Git read: {body_src2_git}"
     );
     let (st_src2_api, body_src2_api) = http_call(
         addr,
@@ -1547,7 +1744,7 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     );
     assert_eq!(
         st_src2_api, 200,
-        "source-read scope must survive derived v4 file regeneration: {body_src2_api}"
+        "live HTTP route must accept canonical source-read token: {body_src2_api}"
     );
 
     stop_flag.store(true, Ordering::Release);

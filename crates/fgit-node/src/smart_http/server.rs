@@ -74,6 +74,7 @@ use crate::{
     MAX_CONCURRENT_WRITERS, NodeConfig, NodeReceiveTransportRefusal, NodeRefusal, OneNode,
     PushQuota, WriterGate,
 };
+pub use credentials::LoadedHttpCredentialGrant;
 use credentials::{Binding, CredentialFailure, CredentialSource};
 
 // Offer Basic first so ordinary Git credential helpers can negotiate a token
@@ -313,6 +314,32 @@ impl OneNode {
     ) -> Result<(), NodeSmartHttpRefusal> {
         self.smart_http_credentials_source(path)
             .validate()
+            .map_err(credential_error)
+    }
+
+    /// Parse an operator credential table through the production
+    /// `CredentialSource::File` loader and return every non-secret grant bound
+    /// to this exact node (principal, scopes, ref-write ceiling, expiry).
+    pub fn load_smart_http_credentials_file_grants(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<LoadedHttpCredentialGrant>, NodeSmartHttpRefusal> {
+        self.smart_http_credentials_source(path)
+            .load_file_grants()
+            .map_err(credential_error)
+    }
+
+    /// Authenticate one HTTP `Authorization` header strictly against the
+    /// operator credential table via `CredentialSource::File` at `now` seconds
+    /// (without consulting live canonical token records).
+    pub fn authenticate_smart_http_credentials_file_at(
+        &self,
+        path: &Path,
+        authorization: Option<&str>,
+        now: u64,
+    ) -> Result<LoadedHttpCredentialGrant, NodeSmartHttpRefusal> {
+        self.smart_http_credentials_source(path)
+            .authenticate_file_token_at(authorization, now)
             .map_err(credential_error)
     }
 

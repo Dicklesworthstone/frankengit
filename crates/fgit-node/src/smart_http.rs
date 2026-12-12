@@ -9,7 +9,9 @@ mod command_limit;
 mod ingress;
 mod receive_session;
 pub mod server;
-pub use server::{source_agent_context_json, source_index_json, source_retrieval_json};
+pub use server::{
+    LoadedHttpCredentialGrant, source_agent_context_json, source_index_json, source_retrieval_json,
+};
 mod upload_refusal;
 mod verdict;
 

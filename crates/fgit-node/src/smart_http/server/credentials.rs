@@ -235,6 +235,88 @@ impl Scope {
     const fn mask(self) -> u64 {
         1_u64 << (self as u8)
     }
+
+    const ALL: [Self; 37] = [
+        Self::Read,
+        Self::Receive,
+        Self::IssuesRead,
+        Self::IssuesWrite,
+        Self::OutcomesRead,
+        Self::PullsRead,
+        Self::PullsWrite,
+        Self::ReviewsRead,
+        Self::ReviewsWrite,
+        Self::MergesWrite,
+        Self::ProtectionRead,
+        Self::ProtectionWrite,
+        Self::LfsRead,
+        Self::LfsWrite,
+        Self::ArtifactRead,
+        Self::QueuesRead,
+        Self::QueuesWrite,
+        Self::QueuesLand,
+        Self::NotificationsWrite,
+        Self::DiscussionsRead,
+        Self::DiscussionsWrite,
+        Self::SourceRead,
+        Self::SourceHistoryRead,
+        Self::SourceCandidates,
+        Self::SourcePublish,
+        Self::DefaultBranchWrite,
+        Self::SourceVerifiedRead,
+        Self::PullsDiffRead,
+        Self::PullsFeedbackRead,
+        Self::SourceBranchCreate,
+        Self::PullsCheckEvidenceRead,
+        Self::ReleasesRead,
+        Self::ReleasesWrite,
+        Self::AttachmentsRead,
+        Self::AttachmentsWrite,
+        Self::MilestonesRead,
+        Self::MilestonesWrite,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Receive => "receive",
+            Self::IssuesRead => "issues-read",
+            Self::IssuesWrite => "issues-write",
+            Self::OutcomesRead => "outcomes-read",
+            Self::PullsRead => "pulls-read",
+            Self::PullsWrite => "pulls-write",
+            Self::ReviewsRead => "reviews-read",
+            Self::ReviewsWrite => "reviews-write",
+            Self::MergesWrite => "merges-write",
+            Self::ProtectionRead => "protection-read",
+            Self::ProtectionWrite => "protection-write",
+            Self::LfsRead => "lfs-read",
+            Self::LfsWrite => "lfs-write",
+            Self::ArtifactRead => "artifact-read",
+            Self::QueuesRead => "queues-read",
+            Self::QueuesWrite => "queues-write",
+            Self::QueuesLand => "queues-land",
+            Self::NotificationsWrite => "notifications-write",
+            Self::DiscussionsRead => "discussions-read",
+            Self::DiscussionsWrite => "discussions-write",
+            Self::SourceRead => "source-read",
+            Self::SourceHistoryRead => "source-history-read",
+            Self::SourceCandidates => "source-candidates",
+            Self::SourcePublish => "source-publish",
+            Self::DefaultBranchWrite => "default-branch-write",
+            Self::SourceVerifiedRead => "source-verified-read",
+            Self::PullsDiffRead => "pulls-diff-read",
+            Self::PullsFeedbackRead => "pulls-feedback-read",
+            Self::SourceBranchCreate => "source-branch-create",
+            Self::PullsCheckEvidenceRead => "pulls-check-evidence-read",
+            Self::ReleasesRead => "releases-read",
+            Self::ReleasesWrite => "releases-write",
+            Self::AttachmentsRead => "attachments-read",
+            Self::AttachmentsWrite => "attachments-write",
+            Self::MilestonesRead => "milestones-read",
+            Self::MilestonesWrite => "milestones-write",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -252,6 +334,27 @@ impl Scopes {
     const fn insert(&mut self, scope: Scope) {
         self.0 |= scope.mask();
     }
+
+    fn names(self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for scope in Scope::ALL {
+            if self.contains(scope) {
+                out.insert(scope.name().to_owned());
+            }
+        }
+        out
+    }
+}
+
+/// Non-secret grant summary parsed through the production `CredentialSource::File`
+/// loader (`frankengit-http-credentials-v1..v4`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedHttpCredentialGrant {
+    pub token_sha256: [u8; 32],
+    pub principal: PrincipalId,
+    pub scopes: BTreeSet<String>,
+    pub ref_write_scope: Option<RefWriteScope>,
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -563,6 +666,52 @@ impl CredentialSource {
             | Self::Static { .. } => Ok(()),
             Self::File { path, binding } => load(path, *binding).map(|_| ()),
         }
+    }
+
+    pub fn load_file_grants(&self) -> Result<Vec<LoadedHttpCredentialGrant>, CredentialFailure> {
+        let Self::File { path, binding } = self else {
+            return Err(CredentialFailure::Unavailable);
+        };
+        let entries = load(path, *binding)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| LoadedHttpCredentialGrant {
+                token_sha256: entry.digest,
+                principal: entry.grant.principal,
+                scopes: entry.grant.scopes.names(),
+                ref_write_scope: entry.grant.ref_write_scope.map(|scope| (*scope).clone()),
+                expires_at: entry.expires_at,
+            })
+            .collect())
+    }
+
+    pub fn authenticate_file_token_at(
+        &self,
+        authorization: Option<&str>,
+        now: u64,
+    ) -> Result<LoadedHttpCredentialGrant, CredentialFailure> {
+        let Self::File { path, binding } = self else {
+            return Err(CredentialFailure::Unavailable);
+        };
+        let candidate = credential_digest(authorization)?;
+        let entries = load(path, *binding)?;
+        let mut selected: Option<Entry> = None;
+        for entry in entries {
+            if verify_mac(&entry.digest, &candidate) {
+                selected = Some(entry);
+            }
+        }
+        let entry = selected.ok_or(CredentialFailure::UnknownCredential)?;
+        if entry.expires_at.is_some_and(|exp| now >= exp) {
+            return Err(CredentialFailure::UnknownCredential);
+        }
+        Ok(LoadedHttpCredentialGrant {
+            token_sha256: entry.digest,
+            principal: entry.grant.principal,
+            scopes: entry.grant.scopes.names(),
+            ref_write_scope: entry.grant.ref_write_scope.map(|scope| (*scope).clone()),
+            expires_at: entry.expires_at,
+        })
     }
 
     #[cfg(test)]
