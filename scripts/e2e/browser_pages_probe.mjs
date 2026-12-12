@@ -16,6 +16,7 @@
 //   config: { chrome, profileDir, base, tokens: {full, read, other}, seed: {...},
 //             files: {bundle} }
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -111,6 +112,8 @@ try {
   // in a forbidden twin never hides an error during boot, read or write.
   let page = { errors: [], api: [] };
   let current = 'boot';
+  const editorRoot = new URL('ui/source/', base).href;
+  let editorScripts;
   socket.onmessage = event => {
     const message = JSON.parse(event.data);
     const params = message.params ?? {};
@@ -120,8 +123,13 @@ try {
       page.errors.push({ step: current, kind: 'console', text: params.args?.map(arg => arg.value ?? arg.description).join(' ') });
     } else if (message.method === 'Log.entryAdded' && params.entry?.level === 'error') {
       page.errors.push({ step: current, kind: `log-${params.entry.source}`, text: params.entry.text });
-    } else if (message.method === 'Network.responseReceived' && params.response.url.includes('/api/v1/')) {
-      page.api.push({ step: current, path: new URL(params.response.url).pathname, status: params.response.status });
+    } else if (message.method === 'Network.responseReceived') {
+      const { url, status } = params.response;
+      if (url.includes('/api/v1/')) page.api.push({ step: current, path: new URL(url).pathname, status });
+      if (editorScripts && params.type === 'Script') {
+        const name = url.startsWith(editorRoot) ? url.slice(editorRoot.length) : '';
+        editorScripts.push({ id: params.requestId, status, name: /^[a-z-]+\.mjs$/.test(name) ? name : '' });
+      }
     }
     if (message.id && pending.has(message.id)) {
       const { resolve, reject } = pending.get(message.id);
@@ -175,10 +183,23 @@ try {
   for (const scenario of chosen) {
     page = { errors: [], api: [] };
     current = 'boot';
+    editorScripts = scenario.name === 'source-edit' ? [] : undefined;
     const record = { name: scenario.name, path: scenario.path, booted: false, steps: {}, error: null };
     try {
       await open(scenario.path);
       record.booted = true;
+      // Capture the responses Chrome used at boot, before any scenario reload.
+      // A fresh fetch could return a different build from the one under test.
+      if (editorScripts) {
+        const scripts = editorScripts;
+        editorScripts = undefined;
+        record.modules = [];
+        for (const { id, name, status } of scripts) {
+          const { body, base64Encoded } = await send('Network.getResponseBody', { requestId: id });
+          const digest = createHash('sha256').update(body, base64Encoded ? 'base64' : 'utf8').digest('hex');
+          record.modules.push([name, status, digest]);
+        }
+      }
       for (const [label, run] of Object.entries(scenario.steps)) {
         current = label;
         record.steps[label] = await run({ open, step, upload, tokens: config.tokens, seed: config.seed, files: config.files ?? {} });

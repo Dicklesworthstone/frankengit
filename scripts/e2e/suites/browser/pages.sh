@@ -49,8 +49,9 @@ fge_context driven_browser "$(python3 -c 'import json,sys; print(json.load(open(
 # One row per check: ID, true/false, description. A missing or malformed
 # summary makes every row false rather than skipping it.
 checks() {
-  python3 - "$SUMMARY" <<'PY'
-import json, re, sys
+  python3 - "$SUMMARY" "$E2E_ROOT" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
 
 rows = []
 def check(ident, description, predicate):
@@ -173,6 +174,19 @@ check("PAGES-211", "stock Git reads all 256 bytes after stale selection, cancell
       and set(canonical["refs/heads/main"]["files"]) == set(canonical["refs/heads/main~1"]["files"]) | {"notes.txt", "asset.bin"}
       and [status for path, status in api("source-edit", "write") if path == "source/apply"] == [200]
       and [status for path, status in api("source-edit", "forbidden") if path == "source/apply"] == [403])
+
+def editor_modules_match():
+    # Only read local paths from the reviewed dependency set. Compare a list so
+    # a duplicate response cannot overwrite a different digest for the same URL.
+    browser = Path(sys.argv[2]).parents[1] / "crates/fgit-node/src/smart_http/server/browser"
+    names = ("source-edit-view", "source-edit", "source-edit-patch", "source-edit-lfs",
+             "source-edit-protocol", "pulls-core", "pulls-candidate", "pulls-actions", "pulls-comments")
+    expected = sorted([name + ".mjs", 200, hashlib.sha256((browser / (name + ".mjs")).read_bytes()).hexdigest()]
+                      for name in names)
+    return sorted(pages["source-edit"]["modules"]) == expected
+
+check("PAGES-212", "Chrome loaded exactly the reviewed binary editor modules from this source tree",
+      editor_modules_match)
 for ident, ok, description in rows:
     print(f"{ident}\t{str(ok).lower()}\t{description}")
 PY
@@ -183,7 +197,7 @@ while IFS=$'\t' read -r ident observed description; do
   fge_assert_eq "$ident" true "$observed" "$description"
   rows=$((rows + 1))
 done < <(checks)
-# 4 read-only pages x 4 checks + 9 writing pages x 5 checks + 12 canonical checks.
-fge_assert_eq PAGES-299 73 "$rows" 'every planned check produced a row'
+# 4 read-only pages x 4 checks + 9 writing pages x 5 checks + 13 canonical and module checks.
+fge_assert_eq PAGES-299 74 "$rows" 'every planned check produced a row'
 
 fge_phase teardown
