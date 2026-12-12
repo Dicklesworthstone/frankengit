@@ -17,8 +17,9 @@
 #      ends the session — verifying immediate refusal paired with valid twins.
 #   6. Creates, lists, and revokes sponsored agent credentials (including >30d
 #      refusal vs 30d acceptance).
-#   7. Deterministically regenerates derived HTTP v3 and SSH v2 credential files
-#      (`fg account render-credentials`) and verifies byte-for-byte identity.
+#   7. Deterministically regenerates derived HTTP v4 (all canonical scopes +
+#      expiry) and SSH v2 credential files (`fg account render-credentials`) and
+#      verifies byte-for-byte identity.
 #   8. Registers every minted secret with `fge_register_secret` and asserts that
 #      NO secret token value appears anywhere in the emitted NDJSON log.
 #
@@ -475,6 +476,23 @@ async function main() {
   const repoPath = new URL(repoUrl).pathname;
 
   try {
+    // 5a0. Unauthenticated malformed revoke/remove paths must return 404/400 and NEVER abort release fg!
+    for (const [badSuffix, expectedCode] of [
+      ["/api/v1/account/tokens/revoke", 404],
+      ["/api/v1/account/tokens//revoke", 400],
+      ["/api/v1/account/ssh-keys/remove", 404],
+      ["/api/v1/account/ssh-keys//remove", 400],
+    ]) {
+      const badRes = await httpRequest(`${repoUrl}${badSuffix}`, "POST");
+      assert.equal(
+        badRes.status,
+        expectedCode,
+        `malformed unauthenticated ${badSuffix} must return ${expectedCode}: ${badRes.body}`
+      );
+    }
+    const aliveRes = await httpRequest(`${repoUrl}/api/v1/account`, "GET");
+    assert.equal(aliveRes.status, 401, "server must remain alive after malformed account routes");
+
     // 5a. Stock `git clone` and `git push` over Smart HTTP using account PAT #1!
     const httpHelperDir = path.join(WORK, "http-cred");
     fs.mkdirSync(httpHelperDir, { recursive: true, mode: 0o700 });
@@ -789,7 +807,12 @@ async function main() {
   );
   assert.equal(r1.http_credentials_sha256, r2.http_credentials_sha256);
   assert.equal(r1.ssh_deploy_keys_sha256, r2.ssh_deploy_keys_sha256);
-  assert.equal(fs.readFileSync(httpOut1, "utf8"), fs.readFileSync(httpOut2, "utf8"));
+  const httpRendered = fs.readFileSync(httpOut1, "utf8");
+  assert.equal(httpRendered, fs.readFileSync(httpOut2, "utf8"));
+  assert.ok(
+    httpRendered.startsWith("frankengit-http-credentials-v4 "),
+    `expected v4 derived credentials header, got:\n${httpRendered}`
+  );
   assert.equal(fs.readFileSync(sshOut1, "utf8"), fs.readFileSync(sshOut2, "utf8"));
 
   fs.writeFileSync(SECRETS_FILE, secrets.join("\n") + "\n", { mode: 0o600 });

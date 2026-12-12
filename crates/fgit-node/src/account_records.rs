@@ -63,9 +63,13 @@ use crate::{
 
 const CANONICAL_TOKEN_AUDIENCE: &[u8] = b"frankengit-http-v1";
 
-/// Exact scope declaration order required by `frankengit-http-credentials-v1..v3`
+/// Exact canonical scope declaration order required by
+/// `frankengit-http-credentials-v4`
 /// (`crates/fgit-node/src/smart_http/server/credentials.rs::Scope`).
-const CREDENTIAL_FILE_V3_SCOPE_ORDER: &[&str] = &[
+///
+/// Covers every entry in `fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES`
+/// so regenerating derived HTTP credential files drops zero canonical scopes.
+const CREDENTIAL_FILE_V4_SCOPE_ORDER: &[&str] = &[
     "read",
     "receive",
     "issues-read",
@@ -87,11 +91,22 @@ const CREDENTIAL_FILE_V3_SCOPE_ORDER: &[&str] = &[
     "notifications-write",
     "discussions-read",
     "discussions-write",
+    "source-read",
+    "source-history-read",
+    "source-candidates",
+    "source-publish",
     "default-branch-write",
+    "source-verified-read",
+    "pulls-diff-read",
+    "pulls-feedback-read",
+    "source-branch-create",
+    "pulls-check-evidence-read",
     "releases-read",
     "releases-write",
     "attachments-read",
     "attachments-write",
+    "milestones-read",
+    "milestones-write",
 ];
 
 /// Explicit operator-configured pointer to the canonical identity/account
@@ -611,6 +626,9 @@ impl OneNode {
         } else {
             RevocationEvidence::Live
         };
+        if now_secs < record.issued_at {
+            return Err(AccountOperationRefusal::SessionUnauthenticated);
+        }
         identity_session
             .authorize(
                 self.repository_id,
@@ -748,21 +766,49 @@ impl OneNode {
             if !owner.is_some_and(|o| o.owner_principal == snap.principal) {
                 return Err(NodeReceiveTransportRefusal::Unauthenticated);
             }
-        } else if let Some(owner) = owner
-            && owner.owner_principal != snap.principal
-        {
-            let is_admin = fgit_admission::merge::native::protection::read_at(
-                &self.authority,
-                request.authority(),
-                &basis,
-                &|| checkpoint(request).is_err(),
-            )
-            .await
-            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
-            .protection()
-            .is_some_and(|policy| policy.administrators.contains(&snap.principal));
-            if !is_admin {
-                return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        } else if let Some(owner) = owner {
+            if owner.owner_principal != snap.principal {
+                let is_admin = fgit_admission::merge::native::protection::read_at(
+                    &self.authority,
+                    request.authority(),
+                    &basis,
+                    &|| checkpoint(request).is_err(),
+                )
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                .protection()
+                .is_some_and(|policy| policy.administrators.contains(&snap.principal));
+                if !is_admin {
+                    return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                }
+            }
+        } else {
+            // Unowned single-repository node: account-bound PATs fail closed
+            // unless the principal is an explicit protection administrator.
+            // Standalone operator-issued `PrincipalToken` grants (not bound to
+            // any canonical `Account`) retain `x2mv.4.13` semantics.
+            let is_account_principal =
+                accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                .iter()
+                .any(|acc| acc.principal == snap.principal);
+            if is_account_principal {
+                let is_admin = fgit_admission::merge::native::protection::read_at(
+                    &self.authority,
+                    request.authority(),
+                    &basis,
+                    &|| checkpoint(request).is_err(),
+                )
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                .protection()
+                .is_some_and(|policy| policy.administrators.contains(&snap.principal));
+                if !is_admin {
+                    return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                }
             }
         }
 
@@ -800,41 +846,6 @@ impl OneNode {
             .select_head_basis_in(request, None)
             .await
             .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
-        let all_accounts =
-            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
-                checkpoint(request).is_err()
-            })
-            .await
-            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
-
-        let mut live_owner: Option<&AccountSnapshot> = None;
-        let mut saw_revoked = false;
-        for account in &all_accounts {
-            for key in account.ssh_keys.values() {
-                if key.public_key == *public_key {
-                    if !key.is_active() {
-                        saw_revoked = true;
-                    } else if live_owner.replace(account).is_some() {
-                        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::AmbiguousBinding {
-                            matched: 2,
-                        }));
-                    }
-                }
-            }
-        }
-        let Some(account) = live_owner else {
-            return Err(AuthRefusal::DeployKey(if saw_revoked {
-                DeployKeyRefusal::Revoked
-            } else {
-                DeployKeyRefusal::NoBindingForKey
-            }));
-        };
-
-        // Always verify canonical repository ownership at the same basis:
-        // - on a shared multi-repository identity authority (`canonical_repository_id != self.repository_id`),
-        //   unowned or other-account repositories fail closed;
-        // - on the primary repository (`canonical_repository_id == self.repository_id`), if a canonical
-        //   owner is recorded, only that owning account's SSH keys are authorized.
         let owner = repository_ownership::read_snapshot_at(
             &self.authority,
             request.authority(),
@@ -844,11 +855,51 @@ impl OneNode {
         )
         .await
         .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
-        if canonical_repository_id != self.repository_id {
-            if !owner.is_some_and(|snap| snap.owner_account == account.number) {
-                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
+        // Account SSH keys require explicit canonical repository ownership on
+        // BOTH primary and shared-authority repositories. Returning
+        // `NoBindingForKey` when unowned lets repository-local canonical deploy
+        // keys continue to work without letting unowned repos accept arbitrary
+        // account keys.
+        let Some(owner) = owner else {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
+        };
+
+        let all_accounts =
+            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                checkpoint(request).is_err()
+            })
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+
+        let mut live_owner: Option<&AccountSnapshot> = None;
+        let mut owner_saw_revoked = false;
+        for account in &all_accounts {
+            for key in account.ssh_keys.values() {
+                if key.public_key == *public_key {
+                    if !key.is_active() {
+                        // Only a revocation on the repository's owning account
+                        // fails closed with `Revoked`; an unrelated account
+                        // adding and removing a key cannot shadow this
+                        // repository's canonical deploy keys.
+                        if account.number == owner.owner_account {
+                            owner_saw_revoked = true;
+                        }
+                    } else if live_owner.replace(account).is_some() {
+                        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::AmbiguousBinding {
+                            matched: 2,
+                        }));
+                    }
+                }
             }
-        } else if owner.is_some_and(|snap| snap.owner_account != account.number) {
+        }
+        let Some(account) = live_owner else {
+            return Err(AuthRefusal::DeployKey(if owner_saw_revoked {
+                DeployKeyRefusal::Revoked
+            } else {
+                DeployKeyRefusal::NoBindingForKey
+            }));
+        };
+        if account.number != owner.owner_account {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
         }
 
@@ -1244,14 +1295,16 @@ impl OneNode {
             .await?)
     }
 
-    /// Deterministically render a `frankengit-http-credentials-v3` file from
+    /// Deterministically render a `frankengit-http-credentials-v4` file from
     /// canonical principal token state for `(target_tenant, target_repository,
     /// target_incarnation)` at `now_secs`.
     ///
-    /// Only active, non-expired tokens whose principal is authorized for
-    /// `target_repository` are emitted. Regenerating from the same canonical
-    /// head produces byte-identical grants.
-    pub async fn render_http_credentials_v3_in(
+    /// Preserves all canonical token scopes (including `source-*` and
+    /// `milestones-*`) and exact per-token `expires_at` (`never` or
+    /// `expires:<unix_secs>`), enforcing the exact same ownership and
+    /// administrator authorization rules as live canonical authentication.
+    /// Regenerating from the same canonical head produces byte-identical grants.
+    pub async fn render_http_credentials_v4_in(
         &self,
         request: &NodeRequestContext,
         target_tenant: TenantId,
@@ -1294,6 +1347,19 @@ impl OneNode {
         } else {
             BTreeSet::new()
         };
+        let account_principals: BTreeSet<PrincipalId> =
+            if target_repository == self.repository_id && allowed_owner.is_none() {
+                accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                .into_iter()
+                .map(|acc| acc.principal)
+                .collect()
+            } else {
+                BTreeSet::new()
+            };
 
         let mut rows = BTreeMap::<[u8; 32], String>::new();
         for token in tokens {
@@ -1304,14 +1370,17 @@ impl OneNode {
                 if allowed_owner != Some(token.principal) {
                     continue;
                 }
-            } else if let Some(owner_principal) = allowed_owner
-                && owner_principal != token.principal
+            } else if let Some(owner_principal) = allowed_owner {
+                if owner_principal != token.principal && !admins.contains(&token.principal) {
+                    continue;
+                }
+            } else if account_principals.contains(&token.principal)
                 && !admins.contains(&token.principal)
             {
                 continue;
             }
             let scope_set: BTreeSet<&str> = token.scopes.iter().map(String::as_str).collect();
-            let ordered_scopes: Vec<&str> = CREDENTIAL_FILE_V3_SCOPE_ORDER
+            let ordered_scopes: Vec<&str> = CREDENTIAL_FILE_V4_SCOPE_ORDER
                 .iter()
                 .copied()
                 .filter(|scope| scope_set.contains(*scope))
@@ -1324,18 +1393,23 @@ impl OneNode {
             } else {
                 token.ref_scope_spec.as_str()
             };
+            let expiry_col = match token.expires_at {
+                Some(ts) => format!("expires:{ts}"),
+                None => "never".to_owned(),
+            };
             let row = format!(
-                "{} {} {} {} token\n",
+                "{} {} {} {} token {}\n",
                 encode_hex(&token.token_sha256),
                 token.principal,
                 ordered_scopes.join(","),
-                ref_scope
+                ref_scope,
+                expiry_col
             );
             rows.insert(token.token_sha256, row);
         }
 
         let mut out = format!(
-            "frankengit-http-credentials-v3 {target_tenant} {target_repository} {target_incarnation}\n"
+            "frankengit-http-credentials-v4 {target_tenant} {target_repository} {target_incarnation}\n"
         );
         for row in rows.into_values() {
             out.push_str(&row);
@@ -1344,8 +1418,9 @@ impl OneNode {
     }
 
     /// Deterministically render a `frankengit-ssh-deploy-keys-v2` file from
-    /// canonical account SSH keys (and canonical repository deploy keys when
-    /// `target_repository == self.repository_id`).
+    /// canonical account SSH keys (for the repository's canonical owner) and
+    /// canonical repository deploy keys (when `target_repository ==
+    /// self.repository_id`).
     ///
     /// Regenerating from the same canonical head produces byte-identical grants.
     pub async fn render_ssh_deploy_keys_v2_in(
@@ -1373,16 +1448,14 @@ impl OneNode {
         .map(|snap| snap.owner_account);
 
         let mut rows = BTreeMap::<[u8; 32], String>::new();
+        let mut owner_revoked_keys = BTreeSet::<[u8; 32]>::new();
         for account in &all_accounts {
-            if target_repository != self.repository_id {
-                if allowed_account != Some(account.number) {
-                    continue;
-                }
-            } else if allowed_account.is_some_and(|owner| owner != account.number) {
+            if allowed_account != Some(account.number) {
                 continue;
             }
             for key in account.ssh_keys.values() {
                 if !key.is_active() {
+                    owner_revoked_keys.insert(key.public_key);
                     continue;
                 }
                 rows.insert(
@@ -1406,7 +1479,10 @@ impl OneNode {
             .await
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
             for dk in deploy_keys {
-                if !dk.is_active() || rows.contains_key(&dk.public_key) {
+                if !dk.is_active()
+                    || rows.contains_key(&dk.public_key)
+                    || owner_revoked_keys.contains(&dk.public_key)
+                {
                     continue;
                 }
                 let mut scopes = Vec::with_capacity(2);
@@ -1478,5 +1554,15 @@ mod tests {
         assert!(!valid_account_session_token(
             format!("{ACCOUNT_SESSION_TOKEN_PREFIX}{}", "A".repeat(64)).as_bytes()
         ));
+    }
+
+    #[test]
+    fn v4_scope_order_covers_every_known_canonical_token_scope() {
+        for &scope in fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES {
+            assert!(
+                CREDENTIAL_FILE_V4_SCOPE_ORDER.contains(&scope),
+                "CREDENTIAL_FILE_V4_SCOPE_ORDER must include {scope:?}"
+            );
+        }
     }
 }

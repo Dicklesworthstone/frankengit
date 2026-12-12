@@ -1285,6 +1285,7 @@ fn read_repo_ids_from_credentials_header(
                 "frankengit-http-credentials-v1"
                     | "frankengit-http-credentials-v2"
                     | "frankengit-http-credentials-v3"
+                    | "frankengit-http-credentials-v4"
             )
         {
             let tenant = TenantId::from_hex(fields[1]).map_err(|_| {

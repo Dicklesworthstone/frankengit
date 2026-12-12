@@ -1326,7 +1326,7 @@ fn run_render_credentials(args: &[String]) -> Result<u8, String> {
     let http_sha = if let Some(path) = &http_out {
         let rendered = node
             .runtime()
-            .block_on(node.render_http_credentials_v3_in(
+            .block_on(node.render_http_credentials_v4_in(
                 &request,
                 target_tenant,
                 target_repo,

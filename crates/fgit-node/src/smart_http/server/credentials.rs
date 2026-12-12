@@ -34,6 +34,7 @@ const MAX_GRANTS: usize = 256;
 const HEADER: &str = "frankengit-http-credentials-v1";
 const HEADER_V2: &str = "frankengit-http-credentials-v2";
 const HEADER_V3: &str = "frankengit-http-credentials-v3";
+const HEADER_V4: &str = "frankengit-http-credentials-v4";
 /// HTTP header carrying a short-lived Ed25519 MFA step-up proof bound to the
 /// tenant, repository, incarnation, principal, and bearer token digest.
 pub const HTTP_MFA_PROOF_HEADER: &str = "X-FrankenGit-Mfa-Proof";
@@ -527,6 +528,7 @@ struct Entry {
     digest: [u8; 32],
     grant: Grant,
     mfa_key: Option<VerifyingKey>,
+    expires_at: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -582,12 +584,13 @@ impl CredentialSource {
         authorization: Option<&str>,
         mfa_proof: Option<&str>,
     ) -> Result<Grant, CredentialFailure> {
-        let now = match mfa_proof {
-            Some(_) => std::time::SystemTime::now()
+        let now = if mfa_proof.is_some() || matches!(self, Self::File { .. }) {
+            std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| CredentialFailure::Unavailable)?
-                .as_secs(),
-            None => 0,
+                .as_secs()
+        } else {
+            0
         };
         self.authenticate_with_mfa_at(authorization, mfa_proof, now)
     }
@@ -634,9 +637,9 @@ impl CredentialSource {
         }
         let candidate = credential_digest(authorization)?;
         match self {
-            Self::AgentRequest { .. }
-            | Self::CanonicalToken { .. }
-            | Self::CanonicalOnly => Err(CredentialFailure::UnknownCredential),
+            Self::AgentRequest { .. } | Self::CanonicalToken { .. } | Self::CanonicalOnly => {
+                Err(CredentialFailure::UnknownCredential)
+            }
             Self::Static { digest, principal } => {
                 if mfa_proof.is_some() || !verify_mac(digest, &candidate) {
                     return Err(CredentialFailure::UnknownCredential);
@@ -653,16 +656,20 @@ impl CredentialSource {
             }
             Self::File { path, binding } => {
                 let entries = load(path, *binding)?;
-                let mut selected: Option<(Grant, Option<VerifyingKey>)> = None;
+                let mut selected: Option<(Grant, Option<VerifyingKey>, Option<u64>)> = None;
                 // Inspect the complete bounded table. No prefix comparison and
                 // no early return based on where the matching token is stored.
                 // This is not a measured whole-request constant-time guarantee.
                 for entry in entries {
                     if verify_mac(&entry.digest, &candidate) {
-                        selected = Some((entry.grant, entry.mfa_key));
+                        selected = Some((entry.grant, entry.mfa_key, entry.expires_at));
                     }
                 }
-                let (mut grant, mfa_key) = selected.ok_or(CredentialFailure::UnknownCredential)?;
+                let (mut grant, mfa_key, expires_at) =
+                    selected.ok_or(CredentialFailure::UnknownCredential)?;
+                if expires_at.is_some_and(|exp| now >= exp) {
+                    return Err(CredentialFailure::UnknownCredential);
+                }
                 if let Some(proof) = mfa_proof {
                     let key = mfa_key.ok_or(CredentialFailure::UnknownCredential)?;
                     verify_mfa_proof_header(
@@ -773,6 +780,7 @@ fn verify_mfa_proof_header(
 // principal or widen a grant. This remains the loopback/TLS-proxy profile;
 // base64 does not protect a credential on an unencrypted network.
 const MAX_BASIC_USERNAME_BYTES: usize = 256;
+#[cfg(test)]
 const MAX_BASIC_BYTES: usize = MAX_BASIC_USERNAME_BYTES + 1 + 64;
 const MAX_CANONICAL_BASIC_BYTES: usize =
     MAX_BASIC_USERNAME_BYTES + 1 + fgit_forge::event::principal_token::PRINCIPAL_TOKEN_LEN;
@@ -821,9 +829,9 @@ fn credential_digest(authorization: Option<&str>) -> Result<[u8; 32], Credential
     if !scheme.eq_ignore_ascii_case("basic") {
         return Err(CredentialFailure::UnknownCredential);
     }
-    let mut decoded = [0_u8; MAX_BASIC_BYTES];
-    let length =
-        decode_basic(value.as_bytes(), &mut decoded).ok_or(CredentialFailure::UnknownCredential)?;
+    let mut decoded = [0_u8; MAX_CANONICAL_BASIC_BYTES];
+    let length = decode_basic_into(value.as_bytes(), &mut decoded)
+        .ok_or(CredentialFailure::UnknownCredential)?;
     let user_pass = &decoded[..length];
     let separator = user_pass
         .iter()
@@ -840,11 +848,12 @@ fn credential_digest(authorization: Option<&str>) -> Result<[u8; 32], Credential
 }
 
 fn token_digest(token: &[u8]) -> Result<[u8; 32], CredentialFailure> {
-    if token.len() != 64
-        || !token
+    let is_legacy_hex = token.len() == 64
+        && token
             .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte));
+    let is_canonical_pat = crate::identity_records::valid_principal_token(token);
+    if !is_legacy_hex && !is_canonical_pat {
         return Err(CredentialFailure::UnknownCredential);
     }
     Ok(sha256_digest(token))
@@ -853,6 +862,7 @@ fn token_digest(token: &[u8]) -> Result<[u8; 32], CredentialFailure> {
 // A fixed-size RFC 4648 decoder for the bounded Basic user-pass field only.
 // Reject truncated input, whitespace, URL-safe alphabets, internal/extra
 // padding and nonzero unused bits. No allocation depends on hostile input.
+#[cfg(test)]
 fn decode_basic(input: &[u8], output: &mut [u8; MAX_BASIC_BYTES]) -> Option<usize> {
     decode_basic_into(input, output)
 }
@@ -1003,7 +1013,16 @@ fn lower_hex<const N: usize>(text: &str) -> Result<[u8; N], CredentialFailure> {
     Ok(result)
 }
 
+#[cfg(test)]
 fn grant(principal: PrincipalId, scopes: &str) -> Result<Grant, CredentialFailure> {
+    grant_with_scopes(principal, scopes, false)
+}
+
+fn grant_with_scopes(
+    principal: PrincipalId,
+    scopes: &str,
+    canonical_scopes: bool,
+) -> Result<Grant, CredentialFailure> {
     let mut grant = Grant {
         principal,
         scopes: Scopes::default(),
@@ -1014,7 +1033,11 @@ fn grant(principal: PrincipalId, scopes: &str) -> Result<Grant, CredentialFailur
     let mut previous = None;
     for name in scopes.split(',') {
         // Preserve strict canonical order and refusal of duplicate/unknown scopes.
-        let scope = Scope::parse(name)?;
+        let scope = if canonical_scopes {
+            Scope::parse_canonical(name)?
+        } else {
+            Scope::parse(name)?
+        };
         if previous.is_some_and(|previous| scope <= previous) {
             return Err(CredentialFailure::InvalidFile);
         }
@@ -1034,12 +1057,14 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
         .next()
         .ok_or(CredentialFailure::InvalidFile)?
         .split(' ');
-    let (scoped_refs, with_mfa_column) = match header.next() {
-        Some(HEADER) => (false, false),
-        Some(HEADER_V2) => (true, false),
-        Some(HEADER_V3) => (true, true),
-        _ => return Err(CredentialFailure::InvalidFile),
-    };
+    let (scoped_refs, with_mfa_column, with_canonical_scopes, with_expiry_column) =
+        match header.next() {
+            Some(HEADER) => (false, false, false, false),
+            Some(HEADER_V2) => (true, false, false, false),
+            Some(HEADER_V3) => (true, true, false, false),
+            Some(HEADER_V4) => (true, true, true, true),
+            _ => return Err(CredentialFailure::InvalidFile),
+        };
     let selected = Binding {
         tenant: TenantId::from_bytes(lower_hex(
             header.next().ok_or(CredentialFailure::InvalidFile)?,
@@ -1068,9 +1093,10 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
         let principal = PrincipalId::from_bytes(lower_hex(
             fields.next().ok_or(CredentialFailure::InvalidFile)?,
         )?);
-        let mut grant = grant(
+        let mut grant = grant_with_scopes(
             principal,
             fields.next().ok_or(CredentialFailure::InvalidFile)?,
+            with_canonical_scopes,
         )?;
         if scoped_refs {
             grant.ref_write_scope =
@@ -1103,6 +1129,24 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
         } else {
             None
         };
+        let expires_at = if with_expiry_column {
+            match fields.next().ok_or(CredentialFailure::InvalidFile)? {
+                "never" => None,
+                other => {
+                    let raw = other
+                        .strip_prefix("expires:")
+                        .ok_or(CredentialFailure::InvalidFile)?;
+                    let ts =
+                        parse_canonical_u64(raw).map_err(|_| CredentialFailure::InvalidFile)?;
+                    if ts == 0 {
+                        return Err(CredentialFailure::InvalidFile);
+                    }
+                    Some(ts)
+                }
+            }
+        } else {
+            None
+        };
         if fields.next().is_some() || !digests.insert(digest) {
             return Err(CredentialFailure::InvalidFile);
         }
@@ -1113,6 +1157,7 @@ fn parse(bytes: &[u8], binding: Binding) -> Result<Vec<Entry>, CredentialFailure
             digest,
             grant,
             mfa_key,
+            expires_at,
         });
     }
     // A header with zero entries is a valid revoke-all configuration.
@@ -2461,5 +2506,123 @@ mod tests {
                 "KNOWN_TOKEN_SCOPES entry {scope:?} must parse in Scope::parse_canonical"
             );
         }
+    }
+
+    #[test]
+    fn v4_preserves_all_canonical_scopes_and_enforces_expiry_bounds() {
+        let b = Binding {
+            tenant: TenantId::from_bytes([0x11; 16]),
+            repository: RepositoryId::from_bytes([0x22; 16]),
+            incarnation: RepositoryIncarnationId::from_bytes([0x33; 16]),
+        };
+        let principal = PrincipalId::from_bytes([0x44; 16]);
+        let tok_expiring =
+            "fg_pat_1111111111111111111111111111111111111111111111111111111111111111";
+        let tok_never = "fg_pat_2222222222222222222222222222222222222222222222222222222222222222";
+        let hash_expiring = sha256_digest(tok_expiring.as_bytes());
+        let hash_never = sha256_digest(tok_never.as_bytes());
+        let hex32 = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+        let mut all_scopes: Vec<(Scope, &str)> =
+            fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES
+                .iter()
+                .map(|&s| (Scope::parse_canonical(s).expect("known scope"), s))
+                .collect();
+        all_scopes.sort_by_key(|(scope, _)| *scope);
+        let csv: String = all_scopes
+            .iter()
+            .map(|(_, s)| *s)
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let table = format!(
+            "{HEADER_V4} {} {} {}\n{} {} {csv} all token expires:2000\n{} {} source-read,source-history-read,source-candidates,source-publish,source-branch-create,milestones-read,milestones-write all token never\n",
+            b.tenant,
+            b.repository,
+            b.incarnation,
+            hex32(&hash_expiring),
+            principal,
+            hex32(&hash_never),
+            principal,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "fgit-creds-v4-test-{}-{}.creds",
+            std::process::id(),
+            tok_expiring.len()
+        ));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, table.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let source = CredentialSource::File {
+            path: path.clone(),
+            binding: b,
+        };
+        source.validate().unwrap();
+
+        let auth_exp = format!("Bearer {tok_expiring}");
+        let auth_nev = format!("Bearer {tok_never}");
+        // Before expiry: accepted with all 33 canonical scopes intact.
+        let grant_before = source
+            .authenticate_with_mfa_at(Some(&auth_exp), None, 1999)
+            .unwrap();
+        assert_eq!(grant_before.principal, principal);
+        assert!(grant_before.permits_source_read());
+        assert!(grant_before.permits_source_history_read());
+        assert!(grant_before.permits_source_candidates());
+        assert!(grant_before.permits_source_publication());
+        assert!(grant_before.permits_source_branch_creation());
+        assert!(grant_before.scopes.contains(Scope::MilestonesRead));
+        assert!(grant_before.scopes.contains(Scope::MilestonesWrite));
+
+        // Exact half-open boundary [0, expires_at): refused at now == 2000 and 2001.
+        assert_eq!(
+            source
+                .authenticate_with_mfa_at(Some(&auth_exp), None, 2000)
+                .err(),
+            Some(CredentialFailure::UnknownCredential)
+        );
+        assert_eq!(
+            source
+                .authenticate_with_mfa_at(Some(&auth_exp), None, 2001)
+                .err(),
+            Some(CredentialFailure::UnknownCredential)
+        );
+        // Never-expiring entry still succeeds at 2001 with all 7 previously-v3-dropped scopes!
+        let grant_never = source
+            .authenticate_with_mfa_at(Some(&auth_nev), None, 2001)
+            .unwrap();
+        assert!(grant_never.permits_source_read());
+        assert!(grant_never.permits_source_history_read());
+        assert!(grant_never.permits_source_candidates());
+        assert!(grant_never.permits_source_publication());
+        assert!(grant_never.permits_source_branch_creation());
+        assert!(grant_never.scopes.contains(Scope::MilestonesRead));
+        assert!(grant_never.scopes.contains(Scope::MilestonesWrite));
+        assert!(!grant_never.permits(Service::UploadPack));
+        assert!(!grant_never.permits(Service::ReceivePack));
+
+        // Malformed expiry columns fail closed at parse time.
+        for bad_expiry in ["expires:0", "expires:01", "expires:abc", "soon", ""] {
+            let bad = format!(
+                "{HEADER_V4} {} {} {}\n{} {} read all token {bad_expiry}\n",
+                b.tenant,
+                b.repository,
+                b.incarnation,
+                hex32(&hash_expiring),
+                principal,
+            );
+            assert_eq!(
+                parse(bad.as_bytes(), b).err(),
+                Some(CredentialFailure::InvalidFile),
+                "expected InvalidFile for bad expiry {bad_expiry:?}"
+            );
+        }
+
+        fs::remove_file(path).unwrap();
     }
 }
