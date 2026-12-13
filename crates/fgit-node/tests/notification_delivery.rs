@@ -1230,7 +1230,7 @@ fn hidden_ref_redaction_refusal_twin_and_recipient_preference_evaluation_before_
         .block_on(node.evaluate_notification_for_route_in(
             &outbox_req,
             &route,
-            sel_pr1.as_request(),
+            &sel_pr1.as_request(),
             &|| Ok(()),
         ))
         .expect("evaluate_notification_for_route_in for hidden PR #1");
