@@ -52,6 +52,10 @@ main() {
   local cli_receipt_body=''
   local receipt_lines=0
   local cli_receipt_lines=0
+  local -a cargo_jobs_args=()
+  if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+    cargo_jobs_args=(-j "${CARGO_BUILD_JOBS}")
+  fi
 
   fge_phase setup
   fge_assert_file 'FG-6CYF-E2E-001' \
@@ -79,7 +83,7 @@ main() {
 
   fge_phase action
   fge_capture 'joint-budget-oracle' \
-    cargo test --locked -p fgit-resource --test "${ORACLE_TEST}" || oracle_exit=$?
+    cargo test --locked "${cargo_jobs_args[@]}" -p fgit-resource --test "${ORACLE_TEST}" || oracle_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "${FGE_LAST_STDOUT_FILE}" joint-budget-oracle-stdout
   fi
@@ -89,7 +93,7 @@ main() {
   oracle_output="$(capture_combined "${FGE_LAST_STDOUT_FILE:-}" "${FGE_LAST_STDERR_FILE:-}")"
 
   fge_capture 'joint-debt-controller' \
-    cargo test --locked -p fgit-node --test "${NODE_TEST}" -- --test-threads=1 --nocapture \
+    cargo test --locked "${cargo_jobs_args[@]}" -p fgit-node --test "${NODE_TEST}" -- --test-threads=1 --nocapture \
     || node_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "${FGE_LAST_STDOUT_FILE}" joint-debt-controller-stdout
@@ -103,7 +107,7 @@ main() {
     | tr -d '\r' > "${receipt_path}"
 
   fge_capture 'fgit-cli-doctor-joint-budget' \
-    cargo test --locked -p fgit-cli --lib doctor_joint_budget_flag_reports_conserved_snapshot_and_rejects_duplicate_flag \
+    cargo test --locked "${cargo_jobs_args[@]}" -p fgit-cli --lib doctor_joint_budget_flag_reports_conserved_snapshot_and_rejects_duplicate_flag \
     || cli_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "${FGE_LAST_STDOUT_FILE}" fgit-cli-doctor-joint-budget-stdout
@@ -114,7 +118,7 @@ main() {
   cli_test_output="$(capture_combined "${FGE_LAST_STDOUT_FILE:-}" "${FGE_LAST_STDERR_FILE:-}")"
 
   fge_capture 'fgit-cli-joint-debt-e2e' \
-    cargo test --locked -p fgit-cli --test "${CLI_E2E_TEST}" -- --nocapture \
+    cargo test --locked "${cargo_jobs_args[@]}" -p fgit-cli --test "${CLI_E2E_TEST}" -- --nocapture \
     || cli_e2e_exit=$?
   if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
     fge_artifact "${FGE_LAST_STDOUT_FILE}" fgit-cli-joint-debt-e2e-stdout
