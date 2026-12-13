@@ -1108,10 +1108,9 @@ impl OneNode {
                             }
                         }
                         walk_started = Some(Instant::now());
-                        let walked = if let Some(prev) = seed.as_deref() {
-                            match try_incremental_delta_walk(&source, admitted, key, prev) {
-                                Ok(Some(projection)) => {
-                                    cache.record_incremental_delta();
+                        let walked = if let Some(prev) = seed {
+                            match try_incremental_delta_walk(&source, admitted, key, &prev) {
+                                Ok(Some(delta)) => {
                                     // Only a proven monotone delta may inherit a disk
                                     // checkpoint. A seeded full walk always replaces it.
                                     if prev
@@ -1120,7 +1119,10 @@ impl OneNode {
                                     {
                                         prior_checkpoint = prev.checkpoint.get().copied();
                                     }
-                                    Ok(Arc::new(projection))
+                                    delta.apply(&source, key, prev).map(|projection| {
+                                        cache.record_incremental_delta();
+                                        Arc::new(projection)
+                                    })
                                 }
                                 Ok(None) => {
                                     cache.record_full_walk();
@@ -1602,13 +1604,12 @@ fn previous_roots_reachable(
 
 /// Incremental visible-graph update from a verified previous projection
 /// (`prev`) under identical format and limit terms (frankengit-ij46).
-/// The admission subset proof still visits the retained membership. Only
-/// indexes changed by the delta need a history-sized copy (frankengit-cr3p).
+/// The admission subset proof still visits the retained membership. Keep
+/// the seed intact until the entire delta is proven (frankengit-cr3p).
 ///
 /// Walks ONLY newly introduced objects outside `prev.objects` from `new_roots`,
 /// stopping at boundary edges into `prev.objects` while verifying expected
-/// object kinds and current `admitted` membership. Succeeds and merges with
-/// `prev` ONLY when:
+/// object kinds and current `admitted` membership. Returns a delta ONLY when:
 /// 1. `prev` has no untyped blob root and `prev.closure ⊆ admitted`;
 /// 2. every root of `prev` is still reachable from `new_roots` (on the delta
 ///    boundary or reached through its cached commit or tag ancestry), proving
@@ -1625,7 +1626,7 @@ fn try_incremental_delta_walk(
     admitted: &PermittedObjectClosure,
     key: &ProjectionKey<'_>,
     prev: &VisibleProjection,
-) -> Result<Option<VisibleProjection>, NodePackMaterializationRefusal> {
+) -> Result<Option<ProjectionDelta>, NodePackMaterializationRefusal> {
     source.checkpoint()?;
     let Some(prev_key) = prev.key.as_ref() else {
         return Ok(None);
@@ -1900,49 +1901,96 @@ fn try_incremental_delta_walk(
     }
 
     source.checkpoint()?;
-    // A ref-only change can have a different root list but introduce no
-    // objects. All roots and the complete retained set have passed this
-    // head's checks. Share only the immutable data, never the old binding
-    // or checkpoint state. The caller derives tag peels from the new refs.
-    let mut next = VisibleProjection {
-        key: Some(StoredKey::from_projection_key(key)),
-        closure: Arc::clone(&prev.closure),
-        tag_targets: Arc::clone(&prev.tag_targets),
-        objects: Arc::clone(&prev.objects),
-        path_hashes: Arc::clone(&prev.path_hashes),
-        facts: Arc::clone(&prev.facts),
+    Ok(Some(ProjectionDelta {
+        objects: delta_objects,
+        facts: delta_facts,
+        tag_targets: delta_tag_targets,
+        path_hashes: delta_path_hashes,
         totals: WalkTotals {
             total_bytes: prev.totals.total_bytes + delta_bytes,
             total_edges: prev.totals.total_edges + delta_edges,
             has_untyped_blob_root: false,
         },
-        checkpoint: std::sync::OnceLock::new(),
-    };
-    if !delta_objects.is_empty() {
-        Arc::make_mut(&mut next.objects).extend(delta_objects);
+    }))
+}
+
+/// New entries only, with the proven totals for the combined graph.
+struct ProjectionDelta {
+    objects: BTreeMap<GitOid, partial_clone::FilterObject>,
+    facts: BTreeMap<GitOid, WalkFacts>,
+    tag_targets: BTreeMap<GitOid, GitOid>,
+    path_hashes: BTreeMap<GitOid, u64>,
+    totals: WalkTotals,
+}
+
+impl ProjectionDelta {
+    fn apply(
+        self,
+        source: &impl VisibilitySource,
+        key: &ProjectionKey<'_>,
+        seed: Arc<VisibleProjection>,
+    ) -> Result<VisibleProjection, NodePackMaterializationRefusal> {
         source.checkpoint()?;
-        next.closure = Arc::new(PermittedObjectClosure::new(
-            next.objects.keys().copied().collect(),
-        ));
-    }
-    if !delta_facts.is_empty() {
-        source.checkpoint()?;
-        Arc::make_mut(&mut next.facts).extend(delta_facts);
-    }
-    if !delta_tag_targets.is_empty() {
-        source.checkpoint()?;
-        Arc::make_mut(&mut next.tag_targets).extend(delta_tag_targets);
-    }
-    for (index, (child, hint)) in delta_path_hashes.into_iter().enumerate() {
-        if index.is_multiple_of(HINT_CHECKPOINT_STRIDE) {
+        // A decoded seed normally belongs to this walk alone. Move its
+        // tables before asking for mutable access. A warm cache or a pinned
+        // older reader keeps its own snapshot, even on a stopped merge.
+        let mut next = Arc::try_unwrap(seed).unwrap_or_else(|prev| VisibleProjection {
+            key: None,
+            closure: Arc::clone(&prev.closure),
+            tag_targets: Arc::clone(&prev.tag_targets),
+            objects: Arc::clone(&prev.objects),
+            path_hashes: Arc::clone(&prev.path_hashes),
+            facts: Arc::clone(&prev.facts),
+            totals: prev.totals,
+            checkpoint: std::sync::OnceLock::new(),
+        });
+        next.key = Some(StoredKey::from_projection_key(key));
+        next.totals = self.totals;
+        next.checkpoint = std::sync::OnceLock::new();
+        if !self.objects.is_empty() {
+            let mut members = Arc::unwrap_or_clone(next.closure).into_objects();
             source.checkpoint()?;
+            let objects = Arc::make_mut(&mut next.objects);
+            for (index, (id, object)) in self.objects.into_iter().enumerate() {
+                if index.is_multiple_of(INDEX_CHECKPOINT_STRIDE) {
+                    source.checkpoint()?;
+                }
+                members.insert(id);
+                objects.insert(id, object);
+            }
+            next.closure = Arc::new(PermittedObjectClosure::new(members));
         }
-        if next.path_hashes.get(&child).is_none_or(|old| hint < *old) {
-            Arc::make_mut(&mut next.path_hashes).insert(child, hint);
+        merge_new_entries(source, &mut next.facts, self.facts)?;
+        merge_new_entries(source, &mut next.tag_targets, self.tag_targets)?;
+        for (index, (child, hint)) in self.path_hashes.into_iter().enumerate() {
+            if index.is_multiple_of(INDEX_CHECKPOINT_STRIDE) {
+                source.checkpoint()?;
+            }
+            if next.path_hashes.get(&child).is_none_or(|old| hint < *old) {
+                Arc::make_mut(&mut next.path_hashes).insert(child, hint);
+            }
+        }
+        source.checkpoint()?;
+        Ok(next)
+    }
+}
+
+fn merge_new_entries<T: Clone>(
+    source: &impl VisibilitySource,
+    table: &mut Arc<BTreeMap<GitOid, T>>,
+    entries: BTreeMap<GitOid, T>,
+) -> Result<(), NodePackMaterializationRefusal> {
+    if !entries.is_empty() {
+        source.checkpoint()?;
+        let table = Arc::make_mut(table);
+        for (index, (id, value)) in entries.into_iter().enumerate() {
+            if index.is_multiple_of(INDEX_CHECKPOINT_STRIDE) {
+                source.checkpoint()?;
+            }
+            table.insert(id, value);
         }
     }
-    source.checkpoint()?;
-    Ok(Some(next))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2306,7 +2354,7 @@ fn visit_edges(
     Ok(())
 }
 
-const HINT_CHECKPOINT_STRIDE: usize = 4096;
+const INDEX_CHECKPOINT_STRIDE: usize = 4096;
 
 /// Reduce adjacent names locally before merging into the global minimum.
 /// Commit and tag edges carry no name hints.
@@ -2319,7 +2367,7 @@ fn merge_path_hints(
     let mut minimum = u64::MAX;
     let mut names = edges.iter().zip(hints).enumerate().peekable();
     while let Some((index, ((child, _), &hint))) = names.next() {
-        if index != 0 && index.is_multiple_of(HINT_CHECKPOINT_STRIDE) {
+        if index != 0 && index.is_multiple_of(INDEX_CHECKPOINT_STRIDE) {
             source.checkpoint()?;
         }
         minimum = minimum.min(hint);

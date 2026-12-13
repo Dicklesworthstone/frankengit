@@ -376,6 +376,99 @@ fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
     }
 }
 
+// The real persisted checkpoint predates the marker commit. Supply only the
+// new bodies so the delta cannot accidentally reread anything in the base.
+fn check_decoded_seed_merge(root: &Path, node: &OneNode, source: &MemorySource) {
+    let current = node
+        .service_config
+        .upload_visibility_cache
+        .entry
+        .read()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    let stored = current.key.as_ref().unwrap();
+    let key = ProjectionKey {
+        binding: stored.binding,
+        format: stored.format,
+        limits: &stored.limits,
+        maximum_object_bytes: stored.maximum_object_bytes,
+        max_edges: stored.max_edges,
+        roots: &stored.roots,
+    };
+    let decode = || {
+        let loaded = persistence::load_persisted_projection(
+            root,
+            persistence::PersistenceScope {
+                tenant_id: node.tenant_id(),
+                repository_id: node.repository_id(),
+                incarnation_id: node.repository_incarnation_id(),
+            },
+            &key,
+            &current.closure,
+            &|| Ok(()),
+        )
+        .unwrap();
+        let persistence::PersistedLoad::Seed(seed) = loaded else {
+            panic!("expected the older, verified checkpoint");
+        };
+        assert!(seed.checkpoint.get().is_some());
+        seed
+    };
+    let advance = |seed: Arc<VisibleProjection>, stop| {
+        let delta = try_incremental_delta_walk(source, &current.closure, &key, &seed)
+            .unwrap()
+            .expect("marker is a monotone advance");
+        source.polls.set(0);
+        source.stop_at.set(stop);
+        let result = delta.apply(source, &key, seed);
+        source.stop_at.set(usize::MAX);
+        result
+    };
+    for shared in [false, true] {
+        let seed = decode();
+        let before = shared.then(|| Arc::clone(&seed));
+        let objects = Arc::as_ptr(&seed.objects);
+        let facts = Arc::as_ptr(&seed.facts);
+        let old_len = seed.objects.len();
+        let next = advance(seed, usize::MAX).unwrap();
+        assert_eq!(objects == Arc::as_ptr(&next.objects), !shared);
+        assert_eq!(facts == Arc::as_ptr(&next.facts), !shared);
+        assert_eq!(next.objects.len(), old_len + source.objects.len());
+        assert_eq!(next.key, current.key);
+        assert_eq!(next.closure, current.closure);
+        assert_eq!(next.objects, current.objects);
+        assert_eq!(next.facts, current.facts);
+        assert_eq!(next.path_hashes, current.path_hashes);
+        assert_eq!(next.tag_targets, current.tag_targets);
+        assert_eq!(next.totals, current.totals);
+        assert!(next.checkpoint.get().is_none());
+        if let Some(before) = before {
+            assert_eq!(before.objects.len(), old_len);
+            assert!(
+                source
+                    .objects
+                    .keys()
+                    .all(|id| !before.closure.objects().contains(id))
+            );
+            assert!(before.checkpoint.get().is_some());
+            assert!(Arc::ptr_eq(&before.tag_targets, &next.tag_targets));
+        }
+    }
+    let polls = source.polls.get();
+    assert!(polls >= 3);
+    for stop in [1, polls / 2, polls] {
+        let stopped = advance(decode(), stop);
+        assert!(matches!(stopped, Err(error) if error.ended_at_deadline()));
+        assert_eq!(source.polls.get(), stop);
+        assert_eq!(
+            advance(decode(), usize::MAX).unwrap().objects,
+            current.objects
+        );
+    }
+}
+
 #[test]
 fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -451,6 +544,12 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
         let selected = prepare(&node).unwrap();
         assert!(selected.closure.objects().contains(&first));
         assert_bit_identical_to_fresh_oracle(&scratch.0, format, &selected, "first delta");
+        let mut delta = MemorySource::new(format);
+        let marker = delta.put(ObjectType::Blob, b"small-first".to_vec());
+        let tree = delta.tree(&[(b"100644", b"marker", marker)]);
+        assert_eq!(delta.commit(tree, &[base]), first);
+        check_decoded_seed_merge(&scratch.0, &node, &delta);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         let second = advance(&node, first, b"small-second");
         let warm = prepare(&node).unwrap();
         assert_eq!(

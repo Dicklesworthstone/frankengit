@@ -168,10 +168,21 @@ commit brings the cumulative change to 4,144 edges. The check requires
 replacement there and after a rewind, while still comparing the advertised
 tip, negotiated wants, fetched objects and names with stock Git. The full
 profile checks immediate replacement on its small history and reuse on
-the larger histories, including the 10,242,500-tree-edge case. The cold reader still decodes
-the base and the incremental walk still checks retained membership and
-copies object maps when new objects arrive. Neither operation has constant
-total cost.
+the larger histories, including the 10,242,500-tree-edge case.
+
+On restart, the node decodes the base, checks current membership and proves
+that all earlier roots remain reachable before applying a delta. It can
+then extend privately owned object and fact tables in place. The same
+insertion loop adds each new object ID to the retained membership set.
+Existing readers keep their snapshot through copy-on-write. A ref-only
+update can share all tables. The new projection always gets the current
+binding and a separate checkpoint decision.
+
+The merge polls for interruption between changed tables and every 4,096
+entries during insertion. Cancellation discards the private result.
+A failed reachability proof leaves the seed intact for the ordinary walk.
+Decoding and the admission check still depend on the base size, as does
+copying a changed table pinned by an earlier reader.
 
 Use `VISIBILITY_PROFILE=merged` with the same command to add a branch at
 the previous main tip, remove it, restart, then rewind main. The first two

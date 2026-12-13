@@ -2008,6 +2008,13 @@ impl PermittedObjectClosure {
     pub const fn objects(&self) -> &BTreeSet<fgit_types::GitOid> {
         &self.objects
     }
+
+    /// Consumes the closure, returning its native IDs without copying the set.
+    /// The returned set carries no admission or disclosure proof.
+    #[must_use]
+    pub fn into_objects(self) -> BTreeSet<fgit_types::GitOid> {
+        self.objects
+    }
 }
 
 impl CanonicalBody for PermittedObjectClosure {
