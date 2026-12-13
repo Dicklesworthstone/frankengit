@@ -278,16 +278,16 @@ fge_capture auth-v2-query "$ORG_BIN" query \
   --manifest "$WORK/full_v1.manifest" --live "$WORK/full_v1.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C2" || true
 AUTH_V2_RC=$FGE_LAST_EXIT
-AUTH_V2_OUT="$FGE_LAST_STDOUT"
 cp "$FGE_LAST_STDOUT_FILE" "$WORK/auth_v2.out"
+AUTH_V2_OUT="$(cat "$WORK/auth_v2.out")"
 
 # 2. Old artifact after replacement: producer v1 impacts consumer-old via superseded artifact-v1
 fge_capture old-artifact-v1-query "$ORG_BIN" query \
   --manifest "$WORK/full_v1.manifest" --live "$WORK/full_v1.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C1" || true
 OLD_V1_RC=$FGE_LAST_EXIT
-OLD_V1_OUT="$FGE_LAST_STDOUT"
 cp "$FGE_LAST_STDOUT_FILE" "$WORK/old_v1.out"
+OLD_V1_OUT="$(cat "$WORK/old_v1.out")"
 
 # 3. Restricted view on FULL org vs CLEAN-ROOM CONTROL org (zero-leak byte-identity proof)
 fge_capture restricted-full-v1 "$ORG_BIN" query \
@@ -336,7 +336,7 @@ fge_capture resume-after-revocation "$ORG_BIN" query \
   --auth "$WORK/auth_revoked_v2.auth" --seed "$NODE_PROD_C2" \
   --checkpoint-in "$WORK/query.cp" || true
 REVOKE_CP_RC=$FGE_LAST_EXIT
-REVOKE_CP_OUT="$FGE_LAST_STDOUT"
+REVOKE_CP_OUT="$(cat "$FGE_LAST_STDOUT_FILE")"
 
 fge_capture post-revocation-full "$ORG_BIN" query \
   --manifest "$WORK/full_v2.manifest" --live "$WORK/full_v2.live" \
@@ -355,33 +355,33 @@ fge_capture refuse-mixed-gen "$ORG_BIN" query \
   --manifest "$WORK/mixed_gen.manifest" --live "$WORK/full_v1.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C1" || true
 MIXED_RC=$FGE_LAST_EXIT
-MIXED_OUT="$FGE_LAST_STDOUT"
+MIXED_OUT="$(cat "$FGE_LAST_STDOUT_FILE")"
 
 fge_capture refuse-force-push "$ORG_BIN" query \
   --manifest "$WORK/full_v1.manifest" --live "$WORK/force_push.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C2" || true
 FP_RC=$FGE_LAST_EXIT
-FP_OUT="$FGE_LAST_STDOUT"
+FP_OUT="$(cat "$FGE_LAST_STDOUT_FILE")"
 
 fge_capture refuse-lost-gen "$ORG_BIN" query \
   --manifest "$WORK/full_v1.manifest" --live "$WORK/lost_gen.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C2" || true
 LOST_RC=$FGE_LAST_EXIT
-LOST_OUT="$FGE_LAST_STDOUT"
+LOST_OUT="$(cat "$FGE_LAST_STDOUT_FILE")"
 
 fge_capture refuse-membership "$ORG_BIN" query \
   --manifest "$WORK/full_v1.manifest" --live "$WORK/membership_changed.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C2" || true
 MEM_RC=$FGE_LAST_EXIT
-MEM_OUT="$FGE_LAST_STDOUT"
+MEM_OUT="$(cat "$FGE_LAST_STDOUT_FILE")"
 
 # 8. Latency tails & resource counters (--repeat 25)
 fge_capture latency-tails "$ORG_BIN" query \
   --manifest "$WORK/full_v1.manifest" --live "$WORK/full_v1.live" \
   --auth "$WORK/auth_full_v1.auth" --seed "$NODE_PROD_C1" --repeat 25 || true
 TAILS_RC=$FGE_LAST_EXIT
-TAILS_OUT="$FGE_LAST_STDOUT"
 cp "$FGE_LAST_STDOUT_FILE" "$WORK/latency_tails.out"
+TAILS_OUT="$(cat "$WORK/latency_tails.out")"
 
 fge_phase assert
 
