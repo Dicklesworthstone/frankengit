@@ -657,6 +657,10 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(24);
             out.write_text("ForgeEntityId", ownership.label().as_str())?;
         }
+        ForgeEventKind::RepositoryAccessChanged { access } => {
+            out.write_raw_byte(25);
+            out.write_text("ForgeEntityId", access.label().as_str())?;
+        }
         ForgeEventKind::WorkflowCheckObserved { check, source } => {
             out.write_raw_byte(8);
             out.write_text("ForgeEntityId", check.label().as_str())?;

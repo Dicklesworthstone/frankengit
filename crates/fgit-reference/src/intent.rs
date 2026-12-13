@@ -267,6 +267,10 @@ pub enum ForgeEventKind {
     RepositoryOwnershipChanged {
         ownership: ForgeEntityId,
     },
+    /// Canonical repository visibility and owner-granted collaborator access record.
+    RepositoryAccessChanged {
+        access: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -294,6 +298,7 @@ impl ForgeEventKind {
             | Self::TeamChanged { .. }
             | Self::AccountChanged { .. }
             | Self::RepositoryOwnershipChanged { .. }
+            | Self::RepositoryAccessChanged { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -329,6 +334,7 @@ impl ForgeEventKind {
             Self::TeamChanged { team } => *team,
             Self::AccountChanged { account } => *account,
             Self::RepositoryOwnershipChanged { ownership } => *ownership,
+            Self::RepositoryAccessChanged { access } => *access,
         }
     }
 }

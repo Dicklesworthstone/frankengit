@@ -493,6 +493,7 @@ pub fn apply_forge_event_to_prs(
             | ForgeEventPayload::TeamChangedNative(_)
             | ForgeEventPayload::AccountChangedNative(_)
             | ForgeEventPayload::RepositoryOwnershipChangedNative(_)
+            | ForgeEventPayload::RepositoryAccessChangedNative(_)
             | ForgeEventPayload::DiscussionChangedNative(_)
             | ForgeEventPayload::NotificationPreferenceChangedNative(_)
             | ForgeEventPayload::PullRequestReviewedNative(_)

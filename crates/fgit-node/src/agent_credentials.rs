@@ -16,14 +16,18 @@ use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
 use crate::{LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode};
 use fgit_admission::evidence::{AdmissionAuthentication, AgentAuthentication};
 use fgit_admission::merge::native::agent_credentials::{self as ledger, AgentCredentialState};
+use fgit_admission::merge::native::{repository_access, repository_ownership};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_agent::{AuthorityReadReceipt, ClassSet, IntentRun, LogicalTime, OperationClass, RunId};
 use fgit_authority::{IdempotencyKey, OutcomeLookup, TerminalOutcome};
 use fgit_crypto::sha256_digest;
+use fgit_forge::event::repository_access::{
+    AccessDecision, AccessRequirement, evaluate_repository_access,
+};
 use fgit_graph::lexical::LexicalNamespace;
 use fgit_identity::agent::{AgentCredentialCommand, AgentCredentialId};
 use fgit_resource::{ResourceVector, algebra::Grade};
-use fgit_types::{RefusalCode, TxId};
+use fgit_types::{PrincipalId, RefusalCode, TxId};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TOKEN_PREFIX: &str = "fgagent_";
@@ -256,6 +260,41 @@ impl OneNode {
         credential
             .authorize(operation)
             .map_err(|_| refused(RefusalCode::CapabilityScopeViolation))?;
+        let ownership = repository_ownership::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            selected.basis(),
+            self.repository_id,
+            &|| !request.is_live(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            selected.basis(),
+            self.repository_id,
+            &|| !request.is_live(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        match evaluate_repository_access(
+            ownership.as_ref(),
+            access.as_ref(),
+            Some(state.grant.sponsor),
+            agent_operation_access_requirement(operation),
+        ) {
+            AccessDecision::Uncontrolled
+            | AccessDecision::AllowOwner
+            | AccessDecision::AllowCollaborator(_)
+            | AccessDecision::AllowPublicRead => {}
+            AccessDecision::DenyPrivate => {
+                return Err(NodeReceiveTransportRefusal::Unauthenticated);
+            }
+            AccessDecision::DenyUnauthenticated | AccessDecision::DenyInsufficientPermission => {
+                return Err(refused(RefusalCode::CapabilityScopeViolation));
+            }
+        }
         let expiry = now
             .saturating_add(MAX_REQUEST_SECONDS)
             .min(state.grant.expires_at);
@@ -268,10 +307,10 @@ impl OneNode {
                 | ATTACHMENTS_WRITE)
             != 0
         {
-                OperationClass::MutateForgeEntity
-            } else {
-                OperationClass::ReadCanonicalObject
-            };
+            OperationClass::MutateForgeEntity
+        } else {
+            OperationClass::ReadCanonicalObject
+        };
         let classes = if operation == SOURCE_READ {
             ClassSet::from_classes(&[
                 OperationClass::ReadCanonicalObject,
@@ -372,6 +411,85 @@ impl OneNode {
         result.check(input_limit, 0)?;
         checkpoint(request)?;
         Ok(result)
+    }
+
+    /// Authenticate a presented `fgagent_` bearer token strictly for its active,
+    /// non-revoked, non-expired sponsor principal against `self`'s canonical
+    /// agent credential ledger. Used by the repository privacy chokepoint before
+    /// route-operation classification so an unauthorized or revoked-collaborator
+    /// agent credential fails closed identically to an absent repository.
+    pub async fn inspect_agent_sponsor_in(
+        &self,
+        request: &NodeRequestContext,
+        bearer: &[u8],
+    ) -> Result<PrincipalId, NodeReceiveTransportRefusal> {
+        use fgit_identity::agent::{agent_credential_id, authenticate_agent_credential};
+        if !valid_agent_credential_token(bearer) {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
+        checkpoint(request)?;
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| refused(RefusalCode::CapabilityExpired))?;
+        let now = wall.as_secs();
+        let selected = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(materialization_refused)?;
+        let id = agent_credential_id(bearer)
+            .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?;
+        let state = ledger::read_at(
+            &self.authority,
+            request.authority(),
+            selected.basis(),
+            id,
+            &|| !request.is_live(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+        .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
+        authenticate_agent_credential(
+            id,
+            &state.grant,
+            bearer,
+            self.tenant_id,
+            self.repository_id,
+            self.repository_incarnation_id,
+            now,
+            if state.revoked {
+                fgit_identity::RevocationEvidence::Revoked
+            } else {
+                fgit_identity::RevocationEvidence::Live
+            },
+        )
+        .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?;
+        Ok(state.grant.sponsor)
+    }
+}
+
+/// Maps one sponsored agent operation bit to the canonical repository access
+/// requirement enforced against the credential's sponsor account.
+#[must_use]
+pub const fn agent_operation_access_requirement(operation: u32) -> AccessRequirement {
+    use fgit_identity::agent::{
+        ATTACHMENTS_WRITE, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE, PULLS_WRITE,
+        RELEASES_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES, SOURCE_PUBLISH,
+    };
+    if operation
+        & (ISSUES_WRITE
+            | PULLS_WRITE
+            | DISCUSSIONS_WRITE
+            | MILESTONES_WRITE
+            | RELEASES_WRITE
+            | ATTACHMENTS_WRITE
+            | SOURCE_PUBLISH
+            | SOURCE_BRANCH_CREATE
+            | SOURCE_CANDIDATES)
+        != 0
+    {
+        AccessRequirement::Write
+    } else {
+        AccessRequirement::Read
     }
 }
 

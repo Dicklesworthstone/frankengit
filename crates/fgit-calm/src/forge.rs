@@ -47,6 +47,7 @@ pub enum ForgeOperation {
     TeamChange,
     AccountChange,
     RepositoryOwnershipChange,
+    RepositoryAccessChange,
     NotificationPreferenceChange,
     ReviewProtection,
     MergeQueueChange,
@@ -122,6 +123,7 @@ pub const fn forge_admission_rule(operation: ForgeOperation) -> ForgeAdmissionRu
         | ForgeOperation::TeamChange
         | ForgeOperation::AccountChange
         | ForgeOperation::RepositoryOwnershipChange
+        | ForgeOperation::RepositoryAccessChange
         | ForgeOperation::NotificationPreferenceChange
         | ForgeOperation::ReviewProtection
         | ForgeOperation::MergeQueueChange
@@ -174,6 +176,7 @@ mod tests {
             ForgeOperation::TeamChange,
             ForgeOperation::AccountChange,
             ForgeOperation::RepositoryOwnershipChange,
+            ForgeOperation::RepositoryAccessChange,
             ForgeOperation::NotificationPreferenceChange,
             ForgeOperation::ReviewProtection,
             ForgeOperation::MergeQueueChange,

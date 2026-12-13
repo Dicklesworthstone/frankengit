@@ -1547,6 +1547,9 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     let ssh_file = dir.path().join("ssh.keys");
     let rogue_http_token = "9999999999999999999999999999999999999999999999999999999999999999";
     let rogue_http_hash = sha256_digest(rogue_http_token.as_bytes());
+    let rogue_stranger_http_token =
+        "8888888888888888888888888888888888888888888888888888888888888888";
+    let rogue_stranger_http_hash = sha256_digest(rogue_stranger_http_token.as_bytes());
     let rogue_key = test_pubkey(0x99);
     let active_raw_pairs = [
         (active_tok.raw_token.as_str(), active_tok.token_sha256),
@@ -1617,9 +1620,11 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     write_private_derived_file_atomic(
         &http_file,
         format!(
-            "{http_1}{} {} read all token never\n",
+            "{http_1}{} {} read all token never\n{} {} read all token never\n",
             hex_32(&rogue_http_hash),
-            BOB
+            ALICE,
+            hex_32(&rogue_stranger_http_hash),
+            BOB,
         )
         .as_bytes(),
     )
@@ -1667,7 +1672,10 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
         res
     });
 
-    // Non-vacuous check BEFORE regeneration: planted rogue HTTP token is accepted (200 OK).
+    // Non-vacuous check BEFORE regeneration: planted rogue HTTP token bound to
+    // the repository's canonical owner (`ALICE`) is accepted (200 OK), while a
+    // planted rogue token bound to non-owner/non-collaborator `BOB` is ALREADY
+    // refused (401) by canonical Private repository privacy (`zy8q.28`).
     let (st_rogue_before, body_rogue_before) = http_call(
         addr,
         "GET",
@@ -1677,7 +1685,18 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     );
     assert_eq!(
         st_rogue_before, 200,
-        "planted rogue HTTP token must be accepted before regeneration: {body_rogue_before}"
+        "planted owner-bound rogue HTTP token must be accepted before regeneration: {body_rogue_before}"
+    );
+    let (st_stranger_before, body_stranger_before) = http_call(
+        addr,
+        "GET",
+        "/acme/repo-a.git/info/refs?service=git-upload-pack",
+        Some(rogue_stranger_http_token),
+        None,
+    );
+    assert_eq!(
+        st_stranger_before, 401,
+        "planted non-collaborator file token must be blocked by canonical privacy even before regeneration: {body_stranger_before}"
     );
 
     // Atomically regenerate BOTH derived files from canonical state!

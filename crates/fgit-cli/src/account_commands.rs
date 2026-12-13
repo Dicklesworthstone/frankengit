@@ -23,7 +23,9 @@ use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::AdmissionLimits;
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_crypto::sha256_digest;
-use fgit_forge::aggregate::{AccountNumber, ExpectedVersion, PrincipalTokenNumber};
+use fgit_forge::aggregate::{
+    AccountNumber, AggregateVersion, ExpectedVersion, PrincipalTokenNumber,
+};
 use fgit_forge::event::account::{
     AccountAction, AccountCommand, AccountIdentityKey, AccountKind, AccountSnapshot,
     MAX_ACCOUNT_SESSION_LIFETIME_SECONDS,
@@ -36,7 +38,11 @@ use fgit_forge::event::agent_credential::{
     SOURCE_HISTORY_READ, SOURCE_PUBLISH, SOURCE_READ, SOURCE_VERIFIED_READ,
 };
 use fgit_forge::event::principal_token::{KNOWN_TOKEN_SCOPES, PrincipalTokenState};
+use fgit_forge::event::repository_access::{
+    CollaboratorPermission, RepositoryVisibility, effective_visibility,
+};
 use fgit_identity::session::AuthenticationStrength;
+use fgit_node::account_records::RepositoryAccessRefusal;
 use fgit_node::{
     AccountOperationRefusal, CreateAccountAgentCredentialRequest, CreateAccountTokenRequest,
     LoopbackReceiveSession, NodeConfig, OneNode, generate_account_session_token,
@@ -90,6 +96,16 @@ usage: fg account agent-credential revoke <storage-root> <tenant-id> <repository
 usage: fg account repo assign <storage-root> <tenant-id> <repository-id> --trusted-local --principal <actor-id>
   --idempotency-key <key> --account <1..> --repo-id <32hex> [--route <text>] [--object-format sha1|sha256]
 usage: fg account repo list <storage-root> <tenant-id> <repository-id> --trusted-local --account <1..>
+  [--object-format sha1|sha256]
+usage: fg account repo set-visibility <storage-root> <tenant-id> <repository-id> --trusted-local --principal <owner-id>
+  --idempotency-key <key> --repo-id <32hex> --visibility private|public [--expected-version <1..>] [--object-format sha1|sha256]
+usage: fg account repo visibility <storage-root> <tenant-id> <repository-id> --trusted-local --repo-id <32hex>
+  [--object-format sha1|sha256]
+usage: fg account repo grant-collaborator <storage-root> <tenant-id> <repository-id> --trusted-local --principal <owner-id>
+  --idempotency-key <key> --repo-id <32hex> --account <1..> --permission read|write [--expected-version <1..>] [--object-format sha1|sha256]
+usage: fg account repo revoke-collaborator <storage-root> <tenant-id> <repository-id> --trusted-local --principal <owner-id>
+  --idempotency-key <key> --repo-id <32hex> --account <1..> [--expected-version <1..>] [--object-format sha1|sha256]
+usage: fg account repo list-collaborators <storage-root> <tenant-id> <repository-id> --trusted-local --repo-id <32hex>
   [--object-format sha1|sha256]
 usage: fg account render-credentials <storage-root> <tenant-id> <repository-id> --trusted-local
   [--target-tenant <32hex>] [--target-repo <32hex>] [--target-incarnation <32hex>]
@@ -1276,10 +1292,268 @@ fn run_repo(args: &[String]) -> Result<u8, String> {
                 Err(refusal) => print_account_refusal("account_repo_list", &refusal),
             }
         }
+        "set-visibility" => {
+            let common = parse_common(
+                &args[1..],
+                &["--repo-id", "--visibility", "--expected-version"],
+            )?;
+            let session = operator_session(&common)?;
+            let repo_id = RepositoryId::from_hex(req(&common, "--repo-id")?)
+                .map_err(|_| "invalid --repo-id")?;
+            let visibility = RepositoryVisibility::parse(req(&common, "--visibility")?)
+                .ok_or_else(|| "invalid --visibility (expected private or public)".to_owned())?;
+            let expected_version = parse_optional_aggregate_version(&common)?;
+            let node = open_serving(&common)?;
+            let request = fgit_cli::command_request_context(&node);
+            let res = node.runtime().block_on(node.set_repository_visibility_in(
+                &request,
+                &session,
+                repo_id,
+                visibility,
+                expected_version,
+                AdmissionLimits::default(),
+            ));
+            let after = if res.is_ok() {
+                node.runtime()
+                    .block_on(node.read_repository_access_in(&request, repo_id))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            drop(request);
+            let _ = node.shutdown();
+            match res {
+                Ok((tx, outcome)) => {
+                    let committed = matches!(outcome.outcome, DecisionOutcome::Committed { .. });
+                    let version = after.as_ref().map_or(0, |s| s.version.get());
+                    println!(
+                        "{{\"type\":\"account_repo_visibility_set\",\"schema_version\":1,\"committed\":{},\"repository_id\":{},\"visibility\":{},\"version\":{},\"tx_id\":{}}}",
+                        committed,
+                        quote(&repo_id.to_string()),
+                        quote(visibility.as_str()),
+                        version,
+                        quote(&tx.to_string()),
+                    );
+                    Ok(if committed { 0 } else { 3 })
+                }
+                Err(refusal) => print_access_refusal("account_repo_set_visibility", &refusal),
+            }
+        }
+        "visibility" => {
+            let common = parse_common(&args[1..], &["--repo-id"])?;
+            if !common.trusted_local {
+                return Err("fg account repo visibility requires --trusted-local".into());
+            }
+            let repo_id = RepositoryId::from_hex(req(&common, "--repo-id")?)
+                .map_err(|_| "invalid --repo-id")?;
+            let node = open_serving(&common)?;
+            let request = fgit_cli::command_request_context(&node);
+            let res = node
+                .runtime()
+                .block_on(node.read_repository_access_context_in(&request, repo_id));
+            drop(request);
+            let _ = node.shutdown();
+            match res {
+                Ok((ownership, access)) => {
+                    let eff = effective_visibility(ownership.as_ref(), access.as_ref());
+                    let (controlled, vis_str, version) = match eff {
+                        Some(vis) => (
+                            true,
+                            vis.as_str(),
+                            access.as_ref().map_or(0, |s| s.version.get()),
+                        ),
+                        None => (false, "uncontrolled", 0),
+                    };
+                    println!(
+                        "{{\"type\":\"account_repo_visibility\",\"schema_version\":1,\"repository_id\":{},\"visibility\":{},\"version\":{version},\"controlled\":{controlled}}}",
+                        quote(&repo_id.to_string()),
+                        quote(vis_str),
+                    );
+                    Ok(0)
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        "grant-collaborator" => {
+            let common = parse_common(
+                &args[1..],
+                &[
+                    "--repo-id",
+                    "--account",
+                    "--permission",
+                    "--expected-version",
+                ],
+            )?;
+            let session = operator_session(&common)?;
+            let repo_id = RepositoryId::from_hex(req(&common, "--repo-id")?)
+                .map_err(|_| "invalid --repo-id")?;
+            let account_num = parse_account_number(&common, "--account")?;
+            let permission = CollaboratorPermission::parse(req(&common, "--permission")?)
+                .ok_or_else(|| "invalid --permission (expected read or write)".to_owned())?;
+            let expected_version = parse_optional_aggregate_version(&common)?;
+            let node = open_serving(&common)?;
+            let request = fgit_cli::command_request_context(&node);
+            let res = node
+                .runtime()
+                .block_on(node.grant_repository_collaborator_in(
+                    &request,
+                    &session,
+                    repo_id,
+                    account_num,
+                    permission,
+                    expected_version,
+                    AdmissionLimits::default(),
+                ));
+            let after = if res.is_ok() {
+                node.runtime()
+                    .block_on(node.read_repository_access_in(&request, repo_id))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            drop(request);
+            let _ = node.shutdown();
+            match res {
+                Ok((tx, outcome)) => {
+                    let committed = matches!(outcome.outcome, DecisionOutcome::Committed { .. });
+                    let version = after.as_ref().map_or(0, |s| s.version.get());
+                    println!(
+                        "{{\"type\":\"account_repo_collaborator_granted\",\"schema_version\":1,\"committed\":{},\"repository_id\":{},\"account_number\":{},\"permission\":{},\"version\":{},\"tx_id\":{}}}",
+                        committed,
+                        quote(&repo_id.to_string()),
+                        account_num.get(),
+                        quote(permission.as_str()),
+                        version,
+                        quote(&tx.to_string()),
+                    );
+                    Ok(if committed { 0 } else { 3 })
+                }
+                Err(refusal) => print_access_refusal("account_repo_grant_collaborator", &refusal),
+            }
+        }
+        "revoke-collaborator" => {
+            let common = parse_common(
+                &args[1..],
+                &["--repo-id", "--account", "--expected-version"],
+            )?;
+            let session = operator_session(&common)?;
+            let repo_id = RepositoryId::from_hex(req(&common, "--repo-id")?)
+                .map_err(|_| "invalid --repo-id")?;
+            let account_num = parse_account_number(&common, "--account")?;
+            let expected_version = parse_optional_aggregate_version(&common)?;
+            let node = open_serving(&common)?;
+            let request = fgit_cli::command_request_context(&node);
+            let res = node
+                .runtime()
+                .block_on(node.revoke_repository_collaborator_in(
+                    &request,
+                    &session,
+                    repo_id,
+                    account_num,
+                    expected_version,
+                    AdmissionLimits::default(),
+                ));
+            let after = if res.is_ok() {
+                node.runtime()
+                    .block_on(node.read_repository_access_in(&request, repo_id))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            drop(request);
+            let _ = node.shutdown();
+            match res {
+                Ok((tx, outcome)) => {
+                    let committed = matches!(outcome.outcome, DecisionOutcome::Committed { .. });
+                    let version = after.as_ref().map_or(0, |s| s.version.get());
+                    println!(
+                        "{{\"type\":\"account_repo_collaborator_revoked\",\"schema_version\":1,\"committed\":{},\"repository_id\":{},\"account_number\":{},\"version\":{},\"tx_id\":{}}}",
+                        committed,
+                        quote(&repo_id.to_string()),
+                        account_num.get(),
+                        version,
+                        quote(&tx.to_string()),
+                    );
+                    Ok(if committed { 0 } else { 3 })
+                }
+                Err(refusal) => print_access_refusal("account_repo_revoke_collaborator", &refusal),
+            }
+        }
+        "list-collaborators" => {
+            let common = parse_common(&args[1..], &["--repo-id"])?;
+            if !common.trusted_local {
+                return Err("fg account repo list-collaborators requires --trusted-local".into());
+            }
+            let repo_id = RepositoryId::from_hex(req(&common, "--repo-id")?)
+                .map_err(|_| "invalid --repo-id")?;
+            let node = open_serving(&common)?;
+            let request = fgit_cli::command_request_context(&node);
+            let res = node
+                .runtime()
+                .block_on(node.read_repository_access_context_in(&request, repo_id));
+            drop(request);
+            let _ = node.shutdown();
+            match res {
+                Ok((ownership, access)) => {
+                    let eff = effective_visibility(ownership.as_ref(), access.as_ref());
+                    let vis_str = eff.map_or("uncontrolled", RepositoryVisibility::as_str);
+                    let version = access.as_ref().map_or(0, |s| s.version.get());
+                    let mut items = String::from("[");
+                    if let Some(snap) = &access {
+                        for (idx, grant) in snap.collaborators.values().enumerate() {
+                            if idx > 0 {
+                                items.push(',');
+                            }
+                            let _ = write!(
+                                items,
+                                "{{\"account_number\":{},\"principal\":{},\"permission\":{},\"granted_by\":{}}}",
+                                grant.account.get(),
+                                quote(&grant.principal.to_string()),
+                                quote(grant.permission.as_str()),
+                                quote(&grant.granted_by.to_string()),
+                            );
+                        }
+                    }
+                    items.push(']');
+                    println!(
+                        "{{\"type\":\"account_repo_collaborator_list\",\"schema_version\":1,\"repository_id\":{},\"visibility\":{},\"version\":{version},\"collaborators\":{items}}}",
+                        quote(&repo_id.to_string()),
+                        quote(vis_str),
+                    );
+                    Ok(0)
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        }
         other => Err(format!(
             "unknown account repo subcommand {other:?}\n{ACCOUNT_USAGE}"
         )),
     }
+}
+
+fn parse_optional_aggregate_version(
+    common: &CommonArgs,
+) -> Result<Option<AggregateVersion>, String> {
+    let Some(raw) = common.flags.get("--expected-version") else {
+        return Ok(None);
+    };
+    let n = parse_u64(raw, "--expected-version")?;
+    let v = AggregateVersion::try_new(n)
+        .ok_or_else(|| "invalid --expected-version (must be >= 1)".to_owned())?;
+    Ok(Some(v))
+}
+
+fn print_access_refusal(operation: &str, refusal: &RepositoryAccessRefusal) -> Result<u8, String> {
+    println!(
+        "{{\"type\":\"account_operation_refused\",\"schema_version\":1,\"operation\":{},\"refusal_cause\":{},\"message\":{}}}",
+        quote(operation),
+        quote(refusal.refusal_cause()),
+        quote(&refusal.to_string()),
+    );
+    Ok(3)
 }
 
 fn run_render_credentials(args: &[String]) -> Result<u8, String> {

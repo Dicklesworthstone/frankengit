@@ -58,6 +58,7 @@ pub mod protection;
 pub mod pull_request;
 pub mod queue;
 pub mod releases;
+pub mod repository_access;
 pub mod repository_ownership;
 pub mod settlement;
 pub(crate) mod storage;

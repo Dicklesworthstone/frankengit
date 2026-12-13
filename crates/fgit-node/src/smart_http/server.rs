@@ -9,6 +9,7 @@
 //! headers never authenticate. Git RPCs stream to native machines; metadata
 //! forms have a separate small envelope. Outcome queries never mutate state.
 
+mod access;
 mod accounts;
 mod agent;
 #[cfg(unix)]
@@ -2213,6 +2214,8 @@ fn serve_connection_with_routes_and_metrics(
             } else if path.contains("/api/v1/releases")
                 || path.contains("/api/v1/attachments")
                 || path.contains("/api/v1/account")
+                || path.contains("/api/v1/visibility")
+                || path.contains("/api/v1/collaborators")
             {
                 service_class = metrics::ServiceClass::NativeApi;
             } else if path.ends_with("/ui") || path.contains("/ui/") {
@@ -2241,18 +2244,47 @@ fn serve_connection_with_routes_and_metrics(
         // (and revoked/malformed `fg_pat_` tokens refuse immediately with 401
         // before minting any receive nonce).
         let is_account_route = accounts::is_route(pre_envelope.target, &profile.route);
-        let canonical_profile =
-            if !plane_channel::is_route(pre_envelope.target, &profile.route) && !is_account_route {
-                canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
-            } else {
-                None
-            };
+        let is_plane_route = plane_channel::is_route(pre_envelope.target, &profile.route);
+        let canonical_profile = if !is_plane_route && !is_account_route {
+            canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
+        } else {
+            None
+        };
         let profile = canonical_profile.as_ref().unwrap_or(profile);
+        // Unified canonical repository visibility & collaborator chokepoint
+        // (`frankengit-epic-zy8q.28`). Runs BEFORE `stock_receive::adapt`,
+        // `browser`, `events`, `outcomes`, `releases_attachments`, `artifacts`,
+        // `lfs`, `agent`, and all native/Git handlers so unauthorized requests
+        // to a private repository return `Err(Status::Unauthorized)` at the
+        // exact same point as an absent repository route.
+        let access_profile = if !is_plane_route && !is_account_route {
+            access::enforce_route_access(
+                profile,
+                canonical_profile.is_some(),
+                &pre_envelope,
+                &bytes[..pre_envelope.consumed],
+                &admission_deadline,
+            )?
+        } else {
+            None
+        };
+        let profile = access_profile.as_ref().unwrap_or(profile);
         let Some(bytes) = stock_receive::adapt(bytes, profile, &mut version, &mut writer)? else {
             return Ok(());
         };
         let envelope = head::parse(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
+        if access::is_route(envelope.target, &profile.route) {
+            return access::serve(
+                profile,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &bytes[envelope.consumed..],
+                &mut reader,
+                &mut writer,
+                &admission_deadline,
+            );
+        }
         if accounts::is_route(envelope.target, &profile.route) {
             return accounts::serve(
                 profile,

@@ -126,6 +126,18 @@ pub(super) enum CredentialSource {
         digest: [u8; 32],
         grant: Grant,
     },
+    /// One-request anonymous read grant synthesized ONLY for a non-mutating
+    /// request against a canonically `Public` repository. Never carries write,
+    /// receive, outcomes, or administrative scopes.
+    PublicAnonymousRead {
+        grant: Grant,
+    },
+    /// Already-authenticated file/static grant attenuated strictly to read-only
+    /// scopes (for `Read` collaborators or authenticated strangers on a
+    /// canonically `Public` repository).
+    AttenuatedGrant {
+        grant: Grant,
+    },
     /// Accepts only live canonical principal tokens (`fg_pat_...`) and agent
     /// credentials (`fgagent_...`), with no static or file-based table.
     CanonicalOnly,
@@ -327,6 +339,29 @@ impl Scopes {
         Self(Scope::Read.mask() | Scope::Receive.mask())
     }
 
+    const fn public_read_only() -> Self {
+        Self(
+            Scope::Read.mask()
+                | Scope::IssuesRead.mask()
+                | Scope::PullsRead.mask()
+                | Scope::ReviewsRead.mask()
+                | Scope::ProtectionRead.mask()
+                | Scope::LfsRead.mask()
+                | Scope::ArtifactRead.mask()
+                | Scope::QueuesRead.mask()
+                | Scope::DiscussionsRead.mask()
+                | Scope::SourceRead.mask()
+                | Scope::SourceHistoryRead.mask()
+                | Scope::SourceVerifiedRead.mask()
+                | Scope::PullsDiffRead.mask()
+                | Scope::PullsFeedbackRead.mask()
+                | Scope::PullsCheckEvidenceRead.mask()
+                | Scope::ReleasesRead.mask()
+                | Scope::AttachmentsRead.mask()
+                | Scope::MilestonesRead.mask(),
+        )
+    }
+
     const fn contains(self, scope: Scope) -> bool {
         self.0 & scope.mask() != 0
     }
@@ -432,6 +467,32 @@ impl Grant {
             authentication: AdmissionAuthentication::HttpToken,
             agent_deadline: None,
         })
+    }
+
+    /// Deterministic non-zero sentinel principal used solely for anonymous
+    /// reads on canonically `Public` repositories.
+    pub(super) const PUBLIC_ANONYMOUS_PRINCIPAL: PrincipalId = PrincipalId::from_bytes([0xFE; 16]);
+
+    /// Synthesize a strictly read-only grant for one anonymous request to a
+    /// canonically `Public` repository. Carries zero write, receive, outcomes,
+    /// candidate, publish, landing, or administrative scopes.
+    #[must_use]
+    pub(super) fn public_anonymous_read() -> Self {
+        Self {
+            principal: Self::PUBLIC_ANONYMOUS_PRINCIPAL,
+            scopes: Scopes::public_read_only(),
+            ref_write_scope: None,
+            authentication: AdmissionAuthentication::HttpToken,
+            agent_deadline: None,
+        }
+    }
+
+    /// Attenuate an already-authenticated grant strictly to read-only scopes
+    /// (for `Read`-only collaborators or authenticated strangers on `Public`
+    /// repositories).
+    pub(super) fn attenuate_to_read_only(&mut self) {
+        self.scopes.0 &= Scopes::public_read_only().0;
+        self.ref_write_scope = None;
     }
 
     pub const fn permits(&self, service: Service) -> bool {
@@ -662,6 +723,8 @@ impl CredentialSource {
         match self {
             Self::AgentRequest { .. }
             | Self::CanonicalToken { .. }
+            | Self::PublicAnonymousRead { .. }
+            | Self::AttenuatedGrant { .. }
             | Self::CanonicalOnly
             | Self::Static { .. } => Ok(()),
             Self::File { path, binding } => load(path, *binding).map(|_| ()),
@@ -781,14 +844,22 @@ impl CredentialSource {
                 Err(CredentialFailure::UnknownCredential)
             };
         }
+        if let Self::PublicAnonymousRead { grant } | Self::AttenuatedGrant { grant } = self {
+            if mfa_proof.is_some() {
+                return Err(CredentialFailure::UnknownCredential);
+            }
+            return Ok(grant.clone());
+        }
         if matches!(self, Self::CanonicalOnly) {
             return Err(CredentialFailure::UnknownCredential);
         }
         let candidate = credential_digest(authorization)?;
         match self {
-            Self::AgentRequest { .. } | Self::CanonicalToken { .. } | Self::CanonicalOnly => {
-                Err(CredentialFailure::UnknownCredential)
-            }
+            Self::AgentRequest { .. }
+            | Self::CanonicalToken { .. }
+            | Self::PublicAnonymousRead { .. }
+            | Self::AttenuatedGrant { .. }
+            | Self::CanonicalOnly => Err(CredentialFailure::UnknownCredential),
             Self::Static { digest, principal } => {
                 if mfa_proof.is_some() || !verify_mac(digest, &candidate) {
                     return Err(CredentialFailure::UnknownCredential);

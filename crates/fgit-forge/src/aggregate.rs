@@ -211,6 +211,8 @@ pub enum AggregateId {
     Account(AccountNumber),
     /// Immutable repository-to-account ownership binding.
     RepositoryOwnership(fgit_types::RepositoryId),
+    /// Mutable owner-controlled repository visibility and collaborator access policy.
+    RepositoryAccess(fgit_types::RepositoryId),
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -273,6 +275,8 @@ pub(crate) const AGGREGATE_KIND_DEPLOY_KEY: u32 = 20;
 pub(crate) const AGGREGATE_KIND_ACCOUNT: u32 = 21;
 /// Canonical immutable repository-ownership aggregate; established encodings unchanged.
 pub(crate) const AGGREGATE_KIND_REPOSITORY_OWNERSHIP: u32 = 22;
+/// Canonical repository visibility and collaborator access aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_REPOSITORY_ACCESS: u32 = 23;
 impl From<AccountNumber> for AggregateId {
     fn from(number: AccountNumber) -> Self {
         Self::Account(number)
@@ -363,6 +367,7 @@ impl fmt::Display for AggregateId {
             Self::DeployKey(number) => write!(formatter, "deploy-key/{number}"),
             Self::Account(number) => write!(formatter, "account/{number}"),
             Self::RepositoryOwnership(repo_id) => write!(formatter, "repo-owner/{repo_id}"),
+            Self::RepositoryAccess(repo_id) => write!(formatter, "repo-access/{repo_id}"),
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")
