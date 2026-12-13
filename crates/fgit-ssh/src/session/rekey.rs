@@ -88,7 +88,11 @@ impl SshServerSession {
     /// cannot. Bound both bytes and packet count BEFORE copying any payload.
     pub(super) fn defer_rekey_output(&mut self, payload: &[u8]) -> Result<bool, SshSessionError> {
         let transport = payload.first().is_some_and(|kind| {
-            (1..50).contains(kind) && !matches!(*kind, msg::SERVICE_REQUEST | msg::SERVICE_ACCEPT)
+            (1..50).contains(kind)
+                && !matches!(
+                    *kind,
+                    msg::SERVICE_REQUEST | msg::SERVICE_ACCEPT | msg::EXT_INFO
+                )
         });
         if !self.rekey.blocks_output() || transport {
             return Ok(false);
@@ -136,6 +140,7 @@ impl SshServerSession {
         self.ephemeral_kex = None;
         self.pending_inbound_key = None;
         self.discard_next_kex_packet = false;
+        self.peer_ext_info_allowed = false;
         self.userauth_service_accepted = false;
         self.authenticated = false;
         self.authenticated_identity = None;

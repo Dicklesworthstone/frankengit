@@ -32,32 +32,67 @@ echo "fixture_file=$FIXTURE_FILE"
 echo "fixture_sha256=$FIXTURE_DIGEST"
 
 echo "--- [1/3] Focused fgit-ssh unit & integration tests ---"
-cargo test --locked -j 2 -p fgit-ssh --all-targets
+set +e
+TEST_OUT="$(cargo test --locked -j 2 -p fgit-ssh --all-targets 2>&1)"
+TEST_STATUS=$?
+set -e
+printf '%s\n' "$TEST_OUT"
+if [ "$TEST_STATUS" -ne 0 ]; then
+  exit "$TEST_STATUS"
+fi
+FOCUSED_PASSED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }')"
+FOCUSED_FAILED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result:/ { sum += $6 } END { print sum + 0 }')"
+if [ "$FOCUSED_PASSED" -le 0 ] || [ "$FOCUSED_FAILED" -ne 0 ]; then
+  echo "ERROR: unexpected focused test tally (passed=$FOCUSED_PASSED failed=$FOCUSED_FAILED)" >&2
+  exit 1
+fi
 
 echo "--- [2/3] Exported consumer fixture (positive path) ---"
-POS_OUT="$(cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer)"
-echo "$POS_OUT"
-echo "$POS_OUT" | grep -q '^verdict=PASS$'
+set +e
+POS_OUT="$(cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer 2>&1)"
+POS_STATUS=$?
+set -e
+printf '%s\n' "$POS_OUT"
+if [ "$POS_STATUS" -ne 0 ]; then
+  exit "$POS_STATUS"
+fi
+POS_CLEAN="$(printf '%s\n' "$POS_OUT" | tr -d '\r')"
+printf '%s\n' "$POS_CLEAN" | grep -qx 'verdict=PASS'
+OBSERVED_SHA256="$(printf '%s\n' "$POS_CLEAN" | sed -n 's/^observed_sha256=//p' | head -n 1)"
+EXPECTED_SHA256="$(printf '%s\n' "$POS_CLEAN" | sed -n 's/^expected_sha256=//p' | head -n 1)"
+if [ -z "$OBSERVED_SHA256" ] || [ "$OBSERVED_SHA256" != "$EXPECTED_SHA256" ]; then
+  echo "ERROR: positive consumer digest mismatch (observed=$OBSERVED_SHA256 expected=$EXPECTED_SHA256)" >&2
+  exit 1
+fi
 
 echo "--- [3/3] Exported consumer fixture (failing control) ---"
 set +e
 NEG_OUT="$(cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer -- --failing-control 2>&1)"
 NEG_STATUS=$?
 set -e
-echo "$NEG_OUT"
+printf '%s\n' "$NEG_OUT"
 if [ "$NEG_STATUS" -eq 0 ]; then
   echo "ERROR: failing control unexpectedly succeeded" >&2
   exit 1
 fi
-echo "$NEG_OUT" | grep -q 'verdict=EXPECTED_FAILURE'
+printf '%s\n' "$NEG_OUT" | tr -d '\r' | grep -q 'verdict=EXPECTED_FAILURE'
+
+TOTAL_CASES=$((FOCUSED_PASSED + 2))
 
 echo "=== UCR-22 Qualification Summary ==="
 echo "revision=$REVISION"
 echo "target=$TARGET_TRIPLE"
 echo "features=$FEATURES"
 echo "fixture_sha256=$FIXTURE_DIGEST"
+echo "expected_sha256=$EXPECTED_SHA256"
+echo "observed_sha256=$OBSERVED_SHA256"
+echo "focused_tests_passed=$FOCUSED_PASSED"
+echo "consumer_positive_passed=1"
+echo "consumer_failing_control_passed=1"
+echo "total_cases_passed=$TOTAL_CASES"
 echo "positive_outcome=PASS"
 echo "failing_control_exit=$NEG_STATUS"
+echo "sensitive_inputs=redacted"
 echo "first_divergence=none"
 echo "failed_cells=0"
 echo "unrun_cells=0"

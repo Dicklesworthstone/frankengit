@@ -632,6 +632,50 @@ fn rfc8308_ext_info_s_negotiates_on_initial_kex_and_handles_client_ext_info_and_
         .expect_err("duplicate EXT_INFO must fail closed");
     assert!(matches!(err, SshSessionError::ProtocolViolation { .. }));
     assert_eq!(dup_session.phase(), &SessionPhase::Closed);
+
+    // Delayed EXT_INFO sent after another packet (e.g., IGNORE) must also be
+    // refused fail-closed per RFC 8308 §2.4 (must be immediate next packet after NEWKEYS).
+    let mut delayed_session = SshServerSession::with_config(SshServerConfig::new(
+        Arc::clone(&signer) as Arc<dyn SshHostSigner>,
+        Arc::clone(&auth) as Arc<dyn SshUserAuthHandler>,
+        Arc::clone(&conn) as Arc<dyn SshConnectionHandler>,
+        Arc::new(DetEntropy::new(206)),
+    ));
+    let (mut delayed_peer, _, _) = handshake(&mut delayed_session, &host_pub, true, true);
+    let mut ignore_pkt = WireWriter::new();
+    ignore_pkt.write_u8(msg::IGNORE);
+    ignore_pkt.write_string(b"noop");
+    delayed_peer
+        .send(&mut delayed_session, &ignore_pkt.into_bytes())
+        .unwrap();
+    let delayed_err = delayed_peer
+        .send(&mut delayed_session, &payload)
+        .expect_err("EXT_INFO after a non-EXT_INFO packet must fail closed");
+    assert!(matches!(
+        delayed_err,
+        SshSessionError::ProtocolViolation { .. }
+    ));
+    assert_eq!(delayed_session.phase(), &SessionPhase::Closed);
+
+    // Pre-auth rekey KEXINIT also closes the initial EXT_INFO window permanently.
+    let mut rekey_session = SshServerSession::with_config(SshServerConfig::new(
+        Arc::clone(&signer) as Arc<dyn SshHostSigner>,
+        Arc::clone(&auth) as Arc<dyn SshUserAuthHandler>,
+        Arc::clone(&conn) as Arc<dyn SshConnectionHandler>,
+        Arc::new(DetEntropy::new(207)),
+    ));
+    let (mut rekey_peer, _, _) = handshake(&mut rekey_session, &host_pub, true, true);
+    rekey_peer
+        .send(&mut rekey_session, &build_kexinit(false, false))
+        .unwrap();
+    let rekey_ext_err = rekey_peer
+        .send(&mut rekey_session, &payload)
+        .expect_err("EXT_INFO during pre-auth rekey must fail closed");
+    assert!(matches!(
+        rekey_ext_err,
+        SshSessionError::ProtocolViolation { .. }
+    ));
+    assert_eq!(rekey_session.phase(), &SessionPhase::Closed);
 }
 
 #[test]

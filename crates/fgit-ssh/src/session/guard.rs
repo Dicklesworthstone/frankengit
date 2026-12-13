@@ -37,7 +37,10 @@ impl SshServerSession {
         require(
             !self.rekey.blocks_input()
                 || ((1..50).contains(&kind)
-                    && !matches!(kind, msg::SERVICE_REQUEST | msg::SERVICE_ACCEPT)),
+                    && !matches!(
+                        kind,
+                        msg::SERVICE_REQUEST | msg::SERVICE_ACCEPT | msg::EXT_INFO
+                    )),
             "application message between peer KEXINIT and NEWKEYS",
         )?;
         if kind >= 80 {
@@ -52,7 +55,9 @@ impl SshServerSession {
         match kind {
             msg::EXT_INFO => {
                 require(
-                    self.phase == SessionPhase::UserAuth
+                    self.peer_ext_info_allowed
+                        && self.rekey.phase == super::RekeyPhase::Idle
+                        && self.phase == SessionPhase::UserAuth
                         && self.inbound_cipher.is_some()
                         && self.outbound_cipher.is_some()
                         && self.pending_inbound_key.is_none()

@@ -222,6 +222,8 @@ pub struct SshServerSession {
     ext_info_sent: bool,
     /// Whether the peer already sent an inbound `SSH_MSG_EXT_INFO`.
     peer_ext_info_received: bool,
+    /// True only for the single packet immediately following the peer's initial `NEWKEYS` (RFC 8308 §2.4).
+    peer_ext_info_allowed: bool,
     /// Extensions advertised in our RFC 8308 `SSH_MSG_EXT_INFO`.
     server_extensions: Vec<(String, String)>,
     /// Extensions received in the peer's RFC 8308 `SSH_MSG_EXT_INFO`.
@@ -321,6 +323,7 @@ impl SshServerSession {
             peer_ext_info: false,
             ext_info_sent: false,
             peer_ext_info_received: false,
+            peer_ext_info_allowed: false,
             server_extensions: vec![("server-sig-algs".to_owned(), sig_alg)],
             peer_extensions: Vec::new(),
             discard_next_kex_packet: false,
@@ -381,6 +384,7 @@ impl SshServerSession {
             peer_ext_info: false,
             ext_info_sent: false,
             peer_ext_info_received: false,
+            peer_ext_info_allowed: false,
             server_extensions,
             peer_extensions: Vec::new(),
             discard_next_kex_packet: false,
@@ -809,6 +813,12 @@ impl SshServerSession {
         self.validate_packet(payload)?;
         let mut reader = WireReader::new(payload);
         let msg_type = reader.read_u8()?;
+        // RFC 8308 §2.4: peer EXT_INFO is only permitted as the immediate packet
+        // following the peer's first NEWKEYS; any packet other than NEWKEYS closes
+        // that one-shot window permanently.
+        if msg_type != msg::NEWKEYS {
+            self.peer_ext_info_allowed = false;
+        }
         if (50..80).contains(&msg_type) && self.authenticated {
             return Ok(());
         }
@@ -954,6 +964,7 @@ impl SshServerSession {
             }
             msg::NEWKEYS => {
                 if let Some(c_key) = self.pending_inbound_key.take() {
+                    let initial_inbound_newkeys = self.inbound_cipher.is_none();
                     let inbound_sequence = if self.strict_kex {
                         0
                     } else {
@@ -966,6 +977,9 @@ impl SshServerSession {
                         &c_key,
                         inbound_sequence,
                     ));
+                    if initial_inbound_newkeys {
+                        self.peer_ext_info_allowed = true;
+                    }
                     self.rekey.phase = RekeyPhase::Idle;
                     if self.close_session_on_last_channel_close && self.is_channel_closed() {
                         self.phase = SessionPhase::Closed;
