@@ -207,7 +207,7 @@ fn assert_hybrid_subset(
     node: &OneNode,
     head: &MaterializedAdmission,
     selection: &PreparedUploadPack,
-) {
+) -> Vec<u8> {
     let payload = materialize(node, head, selection);
     assert!(payload.receipt().received().is_none());
     assert!(payload.receipt().writer().is_none());
@@ -223,14 +223,14 @@ fn assert_hybrid_subset(
         selection.keys.len() - 2
     );
     assert_eq!(receipt.object_count() as usize, selection.keys.len());
-    assert_full_pack_selection(node, selection, payload);
+    assert_full_pack_selection(node, selection, payload)
 }
 
 fn assert_full_pack_selection(
     node: &OneNode,
     selection: &PreparedUploadPack,
     payload: AuthoritySelectedPackPayload,
-) {
+) -> Vec<u8> {
     let bytes = payload.into_bytes().unwrap();
     let parsed = read_verified_pack(
         &bytes,
@@ -253,6 +253,7 @@ fn assert_full_pack_selection(
         })
         .collect();
     assert_eq!(reconstructed, selected_ids(selection));
+    bytes
 }
 
 #[test]
@@ -449,6 +450,42 @@ fn a_thin_pack_without_retained_base_history_reuses_only_dependency_closed_entri
             selected_ids(&selection),
             public_objects.union(&increment.objects).copied().collect()
         );
-        assert_hybrid_subset(&reopened, &head, &selection);
+        let original = assert_hybrid_subset(&reopened, &head, &selection);
+        let check_repeat = |node: &OneNode| {
+            let (current, fetch) = prepare(node, increment.tip, true, |_| {}).unwrap();
+            assert_eq!(current.basis(), head.basis());
+            assert_eq!(fetch.keys, selection.keys);
+            assert_eq!(node.received_pack_cache().retained_entries(), 2);
+            let response = super::selective::without_fabric_objects(node, &current, &fetch);
+            let receipt = response
+                .receipt()
+                .received()
+                .expect("independent prefix and complete run");
+            assert_eq!(receipt.profile(), "received-pack-mixed-v1");
+            assert_eq!(receipt.source_pack_count(), 2);
+            assert_eq!(receipt.external_base_count(), 0);
+            assert!(receipt.ofs_delta_count() > 0);
+            assert_eq!(receipt.sha256(), &sha256_digest(&original));
+            assert_eq!(response.into_bytes().unwrap(), original);
+
+            // Renegotiating without OFS must still permit the exact objects.
+            let (current, plain) = prepare(node, increment.tip, false, |_| {}).unwrap();
+            assert_eq!(plain.keys, selection.keys);
+            let response = super::selective::without_fabric_objects(node, &current, &plain);
+            assert_eq!(response.receipt().received().unwrap().ofs_delta_count(), 0);
+            let bytes = response.into_bytes().unwrap();
+            assert_ne!(bytes, original);
+            super::selective::assert_exact_selected_bytes(&bytes, format, &plain, &BTreeMap::new());
+        };
+        check_repeat(&reopened);
+        reopened.shutdown().unwrap();
+        #[cfg(unix)]
+        {
+            // New process-local state must revalidate both disposable records
+            // against canonical objects before any materialization can reuse them.
+            let cold = super::restart::reopen(&scratch, format, 2 * 1024 * 1024);
+            check_repeat(&cold);
+            cold.shutdown().unwrap();
+        }
     }
 }
