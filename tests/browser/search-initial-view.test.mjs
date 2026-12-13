@@ -8,6 +8,7 @@ import { dom, tick } from './search-dom-fixture.mjs';
 import { clone, fixture, hex, response, fileReply, webcrypto } from './search-initial-fixtures.mjs';
 import { partialReply } from './search-symbol-omission-fixtures.mjs';
 import { partialInitial } from './search-index-omission-fixtures.mjs';
+import { withRevalidatedSources } from '../operator/source_context_revalidated_fixtures.mjs';
 
 function setup(f = fixture(), handler = null, combined = true) {
   const d = dom(), calls = [];
@@ -70,6 +71,34 @@ test('combined current source is a distinct opt-in and resets on disconnect', as
   assert.equal(initialQuery(readQuery(d.document)).indexSource, 'current-native-v1');
   actions.disconnect(); assert.equal(option.checked, false);
 });
+
+test('combined reuse displays three snapshot positions and opens the declaration at the current one', async () => {
+  const f = fixture({ policy: 'required' });
+  const { retrieval } = withRevalidatedSources({ retrieval: f.reply, files: [] }, { lexicalDigit: '4' });
+  const { current_source: current, index_sources: original } = retrieval;
+  f.reply = retrieval;
+  Object.assign(f.source, current);
+  const { d, actions, calls, connect } = setup(f);
+  await connect();
+  const option = d.get('initial-revalidate');
+  option.checked = true; option.emit('change');
+  await actions.search();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].fields.get('index_source'), 'current-native-v1');
+  const results = d.get('results').textContent;
+  for (const [label, source] of [['Current source', current], ['Original lexical index', original.lexical],
+    ['Original declaration index', original.symbols]]) {
+    assert.ok(results.includes(`${label} snapshot ${source.snapshot_token}`), label);
+  }
+  await actions.openInitial('symbols', 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].path, 'source/blob');
+  assert.equal(calls[1].fields.get('expected_head'), current.snapshot_token);
+  assert.match(d.get('file').textContent, /Native blob verified/);
+  actions.disconnect();
+  assert.ok(!d.get('results').textContent.includes(original.symbols.snapshot_token));
+});
+
 test('form keeps lexical words and the separate declaration name case and encoding distinct', () => {
   const { d } = setup();
   set(d, 'query', 'Needle\nNEEDLE\n'); set(d, 'symbol-match', 'prefix'); set(d, 'symbol-kind', 'function');
