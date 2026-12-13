@@ -9,8 +9,12 @@ when the query text itself happens to be ASCII.
 This profile is available to native whole-repository and scoped builders,
 incremental refresh, exact and current-source reads, ranked queries, Initial
 retrieval, excerpt hydration, and authenticated Agent Protocol context packets.
-CLI, HTTP and MCP selectors are described below. The existing browser and
-JavaScript operator index clients still support the ASCII schemas only.
+CLI, HTTP and MCP selectors are described below. The JavaScript
+[source package](SELECTED_SOURCE_PACKAGE_OPERATOR.md) and
+[byte proof](SPARSE_SOURCE_PROOFS.md) commands can consume a saved native
+Unicode context, including one with file omissions. Their verification
+covers selected source bytes. The browser and JavaScript operator query
+clients still require ASCII indexes.
 
 ## Word semantics and byte spans
 

@@ -3,6 +3,9 @@
 // Original index coordinates never become a replacement current-source receipt.
 import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 export const CURRENT_INDEX_SOURCE = 'current-native-v1';
+const UNICODE = 'unicode-word-postings-v1';
+const COVERAGE = ['index_profile', 'coverage_complete', 'omitted_files', 'omitted_source_bytes', 'omissions'];
+const OMISSION_FIELDS = ['path_hex', 'blob', 'source_bytes', 'reason', 'limit'];
 const SOURCE_FIELDS = ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format',
   'ref', 'ref_hex', 'source_head', 'snapshot_token', 'source_rcr', 'forge_position_root', 'source_commit', 'root_tree'];
 const ENVELOPE_FIELDS = SOURCE_FIELDS.filter(k => k !== 'forge_position_root');
@@ -62,24 +65,68 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
     if (value.read_only !== true || value.transaction_created !== false ||
         Object.hasOwn(value, 'published') && value.published !== false) fail('context_provenance_not_read_only');
   };
-  const channel = (value, selected, kind) => {
-    check(); read(value); sameFields(value, selected, ENVELOPE_FIELDS);
-    const symbol = kind === 'symbol';
-    if (![1, 2].includes(value.schema_version) || value.published !== false ||
-        value.type !== (symbol ? 'source_search_symbols_index' : 'source_search_index') ||
-        value.profile !== (symbol ? 'rust-declaration-heads-v1' : 'ascii-word-postings-v1') ||
-        (!symbol && value.channel !== kind) ||
-        Object.hasOwn(value, 'forge_position_root') && value.forge_position_root !== selected.forge_position_root) fail('context_provenance_channel_changed');
-  };
-
   check(); read(context);
   const r = record(context.retrieval); read(r);
-  if (context.type !== 'source_context_initial' || context.schema_version !== 1 || context.source_material_untrusted !== true ||
-      r.type !== 'source_search_initial' || r.schema_version !== 1) fail('unsupported_native_context');
+  const unicode = context.schema_version === 2;
   const current = context.profile === 'source-initial-context-revalidated-v1';
+  const matchesProfile = value => unicode ? value.token_profile === UNICODE : !Object.hasOwn(value, 'token_profile');
+  if (context.type !== 'source_context_initial' || ![1, 2].includes(context.schema_version) ||
+      context.source_material_untrusted !== true || !matchesProfile(context) ||
+      r.type !== 'source_search_initial' || r.schema_version !== context.schema_version || !matchesProfile(r)) fail('unsupported_native_context');
+
+  const channel = (value, selected, kind) => {
+    check(); read(value);
+    // A strict join carries its source head only in the channels. In current
+    // mode each channel must instead agree with its original index source.
+    sameFields(value, selected, current ? ENVELOPE_FIELDS : JOIN_FIELDS);
+    if (!current && value.source_head !== r.content.source_head) fail('context_provenance_source_changed');
+    const symbol = kind === 'symbol';
+    if (value.published !== false ||
+        value.type !== (symbol ? 'source_search_symbols_index' : 'source_search_index') ||
+        value.profile !== (symbol ? 'rust-declaration-heads-v1' : unicode ? UNICODE : 'ascii-word-postings-v1') ||
+        (!symbol && value.channel !== kind) ||
+        Object.hasOwn(value, 'forge_position_root') && value.forge_position_root !== selected.forge_position_root) fail('context_provenance_channel_changed');
+    if (symbol) {
+      if (![1, 2].includes(value.schema_version) || Object.hasOwn(value, 'token_profile')) fail('context_provenance_channel_changed');
+      return;
+    }
+    // Check the wire family before projecting source coordinates. A byte
+    // proof does not reconstruct the index or certify the supplied omissions.
+    const completeVersion = unicode ? 3 : 1;
+    if (!matchesProfile(value) || Object.hasOwn(value, 'coverage_scope')) fail('context_provenance_channel_changed');
+    if (value.schema_version === completeVersion) {
+      if (COVERAGE.some(key => Object.hasOwn(value, key))) fail('context_provenance_channel_changed');
+    } else if (value.schema_version !== completeVersion + 1 ||
+        value.index_profile !== (unicode ? 'unicode-word-postings-omissions-v1' : 'ascii-word-postings-omissions-v1') ||
+        value.coverage_complete !== false || !Array.isArray(value.omissions) || !value.omissions.length ||
+        value.omissions.length > 20000 || value.omitted_files !== value.omissions.length ||
+        !Number.isSafeInteger(value.omitted_source_bytes) || value.omitted_source_bytes < 1) fail('context_provenance_channel_changed');
+  };
+  const lexicalChannels = selected => {
+    channel(r.content, selected, 'content'); channel(r.path, selected, 'path');
+    sameFields(r.path, r.content, ['schema_version', 'index_token', 'index_number', 'omitted_files', 'omitted_source_bytes']);
+    if (!r.content.omissions) return;
+    let bytes = 0;
+    for (const [i, item] of r.content.omissions.entries()) {
+      check(); keys(item, OMISSION_FIELDS); keys(r.path.omissions[i], OMISSION_FIELDS);
+      sameFields(r.path.omissions[i], item, OMISSION_FIELDS);
+      if (!Number.isSafeInteger(item.source_bytes) || item.source_bytes < 1) fail('invalid_context_omission');
+      bytes += item.source_bytes;
+      if (bytes > 256 * 1024 * 1024) fail('invalid_context_omission_accounting');
+    }
+    if (bytes !== r.content.omitted_source_bytes) fail('invalid_context_omission_accounting');
+  };
+
   if (!current) {
     if (context.profile !== 'source-initial-context-v1' || r.profile !== 'source-initial-retrieval-v1' ||
         [context, r].some(v => ['index_source', 'current_source', 'index_sources'].some(k => Object.hasOwn(v, k)))) fail('unsupported_native_context');
+    // Only legacy ASCII source-only captures can lack both joined channels.
+    if (unicode || Object.hasOwn(r, 'content') || Object.hasOwn(r, 'path')) {
+      opaque(record(r.content).source_head);
+      lexicalChannels(r);
+      if (unicode && (Object.hasOwn(r, 'source_head') || Object.hasOwn(r, 'published'))) fail('invalid_context_provenance_fields');
+      if (r.symbols?.state === 'available') channel(r.symbols.result, r, 'symbol');
+    }
     check(); return null;
   }
   if (context.index_source !== CURRENT_INDEX_SOURCE || r.index_source !== CURRENT_INDEX_SOURCE ||
@@ -94,7 +141,7 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
   keys(r.index_sources, ['lexical', 'symbols']);
   const lexical = source(r.index_sources.lexical);
   sameFields(lexical, selected, NATIVE_FIELDS);
-  channel(r.content, lexical, 'content'); channel(r.path, lexical, 'path');
+  lexicalChannels(lexical);
   const symbol = record(r.symbols); let symbols = null;
   if (symbol.state === 'available') {
     keys(symbol, ['state', 'result']);

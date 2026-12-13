@@ -12,6 +12,7 @@ import { createServer, request } from 'node:http';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { captureSourcePackage, inspectSourcePackage } from '../operator/source_package.mjs';
+import { captureContextProof, inspectContextProof } from '../operator/source_context_proof.mjs';
 import { runNativeProcess } from '../lib/native-process-owner.mjs';
 import { fixture, peer, TOKEN, sha256 } from './source_package_fixture.mjs';
 
@@ -72,10 +73,12 @@ async function run(dir, label, executable, args, expected = 0) {
   await writeFile(join(dir, `${label}.stderr`), r.stderr, { flag: 'wx', mode: 0o600 });
   assert.equal(r.signal, null); assert.equal(r.code, expected, r.stderr.toString()); return r;
 }
-async function native(t, format, rawRef = false) {
+async function native(t, format, { rawRef = false, indexed = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
-  const f = fixture(format), source = join(dir, 'source'), storage = join(dir, 'node');
+  const omitted = indexed ? Buffer.alloc(8 * 1024 * 1024 + 1, 120) : null;
+  const f = fixture(format, { omitted, prefix: indexed ? 'İSTANBUL\n' : '' });
+  const source = join(dir, 'source'), storage = join(dir, 'node');
   await mkdir(join(source, 'refs/heads'), { recursive: true, mode: 0o700 });
   await writeFile(join(source, 'HEAD'), 'ref: refs/heads/main\n');
   await writeFile(join(source, 'config'), `[core]\nbare = true\nrepositoryformatversion = ${format === 'sha1' ? '0\n' : '1\n[extensions]\nobjectformat = sha256\n'}`);
@@ -86,6 +89,7 @@ async function native(t, format, rawRef = false) {
     await writeFile(join(parent, id.slice(2)), deflateSync(framed)); return id;
   }
   for (const row of f.rows) assert.equal(await loose('blob', row.bytes), row.id);
+  const large = omitted && await loose('blob', omitted);
   await loose('blob', Buffer.from('/private')); await loose('tree', Buffer.alloc(0));
   for (const tree of f.trees.values()) assert.equal(await loose('tree', tree.bytes), tree.id);
   assert.equal(await loose('commit', f.commit), f.commitId);
@@ -97,6 +101,38 @@ async function native(t, format, rawRef = false) {
   await run(dir, 'import', FG, ['import', storage, ...ids, principal, 'source-package-fixture', source]);
   const show = JSON.parse((await run(dir, 'pin', FG, ['show', storage, ...ids, '--trusted-local',
     '--ref', 'refs/heads/main', '--object-format', format, '--path', 'empty', '--max-bytes', '1'])).stdout);
+  const contexts = [];
+  if (indexed) {
+    const profile = 'unicode-word-postings-v1';
+    const build = JSON.parse((await run(dir, 'build', FG, ['index', storage, ...ids, format,
+      'refs/heads/main', 'build', 'genesis', '--token-profile', profile])).stdout);
+    for (const current of [false, true]) {
+      // The index omits src/large, so the CLI must report a partial answer (3)
+      // even though both matching files fit in this context.
+      const { stdout } = await run(dir, current ? 'current' : 'strict', FG, ['search', '--context', storage, ...ids,
+        '--trusted-local', '--object-format', format, 'ref=refs/heads/main', 'token_profile=' + profile,
+        'term_hex=' + Buffer.from('İSTANBUL').toString('hex'), ...(current ? ['index_source=current-native-v1'] : [])], 3);
+      const saved = JSON.parse(stdout);
+      assert.equal(saved.complete, false);
+      assert.equal(saved.retrieval.complete, false);
+      assert.equal(saved.returned_files, 2);
+      assert.equal(saved.schema_version, 2);
+      assert.equal(saved.token_profile, profile);
+      assert.equal(saved.retrieval.snapshot_token, show.snapshot_token);
+      assert.equal(saved.retrieval.index_source, current ? 'current-native-v1' : undefined);
+      for (const row of [saved.retrieval.content, saved.retrieval.path]) {
+        assert.equal(row.index_token, build.index_token);
+        assert.equal(row.schema_version, 4);
+        assert.equal(row.coverage_complete, false);
+        assert.deepEqual(row.omissions, [{ path_hex: Buffer.from('src/large').toString('hex'),
+          blob: large, source_bytes: omitted.length, reason: 'file_bytes', limit: omitted.length - 1 }]);
+      }
+      assert.equal(saved.retrieval.content.hits.length, 2);
+      for (const hit of saved.retrieval.content.hits) assert.deepEqual(hit.spans,
+        [{ query_index: 0, byte_offset: 0, byte_length: 9 }]);
+      contexts.push(stdout);
+    }
+  }
   for (const name of Object.keys(f.envelope)) if (Object.hasOwn(show, name)) f.envelope[name] = show[name];
   if (rawRef) Object.assign(f.envelope, { ref: null, ref_hex: rawReference.toString('hex') });
   f.context.retrieval = { ...f.context.retrieval, ...f.envelope, type: 'source_search_initial', profile: 'source-initial-retrieval-v1' };
@@ -137,7 +173,7 @@ async function native(t, format, rawRef = false) {
     ref: rawRef ? `hex:${rawReference.toString('hex')}` : f.envelope.ref,
     expected_commit: f.commitId, expected_head: show.snapshot_token };
   const context = Buffer.from(JSON.stringify(f.context));
-  return { dir, f, context, selected, contextHash: sha256(context), tokenFile, storage, ids };
+  return { dir, f, context, contexts, selected, contextHash: sha256(context), tokenFile, storage, ids };
 }
 async function proxy(t, endpoint, mode) {
   const sockets = new Set(), seen = []; let resolveHeld;
@@ -219,7 +255,7 @@ for (const format of ['sha1', 'sha256']) test(`${format}: real native proofs gat
 
 for (const format of ['sha1', 'sha256']) test(format + ': real native proofs capture non-UTF-8 branch bytes',
   { skip: !FG, timeout: 180000 }, async t => {
-    const p = await native(t, format, true);
+    const p = await native(t, format, { rawRef: true });
     assert.equal(p.f.context.retrieval.ref, null);
     assert.equal(p.selected.ref, 'hex:' + p.f.context.retrieval.ref_hex);
     const acquired = await captureSourcePackage(p.context, p.contextHash, p.selected, p.f.expected, TOKEN,
@@ -233,4 +269,32 @@ for (const format of ['sha1', 'sha256']) test(format + ': real native proofs cap
     assert.equal(replay.context_excerpt_bytes_verified, true);
     assert.equal(replay.native_read, undefined);
     assert.equal(replay.verified.authorityVerified, false);
+  });
+
+for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode context binds package and byte proof',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, { indexed: true });
+    // Both selected paths come from the independent Git fixture, including
+    // their shared blob. Never take the expected files from the search hits.
+    const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
+    assert.equal(p.contexts.length, 2);
+    const packages = [];
+    for (const context of p.contexts) {
+      const hash = sha256(context);
+      const acquired = await captureSourcePackage(context, hash, p.selected, expected, TOKEN,
+        { nativeFg: FG, limits: { timeoutMs: 60000 } });
+      assert.equal(acquired.receipt.native_read.verified_at_capture, true);
+      assert.equal(acquired.receipt.native_read.files, 2);
+      const replay = await inspectSourcePackage(acquired.bytes, sha256(acquired.bytes), context, hash, p.selected, expected);
+      assert.equal(replay.context_excerpt_bytes_verified, true);
+      assert.equal(replay.search_evidence_verified, false);
+      assert.equal(replay.verified.authorityVerified, false);
+      const proof = await captureContextProof(context, hash, p.selected, TOKEN);
+      const verified = inspectContextProof(proof.bytes, sha256(proof.bytes), context, hash, p.selected);
+      assert.equal(verified.excerpt_bytes_verified, true);
+      assert.equal(verified.search_evidence_verified, false);
+      assert.equal(verified.source_commit, p.f.commitId);
+      packages.push(acquired.bytes);
+    }
+    assert.deepEqual(packages[0], packages[1]);
   });

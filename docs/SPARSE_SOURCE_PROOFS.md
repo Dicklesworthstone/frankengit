@@ -137,6 +137,14 @@ complete verified blob, including CRLF, raw bytes and empty files. All requested
 files must pass; the verifier cannot swap a failed selection for another file.
 The original capture, query, ranking and completeness records remain unchanged.
 
+The proof reader accepts strict and `current-native-v1` contexts from both
+ASCII and [Unicode](UNICODE_SOURCE_SEARCH.md) indexes. A Unicode context
+must declare its token profile on the context, retrieval and both lexical
+channels. The channels must agree on the generation and any file omissions.
+An omitted file elsewhere in the tree does not prevent verification of a
+returned file. Keep the original context hash for replay. Byte verification
+does not certify the supplied omission list or completeness of search.
+
 Current native excerpts also carry `position_domain: "source-blob-bytes"` and a
 64-digit lowercase-hex `lineage_commitment`. The byte-proof reader accepts that
 closed excerpt shape only when both fields agree with the containing file.

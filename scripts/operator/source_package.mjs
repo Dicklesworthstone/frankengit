@@ -91,18 +91,11 @@ function contextPlan(contextBytes, contextHash, selection, expected, limits, che
       rcr: current.source_rcr, commit: oid(current.source_commit, selected.object_format),
       tree: oid(current.root_tree, selected.object_format) } };
   } else if (!Object.hasOwn(source, 'source_head') && !Object.hasOwn(source, 'published')) {
-    // The joined Initial response owns source coordinates, while each real
-    // lexical channel carries the full read envelope. Verify both; never invent
-    // missing publication/head fields or mix an older channel into this source.
-    for (const channel of ['content', 'path']) {
-      if (source[channel]?.type !== 'source_search_index' || source[channel].profile !== 'ascii-word-postings-v1' ||
-          source[channel].channel !== channel) fail('invalid joined source envelope.');
-      const current = coordinates(source[channel], reference, scope, observed?.pin);
-      if (['tenant_id', 'repository_id', 'repository_incarnation', 'object_format', 'ref', 'ref_hex',
-        'snapshot_token', 'source_rcr', 'source_commit', 'root_tree', 'read_only', 'transaction_created']
-        .some(k => source[k] !== source[channel][k])) fail('joined source coordinates changed.');
-      observed ??= current;
-    }
+    // contextProvenance already checked both native channel versions and
+    // their agreement with the joined source. Only the common v1 source
+    // envelope is consumed here, including its original publication flags.
+    if (!source.content) fail('missing joined source envelope.');
+    observed = coordinates({ ...source.content, schema_version: 1 }, reference, scope);
   } else observed = coordinates(source, reference, scope);
   if (observed.pin.commit !== selected.expected_commit || (selected.expected_head !== null && observed.pin.head !== selected.expected_head)) {
     fail('saved context changed the independently selected commit or snapshot.');
