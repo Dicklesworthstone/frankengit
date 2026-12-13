@@ -813,7 +813,8 @@ fn batch_blobs_and_commit_diffs_paginate_and_enforce_bounds_in_sha1_and_sha256()
         let diff_commits = collect_all_field_values(&batch_diffs.body, "commit");
         assert_eq!(diff_commits, vec![tip.clone(), parent.clone()]);
 
-        // 7. Batch commit-diffs with tight max_file_lines=1 falls back in-batch to listed_only=true!
+        // 7. Batch commit-diffs with tight max_file_lines=1 falls back in-batch to listed_only=true
+        //    with concrete changed paths (too_many_paths=false, non-empty entries).
         let fallback_diffs = post(
             &server.client,
             "commit-diffs",
@@ -826,6 +827,17 @@ fn batch_blobs_and_commit_diffs_paginate_and_enforce_bounds_in_sha1_and_sha256()
         status(&fallback_diffs, 200);
         assert!(fallback_diffs.body.contains("\"listed_only\":true"));
         assert!(fallback_diffs.body.contains("\"paths_only\":true"));
+        assert!(
+            fallback_diffs.body.contains("\"too_many_paths\":false"),
+            "listed-only fallback must NOT degrade to too_many_paths: {}",
+            fallback_diffs.body
+        );
+        assert!(!fallback_diffs.body.contains("\"too_many_paths\":true"));
+        let fallback_paths = collect_all_field_values(&fallback_diffs.body, "path_hex");
+        assert!(
+            fallback_paths.contains(&hex(b"alpha.txt")) && fallback_paths.contains(&nested_hex),
+            "listed-only fallback must retain changed paths, got {fallback_paths:?}"
+        );
 
         // 8. Batch commit-diffs with fallback_paths_only=false refuses 413 on line overflow.
         let strict_diffs = post(
@@ -884,8 +896,9 @@ fn batch_blobs_and_commit_diffs_paginate_and_enforce_bounds_in_sha1_and_sha256()
         );
         status(&unreachable, 404);
 
-        // 11. Batch commit-diffs header-first max_blob_bytes=1 falls back to listed_only=true
-        //     without decompressing oversized blobs.
+        // 11. Batch commit-diffs with max_blob_bytes=1 degrades cleanly to listed_only=true
+        //     with too_many_paths=false and concrete changed paths (header-first non-decompression
+        //     is mutation-pinned in treefs_workspace::source_browse_api::tests).
         let blob_limit_diffs = post(
             &server.client,
             "commit-diffs",
@@ -897,7 +910,135 @@ fn batch_blobs_and_commit_diffs_paginate_and_enforce_bounds_in_sha1_and_sha256()
         );
         status(&blob_limit_diffs, 200);
         assert!(blob_limit_diffs.body.contains("\"listed_only\":true"));
+        assert!(blob_limit_diffs.body.contains("\"paths_only\":true"));
+        assert!(blob_limit_diffs.body.contains("\"too_many_paths\":false"));
+        assert!(!blob_limit_diffs.body.contains("\"too_many_paths\":true"));
+        let blob_limit_paths = collect_all_field_values(&blob_limit_diffs.body, "path_hex");
+        assert!(
+            blob_limit_paths.contains(&hex(b"alpha.txt")) && blob_limit_paths.contains(&nested_hex),
+            "blob-limit fallback must list changed paths, got {blob_limit_paths:?}"
+        );
 
         assert_eq!(server.finish().accepted_sessions(), 13);
     }
+}
+
+#[test]
+fn source_scopes_and_lfs_write_vs_source_read_quotas_are_enforced_over_http() {
+    use fgit_crypto::sha256_digest;
+    use fgit_types::PrincipalId;
+
+    let root = Scratch::new();
+    let format = GitHashAlgorithm::Sha1;
+    let lfs_root = root.0.join("lfs");
+    std::fs::create_dir(&lfs_root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lfs_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let lfs_root = std::fs::canonicalize(&lfs_root).unwrap_or(lfs_root);
+    let config = root.config(format).with_http_lfs_root(lfs_root);
+    let (node, main) = fixture_with_config(&root, format, config);
+    let credentials_path = root.0.join("credentials-v4");
+    let header = format!(
+        "frankengit-http-credentials-v4 {} {} {}\n",
+        fgit_types::TenantId::from_bytes([0x31; 16]),
+        fgit_types::RepositoryId::from_bytes([0x32; 16]),
+        node.repository_incarnation_id()
+    );
+    let v4_row = |token: char, principal: PrincipalId, scopes: &str| {
+        format!(
+            "{} {principal} {scopes} all token never\n",
+            hex(&sha256_digest(token.to_string().repeat(64).as_bytes()))
+        )
+    };
+    let reader_only = PrincipalId::from_bytes([0x51; 16]);
+    let history_only = PrincipalId::from_bytes([0x52; 16]);
+    let dual_writer = PrincipalId::from_bytes([0x53; 16]);
+    replace(
+        &credentials_path,
+        &(header
+            + &v4_row('1', reader_only, "source-read")
+            + &v4_row('2', history_only, "source-history-read")
+            + &v4_row('3', dual_writer, "read,lfs-write")),
+    );
+
+    // 4 scope checks + 121 LFS upload-batch requests + 10 source/blobs reads = 135 HTTP sessions.
+    let server = Server::start(node, &credentials_path, 135, true, false);
+    let base_form = common(format);
+    let blobs_form = format!("{base_form}&path_hex={}", hex(b"alpha.txt"));
+    let diffs_form = format!("{base_form}&commit={main}");
+
+    // 1. Scope split over real HTTP:
+    //    - source-read ('1') grants /source/blobs (200) but refuses /source/commit-diffs (403);
+    //    - source-history-read ('2') grants /source/commit-diffs (200) but refuses /source/blobs (403).
+    status(&post(&server.client, "blobs", '1', &blobs_form, false), 200);
+    status(
+        &post(&server.client, "commit-diffs", '1', &diffs_form, false),
+        403,
+    );
+    status(
+        &post(&server.client, "commit-diffs", '2', &diffs_form, false),
+        200,
+    );
+    status(&post(&server.client, "blobs", '2', &blobs_form, false), 403);
+
+    // 2. Quota split over real production Profile:
+    //    - 120 sequential LFS upload-batch requests succeed (200);
+    //    - request #121 refuses 429 lfs_rate_limited;
+    //    - the SAME principal ('3') continues succeeding on /source/blobs past #120!
+    let lfs_oid = hex(&sha256_digest(b"quota-check-payload"));
+    let lfs_body =
+        format!("{{\"operation\":\"upload\",\"objects\":[{{\"oid\":\"{lfs_oid}\",\"size\":19}}]}}");
+    let lfs_headers = format!(
+        "Content-Type: application/vnd.git-lfs+json\r\nAccept: application/vnd.git-lfs+json\r\nContent-Length: {}\r\n",
+        lfs_body.len()
+    );
+    for i in 1..=120 {
+        let reply = exchange(
+            &server.client,
+            &request(
+                &server.client,
+                "/info/lfs/objects/batch",
+                '3',
+                &lfs_headers,
+                lfs_body.as_bytes(),
+            ),
+            true,
+        );
+        assert_eq!(
+            reply.status, 200,
+            "LFS upload-batch #{i} must succeed: {}",
+            reply.raw
+        );
+    }
+    let denied = exchange(
+        &server.client,
+        &request(
+            &server.client,
+            "/info/lfs/objects/batch",
+            '3',
+            &lfs_headers,
+            lfs_body.as_bytes(),
+        ),
+        true,
+    );
+    status(&denied, 429);
+    assert!(
+        denied.body.contains("lfs_rate_limited"),
+        "121st LFS upload-batch must return lfs_rate_limited, got: {}",
+        denied.body
+    );
+
+    for i in 1..=10 {
+        let read_reply = post(&server.client, "blobs", '3', &blobs_form, false);
+        assert_eq!(
+            read_reply.status, 200,
+            "source/blobs read #{i} after LFS write quota exhaustion must succeed: {}",
+            read_reply.raw
+        );
+    }
+
+    assert_eq!(server.finish().accepted_sessions(), 135);
 }

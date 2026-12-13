@@ -53,10 +53,12 @@ Sponsored tokens have the form `fgagent_` followed by 64 lowercase hexadecimal
 characters. Their grants, expiry and revocation are authenticated from canonical
 repository state on every request. Source work and response disclosure retain
 the original bounded request lifetime and byte reservation. These tokens permit
-the closed current-source read routes, including `commit`, `tree`, `blob` and
-`archive`;
-they do not permit `source/log`, historical browsing, Git transport or
-`verified-blob`. A missing or invalid canonical grant cannot fall back to an
+the closed current-source read routes, including `commit`, `tree`, `blob`,
+`blobs` and `archive`;
+they do not permit `source/log`, `commit-diff`, `commit-diffs`, `whole-tree`,
+`last-changes`, `commit-range`, historical browsing, Git transport or
+`verified-blob` (which require `source-history-read`, `read` or `verified-blob`
+as applicable). A missing or invalid canonical grant cannot fall back to an
 ordinary token with a matching digest.
 
 Every request carries `Authorization: Bearer <token>`. Forwarded-user headers,
@@ -72,9 +74,15 @@ gateway that preserves real authentication rather than trusting client headers.
 POST {REPO_URL}/api/v1/source/commit
 POST {REPO_URL}/api/v1/source/tree
 POST {REPO_URL}/api/v1/source/blob
+POST {REPO_URL}/api/v1/source/blobs
 POST {REPO_URL}/api/v1/source/archive
 POST {REPO_URL}/api/v1/source/search
 POST {REPO_URL}/api/v1/source/search-batch
+POST {REPO_URL}/api/v1/source/commit-diff
+POST {REPO_URL}/api/v1/source/commit-diffs
+POST {REPO_URL}/api/v1/source/whole-tree
+POST {REPO_URL}/api/v1/source/last-changes
+POST {REPO_URL}/api/v1/source/commit-range
 ```
 
 These are body-bearing reads, not mutations. POST keeps paths and search
@@ -218,6 +226,82 @@ filesystem. Traversing through a symlink is refused. Gitlinks remain opaque
 identities and cannot be read as files. Returned source text is not safe to
 insert into HTML or terminals without the consumer's proper data rendering.
 
+## Batch tip-tree blob reads (`POST /api/v1/source/blobs`)
+
+`POST /api/v1/source/blobs` reads up to **256** blobs at one visible ref's tip
+in a single authority-bound request, sharing one authority materialization and a
+bounded in-request directory tree cache (up to 2,048 decoded trees). It requires
+the `source-read` scope (`read` or `source-read`; it does not require
+`source-history-read`), is read-only and refuses `Idempotency-Key`.
+
+Supply the common anchor fields (`object_format`, `ref` or `ref_hex`, optional
+`expected_head`, optional `expected_ref_tip` or `expected_commit`), repeated
+`path_hex` fields, and optional byte caps:
+
+| Field | Default | Ceiling / rule |
+|---|---|---|
+| `path_hex` (repeated) | required (`1..=256`) | Hex-encoded raw repository path (`1..=4,096` bytes); leading/trailing `/`, empty segments, NUL, `.` and `..` refuse with HTTP `400`. |
+| `max_total_bytes` | `4,194,304` (4 MiB) | `1..=8,388,608` (8 MiB raw; safely under the 16 MiB JSON reply ceiling after base64 encoding). |
+| `max_blob_bytes` | `10,485,760` (10 MiB) | `1..=11,534,336` (11 MiB raw). Checked via O(1) object-header lookup before loading blob payloads. |
+
+A `source_blobs` JSON response returns the common header, `commit`,
+`total_bytes`, `next_index` (`null` or 0-based resume index into the submitted
+`path_hex` list), and `blobs`:
+
+- `status: "ok"`: includes `object_id`, octal `mode`, `size`, and RFC 4648
+  `content_base64` (regular files, executables, and symlink link-text payloads).
+- `status: "not_found"`: path does not exist at the selected tip tree.
+- `status: "not_a_blob"`: includes `object_id` and `mode` (directory, gitlink,
+  or a symlink encountered as an intermediate path component; symlinks are never
+  traversed).
+- `status: "too_large"`: includes `object_id`, `mode`, and `size` when the blob
+  exceeds `max_blob_bytes` (reported per item rather than failing the batch).
+
+**Pagination (`next_index`):** When adding the next blob would push
+`total_bytes` past `max_total_bytes` (after at least one item has been emitted),
+the server stops cleanly at that blob boundary and returns `next_index`. Resume
+by re-submitting `&path_hex=...` from `paths[next_index..]` with the same
+`expected_head` and `expected_ref_tip`/`expected_commit`. Hidden refs return a
+`404` response byte-indistinguishable from missing refs.
+
+## Batch first-parent commit diffs (`POST /api/v1/source/commit-diffs`)
+
+`POST /api/v1/source/commit-diffs` computes bounded first-parent diffs for up to
+**256** commits reachable from one visible ref in a single authority-bound
+request, sharing one authority materialization, an O(1) verified-first-parent
+reachability cache, and a bounded 4,096-tree decoded cache. It requires
+`source-history-read` (`read` or `source-history-read`; `source-read` alone is
+refused with HTTP `403`), is read-only and refuses `Idempotency-Key`.
+
+Supply the common anchor fields (`object_format`, `ref` or `ref_hex`, optional
+`expected_head`, optional `expected_ref_tip` or `expected_commit`), repeated
+`commit` fields (nonzero lowercase OIDs in `object_format`), optional per-commit
+diff limits (`paths_only`, `context_lines`, `max_file_lines`, `max_total_lines`,
+`max_tree_entries`, `max_changes`, `max_text_files`, `max_blob_bytes`,
+`max_output_bytes`, `max_hunks`, `max_diff_work`), and batch controls:
+
+| Field | Default | Ceiling / rule |
+|---|---|---|
+| `commit` (repeated) | required (`1..=256`) | Each commit must be reachable from the visible ref's tip; unreachable or hidden-ref commits refuse with HTTP `404`. |
+| `fallback_paths_only` | `true` | When `true`, an individually oversized commit degrades in-batch to a `paths_only` entry listing (`listed_only: true`, `paths_only: true`, `too_many_paths: false`) instead of failing the batch; when `false`, overflow refuses with HTTP `413`. |
+| `fallback_max_changes` | `20,000` | `1..=20,000` changed paths retained during in-batch `paths_only` fallback; if even `paths_only` exceeds review bounds, emits `too_many_paths: true` with `entries: []`. |
+| `max_batch_output_bytes` | `4,194,304` (4 MiB) | `1..=8,388,608` (8 MiB estimated JSON output). |
+| `max_batch_diff_lines` | `60,000` | `1..=120,000` aggregate unified diff lines per batch. |
+
+Both `commit-diff` and `commit-diffs` check each changed blob's header length in
+O(1) against `max_blob_bytes` before decompressing its payload, preventing huge
+blobs from saturating the request read budget.
+
+A `source_commit_diffs` JSON response returns the common header, `next_index`
+(`null` or 0-based resume index into the submitted `commit` list), and `commits`
+where each entry carries `commit`, `first_parent`, `before_tree`, `after_tree`,
+`paths_only`, `listed_only`, `too_many_paths`, `total_diff_lines`, and
+`entries`. When `max_batch_output_bytes`, `max_batch_diff_lines`, or the shared
+48 MiB batch read budget is reached after at least one commit has been emitted,
+the server stops cleanly at the commit boundary and returns `next_index`; resume
+from `commits[next_index..]` with the same `expected_head` and
+`expected_ref_tip`.
+
 ## Complete source archives
 
 `POST /api/v1/source/archive` exports the complete current directory under the
@@ -304,22 +388,38 @@ media 415, throttling 429 and unavailable evidence/infrastructure 503. A bounded
 native source read can surface an unavailable-object error rather than a size
 classification; callers must not interpret either as a complete search.
 
-Forms are at most 256 KiB. JSON replies are completely constructed before
-success and capped at 8 MiB plus the configured server ceiling, whichever is
-smaller. File slices are bounded but the native reader may verify/decompress the
-whole object under its separate 16 MiB object and 64 MiB aggregate browse-read
-limits. This is not unbounded random-access or disk-spooled streaming. Source
-queries use an independent quota from mutation intake and outcome recovery,
-while sharing the existing bounded connection pool and owned child shutdown.
-No detached search, persistent cursor or alternate executor is introduced.
+Forms are at most 256 KiB. Single-item source JSON replies are capped at 8 MiB
+(16 MiB for batch `blobs` / `commit-diffs` / scalable browse replies) or the
+configured server response ceiling, whichever is smaller. File slices are
+bounded but the native reader may verify/decompress the whole object under its
+separate 16 MiB object and 64 MiB aggregate browse-read limits. This is not
+unbounded random-access or disk-spooled streaming.
+
+**Read vs. mutation/LFS-write quotas:** Authenticated read-side endpoints
+(source browsing, batch `blobs` / `commit-diffs`, `whole-tree`, `last-changes`,
+`commit-range`, `commit-diff`, issue/PR/discussion/event/artifact/metrics/catalog
+reads, and read-only LFS downloads) use an independent per-principal read quota
+(`source_quota`, default **1,200 requests per 60 seconds**, i.e., 20 req/s; HTTP
+`429` with `Retry-After: 60` when exceeded). Mutations (`receive-pack`,
+branch/tag/change/issue/PR/review/merge writes) and authenticated LFS write
+endpoints (`upload` batch, object `PUT`, `verify`, `tus`) remain on the stricter
+**120 requests per 60 seconds** mutation quota (`quota`) and outcome recovery
+retains its separate quota (`outcome_quota`). Exhausting the 120/min write/LFS
+quota refuses further writes with HTTP `429` without interrupting authenticated
+source reads, and raising read throughput never loosens write throttling. All
+routes share the existing bounded connection pool and owned child shutdown; no
+detached search, persistent cursor or alternate executor is introduced.
 
 ## Verification entry points
 
 ```sh
 cargo test -p fgit-node --lib smart_http::server::source
+cargo test -p fgit-node --lib smart_http::server::lfs::tests
+cargo test -p fgit-node --lib treefs_workspace::merge_prepare::source_browse_api::tests
 cargo test -p fgit-node --lib treefs_workspace::source_search
-cargo test -p fgit-node --test source_http --test smart_http_server \
-  --test smart_http_credentials --test issue_http --test outcome_http
+cargo test -p fgit-node --test source_http --test source_browse_api_http \
+  --test smart_http_server --test smart_http_credentials --test issue_http \
+  --test outcome_http
 cargo test -p fgit-cli --bin fg smart_http_server::tests
 ```
 

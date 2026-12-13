@@ -709,3 +709,121 @@ fn malformed_verify_wrong_method_and_path_never_mutate_custody() {
         b"asset"
     );
 }
+
+#[test]
+fn lfs_writes_stay_on_120_per_minute_mutation_quota_while_reads_use_1200_read_quota() {
+    let mut fixture = Fixture::new();
+    // Match production Profile: 120/min mutation quota, 1,200/min read quota.
+    fixture.profile.source_quota = Arc::new(PushQuota::source_read_default());
+    let expected = object(b"quota-asset");
+
+    // 1. Write-only token ('c', lfs-write): 120 upload batches succeed; #121 is 429 lfs_rate_limited.
+    for i in 1..=120 {
+        let reply = fixture.batch("upload", 'c', &[expected]);
+        assert_eq!(
+            reply.result,
+            Ok(()),
+            "write-only upload batch {i} should pass"
+        );
+    }
+    let denied_write_only = fixture.batch("upload", 'c', &[expected]);
+    assert_eq!(denied_write_only.result, Err(Status::RateLimited));
+    assert!(
+        String::from_utf8_lossy(denied_write_only.body()).contains("lfs_rate_limited"),
+        "expected lfs_rate_limited error body"
+    );
+
+    // 2. Dual-scope token ('a', lfs-read,lfs-write): seed object with PUT (1/120),
+    //    verify with Verify (2/120), then 118 upload batches (3..=120/120).
+    assert_eq!(
+        fixture
+            .request("PUT", &path(expected), 'a', b"quota-asset")
+            .result,
+        Ok(())
+    );
+    let verify_body = format!(
+        "{{\"oid\":\"{}\",\"size\":{}}}",
+        expected.oid, expected.size
+    );
+    assert_eq!(
+        fixture
+            .request(
+                "POST",
+                &format!("{}/verify", path(expected)),
+                'a',
+                verify_body.as_bytes()
+            )
+            .result,
+        Ok(())
+    );
+    for i in 3..=120 {
+        let reply = fixture.batch("upload", 'a', &[expected]);
+        assert_eq!(
+            reply.result,
+            Ok(()),
+            "dual-scope upload batch {i} should pass"
+        );
+    }
+    // Request #121 on upload batch, PUT, Verify, and Tus MUST all refuse 429 lfs_rate_limited!
+    for (label, reply) in [
+        ("upload-batch", fixture.batch("upload", 'a', &[expected])),
+        (
+            "put",
+            fixture.request("PUT", &path(expected), 'a', b"quota-asset"),
+        ),
+        (
+            "verify",
+            fixture.request(
+                "POST",
+                &format!("{}/verify", path(expected)),
+                'a',
+                verify_body.as_bytes(),
+            ),
+        ),
+        ("tus-head", {
+            let header = format!(
+                "HEAD {}/tus HTTP/1.1\r\nHost: localhost:9418\r\nAuthorization: Bearer {}\r\nTus-Resumable: 1.0.0\r\n\r\n",
+                path(expected),
+                "a".repeat(64)
+            );
+            let envelope = head::parse(header.as_bytes(), fixture.profile.http)
+                .unwrap()
+                .unwrap();
+            let deadline = GitDaemonSessionDeadline::new(
+                GitDaemonSessionTimeout::DEFAULT,
+                GitDaemonSessionWorkScaling::FLAT,
+            );
+            let mut output = Vec::new();
+            let result = serve(
+                &fixture.profile,
+                &envelope,
+                b"",
+                &mut Cursor::new(&[][..]),
+                &mut output,
+                &deadline,
+                Some("127.0.0.1:9418".parse().unwrap()),
+            );
+            Reply { result, output }
+        }),
+    ] {
+        assert_eq!(
+            reply.result,
+            Err(Status::RateLimited),
+            "LFS write {label} must refuse at 121st write"
+        );
+    }
+
+    // Meanwhile, the SAME principal ('a') continues succeeding on read-side download batches & GETs!
+    for i in 1..=10 {
+        assert_eq!(
+            fixture.batch("download", 'a', &[expected]).result,
+            Ok(()),
+            "LFS download batch {i} after write exhaustion must continue on source_quota"
+        );
+        assert_eq!(
+            fixture.request("GET", &path(expected), 'a', b"").result,
+            Ok(()),
+            "LFS object GET {i} after write exhaustion must continue on source_quota"
+        );
+    }
+}

@@ -889,7 +889,31 @@ mod tests {
                 Some(fgit_identity::agent::SOURCE_READ),
             ),
             (
+                "POST /repo/api/v1/source/blobs HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_READ),
+            ),
+            (
                 "POST /repo/api/v1/source/log HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_HISTORY_READ),
+            ),
+            (
+                "POST /repo/api/v1/source/commit-diff HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_HISTORY_READ),
+            ),
+            (
+                "POST /repo/api/v1/source/commit-diffs HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_HISTORY_READ),
+            ),
+            (
+                "POST /repo/api/v1/source/whole-tree HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_HISTORY_READ),
+            ),
+            (
+                "POST /repo/api/v1/source/last-changes HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
+                Some(fgit_identity::agent::SOURCE_HISTORY_READ),
+            ),
+            (
+                "POST /repo/api/v1/source/commit-range HTTP/1.1\r\nHost: local\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1\r\n\r\n",
                 Some(fgit_identity::agent::SOURCE_HISTORY_READ),
             ),
             (
@@ -905,8 +929,13 @@ mod tests {
                 fgit_wire::smart_http::head::parse(raw.as_bytes(), HttpLimits::default())
                     .unwrap()
                     .unwrap();
-            let op = Request::parse(&envelope).unwrap().agent_operation();
+            let parsed = Request::parse(&envelope).unwrap();
+            let op = parsed.agent_operation();
             assert_eq!(op, expected);
+            assert_eq!(
+                parsed.requires_history_read(),
+                expected == Some(fgit_identity::agent::SOURCE_HISTORY_READ)
+            );
             if expected != Some(fgit_identity::agent::SOURCE_READ) {
                 assert_ne!(op, Some(fgit_identity::agent::SOURCE_READ));
             }
@@ -940,6 +969,12 @@ mod tests {
         for (action, media, mutation) in [
             ("commit", "application/x-www-form-urlencoded", false),
             ("tree", "application/x-www-form-urlencoded", false),
+            ("blobs", "application/x-www-form-urlencoded", false),
+            ("commit-diff", "application/x-www-form-urlencoded", false),
+            ("commit-diffs", "application/x-www-form-urlencoded", false),
+            ("whole-tree", "application/x-www-form-urlencoded", false),
+            ("last-changes", "application/x-www-form-urlencoded", false),
+            ("commit-range", "application/x-www-form-urlencoded", false),
             ("log", "application/x-www-form-urlencoded", false),
             ("search-batch", "application/x-www-form-urlencoded", false),
             ("search-regex", "application/x-www-form-urlencoded", false),

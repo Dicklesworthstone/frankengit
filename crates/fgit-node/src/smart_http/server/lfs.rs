@@ -258,13 +258,19 @@ fn media_type(actual: Option<&str>, expected: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuotaBucket {
+    Read,
+    Write,
+}
+
 #[cfg(test)]
 fn authorize(
     profile: &Profile,
     envelope: &Envelope<'_>,
     request: &Request<'_>,
 ) -> Result<Grant, Failure> {
-    authorize_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", request)
+    authorize_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", request).map(|(grant, _)| grant)
 }
 
 fn authorize_head(
@@ -272,7 +278,7 @@ fn authorize_head(
     envelope: &Envelope<'_>,
     raw_head: &[u8],
     request: &Request<'_>,
-) -> Result<Grant, Failure> {
+) -> Result<(Grant, QuotaBucket), Failure> {
     let grant = profile
         .credentials
         .authenticate_head(envelope.authorization(), raw_head)
@@ -283,19 +289,43 @@ fn authorize_head(
     if profile.lfs.is_none() {
         return Err(Failure::new(Status::Forbidden, "lfs_service_disabled"));
     }
-    let permitted = match request.endpoint {
-        Endpoint::Batch => grant.permits_lfs(false) || grant.permits_lfs(true),
-        Endpoint::Object(_) => grant.permits_lfs(envelope.method == "PUT"),
-        Endpoint::Verify(_) | Endpoint::Tus(_) => grant.permits_lfs(true),
+    let (permitted, quota_bucket) = match request.endpoint {
+        Endpoint::Batch => {
+            let can_read = grant.permits_lfs(false);
+            let can_write = grant.permits_lfs(true);
+            // A write-only credential can only legally perform upload batches,
+            // so charge the 120/min mutation quota before body intake / 100 Continue.
+            let bucket = if can_write && !can_read {
+                QuotaBucket::Write
+            } else {
+                QuotaBucket::Read
+            };
+            (can_read || can_write, bucket)
+        }
+        Endpoint::Object(_) => {
+            let is_put = envelope.method == "PUT";
+            (
+                grant.permits_lfs(is_put),
+                if is_put {
+                    QuotaBucket::Write
+                } else {
+                    QuotaBucket::Read
+                },
+            )
+        }
+        Endpoint::Verify(_) | Endpoint::Tus(_) => (grant.permits_lfs(true), QuotaBucket::Write),
     };
     if !permitted {
         return Err(Failure::new(Status::Forbidden, "lfs_scope_not_granted"));
     }
-    profile
-        .source_quota
+    let quota = match quota_bucket {
+        QuotaBucket::Read => &profile.source_quota,
+        QuotaBucket::Write => &profile.quota,
+    };
+    quota
         .evaluate(&grant.principal)
         .map_err(|_| Failure::new(Status::RateLimited, "lfs_rate_limited"))?;
-    Ok(grant)
+    Ok((grant, quota_bucket))
 }
 
 fn action_origin(profile: &Profile, local: Option<SocketAddr>) -> Result<String, Failure> {
@@ -446,7 +476,7 @@ fn execute<'operation, 'live>(
     local: Option<SocketAddr>,
 ) -> Result<Response<'operation, 'live>, Failure> {
     let request = Request::parse(envelope)?;
-    let grant = authorize_head(profile, envelope, raw_head, &request)?;
+    let (grant, quota_bucket) = authorize_head(profile, envelope, raw_head, &request)?;
     let service = profile.lfs.as_ref().ok_or_else(Failure::unavailable)?;
     if envelope.method == "GET"
         && !matches!(request.endpoint, Endpoint::Tus(_))
@@ -468,6 +498,15 @@ fn execute<'operation, 'live>(
             let batch = protocol::Batch::parse(&input).map_err(Failure::bad)?;
             if !grant.permits_lfs(batch.operation == protocol::Operation::Upload) {
                 return Err(Failure::new(Status::Forbidden, "lfs_scope_not_granted"));
+            }
+            // Dual-scope credentials passed authorize_head on source_quota; enforce
+            // the 120/min mutation quota for upload batches without throttling downloads.
+            if batch.operation == protocol::Operation::Upload && quota_bucket != QuotaBucket::Write
+            {
+                profile
+                    .quota
+                    .evaluate(&grant.principal)
+                    .map_err(|_| Failure::new(Status::RateLimited, "lfs_rate_limited"))?;
             }
             let origin = action_origin(profile, local)?;
             let base = format!("{origin}{}/info/lfs", request.repository_route);

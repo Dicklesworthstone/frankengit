@@ -37,6 +37,7 @@ use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId, RepositoryId};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 const MAX_REACHABILITY_COMMITS: usize = 100_000;
@@ -1229,18 +1230,25 @@ impl OneNode {
             .map_err(|src| NodeBrowseApiRefusal::WholeTree(Box::new(WholeTreeError::Source(src))))?
             .tree;
 
-        let mut tree_cache: BTreeMap<GitOid, Vec<MergeEntry>> = BTreeMap::new();
-        let mut load_tree = |tree_id: GitOid| -> Result<Vec<MergeEntry>, NodeBrowseApiRefusal> {
-            if let Some(entries) = tree_cache.get(&tree_id) {
-                return Ok(entries.clone());
+        let mut tree_cache: BTreeMap<GitOid, Rc<[MergeEntry]>> = BTreeMap::new();
+        let mut load_tree = |tree_id: GitOid| -> Result<Rc<[MergeEntry]>, NodeBrowseApiRefusal> {
+            if !request.is_live() {
+                return Err(NodeBrowseApiRefusal::WholeTree(Box::new(
+                    WholeTreeError::Source(MergeSourceError::Cancelled),
+                )));
             }
-            let entries = MergeObjectSource::tree(&source, tree_id).map_err(|src| {
-                NodeBrowseApiRefusal::WholeTree(Box::new(WholeTreeError::Source(src)))
-            })?;
+            if let Some(entries) = tree_cache.get(&tree_id) {
+                return Ok(Rc::clone(entries));
+            }
+            let entries: Rc<[MergeEntry]> = MergeObjectSource::tree(&source, tree_id)
+                .map_err(|src| {
+                    NodeBrowseApiRefusal::WholeTree(Box::new(WholeTreeError::Source(src)))
+                })?
+                .into();
             if tree_cache.len() >= MAX_BATCH_CACHED_TREES {
                 tree_cache.clear();
             }
-            tree_cache.insert(tree_id, entries.clone());
+            tree_cache.insert(tree_id, Rc::clone(&entries));
             Ok(entries)
         };
 
@@ -1516,9 +1524,7 @@ impl OneNode {
                     | ReviewError::Diff(_)
                     | ReviewError::Source(MergeSourceError::BudgetExceeded),
                 ) if options.fallback_paths_only => {
-                    let fallback_res = if source.budget_failed.get() {
-                        // Single commit exceeded MAX_READ_BYTES while reading large blobs;
-                        // run a fresh tree-only SelectedSource for paths_only listing.
+                    let run_fresh_paths_only = || {
                         let fresh_exhaustion = Cell::new(None);
                         let fresh_ancestry = AncestryMetadataAccess::for_node_at_head(self, head);
                         let fresh_source = make_selected_source(
@@ -1536,14 +1542,33 @@ impl OneNode {
                             None,
                             &paths_only_opts,
                         )
+                    };
+                    let fallback_res = if source.budget_failed.get() {
+                        // Single commit exceeded MAX_READ_BYTES while reading large blobs;
+                        // run a fresh tree-only SelectedSource for paths_only listing.
+                        run_fresh_paths_only()
                     } else {
-                        compare_commit_first_parent(
+                        match compare_commit_first_parent(
                             &caching,
                             self.object_format,
                             commit_id,
                             None,
                             &paths_only_opts,
-                        )
+                        ) {
+                            Err(ReviewError::Source(MergeSourceError::BudgetExceeded))
+                                if source.budget_failed.get() =>
+                            {
+                                // The shared read budget ran out mid-fallback. Never misclassify
+                                // this commit as TooManyPaths: paginate cleanly if we already
+                                // returned earlier commits, or retry commit 0 with a fresh budget.
+                                if !results.is_empty() {
+                                    next_index = Some(idx);
+                                    break;
+                                }
+                                run_fresh_paths_only()
+                            }
+                            other => other,
+                        }
                     };
                     match fallback_res {
                         Ok(cmp) => {
@@ -1604,5 +1629,92 @@ impl OneNode {
             commits: results,
             next_index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caching_tree_source_rejects_oversized_blob_from_header_without_decompressing_payload() {
+        const BIG_BLOB_LEN: usize = 64 * 1024;
+        const TIGHT_MAX_BLOB: usize = 1024;
+
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let (_scratch, node, main_tip, _topic) = super::super::tests::fixture_with_preserved(
+                format,
+                false,
+                false,
+                vec![b'z'; BIG_BLOB_LEN],
+                32 * 1024 * 1024,
+            );
+            let request = node.request_context();
+            let selected = node
+                .runtime()
+                .block_on(node.materialize_admission_in(&request))
+                .expect("materialize admission");
+            let head = selected.basis().id();
+            let exhaustion = Cell::new(None);
+            let ancestry = AncestryMetadataAccess::for_node_at_head(&node, head);
+            let source = make_selected_source(
+                &node,
+                &request,
+                selected.selected_closure(),
+                ancestry,
+                &exhaustion,
+                32 * 1024 * 1024,
+            );
+            // `main_tip`'s first parent is the root commit that adds the 64 KiB `keep` blob.
+            let base_commit = source
+                .commit(main_tip)
+                .expect("read main commit")
+                .parents
+                .first()
+                .copied()
+                .expect("main has base parent");
+
+            // 1. Tight cap (1 KiB): CachingTreeSource MUST reject the 64 KiB blob via O(1)
+            //    header lookup WITHOUT decompressing it into `source.read_bytes`.
+            let before_read = source.read_bytes.get();
+            let mut tight_opts = CommitDiffOptions::default();
+            tight_opts.limits.review.max_blob_bytes = TIGHT_MAX_BLOB;
+            let tight_caching = CachingTreeSource::new(&source, TIGHT_MAX_BLOB);
+            let tight_err =
+                compare_commit_first_parent(&tight_caching, format, base_commit, None, &tight_opts)
+                    .expect_err("64 KiB blob must be refused under 1 KiB max_blob_bytes");
+            assert!(
+                matches!(
+                    tight_err,
+                    ReviewError::Source(MergeSourceError::BudgetExceeded)
+                ),
+                "expected header-first MergeSourceError::BudgetExceeded, got {tight_err:?}"
+            );
+            let read_delta = source.read_bytes.get().saturating_sub(before_read);
+            assert!(
+                read_delta < 16 * 1024,
+                "header-first max_blob_bytes check must NOT decompress 64 KiB payload \
+                 (read_bytes increased by {read_delta} bytes)"
+            );
+            assert!(
+                !source.budget_failed.get(),
+                "header-first blob rejection must not poison the shared 64 MiB read budget"
+            );
+
+            // 2. Permitted twin (128 KiB): reading the same commit succeeds and DOES
+            //    decompress the 64 KiB payload into `source.read_bytes`.
+            let before_ok = source.read_bytes.get();
+            let mut ok_opts = CommitDiffOptions::default();
+            ok_opts.limits.review.max_blob_bytes = 128 * 1024;
+            let ok_caching = CachingTreeSource::new(&source, 128 * 1024);
+            let cmp = compare_commit_first_parent(&ok_caching, format, base_commit, None, &ok_opts)
+                .expect("128 KiB cap must admit 64 KiB blob");
+            assert!(!cmp.paths_only);
+            let ok_delta = source.read_bytes.get().saturating_sub(before_ok);
+            assert!(
+                ok_delta >= BIG_BLOB_LEN,
+                "permitted twin must actually read the 64 KiB blob (delta={ok_delta})"
+            );
+        }
     }
 }
