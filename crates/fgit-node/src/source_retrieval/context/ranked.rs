@@ -100,6 +100,17 @@ impl ContextRanking {
         limits: ContextLimits,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, RetrievalError> {
+        // Ordinary hydration already authorized every row of this report.
+        Self::build_filtered(report, format, limits, cancelled, |_, _| Ok(true))
+    }
+
+    pub(super) fn build_filtered(
+        report: ReportRows<'_>,
+        format: GitHashAlgorithm,
+        limits: ContextLimits,
+        cancelled: &dyn Fn() -> bool,
+        permitted: impl FnMut(&[u8], GitOid) -> Result<bool, RetrievalError>,
+    ) -> Result<Self, RetrievalError> {
         limits.validate()?;
         check(cancelled)?;
         let mut accumulator = Accumulator::default();
@@ -125,7 +136,7 @@ impl ContextRanking {
                 cancelled,
             )?;
         }
-        accumulator.finish(limits.max_files, cancelled)
+        accumulator.finish(limits.max_files, cancelled, permitted)
     }
 
     fn validate_context(
@@ -207,9 +218,14 @@ impl RevalidatedRankedContext {
     }
 }
 
+struct FileHits {
+    blob: GitOid,
+    channels: Vec<ContextChannel>,
+}
+
 #[derive(Default)]
 struct Accumulator {
-    files: BTreeMap<Vec<u8>, RankedFile>,
+    files: BTreeMap<Vec<u8>, FileHits>,
     channels: BTreeSet<ContextChannel>,
     path_bytes: usize,
 }
@@ -228,7 +244,6 @@ impl Accumulator {
             return Err(RetrievalError::Invalid("repeated fusion channel"));
         }
         let mut previous: Option<&[u8]> = None;
-        let mut rank = 0u32;
         for (ordinal, (path, blob)) in hits.into_iter().enumerate() {
             check(cancelled)?;
             if ordinal >= MAX_CHANNEL_HITS {
@@ -241,18 +256,15 @@ impl Accumulator {
             {
                 return Err(RetrievalError::Invalid("fusion native identity/order"));
             }
-            if self.files.get(path).is_some_and(|file| file.blob != blob) {
-                return Err(RetrievalError::MixedSource);
-            }
-            // Input symbol rows can repeat a path. Check identity BEFORE
-            // deduplication; a conflicting repeated blob is not harmless spam.
-            if previous == Some(path) {
-                continue;
-            }
-            previous = Some(path);
-            rank += 1; // <= MAX_CHANNEL_HITS; denominator and score fit u32.
-            let contribution = channel_weight(channel) * SCORE_SCALE / (RANK_CONSTANT + rank);
-            if !self.files.contains_key(path) {
+            if let Some(file) = self.files.get_mut(path) {
+                // Even a duplicate or ultimately excluded row must agree.
+                if file.blob != blob {
+                    return Err(RetrievalError::MixedSource);
+                }
+                if previous != Some(path) {
+                    file.channels.push(channel);
+                }
+            } else {
                 self.path_bytes = self
                     .path_bytes
                     .checked_add(path.len())
@@ -260,27 +272,13 @@ impl Accumulator {
                     .ok_or(RetrievalError::Limit("fusion path bytes"))?;
                 self.files.insert(
                     path.to_vec(),
-                    RankedFile {
-                        path: path.to_vec(),
+                    FileHits {
                         blob,
-                        score_q16: 0,
-                        contributions: Vec::new(),
+                        channels: vec![channel],
                     },
                 );
             }
-            let file = self
-                .files
-                .get_mut(path)
-                .ok_or(RetrievalError::Invalid("fusion document"))?;
-            file.score_q16 = file
-                .score_q16
-                .checked_add(contribution)
-                .ok_or(RetrievalError::Limit("fusion score"))?;
-            file.contributions.push(RankContribution {
-                channel,
-                document_rank: rank,
-                score_q16: contribution,
-            });
+            previous = Some(path);
         }
         check(cancelled)
     }
@@ -288,17 +286,47 @@ impl Accumulator {
         self,
         maximum: usize,
         cancelled: &dyn Fn() -> bool,
+        mut permitted: impl FnMut(&[u8], GitOid) -> Result<bool, RetrievalError>,
     ) -> Result<ContextRanking, RetrievalError> {
         check(cancelled)?;
         if !(1..=super::MAX_FILES).contains(&maximum) {
             return Err(RetrievalError::Invalid("fusion selection limit"));
         }
-        let candidate_files = self.files.len();
-        let mut selected: Vec<_> = self.files.into_values().collect();
-        for file in &mut selected {
+        // Every channel was validated in raw path order. Iterating the union
+        // in that same order lets us consult the filter once per distinct path
+        // before it can affect any rank, score, count or selection slot.
+        let mut ranks = BTreeMap::<ContextChannel, u32>::new();
+        let mut selected = Vec::new();
+        for (path, mut hits) in self.files {
             check(cancelled)?;
-            file.contributions.sort_by_key(|value| value.channel);
+            if !permitted(&path, hits.blob)? {
+                continue;
+            }
+            hits.channels.sort_unstable();
+            let mut file = RankedFile {
+                path,
+                blob: hits.blob,
+                score_q16: 0,
+                contributions: Vec::with_capacity(hits.channels.len()),
+            };
+            for channel in hits.channels {
+                let rank = ranks.entry(channel).or_default();
+                *rank += 1; // at most MAX_CHANNEL_HITS per channel
+                let score_q16 = channel_weight(channel) * SCORE_SCALE / (RANK_CONSTANT + *rank);
+                file.score_q16 = file
+                    .score_q16
+                    .checked_add(score_q16)
+                    .ok_or(RetrievalError::Limit("fusion score"))?;
+                file.contributions.push(RankContribution {
+                    channel,
+                    document_rank: *rank,
+                    score_q16,
+                });
+            }
+            selected.push(file);
         }
+        check(cancelled)?;
+        let candidate_files = selected.len();
         selected.sort_by(|left, right| {
             right
                 .score_q16

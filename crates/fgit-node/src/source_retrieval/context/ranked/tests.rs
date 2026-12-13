@@ -22,7 +22,80 @@ fn collect(
             )
             .unwrap();
     }
-    accumulator.finish(limit, &|| false).unwrap()
+    accumulator
+        .finish(limit, &|| false, |_, _| Ok(true))
+        .unwrap()
+}
+
+#[test]
+fn only_admitted_paths_occupy_channel_ranks_and_selection_slots() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // The same blob may have different visibility at different paths.
+        let id = blob(format, b"shared");
+        let inputs = [
+            (
+                ContextChannel::Symbol,
+                vec![b"a".as_slice(), b"a", b"c", b"c"],
+            ),
+            (ContextChannel::Content, vec![b"a".as_slice(), b"b", b"c"]),
+            (ContextChannel::Path, vec![b"a".as_slice(), b"b"]),
+        ];
+        for mask in 0..8 {
+            let mut acc = Accumulator::default();
+            let mut expected = Vec::new();
+            let admitted = |path: &[u8]| mask & (1 << (path[0] - b'a')) != 0;
+            for (channel, paths) in &inputs {
+                acc.add(*channel, paths.iter().map(|&p| (p, id)), format, &|| false)
+                    .unwrap();
+                expected.push((
+                    *channel,
+                    paths.iter().copied().filter(|p| admitted(p)).collect(),
+                ));
+            }
+            let mut visited = Vec::new();
+            let actual = acc
+                .finish(1, &|| false, |path, observed| {
+                    assert_eq!(observed, id);
+                    visited.push(path[0]);
+                    Ok(admitted(path))
+                })
+                .unwrap();
+            assert_eq!(visited, b"abc");
+            assert_eq!(actual, collect(format, &expected, 1));
+            if mask == 6 {
+                assert_eq!(actual.candidate_files(), 2);
+                assert_eq!(actual.selected()[0].path(), b"c");
+                assert_eq!(actual.selected()[0].score_q16(), 65_536 / 62 + 131_072 / 61);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancellation_in_the_filter_discards_even_an_already_full_prefix() {
+    let format = GitHashAlgorithm::Sha256;
+    let id = blob(format, b"shared");
+    let mut acc = Accumulator::default();
+    acc.add(
+        ContextChannel::Path,
+        [b"a", b"b", b"c"].map(|p| (p.as_slice(), id)),
+        format,
+        &|| false,
+    )
+    .unwrap();
+    let mut visited = Vec::new();
+    let result = acc.finish(1, &|| false, |path, _| {
+        visited.push(path[0]);
+        check(&|| path == b"b")?;
+        Ok(true)
+    });
+    assert!(matches!(
+        result,
+        Err(RetrievalError::Source(
+            crate::NodeWorkspaceRefusal::Cancelled { .. }
+        ))
+    ));
+    assert_eq!(visited, b"ab");
 }
 
 #[test]
@@ -201,7 +274,10 @@ fn channel_cardinality_and_cancelled_sort_have_permitted_twins() {
         )
         .unwrap();
     assert_eq!(
-        allowed.finish(32, &|| false).unwrap().candidate_files(),
+        allowed
+            .finish(32, &|| false, |_, _| Ok(true))
+            .unwrap()
+            .candidate_files(),
         MAX_CHANNEL_HITS
     );
     assert!(matches!(
@@ -236,12 +312,20 @@ fn channel_cardinality_and_cancelled_sort_have_permitted_twins() {
             &|| false,
         )
         .unwrap();
-    assert!(accumulator.finish(1, &|| true).is_err());
-    assert!(Accumulator::default().finish(0, &|| false).is_err());
-    assert!(Accumulator::default().finish(33, &|| false).is_err());
+    assert!(accumulator.finish(1, &|| true, |_, _| Ok(true)).is_err());
+    assert!(
+        Accumulator::default()
+            .finish(0, &|| false, |_, _| Ok(true))
+            .is_err()
+    );
+    assert!(
+        Accumulator::default()
+            .finish(33, &|| false, |_, _| Ok(true))
+            .is_err()
+    );
     assert_eq!(
         Accumulator::default()
-            .finish(1, &|| false)
+            .finish(1, &|| false, |_, _| Ok(true))
             .unwrap()
             .candidate_files(),
         0

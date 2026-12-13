@@ -279,6 +279,25 @@ and retain source pins, budget failures, scope, revocation and no-match behavior
 These tests are included in the existing commands below; their presence is not
 an assertion that they have run at an arbitrary later revision.
 
+### Candidate filtering in native refinement
+
+The local `OneNode::refine_source_initial_local_in` API first checks the
+whole-repository read and the original Initial row labels. The caller can
+narrow that view with a `CandidateAuthorizer`. The node checks all input
+limits, raw paths, order and blob identities even for excluded rows. It then
+checks each distinct path and blob against the same authorization scope
+before assigning document ranks in each channel. Only admitted paths earn
+scores, occupy file slots or supply graph and semantic annotations. The
+refinement pipeline independently checks the selected candidates and graph
+nodes before using them. Keep the authorization view stable for the call.
+
+For example, if the two content hits are `alpha.rs` and `beta.rs` and only
+`beta.rs` is allowed, a one-file selection returns `beta.rs` at rank 1
+with 1074 units. The filter works within the returned Initial rows. It
+cannot recover hits excluded by the original query limits, change index
+coverage or grant a read. Cancellation during selection stops before the
+first frame. After Initial, a failed refinement preserves the emitted frame.
+
 ## The same read in process: CLI and MCP
 
 `fgit_node::source_retrieval_json` runs the exact `search-initial` /

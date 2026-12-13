@@ -61,7 +61,8 @@ pub struct NodeRefinementConfig<'a> {
     pub graph_input: Option<&'a GraphRefinementInput>,
     /// D10 (`ADR-0006`) semantic policy (defaults to `LexicalFirstNoModel`).
     pub semantic_policy: SemanticModelPolicy<'a>,
-    /// Per-candidate authorization filter (precedes disclosure/traversal/counts).
+    /// Per-candidate authorization for one stable view. Checked before fusion
+    /// and independently by the graph pipeline for the selected candidates.
     pub authorizer: &'a dyn CandidateAuthorizer,
     /// Optional per-path graph node and semantic feature mappings.
     pub candidate_inputs: &'a CandidateRefinementInputs,
@@ -90,29 +91,16 @@ impl OneNode {
         cancelled_at: &mut impl FnMut(CancellationPoint) -> bool,
     ) -> Result<RefinementExecution, RetrievalError> {
         read.check_node(self)?;
-        let mut live = || {
-            if cancelled_at(CancellationPoint::BeforeAuthorize) {
-                return Err(RetrievalError::Source(
-                    crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
-                ));
-            }
-            if !read.is_live() {
+        let mut live = |point| {
+            if !read.is_live() || cancelled_at(point) {
                 return Err(RetrievalError::Source(
                     crate::NodeWorkspaceRefusal::Cancelled { exhaustion: None },
                 ));
             }
             Ok(())
         };
-        report.validate_authorization(read, &mut live)?;
-
-        let is_expired = || !read.is_live();
-        let ranking = ContextRanking::build(
-            ReportRows::from(report),
-            self.object_format,
-            config.context_limits,
-            &is_expired,
-        )?;
-        live()?;
+        report.validate_authorization(read, &mut || live(CancellationPoint::BeforeAuthorize))?;
+        live(CancellationPoint::BeforeAuthorize)?;
 
         let source = report.source();
         let generations = report.generations();
@@ -178,6 +166,23 @@ impl OneNode {
             scope_digest: node_digest(&scope_material),
         };
 
+        // Applying this only inside the refinement pipeline would let a
+        // rejected document change the score or displace a visible file
+        // before the pipeline even receives the bounded selection.
+        let ranking = ContextRanking::build_filtered(
+            ReportRows::from(report),
+            self.object_format,
+            config.context_limits,
+            &|| !read.is_live(),
+            |path, blob| {
+                live(CancellationPoint::DuringAuthorize)?;
+                Ok(config
+                    .authorizer
+                    .authorizes_candidate(&capability_scope, path, blob))
+            },
+        )?;
+        live(CancellationPoint::DuringAuthorize)?;
+
         let profile = RefinementProfileId {
             profile: AsciiSlug::try_new("refinement_profile", NODE_REFINEMENT_PROFILE.as_bytes())
                 .map_err(|_| RetrievalError::Invalid("refinement profile slug"))?,
@@ -195,6 +200,7 @@ impl OneNode {
 
         let mut initial_candidates = Vec::with_capacity(ranking.selected().len());
         for (idx, file) in ranking.selected().iter().enumerate() {
+            live(CancellationPoint::DuringAuthorize)?;
             let path = file.path().to_vec();
             let graph_node = config.candidate_inputs.graph_nodes.get(&path).copied();
             let semantic_features = config
@@ -393,6 +399,125 @@ mod tests {
         );
         let branch = RefName::try_new(b"refs/heads/main").expect("ref");
         (node, branch, commit)
+    }
+
+    #[test]
+    fn excluded_files_neither_consume_a_slot_nor_change_the_remaining_score() {
+        struct OnlyBeta;
+        impl CandidateAuthorizer for OnlyBeta {
+            fn authorizes_candidate(
+                &self,
+                scope: &TenantAuthorizationScope,
+                path: &[u8],
+                _: GitOid,
+            ) -> bool {
+                assert_eq!(scope.tenant_id, TenantId::from_bytes([0x91; 16]));
+                assert_eq!(scope.repository_id, RepositoryId::from_bytes([0x92; 16]));
+                path == b"src/beta.rs"
+            }
+            fn authorizes_graph_node(&self, _: &TenantAuthorizationScope, _: GraphNodeId) -> bool {
+                false
+            }
+        }
+
+        for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            let scratch = Scratch::new();
+            let (node, branch, commit) = seed_node_with_files(&scratch, format);
+            node.runtime()
+                .block_on(node.build_source_index_local_in(
+                    &node.outbox_delivery_context(),
+                    &branch,
+                    None,
+                    Some(commit),
+                    None,
+                    Default::default(),
+                ))
+                .expect("build index");
+            let read = SourceReadContext::trusted_local_native(&node);
+            let query = InitialQuery::new(&[b"needle_shared".to_vec()], &[]).unwrap();
+            let report = node
+                .runtime()
+                .block_on(node.search_source_initial_local_in(
+                    &node.outbox_delivery_context(),
+                    &read,
+                    &branch,
+                    None,
+                    Some(commit),
+                    &Checkpoints::default(),
+                    &query,
+                    InitialLimits::default(),
+                ))
+                .unwrap();
+            let hits = &report.content().results.hits;
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].path, b"src/alpha.rs");
+            assert_eq!(hits[1].path, b"src/beta.rs");
+            assert!(report.path().results.hits.is_empty());
+            let annotations = CandidateRefinementInputs::default();
+            let mut cache = TenantScopedRefinementCache::new(4, 32 * 1024);
+            let mut run = |authorizer: &dyn CandidateAuthorizer, max_files, stop| {
+                node.refine_source_initial_local_in(
+                    &read,
+                    &report,
+                    NodeRefinementConfig {
+                        query_digest: node_digest(b"needle_shared"),
+                        target: AsciiSlug::try_new("target", b"linux-x86-64").unwrap(),
+                        context_limits: ContextLimits {
+                            max_files,
+                            ..ContextLimits::default()
+                        },
+                        refinement_budget: RefinementBudget::default(),
+                        graph_input: None,
+                        semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+                        authorizer,
+                        candidate_inputs: &annotations,
+                        options: RefinementOptions::default(),
+                    },
+                    Some(&mut cache),
+                    &mut |at| stop == Some(at),
+                )
+            };
+            let all = run(&AllowAllAuthorizer, 2, None).unwrap();
+            let both = &all.stream.initial().unwrap().candidates;
+            assert_eq!(both.len(), 2);
+            assert_eq!(both[1].initial_score_q16, 65_536 / 62);
+            let one = run(&OnlyBeta, 1, None).unwrap();
+            let initial = one.stream.initial().unwrap();
+            assert_eq!(initial.candidates.len(), 1);
+            let selected = &initial.candidates[0];
+            assert_eq!(selected.candidate_id, b"src/beta.rs");
+            assert_eq!(selected.blob_id, hits[1].blob);
+            assert_eq!(selected.initial_rank, 1);
+            assert_eq!(selected.initial_score_q16, 65_536 / 61);
+            assert!(matches!(one.stream.terminal(),
+                Some(RefinementTerminal::RefinementFailed(f))
+                    if f.initial_preserved && f.initial_frame_digest == initial.frame_digest
+            ));
+            let wider = run(&OnlyBeta, 2, None).unwrap();
+            assert_eq!(wider.stream.initial().unwrap(), initial);
+            for at in [
+                CancellationPoint::BeforeAuthorize,
+                CancellationPoint::DuringAuthorize,
+            ] {
+                assert!(matches!(
+                    run(&OnlyBeta, 1, Some(at)),
+                    Err(RetrievalError::Source(
+                        crate::NodeWorkspaceRefusal::Cancelled { .. }
+                    ))
+                ));
+            }
+            let interrupted =
+                run(&OnlyBeta, 1, Some(CancellationPoint::BeforeGraphChannel)).unwrap();
+            assert_eq!(interrupted.stream.initial().unwrap(), initial);
+            assert!(matches!(interrupted.stream.terminal(),
+                Some(RefinementTerminal::RefinementFailed(f))
+                    if f.initial_preserved && f.drained &&
+                        matches!(f.reason, RefinementFailureReason::Cancelled { at: CancellationPoint::BeforeGraphChannel })
+            ));
+            let retry = run(&OnlyBeta, 1, None).unwrap();
+            assert_eq!(retry.stream.initial().unwrap(), initial);
+            node.shutdown().unwrap();
+        }
     }
 
     #[test]
