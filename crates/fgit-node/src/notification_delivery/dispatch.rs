@@ -154,7 +154,7 @@ where
                                 terminal_reason: "hidden_ref_redacted".to_owned(),
                                 failed_at_unix_secs: now_secs,
                             })
-                            .map_err(|_| RefusalCode::EvidenceMissing)?;
+                            .map_err(|_| RefusalCode::DurabilityProfileUnavailable)?;
                         DeliveryVerdict::PermanentRejection
                     }
                     _ => DeliveryVerdict::Accepted,
@@ -220,7 +220,7 @@ where
                     terminal_reason: reason,
                     failed_at_unix_secs: now_secs,
                 })
-                .map_err(|_| RefusalCode::EvidenceMissing)?;
+                .map_err(|_| RefusalCode::DurabilityProfileUnavailable)?;
         }
 
         self.observations.push(NotificationRouteObservation {
@@ -263,7 +263,7 @@ impl OneNode {
         checkpoint()?;
         let selected = Box::pin(self.materialize_admission_in(request))
             .await
-            .map_err(|_| RefusalCode::EvidenceMissing)?;
+            .map_err(materialization_refusal_code)?;
         let basis = selected.basis();
         let hidden_refs = &selected.snapshot().hidden_refs;
         let cancelled = || checkpoint().is_err();
@@ -285,7 +285,7 @@ impl OneNode {
                 &cancelled,
             ))
             .await
-            .map_err(|_| RefusalCode::EvidenceMissing)?;
+            .map_err(admission_refusal_code)?;
             for thread in snapshot.threads {
                 let target = thread.subject.target();
                 let refs_cell = RefCell::new(Vec::<RefName>::new());
@@ -409,7 +409,7 @@ impl OneNode {
             .map_err(|_| {
                 NodeReceiveTransportRefusal::Admission(Box::new(
                     fgit_admission::AdmissionError::AsyncProjectionUnavailable(
-                        RefusalCode::EvidenceMissing,
+                        RefusalCode::DurabilityProfileUnavailable,
                     ),
                 ))
             })?
@@ -452,4 +452,36 @@ pub fn current_unix_millis() -> Result<u64, RefusalCode> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
     u64::try_from(dur.as_millis()).map_err(|_| RefusalCode::ResourceBudgetExceeded)
+}
+
+fn admission_refusal_code(error: fgit_admission::AdmissionError) -> RefusalCode {
+    match error.into_projection_unavailable(RefusalCode::EvidenceInvalid) {
+        fgit_admission::ProjectionFailure::Unavailable(code)
+        | fgit_admission::ProjectionFailure::Refuse(code) => code,
+    }
+}
+
+fn materialization_refusal_code(error: crate::AdmissionMaterializationRefusal) -> RefusalCode {
+    match error {
+        crate::AdmissionMaterializationRefusal::Delivery(inner) => admission_refusal_code(*inner),
+        crate::AdmissionMaterializationRefusal::Cancelled => RefusalCode::CancellationInProgress,
+        crate::AdmissionMaterializationRefusal::CanonicalRoot(code) => code,
+        crate::AdmissionMaterializationRefusal::Resource(_)
+        | crate::AdmissionMaterializationRefusal::CacheGrant(_)
+        | crate::AdmissionMaterializationRefusal::CacheContainment => {
+            RefusalCode::ResourceBudgetExceeded
+        }
+        crate::AdmissionMaterializationRefusal::ExactBasisMismatch
+        | crate::AdmissionMaterializationRefusal::RepositoryMismatch { .. } => {
+            RefusalCode::AuthorityReceiptStale
+        }
+        crate::AdmissionMaterializationRefusal::UnboundHeadLayout { .. }
+        | crate::AdmissionMaterializationRefusal::CheckpointTransition(_) => {
+            RefusalCode::EvidenceInvalid
+        }
+        crate::AdmissionMaterializationRefusal::CanonicalFrame(_) => {
+            RefusalCode::CanonicalFramingInvalid
+        }
+        _ => RefusalCode::EvidenceMissing,
+    }
 }

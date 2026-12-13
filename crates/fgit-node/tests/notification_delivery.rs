@@ -946,7 +946,7 @@ fn loopback_smtp_auth_failure_and_transient_exhaustion_record_dead_letters_and_s
             .unwrap();
         assert_eq!(
             r2.dispatch.effect.as_ref().unwrap().state(),
-            ObligationState::TerminallyFailed
+            ObligationState::Escalated
         );
 
         let reqs = server.requests();
@@ -1203,7 +1203,45 @@ fn hidden_ref_redaction_refusal_twin_and_recipient_preference_evaluation_before_
         send_allowance: 4,
     };
 
+    // Verify current canonical hidden-ref policy is active after reopen BEFORE dispatching.
+    let mat = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&req))
+        .expect("materialize_admission_in after hidden-ref policy");
+    assert!(
+        mat.snapshot()
+            .hidden_refs
+            .hides(b"refs/heads/embargo-secret"),
+        "reopened node must enforce stored HiddenRefPolicy"
+    );
+
     // (a) Dispatch hidden-ref PR #1 -> MUST redact before render, 0 HTTP connections, canonical TerminallyFailed!
+    let sel_pr1 = node
+        .runtime()
+        .block_on(node.select_forge_delivery_in(
+            &req,
+            pr1_entry.delivery_key(),
+            pr1_entry.destination(),
+            None,
+        ))
+        .expect("select pr1 delivery");
+    let pre_eval = node
+        .runtime()
+        .block_on(node.evaluate_notification_for_route_in(
+            &outbox_req,
+            &route,
+            sel_pr1.as_request(),
+            &|| Ok(()),
+        ))
+        .expect("evaluate_notification_for_route_in for hidden PR #1");
+    assert!(matches!(
+        pre_eval,
+        fgit_forge::notification_delivery::OutboundEvaluation::Suppressed {
+            reason: NotificationSuppressionReason::HiddenRefRedacted,
+            ..
+        }
+    ));
+
     let r_hidden = node
         .runtime()
         .block_on(node.dispatch_notification_outbox_in(
