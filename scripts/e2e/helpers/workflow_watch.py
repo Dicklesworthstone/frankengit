@@ -69,9 +69,11 @@ class Fixture:
     def count(self):return self.effects.read_text()if self.effects.exists()else''
     def args(self,polls=1,interval=10):return ['workflow','watch',*self.scope,REF,'--trusted-local','--workflow','ci','--input','ci','--run-parent',self.parent,'--object-format',self.fmt,'--polls',polls,'--interval-ms',interval]
     def poll(self,code=0,polls=1):return [json.loads(l)for l in invoke('watch',self.args(polls),code).splitlines()]
-    def started(self,mode,polls=1000,interval=30):
+    def started(self,mode,polls=1000,interval=30,*,args=None):
         out,err=self.home/f'{mode}.out',self.home/f'{mode}.err'
-        a,b=out.open('wb'),err.open('wb');child=subprocess.Popen([fg,*map(str,self.args(polls,interval))],stdout=a,stderr=b);a.close();b.close()
+        command = self.args(polls,interval) if args is None else args
+        with out.open('wb') as stdout, err.open('wb') as stderr:
+            child = subprocess.Popen([fg, *map(str, command)], stdout=stdout, stderr=stderr)
         return child,out,err
 
 def complete(child,out,err,expected):
@@ -345,14 +347,16 @@ def oversized_preflight(fmt, ordered):
     assert f.count() == 'xx'
     case(fmt, f'{profile}-oversized-preflight-preserves-custody', rejected=rejected, successor=f.tip)
 
-def interrupted_tag(fmt):
-    f = Fixture(fmt, 'tag-interrupted', tail="sleep 30 & echo $! > '{pids}'; wait")
+def interrupted_tag(fmt, *, cancel):
+    label = 'tag-cancelled' if cancel else 'tag-interrupted'
+    f = Fixture(fmt, label, tail="sleep 30 & echo $! > '{pids}'; wait")
     ref = 'refs/tags/v1'
     options = [*f.scope, '--trusted-local', '--object-format', fmt, '--ref', ref]
     mutation = [*options, '--principal', PRINCIPAL]
     watch = f.args()
     watch[watch.index(REF)] = ref
-    watch.extend(['--workflow-step-timeout-secs', '1'])
+    if not cancel:
+        watch.extend(['--workflow-step-timeout-secs', '1'])
 
     def annotate(version):
         message = f.home / f'annotation-{version}'
@@ -367,23 +371,41 @@ def interrupted_tag(fmt):
         assert tag['peeled'] == f.tip and tag['tip'] != f.tip
         return tag['tip']
 
-    def poll(label):
-        rows = [json.loads(line) for line in invoke(label, watch, 1).splitlines()]
-        summary = rows[-1]
+    def poll(label, *, stop=False):
+        if stop:
+            child, out, err = f.started(label, args=watch)
+            pid = None
+            try:
+                wait_for(lambda: f.pids.exists() and f.pids.read_text().strip().isdigit())
+                pid = int(f.pids.read_text())
+                assert alive(pid) and f.count() == 'x'
+                child.send_signal(signal.SIGTERM)
+                observed = complete(child, out, err, 1)
+                assert observed[-1]['request_stopped']
+                wait_for(lambda: not alive(pid), seconds=1)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+                if pid and alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+        else:
+            observed = [json.loads(line) for line in invoke(label, watch, 1).splitlines()]
+        summary = observed[-1]
         assert summary['requires_reconciliation'] and summary['node_closed'], summary
         assert summary['committed_check_decisions'] == 0 and f.count() == 'x'
-        result, = [row['poll'] for row in rows if row['type'] == 'workflow_watch_poll']
+        result, = [row['poll'] for row in observed if row['type'] == 'workflow_watch_poll']
         assert not result['execution_settled']
         return result
 
     first = annotate(1)
-    stopped = poll('time-out-tag')
+    stopped = poll('cancel-tag' if cancel else 'time-out-tag', stop=cancel)
     assert stopped['event']['tag_tip'] == first
     run, = stopped['dispatch']['runs']
     assert run['source_tag_tip'] == first and run['executed_commit'] == f.tip
     assert not run['workspaces_closed'] and not run['succeeded']
     step, = run['execution']['jobs'][0]['steps']
-    assert step['outcome'] == 'timed_out' and step['workspace_retained'], step
+    assert step['outcome'] == ('cancelled' if cancel else 'timed_out') and step['workspace_retained'], step
     assert not alive(int(f.pids.read_text()))
     custody = Path(os.fsdecode(bytes.fromhex(stopped['event']['custody_directory_hex'])))
     assert (custody / 'event.json').is_file()
@@ -398,7 +420,8 @@ def interrupted_tag(fmt):
     assert blocked['state'] == 'blocked_unresolved' and blocked['dispatch'] is None, blocked
     for entry in ('settled', 'check-sources'):
         assert not (custody / entry).exists()
-    case(fmt, 'interrupted-tag-fences-new-annotation', original=first, successor=next_tip,
+    name = 'cancelled-tag-fences-new-annotation' if cancel else 'interrupted-tag-fences-new-annotation'
+    case(fmt, name, original=first, successor=next_tip,
          peeled=f.tip, effects=1, step=step['outcome'])
 
 
@@ -610,7 +633,8 @@ for fmt in ('sha1','sha256'):
     oversized_preflight(fmt, ordered=False)
     oversized_preflight(fmt, ordered=True)
     tag_definition_refusal(fmt)
-    interrupted_tag(fmt)
+    interrupted_tag(fmt, cancel=False)
+    interrupted_tag(fmt, cancel=True)
     failed_report(fmt, 'batch')
     failed_report(fmt, 'child')
     stop_during_settled_output(fmt)
