@@ -133,6 +133,17 @@ impl SyncedSegment {
         &self.identities
     }
 
+    /// Exact physical bytes on disk of the staged `.seg` file (0 if all
+    /// objects were already present). Matches the exact byte delta added to
+    /// `segments/` upon publication (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn staged_physical_bytes(&self) -> u64 {
+        self.stage
+            .as_ref()
+            .and_then(|stage| fs::symlink_metadata(stage.path()).ok())
+            .map_or(0, |meta| meta.len())
+    }
+
     /// Reads one object owned by this unpublished segment batch directly from
     /// its private staged `.seg` file (or from permanent fabric if the object
     /// was already present before staging), verifying all commitments.

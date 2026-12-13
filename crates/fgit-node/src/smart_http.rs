@@ -1363,6 +1363,25 @@ impl OneNode {
         );
         let deadline = processing.deadline();
         let mut live = || cancellation.checkpoint() && !processing.expired();
+        // Phase 1 per-account capacity reservation BEFORE pack quarantine
+        // (`frankengit-epic-zy8q.38`): enforces write ceiling immediately and
+        // reserves `min(receive_envelope, remaining_quota)` across processes.
+        let capacity_request = super::NodeRequestContext {
+            authority: self.receive_admission_authority_context(decoded_body_bytes, deadline),
+        };
+        let receive_envelope_bytes =
+            u64::try_from(receive_limits.pack.max_input_bytes).unwrap_or(u64::MAX);
+        let mut capacity_guard = drive_request_while(
+            self,
+            &capacity_request,
+            self.reserve_capacity_before_quarantine_in(
+                &capacity_request,
+                authenticated,
+                receive_envelope_bytes,
+            ),
+            &mut live,
+        )
+        .map_err(|err| NodeSmartHttpRefusal::ReceiveTransport(Box::new(err)))?;
         // Inflating and checking the complete untrusted pack needs no writer
         // capacity. Keep its exclusive quarantine owner while waiting, then
         // select authority after admission so another push cannot stale the
@@ -1452,6 +1471,18 @@ impl OneNode {
         if !live() {
             return Err(RpcError::Cancelled.into());
         }
+        // Phase 2 capacity refinement AFTER quarantine computes exact physical
+        // staged-byte delta (`frankengit-epic-zy8q.38`). Refuses before linking
+        // or publishing any staged object.
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            if let Err(err) = guard.refine_after_quarantine(staged_delta_bytes) {
+                drop(writer_permit);
+                return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+                    Self::map_capacity_error(err),
+                )));
+            }
+        }
         let outcome = match drive_request_while(
             self,
             &node_request,
@@ -1471,6 +1502,22 @@ impl OneNode {
                 return Err(error);
             }
         };
+        let any_committed = outcome.commands.iter().any(|c| {
+            matches!(
+                c.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        });
+        if any_committed {
+            if let Some(guard) = capacity_guard.take() {
+                let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                    objects_bytes: staged_delta_bytes,
+                    ..Default::default()
+                });
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
         // The canonical result is fixed. Release write admission before any
         // response encoding or client I/O, including a failed delivery.
         drop(writer_permit);

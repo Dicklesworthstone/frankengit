@@ -92,6 +92,16 @@ fn classify_route_policy(envelope: &Envelope<'_>, repository_route: &[u8]) -> Ro
         .and_then(|s| std::str::from_utf8(s).ok())
         .unwrap_or("");
 
+    if suffix == "/api/v1/account/usage"
+        || suffix == "/api/v1/usage"
+        || suffix == "/ui/usage"
+        || suffix == "/ui/usage/"
+    {
+        return RoutePolicy {
+            requirement: AccessRequirement::Read,
+            allow_anonymous_on_public: false,
+        };
+    }
     if suffix == "/api/v1/visibility" {
         return match envelope.method {
             // Authenticated read per zy8q.28 contract (edge service / authorized callers).
@@ -419,23 +429,32 @@ pub(super) fn enforce_route_access(
         None
     };
 
+    let owner_principal = ownership.as_ref().map(|own| own.owner_principal);
+    let attach_owner = |mut p: Profile| -> Profile {
+        if let Some(owner) = owner_principal {
+            p.credentials = p.credentials.with_capacity_storage_account(owner);
+        }
+        p
+    };
     match evaluate_repository_access(
         ownership.as_ref(),
         access.as_ref(),
         actor,
         policy.requirement,
     ) {
-        AccessDecision::Uncontrolled => Ok(None),
+        AccessDecision::Uncontrolled => Ok(owner_principal.map(|_| attach_owner(profile.clone()))),
         AccessDecision::AllowOwner
-        | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => Ok(None),
+        | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {
+            Ok(owner_principal.map(|_| attach_owner(profile.clone())))
+        }
         AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => {
             if let Some(mut grant) = file_grant {
                 grant.attenuate_to_read_only();
                 let mut adjusted = profile.clone();
                 adjusted.credentials = CredentialSource::AttenuatedGrant { grant };
-                Ok(Some(adjusted))
+                Ok(Some(attach_owner(adjusted)))
             } else {
-                Ok(None)
+                Ok(owner_principal.map(|_| attach_owner(profile.clone())))
             }
         }
         AccessDecision::AllowPublicRead => {
@@ -447,14 +466,14 @@ pub(super) fn enforce_route_access(
                 adjusted.credentials = CredentialSource::PublicAnonymousRead {
                     grant: Grant::public_anonymous_read(),
                 };
-                Ok(Some(adjusted))
+                Ok(Some(attach_owner(adjusted)))
             } else if let Some(mut grant) = file_grant {
                 grant.attenuate_to_read_only();
                 let mut adjusted = profile.clone();
                 adjusted.credentials = CredentialSource::AttenuatedGrant { grant };
-                Ok(Some(adjusted))
+                Ok(Some(attach_owner(adjusted)))
             } else {
-                Ok(None)
+                Ok(owner_principal.map(|_| attach_owner(profile.clone())))
             }
         }
         AccessDecision::DenyPrivate | AccessDecision::DenyUnauthenticated => {

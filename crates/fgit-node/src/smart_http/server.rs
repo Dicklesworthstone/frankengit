@@ -51,6 +51,7 @@ pub use routing::{
 mod stock_receive;
 pub mod trusted_proxy;
 mod upload_liveness;
+mod usage;
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -744,8 +745,12 @@ impl OneNode {
             .clone()
             .with_expected_repository_incarnation(self.repository_incarnation_id());
         let identity_nodes = config.identity_authority().map(|identity_cfg| {
+            let mut id_node_cfg = identity_cfg.to_node_config();
+            if let Some(cap_cfg) = config.capacity_quota() {
+                id_node_cfg = id_node_cfg.with_capacity_quota(cap_cfg.clone());
+            }
             Arc::new(NodeLanes::new(
-                identity_cfg.to_node_config(),
+                id_node_cfg,
                 idle_capacity,
                 "Smart HTTP Identity",
             ))
@@ -1543,6 +1548,27 @@ impl From<NodeSmartHttpRefusal> for Status {
             {
                 Self::RateLimited
             }
+            NodeSmartHttpRefusal::ReceiveTransport(error)
+                if matches!(*error, NodeReceiveTransportRefusal::CapacityCapExceeded(_)) =>
+            {
+                match *error {
+                    NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => {
+                        match refusal.cap_kind {
+                            crate::capacity_quota::CapacityCapKind::WriteCeiling => {
+                                Self::RateLimited
+                            }
+                            crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                            | crate::capacity_quota::CapacityCapKind::RepositorySize => {
+                                Self::TooLarge
+                            }
+                            crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                                Self::Forbidden
+                            }
+                        }
+                    }
+                    _ => Self::Unavailable,
+                }
+            }
             NodeSmartHttpRefusal::Rpc(error) => match *error {
                 RpcError::Http(error) => Self::from(error),
                 RpcError::Cancelled => Self::Timeout,
@@ -2285,6 +2311,15 @@ fn serve_connection_with_routes_and_metrics(
                 &admission_deadline,
             );
         }
+        if usage::is_route(envelope.target, &profile.route) {
+            return usage::serve(
+                profile,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &mut writer,
+                &admission_deadline,
+            );
+        }
         if accounts::is_route(envelope.target, &profile.route) {
             return accounts::serve(
                 profile,
@@ -2305,6 +2340,7 @@ fn serve_connection_with_routes_and_metrics(
                 local,
             );
         }
+        let prior_capacity_owner = profile.credentials.capacity_storage_account();
         let agent_profile = if canonical_profile.is_none() {
             agent::authenticate(
                 profile,
@@ -2312,7 +2348,10 @@ fn serve_connection_with_routes_and_metrics(
                 &bytes[..envelope.consumed],
                 &admission_deadline,
             )?
-            .map(|(profile, request)| {
+            .map(|(mut profile, request)| {
+                if let Some(owner) = prior_capacity_owner {
+                    profile.credentials = profile.credentials.with_capacity_storage_account(owner);
+                }
                 reader.cap_deadline(request.deadline());
                 writer.inner.cap_deadline(request.deadline());
                 writer.agent = Some(request);

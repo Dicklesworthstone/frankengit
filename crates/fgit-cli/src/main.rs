@@ -28,6 +28,7 @@ mod protection;
 mod publication_support;
 mod pull_request;
 mod queue;
+mod quota_commands;
 mod rebase;
 mod rebase_apply;
 mod releases_attachments_command;
@@ -171,6 +172,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"principal_command_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "quota")
+    {
+        return match quota_commands::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"quota_command_error\",\"schema_version\":1,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)

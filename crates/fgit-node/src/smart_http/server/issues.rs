@@ -298,6 +298,15 @@ pub(super) fn authenticate(
 }
 
 pub(super) fn admission_error(error: NodeReceiveTransportRefusal) -> ApiError {
+    if let NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) = &error {
+        let status = match refusal.cap_kind {
+            crate::capacity_quota::CapacityCapKind::WriteCeiling => Status::RateLimited,
+            crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+            | crate::capacity_quota::CapacityCapKind::RepositorySize => Status::TooLarge,
+            crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => Status::Forbidden,
+        };
+        return ApiError::new(status, refusal.refusal_cause());
+    }
     // Reusing a key is a request rejection, not a new terminal refusal.
     // Infrastructure failures remain ambiguous even after earlier work.
     if let NodeReceiveTransportRefusal::Admission(error) = &error

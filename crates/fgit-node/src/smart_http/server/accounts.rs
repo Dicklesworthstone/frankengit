@@ -55,7 +55,8 @@ pub(super) fn is_route(target: &str, repository_route: &[u8]) -> bool {
     let Some(suffix) = path.as_bytes().strip_prefix(repository_route) else {
         return false;
     };
-    suffix == ROUTE_PREFIX || suffix.starts_with(b"/api/v1/account/")
+    (suffix == ROUTE_PREFIX || suffix.starts_with(b"/api/v1/account/"))
+        && suffix != b"/api/v1/account/usage"
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -371,6 +372,24 @@ impl EndpointError {
             AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. } => {
                 Self::bad_request(cause, message)
             }
+            AccountOperationRefusal::CapacityCapExceeded(refusal) => match refusal.cap_kind {
+                crate::capacity_quota::CapacityCapKind::WriteCeiling => Self::Client {
+                    code: 429,
+                    line: "429 Too Many Requests",
+                    cause,
+                    message,
+                },
+                crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                | crate::capacity_quota::CapacityCapKind::RepositorySize => Self::Client {
+                    code: 413,
+                    line: "413 Content Too Large",
+                    cause,
+                    message,
+                },
+                crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                    Self::forbidden(cause, message)
+                }
+            },
             AccountOperationRefusal::Transport(err) => Self::from_transport(*err),
         }
     }
@@ -400,6 +419,26 @@ impl EndpointError {
                 cause: "unauthenticated",
                 message: err.to_string(),
             },
+            crate::NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => {
+                let (code, line) = match refusal.cap_kind {
+                    crate::capacity_quota::CapacityCapKind::WriteCeiling => {
+                        (429, "429 Too Many Requests")
+                    }
+                    crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                    | crate::capacity_quota::CapacityCapKind::RepositorySize => {
+                        (413, "413 Content Too Large")
+                    }
+                    crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                        (403, "403 Forbidden")
+                    }
+                };
+                Self::Client {
+                    code,
+                    line,
+                    cause: refusal.refusal_cause(),
+                    message: refusal.to_string(),
+                }
+            }
             _ => Self::Unavailable(err.to_string()),
         }
     }
@@ -1120,6 +1159,16 @@ fn write_account_refusal(
         AccountOperationRefusal::DuplicateSshKey
         | AccountOperationRefusal::RepositoryAlreadyOwned(_) => (409, "409 Conflict"),
         AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. } => (400, "400 Bad Request"),
+        AccountOperationRefusal::CapacityCapExceeded(refusal) => match refusal.cap_kind {
+            crate::capacity_quota::CapacityCapKind::WriteCeiling => (429, "429 Too Many Requests"),
+            crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+            | crate::capacity_quota::CapacityCapKind::RepositorySize => {
+                (413, "413 Content Too Large")
+            }
+            crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                (403, "403 Forbidden")
+            }
+        },
         AccountOperationRefusal::Transport(_) => return Err(Status::Unavailable),
     };
     write_refusal(

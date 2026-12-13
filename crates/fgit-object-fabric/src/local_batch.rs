@@ -584,6 +584,22 @@ impl SyncedBatch {
         Ok(Some(object))
     }
 
+    /// Exact physical bytes on disk of newly written staged objects in this
+    /// batch (excluding already-present objects). Matches the exact byte delta
+    /// added to `objects/` upon publication (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn staged_physical_bytes(&self) -> u64 {
+        let mut total = 0_u64;
+        for entry in &self.pending.entries {
+            if let PendingPlacement::Written { stage, .. } = entry
+                && let Ok(meta) = std::fs::symlink_metadata(stage.path())
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
+    }
+
     /// Aborts every reservation and removes every staged file. Links nothing.
     pub fn abandon(mut self) -> Result<(), StoreRefusal> {
         abort_all(std::mem::take(&mut self.pending.entries))

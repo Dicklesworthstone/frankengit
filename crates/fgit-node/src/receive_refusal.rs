@@ -93,6 +93,9 @@ pub fn request_cause(error: &NodeSmartHttpRefusal) -> Option<String> {
                 ) => return Some(durability_unavailable_cause()),
                 _ => return None,
             },
+            NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => {
+                return Some(refusal.to_string());
+            }
             _ => return None,
         },
         _ => return None,
@@ -135,6 +138,7 @@ fn transport_cause(error: &NodeReceiveTransportRefusal) -> Option<String> {
             ) => Some(durability_unavailable_cause()),
             _ => None,
         },
+        NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => Some(refusal.to_string()),
         _ => None,
     }
 }

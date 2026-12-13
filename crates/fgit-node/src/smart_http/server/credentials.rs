@@ -149,6 +149,12 @@ pub(super) enum CredentialSource {
         path: PathBuf,
         binding: Binding,
     },
+    /// Wraps an inner credential source to attach the canonical repository
+    /// owner resolved at the transport boundary for capacity-quota accounting.
+    WithCapacityAccount {
+        inner: Box<Self>,
+        storage_account: PrincipalId,
+    },
 }
 
 // Declaration order is the existing credential grammar's canonical scope order.
@@ -399,6 +405,7 @@ pub(super) struct Grant {
     ref_write_scope: Option<Arc<RefWriteScope>>,
     authentication: AdmissionAuthentication,
     agent_deadline: Option<std::time::Instant>,
+    pub(super) capacity_storage_account: Option<PrincipalId>,
 }
 impl Grant {
     pub(super) fn agent(request: &crate::agent_credentials::AgentRequest) -> Self {
@@ -444,6 +451,7 @@ impl Grant {
             ref_write_scope: None,
             authentication: AdmissionAuthentication::AgentCredential(request.authentication),
             agent_deadline: Some(request.deadline()),
+            capacity_storage_account: None,
         }
     }
     pub(super) fn canonical_token(
@@ -466,6 +474,7 @@ impl Grant {
             ref_write_scope,
             authentication: AdmissionAuthentication::HttpToken,
             agent_deadline: None,
+            capacity_storage_account: None,
         })
     }
 
@@ -484,6 +493,7 @@ impl Grant {
             ref_write_scope: None,
             authentication: AdmissionAuthentication::HttpToken,
             agent_deadline: None,
+            capacity_storage_account: None,
         }
     }
 
@@ -683,7 +693,8 @@ impl Grant {
             AuthenticatedReceiveSession::new(self.principal, key)
                 .with_authentication(self.authentication)
                 .with_agent_deadline(self.agent_deadline)
-                .with_ref_write_scope(self.ref_write_scope.clone()),
+                .with_ref_write_scope(self.ref_write_scope.clone())
+                .with_capacity_storage_account(self.capacity_storage_account),
         )
     }
 }
@@ -719,8 +730,31 @@ impl Display for CredentialFailure {
 impl Error for CredentialFailure {}
 
 impl CredentialSource {
+    #[must_use]
+    pub(super) fn with_capacity_storage_account(self, storage_account: PrincipalId) -> Self {
+        let inner = match self {
+            Self::WithCapacityAccount { inner, .. } => inner,
+            other => Box::new(other),
+        };
+        Self::WithCapacityAccount {
+            inner,
+            storage_account,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn capacity_storage_account(&self) -> Option<PrincipalId> {
+        match self {
+            Self::WithCapacityAccount {
+                storage_account, ..
+            } => Some(*storage_account),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CredentialFailure> {
         match self {
+            Self::WithCapacityAccount { inner, .. } => inner.validate(),
             Self::AgentRequest { .. }
             | Self::CanonicalToken { .. }
             | Self::PublicAnonymousRead { .. }
@@ -732,6 +766,9 @@ impl CredentialSource {
     }
 
     pub fn load_file_grants(&self) -> Result<Vec<LoadedHttpCredentialGrant>, CredentialFailure> {
+        if let Self::WithCapacityAccount { inner, .. } = self {
+            return inner.load_file_grants();
+        }
         let Self::File { path, binding } = self else {
             return Err(CredentialFailure::Unavailable);
         };
@@ -753,6 +790,9 @@ impl CredentialSource {
         authorization: Option<&str>,
         now: u64,
     ) -> Result<LoadedHttpCredentialGrant, CredentialFailure> {
+        if let Self::WithCapacityAccount { inner, .. } = self {
+            return inner.authenticate_file_token_at(authorization, now);
+        }
         let Self::File { path, binding } = self else {
             return Err(CredentialFailure::Unavailable);
         };
@@ -796,6 +836,15 @@ impl CredentialSource {
         authorization: Option<&str>,
         mfa_proof: Option<&str>,
     ) -> Result<Grant, CredentialFailure> {
+        if let Self::WithCapacityAccount {
+            inner,
+            storage_account,
+        } = self
+        {
+            let mut grant = inner.authenticate_with_mfa(authorization, mfa_proof)?;
+            grant.capacity_storage_account = Some(*storage_account);
+            return Ok(grant);
+        }
         let now = if mfa_proof.is_some() || matches!(self, Self::File { .. }) {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -813,6 +862,15 @@ impl CredentialSource {
         mfa_proof: Option<&str>,
         now: u64,
     ) -> Result<Grant, CredentialFailure> {
+        if let Self::WithCapacityAccount {
+            inner,
+            storage_account,
+        } = self
+        {
+            let mut grant = inner.authenticate_with_mfa_at(authorization, mfa_proof, now)?;
+            grant.capacity_storage_account = Some(*storage_account);
+            return Ok(grant);
+        }
         if let Self::AgentRequest { digest, grant } = self {
             if mfa_proof.is_some() {
                 return Err(CredentialFailure::UnknownCredential);
@@ -855,7 +913,8 @@ impl CredentialSource {
         }
         let candidate = credential_digest(authorization)?;
         match self {
-            Self::AgentRequest { .. }
+            Self::WithCapacityAccount { .. }
+            | Self::AgentRequest { .. }
             | Self::CanonicalToken { .. }
             | Self::PublicAnonymousRead { .. }
             | Self::AttenuatedGrant { .. }
@@ -872,6 +931,7 @@ impl CredentialSource {
                     ref_write_scope: None,
                     authentication: AdmissionAuthentication::HttpToken,
                     agent_deadline: None,
+                    capacity_storage_account: None,
                 })
             }
             Self::File { path, binding } => {
@@ -1249,6 +1309,7 @@ fn grant_with_scopes(
         ref_write_scope: None,
         authentication: AdmissionAuthentication::HttpToken,
         agent_deadline: None,
+        capacity_storage_account: None,
     };
     let mut previous = None;
     for name in scopes.split(',') {

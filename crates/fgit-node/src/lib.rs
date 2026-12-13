@@ -17,6 +17,13 @@
 extern crate self as fgit_node;
 
 pub mod account_records;
+pub mod capacity_quota;
+pub use capacity_quota::{
+    AccountCapacityCaps, AccountUsageView, CapWarningEvent, CapWarningState, CapWarningThreshold,
+    CapacityCapKind, CapacityCapRefusal, CapacityQuotaConfig, CapacityQuotaError,
+    CapacityQuotaStore, CapacityReconcileReport, CapacityReservationGuard, DailyUsageRecord,
+    RepositoryUsageView, StoredBytesBreakdown,
+};
 pub mod principal_deprovision;
 pub use principal_deprovision::{
     DeprovisionPrincipalRequest, DeprovisionTargetRepository, ExternalSubjectLinkRefusal,
@@ -5905,6 +5912,7 @@ pub struct AuthenticatedReceiveSession {
     authentication: AdmissionAuthentication,
     agent_deadline: Option<std::time::Instant>,
     ref_write_scope: Option<Arc<ref_write_scope::RefWriteScope>>,
+    capacity_storage_account: Option<PrincipalId>,
 }
 
 impl AuthenticatedReceiveSession {
@@ -5918,7 +5926,22 @@ impl AuthenticatedReceiveSession {
             authentication: AdmissionAuthentication::OperatorAssertion,
             agent_deadline: None,
             ref_write_scope: None,
+            capacity_storage_account: None,
         }
+    }
+
+    /// Attach the canonical repository owner resolved by the listener's
+    /// identity authority for capacity-quota accounting (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub const fn with_capacity_storage_account(mut self, account: Option<PrincipalId>) -> Self {
+        self.capacity_storage_account = account;
+        self
+    }
+
+    /// Canonical repository owner resolved at the transport boundary, if any.
+    #[must_use]
+    pub const fn capacity_storage_account(&self) -> Option<PrincipalId> {
+        self.capacity_storage_account
     }
 
     /// Attach a verifier's result at the node-owned transport boundary.
@@ -6185,6 +6208,8 @@ pub enum NodeReceiveTransportRefusal {
     /// Joint foreground/repair/checkpoint/outbox service-floor budget refused
     /// or cancelled admission before canonical state or external delivery was touched.
     JointBudget(fgit_resource::JointBudgetRefusal),
+    /// Per-account hard capacity cap refused admission (`frankengit-epic-zy8q.38`).
+    CapacityCapExceeded(Box<capacity_quota::CapacityCapRefusal>),
 }
 
 impl Display for NodeReceiveTransportRefusal {
@@ -6209,6 +6234,7 @@ impl Display for NodeReceiveTransportRefusal {
                 "a cell in {state} staged the work and refused to publish it"
             ),
             Self::JointBudget(refusal) => Display::fmt(refusal, formatter),
+            Self::CapacityCapExceeded(refusal) => Display::fmt(refusal, formatter),
         }
     }
 }
@@ -6228,6 +6254,7 @@ impl Error for NodeReceiveTransportRefusal {
             Self::ReceiveProcessingDeadlineExceeded { source, .. } => Some(source.as_ref()),
             Self::Admission(error) => Some(error.as_ref()),
             Self::JointBudget(refusal) => Some(refusal),
+            Self::CapacityCapExceeded(refusal) => Some(refusal.as_ref()),
         }
     }
 }
@@ -9057,6 +9084,9 @@ pub struct NodeConfig {
     /// Optional shared canonical identity/account authority store used by
     /// single- or multi-repository HTTP/SSH listeners (`frankengit-epic-zy8q.26`).
     identity_authority: Option<IdentityAuthorityConfig>,
+    /// Optional operator-owned per-account capacity quota state directory
+    /// (`frankengit-epic-zy8q.38`).
+    capacity_quota: Option<capacity_quota::CapacityQuotaConfig>,
     /// Active per-asset and per-attachment payload byte ceiling in forge custody
     /// (`frankengit-epic-zy8q.32`). Defaults to 64 MiB; hard maximum 512 MiB.
     forge_custody_max_bytes: u64,
@@ -9180,6 +9210,7 @@ impl NodeConfig {
             http_trusted_proxy: None,
             plane_channel: None,
             identity_authority: None,
+            capacity_quota: None,
             forge_custody_max_bytes: releases_attachments::DEFAULT_MAX_CUSTODY_BYTES,
             http_protection_admin: false,
             http_default_branch_admin: false,
@@ -9482,6 +9513,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn identity_authority(&self) -> Option<&IdentityAuthorityConfig> {
         self.identity_authority.as_ref()
+    }
+
+    /// Configures the private operator capacity-quota state directory
+    /// (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn with_capacity_quota(mut self, config: capacity_quota::CapacityQuotaConfig) -> Self {
+        self.capacity_quota = Some(config);
+        self
+    }
+
+    /// Returns the configured capacity-quota state directory, if any.
+    #[must_use]
+    pub const fn capacity_quota(&self) -> Option<&capacity_quota::CapacityQuotaConfig> {
+        self.capacity_quota.as_ref()
     }
 
     /// Configures the per-asset and per-attachment byte ceiling for native release
@@ -12199,6 +12244,11 @@ impl OneNode {
                 ReceiveError::AuthoritativeRefusal(RefusalCode::HashAlgorithmDomainMismatch),
             ));
         }
+        let receive_envelope_bytes =
+            u64::try_from(receive_context.limits.pack.max_input_bytes).unwrap_or(u64::MAX);
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(request, authenticated, receive_envelope_bytes)
+            .await?;
         let pack_limits = receive_context.limits.pack.clone();
         // Validation stages and syncs the verified objects here; admission
         // publishes them only when it stages a commit. Every other exit drops
@@ -12228,6 +12278,16 @@ impl OneNode {
             .into_validated_receive()
             .map_err(NodeReceiveTransportRefusal::from)?;
 
+        // Phase 2 capacity refinement AFTER quarantine computes the exact
+        // physical stored-byte delta (`frankengit-epic-zy8q.38`). Refuses
+        // before any staged object is linked or published.
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes)
+                .map_err(Self::map_capacity_error)?;
+        }
+
         // PUBLICATION GATE. Quarantine and validation have both completed, so
         // the work is staged and intact; what a staging-only cell may not do is
         // make it canonical. Refusing HERE rather than at intake is the whole
@@ -12241,14 +12301,289 @@ impl OneNode {
             return Err(NodeReceiveTransportRefusal::StagedWithoutPublication { state });
         }
 
-        Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
+        let outcome = Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
             request,
             session,
             &validated,
             admission_limits,
             Some(&staging),
         ))
-        .await
+        .await?;
+        let any_committed = outcome.commands.iter().any(|c| {
+            matches!(
+                c.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        });
+        if any_committed {
+            if let Some(guard) = capacity_guard.take() {
+                let _ = guard.commit(capacity_quota::StoredBytesBreakdown {
+                    objects_bytes: staged_delta_bytes,
+                    ..Default::default()
+                });
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
+        Ok(outcome)
+    }
+
+    /// Open the operator's capacity-quota store if configured on this node
+    /// (`frankengit-epic-zy8q.38`).
+    pub fn open_capacity_quota_store(
+        &self,
+    ) -> Result<Option<capacity_quota::CapacityQuotaStore>, NodeReceiveTransportRefusal> {
+        let Some(cfg) = self.service_config.capacity_quota() else {
+            return Ok(None);
+        };
+        capacity_quota::CapacityQuotaStore::open(cfg.state_dir.clone())
+            .map(Some)
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })
+    }
+
+    pub(crate) fn map_capacity_error(
+        err: capacity_quota::CapacityQuotaError,
+    ) -> NodeReceiveTransportRefusal {
+        match err {
+            capacity_quota::CapacityQuotaError::Refused(refusal) => {
+                NodeReceiveTransportRefusal::CapacityCapExceeded(refusal)
+            }
+            capacity_quota::CapacityQuotaError::Io(_) => NodeReceiveTransportRefusal::Admission(
+                Box::new(AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                )),
+            ),
+        }
+    }
+
+    /// Resolve `(storage_account, write_account)` for an authenticated write on
+    /// this repository:
+    /// - `write_account`: sponsor principal for `AgentCredential`, else actor principal.
+    /// - `storage_account`: transport-resolved canonical owner -> local
+    ///   canonical `RepositoryOwnership` -> `capacity_quota.fallback_account` ->
+    ///   `write_account`.
+    pub(crate) async fn resolve_capacity_accounts_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: &AuthenticatedReceiveSession,
+    ) -> Result<(PrincipalId, PrincipalId), NodeReceiveTransportRefusal> {
+        let write_account = match authenticated.authentication() {
+            AdmissionAuthentication::AgentCredential(ev) => ev.sponsor(),
+            _ => authenticated.principal_id(),
+        };
+        if let Some(storage) = authenticated.capacity_storage_account() {
+            return Ok((storage, write_account));
+        }
+        if let Ok(Some(ownership)) = self
+            .read_repository_ownership_in(request, self.repository_id)
+            .await
+        {
+            return Ok((ownership.owner_principal, write_account));
+        }
+        if let Some(fallback) = self
+            .service_config
+            .capacity_quota()
+            .and_then(|cfg| cfg.fallback_account)
+        {
+            return Ok((fallback, write_account));
+        }
+        Ok((write_account, write_account))
+    }
+
+    /// Phase 1 capacity reservation before Git pack quarantine (`frankengit-epic-zy8q.38`).
+    pub(crate) async fn reserve_capacity_before_quarantine_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: &AuthenticatedReceiveSession,
+        receive_envelope_bytes: u64,
+    ) -> Result<Option<capacity_quota::CapacityReservationGuard>, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Ok(None);
+        };
+        let (storage_account, write_account) = self
+            .resolve_capacity_accounts_in(request, authenticated)
+            .await?;
+        let guard = store
+            .reserve_before_quarantine_for(
+                storage_account,
+                write_account,
+                self.repository_id,
+                receive_envelope_bytes,
+            )
+            .map_err(Self::map_capacity_error)?;
+        Ok(Some(guard))
+    }
+
+    /// Reserve an exact delta before canonical forge/custody admission
+    /// (`frankengit-epic-zy8q.38`).
+    pub(crate) async fn reserve_exact_capacity_write_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: &AuthenticatedReceiveSession,
+        exact_delta_bytes: u64,
+    ) -> Result<Option<capacity_quota::CapacityReservationGuard>, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Ok(None);
+        };
+        let (storage_account, write_account) = self
+            .resolve_capacity_accounts_in(request, authenticated)
+            .await?;
+        let guard = store
+            .reserve_exact_write_for(
+                storage_account,
+                write_account,
+                self.repository_id,
+                exact_delta_bytes,
+            )
+            .map_err(Self::map_capacity_error)?;
+        Ok(Some(guard))
+    }
+
+    /// Measure exact counted stored bytes for this repository directly from
+    /// canonical and physical stores (`docs/CAPACITY_QUOTAS_AND_STORED_BYTES.md`):
+    /// - `objects_bytes`: committed files in `objects/`, `segments/`, `compacted/`.
+    /// - `forge_records_bytes`: exact canonical `ForgeEventBatch` bytes across all
+    ///   committed RCRs in authority history (immune to SQLite WAL/page slack).
+    /// - `release_attachments_bytes`: live canonical release assets + attachments
+    ///   in `forge-custody/`.
+    /// - `lfs_payloads_bytes`: committed LFS objects under configured LFS roots.
+    pub async fn measure_repository_stored_bytes_in(
+        &self,
+        request: &NodeRequestContext,
+    ) -> Result<capacity_quota::StoredBytesBreakdown, NodeReceiveTransportRefusal> {
+        let objects_bytes =
+            capacity_quota::measure_storage_root_objects_bytes(&self.service_config.storage_root)
+                .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })?;
+
+        let basis = self.select_head_basis_in(request, None).await?;
+        let is_cancelled = || false;
+        let mut cursor = basis.body().clone();
+        let mut walked = 0_usize;
+        let mut seen_batches = BTreeSet::new();
+        let mut forge_records_bytes = 0_u64;
+        loop {
+            let step = fgit_chronicle::read_history_step_async(
+                &self.authority,
+                request.authority(),
+                &cursor,
+                &mut walked,
+                65_536,
+                &is_cancelled,
+            )
+            .await
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceMissing),
+                ))
+            })?;
+            match step {
+                fgit_chronicle::HistoryStep::Genesis => break,
+                fgit_chronicle::HistoryStep::Checkpoint { predecessor, .. } => {
+                    cursor = predecessor.body().clone();
+                }
+                fgit_chronicle::HistoryStep::Decision { predecessor, batch } => {
+                    for record in &batch.committed_rcrs {
+                        if !seen_batches.insert(record.forge_event_batch_root) {
+                            continue;
+                        }
+                        if let Ok(events) = read_evidence_body_in::<_, CanonicalForgeEventBatch, _>(
+                            &self.authority,
+                            request.authority(),
+                            self.repository_id,
+                            ADMISSION_FORGE_EVENT_BATCH_KEY_PREFIX,
+                            record.forge_event_batch_root,
+                            &is_cancelled,
+                        )
+                        .await
+                            && !events.events.is_empty()
+                            && let Ok(encoded) = fgit_codec::encode_body(&events)
+                        {
+                            forge_records_bytes = forge_records_bytes
+                                .saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
+                        }
+                    }
+                    cursor = predecessor.body().clone();
+                }
+            }
+        }
+
+        let release_attachments_bytes = self
+            .custody_byte_totals_in(request)
+            .await
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })?
+            .total_bytes;
+
+        let mut lfs_roots = BTreeSet::new();
+        if let Some(root) = self.service_config.http_lfs_root() {
+            lfs_roots.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        }
+        if let Some(root) = self.service_config.receive_lfs_root() {
+            lfs_roots.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        }
+        let mut lfs_payloads_bytes = 0_u64;
+        for root in lfs_roots {
+            lfs_payloads_bytes = lfs_payloads_bytes.saturating_add(
+                capacity_quota::measure_lfs_root_bytes(&root).map_err(|_| {
+                    NodeReceiveTransportRefusal::Admission(Box::new(
+                        AdmissionError::AsyncProjectionUnavailable(
+                            RefusalCode::DurabilityProfileUnavailable,
+                        ),
+                    ))
+                })?,
+            );
+        }
+
+        Ok(capacity_quota::StoredBytesBreakdown {
+            objects_bytes,
+            forge_records_bytes,
+            release_attachments_bytes,
+            lfs_payloads_bytes,
+        })
+    }
+
+    /// Reconcile the capacity ledger for `(account, self.repository_id)` against
+    /// exact live store accounting (`frankengit-epic-zy8q.38`).
+    pub async fn reconcile_capacity_usage_in(
+        &self,
+        request: &NodeRequestContext,
+        account: PrincipalId,
+        apply: bool,
+    ) -> Result<capacity_quota::CapacityReconcileReport, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Err(NodeReceiveTransportRefusal::Admission(Box::new(
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                ),
+            )));
+        };
+        let measured = self.measure_repository_stored_bytes_in(request).await?;
+        store
+            .reconcile_repository(account, self.repository_id, measured, apply)
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })
     }
 
     /// Admits one verified source import through the same durable projection

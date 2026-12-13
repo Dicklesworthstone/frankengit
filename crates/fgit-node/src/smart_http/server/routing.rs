@@ -265,11 +265,11 @@ impl HttpRepositoryRoute {
             "routed Smart HTTP",
         ));
         profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
-            Arc::new(NodeLanes::new(
-                identity_cfg.to_node_config(),
-                0,
-                "routed Smart HTTP Identity",
-            ))
+            let mut id_cfg = identity_cfg.to_node_config();
+            if let Some(cap) = profile.config.capacity_quota() {
+                id_cfg = id_cfg.with_capacity_quota(cap.clone());
+            }
+            Arc::new(NodeLanes::new(id_cfg, 0, "routed Smart HTTP Identity"))
         });
         let initial_head = capture_initial_head(node);
         Ok(Self {
@@ -318,11 +318,11 @@ impl HttpRepositoryRoute {
             "routed Smart HTTP",
         ));
         profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
-            Arc::new(NodeLanes::new(
-                identity_cfg.to_node_config(),
-                0,
-                "routed Smart HTTP Identity",
-            ))
+            let mut id_cfg = identity_cfg.to_node_config();
+            if let Some(cap) = profile.config.capacity_quota() {
+                id_cfg = id_cfg.with_capacity_quota(cap.clone());
+            }
+            Arc::new(NodeLanes::new(id_cfg, 0, "routed Smart HTTP Identity"))
         });
         let initial_head = capture_initial_head(node);
         Ok(Self {
@@ -342,13 +342,37 @@ impl HttpRepositoryRoute {
     /// (`frankengit-epic-zy8q.26`).
     #[must_use]
     pub fn with_identity_authority(mut self, identity: crate::IdentityAuthorityConfig) -> Self {
-        let lanes = Arc::new(NodeLanes::new(
-            identity.to_node_config(),
-            0,
-            "routed Smart HTTP Identity",
-        ));
+        let mut id_cfg = identity.to_node_config();
+        if let Some(cap) = self.profile.config.capacity_quota() {
+            id_cfg = id_cfg.with_capacity_quota(cap.clone());
+        }
+        let lanes = Arc::new(NodeLanes::new(id_cfg, 0, "routed Smart HTTP Identity"));
         self.profile.config = self.profile.config.with_identity_authority(identity);
         self.profile.identity_nodes = Some(lanes);
+        self
+    }
+
+    /// Bind this route to an operator-owned capacity-quota state directory
+    /// (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn with_capacity_quota(mut self, capacity: crate::CapacityQuotaConfig) -> Self {
+        self.profile.config = self.profile.config.with_capacity_quota(capacity);
+        self.profile.nodes = Arc::new(NodeLanes::new(
+            self.profile.config.clone(),
+            0,
+            "routed Smart HTTP",
+        ));
+        self.profile.identity_nodes =
+            self.profile
+                .config
+                .identity_authority()
+                .map(|identity_cfg| {
+                    let mut id_cfg = identity_cfg.to_node_config();
+                    if let Some(cap) = self.profile.config.capacity_quota() {
+                        id_cfg = id_cfg.with_capacity_quota(cap.clone());
+                    }
+                    Arc::new(NodeLanes::new(id_cfg, 0, "routed Smart HTTP Identity"))
+                });
         self
     }
 
@@ -542,8 +566,12 @@ impl Profiles {
             }
             profile.nodes = lanes;
             profile.identity_nodes = profile.config.identity_authority().map(|identity_cfg| {
+                let mut id_cfg = identity_cfg.to_node_config();
+                if let Some(cap) = profile.config.capacity_quota() {
+                    id_cfg = id_cfg.with_capacity_quota(cap.clone());
+                }
                 Arc::new(NodeLanes::with_limiter(
-                    identity_cfg.to_node_config(),
+                    id_cfg,
                     idle_capacity,
                     Arc::clone(&open_limiter),
                     idle_hint,

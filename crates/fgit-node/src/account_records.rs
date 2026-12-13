@@ -239,6 +239,7 @@ pub enum AccountOperationRefusal {
     ScopeNotGranted {
         scope: String,
     },
+    CapacityCapExceeded(Box<crate::capacity_quota::CapacityCapRefusal>),
     Transport(Box<NodeReceiveTransportRefusal>),
 }
 
@@ -258,6 +259,7 @@ impl AccountOperationRefusal {
             Self::TokenNotOwnedByAccount { .. } => "token_not_owned_by_account",
             Self::CredentialNotOwnedByAccount { .. } => "credential_not_owned_by_account",
             Self::ScopeNotGranted { .. } => "scope_not_granted",
+            Self::CapacityCapExceeded(refusal) => refusal.refusal_cause(),
             Self::Transport(_) => "admission_unavailable",
         }
     }
@@ -301,6 +303,7 @@ impl Display for AccountOperationRefusal {
                 write!(f, "agent credential is not sponsored by account {account}")
             }
             Self::ScopeNotGranted { scope } => write!(f, "scope {scope:?} is not granted"),
+            Self::CapacityCapExceeded(refusal) => write!(f, "{refusal}"),
             Self::Transport(err) => write!(f, "{err}"),
         }
     }
@@ -1686,6 +1689,42 @@ impl OneNode {
             });
         }
         validate_agent_credential_lifetime(issued_at, expires_at)?;
+        // Enforce active sponsored agent credential cap BEFORE admission
+        // (`frankengit-epic-zy8q.38`).
+        let capacity_store = self
+            .open_capacity_quota_store()
+            .map_err(|e| AccountOperationRefusal::Transport(Box::new(e)))?;
+        let active_count_before = if let Some(ref store) = capacity_store {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(issued_at, |d| d.as_secs())
+                .max(issued_at);
+            let all = self.read_agent_credentials_in(request).await?;
+            let active = all
+                .iter()
+                .filter(|c| {
+                    c.grant.sponsor == account.principal
+                        && !c.revoked
+                        && c.grant.expires_at > now_secs
+                })
+                .count();
+            let active_u64 = u64::try_from(active).unwrap_or(u64::MAX);
+            store
+                .check_agent_credential_cap(account.principal, active_u64)
+                .map_err(|err| match err {
+                    crate::capacity_quota::CapacityQuotaError::Refused(r) => {
+                        AccountOperationRefusal::CapacityCapExceeded(r)
+                    }
+                    crate::capacity_quota::CapacityQuotaError::Io(_) => {
+                        AccountOperationRefusal::Transport(Box::new(refused(
+                            RefusalCode::DurabilityProfileUnavailable,
+                        )))
+                    }
+                })?;
+            Some(active_u64)
+        } else {
+            None
+        };
         let sponsor_kind = match account.kind {
             fgit_forge::event::account::AccountKind::Human => SponsorKind::Human,
             fgit_forge::event::account::AccountKind::Organisation => SponsorKind::Service,
@@ -1712,6 +1751,14 @@ impl OneNode {
         let (tx_id, outcome) = self
             .admit_agent_credential_durable_in(request, session, &command, limits)
             .await?;
+        if matches!(
+            outcome.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) && let (Some(store), Some(before)) = (capacity_store, active_count_before)
+        {
+            let _ =
+                store.record_active_agent_credentials(account.principal, before.saturating_add(1));
+        }
         Ok(IssuedAccountAgentCredential {
             credential_id,
             raw_token,
@@ -1769,9 +1816,33 @@ impl OneNode {
             expected_version: ExpectedVersion::Exactly(state.version),
             action: AgentCredentialAction::revocation(state.grant, state.source_scope),
         };
-        Ok(self
+        let (tx_id, outcome) = self
             .admit_agent_credential_durable_in(request, session, &command, limits)
-            .await?)
+            .await?;
+        if matches!(
+            outcome.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) && let Ok(Some(store)) = self.open_capacity_quota_store()
+        {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Ok(all) = self.read_agent_credentials_in(request).await {
+                let active = all
+                    .iter()
+                    .filter(|c| {
+                        c.grant.sponsor == account.principal
+                            && !c.revoked
+                            && c.grant.expires_at > now_secs
+                    })
+                    .count();
+                let _ = store.record_active_agent_credentials(
+                    account.principal,
+                    u64::try_from(active).unwrap_or(u64::MAX),
+                );
+            }
+        }
+        Ok((tx_id, outcome))
     }
 
     /// Deterministically render a `frankengit-http-credentials-v4` file from

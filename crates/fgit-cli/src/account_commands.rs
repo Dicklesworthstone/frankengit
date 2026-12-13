@@ -167,6 +167,7 @@ fn parse_common(args: &[String], allowed: &[&str]) -> Result<CommonArgs, String>
         if name != "--object-format"
             && name != "--principal"
             && name != "--idempotency-key"
+            && name != "--capacity-state-dir"
             && !allowed.contains(&name)
         {
             return Err(format!("unknown option {name:?}"));
@@ -214,11 +215,12 @@ fn parse_account_number(common: &CommonArgs, key: &str) -> Result<AccountNumber,
 }
 
 fn open_serving(common: &CommonArgs) -> Result<OneNode, String> {
-    let mut node = OneNode::open_existing(
-        NodeConfig::new(common.storage.clone(), common.tenant, common.repository)
-            .with_object_format(common.format),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut cfg = NodeConfig::new(common.storage.clone(), common.tenant, common.repository)
+        .with_object_format(common.format);
+    if let Some(dir) = common.flags.get("--capacity-state-dir") {
+        cfg = cfg.with_capacity_quota(fgit_node::CapacityQuotaConfig::new(PathBuf::from(dir)));
+    }
+    let mut node = OneNode::open_existing(cfg).map_err(|e| e.to_string())?;
     node.bring_into_service_at_current_head()
         .map_err(|e| e.to_string())?;
     Ok(node)
@@ -259,13 +261,24 @@ fn random_nonzero_principal() -> PrincipalId {
 }
 
 fn print_account_refusal(operation: &str, refusal: &AccountOperationRefusal) -> Result<u8, String> {
+    let extra = match refusal {
+        AccountOperationRefusal::CapacityCapExceeded(cap) => format!(
+            ",\"cap_kind\":{},\"cap_value\":{},\"current_usage\":{},\"request_size\":{}",
+            quote(cap.cap_kind.as_str()),
+            cap.cap_value,
+            cap.current_usage,
+            cap.request_size,
+        ),
+        _ => String::new(),
+    };
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "{{\"type\":\"account_refusal\",\"schema_version\":1,\"operation\":{},\"refusal_cause\":{},\"error\":{}}}",
+        "{{\"type\":\"account_refusal\",\"schema_version\":1,\"operation\":{},\"refusal_cause\":{},\"error\":{}{}}}",
         quote(operation),
         quote(refusal.refusal_cause()),
         quote(&refusal.to_string()),
+        extra,
     )
     .map_err(|e| e.to_string())?;
     Ok(3)

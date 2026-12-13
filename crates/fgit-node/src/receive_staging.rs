@@ -122,6 +122,24 @@ impl ReceiveStaging {
         self.lock().staged.contains_key(&id)
     }
 
+    /// Exact physical bytes on disk of all newly staged batches, segments, and
+    /// streamed blobs currently held unpublished by this receive
+    /// (`frankengit-epic-zy8q.38`).
+    pub(crate) fn staged_physical_bytes(&self) -> u64 {
+        let state = self.lock();
+        let mut total = 0_u64;
+        for (_, batch) in &state.batches {
+            total = total.saturating_add(batch.staged_physical_bytes());
+        }
+        for (_, segment) in &state.segments {
+            total = total.saturating_add(segment.staged_physical_bytes());
+        }
+        for (_, blob) in &state.blobs {
+            total = total.saturating_add(blob.staged_physical_bytes());
+        }
+        total
+    }
+
     /// Read only custody owned by this request. Missing/corrupt owned data is
     /// an error, never permission to try an unrelated permanent representation.
     /// Holding the mutex prevents publication/drop from consuming a stage file

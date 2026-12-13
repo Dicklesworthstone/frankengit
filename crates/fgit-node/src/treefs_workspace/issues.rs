@@ -120,7 +120,7 @@ impl OneNode {
             object_format: self.object_format,
         };
         let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
-        let (_, attempt) = match submission {
+        let (proposed_event, attempt) = match submission {
             IssueSubmission::Exact(command) => issues::proposal(&context, command),
             IssueSubmission::AppendComment(intent) => issues::append_proposal(&context, intent),
             IssueSubmission::AddAssignees(intent) => issues::assignees_proposal(&context, intent),
@@ -149,6 +149,12 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes =
+            fgit_codec::encode_body(&fgit_forge::event::ForgeEventBatch::of_one(proposed_event))
+                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let mut capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
+            .await?;
         let projection = NodeNativeMergeProjection {
             node: self,
             inner: self
@@ -208,6 +214,19 @@ impl OneNode {
             }
         }
         .map_err(error)?;
+        if matches!(
+            terminal.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) {
+            if let Some(guard) = capacity_guard.take() {
+                let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                    forge_records_bytes: exact_forge_bytes,
+                    ..Default::default()
+                });
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
         Ok((tx, terminal))
     }
 

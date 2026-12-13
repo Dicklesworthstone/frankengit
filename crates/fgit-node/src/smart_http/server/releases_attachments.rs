@@ -1787,6 +1787,7 @@ fn finish_refusal(
         408 => (408, "408 Request Timeout"),
         409 => (409, "409 Conflict"),
         413 => (413, "413 Payload Too Large"),
+        429 => (429, "429 Too Many Requests"),
         _ => (503, "503 Service Unavailable"),
     };
     let cause = refusal.cause_code();
@@ -1806,6 +1807,13 @@ fn finish_refusal(
         ReleaseAttachmentRefusal::LengthMismatch { declared, observed } => {
             format!(",\"declared\":{declared},\"observed\":{observed}")
         }
+        ReleaseAttachmentRefusal::CapacityCapExceeded(refusal) => format!(
+            ",\"cap_kind\":\"{}\",\"cap_value\":{},\"current_usage\":{},\"request_size\":{}",
+            refusal.cap_kind.as_str(),
+            refusal.cap_value,
+            refusal.current_usage,
+            refusal.request_size,
+        ),
         _ => String::new(),
     };
     emit_audit_log(fields, status_code, "refused", Some(cause), started);

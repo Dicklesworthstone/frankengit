@@ -561,6 +561,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--identity-tenant"
                     | "--identity-repository"
                     | "--identity-object-format"
+                    | "--capacity-state-dir"
+                    | "--capacity-account"
                     | "--max-asset-bytes"
                     | "--entitlement-file"
                     | "--metrics-address"
@@ -1027,6 +1029,17 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .into(),
             );
         }
+    }
+    if let Some(cap_dir) = flags.get("--capacity-state-dir") {
+        let mut cap_cfg = fgit_node::CapacityQuotaConfig::new(PathBuf::from(*cap_dir));
+        if let Some(raw_acct) = flags.get("--capacity-account") {
+            let acct = PrincipalId::from_hex(raw_acct)
+                .map_err(|_| "invalid --capacity-account".to_owned())?;
+            cap_cfg = cap_cfg.with_fallback_account(acct);
+        }
+        config = config.with_capacity_quota(cap_cfg);
+    } else if flags.contains_key("--capacity-account") {
+        return Err("--capacity-account requires --capacity-state-dir".into());
     }
     if let Some(raw_max) = flags.get("--max-asset-bytes") {
         let parsed = raw_max
