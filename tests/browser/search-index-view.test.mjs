@@ -103,6 +103,16 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: one search page 
   await ui.nextIndexed(); assert.match(get('results').textContent, /query complete; 3 matching documents visited/);
   assert(!buttons(doc, 'results').some(b => b.textContent === 'Next indexed page'));
 });
+test('indexed preview keeps first positions in query order across CRLF and invalid bytes', async () => {
+  const bytes = Buffer.concat([Buffer.from('beta\n\r\n'), Buffer.of(255), Buffer.from('é\ralpha')]);
+  const { get, ui } = await mounted(fixture('sha256', [{ path: Buffer.from('src/terms'), bytes }]));
+  await ui.search(); await ui.openIndexed(0);
+  const headings = all(get('file')).filter(el => el.tagName === 'H3').map(el => el.textContent);
+  assert.deepEqual(headings, [
+    'alpha: content bytes [11, 16); line 3, byte column 5',
+    'beta: content bytes [0, 4); line 1, byte column 1',
+  ]);
+});
 test('indexed controls retain separate work budgets and whole-word semantics', async () => {
   const { get } = await mounted();
   assert(get('case').disabled); assert(get('max-bytes').disabled); assert(!get('index-help').hidden);
@@ -129,6 +139,7 @@ test('path hits highlight the filename, not unrelated content positions, and sup
   const { get, ui, blobs, doc } = await mounted(f); get('mode').value = 'indexed-path'; get('query').value = 'src\nalpha';
   get('mode').emit('change'); await ui.search(); await ui.openIndexed(0);
   assert.match(get('file').textContent, /spans reproduced in path/); assert.match(get('file').textContent, /Path terms are not content matches/);
+  assert.doesNotMatch(get('file').textContent, /byte column/);
   assert(all(get('file')).filter(e => e.tagName === 'MARK').every(e => ['ALPHA', 'src'].includes(e.textContent)));
   buttons(doc, 'file')[0].click(); assert.equal((await blobs[0].arrayBuffer()).byteLength, 0);
 });

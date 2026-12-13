@@ -204,10 +204,13 @@ export async function verifyIndexedFile(bytes, hit, q, algorithm, crypto, checkp
   const actual = hex(new Uint8Array(await crypto.subtle.digest(algorithm === 'sha1' ? 'SHA-1' : 'SHA-256', framed)));
   checkpoint(); if (actual !== hit.blob) fail('Indexed file native blob identity mismatch.');
   // Reproduce content witnesses on the owned snapshot passed to WebCrypto.
-  const source = q.channel === 'path' ? unhex(hit.pathHex, 4096) : framed.subarray(prefix.length);
-  if (q.channel === 'content') await verifyFileWordSpans(source, q, hit.spans, checkpoint);
-  else verifyWordSpans(source, q, hit.spans, checkpoint);
-  return { blobVerified: true, wordSpansVerified: true, coverageVerified: false, channel: q.channel };
+  const verified = { blobVerified: true, wordSpansVerified: true, coverageVerified: false, channel: q.channel };
+  if (q.channel === 'content') {
+    verified.contentPositions = await verifyFileWordSpans(framed.subarray(prefix.length), q, hit.spans, checkpoint);
+  } else {
+    verifyWordSpans(unhex(hit.pathHex, 4096), q, hit.spans, checkpoint);
+  }
+  return verified;
 }
 
 // Persisted Rust declaration tables remain a distinct native profile. In

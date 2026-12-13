@@ -174,6 +174,8 @@ for (const format of ['sha1', 'sha256']) test(`${format} channel buttons verify 
     assert.equal(h.calls.at(-1).fields.get('expected_commit'), h.f.source.source_commit);
     if (channel === 'symbols') assert.match(d.get('file').textContent, /Full declaration-name bytes/);
     else assert.match(d.get('file').textContent, /first whole-word spans reproduced/);
+    if (channel === 'content') assert.match(d.get('file').textContent, /line 1, byte column 8/);
+    if (channel === 'path') assert.doesNotMatch(d.get('file').textContent, /byte column/);
     const download = d.buttons('file').find(b => b.textContent === 'Download verified file bytes'); download.click();
     const last = d.document.downloads.at(-1);
     assert.equal(last.download, 'snapshot-source.bin'); assert.ok(d.urls.has(last.href));

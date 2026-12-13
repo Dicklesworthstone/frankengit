@@ -193,6 +193,27 @@ test('a profile, checkpoint or path witness change cannot advance the indexed re
   }
 });
 
+for (const format of ['sha1', 'sha256']) {
+  test(`${format} verified first occurrences carry byte columns in term order through EOF`, async () => {
+    const body = Buffer.concat([Buffer.from('東京\r\n'), Buffer.alloc(65526, 32), Buffer.of(255),
+      Buffer.from('İ\n東京 Ω\r K')]);
+    const query = indexQuery(input('Ω', '東京', 'İ', 'k'));
+    const originals = ['İ', 'K', 'Ω', '東京'];
+    assert.deepEqual(query.termsHex, ['i\u0307', 'k', 'ω', '東京'].map(hex));
+    const spans = originals.map((term, queryIndex) => ({
+      queryIndex, offset: body.indexOf(term), length: Buffer.byteLength(term),
+    }));
+    assert.equal(spans[0].offset, 65535);
+    const hit = { blob: nativeHash(body, format), contentBytes: body.length, spans };
+    const result = await verifyIndexedFile(body, hit, query, format, crypto, () => {});
+    assert.deepEqual(result.contentPositions, [
+      { line: 2, column: 65528 }, { line: 3, column: 12 },
+      { line: 3, column: 8 }, { line: 1, column: 1 },
+    ]);
+    assert.equal(Object.hasOwn(hit.spans[0], 'line'), false);
+  });
+}
+
 test('Unicode table drift or a superseded preflight sends no search request', async () => {
   const { f, query } = page('sha1', 'content');
   const cryptoImpl = { subtle: { digest: (name, bytes) => bytes.length > 64
@@ -317,6 +338,7 @@ for (const format of ['sha1', 'sha256']) {
       const retry = await read();
       if (action === 'openInitial') {
         assert.equal(retry.wordSpansVerified, true);
+        assert.deepEqual(retry.contentPositions, [{ line: 1, column: 65536 }]);
         assert.deepEqual(Buffer.from(retry.bytes), f.docs[0].bytes);
       } else {
         assert.equal(retry.completeSelectedContext, true);

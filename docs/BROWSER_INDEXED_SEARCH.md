@@ -125,8 +125,12 @@ When opening a hit or checking a complete Initial context, the browser
 reproduces content matches on the same byte snapshot it hashed. Long ASCII
 and Unicode scans let the browser handle cancellation at 64 KiB boundaries,
 finishing the current scalar first. A word crossing a boundary keeps its
-original position and length. Verification stops scanning once it has checked
-the first complete occurrence of every term. It still hashes the entire file.
+original position and length. The scan records each first occurrence's line
+and byte column before counting any terminating LF. CR and every byte of a
+multibyte character count toward the column. The preview can display terms
+in query order without scanning the file again. Path hits have no file
+coordinates. Verification stops scanning once it has checked the first
+complete occurrence of every term. It still hashes the entire file.
 Cancelling the read discards partial checks. Retrying uses the same result,
 source snapshot and index checkpoint.
 

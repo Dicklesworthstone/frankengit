@@ -75,7 +75,7 @@ function multibyteScalar(bytes, at, width) {
 // byte as a delimiter. Unicode tracks original scalar widths and consumes
 // malformed bytes one at a time. Keep an overlong word open until a real
 // delimiter so neither a prefix nor a suffix can become a false hit.
-function* wordSpanScan(actual, query, spans, check) {
+function* wordSpanScan(actual, query, spans, check, positions = null) {
   const { termsHex: terms, tokenProfile } = query;
   const unicode = tokenProfile === UNICODE_WORDS;
   if (!unicode && tokenProfile !== undefined && tokenProfile !== ASCII_WORDS) reject('unknown word profile.');
@@ -91,6 +91,7 @@ function* wordSpanScan(actual, query, spans, check) {
     wanted.set(text, i);
   }
   const maximum = unicode ? MAX_SOURCE_WORD_BYTES : 128;
+  let line = 1, lineStart = 0;
   let start = -1, nextCheck = 0, nextYield = SCAN_INTERVAL, text = '';
   for (let at = 0; at <= actual.length;) {
     // Pause only between scalars. Keep the partial word and its original
@@ -121,12 +122,16 @@ function* wordSpanScan(actual, query, spans, check) {
           if (span?.queryIndex !== i || span.offset !== start || span.length !== at - start) {
             reject('lexical spans do not reproduce the first complete words.');
           }
+          // The word ends before this delimiter. Record the position before
+          // counting a terminating LF, in query order and original bytes.
+          if (positions) positions[i] = { line, column: start - lineStart + 1 };
           wanted.delete(text);
           if (!wanted.size) break;
         }
       }
       start = -1; text = '';
     }
+    if (lead === 10) { line++; lineStart = at + 1; }
     at += width;
   }
   check();
@@ -138,12 +143,14 @@ export function verifyWordSpans(actual, query, spans, check = () => {}) {
   while (!scan.next().done) check();
 }
 export async function verifyFileWordSpans(actual, query, spans, check) {
-  const scan = wordSpanScan(actual, query, spans, check);
+  const positions = [];
+  const scan = wordSpanScan(actual, query, spans, check, positions);
   while (!scan.next().done) {
     // A checkpoint alone cannot deliver queued cancel or navigation events.
     await new Promise(resolve => setTimeout(resolve, 0));
     check();
   }
+  return positions;
 }
 function count(n, min, max) { if (!Number.isSafeInteger(n) || n < min || n > max) reject('invalid resource or coordinate bound.'); return n; }
 // Preflight and summary export need exact lengths, not decoded arrays.

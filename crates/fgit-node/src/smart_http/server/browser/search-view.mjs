@@ -504,23 +504,10 @@ export function mount(document, location, options = {}) {
       element('p', `${value.bytes.length} complete file bytes. All reported first whole-word spans reproduced in ${value.channel}.`),
       element('p', 'This verifies the returned file and word positions, not index coverage, authority signatures or other documents.'));
     const bytes = value.channel === 'path' ? path : value.bytes;
-    const spans = hit.spans.map(span => ({ ...span }));
-    // Query terms are lexically ordered, not source ordered. Scan verified
-    // content once in offset order, then render in the original term order.
-    // Path positions never acquire file line/column coordinates.
-    if (value.channel === 'content') {
-      let offset = 0, line = 1, start = 0;
-      for (const span of [...spans].sort((a, b) => a.offset - b.offset)) {
-        while (offset < span.offset) {
-          if (bytes[offset] === 10) { line++; start = offset + 1; }
-          offset++;
-        }
-        span.line = line; span.column = span.offset - start + 1;
-      }
-    }
-    for (const span of spans) {
+    for (const span of hit.spans) {
       const part = preview(bytes, span), pre = element('pre');
-      region.append(element('h3', `${display(unhex(value.query.termsHex[span.queryIndex]))}: ${value.channel} bytes [${span.offset}, ${span.offset + span.length})${value.channel === 'content' ? `; line ${span.line}, byte column ${span.column}` : ''}`));
+      const position = value.contentPositions?.[span.queryIndex];
+      region.append(element('h3', `${display(unhex(value.query.termsHex[span.queryIndex]))}: ${value.channel} bytes [${span.offset}, ${span.offset + span.length})${position ? `; line ${position.line}, byte column ${position.column}` : ''}`));
       pre.append(element('span', part.before), element('mark', part.matched), element('span', part.after)); region.append(pre);
     }
     if (value.channel === 'path') {
