@@ -772,6 +772,23 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                                 ..NodeRepairOptions::default()
                             },
                         )) {
+                            Ok(report)
+                                if !report.repair_refusals.is_empty()
+                                    && report.repair_refusals.iter().all(|r| {
+                                        matches!(
+                                            r,
+                                            fgit_raptorq::RaptorRefusal::PlacementPublicationRefused
+                                                | fgit_raptorq::RaptorRefusal::AuthorityHeadMoved
+                                        )
+                                    }) =>
+                            {
+                                // Concurrent foreground/checkpoint held `object_gc_lease` or moved
+                                // the head mid-walk, so repair refused placement without racing;
+                                // retry cleanly until the repair pass settles without fence contention.
+                                retries = retries.saturating_add(1);
+                                std::thread::sleep(Duration::from_millis(2));
+                                continue;
+                            }
                             Ok(report) => {
                                 latencies.push(
                                     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX),
