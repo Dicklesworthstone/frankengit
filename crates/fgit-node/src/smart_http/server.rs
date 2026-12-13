@@ -763,7 +763,7 @@ impl OneNode {
             timeout: self.git_daemon_session_timeout,
             quota: Arc::new(PushQuota::default()),
             outcome_quota: Arc::new(PushQuota::default()),
-            source_quota: Arc::new(PushQuota::default()),
+            source_quota: Arc::new(PushQuota::source_read_default()),
             writers: Arc::new(WriterGate::new(MAX_CONCURRENT_WRITERS)),
         })
     }
@@ -3107,7 +3107,7 @@ mod tests {
             timeout: GitDaemonSessionTimeout::DEFAULT,
             quota: Arc::new(PushQuota::default()),
             outcome_quota: Arc::new(PushQuota::default()),
-            source_quota: Arc::new(PushQuota::default()),
+            source_quota: Arc::new(PushQuota::source_read_default()),
             writers: Arc::new(WriterGate::new(MAX_CONCURRENT_WRITERS)),
             nodes: Arc::new(NodeLanes::new(
                 NodeConfig::new(

@@ -7,17 +7,22 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  advertisedRefs,
   commitDiff,
+  commitDiffs,
   commitRange,
   detectObjectFormat,
   type Forge,
   ForgeHttpError,
   forgeLastChanges,
+  isRetryableTransportError,
   type NativeReviewEntry,
   observations,
   parseCommitBody,
   type PullComment,
+  pullDiff,
   type PullHistory,
+  readBlobs,
   reviewEntriesToFileDiffs,
   strToHex,
   wholeTree,
@@ -736,7 +741,8 @@ describe("native Forge Source API viewer client", () => {
     expect(genSource).toContain("wholeTree(");
     expect(genSource).toContain("forgeLastChanges(");
     expect(genSource).toContain("commitRange(");
-    expect(genSource).toContain("commitDiff(");
+    expect(genSource).toContain("commitDiffs(");
+    expect(genSource).toContain("readBlobs(");
     expect(genSource).toContain("--no-mirror-fallback");
     expect(genSource).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
     expect(genSource).toContain('await import("./legacy-mirror")');
@@ -847,32 +853,59 @@ describe("native Forge Source API viewer client", () => {
           }
           return Response.json({ content_hex: strToHex("# Demo\n"), next_offset: null });
         }
-        if (p === "/api/v1/source/commit-diff") {
+        if (p === "/api/v1/source/blobs") {
+          const reqPaths = form.getAll("path_hex");
+          if (reqPaths.includes(strToHex("huge.jsonl"))) {
+            return Response.json({ type: "source_error", schema_version: 1, code: "repository_unavailable" }, { status: 503 });
+          }
           return Response.json({
-            entries: [
-              {
-                path_hex: strToHex("README.md"),
-                kind: "added",
-                before: null,
-                after: { object_id: blobOid, mode: "100644" },
-                content: {
-                  kind: "text",
-                  additions: 1,
-                  deletions: 0,
-                  before_bytes: 0,
-                  after_bytes: 7,
-                  hunks: [
-                    {
-                      old: { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 },
-                      new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 1 },
-                      before_hex: "",
-                      after_hex: strToHex("# Demo\n"),
-                    },
-                  ],
-                },
-              },
-            ],
+            next_index: null,
+            blobs: reqPaths.map((path_hex) => ({
+              path_hex,
+              status: "ok",
+              object_id: blobOid,
+              mode: "100644",
+              size: 7,
+              content_base64: Buffer.from("# Demo\n").toString("base64"),
+            })),
           });
+        }
+        if (p === "/api/v1/source/commit-diff" || p === "/api/v1/source/commit-diffs") {
+          const demoEntries = [
+            {
+              path_hex: strToHex("README.md"),
+              kind: "added",
+              before: null,
+              after: { object_id: blobOid, mode: "100644" },
+              content: {
+                kind: "text",
+                additions: 1,
+                deletions: 0,
+                before_bytes: 0,
+                after_bytes: 7,
+                hunks: [
+                  {
+                    old: { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 },
+                    new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 1 },
+                    before_hex: "",
+                    after_hex: strToHex("# Demo\n"),
+                  },
+                ],
+              },
+            },
+          ];
+          if (p === "/api/v1/source/commit-diffs") {
+            return Response.json({
+              next_index: null,
+              commits: form.getAll("commit").map((c) => ({
+                commit: c,
+                listed_only: false,
+                too_many_paths: false,
+                entries: demoEntries,
+              })),
+            });
+          }
+          return Response.json({ entries: demoEntries });
         }
         return new Response("unexpected " + p, { status: 500 });
       },
@@ -918,6 +951,8 @@ describe("native Forge Source API viewer client", () => {
       const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
       expect(r1.exitCode).toBe(0);
       expect(sawAdaptiveHalving).toBe(true);
+      expect(r1.stdout).toContain("/api/v1/source/blobs=");
+      expect(r1.stdout).toContain("/api/v1/source/commit-diffs=");
       expect(r1.stderr).not.toContain("COMPATIBILITY FALLBACK");
       expect(existsSync(nativeOut)).toBe(true);
 
@@ -952,6 +987,261 @@ describe("native Forge Source API viewer client", () => {
     } finally {
       server.stop(true);
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("idempotent GET and POST reads retry transient transport resets with bounded backoff and fail closed after ceiling", async () => {
+    expect(isRetryableTransportError({ code: "ECONNRESET", message: "read ECONNRESET" })).toBe(true);
+    expect(isRetryableTransportError(new Error("The socket connection was closed unexpectedly."))).toBe(true);
+    expect(isRetryableTransportError(new TypeError("Invalid URL"))).toBe(false);
+
+    // Real loopback TCP server that abruptly closes the socket on attempts 1 & 2,
+    // then replies HTTP 200 on attempt 3 for BOTH GET (/info/refs) and POST (/api/v1/source/blobs).
+    let getAttempts = 0;
+    let postAttempts = 0;
+    const pkt = (s: string) => (s.length + 4).toString(16).padStart(4, "0") + s;
+    const tipOid = "b".repeat(40);
+    const adBody = pkt("# service=git-upload-pack\n") + "0000" + pkt(`${tipOid} refs/heads/main\n`) + "0000";
+    const blobsJson = JSON.stringify({
+      next_index: null,
+      blobs: [
+        {
+          path_hex: strToHex("a.txt"),
+          status: "ok",
+          content_base64: Buffer.from("hello-after-reset").toString("base64"),
+        },
+      ],
+    });
+
+    const listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, data) {
+          const text = Buffer.from(data).toString("utf8");
+          if (text.startsWith("GET ")) {
+            getAttempts++;
+            if (getAttempts <= 2) {
+              socket.terminate();
+              return;
+            }
+            socket.write(
+              `HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: ${Buffer.byteLength(adBody)}\r\nConnection: close\r\n\r\n${adBody}`,
+            );
+            socket.end();
+          } else if (text.startsWith("POST ")) {
+            postAttempts++;
+            if (postAttempts <= 2) {
+              socket.terminate();
+              return;
+            }
+            socket.write(
+              `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(blobsJson)}\r\nConnection: close\r\n\r\n${blobsJson}`,
+            );
+            socket.end();
+          }
+        },
+      },
+    });
+
+    // Always-reset listener to verify bounded failure after MAX_READ_RETRIES (6).
+    let alwaysResetAttempts = 0;
+    const broken = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket) {
+          alwaysResetAttempts++;
+          socket.terminate();
+        },
+      },
+    });
+
+    try {
+      const outcomes: (number | "reset")[] = [];
+      const forge: Forge = {
+        url: `http://127.0.0.1:${listener.port}/repo.git`,
+        token: "tok",
+        transportRetryBaseMs: 5,
+        onRequest(_path, outcome) {
+          outcomes.push(outcome);
+        },
+      };
+
+      const ad = await advertisedRefs(forge);
+      expect(ad.refs.get("refs/heads/main")).toBe(tipOid);
+      expect(getAttempts).toBe(3);
+
+      const blobs = await readBlobs(forge, {
+        ref: "refs/heads/main",
+        paths: ["a.txt"],
+        format: "sha1",
+        expectedHead: "alg:2:00",
+        expectedCommit: tipOid,
+      });
+      expect(new TextDecoder().decode(blobs.get("a.txt")!)).toBe("hello-after-reset");
+      expect(postAttempts).toBe(3);
+      expect(outcomes.filter((o) => o === "reset").length).toBe(4);
+
+      const brokenForge: Forge = {
+        url: `http://127.0.0.1:${broken.port}/repo.git`,
+        token: "tok",
+        transportRetryBaseMs: 2,
+      };
+      await expect(advertisedRefs(brokenForge)).rejects.toThrow();
+      expect(alwaysResetAttempts).toBe(7); // initial + 6 bounded retries
+    } finally {
+      listener.stop(true);
+      broken.stop(true);
+    }
+  });
+
+  test("readBlobs and commitDiffs paginate across >256 paths, budget next_index boundaries, and oversized commits", async () => {
+    let blobCalls = 0;
+    let diffCalls = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const p = u.pathname.replace(/^\/repo\.git/, "");
+        const form = new URLSearchParams(await req.text());
+        if (p === "/api/v1/source/blobs") {
+          blobCalls++;
+          const paths = form.getAll("path_hex");
+          expect(paths.length).toBeLessThanOrEqual(256);
+          // Simulate a server byte-budget split after 100 blobs when >100 requested.
+          const take = paths.length > 100 ? 100 : paths.length;
+          const next_index = take < paths.length ? take : null;
+          return Response.json({
+            next_index,
+            blobs: paths.slice(0, take).map((path_hex, idx) =>
+              path_hex === strToHex("oversized.bin")
+                ? { path_hex, status: "too_large", size: 20_000_000 }
+                : {
+                    path_hex,
+                    status: "ok",
+                    content_base64: Buffer.from(`content-${idx}-${path_hex}`).toString("base64"),
+                  },
+            ),
+          });
+        }
+        if (p === "/api/v1/source/commit-diffs") {
+          diffCalls++;
+          const commits = form.getAll("commit");
+          expect(commits.length).toBeLessThanOrEqual(128);
+          const take = commits.length > 2 ? 2 : commits.length;
+          const next_index = take < commits.length ? take : null;
+          return Response.json({
+            next_index,
+            commits: commits.slice(0, take).map((c) => {
+              if (c === "2".repeat(40)) {
+                return {
+                  commit: c,
+                  listed_only: true,
+                  too_many_paths: false,
+                  entries: [
+                    {
+                      path_hex: strToHex("big.txt"),
+                      kind: "modified",
+                      before: { object_id: "a".repeat(40), mode: "100644" },
+                      after: { object_id: "b".repeat(40), mode: "100644" },
+                      content: { kind: "object_only" },
+                    },
+                  ],
+                };
+              }
+              if (c === "3".repeat(40)) {
+                return { commit: c, listed_only: true, too_many_paths: true, entries: [] };
+              }
+              return { commit: c, listed_only: false, too_many_paths: false, entries: [] };
+            }),
+          });
+        }
+        return new Response("unexpected " + p, { status: 500 });
+      },
+    });
+
+    try {
+      const forge: Forge = { url: `http://127.0.0.1:${server.port}/repo.git`, token: "tok" };
+      // 300 paths -> slice 1 (256 -> split 100+100+56 = 3 calls) + slice 2 (44 = 1 call) = 4 calls!
+      const paths = Array.from({ length: 299 }, (_, i) => `dir/file-${i}.rs`);
+      paths.push("oversized.bin");
+      const map = await readBlobs(forge, {
+        ref: "refs/heads/main",
+        paths,
+        format: "sha1",
+        expectedHead: "alg:2:00",
+        expectedCommit: "1".repeat(40),
+      });
+      expect(map.size).toBe(300);
+      expect(map.get("oversized.bin")).toBeNull();
+      expect(new TextDecoder().decode(map.get("dir/file-0.rs")!)).toContain("content-0-");
+      expect(blobCalls).toBe(4);
+
+      const diffs = await commitDiffs(forge, {
+        ref: "refs/heads/main",
+        commits: ["1".repeat(40), "2".repeat(40), "3".repeat(40)],
+        format: "sha1",
+        expectedHead: "alg:2:00",
+        expectedRefTip: "1".repeat(40),
+      });
+      expect(diffCalls).toBe(2);
+      expect(diffs.length).toBe(3);
+      expect(diffs[0]!.listedOnly).toBe(false);
+      expect(diffs[1]!.listedOnly).toBe(true);
+      expect(diffs[1]!.files[0]!.oldPath).toBe("big.txt");
+      expect(diffs[1]!.files[0]!.notDrawn).toContain("bounded line or byte limit");
+      expect(diffs[2]!.listedOnly).toBe(true);
+      expect(diffs[2]!.files[0]!.oldPath).toBe("(too many changed paths to list)");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("pullDiff treats 503 repository_unavailable for orphan/fork PR tips as undefined without retrying, while failing on other 503s", async () => {
+    let pr3Calls = 0;
+    let pr4Calls = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith("/pulls/3/diff")) {
+          pr3Calls++;
+          return Response.json(
+            { type: "pull_request_error", schema_version: 1, code: "repository_unavailable", outcome_unknown: false },
+            { status: 503 },
+          );
+        }
+        if (p.endsWith("/pulls/4/diff")) {
+          pr4Calls++;
+          return Response.json(
+            { type: "pull_request_error", schema_version: 1, code: "internal_fault", outcome_unknown: false },
+            { status: 503 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const observed: [string, number | "reset", boolean | undefined][] = [];
+      const forge: Forge = {
+        url: `http://127.0.0.1:${server.port}/repo.git`,
+        token: "tok",
+        onRequest(path, outcome, retried) {
+          observed.push([path, outcome, retried]);
+        },
+      };
+      const absent = await pullDiff(forge, { number: 3, format: "sha1", expectedHead: "alg:2:00" });
+      expect(absent).toBeUndefined();
+      expect(pr3Calls).toBe(1);
+      expect(observed[0]).toEqual(["/api/v1/pulls/3/diff", 503, false]);
+      await expect(pullDiff(forge, { number: 4, format: "sha1", expectedHead: "alg:2:00" })).rejects.toThrow("503");
+      expect(pr4Calls).toBe(1);
+      expect(observed[1]).toEqual(["/api/v1/pulls/4/diff", 503, false]);
+    } finally {
+      server.stop(true);
     }
   });
 });

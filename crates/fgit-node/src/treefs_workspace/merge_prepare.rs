@@ -15,7 +15,15 @@ pub use queue_prefix::{PreparedQueuePrefixBundle, QueuePrefixEntry};
 pub use rebase::{PreparedRebaseBundle, RebasePreparationRefusal};
 #[path = "source_browse_api.rs"]
 mod source_browse_api;
-pub use source_browse_api::{NodeBrowseApiRefusal, SourceBrowseAnchor};
+pub use source_browse_api::{
+    BatchBlobOutcome, BatchCommitDiffEntry, CommitDiffsBatchOptions, CommitDiffsBatchReport,
+    DEFAULT_BATCH_BLOB_MAX_BYTES, DEFAULT_BATCH_BLOBS_MAX_TOTAL_BYTES,
+    DEFAULT_BATCH_COMMIT_DIFF_LINES, DEFAULT_BATCH_COMMIT_DIFF_OUTPUT_BYTES,
+    MAX_BATCH_BLOB_BYTES_CEILING, MAX_BATCH_BLOBS, MAX_BATCH_BLOBS_TOTAL_BYTES_CEILING,
+    MAX_BATCH_COMMIT_DIFF_LINES_CEILING, MAX_BATCH_COMMIT_DIFF_OUTPUT_BYTES_CEILING,
+    MAX_BATCH_COMMIT_DIFFS, NodeBrowseApiRefusal, SourceBlobsOptions, SourceBlobsReport,
+    SourceBrowseAnchor,
+};
 #[path = "source_history.rs"]
 mod source_history;
 #[path = "source_review.rs"]

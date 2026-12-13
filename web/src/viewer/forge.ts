@@ -13,18 +13,84 @@ export interface Forge {
   /** http://127.0.0.1:8092/<repository id>.git */
   url: string;
   token: string;
+  /** Optional observer for per-endpoint request and retry accounting. */
+  onRequest?: (path: string, outcome: number | "reset", retried?: boolean) => void;
+  /** Base backoff delay (ms) for transient transport resets; defaults to 250 ms. */
+  transportRetryBaseMs?: number;
 }
 
 const UA = "frankengit-forge-pages (+https://github.com/Dicklesworthstone/frankengit)";
+const MAX_READ_RETRIES = 6;
+
+const RETRYABLE_TRANSPORT_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "ConnectionRefused",
+  "ConnectionReset",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ERR_SOCKET_CLOSED",
+]);
+
+/** Returns true iff an exception from `fetch` represents a transient transport reset/disconnect. */
+export function isRetryableTransportError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth++) {
+    if (typeof cur === "object") {
+      const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+      if (typeof rec.code === "string" && RETRYABLE_TRANSPORT_CODES.has(rec.code)) return true;
+      if (
+        typeof rec.message === "string" &&
+        /econnreset|epipe|econnaborted|etimedout|socket connection was closed unexpectedly|unable to connect|connection reset|other side closed|broken pipe/i.test(
+          rec.message,
+        )
+      ) {
+        return true;
+      }
+      cur = rec.cause;
+    } else if (typeof cur === "string") {
+      return /econnreset|epipe|socket connection was closed unexpectedly|connection reset/i.test(cur);
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function transportBackoffMs(forge: Forge, attempt: number): number {
+  const base = forge.transportRetryBaseMs ?? 250;
+  return Math.min(10_000, base * 2 ** attempt);
+}
 
 async function get(forge: Forge, path: string, accept = "application/json"): Promise<Response> {
+  const endpoint = path.split("?")[0]!;
   for (let attempt = 0; ; attempt++) {
-    const r = await fetch(forge.url + path, {
-      headers: { authorization: `Bearer ${forge.token}`, accept, "user-agent": UA },
-      signal: AbortSignal.timeout(180_000),
-    });
+    let r: Response;
+    try {
+      r = await fetch(forge.url + path, {
+        headers: {
+          authorization: `Bearer ${forge.token}`,
+          accept,
+          connection: "close",
+          "user-agent": UA,
+        },
+        signal: AbortSignal.timeout(180_000),
+      });
+    } catch (err) {
+      if (isRetryableTransportError(err) && attempt < MAX_READ_RETRIES) {
+        forge.onRequest?.(endpoint, "reset", true);
+        await Bun.sleep(transportBackoffMs(forge, attempt));
+        continue;
+      }
+      throw err;
+    }
+    const willRetry = (r.status === 429 || r.status === 503) && attempt < MAX_READ_RETRIES;
+    forge.onRequest?.(endpoint, r.status, willRetry);
     // A quota refusal names its window; a read that is briefly unavailable says so too.
-    if ((r.status === 429 || r.status === 503) && attempt < 6) {
+    if (willRetry) {
       const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
       await r.arrayBuffer();
       await Bun.sleep(wait * 1000);
@@ -357,25 +423,40 @@ export function hexToStr(hex: string): string {
   return utf8Text.decode(hexToBytes(hex));
 }
 
-async function postForm(forge: Forge, path: string, fields: Record<string, string | undefined>): Promise<Response> {
-  const params = new URLSearchParams();
-  for (const [k, v] of Object.entries(fields)) {
-    if (v !== undefined) params.set(k, v);
-  }
-  const body = params.toString();
+async function postFormBody(
+  forge: Forge,
+  path: string,
+  body: string,
+  opts?: { retry503?: boolean },
+): Promise<Response> {
+  const endpoint = path.split("?")[0]!;
+  const retry503 = opts?.retry503 ?? true;
   for (let attempt = 0; ; attempt++) {
-    const r = await fetch(forge.url + path, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${forge.token}`,
-        accept: "application/json",
-        "content-type": "application/x-www-form-urlencoded",
-        "user-agent": UA,
-      },
-      body,
-      signal: AbortSignal.timeout(180_000),
-    });
-    if ((r.status === 429 || r.status === 503) && attempt < 6) {
+    let r: Response;
+    try {
+      r = await fetch(forge.url + path, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${forge.token}`,
+          accept: "application/json",
+          "content-type": "application/x-www-form-urlencoded",
+          connection: "close",
+          "user-agent": UA,
+        },
+        body,
+        signal: AbortSignal.timeout(180_000),
+      });
+    } catch (err) {
+      if (isRetryableTransportError(err) && attempt < MAX_READ_RETRIES) {
+        forge.onRequest?.(endpoint, "reset", true);
+        await Bun.sleep(transportBackoffMs(forge, attempt));
+        continue;
+      }
+      throw err;
+    }
+    const willRetry = (r.status === 429 || (r.status === 503 && retry503)) && attempt < MAX_READ_RETRIES;
+    forge.onRequest?.(endpoint, r.status, willRetry);
+    if (willRetry) {
       const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
       await r.arrayBuffer();
       await Bun.sleep(wait * 1000);
@@ -383,6 +464,28 @@ async function postForm(forge: Forge, path: string, fields: Record<string, strin
     }
     return r;
   }
+}
+
+async function postForm(
+  forge: Forge,
+  path: string,
+  fields: Record<string, string | undefined>,
+  opts?: { retry503?: boolean },
+): Promise<Response> {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined) params.set(k, v);
+  }
+  return postFormBody(forge, path, params.toString(), opts);
+}
+
+async function postFormPairsJson<T>(forge: Forge, path: string, pairs: readonly [string, string][]): Promise<T> {
+  const params = new URLSearchParams();
+  for (const [k, v] of pairs) params.append(k, v);
+  const r = await postFormBody(forge, path, params.toString());
+  const body = await r.text();
+  if (!r.ok) throw new ForgeHttpError(path, r.status, body);
+  return JSON.parse(body) as T;
 }
 
 export class ForgeHttpError extends Error {
@@ -790,6 +893,75 @@ export async function readBlob(
   return out;
 }
 
+const MAX_BATCH_BLOBS = 256;
+
+/**
+ * Reads many blobs at a pinned visible ref tip in bounded batches via `POST /api/v1/source/blobs`.
+ * Automatically slices >256 paths, continues cleanly on server byte-budget `next_index` boundaries,
+ * decodes RFC 4648 base64 payloads, and maps `too_large` entries to `null`.
+ */
+export async function readBlobs(
+  forge: Forge,
+  params: {
+    ref: string;
+    paths: readonly string[];
+    format: ObjectFormat;
+    expectedHead: string;
+    expectedCommit: string;
+    maxTotalBytes?: number;
+    maxBlobBytes?: number;
+  },
+): Promise<Map<string, Uint8Array | null>> {
+  const out = new Map<string, Uint8Array | null>();
+  if (params.paths.length === 0) return out;
+  const refHex = strToHex(params.ref);
+  for (let sliceStart = 0; sliceStart < params.paths.length; sliceStart += MAX_BATCH_BLOBS) {
+    const slice = params.paths.slice(sliceStart, sliceStart + MAX_BATCH_BLOBS);
+    let offset = 0;
+    while (offset < slice.length) {
+      const chunk = slice.slice(offset);
+      const pairs: [string, string][] = [
+        ["object_format", params.format],
+        ["ref_hex", refHex],
+        ["expected_head", params.expectedHead],
+        ["expected_commit", params.expectedCommit],
+      ];
+      if (params.maxTotalBytes !== undefined) pairs.push(["max_total_bytes", String(params.maxTotalBytes)]);
+      if (params.maxBlobBytes !== undefined) pairs.push(["max_blob_bytes", String(params.maxBlobBytes)]);
+      for (const path of chunk) pairs.push(["path_hex", strToHex(path)]);
+
+      const page = await postFormPairsJson<{
+        next_index: number | null;
+        blobs: (
+          | { path_hex: string; status: "ok"; content_base64: string }
+          | { path_hex: string; status: "too_large"; size: number }
+          | { path_hex: string; status: "not_found" | "not_a_blob" }
+        )[];
+      }>(forge, "/api/v1/source/blobs", pairs);
+
+      if (page.blobs.length === 0) {
+        throw new Error(`forge /api/v1/source/blobs made no progress at path ${chunk[0]}`);
+      }
+      for (const item of page.blobs) {
+        const path = hexToStr(item.path_hex);
+        if (item.status === "ok") {
+          out.set(path, new Uint8Array(Buffer.from(item.content_base64, "base64")));
+        } else if (item.status === "too_large") {
+          out.set(path, null);
+        } else {
+          throw new Error(`forge /api/v1/source/blobs returned ${item.status} for pinned tip path ${path}`);
+        }
+      }
+      if (page.next_index === null || page.next_index === undefined) break;
+      if (page.next_index <= 0 || page.next_index > chunk.length) {
+        throw new Error(`forge /api/v1/source/blobs returned invalid next_index ${page.next_index}`);
+      }
+      offset += page.next_index;
+    }
+  }
+  return out;
+}
+
 export interface NativeReviewHunk {
   old: { byte_start: number; byte_end: number; line_start: number; line_count: number };
   new: { byte_start: number; byte_end: number; line_start: number; line_count: number };
@@ -1028,18 +1200,133 @@ export async function commitDiff(
   throw new Error(`forge /api/v1/source/commit-diff: ${r.status} ${text.slice(0, 300)}`);
 }
 
+const MAX_BATCH_COMMIT_DIFFS = 128;
+
+/**
+ * Fetches bounded first-parent diffs for many commits in batches via `POST /api/v1/source/commit-diffs`.
+ * Automatically slices >128 commits, continues cleanly on commit-boundary `next_index` stops, and
+ * uses the server's in-batch `fallback_paths_only=true` so oversized commits require zero extra round-trips.
+ */
+export async function commitDiffs(
+  forge: Forge,
+  params: {
+    ref: string;
+    commits: readonly string[];
+    format: ObjectFormat;
+    expectedHead: string;
+    expectedRefTip: string;
+    maxFileLines?: number;
+    maxTotalLines?: number;
+    maxBatchOutputBytes?: number;
+    maxBatchDiffLines?: number;
+  },
+): Promise<{ oid: string; files: FileDiff[]; listedOnly: boolean }[]> {
+  const out: { oid: string; files: FileDiff[]; listedOnly: boolean }[] = [];
+  if (params.commits.length === 0) return out;
+  const refHex = strToHex(params.ref);
+  const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
+
+  for (let sliceStart = 0; sliceStart < params.commits.length; sliceStart += MAX_BATCH_COMMIT_DIFFS) {
+    const slice = params.commits.slice(sliceStart, sliceStart + MAX_BATCH_COMMIT_DIFFS);
+    let offset = 0;
+    while (offset < slice.length) {
+      const chunk = slice.slice(offset);
+      const pairs: [string, string][] = [
+        ["object_format", params.format],
+        ["ref_hex", refHex],
+        ["expected_head", params.expectedHead],
+        ["expected_ref_tip", params.expectedRefTip],
+        ["max_file_lines", String(params.maxFileLines ?? 2000)],
+        ["max_total_lines", String(params.maxTotalLines ?? 12000)],
+        ["fallback_paths_only", "true"],
+        ["fallback_max_changes", "20000"],
+      ];
+      if (params.maxBatchOutputBytes !== undefined) {
+        pairs.push(["max_batch_output_bytes", String(params.maxBatchOutputBytes)]);
+      }
+      if (params.maxBatchDiffLines !== undefined) {
+        pairs.push(["max_batch_diff_lines", String(params.maxBatchDiffLines)]);
+      }
+      for (const oid of chunk) pairs.push(["commit", oid]);
+
+      const page = await postFormPairsJson<{
+        next_index: number | null;
+        commits: {
+          commit: string;
+          listed_only: boolean;
+          too_many_paths: boolean;
+          entries: NativeReviewEntry[];
+        }[];
+      }>(forge, "/api/v1/source/commit-diffs", pairs);
+
+      if (page.commits.length === 0) {
+        throw new Error(`forge /api/v1/source/commit-diffs made no progress at commit ${chunk[0]}`);
+      }
+      for (const item of page.commits) {
+        if (item.too_many_paths) {
+          out.push({
+            oid: item.commit,
+            listedOnly: true,
+            files: [
+              {
+                oldPath: "(too many changed paths to list)",
+                newPath: "(too many changed paths to list)",
+                status: "modified",
+                binary: false,
+                additions: 0,
+                deletions: 0,
+                hunks: [],
+                omitted: 0,
+                notDrawn: why,
+              },
+            ],
+          });
+        } else {
+          out.push({
+            oid: item.commit,
+            listedOnly: item.listed_only,
+            files: reviewEntriesToFileDiffs(item.entries, item.listed_only ? why : undefined),
+          });
+        }
+      }
+      if (page.next_index === null || page.next_index === undefined) break;
+      if (page.next_index <= 0 || page.next_index > chunk.length) {
+        throw new Error(`forge /api/v1/source/commit-diffs returned invalid next_index ${page.next_index}`);
+      }
+      offset += page.next_index;
+    }
+  }
+  return out;
+}
+
 /** Fetches a pull request's bounded merge-base diff from `POST /api/v1/pulls/{n}/diff`. */
 export async function pullDiff(
   forge: Forge,
   params: { number: number; format: ObjectFormat; expectedHead?: string },
 ): Promise<FileDiff[] | undefined> {
-  const r = await postForm(forge, `/api/v1/pulls/${params.number}/diff`, {
-    object_format: params.format,
-    mode: "merge-base",
-    expected_head: params.expectedHead,
-  });
+  const r = await postForm(
+    forge,
+    `/api/v1/pulls/${params.number}/diff`,
+    {
+      object_format: params.format,
+      mode: "merge-base",
+      expected_head: params.expectedHead,
+    },
+    { retry503: false },
+  );
   const text = await r.text();
   if (r.status === 404 || r.status === 409) return undefined;
+  if (r.status === 503) {
+    // Imported external-fork PRs may reference commits outside the repository's object closure,
+    // which fg reports as 503 pull_request_error code=repository_unavailable; render PR metadata
+    // without a diff (matching legacy-mirror.ts).
+    try {
+      const parsed = JSON.parse(text) as { code?: unknown };
+      if (parsed.code === "repository_unavailable") return undefined;
+    } catch {
+      // Fall through to error.
+    }
+  }
   if (r.status === 413) {
     return [
       {

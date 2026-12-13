@@ -1,16 +1,22 @@
 //! Scalable read-only Forge Source HTTP endpoints (`frankengit-sbmj`):
 //! - `POST {repo}/api/v1/source/commit-diff`: bounded first-parent commit diff
 //!   with explicit per-file and total line ceilings plus `paths_only=true` mode;
+//! - `POST {repo}/api/v1/source/commit-diffs`: bounded batch first-parent commit
+//!   diffs (up to 256 commits per request, shared authority + tree cache,
+//!   in-batch `paths_only` fallback on oversized commits, commit-boundary pagination);
 //! - `POST {repo}/api/v1/source/whole-tree`: bounded, cursor-paginated recursive
 //!   whole-tree listing with blob sizes;
+//! - `POST {repo}/api/v1/source/blobs`: bounded batch blob reader at a visible
+//!   ref's tip (up to 256 paths per request, shared authority + tree cache,
+//!   base64 payloads, blob-boundary byte-budget pagination);
 //! - `POST {repo}/api/v1/source/last-changes`: bounded, window-paginated
 //!   last-change-per-path calculation;
 //! - `POST {repo}/api/v1/source/commit-range`: O(page) first-parent commit-range
 //!   listing with authenticated continuations and optional exclusive stop commit.
 //!
-//! Every route is read-only (`is_mutation = false`, `requires_history_read = true`),
-//! rejects transaction keys, binds one visible ref and authority head, and never
-//! discloses hidden-ref or arbitrary repository objects.
+//! Every route is read-only (`is_mutation = false`), rejects transaction keys,
+//! binds one visible ref and authority head, and never discloses hidden-ref or
+//! arbitrary repository objects.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -51,7 +57,15 @@ use super::super::issues::{
 };
 use super::super::ref_field::required_reference;
 use crate::smart_http::drive_request_while;
-use crate::treefs_workspace::{NodeBrowseApiRefusal, SourceBrowseAnchor};
+use crate::treefs_workspace::{
+    BatchBlobOutcome, BatchCommitDiffEntry, CommitDiffsBatchOptions, CommitDiffsBatchReport,
+    DEFAULT_BATCH_BLOB_MAX_BYTES, DEFAULT_BATCH_BLOBS_MAX_TOTAL_BYTES,
+    DEFAULT_BATCH_COMMIT_DIFF_LINES, DEFAULT_BATCH_COMMIT_DIFF_OUTPUT_BYTES,
+    MAX_BATCH_BLOB_BYTES_CEILING, MAX_BATCH_BLOBS, MAX_BATCH_BLOBS_TOTAL_BYTES_CEILING,
+    MAX_BATCH_COMMIT_DIFF_LINES_CEILING, MAX_BATCH_COMMIT_DIFF_OUTPUT_BYTES_CEILING,
+    MAX_BATCH_COMMIT_DIFFS, NodeBrowseApiRefusal, SourceBlobsOptions, SourceBlobsReport,
+    SourceBrowseAnchor,
+};
 use crate::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession, OneNode,
 };
@@ -61,7 +75,9 @@ const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Action {
     CommitDiff,
+    CommitDiffs,
     WholeTree,
+    Blobs,
     LastChanges,
     CommitRange,
 }
@@ -73,6 +89,10 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
+    pub(super) const fn requires_history_read(&self) -> bool {
+        !matches!(self.action, Action::Blobs)
+    }
+
     pub(super) fn parse(head: &Envelope<'a>) -> Result<Option<Self>, ApiError> {
         let (path, query) = head
             .target
@@ -83,7 +103,9 @@ impl<'a> Request<'a> {
         };
         let action = match action {
             "commit-diff" => Action::CommitDiff,
+            "commit-diffs" => Action::CommitDiffs,
             "whole-tree" => Action::WholeTree,
+            "blobs" => Action::Blobs,
             "last-changes" => Action::LastChanges,
             "commit-range" => Action::CommitRange,
             _ => return Ok(None),
@@ -172,6 +194,24 @@ pub(super) fn execute(
             })?;
             render_commit_diff(node, &report, maximum, &mut live)?
         }
+        Action::CommitDiffs => {
+            let cmd = parse_commit_diffs_batch(&raw, node.object_format)?;
+            let report = drive_request_while(
+                node,
+                &context,
+                node.read_commit_diffs_batch_in(&context, &cmd.anchor, &visibility, &cmd.options),
+                &mut live,
+            )
+            .map_err(|error| {
+                commit_diff_error(
+                    error.is_snapshot_moved(),
+                    error.is_version_moved(),
+                    error.is_unavailable(),
+                    error.review_error(),
+                )
+            })?;
+            render_commit_diffs_batch(node, &report, maximum, &mut live)?
+        }
         Action::WholeTree => {
             let cmd = parse_whole_tree(&raw, node.object_format)?;
             let report = drive_request_while(
@@ -188,6 +228,17 @@ pub(super) fn execute(
             )
             .map_err(whole_tree_error)?;
             render_whole_tree(node, &report, maximum, &mut live)?
+        }
+        Action::Blobs => {
+            let cmd = parse_blobs(&raw, node.object_format)?;
+            let report = drive_request_while(
+                node,
+                &context,
+                node.read_source_blobs_in(&context, &cmd.anchor, &visibility, &cmd.options),
+                &mut live,
+            )
+            .map_err(whole_tree_error)?;
+            render_source_blobs(node, &report, maximum, &mut live)?
         }
         Action::LastChanges => {
             let cmd = parse_last_changes(&raw, node.object_format)?;
@@ -257,10 +308,20 @@ struct CommitDiffCommand {
     options: CommitDiffOptions,
 }
 
+struct CommitDiffsBatchCommand {
+    anchor: SourceBrowseAnchor,
+    options: CommitDiffsBatchOptions,
+}
+
 struct WholeTreeCommand {
     anchor: SourceBrowseAnchor,
     at_commit: Option<GitOid>,
     options: WholeTreeOptions,
+}
+
+struct BlobsCommand {
+    anchor: SourceBrowseAnchor,
+    options: SourceBlobsOptions,
 }
 
 struct LastChangesCommand {
@@ -513,6 +574,210 @@ fn parse_whole_tree(bytes: &[u8], format: GitHashAlgorithm) -> Result<WholeTreeC
         at_commit,
         options,
     })
+}
+
+fn parse_blobs(bytes: &[u8], format: GitHashAlgorithm) -> Result<BlobsCommand, ApiError> {
+    let mut fields = BTreeMap::new();
+    let mut paths = Vec::new();
+    for (name, value) in parse_form(bytes, MAX_BATCH_BLOBS + 16)? {
+        if name == "path_hex" {
+            if paths.len() == MAX_BATCH_BLOBS {
+                return Err(ApiError::too_large());
+            }
+            paths.push(unhex(&value, 4096)?);
+            continue;
+        }
+        if !matches!(
+            name.as_str(),
+            "ref"
+                | "ref_hex"
+                | "object_format"
+                | "expected_head"
+                | "expected_ref_tip"
+                | "expected_commit"
+                | "max_total_bytes"
+                | "max_blob_bytes"
+        ) {
+            return Err(ApiError::bad("unknown_or_inapplicable_field"));
+        }
+        if fields.insert(name, value).is_some() {
+            return Err(ApiError::bad("duplicate_field"));
+        }
+    }
+    let anchor = parse_anchor(&mut fields, format)?;
+    let options = SourceBlobsOptions {
+        paths,
+        max_total_bytes: parse_usize(
+            &mut fields,
+            "max_total_bytes",
+            DEFAULT_BATCH_BLOBS_MAX_TOTAL_BYTES,
+            MAX_BATCH_BLOBS_TOTAL_BYTES_CEILING,
+        )?,
+        max_blob_bytes: parse_usize(
+            &mut fields,
+            "max_blob_bytes",
+            DEFAULT_BATCH_BLOB_MAX_BYTES,
+            MAX_BATCH_BLOB_BYTES_CEILING,
+        )?,
+    };
+    if !fields.is_empty() {
+        return Err(ApiError::bad("unknown_or_inapplicable_field"));
+    }
+    options
+        .validate()
+        .map_err(|_| ApiError::bad("invalid_blobs_options"))?;
+    Ok(BlobsCommand { anchor, options })
+}
+
+fn parse_commit_diffs_batch(
+    bytes: &[u8],
+    format: GitHashAlgorithm,
+) -> Result<CommitDiffsBatchCommand, ApiError> {
+    let mut fields = BTreeMap::new();
+    let mut commits = Vec::new();
+    for (name, value) in parse_form(bytes, MAX_BATCH_COMMIT_DIFFS + 32)? {
+        if name == "commit" {
+            if commits.len() == MAX_BATCH_COMMIT_DIFFS {
+                return Err(ApiError::too_large());
+            }
+            commits.push(parse_oid(&value, format)?);
+            continue;
+        }
+        if !matches!(
+            name.as_str(),
+            "ref"
+                | "ref_hex"
+                | "object_format"
+                | "expected_head"
+                | "expected_ref_tip"
+                | "expected_commit"
+                | "paths_only"
+                | "context_lines"
+                | "max_file_lines"
+                | "max_total_lines"
+                | "max_tree_entries"
+                | "max_changes"
+                | "max_text_files"
+                | "max_blob_bytes"
+                | "max_output_bytes"
+                | "max_hunks"
+                | "max_diff_work"
+                | "fallback_paths_only"
+                | "fallback_max_changes"
+                | "max_batch_output_bytes"
+                | "max_batch_diff_lines"
+        ) {
+            return Err(ApiError::bad("unknown_or_inapplicable_field"));
+        }
+        if fields.insert(name, value).is_some() {
+            return Err(ApiError::bad("duplicate_field"));
+        }
+    }
+    let anchor = parse_anchor(&mut fields, format)?;
+    let paths_only = parse_bool(&mut fields, "paths_only", false)?;
+    let fallback_paths_only = parse_bool(&mut fields, "fallback_paths_only", true)?;
+    let fallback_max_changes = parse_usize(
+        &mut fields,
+        "fallback_max_changes",
+        MAX_COMMIT_DIFF_CHANGES_CEILING,
+        MAX_COMMIT_DIFF_CHANGES_CEILING,
+    )?;
+    let max_batch_output_bytes = parse_usize(
+        &mut fields,
+        "max_batch_output_bytes",
+        DEFAULT_BATCH_COMMIT_DIFF_OUTPUT_BYTES,
+        MAX_BATCH_COMMIT_DIFF_OUTPUT_BYTES_CEILING,
+    )?;
+    let max_batch_diff_lines = parse_usize(
+        &mut fields,
+        "max_batch_diff_lines",
+        DEFAULT_BATCH_COMMIT_DIFF_LINES,
+        MAX_BATCH_COMMIT_DIFF_LINES_CEILING,
+    )?;
+    let defaults = ReviewLimits::default();
+    let limits = CommitDiffLimits {
+        review: ReviewLimits {
+            max_tree_entries: parse_usize(
+                &mut fields,
+                "max_tree_entries",
+                DEFAULT_COMMIT_DIFF_MAX_TREE_ENTRIES,
+                MAX_COMMIT_DIFF_TREE_ENTRIES_CEILING,
+            )?,
+            max_changes: parse_usize(
+                &mut fields,
+                "max_changes",
+                DEFAULT_COMMIT_DIFF_MAX_CHANGES,
+                MAX_COMMIT_DIFF_CHANGES_CEILING,
+            )?,
+            max_text_files: parse_usize(
+                &mut fields,
+                "max_text_files",
+                DEFAULT_COMMIT_DIFF_MAX_TEXT_FILES,
+                MAX_COMMIT_DIFF_TEXT_FILES_CEILING,
+            )?,
+            max_blob_bytes: parse_usize(
+                &mut fields,
+                "max_blob_bytes",
+                defaults.max_blob_bytes,
+                defaults.max_blob_bytes,
+            )?,
+            max_output_bytes: parse_usize(
+                &mut fields,
+                "max_output_bytes",
+                defaults.max_output_bytes,
+                defaults.max_output_bytes,
+            )?,
+            max_hunks: parse_usize(
+                &mut fields,
+                "max_hunks",
+                defaults.max_hunks,
+                defaults.max_hunks,
+            )?,
+            max_diff_work: parse_usize(
+                &mut fields,
+                "max_diff_work",
+                defaults.max_diff_work,
+                defaults.max_diff_work,
+            )?,
+        },
+        max_file_lines: parse_usize(
+            &mut fields,
+            "max_file_lines",
+            DEFAULT_MAX_FILE_LINES,
+            MAX_FILE_LINES_CEILING,
+        )?,
+        max_total_lines: parse_usize(
+            &mut fields,
+            "max_total_lines",
+            DEFAULT_MAX_TOTAL_LINES,
+            MAX_TOTAL_LINES_CEILING,
+        )?,
+    };
+    let context_lines = match fields.remove("context_lines") {
+        Some(v) => usize::try_from(parse_decimal(&v)?)
+            .map_err(|_| ApiError::bad("invalid_diff_options"))?,
+        None => 3,
+    };
+    if !fields.is_empty() {
+        return Err(ApiError::bad("unknown_or_inapplicable_field"));
+    }
+    let options = CommitDiffsBatchOptions {
+        commits,
+        per_commit: CommitDiffOptions {
+            paths: Vec::new(),
+            context_lines,
+            paths_only,
+            limits,
+        },
+        fallback_paths_only,
+        fallback_max_changes,
+        max_batch_output_bytes,
+        max_batch_diff_lines,
+    };
+    options
+        .validate(format)
+        .map_err(|_| ApiError::bad("invalid_diff_options"))?;
+    Ok(CommitDiffsBatchCommand { anchor, options })
 }
 
 fn parse_last_changes(
@@ -911,6 +1176,61 @@ impl Output {
         self.body.push('"');
         Ok(())
     }
+
+    fn base64(&mut self, bytes: &[u8], live: &mut impl FnMut() -> bool) -> Result<(), ApiError> {
+        checkpoint(live)?;
+        let encoded_len = bytes
+            .len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(2))
+            .ok_or_else(ApiError::too_large)?;
+        self.reserve(encoded_len)?;
+        self.body.push('"');
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for chunk in bytes.chunks(3072) {
+            checkpoint(live)?;
+            let mut idx = 0;
+            while idx + 3 <= chunk.len() {
+                let n = (u32::from(chunk[idx]) << 16)
+                    | (u32::from(chunk[idx + 1]) << 8)
+                    | u32::from(chunk[idx + 2]);
+                self.body
+                    .push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+                self.body
+                    .push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+                self.body
+                    .push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+                self.body.push(char::from(TABLE[(n & 0x3f) as usize]));
+                idx += 3;
+            }
+            match chunk.len() - idx {
+                1 => {
+                    let n = u32::from(chunk[idx]) << 16;
+                    self.body
+                        .push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+                    self.body
+                        .push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+                    self.body.push('=');
+                    self.body.push('=');
+                }
+                2 => {
+                    let n = (u32::from(chunk[idx]) << 16) | (u32::from(chunk[idx + 1]) << 8);
+                    self.body
+                        .push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+                    self.body
+                        .push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+                    self.body
+                        .push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+                    self.body.push('=');
+                }
+                _ => {}
+            }
+        }
+        self.body.push('"');
+        Ok(())
+    }
 }
 
 fn checkpoint(live: &mut impl FnMut() -> bool) -> Result<(), ApiError> {
@@ -1246,6 +1566,154 @@ fn render_commit_range(
         opt_oid(page.next_commit),
         next_cursor.map_or_else(|| "null".to_owned(), quote),
     ))?;
+    checkpoint(live)?;
+    Ok(out.body)
+}
+
+fn render_source_blobs(
+    node: &OneNode,
+    report: &SourceBlobsReport,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    checkpoint(live)?;
+    let mut out = Output::new(maximum);
+    append_common_header(
+        &mut out,
+        "source_blobs",
+        node,
+        report.source_head,
+        &report.reference,
+        report.source_ref_tip,
+    )?;
+    let next_index = report
+        .next_index
+        .map_or_else(|| "null".to_owned(), |v| v.to_string());
+    out.append(&format!(
+        ",\"commit\":{},\"total_bytes\":{},\"next_index\":{},\"blobs\":[",
+        quote(&report.commit.to_string()),
+        report.total_bytes,
+        next_index,
+    ))?;
+    for (index, item) in report.blobs.iter().enumerate() {
+        checkpoint(live)?;
+        if index != 0 {
+            out.append(",")?;
+        }
+        out.append("{\"path_hex\":")?;
+        out.hex(&item.path, live)?;
+        match &item.outcome {
+            BatchBlobOutcome::Ok {
+                object_id,
+                mode,
+                size,
+                bytes,
+            } => {
+                out.append(&format!(
+                    ",\"status\":\"ok\",\"object_id\":{},\"mode\":{},\"size\":{},\"content_base64\":",
+                    quote(&object_id.to_string()),
+                    quote(&format!("{mode:06o}")),
+                    size,
+                ))?;
+                out.base64(bytes, live)?;
+                out.append("}")?;
+            }
+            BatchBlobOutcome::NotFound => {
+                out.append(",\"status\":\"not_found\"}")?;
+            }
+            BatchBlobOutcome::NotABlob { object_id, mode } => {
+                out.append(&format!(
+                    ",\"status\":\"not_a_blob\",\"object_id\":{},\"mode\":{}}}",
+                    quote(&object_id.to_string()),
+                    quote(&format!("{mode:06o}")),
+                ))?;
+            }
+            BatchBlobOutcome::TooLarge {
+                object_id,
+                mode,
+                size,
+            } => {
+                out.append(&format!(
+                    ",\"status\":\"too_large\",\"object_id\":{},\"mode\":{},\"size\":{}}}",
+                    quote(&object_id.to_string()),
+                    quote(&format!("{mode:06o}")),
+                    size,
+                ))?;
+            }
+        }
+    }
+    out.append("]}")?;
+    checkpoint(live)?;
+    Ok(out.body)
+}
+
+fn render_commit_diffs_batch(
+    node: &OneNode,
+    report: &CommitDiffsBatchReport,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    checkpoint(live)?;
+    let mut out = Output::new(maximum);
+    append_common_header(
+        &mut out,
+        "source_commit_diffs",
+        node,
+        report.source_head,
+        &report.reference,
+        report.source_ref_tip,
+    )?;
+    let next_index = report
+        .next_index
+        .map_or_else(|| "null".to_owned(), |v| v.to_string());
+    out.append(&format!(",\"next_index\":{next_index},\"commits\":["))?;
+    for (index, item) in report.commits.iter().enumerate() {
+        checkpoint(live)?;
+        if index != 0 {
+            out.append(",")?;
+        }
+        match item {
+            BatchCommitDiffEntry::Full(cmp) | BatchCommitDiffEntry::ListedOnly(cmp) => {
+                let listed_only = matches!(item, BatchCommitDiffEntry::ListedOnly(_));
+                out.append(&format!(
+                    concat!(
+                        "{{\"commit\":{},\"first_parent\":{},\"before_tree\":{},\"after_tree\":{},",
+                        "\"paths_only\":{},\"listed_only\":{},\"too_many_paths\":false,",
+                        "\"total_diff_lines\":{},\"entries\":["
+                    ),
+                    quote(&cmp.commit.to_string()),
+                    opt_oid(cmp.first_parent),
+                    opt_oid(cmp.before_tree),
+                    quote(&cmp.after_tree.to_string()),
+                    cmp.paths_only,
+                    listed_only,
+                    cmp.total_diff_lines,
+                ))?;
+                for (entry_idx, entry) in cmp.entries.iter().enumerate() {
+                    if entry_idx != 0 {
+                        out.append(",")?;
+                    }
+                    render_reviewed_entry(&mut out, entry, live)?;
+                }
+                out.append("]}")?;
+            }
+            BatchCommitDiffEntry::TooManyPaths {
+                commit,
+                first_parent,
+            } => {
+                out.append(&format!(
+                    concat!(
+                        "{{\"commit\":{},\"first_parent\":{},\"before_tree\":null,\"after_tree\":null,",
+                        "\"paths_only\":true,\"listed_only\":true,\"too_many_paths\":true,",
+                        "\"total_diff_lines\":0,\"entries\":[]}}"
+                    ),
+                    quote(&commit.to_string()),
+                    opt_oid(*first_parent),
+                ))?;
+            }
+        }
+    }
+    out.append("]}")?;
     checkpoint(live)?;
     Ok(out.body)
 }

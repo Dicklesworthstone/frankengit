@@ -6086,6 +6086,20 @@ impl Default for PushQuota {
 }
 
 impl PushQuota {
+    /// Conservative read-side operator default: 1,200 read requests per
+    /// principal per minute (20 req/s), separate from the 120/min push quota
+    /// so bulk authenticated browsing remains bounded without tripping push
+    /// containment (`frankengit-sbmj`).
+    pub(crate) fn source_read_default() -> Self {
+        Self {
+            limit: fgit_resource::quota::abuse::RateLimit {
+                max_events: 1_200,
+                window: Duration::from_secs(60),
+            },
+            windows: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     fn evaluate(&self, principal: &PrincipalId) -> Result<(), NodeReceiveTransportRefusal> {
         let now = std::time::Instant::now();
         let mut windows = self.windows.lock().expect("push quota mutex");

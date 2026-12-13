@@ -613,8 +613,8 @@ fn hidden_ref_and_unreachable_commits_are_never_disclosed_by_source_browse_apis(
         }
 
         let reopened = reopen(&config);
-        // 8 HTTP sessions: all 4 endpoints against hidden refs/heads/main vs missing refs/heads/absent.
-        let server = Server::start(reopened, &credentials_path, 8, true, false);
+        // 12 HTTP sessions: all 6 endpoints against hidden refs/heads/main vs missing refs/heads/absent.
+        let server = Server::start(reopened, &credentials_path, 12, true, false);
         let hidden_form = format!(
             "object_format={}&ref_hex={}",
             format.as_str(),
@@ -627,7 +627,9 @@ fn hidden_ref_and_unreachable_commits_are_never_disclosed_by_source_browse_apis(
         );
         for (action, extra) in [
             ("commit-diff", format!("&at_commit={main}")),
+            ("commit-diffs", format!("&commit={main}")),
             ("whole-tree", format!("&at_commit={main}")),
+            ("blobs", format!("&path_hex={}", hex(b"README.md"))),
             ("last-changes", format!("&start_commit={main}")),
             ("commit-range", format!("&start_commit={main}")),
         ] {
@@ -652,6 +654,250 @@ fn hidden_ref_and_unreachable_commits_are_never_disclosed_by_source_browse_apis(
                 "hidden ref response must be byte-indistinguishable from missing ref on {action}"
             );
         }
-        assert_eq!(server.finish().accepted_sessions(), 8);
+        assert_eq!(server.finish().accepted_sessions(), 12);
+    }
+}
+
+fn decode_base64(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("invalid base64 byte {b}"),
+        }
+    };
+    let bytes = input.as_bytes();
+    assert_eq!(bytes.len() % 4, 0, "base64 length must be multiple of 4");
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]);
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]);
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn batch_blobs_and_commit_diffs_paginate_and_enforce_bounds_in_sha1_and_sha256() {
+    use fgit_crypto::{GitObjectKind, git_object_id};
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let (node, main) = fixture(&root, format);
+        let credentials_path = root.0.join("credentials");
+        credentials(&node, &credentials_path);
+
+        // 13 HTTP sessions across blobs + commit-diffs positive, pagination, and negative checks.
+        let server = Server::start(node, &credentials_path, 13, true, false);
+        let base_form = common(format);
+
+        // 1. Discover head + parent commit via commit-range.
+        let range = post(&server.client, "commit-range", 'a', &base_form, false);
+        status(&range, 200);
+        let head = token(&range);
+        let commits = collect_all_field_values(&range.body, "object_id");
+        assert_eq!(commits.len(), 2);
+        let tip = &commits[0];
+        let parent = &commits[1];
+        assert_eq!(tip, &main.to_string());
+
+        // 2. Batch blobs: fetch valid blobs (nested, empty, executable) + missing + directory +
+        //    gitlink + symlink-traversal in ONE call, verifying exact decoded bytes!
+        let nested_hex = hex(b"dir/nested.txt");
+        let empty_hex = hex(b"empty");
+        let run_hex = hex(b"run");
+        let dir_hex = hex(b"dir");
+        let gitlink_hex = hex(b"module");
+        let symlink_escape_hex = hex(b"link/nested.txt");
+        let missing_hex = hex(b"does/not/exist.txt");
+        let blobs_form = format!(
+            "{base_form}&expected_head={head}&expected_commit={tip}\
+             &path_hex={missing_hex}&path_hex={dir_hex}&path_hex={gitlink_hex}\
+             &path_hex={symlink_escape_hex}&path_hex={nested_hex}&path_hex={empty_hex}&path_hex={run_hex}"
+        );
+        let batch_blobs = post(&server.client, "blobs", 'a', &blobs_form, false);
+        status(&batch_blobs, 200);
+        assert_eq!(text(&batch_blobs.body, "type"), "source_blobs");
+        assert!(batch_blobs.body.contains("\"next_index\":null"));
+        assert!(batch_blobs.body.contains("\"status\":\"not_found\""));
+        assert_eq!(
+            batch_blobs
+                .body
+                .matches("\"status\":\"not_a_blob\"")
+                .count(),
+            3,
+            "dir, gitlink, and symlink traversal must all report not_a_blob"
+        );
+        let b64_payloads = collect_all_field_values(&batch_blobs.body, "content_base64");
+        assert_eq!(b64_payloads.len(), 3);
+        assert_eq!(decode_base64(&b64_payloads[0]), b"needle in nested\n");
+        assert_eq!(decode_base64(&b64_payloads[1]), b"");
+        assert_eq!(decode_base64(&b64_payloads[2]), b"#!/bin/sh\nneedle\n");
+
+        // 3. Batch blobs byte-budget pagination: max_total_bytes=1 stops cleanly after blob 0!
+        let two_blobs = format!(
+            "{base_form}&expected_head={head}&expected_commit={tip}&max_total_bytes=1&path_hex={nested_hex}&path_hex={run_hex}"
+        );
+        let page1 = post(&server.client, "blobs", 'a', &two_blobs, false);
+        status(&page1, 200);
+        assert!(page1.body.contains("\"next_index\":1"));
+        assert_eq!(
+            collect_all_field_values(&page1.body, "content_base64").len(),
+            1
+        );
+
+        // Resume at index 1 delivers the second blob with next_index: null.
+        let page2 = post(
+            &server.client,
+            "blobs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_commit={tip}&max_total_bytes=1&path_hex={run_hex}"
+            ),
+            false,
+        );
+        status(&page2, 200);
+        assert!(page2.body.contains("\"next_index\":null"));
+        let page2_b64 = collect_all_field_values(&page2.body, "content_base64");
+        assert_eq!(page2_b64.len(), 1);
+        assert_eq!(decode_base64(&page2_b64[0]), b"#!/bin/sh\nneedle\n");
+
+        // 4. Batch blobs per-blob max_blob_bytes marks oversized item status="too_large".
+        let too_big = post(
+            &server.client,
+            "blobs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_commit={tip}&max_blob_bytes=1&path_hex={nested_hex}"
+            ),
+            false,
+        );
+        status(&too_big, 200);
+        assert!(too_big.body.contains("\"status\":\"too_large\""));
+
+        // 5. Batch blobs refuses path traversal (`..`) with 400.
+        let bad_path = post(
+            &server.client,
+            "blobs",
+            'a',
+            &format!("{base_form}&path_hex={}", hex(b"../escape")),
+            false,
+        );
+        status(&bad_path, 400);
+
+        // 6. Batch commit-diffs: diff BOTH commits in ONE request!
+        let batch_diffs = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&commit={tip}&commit={parent}"
+            ),
+            false,
+        );
+        status(&batch_diffs, 200);
+        assert_eq!(text(&batch_diffs.body, "type"), "source_commit_diffs");
+        assert!(batch_diffs.body.contains("\"next_index\":null"));
+        assert!(batch_diffs.body.contains("\"listed_only\":false"));
+        let diff_commits = collect_all_field_values(&batch_diffs.body, "commit");
+        assert_eq!(diff_commits, vec![tip.clone(), parent.clone()]);
+
+        // 7. Batch commit-diffs with tight max_file_lines=1 falls back in-batch to listed_only=true!
+        let fallback_diffs = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_file_lines=1&fallback_paths_only=true&commit={tip}&commit={parent}"
+            ),
+            false,
+        );
+        status(&fallback_diffs, 200);
+        assert!(fallback_diffs.body.contains("\"listed_only\":true"));
+        assert!(fallback_diffs.body.contains("\"paths_only\":true"));
+
+        // 8. Batch commit-diffs with fallback_paths_only=false refuses 413 on line overflow.
+        let strict_diffs = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_file_lines=1&fallback_paths_only=false&commit={tip}&commit={parent}"
+            ),
+            false,
+        );
+        status(&strict_diffs, 413);
+
+        // 9. Batch commit-diffs output-byte pagination stops cleanly at commit boundary (next_index=1)!
+        let diff_page1 = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_batch_output_bytes=1&commit={tip}&commit={parent}"
+            ),
+            false,
+        );
+        status(&diff_page1, 200);
+        assert!(diff_page1.body.contains("\"next_index\":1"));
+        assert_eq!(
+            collect_all_field_values(&diff_page1.body, "commit"),
+            vec![tip.clone()]
+        );
+
+        // Resume at commit 1 completes cleanly with next_index: null.
+        let diff_page2 = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_batch_output_bytes=1&commit={parent}"
+            ),
+            false,
+        );
+        status(&diff_page2, 200);
+        assert!(diff_page2.body.contains("\"next_index\":null"));
+        assert_eq!(
+            collect_all_field_values(&diff_page2.body, "commit"),
+            vec![parent.clone()]
+        );
+
+        // 10. Batch commit-diffs refuses unreachable/unknown commit with 404.
+        let bogus_oid = git_object_id(format, GitObjectKind::Commit, b"unreachable-commit");
+        let unreachable = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!("{base_form}&commit={bogus_oid}"),
+            false,
+        );
+        status(&unreachable, 404);
+
+        // 11. Batch commit-diffs header-first max_blob_bytes=1 falls back to listed_only=true
+        //     without decompressing oversized blobs.
+        let blob_limit_diffs = post(
+            &server.client,
+            "commit-diffs",
+            'a',
+            &format!(
+                "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_blob_bytes=1&fallback_paths_only=true&commit={tip}"
+            ),
+            false,
+        );
+        status(&blob_limit_diffs, 200);
+        assert!(blob_limit_diffs.body.contains("\"listed_only\":true"));
+
+        assert_eq!(server.finish().accepted_sessions(), 13);
     }
 }

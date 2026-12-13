@@ -11,7 +11,7 @@
  *     "namespaceId": "<KV namespace>", "cloneUrl"?, "liveUi"? }
  *
  * No bare Git mirror or stock `git` subprocess is needed or invoked against any forge with the
- * native Forge Source API (`POST /api/v1/source/{whole-tree,last-changes,commit-range,commit-diff}`).
+ * native Forge Source API (`POST /api/v1/source/{whole-tree,blobs,last-changes,commit-range,commit-diff,commit-diffs}`).
  * If a legacy live forge returns HTTP 404 on `/api/v1/source/whole-tree` AND the config explicitly
  * provides `mirror` AND `--no-mirror-fallback` is not passed, emits a loud non-silent warning and
  * delegates to `./legacy-mirror.ts` until that forge is redeployed (frankengit-br5r). Commit pages
@@ -24,7 +24,7 @@ import { resolve } from "node:path";
 import {
   advertisedRefs,
   type Commit,
-  commitDiff,
+  commitDiffs,
   commitRange,
   detectObjectFormat,
   type Forge,
@@ -33,7 +33,7 @@ import {
   issues as forgeIssues,
   pullDiff,
   pulls as forgePulls,
-  readBlob,
+  readBlobs,
   type Ref,
   resolveForgeRefs,
   type TreeEntry,
@@ -115,7 +115,21 @@ const noMirrorFallback = args.includes("--no-mirror-fallback");
 const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
 
-const forge: Forge = { url: cfg.forge, token: readFileSync(cfg.tokenFile, "utf8").trim() };
+const requestCounts = new Map<string, number>();
+let totalRequests = 0;
+let quotaRetries = 0;
+let transportResets = 0;
+const forge: Forge = {
+  url: cfg.forge,
+  token: readFileSync(cfg.tokenFile, "utf8").trim(),
+  onRequest(path, outcome, retried) {
+    totalRequests++;
+    const bucket = path.replace(/^\/api\/v1\/(issues|pulls)\/\d+(\/comments|\/diff)?$/, "/api/v1/$1/:n$2");
+    requestCounts.set(bucket, (requestCounts.get(bucket) ?? 0) + 1);
+    if (outcome === "reset") transportResets++;
+    else if (retried) quotaRetries++;
+  },
+};
 const store = new Store(
   cfg.state,
   local ? { kind: "dir", dir: resolve(local) } : { kind: "kv", namespaceId: cfg.namespaceId, cwd: resolve(import.meta.dir, "../..") },
@@ -317,17 +331,8 @@ try {
 
   /* ---------------------------------------------------------------- files */
 
-  const readBytes = (e: TreeEntry) =>
-    legacyBundle
-      ? legacyBundle.readBlob(e)
-      : readBlob(forge, {
-          ref: tipRef.name,
-          path: e.path,
-          format,
-          expectedHead: snapshotHead!,
-          expectedCommit: tipRef.commit,
-        });
-  const readText = async (e: TreeEntry) => new TextDecoder("utf-8", { fatal: false }).decode(await readBytes(e));
+  const decodeText = (bytes: Uint8Array) => new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  const prefetchedBlobs = new Map<string, Uint8Array | null>();
 
   const readmeFor = (dir: string) => {
     const kids = (children.get(dir) ?? []).filter(
@@ -341,21 +346,57 @@ try {
   };
 
   {
-    const readme = readmeFor("");
-    await putPage("", home(repo, { readme: readme && { entry: readme, text: await readText(readme) }, issues: issueCounts, pulls: pullCounts, generatedAt, forgeTip: tipRef.commit }));
-    let n = 0;
+    const rootReadme = readmeFor("");
+    const dirReadmes: { dir: TreeEntry; readme: TreeEntry | undefined }[] = [];
+    const uniqueReadmeEntries = new Map<string, TreeEntry>();
+    if (rootReadme) uniqueReadmeEntries.set(rootReadme.path, rootReadme);
     for (const e of entries) {
       if (e.type !== "tree") continue;
       const r = readmeFor(e.path);
-      await putPage(`tree/${e.path}`, treePage(repo, e.path, r && { entry: r, text: await readText(r) }));
-      n++;
+      dirReadmes.push({ dir: e, readme: r });
+      if (r) uniqueReadmeEntries.set(r.path, r);
     }
-    step(`home and ${n} directories`);
+
+    if (legacyBundle) {
+      for (const r of uniqueReadmeEntries.values()) {
+        prefetchedBlobs.set(r.path, await legacyBundle.readBlob(r));
+      }
+    } else if (uniqueReadmeEntries.size > 0) {
+      const fetched = await readBlobs(forge, {
+        ref: tipRef.name,
+        paths: [...uniqueReadmeEntries.keys()],
+        format,
+        expectedHead: snapshotHead!,
+        expectedCommit: tipRef.commit,
+        maxTotalBytes: 6 * 1024 * 1024,
+        maxBlobBytes: RAW_MAX,
+      });
+      for (const [p, bytes] of fetched) prefetchedBlobs.set(p, bytes);
+    }
+
+    const readmePayload = (r: TreeEntry | undefined) => {
+      if (!r) return undefined;
+      const bytes = prefetchedBlobs.get(r.path);
+      return bytes ? { entry: r, text: decodeText(bytes) } : undefined;
+    };
+
+    await putPage("", home(repo, { readme: readmePayload(rootReadme), issues: issueCounts, pulls: pullCounts, generatedAt, forgeTip: tipRef.commit }));
+    for (const { dir, readme } of dirReadmes) {
+      await putPage(`tree/${dir.path}`, treePage(repo, dir.path, readmePayload(readme)));
+    }
+    step(`home and ${dirReadmes.length} directories`);
   }
 
   {
     let pages = 0;
     let raws = 0;
+    interface PendingBlob {
+      entry: TreeEntry;
+      source: string;
+      needPage: boolean;
+      needRaw: boolean;
+    }
+    const pending: PendingBlob[] = [];
     for (const e of entries) {
       if (e.type !== "blob") continue;
       const source = `${RENDER_VERSION}:${e.oid}:${last.get(e.path) ?? ""}:${branch}:${raw.has(e.oid)}:${commits.get(last.get(e.path) ?? "")?.subject ?? ""}`;
@@ -364,18 +405,74 @@ try {
       const needRaw = raw.has(e.oid) && !store.current(rawKey(cfg.slug, e.oid), "raw");
       if (!needPage && !needRaw) continue;
       // Blobs exceeding both RAW_MAX (10 MiB) and MAX_INLINE_TEXT (1.5 MiB) never publish a raw
-      // copy or inline text and may exceed source/blob's 16 MiB per-object read ceiling.
+      // copy or inline text and may exceed source/blob's per-object read ceiling.
       const skipBlobFetch = !needRaw && e.size > RAW_MAX && e.size > MAX_INLINE_TEXT;
-      const data = skipBlobFetch ? null : await readBytes(e);
-      if (needRaw && data !== null) {
-        await store.put({ key: rawKey(cfg.slug, e.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
+      if (skipBlobFetch) {
+        if (needPage) {
+          await putPage(`blob/${e.path}`, blob(repo, e, null), source);
+          pages++;
+        }
+        continue;
+      }
+      pending.push({ entry: e, source, needPage, needRaw });
+    }
+
+    const writeBlobItem = async (item: PendingBlob, data: Uint8Array | null) => {
+      if (item.needRaw && data !== null) {
+        await store.put({ key: rawKey(cfg.slug, item.entry.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
         raws++;
       }
-      if (needPage) {
-        await putPage(`blob/${e.path}`, blob(repo, e, data), source);
+      if (item.needPage) {
+        await putPage(`blob/${item.entry.path}`, blob(repo, item.entry, data), item.source);
         pages++;
+        if (pages % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
       }
-      if (needPage && pages % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
+    };
+
+    if (legacyBundle) {
+      for (const item of pending) {
+        const cached = prefetchedBlobs.get(item.entry.path);
+        const data = cached !== undefined ? cached : await legacyBundle.readBlob(item.entry);
+        await writeBlobItem(item, data);
+      }
+    } else {
+      const BATCH_MAX_PATHS = 256;
+      const BATCH_TARGET_BYTES = 4 * 1024 * 1024;
+      let idx = 0;
+      while (idx < pending.length) {
+        const batch: PendingBlob[] = [];
+        const toFetch: string[] = [];
+        let batchBytes = 0;
+        while (idx < pending.length && batch.length < BATCH_MAX_PATHS) {
+          const item = pending[idx]!;
+          const est = Math.max(0, item.entry.size);
+          if (toFetch.length > 0 && batchBytes + est > BATCH_TARGET_BYTES) break;
+          batch.push(item);
+          if (!prefetchedBlobs.has(item.entry.path)) {
+            toFetch.push(item.entry.path);
+            batchBytes += est;
+          }
+          idx++;
+        }
+        const fetched =
+          toFetch.length > 0
+            ? await readBlobs(forge, {
+                ref: tipRef.name,
+                paths: toFetch,
+                format,
+                expectedHead: snapshotHead!,
+                expectedCommit: tipRef.commit,
+                maxTotalBytes: 6 * 1024 * 1024,
+                maxBlobBytes: RAW_MAX,
+              })
+            : new Map<string, Uint8Array | null>();
+        for (const item of batch) {
+          const data = prefetchedBlobs.has(item.entry.path)
+            ? prefetchedBlobs.get(item.entry.path)!
+            : (fetched.get(item.entry.path) ?? null);
+          await writeBlobItem(item, data);
+        }
+      }
     }
     step(`files: ${pages} pages and ${raws} raw copies rendered (others unchanged)`);
   }
@@ -426,19 +523,33 @@ try {
       });
       oversized = res.oversized;
     } else {
-      for (const oid of todo) {
-        const commit = commits.get(oid)!;
-        const anchor = commitAnchor.get(oid) ?? { ref: tipRef.name, tip: tipRef.commit };
-        const { files, listedOnly } = await commitDiff(forge, {
+      const COMMIT_BATCH = 128;
+      let idx = 0;
+      while (idx < todo.length) {
+        const firstOid = todo[idx]!;
+        const anchor = commitAnchor.get(firstOid) ?? { ref: tipRef.name, tip: tipRef.commit };
+        const group: string[] = [firstOid];
+        idx++;
+        while (idx < todo.length && group.length < COMMIT_BATCH) {
+          const nextOid = todo[idx]!;
+          const nextAnchor = commitAnchor.get(nextOid) ?? { ref: tipRef.name, tip: tipRef.commit };
+          if (nextAnchor.ref !== anchor.ref || nextAnchor.tip !== anchor.tip) break;
+          group.push(nextOid);
+          idx++;
+        }
+        const batch = await commitDiffs(forge, {
           ref: anchor.ref,
+          commits: group,
           format,
           expectedHead: snapshotHead!,
           expectedRefTip: anchor.tip,
-          atCommit: commit.oid,
         });
-        if (listedOnly) oversized++;
-        await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
-        if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+        for (const item of batch) {
+          if (item.listedOnly) oversized++;
+          const commit = commits.get(item.oid)!;
+          await putPage(`commit/${commit.oid}`, commitPage(repo, commit, item.files), `${RENDER_VERSION}:commit`);
+          if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
+        }
       }
     }
     step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits listed by path only` : ""}`);
@@ -547,4 +658,9 @@ await store.close();
 const stale = store.keys().filter((k) => k.startsWith(`p:${cfg.slug}:tree/`) || k.startsWith(`p:${cfg.slug}:blob/`));
 const live = new Set(await Promise.all(entries.map((e) => pageKey(cfg.slug, `${e.type === "tree" ? "tree" : "blob"}/${e.path}`))));
 const gone = stale.filter((k) => !live.has(k));
+const breakdown = [...requestCounts.entries()]
+  .sort((a, b) => b[1] - a[1])
+  .map(([k, v]) => `${k}=${v}`)
+  .join(", ");
+step(`forge requests: ${totalRequests} total (${breakdown}; quota_retries=${quotaRetries}, transport_resets=${transportResets})`);
 step(`done: ${store.written.length} keys written, ${store.unchanged} unchanged, ${store.skipped} skipped as current${gone.length ? `; ${gone.length} pages are for paths no longer at the tip and were left in place` : ""}`);
