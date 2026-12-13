@@ -258,8 +258,8 @@ where
     .await
 }
 
-struct Validation {
-    tenant: fgit_types::TenantId,
+pub(super) struct Validation {
+    pub(super) tenant: fgit_types::TenantId,
 }
 
 /// Recheck the immutable credential against the exact candidate publication

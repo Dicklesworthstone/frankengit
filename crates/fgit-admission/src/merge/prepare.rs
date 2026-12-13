@@ -844,9 +844,9 @@ pub(in crate::merge) fn prepare_coupled_events(
         kinds,
         refs: expected_refs,
     } = input;
-    if event.events.len() != 1
-        && !super::native::plane_channel::is_valid_coupled_plane_batch(&event)
-    {
+    if super::native::plane_channel::is_valid_coupled_plane_batch(&event) {
+        super::native::plane_channel::verify_coupled_plane_seal(context, &event, attempt)?;
+    } else if event.events.len() != 1 {
         super::native::queue::validate_publication_shape(&event)?;
     }
     if event.events.is_empty()

@@ -1,14 +1,13 @@
 //! Atomic canonical admission for signed web-plane channel intents
-//! (`frankengit-epic-zy8q.25`).
+//! (frankengit-epic-zy8q.25).
 //!
 //! Each accepted message advances its sender key's canonical high-water
-//! sequence stream (`AggregateId::PlaneChannelKey`) and applies its typed
-//! intent in ONE `ForgeEventBatch`, ONE `RepositoryCommitRecord`, and ONE
-//! conditional replacement of `RepositoryAuthorityHead`. Refused messages
-//! (replayed, reordered, invalid intent) return before publication and leave
-//! both the authority head and the high-water sequence unchanged.
+//! sequence stream and applies its typed intent in ONE ForgeEventBatch,
+//! ONE RepositoryCommitRecord, and ONE conditional replacement of
+//! RepositoryAuthorityHead. Refused messages return before publication and
+//! leave both the authority head and the high-water sequence unchanged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use fgit_authority::{
     AsyncAuthorityStore, IdempotencyKey, OutcomeLookup, ScopedEntry, SealAttempt, SemanticRequest,
@@ -17,19 +16,124 @@ use fgit_authority::{
 use fgit_chronicle::{PublicationBasis, PublicationPlan};
 use fgit_codec::CryptoBodyIdentity;
 use fgit_crypto::sha256_digest;
-use fgit_forge::event::agent_credential::{AgentCredentialCommand, AgentCredentialId};
+use fgit_forge::event::account::{AccountAction, AccountCommand};
+use fgit_forge::event::agent_credential::AgentCredentialCommand;
 use fgit_forge::event::plane_channel::{NativePlaneChannelEvent, PlaneKeyId};
-use fgit_forge::{AggregateId, AggregateVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload};
+use fgit_forge::event::principal_token::{PrincipalTokenAction, PrincipalTokenCommand};
+use fgit_forge::{
+    AggregateId, AggregateVersion, ExpectedVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload,
+};
 use fgit_reference::intent::{ForgeEntityId, ForgeEventKind};
 use fgit_types::{AsciiSlug, RefusalCode, TxId};
 
 use super::super::prepare::{CoupledForgeEvents, prepare_coupled_events};
+use super::metadata::MetadataValidation;
 use super::{
-    NativeMergeProjection, agent_credentials, protection, stage_prepared, storage, unavailable,
+    NativeMergeProjection, PreparationFailure, accounts, agent_credentials, principal_tokens,
+    stage_prepared, storage, unavailable,
 };
-use crate::{
-    AdmissionContext, AdmissionError, AdmissionLimits, PermittedObjectClosure, ValidatedClosure,
-};
+use crate::{AdmissionContext, AdmissionError, AdmissionLimits, ProjectionFailure};
+
+/// Closed set of ordinary canonical commands that can accompany a plane
+/// sequence advance. These commands use the same domain validators as their
+/// trusted-local counterparts; the channel adds no independent account rules.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PlaneCommand {
+    Account(AccountCommand),
+    PrincipalToken(PrincipalTokenCommand),
+    AgentCredential(AgentCredentialCommand),
+}
+
+impl PlaneCommand {
+    /// Exact signed intent spelling for this action. Token rotation has no
+    /// admitted plane intent and remains unavailable through this channel.
+    #[must_use]
+    pub fn intent_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Account(command) => Some(match command.action {
+                AccountAction::Create { .. } => "create_account",
+                AccountAction::UpdateAttribution { .. } => "update_account_attribution",
+                AccountAction::StartSession { .. } => "start_account_session",
+                AccountAction::EndSession { .. } => "end_account_session",
+                AccountAction::EndAllSessions { .. } => "end_all_account_sessions",
+                AccountAction::AddSshKey { .. } => "add_account_ssh_key",
+                AccountAction::RemoveSshKey { .. } => "remove_account_ssh_key",
+            }),
+            Self::PrincipalToken(command) => match command.action {
+                PrincipalTokenAction::Create { .. } => Some("create_account_token"),
+                PrincipalTokenAction::Revoke { .. } => Some("revoke_account_token"),
+                PrincipalTokenAction::Rotate { .. } => None,
+            },
+            Self::AgentCredential(command) => Some(if command.action.is_issue() {
+                "create_agent_credential"
+            } else {
+                "revoke_agent_credential"
+            }),
+        }
+    }
+
+    fn proposed_event(&self, actor: fgit_types::PrincipalId) -> Result<ForgeEvent, RefusalCode> {
+        match self {
+            Self::Account(command) => command.proposed_event(actor),
+            Self::PrincipalToken(command) => command.proposed_event(actor),
+            Self::AgentCredential(command) => command.proposed_event(actor),
+        }
+    }
+
+    fn from_event(event: &ForgeEvent) -> Option<(Self, fgit_types::PrincipalId)> {
+        let expected_version = if event.version == AggregateVersion::FIRST {
+            ExpectedVersion::NewStream
+        } else {
+            ExpectedVersion::Exactly(AggregateVersion::try_new(event.version.get() - 1)?)
+        };
+        match (event.aggregate, &event.payload) {
+            (AggregateId::Account(number), ForgeEventPayload::AccountChangedNative(change)) => {
+                Some((
+                    Self::Account(AccountCommand {
+                        number,
+                        expected_version,
+                        action: change.action.clone(),
+                    }),
+                    change.actor,
+                ))
+            }
+            (
+                AggregateId::PrincipalToken(number),
+                ForgeEventPayload::PrincipalTokenChangedNative(change),
+            ) => Some((
+                Self::PrincipalToken(PrincipalTokenCommand {
+                    number,
+                    expected_version,
+                    action: change.action.clone(),
+                }),
+                change.actor,
+            )),
+            (
+                AggregateId::AgentCredential(id),
+                ForgeEventPayload::AgentCredentialChangedNative(change),
+            ) => Some((
+                Self::AgentCredential(AgentCredentialCommand {
+                    id,
+                    expected_version,
+                    action: change.action.clone(),
+                }),
+                change.actor,
+            )),
+            _ => None,
+        }
+    }
+
+    fn reference_kind(&self, event: &ForgeEvent) -> Result<ForgeEventKind, AdmissionError> {
+        let entity = ForgeEntityId::new(storage::aggregate_label(event.aggregate)?);
+        Ok(match self {
+            Self::Account(_) => ForgeEventKind::AccountChanged { account: entity },
+            Self::PrincipalToken(_) => ForgeEventKind::PrincipalTokenChanged { token: entity },
+            Self::AgentCredential(_) => {
+                ForgeEventKind::AgentCredentialChanged { credential: entity }
+            }
+        })
+    }
+}
 
 /// Typed refusal from canonical plane-channel admission.
 #[derive(Debug)]
@@ -52,9 +156,9 @@ impl From<AdmissionError> for PlaneAdmissionRefusal {
     }
 }
 
-/// Derive the canonical admission `IdempotencyKey` from `(key_id, sequence, body_digest)`
+/// Derive the canonical admission IdempotencyKey from (key_id, sequence, body_digest)
 /// so every accepted plane message's terminal outcome is recoverable through the
-/// ordinary `fg` outcome path with zero second effect.
+/// ordinary fg outcome path with zero second effect.
 pub fn plane_channel_idempotency_key(
     key_id: &str,
     sequence: u64,
@@ -79,31 +183,59 @@ pub fn plane_channel_idempotency_key(
 }
 
 /// Validate that a multi-event forge batch is a legal coupled plane-channel batch:
-/// `[PlaneChannelSequenceAdvancedNative, <supported intent event>]` with distinct aggregates.
+/// [PlaneChannelSequenceAdvancedNative, supported intent event] with distinct aggregates.
 #[must_use]
 pub(in crate::merge) fn is_valid_coupled_plane_batch(batch: &ForgeEventBatch) -> bool {
     let [first, second] = batch.events.as_slice() else {
         return false;
     };
-    let first_ok = matches!(
-        (first.aggregate, &first.payload),
-        (
-            AggregateId::PlaneChannelKey(_),
-            ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_)
-        )
-    );
-    let second_ok = matches!(
-        (second.aggregate, &second.payload),
-        (
-            AggregateId::AgentCredential(_),
-            ForgeEventPayload::AgentCredentialChangedNative(change)
-        ) if change.action.is_revocation()
-    );
-    first_ok && second_ok && first.aggregate != second.aggregate
+    let (
+        AggregateId::PlaneChannelKey(key_id),
+        ForgeEventPayload::PlaneChannelSequenceAdvancedNative(record),
+    ) = (first.aggregate, &first.payload)
+    else {
+        return false;
+    };
+    let Some((command, actor)) = PlaneCommand::from_event(second) else {
+        return false;
+    };
+    record.validate().is_ok()
+        && PlaneKeyId::from_key_id(&record.key_id) == Some(key_id)
+        && command.intent_kind() == Some(record.intent_kind.as_str())
+        && command.proposed_event(actor).as_ref() == Ok(second)
+        && first.aggregate != second.aggregate
 }
 
-/// Read the canonical committed high-water `(aggregate_version, sequence)` for
-/// `key_id` at one authenticated `PublicationBasis`. Returns `Ok(None)` if this
+/// Independently bind the two proposed effects to the original signed message
+/// commitment and command seal before the common fold can prepare them.
+pub(in crate::merge) fn verify_coupled_plane_seal(
+    context: &AdmissionContext,
+    batch: &ForgeEventBatch,
+    attempt: &SealAttempt,
+) -> Result<(), RefusalCode> {
+    if !is_valid_coupled_plane_batch(batch) || !attempt.request.ref_commands().is_empty() {
+        return Err(RefusalCode::EvidenceInvalid);
+    }
+    let [first, second] = batch.events.as_slice() else {
+        return Err(RefusalCode::EvidenceInvalid);
+    };
+    let ForgeEventPayload::PlaneChannelSequenceAdvancedNative(record) = &first.payload else {
+        return Err(RefusalCode::EvidenceInvalid);
+    };
+    let (command, actor) = PlaneCommand::from_event(second).ok_or(RefusalCode::EvidenceInvalid)?;
+    if actor != context.principal_id {
+        return Err(RefusalCode::EvidenceInvalid);
+    }
+    let (expected_event, expected_attempt) =
+        proposal(context, record, &command).map_err(|_| RefusalCode::EvidenceInvalid)?;
+    if expected_event != *second || expected_attempt != *attempt {
+        return Err(RefusalCode::EvidenceInvalid);
+    }
+    Ok(())
+}
+
+/// Read the canonical committed high-water (aggregate_version, sequence) for
+/// key_id at one authenticated PublicationBasis. Returns Ok(None) if this
 /// key has never published a message to the repository.
 pub async fn read_high_water_at<S, C>(
     store: &S,
@@ -156,17 +288,18 @@ where
     Ok(Some((event.version, record.sequence)))
 }
 
-/// Build the deterministic `SealAttempt` binding a plane channel message digest
-/// and its canonical `AgentCredentialCommand` revocation intent.
-pub fn revoke_proposal(
+/// Build the deterministic SealAttempt binding a plane channel message digest
+/// and its ordinary canonical command. The recorded intent kind must describe
+/// the exact command action, even for callers below the wire decoder.
+pub fn proposal(
     context: &AdmissionContext,
     record: &NativePlaneChannelEvent,
-    command: &AgentCredentialCommand,
+    command: &PlaneCommand,
 ) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
     record
         .validate()
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
-    if !command.action.is_revocation() {
+    if command.intent_kind() != Some(record.intent_kind.as_str()) {
         return Err(unavailable(RefusalCode::EvidenceInvalid));
     }
     let intent_event = command
@@ -204,17 +337,34 @@ pub fn revoke_proposal(
     ))
 }
 
-/// Atomically advance `key_id`'s canonical high-water sequence and publish a
-/// sponsored agent-credential revocation in one `RepositoryAuthorityHead` RCR.
+/// Legacy revocation entrypoint. Preserve the original command and seal bytes
+/// while sharing the same command validation and publication machinery.
+pub fn revoke_proposal(
+    context: &AdmissionContext,
+    record: &NativePlaneChannelEvent,
+    command: &AgentCredentialCommand,
+) -> Result<(ForgeEvent, SealAttempt), AdmissionError> {
+    if !command.action.is_revocation() {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
+    proposal(
+        context,
+        record,
+        &PlaneCommand::AgentCredential(command.clone()),
+    )
+}
+
+/// Atomically advance key_id's canonical high-water sequence and publish an
+/// ordinary account or credential command in one RepositoryAuthorityHead RCR.
 ///
 /// Refused messages (replayed, reordered, invalid intent) return before any
 /// seal or head mutation, leaving both authority head and high-water unchanged.
-pub async fn admit_plane_revoke_agent_credential_async<S, P, F>(
+pub async fn admit_plane_command_async<S, P, F>(
     store: &S,
     cx: &S::Context,
     context: &AdmissionContext,
     record: &NativePlaneChannelEvent,
-    command: &AgentCredentialCommand,
+    command: &PlaneCommand,
     limits: AdmissionLimits,
     projection: &P,
     before_publish: &F,
@@ -231,7 +381,7 @@ where
             RefusalCode::EvidenceInvalid,
         ));
     };
-    let (intent_event, attempt) = revoke_proposal(context, record, command)?;
+    let (intent_event, attempt) = proposal(context, record, command)?;
     let (tx_id, _) = attempt.derive().map_err(AdmissionError::from)?;
     if !matches!(
         projection.admission_authentication(),
@@ -281,47 +431,6 @@ where
             None => AggregateVersion::FIRST,
         };
 
-        // 2. Validate the revocation intent on the EXACT same deciding basis
-        //    matching `agent_credentials::Validation::validate`.
-        let config = fgit_authority::read_repository_incarnation_configuration_async(
-            store,
-            cx,
-            &basis.body().configuration_root,
-        )
-        .await
-        .map_err(AdmissionError::from)?;
-        let grant = command.action.grant();
-        if grant.tenant != context.tenant_id
-            || grant.repository != basis.body().repository_id
-            || grant.incarnation != config.repository_incarnation_id
-        {
-            return Err(PlaneAdmissionRefusal::IntentRefused(
-                RefusalCode::ProtectedRefTransitionDenied,
-            ));
-        }
-        let policy = protection::read_at(store, cx, &basis, &cancelled).await?;
-        if policy
-            .protection()
-            .is_some_and(|p| !p.administrators.contains(&context.principal_id))
-        {
-            return Err(PlaneAdmissionRefusal::IntentRefused(
-                RefusalCode::ProtectedRefTransitionDenied,
-            ));
-        }
-        let states = agent_credentials::read_all_at(store, cx, &basis, &cancelled).await?;
-        let current_cred = states.iter().find(|s| s.id == command.id);
-        if current_cred.is_none_or(|state| {
-            state.revoked
-                || state.grant != *grant
-                || state.source_scope.as_ref() != command.action.source_scope()
-                || state.version != AggregateVersion::FIRST
-                || command.expected_version != fgit_forge::ExpectedVersion::Exactly(state.version)
-        }) {
-            return Err(PlaneAdmissionRefusal::IntentRefused(
-                RefusalCode::EvidenceStale,
-            ));
-        }
-
         let snapshot = projection
             .snapshot_async(store, cx, &basis, &authenticated)
             .await
@@ -343,8 +452,87 @@ where
             continue;
         }
 
+        // 2. Reuse the ordinary metadata authentication and domain validators
+        //    on this exact deciding basis. A sponsored agent's principal cannot
+        //    masquerade as an operator by sending an assertion.
+        agent_credentials::validate_metadata_at(
+            store,
+            cx,
+            context,
+            &basis,
+            &intent_event,
+            projection,
+        )
+        .await
+        .map_err(map_preparation_refusal)?;
+        let validated_closure = match command {
+            PlaneCommand::Account(_) => {
+                let validation = accounts::AccountValidation;
+                <accounts::AccountValidation as MetadataValidation<S, P>>::precheck(
+                    &validation,
+                    &snapshot,
+                )
+                .map_err(map_projection_refusal)?;
+                validation
+                    .validate(
+                        store,
+                        cx,
+                        &basis,
+                        &authenticated,
+                        &snapshot,
+                        &resolved,
+                        &intent_event,
+                        projection,
+                    )
+                    .await
+            }
+            PlaneCommand::PrincipalToken(_) => {
+                let validation = principal_tokens::PrincipalTokenValidation;
+                <principal_tokens::PrincipalTokenValidation as MetadataValidation<S, P>>::precheck(
+                    &validation,
+                    &snapshot,
+                )
+                .map_err(map_projection_refusal)?;
+                validation
+                    .validate(
+                        store,
+                        cx,
+                        &basis,
+                        &authenticated,
+                        &snapshot,
+                        &resolved,
+                        &intent_event,
+                        projection,
+                    )
+                    .await
+            }
+            PlaneCommand::AgentCredential(_) => {
+                let validation = agent_credentials::Validation {
+                    tenant: context.tenant_id,
+                };
+                <agent_credentials::Validation as MetadataValidation<S, P>>::precheck(
+                    &validation,
+                    &snapshot,
+                )
+                .map_err(map_projection_refusal)?;
+                validation
+                    .validate(
+                        store,
+                        cx,
+                        &basis,
+                        &authenticated,
+                        &snapshot,
+                        &resolved,
+                        &intent_event,
+                        projection,
+                    )
+                    .await
+            }
+        }
+        .map_err(map_preparation_refusal)?;
+
         // 3. Seal the verified transaction (idempotent across pre-commit crashes)
-        //    and prepare the coupled 2-event batch `[plane_seq, revoke_cred]`.
+        //    and prepare the coupled 2-event batch [plane_seq, command].
         let _sealed = fgit_authority::seal_request_async(store, cx, &attempt)
             .await
             .map_err(AdmissionError::from)?;
@@ -382,16 +570,6 @@ where
             payload: ForgeEventPayload::PlaneChannelSequenceAdvancedNative(record.clone()),
         };
         let plane_label = storage::aggregate_label(plane_event.aggregate)?;
-        let cred_label = storage::aggregate_label(AggregateId::AgentCredential(
-            AgentCredentialId::try_new(*command.id.as_bytes())
-                .ok_or_else(|| unavailable(RefusalCode::EvidenceInvalid))?,
-        ))?;
-        let empty_closure = PermittedObjectClosure::default();
-        let validated_closure = ValidatedClosure {
-            object_closure_root: crate::permitted_object_closure_root(&empty_closure)
-                .map_err(unavailable)?,
-            objects: BTreeSet::new(),
-        };
         let mut prepared = prepare_coupled_events(
             context,
             CoupledForgeEvents {
@@ -402,9 +580,7 @@ where
                     ForgeEventKind::PlaneChannelSequenceAdvanced {
                         channel: ForgeEntityId::new(plane_label),
                     },
-                    ForgeEventKind::AgentCredentialChanged {
-                        credential: ForgeEntityId::new(cred_label),
-                    },
+                    command.reference_kind(&intent_event)?,
                 ],
                 refs: BTreeMap::new(),
             },
@@ -415,6 +591,15 @@ where
             &resolved,
         )
         .map_err(PlaneAdmissionRefusal::IntentRefused)?;
+        if prepared.materialization.roots.ref_root != basis.body().ref_root
+            || prepared.refs != resolved.refs
+            || !prepared
+                .fold
+                .effects()
+                .is_some_and(|effects| effects.refs.is_empty())
+        {
+            return Err(unavailable(RefusalCode::InternalInvariantBreach).into());
+        }
 
         if let Some(authentication) = projection.admission_authentication() {
             prepared.evidence =
@@ -438,7 +623,7 @@ where
                 .map_err(unavailable)?;
         }
 
-        // 4. Stage immutable bodies, check failpoint hook, then publish atomically!
+        // 4. Stage immutable bodies, check failpoint hook, then publish atomically.
         stage_prepared(store, cx, &prepared).await?;
         projection
             .merge_publication_checkpoint(cx)
@@ -479,3 +664,54 @@ where
     }
     .into())
 }
+
+/// Compatibility wrapper for the channel's original revocation operation.
+pub async fn admit_plane_revoke_agent_credential_async<S, P, F>(
+    store: &S,
+    cx: &S::Context,
+    context: &AdmissionContext,
+    record: &NativePlaneChannelEvent,
+    command: &AgentCredentialCommand,
+    limits: AdmissionLimits,
+    projection: &P,
+    before_publish: &F,
+) -> Result<(TxId, TerminalOutcome), PlaneAdmissionRefusal>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    P: NativeMergeProjection<S> + ?Sized,
+    F: Fn() -> Result<(), ()> + Sync,
+{
+    if !command.action.is_revocation() {
+        return Err(PlaneAdmissionRefusal::IntentRefused(
+            RefusalCode::EvidenceInvalid,
+        ));
+    }
+    admit_plane_command_async(
+        store,
+        cx,
+        context,
+        record,
+        &PlaneCommand::AgentCredential(command.clone()),
+        limits,
+        projection,
+        before_publish,
+    )
+    .await
+}
+
+fn map_projection_refusal(error: ProjectionFailure) -> PlaneAdmissionRefusal {
+    match error {
+        ProjectionFailure::Refuse(code) => PlaneAdmissionRefusal::IntentRefused(code),
+        ProjectionFailure::Unavailable(code) => unavailable(code).into(),
+    }
+}
+
+fn map_preparation_refusal(error: PreparationFailure) -> PlaneAdmissionRefusal {
+    match error {
+        PreparationFailure::Projection(error) => map_projection_refusal(error),
+        PreparationFailure::Admission(error) => PlaneAdmissionRefusal::Admission(error),
+    }
+}
+
+#[cfg(test)]
+mod tests;
