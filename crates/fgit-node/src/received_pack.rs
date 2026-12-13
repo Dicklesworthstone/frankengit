@@ -94,6 +94,10 @@ impl ReceivedPackReceipt {
     #[must_use]
     pub const fn profile(&self) -> &'static str {
         if self.selective {
+            // Only a replay can carry an intact OFS run after a selective prefix.
+            if self.ofs_delta_count != 0 {
+                return "received-pack-replay-v1";
+            }
             return if self.external_base_count == 0 {
                 "received-pack-select-v1"
             } else {
@@ -177,6 +181,9 @@ struct State {
     // At most 64 entries under the same byte budget. The first unpinned entry
     // is the FIFO victim; additional source slots never add byte capacity.
     entries: Vec<Arc<Entry>>,
+    // A single live layout hint. No bytes, object identities or pins survive
+    // eviction through it, and no request can use it as membership evidence.
+    last_hybrid: Option<hybrid::Replay>,
     resident_bytes: usize,
     reserved_bytes: usize,
     reservations: usize,
@@ -508,7 +515,7 @@ impl ReceivedPackCache {
         if let Some(pack) = composition::select(self, keys, limits, allow_ofs_delta, held, live)? {
             return Ok(Some(pack));
         }
-        selective::select(self, keys, limits, held, live).map_err(Into::into)
+        selective::select(self, keys, limits, allow_ofs_delta, held, live).map_err(Into::into)
     }
 
     /// Preserve a non-empty, closed retained subset while the native writer
@@ -520,7 +527,7 @@ impl ReceivedPackCache {
         limits: &PackLimits,
         held: &[(GitOid, ObjectType)],
         live: &mut impl FnMut() -> bool,
-    ) -> Result<Option<PartialReceivedPack>, PackWriteError> {
+    ) -> Result<Option<PartialReceivedPack<'_>>, PackWriteError> {
         hybrid::prepare(self, keys, limits, held, live)
     }
 

@@ -50,7 +50,7 @@ pub(super) struct Piece {
 }
 
 impl Piece {
-    fn new(source: usize, local: usize, entry: &Entry) -> Option<Self> {
+    fn new(source: usize, local: usize, entry: &Entry, whole_run: bool) -> Option<Self> {
         let span = &entry.wire[local];
         let mut piece = Self {
             source,
@@ -58,7 +58,7 @@ impl Piece {
             prefix: [0; 42],
             prefix_len: 0,
         };
-        if span.kind == EntryKind::OfsDelta {
+        if !whole_run && span.kind == EntryKind::OfsDelta {
             let parent = entry.parents[local]?;
             let original = entry.bytes.bytes().get(span.start..span.header_end)?;
             let length = original.len().checked_add(parent.as_bytes().len())?;
@@ -343,6 +343,7 @@ pub(super) fn select(
     cache: &ReceivedPackCache,
     keys: &[PackOrderKey],
     limits: &PackLimits,
+    allow_ofs_delta: bool,
     held: &[(GitOid, ObjectType)],
     live: &mut impl Deadline,
 ) -> Result<Option<ReceivedPackPayload>, PackError> {
@@ -354,7 +355,7 @@ pub(super) fn select(
     if snapshot.try_reserve_exact(MAX_ENTRIES).is_err() {
         return Ok(None);
     }
-    {
+    let replay = {
         let Ok(state) = cache.state.lock() else {
             return Ok(None);
         };
@@ -368,6 +369,15 @@ pub(super) fn select(
                 .filter(|entry| source_shape(entry, format))
                 .map(Arc::clone),
         );
+        state.last_hybrid
+    };
+    if allow_ofs_delta
+        && held.is_empty()
+        && let Some(hint) = replay
+        && hint.count as usize == keys.len()
+        && let Some(pack) = replay_hybrid(&snapshot, keys, limits, hint, live)?
+    {
+        return Ok(Some(pack));
     }
     let Some(resolved) = resolve(&snapshot, keys, held, limits, true, live)? else {
         return Ok(None);
@@ -383,7 +393,77 @@ pub(super) fn select(
         };
         choices.push(choice);
     }
-    materialize(&snapshot, keys, choices, limits, held, live)
+    materialize(&snapshot, keys, choices, limits, held, None, live)
+}
+
+/// Reconstruct the earlier prefix without letting the new native run unlock
+/// competing delta variants. Only one FIFO partition is tried. Every missing
+/// identity must match the intact suffix in sorted order, with nothing left
+/// over. The ordinary graph and aggregate envelope checks still cover both.
+fn replay_hybrid(
+    snapshot: &[Arc<Entry>],
+    keys: &[PackOrderKey],
+    limits: &PackLimits,
+    hint: super::hybrid::Replay,
+    live: &mut impl Deadline,
+) -> Result<Option<ReceivedPackPayload>, PackError> {
+    let Some(source) = snapshot
+        .iter()
+        .position(|entry| entry.receipt.checksum == hint.suffix)
+    else {
+        return Ok(None);
+    };
+    let entry = &snapshot[source];
+    let receipt = &entry.receipt;
+    if source == 0
+        || entry.objects.len() >= keys.len()
+        || receipt.external_base_count != 0
+        || receipt.ofs_delta_count == 0
+        || entry.maximum_object_bytes > limits.max_object_bytes
+        || receipt.output_bytes > limits.max_input_bytes
+        || receipt.total_object_bytes > limits.max_total_expanded_bytes
+        || entry.total_entry_bytes > limits.max_total_expanded_bytes
+        || receipt.maximum_delta_depth > limits.max_delta_depth
+        || entry.maximum_delta_fanout > limits.max_delta_fanout
+    {
+        return Ok(None);
+    }
+    // Partial resolution allocates by key count. Bound that scratch by
+    // current pinned membership even if all original prefix sources left.
+    let membership = snapshot[..=source]
+        .iter()
+        .fold(0usize, |n, entry| n.saturating_add(entry.objects.len()));
+    if membership < keys.len() {
+        return Ok(None);
+    }
+    let Some(resolved) = resolve(&snapshot[..source], keys, &[], limits, false, live)? else {
+        return Ok(None);
+    };
+    let mut choices = Vec::new();
+    if choices.try_reserve_exact(keys.len()).is_err() {
+        return Ok(None);
+    }
+    let mut local = 0;
+    for (key, choice) in keys.iter().zip(resolved) {
+        check(live)?;
+        if let Some(choice) = choice {
+            choices.push(choice);
+        } else {
+            let Some(object) = entry.objects.get(local) else {
+                return Ok(None);
+            };
+            if object.id != key.id || object.kind != key.object_type {
+                return Ok(None);
+            }
+            choices.push(Choice { source, local });
+            local += 1;
+        }
+    }
+    if local != entry.objects.len() || !intact(entry, live)? {
+        return Ok(None);
+    }
+    let pack = materialize(snapshot, keys, choices, limits, &[], Some(source), live)?;
+    Ok(pack.filter(|pack| pack.receipt.sha256 == hint.sha256))
 }
 
 /// A closed subset of an exact selection. Missing objects have no retained
@@ -525,7 +605,7 @@ pub(super) fn partial(
             missing.push(*key);
         }
     }
-    let Some(received) = materialize(&snapshot, &selected, choices, limits, &external, live)?
+    let Some(received) = materialize(&snapshot, &selected, choices, limits, &external, None, live)?
     else {
         return Ok(None);
     };
@@ -542,6 +622,7 @@ fn materialize(
     mut choices: Vec<Choice>,
     limits: &PackLimits,
     held: &[(GitOid, ObjectType)],
+    whole_run: Option<usize>,
     live: &mut impl Deadline,
 ) -> Result<Option<ReceivedPackPayload>, PackError> {
     let format = keys[0].id.algorithm();
@@ -581,9 +662,14 @@ fn materialize(
         let Some(programs) = expanded.checked_add(entry.wire[choice.local].declared_size) else {
             return Ok(None);
         };
-        let Some(output) =
-            wire_size(entry, choice.local).and_then(|size| receipt.output_bytes.checked_add(size))
-        else {
+        let span = &entry.wire[choice.local];
+        let preserve_ofs = whole_run == Some(choice.source) && span.kind == EntryKind::OfsDelta;
+        let size = if preserve_ofs {
+            span.end.checked_sub(span.start)
+        } else {
+            wire_size(entry, choice.local)
+        };
+        let Some(output) = size.and_then(|size| receipt.output_bytes.checked_add(size)) else {
             return Ok(None);
         };
         if objects > limits.max_total_expanded_bytes
@@ -595,7 +681,11 @@ fn materialize(
         receipt.total_object_bytes = objects;
         receipt.output_bytes = output;
         expanded = programs;
-        receipt.ref_delta_count += usize::from(entry.parents[choice.local].is_some());
+        if preserve_ofs {
+            receipt.ofs_delta_count += 1;
+        } else {
+            receipt.ref_delta_count += usize::from(entry.parents[choice.local].is_some());
+        }
         used[choice.source] = true;
     }
     receipt.source_pack_count = used.iter().filter(|used| **used).count();
@@ -634,8 +724,12 @@ fn materialize(
     }
     for choice in choices {
         check(live)?;
-        let Some(piece) = Piece::new(remap[choice.source], choice.local, &snapshot[choice.source])
-        else {
+        let Some(piece) = Piece::new(
+            remap[choice.source],
+            choice.local,
+            &snapshot[choice.source],
+            whole_run == Some(choice.source),
+        ) else {
             return Ok(None);
         };
         pieces.push(piece);

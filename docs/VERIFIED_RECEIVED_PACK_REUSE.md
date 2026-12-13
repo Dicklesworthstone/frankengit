@@ -211,7 +211,9 @@ payload streams these segments without allocating a combined compressed buffer.
 
 ### Selective entries and overlapping representations
 
-Selective reuse starts only after the complete-run paths miss. It considers
+Selective reuse starts only after the complete-run paths miss. A live cache
+first tries the single eligible hybrid layout described below. Ordinary
+selective reuse considers
 verified representations of the requested identities, never emits a duplicate,
 and does not copy an unwanted entry just to retain its delta support. A whole
 object is an immediately available root; a delta becomes available when its
@@ -292,6 +294,28 @@ This avoids recompressing cached history when only a few native objects are
 new. It does not remove cold custody revalidation, make object storage
 authoritative through a cache, or establish a measured whole-clone speedup.
 Zero received-pack cache capacity still selects the ordinary writer.
+
+### Repeating a self-contained hybrid fetch
+
+A thin push can supply some independent entries while others need an absent
+base. The native writer then encodes both the base and its dependent entries.
+After capture, the two sources overlap. Selecting individual entries again
+can choose different deltas and expand an entire native OFS run to REF.
+
+After a successful join, the live cache remembers the count, native suffix
+checksum and full output SHA-256 of one self-contained hybrid with a captured
+OFS run. This hint holds no payload or source pins and never goes to disk.
+After whole covers miss, an OFS-capable request with no held-base proof and
+the same count can try that layout once. The selector resolves only earlier
+sources for the prefix. All remaining authorized identities and kinds must
+match the complete self-contained suffix in order. The suffix stays contiguous
+in its original byte order. The selector rechecks source integrity, the
+combined graph, current envelope and the newly framed output's full SHA-256.
+
+A missing source, different digest or incompatible request leaves ordinary
+selection available. Cancellation ends the request. A later eligible join
+can replace the hint. Replay gives no guarantee across restarts, eviction,
+or a different complete cover.
 
 ### Capture from native output
 
@@ -521,6 +545,10 @@ writer; request cancellation still stops the request.
   counts and graph limits; rewritten OFS entries count as REF entries.
   `source_pack_count()` counts the distinct retained source allocations used,
   even when only part of each source is emitted.
+- `received-pack-replay-v1` records a verified selective prefix followed by
+  the entire previously generated native run. It counts preserved OFS and
+  emitted REF deltas separately, with zero external bases. Both components
+  come from retained sources on this request.
 
 - `Hybrid(HybridPackReceipt)` records `received-pack-hybrid-v1` or
   `received-pack-hybrid-thin-v1`, the combined checksum, full-byte SHA-256,

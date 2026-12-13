@@ -91,7 +91,7 @@ impl CanonicalObjectSource for NativeSource {
 
 fn native_bytes(
     format: GitHashAlgorithm,
-    plan: &super::super::PartialReceivedPack,
+    plan: &super::super::PartialReceivedPack<'_>,
     bodies: &[&[u8]],
 ) -> Result<(Vec<u8>, PackWriteReceipt), PackWriteError> {
     native_bytes_with_profile(
@@ -104,7 +104,7 @@ fn native_bytes(
 
 fn native_bytes_with_profile(
     format: GitHashAlgorithm,
-    plan: &super::super::PartialReceivedPack,
+    plan: &super::super::PartialReceivedPack<'_>,
     bodies: &[&[u8]],
     profile: PackWriteProfile,
 ) -> Result<(Vec<u8>, PackWriteReceipt), PackWriteError> {
@@ -266,6 +266,217 @@ fn relocating_a_real_native_ofs_delta_run_preserves_its_relative_base_distance()
         );
         selective::assert_objects(&output, format, &[retained, bodies[0], bodies[1]], &[]);
         scratch.assert_empty();
+    }
+}
+
+#[test]
+fn warm_overlapping_custody_replays_the_self_contained_hybrid_without_rewriting_its_ofs_run() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        // The thin push has an independent entry and a delta whose base is
+        // missing. The native writer supplies BOTH the base and the child,
+        // so no disjoint cover of the two whole packs exists.
+        let mut bodies = [vec![b'x'; 120], vec![b'x'; 120]];
+        bodies[1][60] = b'y';
+        bodies.sort_by_key(|body| oid(format, body));
+        let [base, child] = bodies.each_ref().map(Vec::as_slice);
+        let retained = b"independent";
+        let source = fixture(
+            format,
+            &[
+                Input::Whole(retained.to_vec()),
+                Input::Ref(
+                    oid(format, base),
+                    literal_delta(base.len(), child),
+                    child.to_vec(),
+                ),
+            ],
+        );
+        let cache = cache(&source);
+        let selected = keys(format, &[retained, base, child]);
+        let limits = PackLimits::default();
+        let plan = cache
+            .try_reuse_partial(&selected, &limits, &[], &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.received().object_count(), 1);
+        assert_eq!(ids(plan.missing_keys()), ids(&keys(format, &[base, child])));
+        let (native, written) =
+            native_bytes_with_profile(format, &plan, &[base, child], PackWriteProfile::STORED_V1)
+                .unwrap();
+        assert_eq!(written.delta_count, 1);
+        let parsed = read_verified_pack_owned(
+            native.clone(),
+            format,
+            &limits,
+            &mut || true,
+            &NativeChecksumVerifier,
+            DEFAULT_CAPTURE_BYTES,
+        )
+        .unwrap();
+        let objects = plan
+            .missing_keys()
+            .iter()
+            .map(|key| VerifiedReceivedObject {
+                id: key.id,
+                kind: key.object_type,
+                bytes: base.len(),
+            });
+        // Equal recency and path hash put these two blobs in native ID order.
+        let offsets = parsed
+            .entries()
+            .iter()
+            .map(|entry| entry.offset)
+            .zip(ids(plan.missing_keys()))
+            .collect();
+        cache
+            .retain_verified(&parsed, objects, &offsets, &limits, &mut || true)
+            .unwrap();
+        assert_eq!(cache.retained_entries(), 2);
+        let scratch = Scratch::new();
+        let (output, original) = plan
+            .finish(spool(&scratch.0, &native), written, &scratch.0, &mut || {
+                true
+            })
+            .unwrap();
+        let expected = output.into_bytes().unwrap();
+        selective::assert_objects(&expected, format, &[retained, base, child], &[]);
+        scratch.assert_empty();
+
+        let mut calls = 0;
+        let mut replay = cache
+            .try_reuse(&selected, &limits, true, &mut || {
+                calls += 1;
+                true
+            })
+            .unwrap()
+            .unwrap();
+        let receipt = replay.receipt();
+        assert_eq!(receipt.profile(), "received-pack-replay-v1");
+        assert_eq!(receipt.source_pack_count(), 2);
+        assert_eq!(receipt.ofs_delta_count(), 1);
+        assert_eq!(receipt.ref_delta_count(), 0);
+        assert_eq!(receipt.maximum_delta_depth(), 1);
+        assert_eq!(receipt.external_base_count(), 0);
+        assert_eq!(receipt.total_object_bytes(), original.total_object_bytes());
+        assert_eq!(receipt.output_bytes(), expected.len());
+        assert_eq!(receipt.checksum(), original.checksum());
+        assert_eq!(receipt.sha256(), original.sha256());
+        let copy = replay.fresh_reader(&mut || true).unwrap().unwrap();
+        let mut actual = Vec::new();
+        while let Some(chunk) = replay.next_chunk(1).unwrap() {
+            actual.extend(chunk);
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(copy.into_bytes().unwrap(), expected);
+        drop(replay);
+        for stop in 1..=calls {
+            let mut at = 0;
+            assert!(
+                matches!(
+                    cache.try_reuse(&selected, &limits, true, &mut || {
+                        at += 1;
+                        at < stop
+                    }),
+                    Err(PackWriteError::Pack(PackError::DeadlineExceeded))
+                ),
+                "checkpoint {stop}"
+            );
+            let state = cache.state.lock().unwrap();
+            assert!(
+                state
+                    .entries
+                    .iter()
+                    .all(|entry| Arc::strong_count(entry) == 1)
+            );
+        }
+        let converted = cache
+            .try_reuse(&selected, &limits, false, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(converted.receipt().ofs_delta_count(), 0);
+        assert_eq!(converted.receipt().ref_delta_count(), 1);
+        let converted = converted.into_bytes().unwrap();
+        assert_ne!(converted, expected);
+        selective::assert_objects(&converted, format, &[retained, base, child], &[]);
+        let exact = PackLimits {
+            max_entries: original.object_count(),
+            max_total_expanded_bytes: original.total_object_bytes(),
+            max_input_bytes: expected.len(),
+            max_object_bytes: base.len(),
+            max_delta_depth: 1,
+            max_delta_fanout: 1,
+            ..limits.clone()
+        };
+        let bounded = cache
+            .try_reuse(&selected, &exact, true, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bounded.into_bytes().unwrap(), expected);
+        for case in 0..5 {
+            let mut smaller = limits.clone();
+            match case {
+                0 => smaller.max_input_bytes = expected.len() - 1,
+                1 => smaller.max_total_expanded_bytes = original.total_object_bytes() - 1,
+                2 => smaller.max_object_bytes = base.len() - 1,
+                3 => smaller.max_delta_fanout = 0,
+                _ => smaller.max_delta_depth = 0,
+            }
+            assert!(
+                cache
+                    .try_reuse(&selected, &smaller, true, &mut || true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let changed = keys(format, &[retained, base, b"unavailable"]);
+        assert!(
+            cache
+                .try_reuse(&changed, &limits, true, &mut || true)
+                .unwrap()
+                .is_none()
+        );
+        let mut wrong_kind = selected.clone();
+        wrong_kind
+            .iter_mut()
+            .find(|key| key.id == oid(format, child))
+            .unwrap()
+            .object_type = ObjectType::Tree;
+        assert!(
+            cache
+                .try_reuse(&wrong_kind, &limits, true, &mut || true)
+                .unwrap()
+                .is_none()
+        );
+        // An invalid layout hint must lose only the replay opportunity.
+        let change_digest = || {
+            let mut state = cache.state.lock().unwrap();
+            state.last_hybrid.as_mut().unwrap().sha256[0] ^= 1;
+        };
+        change_digest();
+        let fallback = cache
+            .try_reuse(&selected, &limits, true, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.receipt().profile(), "received-pack-select-v1");
+        assert_eq!(fallback.into_bytes().unwrap(), converted);
+        change_digest();
+        // Corrupting even the omitted overlapping entry invalidates that source.
+        {
+            let mut state = cache.state.lock().unwrap();
+            let thin = Arc::get_mut(&mut state.entries[0]).unwrap();
+            let omitted = thin
+                .objects
+                .iter_mut()
+                .find(|object| object.id == oid(format, child))
+                .unwrap();
+            omitted.bytes += 1;
+        }
+        assert!(
+            cache
+                .try_reuse(&selected, &limits, true, &mut || true)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 

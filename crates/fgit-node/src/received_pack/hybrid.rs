@@ -90,8 +90,18 @@ impl HybridPackReceipt {
     }
 }
 
+/// A hint for one self-contained output whose native suffix was independently
+/// captured. The full-byte digest guards layout, never object authorization.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Replay {
+    pub(super) count: u32,
+    pub(super) suffix: GitOid,
+    pub(super) sha256: [u8; 32],
+}
+
 /// Private custody and exact complement of a caller-authorized selection.
-pub(crate) struct PartialReceivedPack {
+pub(crate) struct PartialReceivedPack<'a> {
+    cache: &'a ReceivedPackCache,
     received: ReceivedPackPayload,
     missing: Vec<PackOrderKey>,
     native_limits: PackLimits,
@@ -99,13 +109,13 @@ pub(crate) struct PartialReceivedPack {
     total_entry_bytes: usize,
 }
 
-pub(super) fn prepare(
-    cache: &ReceivedPackCache,
+pub(super) fn prepare<'a>(
+    cache: &'a ReceivedPackCache,
     keys: &[PackOrderKey],
     limits: &PackLimits,
     held: &[(GitOid, ObjectType)],
     live: &mut impl FnMut() -> bool,
-) -> Result<Option<PartialReceivedPack>, PackWriteError> {
+) -> Result<Option<PartialReceivedPack<'a>>, PackWriteError> {
     let Some(selection) = selective::partial(cache, keys, limits, held, live)? else {
         return Ok(None);
     };
@@ -138,6 +148,7 @@ pub(super) fn prepare(
     native_limits.max_entries = entries;
     check(live)?;
     Ok(Some(PartialReceivedPack {
+        cache,
         received: selection.received,
         missing: selection.missing,
         native_limits,
@@ -146,7 +157,7 @@ pub(super) fn prepare(
     }))
 }
 
-impl PartialReceivedPack {
+impl PartialReceivedPack<'_> {
     pub(crate) fn missing_keys(&self) -> &[PackOrderKey] {
         &self.missing
     }
@@ -294,6 +305,23 @@ impl PartialReceivedPack {
         let pack = spool
             .into_promoted()
             .ok_or(PackWriteError::PromotionRefused)?;
+        // Record only completed, self-contained hybrids. A subsequent
+        // selective pass would otherwise rewrite the entire suffix to REF
+        // when its objects overlap the earlier, partially usable sources.
+        if receipt.external_base_count() == 0
+            && receipt.written.delta_count != 0
+            && let Ok(mut state) = self.cache.state.lock()
+            && state
+                .entries
+                .iter()
+                .any(|entry| entry.receipt.checksum == receipt.written.checksum)
+        {
+            state.last_hybrid = Some(Replay {
+                count: receipt.object_count,
+                suffix: receipt.written.checksum,
+                sha256: receipt.sha256,
+            });
+        }
         Ok((pack, receipt))
     }
 }
