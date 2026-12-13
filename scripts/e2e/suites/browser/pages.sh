@@ -187,6 +187,27 @@ def editor_modules_match():
 
 check("PAGES-212", "Chrome loaded exactly the reviewed binary editor modules from this source tree",
       editor_modules_match)
+def indexed_search():
+    result = step("search", "read")["indexed"]
+    original = canonical["indexed_readme"]
+    return (api("search", "read") == [("source/search", 200), ("source/search-index", 200), ("source/blob", 200)]
+            and result["defaultProfile"] == "ascii-word-postings-v1"
+            and "Unicode 17" in result["results"]
+            and "revalidated the same commit and tree across changed repository metadata" in result["results"]
+            and tips["main"] in result["snapshot"]
+            and summary["index_token"] in result["snapshot"]
+            and result["status"].startswith("Native blob bytes and all indexed first-word spans verified.")
+            and result["path"] == "README" and original["blob"] in result["file"]
+            and result["matches"] == ["İSTANBUL", "東京"]
+            and all(f"content bytes [{a}, {b})" in result["file"] for a, b in original["spans"]))
+
+check("PAGES-213", "Chrome revalidates a Unicode index after metadata changes and verifies original Git byte spans",
+      indexed_search)
+check("PAGES-214", "both search requests without repository read scope stop at 403 before any blob request",
+      lambda: api("search", "forbidden") == [("source/search", 403), ("source/search-index", 403)]
+      and REFUSED in step("search", "forbidden")["indexed"]["status"]
+      and not step("search", "forbidden")["indexed"]["results"]
+      and not step("search", "forbidden")["indexed"]["file"])
 for ident, ok, description in rows:
     print(f"{ident}\t{str(ok).lower()}\t{description}")
 PY
@@ -197,7 +218,7 @@ while IFS=$'\t' read -r ident observed description; do
   fge_assert_eq "$ident" true "$observed" "$description"
   rows=$((rows + 1))
 done < <(checks)
-# 4 read-only pages x 4 checks + 9 writing pages x 5 checks + 13 canonical and module checks.
-fge_assert_eq PAGES-299 74 "$rows" 'every planned check produced a row'
+# 4 read-only pages x 4 checks + 9 writing pages x 5 checks + 15 independent checks.
+fge_assert_eq PAGES-299 76 "$rows" 'every planned check produced a row'
 
 fge_phase teardown

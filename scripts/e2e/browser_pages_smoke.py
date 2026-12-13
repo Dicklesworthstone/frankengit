@@ -61,6 +61,7 @@ def run(args: list, env: dict[str, str], cwd: Path | None = None) -> str:
 def git_env(root: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(HOME=str(root / "home"), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_HTTP_USER_AGENT="frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)",
                GIT_AUTHOR_NAME="Pages Fixture", GIT_AUTHOR_EMAIL="pages@example.invalid",
                GIT_COMMITTER_NAME="Pages Fixture", GIT_COMMITTER_EMAIL="pages@example.invalid",
                GIT_AUTHOR_DATE="1700000000 +0000", GIT_COMMITTER_DATE="1700000000 +0000")
@@ -96,7 +97,7 @@ def seed(source: Path, env: dict[str, str]) -> dict:
     run(["git", "-C", source, "checkout", "-q", "-b", "topic", second], env)
     topic = commit("topic work", {"src/topic.rs": "pub fn topic() {}\n"})
     run(["git", "-C", source, "checkout", "-q", "main"], env)
-    main = commit("main moves on", {"README": "Pages fixture\nThe needle word is gazpacho.\nMore.\n"})
+    main = commit("main moves on", {"README": "Pages fixture\nThe needle word is gazpacho.\nMore.\n東京 İSTANBUL\n"})
     return {"first": first, "second": second, "main": main, "feature": feature, "topic": topic}
 
 
@@ -125,6 +126,15 @@ def exercise(fg: str, chrome: str, node: str, root: Path, only: list[str]) -> di
     tips = seed(root / "source", env)
     run([fg, "init", state, TENANT, REPOSITORY, "sha1"], env)
     run([fg, "import", state, TENANT, REPOSITORY, PRINCIPAL, "pages-fixture", root / "source"], env)
+    # Publish before the issue and PR writes. The page must preserve the
+    # original checkpoint while revalidating the unchanged Git commit.
+    summary: dict = {"type": "browser_pages_summary", "tips": tips}
+    if not only or "search" in only:
+        index = json.loads(run([fg, "index", state, TENANT, REPOSITORY, "sha1", "refs/heads/main",
+                                "build", "genesis", "--token-profile", "unicode-word-postings-v1"], env))
+        require(index["source_commit"] == tips["main"] and index["token_profile"] == "unicode-word-postings-v1",
+                "writer did not index the selected main commit with Unicode")
+        summary["index_token"] = index["index_token"]
     tips["bundled"] = bundle(root / "source", env, root / "bundled.bundle")
     header = run([fg, "serve-http", state, TENANT, REPOSITORY, "127.0.0.1:0", "--trusted-local",
                   "--print-credentials-header"], env)
@@ -140,7 +150,6 @@ def exercise(fg: str, chrome: str, node: str, root: Path, only: list[str]) -> di
                           "--allow-issues", "--allow-pulls", "--allow-source", "--allow-outcomes",
                           "--continuous", "--stop-file", stop]],
         env=env, stdout=out_path.open("w"), stderr=err_path.open("w"))
-    summary: dict = {"type": "browser_pages_summary", "tips": tips}
     try:
         url = None
         started = time.monotonic()
@@ -177,7 +186,7 @@ def exercise(fg: str, chrome: str, node: str, root: Path, only: list[str]) -> di
         require(lines, f"probe printed nothing: {probe.stderr[-2000:]}")
         summary["browser"] = json.loads(lines[-1])
         summary["browser_probe_exit"] = probe.returncode
-        summary["canonical"] = canonical(base.rstrip("/"), tokens["full"], env, root)
+        summary["canonical"] = canonical(base.rstrip("/"), tokens["full"], env, root, tips["main"])
         stop.touch()
         process.wait(timeout=120)
         summary["server_drained_exit"] = process.returncode
@@ -188,7 +197,7 @@ def exercise(fg: str, chrome: str, node: str, root: Path, only: list[str]) -> di
     return summary
 
 
-def canonical(url: str, token: str, env: dict[str, str], root: Path) -> dict:
+def canonical(url: str, token: str, env: dict[str, str], root: Path, indexed_commit: str) -> dict:
     """What the node says after the probe, never what a page displayed.
 
     The forge rows come from the HTTP API. Every ref and the shape of every
@@ -209,6 +218,14 @@ def canonical(url: str, token: str, env: dict[str, str], root: Path) -> dict:
          url + "/", clone], env)
     listing = run(["git", "-C", clone, "for-each-ref", "--format=%(refname) %(objectname)"], env)
     facts["refs"] = dict(line.split(" ", 1) for line in listing.splitlines())
+    blob = run(["git", "-C", clone, "rev-parse", indexed_commit + ":README"], env)
+    readme = subprocess.run(["git", "-C", str(clone), "cat-file", "blob", blob],
+                            env=env, capture_output=True, check=True, timeout=TIMEOUT).stdout
+    spans = []
+    for word in ("İSTANBUL".encode(), "東京".encode()):
+        start = readme.index(word)
+        spans.append([start, start + len(word)])
+    facts["indexed_readme"] = {"blob": blob, "spans": spans}
     if "asset.bin" in run(["git", "-C", clone, "ls-tree", "--name-only", "refs/heads/main"], env).splitlines():
         asset = subprocess.run(["git", "-C", str(clone), "cat-file", "blob", "refs/heads/main:asset.bin"],
                                env=env, capture_output=True, check=True, timeout=TIMEOUT).stdout

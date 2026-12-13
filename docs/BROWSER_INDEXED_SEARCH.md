@@ -134,6 +134,14 @@ The Unicode tests exercise the browser controller and mounted controls with
 protocol fixtures. They check native blob identities, original spans, coverage
 and continuation pins. They require the project's pinned Node runtime.
 
+The real Chrome suite in `scripts/e2e/suites/browser/pages.sh` uses a
+prebuilt `FG_BIN`. It indexes a SHA-1 repository before creating an issue
+and a pull request, then selects Unicode 17 through the served page. The
+page must revalidate the unchanged commit, retain the original index token
+and highlight `İSTANBUL` and `東京` at the byte ranges read from a stock
+Git clone. A second grant without repository read permission must receive
+HTTP 403 on both literal and indexed search without requesting any blob.
+
 ### Historical ASCII implementation run
 
 The implementation run passed 82 focused tests: 64 client/protocol cases and 18
