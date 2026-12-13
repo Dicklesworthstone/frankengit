@@ -100,11 +100,20 @@ fn execute(cli: CliArgs) -> Result<ExitCode, ExecFailure> {
     if let Some(cp_in_path) = &cli.checkpoint_in {
         let raw = read_bounded_bytes(cp_in_path)?;
         let cp = OrgImpactCheckpoint::decode_bytes(&raw)?;
+        if cp.seed != request.seed {
+            return Err(ExecFailure::Refusal(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint seed does not match --seed",
+            )));
+        }
+        if cp.budget != request.budget {
+            return Err(ExecFailure::Refusal(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint budget does not match requested work budget",
+            )));
+        }
         let step_cap = cli
             .max_edges_per_step
             .unwrap_or_else(|| cli.budget.max_total_visited_edges.saturating_add(1).max(1));
-        let outcome =
-            OrgImpactEngine::resume_checkpoint(&snapshot, &auth, &live, cp, step_cap)?;
+        let outcome = OrgImpactEngine::resume_checkpoint(&snapshot, &auth, &live, cp, step_cap)?;
         return emit_step_outcome(outcome, cli.checkpoint_out.as_deref());
     }
 
@@ -124,7 +133,8 @@ fn execute(cli: CliArgs) -> Result<ExitCode, ExecFailure> {
         final_outcome = Some(outcome);
     }
 
-    let outcome = final_outcome.ok_or_else(|| ExecFailure::Input("repeat must be >= 1".to_owned()))?;
+    let outcome =
+        final_outcome.ok_or_else(|| ExecFailure::Input("repeat must be >= 1".to_owned()))?;
     emit_execution_outcome(&outcome);
     if cli.repeat > 1 {
         durations_us.sort_unstable();
@@ -223,7 +233,10 @@ fn emit_execution_outcome(outcome: &OrgImpactExecutionOutcome) {
                 "result_root={}",
                 hex_bytes(report.witness.result_root.bytes().as_bytes())
             );
-            println!("bound_repositories={}", report.witness.bound_repositories.len());
+            println!(
+                "bound_repositories={}",
+                report.witness.bound_repositories.len()
+            );
             println!("tie_break_policy={}", report.witness.tie_break_policy);
             println!(
                 "total_authorized_nodes={}",
@@ -259,7 +272,8 @@ fn emit_execution_outcome(outcome: &OrgImpactExecutionOutcome) {
                 } => {
                     println!(
                         "arch_shape=cyclic feedback_edges={}",
-                        minimum_feedback_edges.map_or_else(|| "bounded".to_owned(), |v| v.to_string())
+                        minimum_feedback_edges
+                            .map_or_else(|| "bounded".to_owned(), |v| v.to_string())
                     );
                 }
             }
@@ -272,7 +286,9 @@ fn emit_execution_outcome(outcome: &OrgImpactExecutionOutcome) {
                 let sup_str: Vec<String> = path
                     .superseded_artifacts
                     .iter()
-                    .map(|(n, rep)| format!("{}=>{}", format_node(n), hex_bytes(rep.bytes().as_bytes())))
+                    .map(|(n, rep)| {
+                        format!("{}=>{}", format_node(n), hex_bytes(rep.bytes().as_bytes()))
+                    })
                     .collect();
                 println!(
                     "path[{idx}]=hops={} nodes={} edges={} superseded={}",
@@ -475,14 +491,17 @@ fn read_bounded_bytes(path: &str) -> Result<Vec<u8>, ExecFailure> {
     let meta = fs::metadata(path)
         .map_err(|err| ExecFailure::Input(format!("cannot stat input file: {err}")))?;
     if meta.len() > MAX_INPUT_FILE_BYTES {
-        return Err(ExecFailure::Input("input file exceeds 4 MiB bound".to_owned()));
+        return Err(ExecFailure::Input(
+            "input file exceeds 4 MiB bound".to_owned(),
+        ));
     }
     fs::read(path).map_err(|err| ExecFailure::Input(format!("cannot read input file: {err}")))
 }
 
 fn read_bounded_text(path: &str) -> Result<String, ExecFailure> {
     let raw = read_bounded_bytes(path)?;
-    String::from_utf8(raw).map_err(|_| ExecFailure::Input("input file is not valid UTF-8".to_owned()))
+    String::from_utf8(raw)
+        .map_err(|_| ExecFailure::Input("input file is not valid UTF-8".to_owned()))
 }
 
 fn parse_manifest(text: &str) -> Result<OrgImpactSnapshot, ExecFailure> {
@@ -502,24 +521,46 @@ fn parse_manifest(text: &str) -> Result<OrgImpactSnapshot, ExecFailure> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts[0] {
             "org" if parts.len() == 2 => {
-                organization = Some(
-                    TenantId::from_hex(parts[1])
-                        .map_err(|_| ExecFailure::Input(format!("line {}: bad org id", line_no + 1)))?,
-                );
+                if organization.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "line {}: duplicate org",
+                        line_no + 1
+                    )));
+                }
+                organization = Some(TenantId::from_hex(parts[1]).map_err(|_| {
+                    ExecFailure::Input(format!("line {}: bad org id", line_no + 1))
+                })?);
             }
             "policy_snapshot" if parts.len() == 2 => {
+                if policy_snapshot.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "line {}: duplicate policy_snapshot",
+                        line_no + 1
+                    )));
+                }
                 policy_snapshot = Some(parse_principal_snapshot_hex(parts[1])?);
             }
             "policy_epoch" if parts.len() == 2 => {
-                let v: u64 = parts[1]
-                    .parse()
-                    .map_err(|_| ExecFailure::Input(format!("line {}: bad policy_epoch", line_no + 1)))?;
-                policy_epoch = Some(
-                    PolicyEpoch::try_new(v)
-                        .map_err(|_| ExecFailure::Input(format!("line {}: zero policy_epoch", line_no + 1)))?,
-                );
+                if policy_epoch.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "line {}: duplicate policy_epoch",
+                        line_no + 1
+                    )));
+                }
+                let v: u64 = parts[1].parse().map_err(|_| {
+                    ExecFailure::Input(format!("line {}: bad policy_epoch", line_no + 1))
+                })?;
+                policy_epoch = Some(PolicyEpoch::try_new(v).map_err(|_| {
+                    ExecFailure::Input(format!("line {}: zero policy_epoch", line_no + 1))
+                })?);
             }
             "membership_epoch" if parts.len() == 2 => {
+                if membership_epoch.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "line {}: duplicate membership_epoch",
+                        line_no + 1
+                    )));
+                }
                 membership_epoch = Some(parts[1].parse::<u64>().map_err(|_| {
                     ExecFailure::Input(format!("line {}: bad membership_epoch", line_no + 1))
                 })?);
@@ -537,29 +578,38 @@ fn parse_manifest(text: &str) -> Result<OrgImpactSnapshot, ExecFailure> {
                 let decision_root = parse_rcr_hex(parts[6])?;
                 let graph_generation_id = parse_gen_hex(parts[7])?;
                 let graph_authority_class = parse_authority_class(parts[8])?;
-                let extraction_profile = BuilderProfileId::try_new(parts[9].as_bytes()).map_err(|_| {
-                    ExecFailure::Input(format!("line {}: bad extraction_profile", line_no + 1))
-                })?;
+                let extraction_profile =
+                    BuilderProfileId::try_new(parts[9].as_bytes()).map_err(|_| {
+                        ExecFailure::Input(format!("line {}: bad extraction_profile", line_no + 1))
+                    })?;
                 let force_push_epoch: u64 = parts[10].parse().map_err(|_| {
                     ExecFailure::Input(format!("line {}: bad force_push_epoch", line_no + 1))
                 })?;
                 let retained_generation = parse_bool(parts[11])?;
-                repositories.insert(
-                    repo_id,
-                    RepoSnapshotBinding {
-                        repository_id: repo_id,
-                        incarnation_id,
-                        hash_algorithm,
-                        head_oid,
-                        authority_head_id,
-                        decision_root,
-                        graph_generation_id,
-                        graph_authority_class,
-                        extraction_profile,
-                        force_push_epoch,
-                        retained_generation,
-                    },
-                );
+                if repositories
+                    .insert(
+                        repo_id,
+                        RepoSnapshotBinding {
+                            repository_id: repo_id,
+                            incarnation_id,
+                            hash_algorithm,
+                            head_oid,
+                            authority_head_id,
+                            decision_root,
+                            graph_generation_id,
+                            graph_authority_class,
+                            extraction_profile,
+                            force_push_epoch,
+                            retained_generation,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(ExecFailure::Input(format!(
+                        "line {}: duplicate repo binding",
+                        line_no + 1
+                    )));
+                }
             }
             "node" if parts.len() == 2 => {
                 nodes.push(parse_node_spec(parts[1])?);
@@ -592,7 +642,8 @@ fn parse_manifest(text: &str) -> Result<OrgImpactSnapshot, ExecFailure> {
     }
 
     Ok(OrgImpactSnapshot {
-        organization: organization.ok_or_else(|| ExecFailure::Input("manifest missing org".to_owned()))?,
+        organization: organization
+            .ok_or_else(|| ExecFailure::Input("manifest missing org".to_owned()))?,
         policy_snapshot: policy_snapshot
             .ok_or_else(|| ExecFailure::Input("manifest missing policy_snapshot".to_owned()))?,
         policy_epoch: policy_epoch
@@ -620,15 +671,32 @@ fn parse_live(text: &str) -> Result<OrgLiveState, ExecFailure> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts[0] {
             "org" if parts.len() == 2 => {
-                organization = Some(
-                    TenantId::from_hex(parts[1])
-                        .map_err(|_| ExecFailure::Input(format!("live line {}: bad org", line_no + 1)))?,
-                );
+                if organization.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "live line {}: duplicate org",
+                        line_no + 1
+                    )));
+                }
+                organization = Some(TenantId::from_hex(parts[1]).map_err(|_| {
+                    ExecFailure::Input(format!("live line {}: bad org", line_no + 1))
+                })?);
             }
             "policy_snapshot" if parts.len() == 2 => {
+                if policy_snapshot.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "live line {}: duplicate policy_snapshot",
+                        line_no + 1
+                    )));
+                }
                 policy_snapshot = Some(parse_principal_snapshot_hex(parts[1])?);
             }
             "policy_epoch" if parts.len() == 2 => {
+                if policy_epoch.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "live line {}: duplicate policy_epoch",
+                        line_no + 1
+                    )));
+                }
                 let v: u64 = parts[1].parse().map_err(|_| {
                     ExecFailure::Input(format!("live line {}: bad policy_epoch", line_no + 1))
                 })?;
@@ -637,6 +705,12 @@ fn parse_live(text: &str) -> Result<OrgLiveState, ExecFailure> {
                 })?);
             }
             "membership_epoch" if parts.len() == 2 => {
+                if membership_epoch.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "live line {}: duplicate membership_epoch",
+                        line_no + 1
+                    )));
+                }
                 membership_epoch = Some(parts[1].parse::<u64>().map_err(|_| {
                     ExecFailure::Input(format!("live line {}: bad membership_epoch", line_no + 1))
                 })?);
@@ -655,17 +729,25 @@ fn parse_live(text: &str) -> Result<OrgLiveState, ExecFailure> {
                 })?;
                 let retained_generation = parse_bool(parts[6])?;
                 let active_member = parse_bool(parts[7])?;
-                repositories.insert(
-                    repo_id,
-                    RepoLiveAuthority {
-                        incarnation_id,
-                        decision_root,
-                        graph_generation_id,
-                        force_push_epoch,
-                        retained_generation,
-                        active_member,
-                    },
-                );
+                if repositories
+                    .insert(
+                        repo_id,
+                        RepoLiveAuthority {
+                            incarnation_id,
+                            decision_root,
+                            graph_generation_id,
+                            force_push_epoch,
+                            retained_generation,
+                            active_member,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(ExecFailure::Input(format!(
+                        "live line {}: duplicate live_repo",
+                        line_no + 1
+                    )));
+                }
             }
             _ => {
                 return Err(ExecFailure::Input(format!(
@@ -677,7 +759,8 @@ fn parse_live(text: &str) -> Result<OrgLiveState, ExecFailure> {
     }
 
     Ok(OrgLiveState {
-        organization: organization.ok_or_else(|| ExecFailure::Input("live missing org".to_owned()))?,
+        organization: organization
+            .ok_or_else(|| ExecFailure::Input("live missing org".to_owned()))?,
         policy_snapshot: policy_snapshot
             .ok_or_else(|| ExecFailure::Input("live missing policy_snapshot".to_owned()))?,
         policy_epoch: policy_epoch
@@ -702,14 +785,32 @@ fn parse_auth(text: &str) -> Result<OrgAuthorizationView, ExecFailure> {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts[0] {
             "principal" if parts.len() == 2 => {
+                if principal.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "auth line {}: duplicate principal",
+                        line_no + 1
+                    )));
+                }
                 principal = Some(PrincipalId::from_hex(parts[1]).map_err(|_| {
                     ExecFailure::Input(format!("auth line {}: bad principal", line_no + 1))
                 })?);
             }
             "policy_snapshot" if parts.len() == 2 => {
+                if policy_snapshot.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "auth line {}: duplicate policy_snapshot",
+                        line_no + 1
+                    )));
+                }
                 policy_snapshot = Some(parse_principal_snapshot_hex(parts[1])?);
             }
             "policy_epoch" if parts.len() == 2 => {
+                if policy_epoch.is_some() {
+                    return Err(ExecFailure::Input(format!(
+                        "auth line {}: duplicate policy_epoch",
+                        line_no + 1
+                    )));
+                }
                 let v: u64 = parts[1].parse().map_err(|_| {
                     ExecFailure::Input(format!("auth line {}: bad policy_epoch", line_no + 1))
                 })?;
@@ -733,7 +834,8 @@ fn parse_auth(text: &str) -> Result<OrgAuthorizationView, ExecFailure> {
     }
 
     Ok(OrgAuthorizationView {
-        principal: principal.ok_or_else(|| ExecFailure::Input("auth missing principal".to_owned()))?,
+        principal: principal
+            .ok_or_else(|| ExecFailure::Input("auth missing principal".to_owned()))?,
         policy_snapshot: policy_snapshot
             .ok_or_else(|| ExecFailure::Input("auth missing policy_snapshot".to_owned()))?,
         policy_epoch: policy_epoch

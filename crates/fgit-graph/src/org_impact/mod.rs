@@ -155,15 +155,9 @@ pub enum ArtifactLifecycle {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum ImpactNodeKey {
     /// Native Git source commit in either the SHA-1 or SHA-256 domain.
-    SourceCommit {
-        repo: RepositoryId,
-        oid: GitOid,
-    },
+    SourceCommit { repo: RepositoryId, oid: GitOid },
     /// Build input capsule bound to one repository.
-    BuildCapsule {
-        repo: RepositoryId,
-        digest: Digest,
-    },
+    BuildCapsule { repo: RepositoryId, digest: Digest },
     /// Immutable built artifact produced by one repository.
     Artifact {
         repo: RepositoryId,
@@ -177,10 +171,7 @@ pub enum ImpactNodeKey {
         artifact_id: Digest,
     },
     /// Release manifest published by one repository.
-    ReleaseManifest {
-        repo: RepositoryId,
-        digest: Digest,
-    },
+    ReleaseManifest { repo: RepositoryId, digest: Digest },
 }
 
 impl ImpactNodeKey {
@@ -586,14 +577,20 @@ impl fmt::Display for OrgImpactRefusal {
                 "mixed graph generation for repository {repository_id}: pinned {pinned}, observed {observed}"
             ),
             Self::OrganizationMismatch { pinned, observed } => {
-                write!(f, "organization mismatch: pinned {pinned}, observed {observed}")
+                write!(
+                    f,
+                    "organization mismatch: pinned {pinned}, observed {observed}"
+                )
             }
             Self::SnapshotInvalidated(reason) => write!(f, "snapshot invalidated: {reason:?}"),
             Self::ResourceLimit {
                 resource,
                 observed,
                 limit,
-            } => write!(f, "resource limit exceeded for {resource}: {observed} > {limit}"),
+            } => write!(
+                f,
+                "resource limit exceeded for {resource}: {observed} > {limit}"
+            ),
             Self::InvalidLabel { field, reason } => write!(f, "invalid {field}: {reason}"),
             Self::InvalidCheckpoint(reason) => write!(f, "invalid checkpoint: {reason}"),
             Self::GraphBuilder(err) => write!(f, "graph builder refused snapshot: {err:?}"),
@@ -610,8 +607,11 @@ pub(crate) fn org_impact_digest(label: &[u8], bytes: &[u8]) -> Result<Digest, Or
     let mut body = Encoder::new();
     body.write_bytes("org_impact_digest.label", label)?;
     body.write_bytes("org_impact_digest.value", bytes)?;
-    let digest =
-        internal_digest_value(IdentityDomain::MerkleLeaf, ORG_IMPACT_SCHEMA, body.as_bytes());
+    let digest = internal_digest_value(
+        IdentityDomain::MerkleLeaf,
+        ORG_IMPACT_SCHEMA,
+        body.as_bytes(),
+    );
     Ok(Digest::new(
         internal_algorithm_id(IdentityDomain::MerkleLeaf),
         digest,
@@ -694,7 +694,10 @@ pub(crate) fn encode_impact_edge(out: &mut Encoder, edge: &ImpactEdge) -> Result
     )
 }
 
-pub(crate) fn encode_path(out: &mut Encoder, path: &ImpactEvidencePath) -> Result<(), CodecRefusal> {
+pub(crate) fn encode_path(
+    out: &mut Encoder,
+    path: &ImpactEvidencePath,
+) -> Result<(), CodecRefusal> {
     out.write_scalar(path.hops);
     out.write_sequence("path.nodes", &path.nodes, encode_node_key)?;
     out.write_sequence("path.edges", &path.edges, encode_impact_edge)?;

@@ -213,7 +213,14 @@ fn exhaustive_shortest_simple_paths_oracle(
 
     let mut pn = vec![seed.clone()];
     let mut pe = Vec::new();
-    dfs(seed, &adj, max_depth as usize, &mut pn, &mut pe, &mut all_simple);
+    dfs(
+        seed,
+        &adj,
+        max_depth as usize,
+        &mut pn,
+        &mut pe,
+        &mut all_simple,
+    );
 
     let mut min_hops: BTreeMap<ImpactNodeKey, usize> = BTreeMap::new();
     for (nodes, edges_vec) in &all_simple {
@@ -270,7 +277,11 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
 
     let r1 = binding(1, GitHashAlgorithm::Sha256, GraphAuthorityClass::Exact);
     let r2 = binding(2, GitHashAlgorithm::Sha1, GraphAuthorityClass::Exact);
-    let r3 = binding(3, GitHashAlgorithm::Sha256, GraphAuthorityClass::DeterministicDerived);
+    let r3 = binding(
+        3,
+        GitHashAlgorithm::Sha256,
+        GraphAuthorityClass::DeterministicDerived,
+    );
     let r4 = binding(4, GitHashAlgorithm::Sha1, GraphAuthorityClass::Exact);
 
     let mut repos = BTreeMap::new();
@@ -317,38 +328,188 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
 
     // 1. Acyclic + disconnected component
     let acyclic_edges = vec![
-        edge(n0.clone(), n1.clone(), ImpactEdgeKind::BuildsArtifact, ImpactEvidenceClass::E1DeterministicDerivation, b"e01", g1, g1),
-        edge(n1.clone(), n2.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"e12", g1, g2),
-        edge(n2.clone(), n4.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E4SignedAttestation, b"e24", g2, g3),
-        edge(isolated_a.clone(), isolated_b.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"iso", g4, g4),
+        edge(
+            n0.clone(),
+            n1.clone(),
+            ImpactEdgeKind::BuildsArtifact,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"e01",
+            g1,
+            g1,
+        ),
+        edge(
+            n1.clone(),
+            n2.clone(),
+            ImpactEdgeKind::ConsumesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"e12",
+            g1,
+            g2,
+        ),
+        edge(
+            n2.clone(),
+            n4.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"e24",
+            g2,
+            g3,
+        ),
+        edge(
+            isolated_a.clone(),
+            isolated_b.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"iso",
+            g4,
+            g4,
+        ),
     ];
 
     // 2. Tied diamond + downstream extension + disconnected component
     let tied_edges = vec![
-        edge(n0.clone(), n1.clone(), ImpactEdgeKind::BuildsArtifact, ImpactEvidenceClass::E1DeterministicDerivation, b"t01", g1, g1),
-        edge(n1.clone(), n2.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"t12", g1, g2),
-        edge(n1.clone(), n3.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"t13", g1, g3),
-        edge(n2.clone(), n4.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"t24", g2, g3),
-        edge(n3.clone(), n4.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"t34", g3, g3),
-        edge(isolated_a.clone(), isolated_b.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"iso2", g4, g4),
+        edge(
+            n0.clone(),
+            n1.clone(),
+            ImpactEdgeKind::BuildsArtifact,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"t01",
+            g1,
+            g1,
+        ),
+        edge(
+            n1.clone(),
+            n2.clone(),
+            ImpactEdgeKind::ConsumesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"t12",
+            g1,
+            g2,
+        ),
+        edge(
+            n1.clone(),
+            n3.clone(),
+            ImpactEdgeKind::ConsumesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"t13",
+            g1,
+            g3,
+        ),
+        edge(
+            n2.clone(),
+            n4.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"t24",
+            g2,
+            g3,
+        ),
+        edge(
+            n3.clone(),
+            n4.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"t34",
+            g3,
+            g3,
+        ),
+        edge(
+            isolated_a.clone(),
+            isolated_b.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"iso2",
+            g4,
+            g4,
+        ),
     ];
 
     // 3. Cyclic graph (back-edge to seed, 3-cycle, self-loop, plus non-minimal chord)
     let cyclic_edges = vec![
-        edge(n0.clone(), n1.clone(), ImpactEdgeKind::BuildsArtifact, ImpactEvidenceClass::E1DeterministicDerivation, b"c01", g1, g1),
-        edge(n1.clone(), n2.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"c12", g1, g2),
-        edge(n2.clone(), n3.clone(), ImpactEdgeKind::DependsOnPackage, ImpactEvidenceClass::E2MeasuredUsage, b"c23", g2, g3),
-        edge(n3.clone(), n1.clone(), ImpactEdgeKind::DependsOnPackage, ImpactEvidenceClass::E2MeasuredUsage, b"c31", g3, g1),
-        edge(n2.clone(), n0.clone(), ImpactEdgeKind::DependsOnCommit, ImpactEvidenceClass::E2MeasuredUsage, b"c20", g2, g1),
-        edge(n2.clone(), n2.clone(), ImpactEdgeKind::DependsOnPackage, ImpactEvidenceClass::E2MeasuredUsage, b"c22", g2, g2),
-        edge(n3.clone(), n4.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E4SignedAttestation, b"c34", g3, g3),
-        edge(n1.clone(), n4.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E4SignedAttestation, b"c14-shortcut", g1, g3),
+        edge(
+            n0.clone(),
+            n1.clone(),
+            ImpactEdgeKind::BuildsArtifact,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"c01",
+            g1,
+            g1,
+        ),
+        edge(
+            n1.clone(),
+            n2.clone(),
+            ImpactEdgeKind::ConsumesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"c12",
+            g1,
+            g2,
+        ),
+        edge(
+            n2.clone(),
+            n3.clone(),
+            ImpactEdgeKind::DependsOnPackage,
+            ImpactEvidenceClass::E2MeasuredUsage,
+            b"c23",
+            g2,
+            g3,
+        ),
+        edge(
+            n3.clone(),
+            n1.clone(),
+            ImpactEdgeKind::DependsOnPackage,
+            ImpactEvidenceClass::E2MeasuredUsage,
+            b"c31",
+            g3,
+            g1,
+        ),
+        edge(
+            n2.clone(),
+            n0.clone(),
+            ImpactEdgeKind::DependsOnCommit,
+            ImpactEvidenceClass::E2MeasuredUsage,
+            b"c20",
+            g2,
+            g1,
+        ),
+        edge(
+            n2.clone(),
+            n2.clone(),
+            ImpactEdgeKind::DependsOnPackage,
+            ImpactEvidenceClass::E2MeasuredUsage,
+            b"c22",
+            g2,
+            g2,
+        ),
+        edge(
+            n3.clone(),
+            n4.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"c34",
+            g3,
+            g3,
+        ),
+        edge(
+            n1.clone(),
+            n4.clone(),
+            ImpactEdgeKind::PublishesRelease,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"c14-shortcut",
+            g1,
+            g3,
+        ),
     ];
 
     // 4. Disconnected seed (zero reachable nodes)
-    let disconnected_edges = vec![
-        edge(isolated_a.clone(), isolated_b.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"d1", g4, g4),
-    ];
+    let disconnected_edges = vec![edge(
+        isolated_a.clone(),
+        isolated_b.clone(),
+        ImpactEdgeKind::PublishesRelease,
+        ImpactEvidenceClass::E1DeterministicDerivation,
+        b"d1",
+        g4,
+        g4,
+    )];
 
     let scenarios = [
         ("acyclic", acyclic_edges, false, false),
@@ -385,7 +546,10 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
             let OrgImpactExecutionOutcome::Explained(report) = outcome else {
                 panic!("scenario {name} expected Explained");
             };
-            assert_eq!(report.authority_fence(), ArchitectureAdvisoryFence::AdvisoryOnly);
+            assert_eq!(
+                report.authority_fence(),
+                ArchitectureAdvisoryFence::AdvisoryOnly
+            );
             assert_eq!(
                 report.ordered_paths, oracle,
                 "scenario {name} diverged from exhaustive oracle"
@@ -404,7 +568,10 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
             if expect_cycles {
                 assert!(report.counters.cycle_back_edges >= 2);
                 assert!(
-                    matches!(report.architecture.shape, ArchitectureGraphShape::Cyclic { .. }),
+                    matches!(
+                        report.architecture.shape,
+                        ArchitectureGraphShape::Cyclic { .. }
+                    ),
                     "cyclic scenario must report cyclic architecture shape"
                 );
                 assert!(
@@ -484,11 +651,51 @@ fn interrupt_and_resume_with_serialized_checkpoint_matches_uninterrupted_run() {
         repositories: repos,
         nodes: vec![c1.clone()],
         edges: vec![
-            edge(c1.clone(), art.clone(), ImpactEdgeKind::BuildsArtifact, ImpactEvidenceClass::E1DeterministicDerivation, b"s1", g1, g1),
-            edge(art.clone(), dep_a.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"s2", g1, g2),
-            edge(art.clone(), dep_b.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"s3", g1, g3),
-            edge(dep_a.clone(), rel.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"s4", g2, g3),
-            edge(dep_b.clone(), rel.clone(), ImpactEdgeKind::PublishesRelease, ImpactEvidenceClass::E1DeterministicDerivation, b"s5", g3, g3),
+            edge(
+                c1.clone(),
+                art.clone(),
+                ImpactEdgeKind::BuildsArtifact,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"s1",
+                g1,
+                g1,
+            ),
+            edge(
+                art.clone(),
+                dep_a.clone(),
+                ImpactEdgeKind::ConsumesArtifact,
+                ImpactEvidenceClass::E4SignedAttestation,
+                b"s2",
+                g1,
+                g2,
+            ),
+            edge(
+                art.clone(),
+                dep_b.clone(),
+                ImpactEdgeKind::ConsumesArtifact,
+                ImpactEvidenceClass::E4SignedAttestation,
+                b"s3",
+                g1,
+                g3,
+            ),
+            edge(
+                dep_a.clone(),
+                rel.clone(),
+                ImpactEdgeKind::PublishesRelease,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"s4",
+                g2,
+                g3,
+            ),
+            edge(
+                dep_b.clone(),
+                rel.clone(),
+                ImpactEdgeKind::PublishesRelease,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"s5",
+                g3,
+                g3,
+            ),
         ],
     };
     let live = live_from_snapshot(&snapshot);
@@ -522,11 +729,16 @@ fn interrupt_and_resume_with_serialized_checkpoint_matches_uninterrupted_run() {
                 Err(OrgImpactRefusal::InvalidCheckpoint(_))
             ));
 
-            outcome = OrgImpactEngine::resume_checkpoint(&snapshot, &auth, &live, decoded, step_cap)
-                .unwrap();
+            outcome =
+                OrgImpactEngine::resume_checkpoint(&snapshot, &auth, &live, decoded, step_cap)
+                    .unwrap();
         }
-        assert!(suspensions >= 2, "must suspend multiple times for step_cap={step_cap}");
-        let OrgImpactStepOutcome::Completed(OrgImpactExecutionOutcome::Explained(resumed)) = outcome
+        assert!(
+            suspensions >= 2,
+            "must suspend multiple times for step_cap={step_cap}"
+        );
+        let OrgImpactStepOutcome::Completed(OrgImpactExecutionOutcome::Explained(resumed)) =
+            outcome
         else {
             panic!("expected Completed Explained");
         };
@@ -535,9 +747,15 @@ fn interrupt_and_resume_with_serialized_checkpoint_matches_uninterrupted_run() {
         assert_eq!(resumed.omissions, direct.omissions);
         assert_eq!(resumed.architecture, direct.architecture);
         assert_eq!(resumed.witness, direct.witness);
-        assert_eq!(resumed.counters.visited_edges, direct.counters.visited_edges);
+        assert_eq!(
+            resumed.counters.visited_edges,
+            direct.counters.visited_edges
+        );
         assert_eq!(resumed.counters.output_bytes, direct.counters.output_bytes);
-        assert_eq!(resumed.counters.witness_bytes, direct.counters.witness_bytes);
+        assert_eq!(
+            resumed.counters.witness_bytes,
+            direct.counters.witness_bytes
+        );
         assert!(resumed.counters.steps_executed > 1);
     }
 }
@@ -615,7 +833,9 @@ fn mixed_generations_and_invalidation_triggers_fail_closed_with_permitted_twins(
 
     // 3. Hash domain mismatch (SHA-1 commit inside SHA-256 repo) refused.
     let mut bad_domain_snap = base_snapshot.clone();
-    bad_domain_snap.nodes.push(commit_sha1(r_prod.repository_id, 7));
+    bad_domain_snap
+        .nodes
+        .push(commit_sha1(r_prod.repository_id, 7));
     assert!(matches!(
         OrgImpactEngine::run_query(&bad_domain_snap, &auth, &base_live, &req),
         Err(OrgImpactRefusal::HashDomainMismatch { .. })
@@ -753,11 +973,51 @@ fn authorization_non_interference_and_revocation_leak_zero_paths_bytes_or_counts
         }
         let mut nodes = vec![c1.clone(), c2.clone(), unrelated_commit.clone()];
         let mut edges = vec![
-            edge(c1.clone(), art_v1.clone(), ImpactEdgeKind::BuildsArtifact, ImpactEvidenceClass::E1DeterministicDerivation, b"b1", g_p, g_p),
-            edge(c2.clone(), art_v2.clone(), ImpactEdgeKind::BuildsArtifact, ImpactEvidenceClass::E1DeterministicDerivation, b"b2", g_p, g_p),
-            edge(art_v1.clone(), art_v2.clone(), ImpactEdgeKind::SupersedesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"sup", g_p, g_p),
-            edge(art_v1.clone(), dep_old.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"co", g_p, g_o),
-            edge(art_v2.clone(), dep_new.clone(), ImpactEdgeKind::ConsumesArtifact, ImpactEvidenceClass::E4SignedAttestation, b"cn", g_p, g_n),
+            edge(
+                c1.clone(),
+                art_v1.clone(),
+                ImpactEdgeKind::BuildsArtifact,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"b1",
+                g_p,
+                g_p,
+            ),
+            edge(
+                c2.clone(),
+                art_v2.clone(),
+                ImpactEdgeKind::BuildsArtifact,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"b2",
+                g_p,
+                g_p,
+            ),
+            edge(
+                art_v1.clone(),
+                art_v2.clone(),
+                ImpactEdgeKind::SupersedesArtifact,
+                ImpactEvidenceClass::E4SignedAttestation,
+                b"sup",
+                g_p,
+                g_p,
+            ),
+            edge(
+                art_v1.clone(),
+                dep_old.clone(),
+                ImpactEdgeKind::ConsumesArtifact,
+                ImpactEvidenceClass::E4SignedAttestation,
+                b"co",
+                g_p,
+                g_o,
+            ),
+            edge(
+                art_v2.clone(),
+                dep_new.clone(),
+                ImpactEdgeKind::ConsumesArtifact,
+                ImpactEvidenceClass::E4SignedAttestation,
+                b"cn",
+                g_p,
+                g_n,
+            ),
         ];
         if include_secret {
             repos.insert(r_secret.repository_id, r_secret.clone());
@@ -865,9 +1125,13 @@ fn authorization_non_interference_and_revocation_leak_zero_paths_bytes_or_counts
         seed: secret_commit.clone(),
         budget: OrgImpactWorkBudget::default(),
     };
-    let hidden_seed_full =
-        OrgImpactEngine::run_query(&full_org_v1, &restricted_auth_v1, &full_live_v1, &req_secret)
-            .unwrap();
+    let hidden_seed_full = OrgImpactEngine::run_query(
+        &full_org_v1,
+        &restricted_auth_v1,
+        &full_live_v1,
+        &req_secret,
+    )
+    .unwrap();
     let hidden_seed_control = OrgImpactEngine::run_query(
         &control_org_v1,
         &restricted_auth_v1,
@@ -886,8 +1150,7 @@ fn authorization_non_interference_and_revocation_leak_zero_paths_bytes_or_counts
     //    and a fresh epoch-2 query MUST equal the clean-room epoch-2 control bit-for-bit.
     let mut sess =
         OrgImpactEngine::begin_query(&full_org_v1, &full_auth_v1, &full_live_v1, &req_c2).unwrap();
-    let OrgImpactStepOutcome::Suspended(pre_revocation_cp) =
-        sess.step(&full_live_v1, 1).unwrap()
+    let OrgImpactStepOutcome::Suspended(pre_revocation_cp) = sess.step(&full_live_v1, 1).unwrap()
     else {
         panic!("expected suspended checkpoint");
     };
@@ -917,15 +1180,10 @@ fn authorization_non_interference_and_revocation_leak_zero_paths_bytes_or_counts
     ));
 
     let post_revocation_full =
-        OrgImpactEngine::run_query(&full_org_v2, &revoked_auth_v2, &full_live_v2, &req_c2)
+        OrgImpactEngine::run_query(&full_org_v2, &revoked_auth_v2, &full_live_v2, &req_c2).unwrap();
+    let post_revocation_control =
+        OrgImpactEngine::run_query(&control_org_v2, &revoked_auth_v2, &control_live_v2, &req_c2)
             .unwrap();
-    let post_revocation_control = OrgImpactEngine::run_query(
-        &control_org_v2,
-        &revoked_auth_v2,
-        &control_live_v2,
-        &req_c2,
-    )
-    .unwrap();
     assert_eq!(post_revocation_full, post_revocation_control);
 
     // 5. Old artifact after replacement: querying c1 flags art_v1 as Superseded by art_v2
@@ -935,8 +1193,7 @@ fn authorization_non_interference_and_revocation_leak_zero_paths_bytes_or_counts
         budget: OrgImpactWorkBudget::default(),
     };
     let OrgImpactExecutionOutcome::Explained(c1_report) =
-        OrgImpactEngine::run_query(&full_org_v2, &revoked_auth_v2, &full_live_v2, &req_c1)
-            .unwrap()
+        OrgImpactEngine::run_query(&full_org_v2, &revoked_auth_v2, &full_live_v2, &req_c1).unwrap()
     else {
         panic!("expected Explained for c1");
     };
@@ -957,7 +1214,11 @@ fn work_bounds_emit_explicit_omissions_and_preserve_weakest_authority_class() {
     let principal = PrincipalId::from_bytes([0x88; 16]);
     let p_snap = policy_snap(20);
     let r1 = binding(41, GitHashAlgorithm::Sha256, GraphAuthorityClass::Exact);
-    let r2 = binding(42, GitHashAlgorithm::Sha256, GraphAuthorityClass::Statistical);
+    let r2 = binding(
+        42,
+        GitHashAlgorithm::Sha256,
+        GraphAuthorityClass::Statistical,
+    );
 
     let mut repos = BTreeMap::new();
     repos.insert(r1.repository_id, r1.clone());
@@ -984,9 +1245,33 @@ fn work_bounds_emit_explicit_omissions_and_preserve_weakest_authority_class() {
         repositories: repos,
         nodes: vec![n0.clone()],
         edges: vec![
-            edge(n0.clone(), n1.clone(), ImpactEdgeKind::DependsOnCommit, ImpactEvidenceClass::E1DeterministicDerivation, b"w1", g1, g1),
-            edge(n1.clone(), n2.clone(), ImpactEdgeKind::DependsOnCommit, ImpactEvidenceClass::E1DeterministicDerivation, b"w2", g1, g2),
-            edge(n2.clone(), n3.clone(), ImpactEdgeKind::DependsOnCommit, ImpactEvidenceClass::E1DeterministicDerivation, b"w3", g2, g2),
+            edge(
+                n0.clone(),
+                n1.clone(),
+                ImpactEdgeKind::DependsOnCommit,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"w1",
+                g1,
+                g1,
+            ),
+            edge(
+                n1.clone(),
+                n2.clone(),
+                ImpactEdgeKind::DependsOnCommit,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"w2",
+                g1,
+                g2,
+            ),
+            edge(
+                n2.clone(),
+                n3.clone(),
+                ImpactEdgeKind::DependsOnCommit,
+                ImpactEvidenceClass::E1DeterministicDerivation,
+                b"w3",
+                g2,
+                g2,
+            ),
         ],
     };
     let live = live_from_snapshot(&snapshot);
@@ -1013,10 +1298,14 @@ fn work_bounds_emit_explicit_omissions_and_preserve_weakest_authority_class() {
         depth_rep.authority_fence(),
         ArchitectureAdvisoryFence::AdvisoryOnly
     );
-    assert!(depth_rep.omissions.contains(&ImpactOmission::MaxDepthReached {
-        at_node: n1.clone(),
-        depth: 1,
-    }));
+    assert!(
+        depth_rep
+            .omissions
+            .contains(&ImpactOmission::MaxDepthReached {
+                at_node: n1.clone(),
+                depth: 1,
+            })
+    );
 
     // 2. max_paths = 1 emits MaxPathsReached and increments truncated_paths.
     let req_paths = OrgImpactRequest {
@@ -1079,4 +1368,244 @@ fn work_bounds_emit_explicit_omissions_and_preserve_weakest_authority_class() {
             .omissions
             .contains(&ImpactOmission::MaxOutputBytesReached { limit: 1 })
     );
+}
+
+#[test]
+fn multi_supersession_edges_are_strictly_order_invariant() {
+    let org = TenantId::from_bytes([0x91; 16]);
+    let principal = PrincipalId::from_bytes([0x92; 16]);
+    let p_snap = policy_snap(30);
+    let r_prod = binding(61, GitHashAlgorithm::Sha256, GraphAuthorityClass::Exact);
+    let r_cons = binding(62, GitHashAlgorithm::Sha1, GraphAuthorityClass::Exact);
+
+    let mut repos = BTreeMap::new();
+    repos.insert(r_prod.repository_id, r_prod.clone());
+    repos.insert(r_cons.repository_id, r_cons.clone());
+    let auth = OrgAuthorizationView {
+        principal,
+        policy_snapshot: p_snap,
+        policy_epoch: PolicyEpoch::FIRST,
+        authorized_repos: repos.keys().copied().collect(),
+    };
+
+    let c1 = commit_sha256(r_prod.repository_id, 1);
+    let art_v1 = ImpactNodeKey::Artifact {
+        repo: r_prod.repository_id,
+        artifact_id: sha256_digest(201),
+        label: "lib-v1".to_owned(),
+    };
+    let art_v2a = ImpactNodeKey::Artifact {
+        repo: r_prod.repository_id,
+        artifact_id: sha256_digest(202),
+        label: "lib-v2a".to_owned(),
+    };
+    let art_v2b = ImpactNodeKey::Artifact {
+        repo: r_prod.repository_id,
+        artifact_id: sha256_digest(203),
+        label: "lib-v2b".to_owned(),
+    };
+    let pkg = ImpactNodeKey::PackageDependency {
+        repo: r_cons.repository_id,
+        package_name: "downstream".to_owned(),
+        artifact_id: sha256_digest(201),
+    };
+    let gp = r_prod.graph_generation_id;
+    let gc = r_cons.graph_generation_id;
+
+    let forward_edges = vec![
+        edge(
+            c1.clone(),
+            art_v1.clone(),
+            ImpactEdgeKind::BuildsArtifact,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"b1",
+            gp,
+            gp,
+        ),
+        edge(
+            art_v1.clone(),
+            art_v2a.clone(),
+            ImpactEdgeKind::SupersedesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"sup-a",
+            gp,
+            gp,
+        ),
+        edge(
+            art_v1.clone(),
+            art_v2b,
+            ImpactEdgeKind::SupersedesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"sup-b",
+            gp,
+            gp,
+        ),
+        edge(
+            art_v1.clone(),
+            pkg.clone(),
+            ImpactEdgeKind::ConsumesArtifact,
+            ImpactEvidenceClass::E4SignedAttestation,
+            b"cons",
+            gp,
+            gc,
+        ),
+    ];
+    let mut reversed_edges = forward_edges.clone();
+    reversed_edges.reverse();
+
+    let snap_fwd = OrgImpactSnapshot {
+        organization: org,
+        policy_snapshot: p_snap,
+        policy_epoch: PolicyEpoch::FIRST,
+        membership_epoch: 1,
+        repositories: repos.clone(),
+        nodes: vec![c1.clone()],
+        edges: forward_edges,
+    };
+    let snap_rev = OrgImpactSnapshot {
+        organization: org,
+        policy_snapshot: p_snap,
+        policy_epoch: PolicyEpoch::FIRST,
+        membership_epoch: 1,
+        repositories: repos,
+        nodes: vec![c1.clone()],
+        edges: reversed_edges,
+    };
+    let live = live_from_snapshot(&snap_fwd);
+    let req = OrgImpactRequest {
+        seed: c1,
+        budget: OrgImpactWorkBudget::default(),
+    };
+
+    let out_fwd = OrgImpactEngine::run_query(&snap_fwd, &auth, &live, &req).unwrap();
+    let out_rev = OrgImpactEngine::run_query(&snap_rev, &auth, &live, &req).unwrap();
+    assert_eq!(out_fwd, out_rev);
+
+    let OrgImpactExecutionOutcome::Explained(rep) = out_fwd else {
+        panic!("expected Explained");
+    };
+    let downstream_path = rep
+        .ordered_paths
+        .iter()
+        .find(|p| p.nodes.last() == Some(&pkg))
+        .expect("downstream package must be reached");
+    // Canonically smallest target artifact (`art_v2a`) wins regardless of edge order.
+    assert_eq!(
+        downstream_path.superseded_artifacts,
+        vec![(art_v1, sha256_digest(202))]
+    );
+}
+
+#[test]
+fn crafted_checkpoint_and_unauthorized_binding_defects_fail_closed_safely() {
+    let org = TenantId::from_bytes([0x93; 16]);
+    let principal = PrincipalId::from_bytes([0x94; 16]);
+    let p_snap = policy_snap(31);
+    let r_pub = binding(71, GitHashAlgorithm::Sha256, GraphAuthorityClass::Exact);
+    let r_priv = binding(72, GitHashAlgorithm::Sha256, GraphAuthorityClass::Exact);
+    let r_ghost = binding(73, GitHashAlgorithm::Sha256, GraphAuthorityClass::Exact);
+
+    let c_pub = commit_sha256(r_pub.repository_id, 1);
+    let c_pub2 = commit_sha256(r_pub.repository_id, 2);
+    let c_priv = commit_sha256(r_priv.repository_id, 9);
+    let gp = r_pub.graph_generation_id;
+
+    let mut clean_repos = BTreeMap::new();
+    clean_repos.insert(r_pub.repository_id, r_pub.clone());
+    let mut dirty_unauth_repos = clean_repos.clone();
+    // Map key is r_priv, binding says r_ghost: NEITHER is authorized for restricted principal.
+    dirty_unauth_repos.insert(r_priv.repository_id, r_ghost);
+
+    let clean_snap = OrgImpactSnapshot {
+        organization: org,
+        policy_snapshot: p_snap,
+        policy_epoch: PolicyEpoch::FIRST,
+        membership_epoch: 1,
+        repositories: clean_repos,
+        nodes: vec![c_pub.clone(), c_pub2.clone()],
+        edges: vec![edge(
+            c_pub.clone(),
+            c_pub2.clone(),
+            ImpactEdgeKind::DependsOnCommit,
+            ImpactEvidenceClass::E1DeterministicDerivation,
+            b"p1",
+            gp,
+            gp,
+        )],
+    };
+    let dirty_unauth_snap = OrgImpactSnapshot {
+        repositories: dirty_unauth_repos,
+        ..clean_snap.clone()
+    };
+    let live = live_from_snapshot(&clean_snap);
+    let restricted_auth = OrgAuthorizationView {
+        principal,
+        policy_snapshot: p_snap,
+        policy_epoch: PolicyEpoch::FIRST,
+        authorized_repos: BTreeSet::from([r_pub.repository_id]),
+    };
+    let req = OrgImpactRequest {
+        seed: c_pub,
+        budget: OrgImpactWorkBudget::default(),
+    };
+
+    // 1. Defect strictly inside unauthorized repositories never leaks errors or alters output.
+    let out_clean = OrgImpactEngine::run_query(&clean_snap, &restricted_auth, &live, &req).unwrap();
+    let out_dirty =
+        OrgImpactEngine::run_query(&dirty_unauth_snap, &restricted_auth, &live, &req).unwrap();
+    assert_eq!(out_clean, out_dirty);
+
+    // 2. Crafted checkpoints violating budget ceilings or wire integrity fail closed.
+    let mut sess =
+        OrgImpactEngine::begin_query(&clean_snap, &restricted_auth, &live, &req).unwrap();
+    let OrgImpactStepOutcome::Suspended(valid_cp) = sess.step(&live, 1).unwrap() else {
+        panic!("expected suspended checkpoint");
+    };
+
+    let mut over_budget_cp = (*valid_cp).clone();
+    over_budget_cp.visited_edges = over_budget_cp.budget.max_total_visited_edges + 1;
+    assert!(matches!(
+        OrgImpactEngine::resume_checkpoint(
+            &clean_snap,
+            &restricted_auth,
+            &live,
+            over_budget_cp,
+            10
+        ),
+        Err(OrgImpactRefusal::InvalidCheckpoint(_))
+    ));
+
+    let mut over_bytes_cp = (*valid_cp).clone();
+    over_bytes_cp.output_bytes = over_bytes_cp.budget.max_output_bytes + 1;
+    assert!(matches!(
+        OrgImpactEngine::resume_checkpoint(&clean_snap, &restricted_auth, &live, over_bytes_cp, 10),
+        Err(OrgImpactRefusal::InvalidCheckpoint(_))
+    ));
+
+    let mut wire = valid_cp.encode_bytes().unwrap();
+    let mid = wire.len() / 2;
+    wire[mid] ^= 0x55;
+    assert!(matches!(
+        OrgImpactCheckpoint::decode_bytes(&wire),
+        Err(OrgImpactRefusal::InvalidCheckpoint(_))
+    ));
+    let _ = c_priv;
+
+    // Confirm valid untouched checkpoint still resumes cleanly and matches uninterrupted run.
+    let OrgImpactStepOutcome::Completed(OrgImpactExecutionOutcome::Explained(resumed_rep)) =
+        OrgImpactEngine::resume_checkpoint(&clean_snap, &restricted_auth, &live, *valid_cp, 10)
+            .unwrap()
+    else {
+        panic!("expected Completed(Explained) on valid checkpoint");
+    };
+    let OrgImpactExecutionOutcome::Explained(clean_rep) = out_clean else {
+        panic!("expected Explained on uninterrupted query");
+    };
+    assert_eq!(resumed_rep.ordered_paths, clean_rep.ordered_paths);
+    assert_eq!(resumed_rep.ties, clean_rep.ties);
+    assert_eq!(resumed_rep.omissions, clean_rep.omissions);
+    assert_eq!(resumed_rep.architecture, clean_rep.architecture);
+    assert_eq!(resumed_rep.witness, clean_rep.witness);
+    assert_eq!(resumed_rep.counters.steps_executed, 2);
+    assert_eq!(clean_rep.counters.steps_executed, 1);
 }

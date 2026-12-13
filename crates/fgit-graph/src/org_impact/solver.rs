@@ -672,13 +672,13 @@ impl OrgImpactSession {
         result_enc.write_sequence("result.omissions", &omissions, encode_omission)?;
         let result_root = org_impact_digest(b"result", result_enc.as_bytes())?;
 
-        let architecture = self
-            .prepared
-            .architecture
-            .clone()
-            .ok_or(OrgImpactRefusal::InvalidCheckpoint(
-                "missing architecture summary for disclosable query",
-            ))?;
+        let architecture =
+            self.prepared
+                .architecture
+                .clone()
+                .ok_or(OrgImpactRefusal::InvalidCheckpoint(
+                    "missing architecture summary for disclosable query",
+                ))?;
 
         let witness_bytes = encode_witness_byte_len(
             &self.prepared,
@@ -754,7 +754,11 @@ impl OrgImpactEngine {
         request: &OrgImpactRequest,
     ) -> Result<OrgImpactExecutionOutcome, OrgImpactRefusal> {
         let mut session = Self::begin_query(snapshot, auth, live, request)?;
-        let step_cap = request.budget.max_total_visited_edges.saturating_add(1).max(1);
+        let step_cap = request
+            .budget
+            .max_total_visited_edges
+            .saturating_add(1)
+            .max(1);
         match session.step(live, step_cap)? {
             OrgImpactStepOutcome::Completed(outcome) => Ok(outcome),
             OrgImpactStepOutcome::Suspended(_) => Err(OrgImpactRefusal::ArithmeticOverflow),
@@ -852,6 +856,7 @@ impl OrgImpactEngine {
         }
         validate_node_labels(&checkpoint.seed)?;
         let seed_disclosable = prepared.authorized_nodes.contains(&checkpoint.seed);
+        validate_checkpoint_invariants(&prepared, seed_disclosable, &checkpoint)?;
 
         let mut session = OrgImpactSession {
             prepared,
@@ -871,6 +876,118 @@ impl OrgImpactEngine {
         };
         session.step(live, max_edges_this_step)
     }
+}
+
+fn validate_checkpoint_invariants(
+    prepared: &PreparedAuthorizedView,
+    seed_disclosable: bool,
+    checkpoint: &OrgImpactCheckpoint,
+) -> Result<(), OrgImpactRefusal> {
+    if checkpoint.visited_edges > checkpoint.budget.max_total_visited_edges {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "checkpoint visited_edges exceeds budget",
+        ));
+    }
+    let emitted_paths = u32::try_from(checkpoint.ordered_paths.len()).map_err(|_| {
+        OrgImpactRefusal::InvalidCheckpoint("checkpoint ordered_paths count overflow")
+    })?;
+    if emitted_paths > checkpoint.budget.max_paths {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "checkpoint ordered_paths exceeds max_paths budget",
+        ));
+    }
+    if checkpoint.output_bytes > checkpoint.budget.max_output_bytes {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "checkpoint output_bytes exceeds budget",
+        ));
+    }
+    let omission_count = u32::try_from(checkpoint.omissions.len())
+        .map_err(|_| OrgImpactRefusal::InvalidCheckpoint("checkpoint omissions count overflow"))?;
+    if omission_count > checkpoint.budget.max_omissions {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "checkpoint omissions exceeds max_omissions budget",
+        ));
+    }
+    if !seed_disclosable
+        && (!checkpoint.frontier.is_empty()
+            || !checkpoint.ordered_paths.is_empty()
+            || !checkpoint.min_depth.is_empty())
+    {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "non-disclosable checkpoint carries traversal state",
+        ));
+    }
+    for node in checkpoint.min_depth.keys() {
+        if !prepared.authorized_nodes.contains(node) {
+            return Err(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint min_depth references unauthorized node",
+            ));
+        }
+    }
+    for entry in &checkpoint.frontier {
+        validate_checkpoint_chain(prepared, &checkpoint.seed, &entry.nodes, &entry.edges)?;
+        let last = &entry.nodes[entry.nodes.len() - 1];
+        let outgoing_len = prepared.adjacency.get(last).map_or(0, Vec::len);
+        let next_idx = usize::try_from(entry.next_edge_idx).map_err(|_| {
+            OrgImpactRefusal::InvalidCheckpoint("checkpoint next_edge_idx overflow")
+        })?;
+        if next_idx > outgoing_len {
+            return Err(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint next_edge_idx exceeds adjacency degree",
+            ));
+        }
+    }
+    for path in &checkpoint.ordered_paths {
+        if u32::try_from(path.edges.len()).ok() != Some(path.hops) {
+            return Err(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint path hops does not match edge count",
+            ));
+        }
+        validate_checkpoint_chain(prepared, &checkpoint.seed, &path.nodes, &path.edges)?;
+    }
+    Ok(())
+}
+
+fn validate_checkpoint_chain(
+    prepared: &PreparedAuthorizedView,
+    seed: &ImpactNodeKey,
+    nodes: &[ImpactNodeKey],
+    edges: &[ImpactEdge],
+) -> Result<(), OrgImpactRefusal> {
+    if nodes.is_empty() || nodes.len() != edges.len().saturating_add(1) {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "checkpoint path node/edge arity mismatch",
+        ));
+    }
+    if &nodes[0] != seed {
+        return Err(OrgImpactRefusal::InvalidCheckpoint(
+            "checkpoint path does not start at seed",
+        ));
+    }
+    for node in nodes {
+        if !prepared.authorized_nodes.contains(node) {
+            return Err(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint path references unauthorized node",
+            ));
+        }
+    }
+    for (idx, edge) in edges.iter().enumerate() {
+        if edge.from != nodes[idx] || edge.to != nodes[idx + 1] {
+            return Err(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint edge endpoints do not match path nodes",
+            ));
+        }
+        let outgoing = prepared
+            .adjacency
+            .get(&edge.from)
+            .map_or(&[][..], Vec::as_slice);
+        if outgoing.binary_search(edge).is_err() {
+            return Err(OrgImpactRefusal::InvalidCheckpoint(
+                "checkpoint edge is not present in authorized adjacency",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn record_omission(
@@ -933,6 +1050,11 @@ fn prepare_authorized_view(
     // bound vector, node set, edge table, architecture snapshot, or counts.
     let mut effective_repos: BTreeMap<RepositoryId, RepoSnapshotBinding> = BTreeMap::new();
     for (&repo_id, binding) in &snapshot.repositories {
+        if !auth.authorized_repos.contains(&repo_id)
+            && !auth.authorized_repos.contains(&binding.repository_id)
+        {
+            continue;
+        }
         if binding.repository_id != repo_id {
             return Err(OrgImpactRefusal::RepositoryBindingKeyMismatch {
                 key: repo_id,
@@ -978,13 +1100,13 @@ fn prepare_authorized_view(
     // repositories, validating mixed generations and hash domains on every
     // admitted edge. Deduplicate and sort canonically so input order has zero effect.
     let mut edge_set: BTreeSet<ImpactEdge> = BTreeSet::new();
-    let mut artifact_lifecycles: BTreeMap<ImpactNodeKey, ArtifactLifecycle> = BTreeMap::new();
     for edge in &snapshot.edges {
         let src_repo = edge.from.repository_id();
         let dst_repo = edge.to.repository_id();
-        let (Some(src_binding), Some(dst_binding)) =
-            (effective_repos.get(&src_repo), effective_repos.get(&dst_repo))
-        else {
+        let (Some(src_binding), Some(dst_binding)) = (
+            effective_repos.get(&src_repo),
+            effective_repos.get(&dst_repo),
+        ) else {
             continue;
         };
         validate_node_against_binding(&edge.from, src_binding)?;
@@ -1007,21 +1129,27 @@ fn prepare_authorized_view(
 
         authorized_nodes.insert(edge.from.clone());
         authorized_nodes.insert(edge.to.clone());
-        if edge.kind == ImpactEdgeKind::SupersedesArtifact
-            && let ImpactNodeKey::Artifact { artifact_id, .. } = &edge.to
-        {
-            artifact_lifecycles.insert(
-                edge.from.clone(),
-                ArtifactLifecycle::Superseded {
-                    replaced_by: *artifact_id,
-                },
-            );
-        }
         edge_set.insert(edge.clone());
     }
 
-    let node_count = u64::try_from(authorized_nodes.len())
-        .map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?;
+    // Derive artifact supersession lifecycles from the canonically sorted
+    // `edge_set` with first-writer-wins so replacement selection is strictly
+    // invariant to input edge ordering even under multiple supersession edges.
+    let mut artifact_lifecycles: BTreeMap<ImpactNodeKey, ArtifactLifecycle> = BTreeMap::new();
+    for edge in &edge_set {
+        if edge.kind == ImpactEdgeKind::SupersedesArtifact
+            && let ImpactNodeKey::Artifact { artifact_id, .. } = &edge.to
+        {
+            artifact_lifecycles
+                .entry(edge.from.clone())
+                .or_insert(ArtifactLifecycle::Superseded {
+                    replaced_by: *artifact_id,
+                });
+        }
+    }
+
+    let node_count =
+        u64::try_from(authorized_nodes.len()).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?;
     if node_count > u64::from(MAX_ORG_IMPACT_NODES) {
         return Err(OrgImpactRefusal::ResourceLimit {
             resource: "authorized_nodes",
@@ -1041,7 +1169,10 @@ fn prepare_authorized_view(
 
     let mut adjacency: BTreeMap<ImpactNodeKey, Vec<ImpactEdge>> = BTreeMap::new();
     for edge in &edge_set {
-        adjacency.entry(edge.from.clone()).or_default().push(edge.clone());
+        adjacency
+            .entry(edge.from.clone())
+            .or_default()
+            .push(edge.clone());
     }
     for list in adjacency.values_mut() {
         list.sort();
@@ -1111,7 +1242,11 @@ fn validate_live_state_against_bound(
             },
         ));
     }
-    validate_live_repos(&prepared.bound_repositories, prepared.membership_epoch, live)
+    validate_live_repos(
+        &prepared.bound_repositories,
+        prepared.membership_epoch,
+        live,
+    )
 }
 
 fn validate_live_repos(
@@ -1301,14 +1436,15 @@ fn run_connected_architecture_analysis(
     let preserved_authority_class = bound_repositories
         .iter()
         .map(|repo| repo.graph_authority_class)
-        .fold(GraphAuthorityClass::DeterministicDerived, |acc, class| {
-            match (acc, class) {
+        .fold(
+            GraphAuthorityClass::DeterministicDerived,
+            |acc, class| match (acc, class) {
                 (GraphAuthorityClass::Statistical, _) | (_, GraphAuthorityClass::Statistical) => {
                     GraphAuthorityClass::Statistical
                 }
                 _ => GraphAuthorityClass::DeterministicDerived,
-            }
-        });
+            },
+        );
 
     let mut dense_map: BTreeMap<&ImpactNodeKey, GraphNodeId> = BTreeMap::new();
     let mut dense_nodes = Vec::with_capacity(authorized_nodes.len());
@@ -1334,18 +1470,23 @@ fn run_connected_architecture_analysis(
     let view_id = GraphViewId::try_new(b"org-dependency-impact")
         .map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?;
 
-    let vertices_root = org_impact_digest(
-        b"org-vertices",
-        &u64::try_from(dense_nodes.len())
-            .map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?
-            .to_le_bytes(),
-    )?;
-    let edges_root = org_impact_digest(
-        b"org-edges",
-        &u64::try_from(dense_edges.len())
-            .map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?
-            .to_le_bytes(),
-    )?;
+    let mut vertices_enc = Encoder::new();
+    vertices_enc.write_scalar(
+        u64::try_from(authorized_nodes.len()).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?,
+    );
+    for node in authorized_nodes {
+        encode_node_key(&mut vertices_enc, node)?;
+    }
+    let vertices_root = org_impact_digest(b"org-vertices", vertices_enc.as_bytes())?;
+
+    let mut edges_enc = Encoder::new();
+    edges_enc.write_scalar(
+        u64::try_from(edges.len()).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)?,
+    );
+    for edge in edges {
+        encode_impact_edge(&mut edges_enc, edge)?;
+    }
+    let edges_root = org_impact_digest(b"org-edges", edges_enc.as_bytes())?;
 
     let generation_body = GraphGenerationBody::new(
         view_id,
@@ -1537,6 +1678,36 @@ fn encode_witness_byte_len(
             .digest()
             .as_bytes(),
     )?;
+    match &architecture.shape {
+        ArchitectureGraphShape::Acyclic {
+            retained_edges,
+            redundant_edges,
+            reduction_witness_root,
+        } => {
+            enc.write_raw_byte(0);
+            enc.write_scalar(*retained_edges);
+            enc.write_scalar(*redundant_edges);
+            encode_digest(&mut enc, reduction_witness_root)?;
+        }
+        ArchitectureGraphShape::Cyclic {
+            minimum_feedback_edges,
+            feedback_witness_root,
+        } => {
+            enc.write_raw_byte(1);
+            if let Some(count) = minimum_feedback_edges {
+                enc.write_raw_byte(1);
+                enc.write_scalar(*count);
+            } else {
+                enc.write_raw_byte(0);
+            }
+            if let Some(root) = feedback_witness_root {
+                enc.write_raw_byte(1);
+                encode_digest(&mut enc, root)?;
+            } else {
+                enc.write_raw_byte(0);
+            }
+        }
+    }
     u64::try_from(enc.as_bytes().len()).map_err(|_| OrgImpactRefusal::ArithmeticOverflow)
 }
 
@@ -1850,4 +2021,160 @@ fn decode_path(dec: &mut Decoder<'_>) -> Result<ImpactEvidencePath, CodecRefusal
         edges,
         superseded_artifacts,
     })
+}
+
+#[cfg(test)]
+mod checkpoint_invariant_tests {
+    use super::*;
+    use fgit_crypto::{IdentityDomain, internal_algorithm_id};
+    use fgit_types::{RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryIncarnationId};
+
+    fn test_digest(byte: u8) -> Digest {
+        let alg = DigestAlgorithmId::try_new(2).unwrap();
+        let bytes = DigestBytes::try_new(&[byte; 32]).unwrap();
+        Digest::new(alg, bytes)
+    }
+
+    fn test_repo(tag: u8) -> RepoSnapshotBinding {
+        let oid = GitOid::Sha256(GitOidSha256::from_bytes([tag; 32]));
+        let d = DigestBytes::try_new(&[tag; 32]).unwrap();
+        RepoSnapshotBinding {
+            repository_id: RepositoryId::from_bytes([tag; 16]),
+            incarnation_id: RepositoryIncarnationId::from_bytes([tag.wrapping_add(1); 16]),
+            hash_algorithm: GitHashAlgorithm::Sha256,
+            head_oid: oid,
+            authority_head_id: RepositoryAuthorityHeadId::from_digest(
+                internal_algorithm_id(IdentityDomain::RepositoryAuthorityHead),
+                CodecVersion::new(1, 0),
+                d,
+            ),
+            decision_root: RepositoryCommitId::from_digest(
+                internal_algorithm_id(IdentityDomain::RepositoryCommitRecord),
+                CodecVersion::new(1, 0),
+                d,
+            ),
+            graph_generation_id: GraphGenerationId::from_digest(
+                internal_algorithm_id(IdentityDomain::Generation),
+                CodecVersion::new(1, 0),
+                d,
+            ),
+            graph_authority_class: GraphAuthorityClass::Exact,
+            extraction_profile: BuilderProfileId::try_new(b"test-v1").unwrap(),
+            force_push_epoch: 1,
+            retained_generation: true,
+        }
+    }
+
+    #[test]
+    fn resume_refuses_crafted_frontier_invariants_after_wire_roundtrip() {
+        let org = TenantId::from_bytes([0x11; 16]);
+        let principal = PrincipalId::from_bytes([0x22; 16]);
+        let p_snap = PrincipalSnapshotId::from_digest(
+            internal_algorithm_id(IdentityDomain::PrincipalSnapshot),
+            CodecVersion::new(1, 0),
+            DigestBytes::try_new(&[0x33; 32]).unwrap(),
+        );
+        let r_pub = test_repo(1);
+        let r_priv = test_repo(2);
+        let c1 = ImpactNodeKey::SourceCommit {
+            repo: r_pub.repository_id,
+            oid: GitOid::Sha256(GitOidSha256::from_bytes([0x41; 32])),
+        };
+        let c2 = ImpactNodeKey::SourceCommit {
+            repo: r_pub.repository_id,
+            oid: GitOid::Sha256(GitOidSha256::from_bytes([0x42; 32])),
+        };
+        let c_priv = ImpactNodeKey::SourceCommit {
+            repo: r_priv.repository_id,
+            oid: GitOid::Sha256(GitOidSha256::from_bytes([0x43; 32])),
+        };
+        let g = r_pub.graph_generation_id;
+        let mut repos = BTreeMap::new();
+        repos.insert(r_pub.repository_id, r_pub.clone());
+        let mut live_repos = BTreeMap::new();
+        live_repos.insert(
+            r_pub.repository_id,
+            super::super::RepoLiveAuthority {
+                incarnation_id: r_pub.incarnation_id,
+                decision_root: r_pub.decision_root,
+                graph_generation_id: r_pub.graph_generation_id,
+                force_push_epoch: 1,
+                retained_generation: true,
+                active_member: true,
+            },
+        );
+        let snap = OrgImpactSnapshot {
+            organization: org,
+            policy_snapshot: p_snap,
+            policy_epoch: PolicyEpoch::FIRST,
+            membership_epoch: 1,
+            repositories: repos,
+            nodes: vec![c1.clone(), c2.clone()],
+            edges: vec![ImpactEdge {
+                from: c1.clone(),
+                to: c2,
+                kind: ImpactEdgeKind::DependsOnCommit,
+                evidence_class: ImpactEvidenceClass::E1DeterministicDerivation,
+                provenance_digest: test_digest(7),
+                source_generation: g,
+                target_generation: g,
+            }],
+        };
+        let live = OrgLiveState {
+            organization: org,
+            policy_snapshot: p_snap,
+            policy_epoch: PolicyEpoch::FIRST,
+            membership_epoch: 1,
+            repositories: live_repos,
+        };
+        let auth = OrgAuthorizationView {
+            principal,
+            policy_snapshot: p_snap,
+            policy_epoch: PolicyEpoch::FIRST,
+            authorized_repos: BTreeSet::from([r_pub.repository_id]),
+        };
+        let req = OrgImpactRequest {
+            seed: c1,
+            budget: OrgImpactWorkBudget::default(),
+        };
+        let mut sess = OrgImpactEngine::begin_query(&snap, &auth, &live, &req).unwrap();
+        let OrgImpactStepOutcome::Suspended(valid_cp) = sess.step(&live, 1).unwrap() else {
+            panic!("expected suspended checkpoint");
+        };
+
+        // 1. Out-of-range next_edge_idx fails closed after wire encode/decode.
+        let mut bad_idx = (*valid_cp).clone();
+        bad_idx.frontier[0].next_edge_idx = 99;
+        let decoded = OrgImpactCheckpoint::decode_bytes(&bad_idx.encode_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            OrgImpactEngine::resume_checkpoint(&snap, &auth, &live, decoded, 10),
+            Err(OrgImpactRefusal::InvalidCheckpoint(_))
+        ));
+
+        // 2. Unauthorized node injected into frontier fails closed.
+        let mut unauth = (*valid_cp).clone();
+        unauth.frontier[0].nodes[1] = c_priv;
+        let decoded = OrgImpactCheckpoint::decode_bytes(&unauth.encode_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            OrgImpactEngine::resume_checkpoint(&snap, &auth, &live, decoded, 10),
+            Err(OrgImpactRefusal::InvalidCheckpoint(_))
+        ));
+
+        // 3. Frontier node/edge arity mismatch fails closed.
+        let mut bad_arity = (*valid_cp).clone();
+        bad_arity.frontier[0].edges.clear();
+        let decoded =
+            OrgImpactCheckpoint::decode_bytes(&bad_arity.encode_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            OrgImpactEngine::resume_checkpoint(&snap, &auth, &live, decoded, 10),
+            Err(OrgImpactRefusal::InvalidCheckpoint(_))
+        ));
+
+        // 4. Untouched checkpoint still resumes cleanly.
+        let decoded = OrgImpactCheckpoint::decode_bytes(&valid_cp.encode_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            OrgImpactEngine::resume_checkpoint(&snap, &auth, &live, decoded, 10),
+            Ok(OrgImpactStepOutcome::Completed(_))
+        ));
+    }
 }
