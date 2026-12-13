@@ -415,9 +415,11 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         initial.push((ObjectType::Commit, body));
         push_ref_with_objects(&node, public, base, branch, &initial, b"wide-base");
         let old = prepare(&node).unwrap();
-        assert!(SingleTip::walked(&[base, base]).is_some());
-        assert!(SingleTip::walked(&[base, public]).is_none());
-        assert!(SingleTip::walked(&vec![base; INDEX_CHECKPOINT_STRIDE + 1]).is_none());
+        let edges = old.single_tip.as_ref().unwrap().edge_bound;
+        assert!(edges >= 2048);
+        assert!(SingleTip::walked(&[base, base], edges).is_some());
+        assert!(SingleTip::walked(&[base, public], edges).is_none());
+        assert!(SingleTip::walked(&vec![base; INDEX_CHECKPOINT_STRIDE + 1], edges).is_none());
         let tree = tree_bytes(&[(b"100644", b"again", shared)]);
         let tree_id = id(ObjectType::Tree, &tree);
         let body = commit_bytes(tree_id, &[base]);
@@ -435,7 +437,7 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         assert_eq!(proof.base, base);
         assert_eq!(proof.added.len(), 2);
         let reference = OneNode::open_existing(independent_config(&scratch.0, format)).unwrap();
-        let fresh = prepare(&reference).unwrap();
+        let mut fresh = prepare(&reference).unwrap();
         let request = PackRequest {
             version: UploadPackVersion::V2,
             wants: vec![tip],
@@ -461,6 +463,48 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
             )
         };
         let limits = &node.selected_pack_limits;
+        let clone_request = PackRequest {
+            haves: vec![],
+            ..request.clone()
+        };
+        // A full walk and a checked advance must give the same result. Remove
+        // the proof on the independent node to force the ordinary reference
+        // walks even for a fresh client.
+        let mut walked_polls = 0;
+        let walked = select(&fresh, &clone_request, limits, &mut || {
+            walked_polls += 1;
+            true
+        })
+        .unwrap();
+        assert!(fresh.single_tip.take().is_some());
+        let mut clone_full_polls = 0;
+        let clone_expected = select(&fresh, &clone_request, limits, &mut || {
+            clone_full_polls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(walked, clone_expected);
+        assert!(clone_expected.1.is_empty());
+        assert_eq!(
+            clone_expected
+                .0
+                .iter()
+                .map(|k| k.id)
+                .collect::<BTreeSet<_>>(),
+            *scope.closure.objects()
+        );
+        assert!(!scope.closure.objects().contains(&private));
+        assert!(clone_full_polls >= 2048 && walked_polls < 256);
+        let short_bytes = PackLimits {
+            max_total_expanded_bytes: clone_expected.2 - 1,
+            ..limits.clone()
+        };
+        assert!(matches!(
+            select(&scope, &clone_request, &short_bytes, &mut || true),
+            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
+                error.as_ref(), PackWriteError::Pack(PackError::TotalExpandedLimit { actual, limit })
+                if *actual == clone_expected.2 && *limit == clone_expected.2 - 1)
+        ));
         let mut full_polls = 0;
         let expected = select(&fresh, &request, limits, &mut || {
             full_polls += 1;
@@ -481,21 +525,30 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         );
         assert!(!actual.1.contains(&private));
         assert!(full_polls >= 4096 && polls < 256, "{full_polls} vs {polls}");
-        for stop in 1..=polls {
-            let mut seen = 0;
-            let err = select(&scope, &request, limits, &mut || {
-                seen += 1;
-                seen < stop
+        for (req, result, count) in [
+            (&request, &expected, polls),
+            (&clone_request, &clone_expected, walked_polls),
+        ] {
+            for stop in 1..=count {
+                let mut seen = 0;
+                let err = select(&scope, req, limits, &mut || {
+                    seen += 1;
+                    seen < stop
+                })
+                .unwrap_err();
+                assert!(err.ended_at_deadline());
+                assert_eq!(seen, stop);
+            }
+            let mut retry_polls = 0;
+            let retry = select(&scope, req, limits, &mut || {
+                retry_polls += 1;
+                true
             })
-            .unwrap_err();
-            assert!(err.ended_at_deadline());
-            assert_eq!(seen, stop);
+            .unwrap();
+            assert_eq!(&retry, result);
+            assert_eq!(retry_polls, count);
         }
-        assert_eq!(
-            select(&scope, &request, limits, &mut || true).unwrap(),
-            expected
-        );
-        for haves in [vec![], vec![ancestor], vec![base, tree_id], vec![base, tip]] {
+        for haves in [vec![ancestor], vec![base, tree_id], vec![base, tip]] {
             let other = PackRequest {
                 haves,
                 ..request.clone()
@@ -506,6 +559,18 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
             );
         }
         for other in [
+            PackRequest {
+                wants: vec![],
+                ..clone_request.clone()
+            },
+            PackRequest {
+                wants: vec![base],
+                ..clone_request.clone()
+            },
+            PackRequest {
+                filter: Some(ObjectFilter::BlobNone),
+                ..clone_request.clone()
+            },
             PackRequest {
                 wants: vec![base],
                 ..request.clone()
@@ -524,27 +589,31 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
                 select(&fresh, &other, limits, &mut || true).unwrap()
             );
         }
-        let forbidden = PackRequest {
-            wants: vec![private],
-            ..request.clone()
-        };
-        assert!(matches!(select(&scope, &forbidden, limits, &mut || true),
-            Err(NodePackMaterializationRefusal::RequestedWantOutsideClosure(oid)) if oid == private));
         let tight = PackLimits {
             max_entries: 2,
             ..limits.clone()
         };
-        assert!(matches!(
-            select(&scope, &request, &tight, &mut || true),
-            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
-                error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 3, limit: 2 }))
-        ));
+        for req in [&request, &clone_request] {
+            let forbidden = PackRequest {
+                wants: vec![private],
+                ..req.clone()
+            };
+            assert!(matches!(select(&scope, &forbidden, limits, &mut || true),
+                Err(NodePackMaterializationRefusal::RequestedWantOutsideClosure(oid)) if oid == private));
+            assert!(matches!(
+                select(&scope, req, &tight, &mut || true),
+                Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
+                    error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 3, limit: 2 }))
+            ));
+        }
         scope.max_edges = 2047;
-        assert!(matches!(
-            select(&scope, &request, limits, &mut || true),
-            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
-                error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 2048, limit: 2047 }))
-        ));
+        for req in [&request, &clone_request] {
+            assert!(matches!(
+                select(&scope, req, limits, &mut || true),
+                Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
+                    error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 2048, limit: 2047 }))
+            ));
+        }
         reference.shutdown().unwrap();
         node.shutdown().unwrap();
 
@@ -557,21 +626,19 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
                 .persisted_hits,
             1
         );
-        let mut restored_polls = 0;
-        assert_eq!(
-            select(
-                &restored,
-                &request,
-                &reopened.selected_pack_limits,
-                &mut || {
-                    restored_polls += 1;
-                    true
-                }
-            )
-            .unwrap(),
-            expected
-        );
-        assert_eq!(restored_polls, full_polls);
+        for (req, result, count) in [
+            (&request, &expected, full_polls),
+            (&clone_request, &clone_expected, clone_full_polls),
+        ] {
+            let mut restored_polls = 0;
+            let selected = select(&restored, req, &reopened.selected_pack_limits, &mut || {
+                restored_polls += 1;
+                true
+            })
+            .unwrap();
+            assert_eq!(&selected, result);
+            assert_eq!(restored_polls, count);
+        }
         reopened.shutdown().unwrap();
     }
 }

@@ -91,21 +91,26 @@ adapter replacement, and independent deadlines. A component test builds a
 membership allocation; it is an ownership check, not a transport throughput or
 process-RSS measurement.
 
-### Selecting a small advance from one advertised tip
+### Selecting from one advertised tip
 
-An ordinary fetch can reuse the difference between two consecutive
-in-memory projections when both graphs had one distinct advertised tip.
-Aliases such as HEAD may name that same tip. A complete walk establishes
-the earlier tip's reachable set. A successful incremental walk checks
-current admission, proves the old tip remains reachable and verifies every
-addition. The node keeps just the previous tip and sorted added IDs with
-the new tip. A decoded checkpoint cannot establish this shortcut.
+When all advertised roots name one tip, the complete visibility walk
+establishes that the tip reaches every member of the in-memory projection.
+For an unfiltered, non-shallow request wanting exactly that tip with no
+haves, the node can copy the sorted member IDs directly. This saves a
+second traversal of repeated tree edges and a temporary visited set.
+An empty want list never selects the full projection.
 
-The client must want only the new tip and report the previous one as a
-have. A have among the additions, a different selection, a shallow or
-filtered request, or a tighter budget that the proof cannot cover uses
-the ordinary walks. The shortcut considers at most 4,096 advertised roots,
-4,096 new IDs and 4,096 haves. It keeps no chain of earlier projections.
+A successful incremental walk checks current admission, proves the old
+tip remains reachable and verifies every addition. A fresh client can
+use the resulting membership too. If a client reports the previous tip
+as a have and no have among the additions, the node can instead select
+just the sorted added IDs. It retains at most one such difference of
+up to 4,096 IDs.
+
+A decoded checkpoint alone establishes neither shortcut. Both require
+at most 4,096 advertised roots and 4,096 haves. The member count must
+fit both node and frontier budgets, and the visibility walk's edge count
+must fit the selection ceiling. Other requests use the ordinary walks.
 The node still checks cancellation for each have and each member while
 reconstructing the complete held set for thin packs. This work scales with
 the number of visible objects. It avoids visiting the original tree edges

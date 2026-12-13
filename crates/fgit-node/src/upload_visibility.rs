@@ -539,6 +539,9 @@ struct ProjectionKey<'a> {
 #[derive(Clone, Debug)]
 struct SingleTip {
     tip: GitOid,
+    /// Charged by the complete visibility walk, including duplicate edges
+    /// and gitlinks. Bounds a selection walk, which skips gitlinks.
+    edge_bound: usize,
     change: Option<Arc<TipChange>>,
 }
 
@@ -546,21 +549,24 @@ struct SingleTip {
 struct TipChange {
     base: GitOid,
     added: Vec<GitOid>,
-    edge_bound: usize,
 }
 
 impl SingleTip {
-    fn walked(roots: &[GitOid]) -> Option<Self> {
+    fn walked(roots: &[GitOid], edge_bound: usize) -> Option<Self> {
         // A branch and its symbolic HEAD may advertise the same ID.
         let (&tip, aliases) = roots.split_first()?;
         if roots.len() > INDEX_CHECKPOINT_STRIDE || aliases.iter().any(|&id| id != tip) {
             return None;
         }
-        Some(Self { tip, change: None })
+        Some(Self {
+            tip,
+            edge_bound,
+            change: None,
+        })
     }
 
     fn advance(&self, roots: &[GitOid], delta: &ProjectionDelta) -> Option<Self> {
-        let mut next = Self::walked(roots)?;
+        let mut next = Self::walked(roots, delta.totals.total_edges)?;
         // Bound both memory and work between the merge's cancellation polls.
         if delta.objects.len() <= INDEX_CHECKPOINT_STRIDE && delta.objects.contains_key(&next.tip) {
             let mut added = Vec::new();
@@ -569,7 +575,6 @@ impl SingleTip {
                 next.change = Some(Arc::new(TipChange {
                     base: self.tip,
                     added,
-                    edge_bound: delta.totals.total_edges,
                 }));
             }
         }
@@ -641,7 +646,7 @@ impl VisibleProjection {
         } = graph;
         Self {
             key: key.map(StoredKey::from_projection_key),
-            single_tip: key.and_then(|key| SingleTip::walked(key.roots)),
+            single_tip: key.and_then(|key| SingleTip::walked(key.roots, totals.total_edges)),
             closure: Arc::new(closure),
             tag_targets: Arc::new(tag_targets),
             path_hashes: Arc::new(path_hashes),
@@ -705,33 +710,49 @@ pub struct VisibleUploadPack {
 }
 
 impl VisibleUploadPack {
-    /// Use only a difference already proved by this immutable projection.
+    /// Use only reachability already proved by this immutable projection.
     /// Any uncertainty takes the ordinary bounded walks, including their
     /// exact refusal order when an envelope is too small.
-    fn select_tip_change(
+    fn select_single_tip(
         &self,
         request: &PackRequest,
         limits: &PackLimits,
         source: &impl PermittedClosureTraversalSource,
     ) -> Result<Option<(Vec<GitOid>, BTreeSet<GitOid>)>, NodePackMaterializationRefusal> {
-        let Some(SingleTip {
-            tip,
-            change: Some(change),
-        }) = &self.single_tip
-        else {
+        let Some(proof) = &self.single_tip else {
             return Ok(None);
         };
         let members = self.closure.objects();
         let bounds = super::ClosureTraversalLimits::from(limits);
-        if request.wants.as_slice() != [*tip]
+        if request.wants.as_slice() != [proof.tip]
+            || proof.tip.algorithm() != source.object_format()
+            || !members.contains(&proof.tip)
             || request.filter.is_some()
-            || request.haves.is_empty()
             || request.haves.len() > INDEX_CHECKPOINT_STRIDE
             || members.len() > bounds.unique_nodes.min(bounds.frontier)
-            || change.edge_bound > self.max_edges
+            || proof.edge_bound > self.max_edges
         {
             return Ok(None);
         }
+        if request.haves.is_empty() {
+            // The only requested tip reaches every member. Copy the same
+            // ordered IDs as the walk without rebuilding its visited set.
+            source.selection_checkpoint()?;
+            let mut selected = Vec::new();
+            selected.try_reserve_exact(members.len()).map_err(|_| {
+                PackWriteError::from(PackError::AllocationFailed {
+                    requested: members.len(),
+                })
+            })?;
+            for &id in members {
+                source.selection_checkpoint()?;
+                selected.push(id);
+            }
+            return Ok(Some((selected, BTreeSet::new())));
+        }
+        let Some(change) = &proof.change else {
+            return Ok(None);
+        };
         // A have in the delta can exclude more than the old graph. Other
         // haves are either already in that graph or outside disclosure.
         let mut held_base = false;
@@ -790,7 +811,7 @@ impl VisibleUploadPack {
                 objects: &self.objects,
                 live: RefCell::new(&mut *live),
             };
-            match self.select_tip_change(request, limits, &source)? {
+            match self.select_single_tip(request, limits, &source)? {
                 Some(selection) => selection,
                 None => selected_pack_ids_and_held_with_edge_limit(
                     &source,
