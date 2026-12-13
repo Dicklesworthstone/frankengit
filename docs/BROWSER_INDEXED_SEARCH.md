@@ -140,6 +140,13 @@ The Unicode tests exercise the browser controller and mounted controls with
 protocol fixtures. They check native blob identities, original spans, coverage
 and continuation pins. They require the project's pinned Node runtime.
 
+With `FG_NATIVE_BIN` set to an absolute path to `fg`, run
+`node --test scripts/tests/source_package_native.test.mjs` to check the
+checkout controller against a native listener. Both object formats place
+the first byte of `İ東京` at offset 65,535. Cancellation must interrupt
+verification and a retry must reproduce the original eight bytes while
+preserving the index omission.
+
 The real Chrome suite in `scripts/e2e/suites/browser/pages.sh` uses a
 prebuilt `FG_BIN`. It indexes a SHA-1 repository before creating an issue
 and a pull request, then selects Unicode 17 through the served page. The

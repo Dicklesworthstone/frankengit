@@ -79,7 +79,11 @@ async function native(t, format, { rawRef = false, indexed = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
   const omitted = indexed ? Buffer.alloc(8 * 1024 * 1024 + 1, 120) : null;
-  const f = fixture(format, { omitted, prefix: indexed ? 'İSTANBUL\nΟΣ 東京 ' + 'İ'.repeat(64) + '\n' : '' });
+  // Keep the original terms at their exact offsets. Start a separate word
+  // one byte before the 64 KiB page boundary, splitting the first scalar.
+  const first = 'İSTANBUL\nΟΣ 東京 ' + 'İ'.repeat(64) + '\n';
+  const prefix = indexed ? first + ' '.repeat(65535 - Buffer.byteLength(first)) + 'İ東京\n' : '';
+  const f = fixture(format, { omitted, prefix });
   const source = join(dir, 'source'), storage = join(dir, 'node');
   await mkdir(join(source, 'refs/heads'), { recursive: true, mode: 0o700 });
   await writeFile(join(source, 'HEAD'), 'ref: refs/heads/main\n');
@@ -336,6 +340,56 @@ async function remoteUnicode(p, current, expected) {
   return saved;
 }
 
+// The checkout controller talks directly to the native fixture over HTTP.
+// This tests the source modules independently of the ones embedded in FG.
+async function checkPagedUnicode(p) {
+  const { CodeSearch } = await import('../../crates/fgit-node/src/smart_http/server/browser/search.mjs');
+  const { bytes, id } = p.f.rows[1];
+  const frame = Buffer.concat([Buffer.from('blob ' + bytes.length + '\0'), bytes]);
+  let cancelAfterHash = false;
+  const client = new CodeSearch({
+    href: p.selected.endpoint + '/ui/search/',
+    fetchImpl: (url, options) => {
+      const headers = new Headers(options.headers);
+      headers.set('user-agent', 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)');
+      return fetch(url, { ...options, headers });
+    },
+    cryptoImpl: { subtle: { digest: async (algorithm, data) => {
+      const result = await crypto.subtle.digest(algorithm, data);
+      if (cancelAfterHash && Buffer.from(data).equals(frame)) {
+        cancelAfterHash = false;
+        setTimeout(() => client.cancel(), 0);
+      }
+      return result;
+    } } },
+  });
+  await client.connect(TOKEN, p.selected.ref, p.f.format);
+  try {
+    const result = await client.search({ mode: 'initial', tokenProfile: 'unicode-word-postings-v1',
+      termsHex: [Buffer.from('i\u0307東京').toString('hex')], context: {} });
+    assert.equal(result.pin.commit, p.f.commitId);
+    assert.equal(result.content.coverageComplete, false);
+    assert.equal(result.content.hits.length, 2);
+    for (const hit of result.content.hits) {
+      assert.equal(hit.blob, id);
+      assert.deepEqual(hit.spans, [{ queryIndex: 0, offset: 65535, length: 8 }]);
+    }
+    for (const read of [() => client.openInitial('content', 0), () => client.verifyContext()]) {
+      cancelAfterHash = true;
+      await assert.rejects(read(), /superseded/);
+      assert.equal(cancelAfterHash, false);
+      assert.deepEqual(client.state.result, result);
+    }
+    const opened = await client.openInitial('content', 0);
+    assert.equal(opened.wordSpansVerified, true);
+    assert.deepEqual(Buffer.from(opened.bytes), bytes);
+    const verified = await client.verifyContext();
+    assert.equal(verified.sourceBytesRead, 2 * bytes.length);
+    assert.equal(verified.requests, 2 * Math.ceil(bytes.length / 65536));
+    assert.equal(verified.searchCoverageVerified, false);
+  } finally { client.disconnect(); }
+}
+
 for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode context binds package and byte proof',
   { skip: !FG, timeout: 180000 }, async t => {
     const p = await native(t, format, { indexed: true });
@@ -343,6 +397,7 @@ for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode c
     // their shared blob. Never take the expected files from the search hits.
     const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
     assert.equal(p.contexts.length, 2);
+    await checkPagedUnicode(p);
     const captures = [await remoteUnicode(p, false, expected), await remoteUnicode(p, true, expected)];
     const packages = [];
     for (const context of [...p.contexts, ...captures]) {
