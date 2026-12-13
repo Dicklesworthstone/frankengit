@@ -34,6 +34,13 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def executable_digest(path):
+    # A whole-file allocation for a debug build can set the inherited
+    # child RSS high-water mark before the first Git request.
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def projection(storage):
     paths = list((storage / "derived-index-generations").glob("*.fguv1"))
     require(len(paths) <= 1, "multiple projections for one incarnation")
@@ -58,7 +65,7 @@ class Campaign:
         }
         require(advance in ("1", "8"), "unsupported advance")
         self.info = dict(profile=profile, advance=int(advance), layout=layout, fg_source=revision,
-                         fg_sha256=digest(self.fg.read_bytes()), git_sha256=digest(self.git.read_bytes()))
+                         fg_sha256=executable_digest(self.fg), git_sha256=executable_digest(self.git))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
         self.step = "client"
         self.checkpoint_mismatches = 0
