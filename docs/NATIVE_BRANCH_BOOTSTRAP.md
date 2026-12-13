@@ -219,8 +219,12 @@ lookup. Pass the same pin to continue a bounded batch. Native refusal stops the
 batch without touching later branches. Earlier commits are not rolled back.
 
 Before dispatch, an exclusive attempt directory and synchronized `started.json`
-reserve the original key. Lost output or process death leaves an unknown request,
-not permission to resend. An ordinary subsequent run only recovers that key.
+reserve the original key. Once the directory is created, the CLI finishes and
+checks the start record (at most 1 KiB) even if cancellation arrives. It checks
+the original deadline and cancellation again before contacting the server.
+With only the start record, `status` reports the attempt as unresolved.
+Lost output or process death leaves an unknown request. An ordinary
+subsequent run only recovers that key.
 `operation: "recover"` never submits a mutation or starts an unattempted branch.
 `retryKey` requires explicit consent for the exact currently unresolved original
 key; the original body and credential remain mandatory. An existing publication
