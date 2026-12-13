@@ -131,6 +131,15 @@ are preserved as decimal strings, including values beyond JavaScript safe
 integers. Concurrent explicit retries rely on the same native idempotency contract; no local lock or
 second outcome database supplies publication authority.
 
+The import reader accepts the original outcome, the later principal evidence
+extension, and current receipts with both principal and policy evidence.
+It checks the policy fields together. An absent or refused transaction has
+no committed policy record. If the node reports an unavailable policy lookup,
+the separately established transaction decision still stands. Import never
+requests policy replay. An unsolicited replay result, an incomplete extension
+or a contradictory policy record invalidates the receipt. A policy observation
+cannot authorize another import. See [decision evidence](ADMISSION_POLICY_EVIDENCE.md).
+
 A timeout, signal, child failure, invalid report or lost stdout after submission
 is an **unknown outcome**, not rollback. Error receipts retain the recovery path
 and intent pin. A native canonical refusal is terminal, not a retry instruction.
