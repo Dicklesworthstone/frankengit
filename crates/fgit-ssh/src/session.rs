@@ -1348,7 +1348,7 @@ impl SshServerSession {
                 );
                 return Ok(());
             }
-            let Some(server_channel_id) = self.allocate_channel_id() else {
+            let Some(server_channel_id) = self.peek_next_channel_id() else {
                 self.send_channel_open_failure(
                     sender_channel,
                     open_failure::RESOURCE_SHORTAGE,
@@ -1373,6 +1373,7 @@ impl SshServerSession {
                     max_packet_size: server_max_packet,
                     extra_data,
                 } => {
+                    self.next_server_channel_id = server_channel_id.wrapping_add(1);
                     let bounded_max_packet = server_max_packet.clamp(1, DEFAULT_MAX_PACKET_SIZE);
                     self.channels.insert(
                         server_channel_id,
@@ -1607,12 +1608,11 @@ impl SshServerSession {
         Ok(())
     }
 
-    fn allocate_channel_id(&mut self) -> Option<u32> {
+    fn peek_next_channel_id(&self) -> Option<u32> {
         let candidate = self.next_server_channel_id;
-        if self.channels.contains_key(&candidate) {
+        if self.channels.contains_key(&candidate) || candidate == u32::MAX {
             return None;
         }
-        self.next_server_channel_id = candidate.checked_add(1)?;
         Some(candidate)
     }
 
