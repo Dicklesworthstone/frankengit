@@ -41,7 +41,7 @@ class WriterEvidenceTests(unittest.TestCase):
                  "decision:2": evidence("decision:2", 2), "decision:1": evidence("decision:1", 1)}
         events = []
 
-        def read(mapping, mode="multi-ref"):
+        def read(mapping, mode="parallel"):
             check_history(lambda *args: mapping[args[-2]], "fg", "node", 3, mode,
                           lambda **row: events.append(row))
 
@@ -51,13 +51,32 @@ class WriterEvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             read(heads, "serial")
         with self.assertRaises(AssertionError):
+            read(heads, "multi-ref")
+        with self.assertRaises(AssertionError):
             read({**heads, "decision:2": heads["decision:2"].replace(b"0002 outcome", b"0003 outcome")})
         with self.assertRaises(AssertionError):
             read({**heads, "decision:2": evidence("decision:2", 1, 2)})
         singletons = {**heads, "latest": evidence("latest", 4), "decision:3": evidence("decision:3", 3)}
         read(singletons, "serial")
         with self.assertRaises(AssertionError):
-            read(singletons)
+            read(singletons, "multi-ref")
+
+    def test_single_session_publishes_full_chunks_then_the_remainder(self):
+        def read(sizes):
+            end = sum(sizes) + 1
+            heads = {}
+            for size in reversed([1] + sizes):
+                position = "latest" if not heads else f"decision:{end}"
+                heads[position] = evidence(position, *range(end - size + 1, end + 1))
+                end -= size
+            check_history(lambda *args: heads[args[-2]], "fg", "node", sum(sizes), "multi-ref",
+                          lambda **row: None)
+
+        for good in ([1], [63], [64], [64, 1], [64, 64], [64, 64, 1]):
+            read(good)
+        for bad in ([65], [1, 64], [32, 32], [64, 1, 64]):
+            with self.subTest(sizes=bad), self.assertRaises(AssertionError):
+                read(bad)
 
 
 if __name__ == "__main__":

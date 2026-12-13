@@ -29,6 +29,9 @@ TIMEOUT = 300
 # The guarded daemon permits 16 simultaneous sessions. Larger waves keep
 # all client processes concurrent and exercise the real listener backlog.
 MAX_IN_FLIGHT = 16
+# fgit_admission::microbatch::MAX_BATCH_DECISIONS. These small independent
+# creations fit the byte ceiling and have no duplicate or refused commands.
+BATCH_LIMIT = 64
 
 
 def sha(data):
@@ -131,8 +134,9 @@ def check_history(run, fg, node, count, mode, record):
     record(event="history", unique_transactions=len(seen), push_batch_sizes=sizes)
     if mode == "serial":
         assert sizes == [1] * count
-    if mode == "multi-ref" and count > 1:
-        assert max(sizes) > 1, "no multi-decision publication observed"
+    if mode == "multi-ref":
+        full, tail = divmod(count, BATCH_LIMIT)
+        assert sizes == [BATCH_LIMIT] * full + ([tail] if tail else []), sizes
 
 
 def created_refs(stdout, requested):
@@ -233,23 +237,33 @@ if __name__ == "__main__":
     compare = comparison == "1"
     if tracing == "1" and not shutil.which("strace", path="/usr/bin:/bin"):
         raise SystemExit("WRITER_SYNC_COUNTS=1 requires strace")
+    trials = [("A", "parallel", n), ("A-repeat", "parallel", n)]
+    if compare:
+        trials.insert(0, ("serial", "serial", n))
+        trials.append(("multi-ref", "multi-ref", n))
+        if n == BATCH_LIMIT:
+            # Keep the same listener ceiling. Only the number of commands
+            # in one transport changes. Keep these out of the matched A/A.
+            for count in (n - 1, n + 1, 2 * n + 1):
+                trials.append((f"boundary-{count}", "multi-ref", count))
     with (Path(directory) / "trials.ndjson").open("x") as log:
         for algorithm in ("sha1", "sha256"):
             baseline = None
-            for attempt in (("serial", "A", "A-repeat", "multi-ref") if compare else ("A", "A-repeat")):
-                mode = "parallel" if attempt in ("A", "A-repeat") else attempt
+            for attempt, mode, count in trials:
 
                 def emit(**fields):
                     print(json.dumps(dict(format=algorithm, attempt=attempt, mode=mode, **fields), sort_keys=True),
                           file=log, flush=True)
 
-                emit(event="begin", writers=n, server_max_in_flight=min(n, MAX_IN_FLIGHT),
-                     input_sha256=sha(corpus(n)), traced=tracing == "1")
+                emit(event="begin", writers=count, server_max_in_flight=min(count, MAX_IN_FLIGHT),
+                     input_sha256=sha(corpus(count)), traced=tracing == "1")
                 with tempfile.TemporaryDirectory(dir=directory) as tmp:
                     result = trial(Path(binary).resolve(strict=True), Path(oracle).resolve(strict=True),
-                                   Path(tmp).resolve(), algorithm, n, tracing == "1", emit, mode, compare)
-                    if baseline is None:
-                        baseline = result
-                    assert result == baseline, "mirror inventory differs across trials"
+                                   Path(tmp).resolve(), algorithm, count, tracing == "1", emit, mode, compare)
+                    if count == n:
+                        if baseline is None:
+                            baseline = result
+                        else:
+                            assert result == baseline, "mirror inventory differs across trials"
                 assert not Path(tmp).exists()
                 emit(event="complete", private_nodes_removed=True)

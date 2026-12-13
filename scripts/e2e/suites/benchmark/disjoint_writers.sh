@@ -5,6 +5,7 @@
 # and fdatasync in a separately timed, strace-instrumented Linux run.
 # WRITER_COMPARE=1 adds serial and single non-atomic multi-ref controls
 # and checks persisted decision batch boundaries outside the timed wave.
+# At 64 it also checks separate 63-, 65- and 129-command single pushes.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 # shellcheck source=../../lib.sh
@@ -22,6 +23,10 @@ fge_context binary_revision "$FG_SOURCE"
 fge_context binary_sha256 "$(fge_digest_file "$FG_BIN")"
 fge_context scope 'Disjoint refs, one server per trial. No multiwriter database or cross-session batching claim.'
 fge_context writer_compare "${WRITER_COMPARE:-0}"
+fge_context writer_count "${WRITER_COUNT:-8}"
+fge_context writer_sync_counts "${WRITER_SYNC_COUNTS:-0}"
+fge_context driver_sha256 "$(fge_digest_file "$root/suites/benchmark/disjoint_writers.py")"
+fge_context git_sha256 "$(fge_digest_file "$git_bin")"
 work=$(fge_tempdir writers)
 fge_phase action
 rc=0
