@@ -1220,6 +1220,25 @@ independent entries and nine overlapping entries. Joining the 18 to the
 complete 1,033-entry native run reproduced the first pack byte for byte in
 both formats. This comparison used captured bytes from the older server.
 
-Keep the strict byte comparison. Recheck the mixed representation on a
-matching binary through a second restart and the rewind to the original
-base. The rewind removes potential delta parents and needs its own result.
+**Recheck at `f827bc702c463c6d7ba0f573aa05a87e8a664efe`.** With strict
+selection tracing enabled, the development binary reproduced the fresh
+pack after branch deletion and again after the second restart in all four
+[missing-base cases](evidence/received-pack-rewind-2026-12-13.ndjson).
+The first mismatch moved to the rewind. Git verified all 1,024 base objects
+and names and the negotiation digest matched. The pack bytes differed.
+
+| Git hash | Advance | Original bytes | Rewind bytes |
+| --- | ---: | ---: | ---: |
+| SHA-1 | 1 | 76,538 | 85,715 |
+| SHA-1 | 8 | 76,538 | 90,691 |
+| SHA-256 | 1 | 114,897 | 130,067 |
+| SHA-256 | 8 | 114,897 | 139,634 |
+
+Run `20261213T233513Z-3983804-219a5d64` stopped on SHA-1 at advance 8.
+The other three cases exercised the same persistence-enabled
+`Campaign.series` directly. With original custody retained, advances 1 and
+8 completed both hash formats and all three controls in
+`20261213T233740Z-4024719-219a5d64` and
+`20261213T233544Z-3992117-219a5d64` respectively. Keep the exact-byte assertion when
+testing a change to delta selection after the last path to the newer tip
+disappears.
