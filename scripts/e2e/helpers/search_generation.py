@@ -14,7 +14,7 @@ import sys
 from initial_search_maintenance import PRINCIPAL, REPOSITORY, TENANT, listening, query, scoped_readers
 
 REF = "refs/heads/main"
-ROUTES = ("search-initial", "context-initial", "search-progressive")
+ROUTES = ("search-initial", "context-initial", "search-progressive", "agent-context")
 BASE = {"src/Compute.rs": b"pub fn Compute() {}\n", "src/doc.rs": b"// Compute\n",
         "src/noise.rs": b"pub fn Computed() {}\n"}
 NEXT = {"src/Render.rs": b"pub fn Render() {}\n", "src/doc.rs": BASE["src/doc.rs"],
@@ -166,7 +166,63 @@ def lexical_quality(read, fmt, tip, lex, files):
     return rows
 
 
-def joined(read, fmt, tip, lex, sym, word):
+def check_packet(read, initial, pins, word, files, packets):
+    # This API pins the authenticated head. It rejects a caller-selected
+    # expected_commit, even when that commit happens to be current.
+    fields = {k: v for k, v in pins.items() if k != "expected_commit"}
+    fields.update(route="agent-context", expected_head=initial["snapshot_token"],
+                  context_selection="context-weighted-rrf-q16-v1", context_max_files=1)
+    path = f"src/{word.decode()}.rs"
+    payload = files[path]
+    blob = hashlib.new(initial["object_format"], b"blob %d\0" % len(payload) + payload).hexdigest()
+    # Compute has a second, comment-only hit. Render is the complete twin.
+    omitted = int(word == b"Compute")
+    for mode in ({}, {"index_source": "current-native-v1"}):
+        doc = answer(read(word, **fields, **mode))
+        assert doc["read_only"] and doc["publication_authorized"] is False
+        assert doc["sponsor"]["principal_id"] == PRINCIPAL
+        evidence, packet = doc["retrieval_evidence"], doc["context_packet"]
+        assert evidence["source"]["commit"] == initial["source_commit"]
+        assert evidence["source"]["head"] == initial["snapshot_token"]
+        if mode:
+            assert evidence["index_source"] == mode["index_source"]
+            assert evidence["current_source"]["commit"] == initial["source_commit"]
+            assert evidence["profile"] == "agent-context-revalidated-evidence-v1"
+        else:
+            assert evidence["profile"] == "agent-context-evidence-v1"
+        for channel, key in (("lexical", "lexical_generation"), ("symbols", "symbol_generation")):
+            pin = initial["generation_vector"][channel]
+            assert evidence[key] == {
+                "number": str(pin["index_number"]), "token": pin["index_token"]}
+        for channel in ("content_channel", "path_channel", "symbol_channel"):
+            assert evidence[channel]["coverage_complete"] and not evidence[channel]["index_omissions"]
+        assert doc["complete"] is evidence["complete"] is (omitted == 0)
+        assert evidence["omitted_candidate_files"] == omitted
+        assert evidence["candidate_files"] == evidence["ranking"]["candidate_files"] == 1 + omitted
+        winner, = evidence["ranking"]["selected"]
+        assert evidence["ranking"]["profile"] == fields["context_selection"]
+        assert winner["score_q16"] == 2 * (65536 // 61) + 131072 // 61
+        assert [(c["channel"], c["document_rank"], c["weight"]) for c in winner["contributions"]] == [
+            ("content", 1, 1), ("path", 1, 1), ("symbol", 1, 2)]
+        source, = doc["untrusted_sources"]
+        file, = evidence["files"]
+        assert packet["source_count"] == 1
+        for item in (winner, source, file):
+            assert bytes.fromhex(item["path_hex"]) == path.encode() and item["blob"] == blob
+        assert source["byte_offset"] == 0 and bytes.fromhex(source["untrusted_bytes_hex"]) == payload
+        for key in ("authorization_labels", "lineage_commitment"):
+            assert source[key] == file[key] and source[key]
+        # Independently reproduce the native commitment on this ASCII corpus.
+        raw = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(b"frankengit/agent-context-evidence/v1\0" +
+                                len(raw).to_bytes(8, "big") + raw).hexdigest()
+        assert doc["evidence_commitment"] == digest and packet["omission_commitments"] == [digest]
+        packets.append(dict(profile=evidence["profile"], commit=initial["source_commit"],
+                            path=path, blob=blob, omitted=omitted, evidence_sha256=digest))
+    refuse(read(word, **fields, context_max_source_bytes=1), 413, "resource_limit")
+
+
+def joined(read, fmt, tip, lex, sym, word, files, packets):
     target = f"src/{word.decode()}.rs"
     pins = dict(expected_commit=tip, minimum_lexical_token=lex["index_token"],
                 minimum_lexical_number=lex["index_number"], minimum_symbol_token=sym["index_token"],
@@ -180,6 +236,7 @@ def joined(read, fmt, tip, lex, sym, word):
     assert answer(read(word, route="context-initial", **pins))["retrieval"] == initial
     current = answer(read(word, index_source="current-native-v1", **pins))
     validate(current, fmt, tip, lex, sym)
+    check_packet(read, initial, pins, word, files, packets)
 
     for limits, phase in (({}, "Refined"), ({"context_max_source_bytes": 1}, "RefinementFailed")):
         status, data = read(word, route="search-progressive", **pins, **limits)
@@ -203,6 +260,7 @@ def campaign(fg, oracle, pin, root, fmt):
     symbol_cmd = [fg, "symbol-index", *scope, fmt, REF]
     sym = json.loads(command([*symbol_cmd, "build", "genesis"]).stdout)
     drains = []
+    packets = []
 
     def observe(stage, run):
         responses = Counter()
@@ -221,7 +279,7 @@ def campaign(fg, oracle, pin, root, fmt):
 
     with scoped_readers(root, imported["repository_incarnation_id"]) as (credentials, reader, restricted):
         def base(read):
-            joined(read, fmt, first, lex, sym, b"Compute")
+            joined(read, fmt, first, lex, sym, b"Compute", BASE, packets)
             return lexical_quality(read, fmt, first, lex, BASE)
         judgements = observe("base", base)
         command([fg, "branch", "update", *scope, "--trusted-local", "--principal", PRINCIPAL,
@@ -247,7 +305,7 @@ def campaign(fg, oracle, pin, root, fmt):
         assert successor["snapshot_token"] != lex["snapshot_token"]
 
         def aligned(read):
-            expected = joined(read, fmt, next_tip, successor, next_sym, b"Render")
+            expected = joined(read, fmt, next_tip, successor, next_sym, b"Render", NEXT, packets)
             # The old declaration no longer exists. The remaining comment is
             # a real content hit, while "Absent" is empty in every channel.
             for word, paths in ((b"Compute", [b"src/doc.rs"]), (b"Absent", [])):
@@ -258,7 +316,13 @@ def campaign(fg, oracle, pin, root, fmt):
             for route in ROUTES:
                 for word in (b"Render", b"Compute", b"Absent"):
                     refuse(read(word, token=restricted, route=route), 403, "forbidden")
-                refuse(read(b"Render", route=route, expected_commit=first), 409, "source_commit_moved")
+                if route == "agent-context":
+                    refuse(read(b"Render", route=route, expected_commit=first),
+                           400, "unsupported_agent_context_precondition")
+                    refuse(read(b"Render", route=route, expected_head=lex["snapshot_token"]),
+                           409, "source_snapshot_moved")
+                else:
+                    refuse(read(b"Render", route=route, expected_commit=first), 409, "source_commit_moved")
                 # Keep generation numbers fixed and cross the two real IDs.
                 refuse(read(b"Render", route=route, minimum_lexical_number=2,
                             minimum_lexical_token=next_sym["index_token"]), 409, "index_checkpoint_unavailable")
@@ -280,6 +344,9 @@ def campaign(fg, oracle, pin, root, fmt):
 
         selected, extra = observe("aligned", aligned)
         assert observe("restart", aligned) == (selected, extra)
+        # Fresh runs have independent clocks and run IDs. Compare the actual
+        # retrieval commitments in both modes across the restart instead.
+        assert len(packets) == 6 and packets[2:4] == packets[4:]
 
     relevant = sum(row["rank"] is not None for row in judgements)
     returned = sum(len(row["observed"]) for row in judgements)
@@ -291,7 +358,7 @@ def campaign(fg, oracle, pin, root, fmt):
                          "queries": judgements, "returned": returned, "relevant_returned": relevant,
                          "precision": relevant / returned, "recall": relevant / len(judgements),
                          "mrr": sum(1 / r["rank"] for r in judgements if r["rank"]) / len(judgements)},
-                listeners=drains)
+                agent_packets=packets, listeners=drains)
 
 
 if __name__ == "__main__":
