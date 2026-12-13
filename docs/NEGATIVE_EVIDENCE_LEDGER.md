@@ -1165,3 +1165,28 @@ The 45,661-object pack for tip `1dc3bcba` occupied 33,636,244 wire bytes (SHA-25
 **Refuted at both chain depths (`depth=10` and `depth=50`, `window=10`, `compression=raw`) on the 12-repository amplification ladder (`sha=5143ff2911fb33fc573ac39f947cc95040762e26`, `fgit-benchmark` `sha256:dcf76eff...`, artifact [`docs/evidence/delta-storage-prototype-2026-12-10.ndjson`](evidence/delta-storage-prototype-2026-12-10.ndjson), report [`docs/DELTA_STORAGE_PROTOTYPE.md`](DELTA_STORAGE_PROTOTYPE.md)).** Storing Git delta programs and bases without `fgit-deflate` leaves all-12 median `A_obj` at **`3.29x` (`depth=50`) / `4.01x` (`depth=10`)** and `agent_driven_small_write` median at **`4.79x` / `5.01x`** (`32.38x–32.84x` on `asupersync`) vs `1.48x` / `1.80x` with `fgit-deflate`. Once `1.3x–2.0x` non-object storage overhead (`authority_db + derived_index + received_pack_cache`) is included, uncompressed deltas breach Exit Test CG2b's `A_total <= 5x` ceiling on agent-driven repositories. In addition, skipping compression did not uniformly protect reconstruction tails: on `asupersync`, `depth=50, raw` hit `reconstruct_ms_p99 = 5,941.7 ms` (A-A noise `927.1 ms`, `p99` bytes read `72.70 MiB`), worse than `depth=50, fgit-deflate`'s `3,238.8 ms` (A-A noise `557.0 ms`, `p99` bytes read `21.40 MiB`).
 
 **Revisit condition:** Revisit only if a fast pure-Rust codec (admitted through `registries/dependency_policy.tsv`) or pre-compressed binary-only tier demonstrates both `A_total <= 5x` and strictly lower `p99` reconstruction latency across all four ADR-0004 corpus classes.
+
+### NEG-056 — Fusing byte coordinates into the per-byte word loop can cost more than the second scan (`frankengit-j7cr`)
+
+The first fused verifier at `9dd4393d92d55b594f179650b9dcb7edc861e9e5` removed the
+synchronous prefix scan after verification. On the [8 MiB samples](evidence/indexed-word-scan-2026-12-13.ndjson)
+the median time after verification fell from 14.7 and 15.9 ms to under 0.01 ms.
+Total median time rose to 331.3 ms against 303.7 and 320.4 ms for two runs
+of `18735dddca2576b971285d8c7c289e1e311dab52`. Counting passes alone
+gave the wrong prediction for that workload.
+
+Each line records one run on a shared host with Node 26.8.1. The first revision
+in `hashes` supplies A and AA, the second B. The two SHA-256 digests cover
+`search-index.mjs` and `search-context-verify.mjs` in order. Each arm used
+12 warm in-memory inputs across both Git formats, ASCII and Unicode, three
+seeds and 32 terms with the last word at EOF. Timing covers blob verification,
+cooperative yields and position lookup. All arms made 2,179 polls per large
+input. Original-byte LF counts and byte columns agreed for 13,440 positions
+per run including smaller controls. Peak RSS is cumulative per process.
+
+The second line compares the same baseline with `ec4890f580b2a725d459ebad34a5f93788490bdb`,
+which computes the next poll or yield boundary once per chunk. Median totals
+were 297.3, 300.3 and 226.7 ms for A, AA and B. Other work overlapped the run.
+This measures a verifier workload only. Revisit per-byte checks if repeated
+measurements on a target engine recover total latency while preserving the
+same checks, yields, original byte positions and cancellation precedence.
