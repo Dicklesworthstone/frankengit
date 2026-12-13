@@ -281,6 +281,15 @@ parent. Deleting the branch must preserve all three objects even after a
 restart. A fresh fetch after rewinding main to the base must contain none
 of them. The advance counts first-parent commits.
 
+To reproduce a missing cached base, add `VISIBILITY_COLD_BASE=absent` to
+the second-parent profile. Use `VISIBILITY_LAYOUT=distinct` and
+`VISIBILITY_ADVANCE=8` for the overlapping delta case. After the initial
+server drains, the driver checks the private cache records against the
+wire digests, sets aside the base representation if present and requires
+the incremental pack to remain. The observation records whether the base
+was already absent. Canonical objects, the visibility checkpoint, client
+state and all wire comparisons stay intact. The default is `ordinary`.
+
 To isolate repeated object IDs during fetch, keep the profile, advance and
 binary fixed and change `VISIBILITY_LAYOUT`. The default `shared` keeps
 the original input bytes. The `grouped` and `alternating` histories use

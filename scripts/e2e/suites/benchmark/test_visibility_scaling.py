@@ -6,9 +6,54 @@ import tracemalloc
 import unittest
 
 if __package__:
-    from .visibility_scaling import executable_digest, verify_selection, verify_selection_coverage
+    from .visibility_scaling import exclude_base_pack, executable_digest, verify_selection, verify_selection_coverage
 else:
-    from visibility_scaling import executable_digest, verify_selection, verify_selection_coverage
+    from visibility_scaling import exclude_base_pack, executable_digest, verify_selection, verify_selection_coverage
+
+
+class ColdBaseTests(unittest.TestCase):
+    @staticmethod
+    def slot(storage, name, pack):
+        # Only exercise fault injection here. The real cache writer and
+        # parser run in the pinned second-parent campaign.
+        path = storage / "received-pack-cache/v1/generated" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = b"FGRP0001" + bytes(54) + len(pack).to_bytes(8, "big") + hashlib.sha256(pack).digest() + pack
+        path.write_bytes(raw + hashlib.sha256(raw).digest())
+        return path
+
+    def test_only_the_exact_base_is_set_aside_regardless_of_slot_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Path(tmp) / "storage"
+            increment = self.slot(storage, "slot-00.rpack", b"increment")
+            base = self.slot(storage, "slot-01.rpack", b"base")
+            before = increment.read_bytes()
+            original = base.read_bytes()
+            args = [hashlib.sha256(x).hexdigest() for x in (b"base", b"increment")]
+            self.assertTrue(exclude_base_pack(storage, *args))
+            self.assertFalse(base.exists())
+            self.assertEqual((storage.parent / "excluded-base.rpack").read_bytes(), original)
+            self.assertEqual(increment.read_bytes(), before)
+            self.assertFalse(exclude_base_pack(storage, *args))
+
+    def test_missing_increment_unrecognized_or_damaged_records_stop_before_moving_the_base(self):
+        for variant in ("absent", "other", "damaged", "duplicate", "symlink"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                storage = Path(tmp) / "storage"
+                base = self.slot(storage, "slot-00.rpack", b"base")
+                before = base.read_bytes()
+                if variant != "absent":
+                    extra = self.slot(storage, "slot-01.rpack", b"other" if variant == "other" else b"increment")
+                    if variant == "damaged":
+                        extra.write_bytes(extra.read_bytes()[:-1])
+                    if variant == "duplicate":
+                        self.slot(storage, "slot-02.rpack", b"base")
+                    if variant == "symlink":
+                        extra.with_name("slot-02.rpack").symlink_to(extra)
+                with self.assertRaises(ValueError):
+                    exclude_base_pack(storage, hashlib.sha256(b"base").hexdigest(),
+                                      hashlib.sha256(b"increment").hexdigest())
+                self.assertEqual(base.read_bytes(), before)
 
 
 class SelectionTests(unittest.TestCase):

@@ -6,6 +6,7 @@
 # Compare fresh and populated clients before and at checkpoint rollover.
 # merged and merged-top delete a still-reachable branch before a real rewind.
 # second-parent repeats the deletion on the side of a two-parent merge.
+# VISIBILITY_COLD_BASE=absent leaves only the incremental pack at restart.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 # shellcheck source=../../lib.sh
@@ -25,6 +26,7 @@ esac
 fge_context profile "$profile"
 fge_context advance "$advance"
 fge_context layout "$layout"
+fge_context cold_base "${VISIBILITY_COLD_BASE-ordinary}"
 fge_context non_claim 'Loopback measurements. Internal durations are available only when emitted by the supplied server. Missing events do not establish zero cost.'
 fge_phase setup
 : "${FG_BIN:?prebuilt fg required}" "${FG_SOURCE:?supply source SHA}"

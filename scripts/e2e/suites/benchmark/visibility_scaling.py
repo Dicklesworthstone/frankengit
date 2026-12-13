@@ -66,6 +66,32 @@ def executable_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def exclude_base_pack(storage, base_digest, incremental_digest):
+    """With the private server stopped, keep only the incremental custody."""
+    slots = {}
+    for slot in storage.glob("received-pack-cache/v1/*/slot-*.rpack"):
+        require(slot.resolve() == slot and slot.is_file(), "unexpected cache slot path")
+        # Only the small second-parent corpus is eligible. Verify the outer
+        # FGRP0001 digest and raw pack independently of the slot name.
+        require(134 < slot.stat().st_size <= 8 * 1024 * 1024, "unexpected cache slot size")
+        data = slot.read_bytes()
+        require(data.startswith(b"FGRP0001") and digest(data[:-32]) == data[-32:].hex(),
+                "invalid cache slot")
+        length = int.from_bytes(data[62:70], "big")
+        require(0 < length <= len(data) - 134, "invalid pack length")
+        raw = digest(data[-32-length:-32])
+        require(raw == data[70:102].hex() and raw not in slots, "invalid or duplicate cached pack")
+        slots[raw] = slot
+    require(base_digest != incremental_digest and incremental_digest in slots
+            and slots.keys() <= {base_digest, incremental_digest}, "unexpected pre-restart custody")
+    if base_digest not in slots:
+        return False
+    saved = storage.parent / "excluded-base.rpack"
+    require(not saved.exists() and not saved.is_symlink(), "already excluded a base pack")
+    slots[base_digest].rename(saved)
+    return True
+
+
 def projection(storage):
     paths = list((storage / "derived-index-generations").glob("*.fguv1"))
     require(len(paths) <= 1, "multiple projections for one incarnation")
@@ -91,7 +117,11 @@ class Campaign:
         require(advance in ("1", "8"), "unsupported advance")
         strict = os.environ.get("VISIBILITY_REQUIRE_SELECTION", "0")
         require(strict in ("0", "1"), "expected VISIBILITY_REQUIRE_SELECTION=0 or 1")
+        cold = os.environ.get("VISIBILITY_COLD_BASE", "ordinary")
+        require(cold == "ordinary" or (cold == "absent" and profile == "second-parent"),
+                "absent base custody requires the second-parent profile")
         self.info = dict(profile=profile, advance=int(advance), layout=layout, fg_source=revision,
+                         cold_base=cold,
                          require_selection=strict == "1",
                          fg_sha256=executable_digest(self.fg), git_sha256=executable_digest(self.git))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
@@ -448,7 +478,7 @@ class Campaign:
             base_wire = fetch("base-fetch", target, mirror, base)
             measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
             refs("after-push", target, tip)
-            fetch("incremental-fetch", target, mirror, tip, held=base)
+            incremental_wire = fetch("incremental-fetch", target, mirror, tip, held=base)
             # For the fixed corpus the two larger full rungs and the
             # checkpoint rung qualify for either advance. Small histories
             # still replace immediately. Check both sides on disk.
@@ -456,6 +486,11 @@ class Campaign:
             reuse = base_edges >= 65_536
             expect_file("after-push", initial, not reuse)
             after_push = projection(storage)
+        if self.info["cold_base"] == "absent":
+            self.step = "exclude-base"
+            moved = exclude_base_pack(storage, base_wire[2], incremental_wire[2])
+            self.record("base-excluded", moved=moved, base_sha256=base_wire[2],
+                        incremental_sha256=incremental_wire[2])
         with self.server(storage, persist, "restart") as target:
             refs("restart", target, tip)
             fresh = folder / "fresh"
