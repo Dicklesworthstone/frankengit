@@ -5,12 +5,15 @@ use std::cell::Cell;
 fn blob(format: GitHashAlgorithm, bytes: &[u8]) -> GitOid {
     git_object_id(format, GitObjectKind::Blob, bytes)
 }
+fn ranking_blob(format: GitHashAlgorithm) -> GitOid {
+    blob(format, b"native source\n")
+}
 fn collect(
     format: GitHashAlgorithm,
     channels: &[(ContextChannel, Vec<&[u8]>)],
     limit: usize,
 ) -> ContextRanking {
-    let id = blob(format, b"native source\n");
+    let id = ranking_blob(format);
     let mut accumulator = Accumulator::default();
     for (channel, paths) in channels {
         accumulator
@@ -31,7 +34,7 @@ fn collect(
 fn only_admitted_paths_occupy_channel_ranks_and_selection_slots() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         // The same blob may have different visibility at different paths.
-        let id = blob(format, b"shared");
+        let id = ranking_blob(format);
         let inputs = [
             (
                 ContextChannel::Symbol,
@@ -40,7 +43,19 @@ fn only_admitted_paths_occupy_channel_ranks_and_selection_slots() {
             (ContextChannel::Content, vec![b"a".as_slice(), b"b", b"c"]),
             (ContextChannel::Path, vec![b"a".as_slice(), b"b"]),
         ];
-        for mask in 0..8 {
+        // Check the winners independently of collect. Bits 0, 1 and 2 admit a, b and c.
+        // When only b and c remain, c's symbol beats b's path contribution.
+        let winners: [Option<(&[u8], u32)>; 8] = [
+            None,
+            Some((b"a", 4296)),
+            Some((b"b", 2148)),
+            Some((b"a", 4296)),
+            Some((b"c", 3222)),
+            Some((b"a", 4296)),
+            Some((b"c", 3205)),
+            Some((b"a", 4296)),
+        ];
+        for (mask, winner) in winners.into_iter().enumerate() {
             let mut acc = Accumulator::default();
             let mut expected = Vec::new();
             let admitted = |path: &[u8]| mask & (1 << (path[0] - b'a')) != 0;
@@ -62,6 +77,11 @@ fn only_admitted_paths_occupy_channel_ranks_and_selection_slots() {
                 .unwrap();
             assert_eq!(visited, b"abc");
             assert_eq!(actual, collect(format, &expected, 1));
+            assert_eq!(actual.candidate_files(), mask.count_ones() as usize);
+            assert_eq!(
+                actual.selected().first().map(|f| (f.path(), f.score_q16())),
+                winner
+            );
             if mask == 6 {
                 assert_eq!(actual.candidate_files(), 2);
                 assert_eq!(actual.selected()[0].path(), b"c");
