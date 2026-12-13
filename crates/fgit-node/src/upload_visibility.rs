@@ -190,6 +190,34 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+// When an idle projection donates its tables, remember its generation even
+// if the new walk stops. A late older leader must not publish into the gap
+// or replace a newer checkpoint. The marker never satisfies a cache read.
+#[derive(Default)]
+enum ProjectionSlot {
+    #[default]
+    Empty,
+    Published(Arc<VisibleProjection>),
+    Retired(HeadGeneration),
+}
+
+impl ProjectionSlot {
+    fn as_ref(&self) -> Option<&Arc<VisibleProjection>> {
+        match self {
+            Self::Published(projection) => Some(projection),
+            Self::Empty | Self::Retired(_) => None,
+        }
+    }
+
+    fn generation(&self) -> Option<HeadGeneration> {
+        match self {
+            Self::Published(projection) => projection.generation(),
+            Self::Retired(generation) => Some(*generation),
+            Self::Empty => None,
+        }
+    }
+}
+
 /// One reusable visible projection, shared by the service children opened
 /// from one configuration (frankengit-8g42, frankengit-bwhf).
 ///
@@ -212,7 +240,7 @@ impl Drop for InFlightGuard<'_> {
 /// callers for a different basis or stricter limits proceed independently.
 #[derive(Default)]
 pub struct VisibleProjectionCache {
-    entry: RwLock<Option<Arc<VisibleProjection>>>,
+    entry: RwLock<ProjectionSlot>,
     in_flight: Mutex<Vec<Arc<InFlightSlot>>>,
     persist_write_lock: Mutex<()>,
     reused: AtomicU64,
@@ -298,7 +326,7 @@ impl VisibleProjectionCache {
         self.entry
             .read()
             .ok()
-            .and_then(|entry| entry.as_ref().and_then(|current| current.generation()))
+            .and_then(|entry| entry.generation())
             .is_none_or(|current| current <= generation)
     }
 
@@ -453,6 +481,28 @@ impl VisibleProjectionCache {
         })
     }
 
+    // Called only after admission and reachability have been proved. Avoid
+    // taking the cache offline for a reader, a competing seed or a disk load.
+    // Counts are an optimization only. The consuming merge still uses
+    // try_unwrap and copy-on-write for every independently pinned table.
+    fn retire_idle_seed(&self, seed: &Arc<VisibleProjection>, next: HeadGeneration) {
+        let Some(generation) = seed.generation().filter(|g| *g < next) else {
+            return;
+        };
+        let Ok(mut entry) = self.entry.try_write() else {
+            return;
+        };
+        if entry.as_ref().is_some_and(|old| Arc::ptr_eq(old, seed))
+            && Arc::strong_count(seed) == 2
+            && Arc::strong_count(&seed.closure) == 1
+            && Arc::strong_count(&seed.objects) == 1
+        {
+            // The caller owns the other reference, so no tables are dropped
+            // or modified under the lock. A stopped merge costs a cache miss.
+            *entry = ProjectionSlot::Retired(generation);
+        }
+    }
+
     fn publish(&self, projection: Arc<VisibleProjection>) {
         let Ok(mut entry) = self.entry.write() else {
             return;
@@ -461,12 +511,11 @@ impl VisibleProjectionCache {
         let Some(generation) = projection.generation() else {
             return;
         };
-        let newer = entry
-            .as_ref()
-            .and_then(|current| current.generation())
-            .is_some_and(|current| current > generation);
-        if !newer {
-            *entry = Some(projection);
+        if entry
+            .generation()
+            .is_none_or(|current| current <= generation)
+        {
+            *entry = ProjectionSlot::Published(projection);
         }
     }
 }
@@ -1119,7 +1168,7 @@ impl OneNode {
                                     {
                                         prior_checkpoint = prev.checkpoint.get().copied();
                                     }
-                                    delta.apply(&source, key, prev).map(|projection| {
+                                    delta.apply(&source, key, prev, cache).map(|projection| {
                                         cache.record_incremental_delta();
                                         Arc::new(projection)
                                     })
@@ -1929,10 +1978,13 @@ impl ProjectionDelta {
         source: &impl VisibilitySource,
         key: &ProjectionKey<'_>,
         seed: Arc<VisibleProjection>,
+        cache: &VisibleProjectionCache,
     ) -> Result<VisibleProjection, NodePackMaterializationRefusal> {
         source.checkpoint()?;
-        // A decoded seed normally belongs to this walk alone. Move its
-        // tables before asking for mutable access. A warm cache or a pinned
+        if !self.objects.is_empty() {
+            cache.retire_idle_seed(&seed, key.binding.generation());
+        }
+        // Move private tables before asking for mutable access. A pinned
         // older reader keeps its own snapshot, even on a stopped merge.
         let mut next = Arc::try_unwrap(seed).unwrap_or_else(|prev| VisibleProjection {
             key: None,

@@ -184,6 +184,27 @@ A failed reachability proof leaves the seed intact for the ordinary walk.
 Decoding and the admission check still depend on the base size, as does
 copying a changed table pinned by an earlier reader.
 
+A running server can also reuse the tables after a small push. Once the
+walk has proved that an advance retains the old graph and adds objects,
+it can take ownership of the idle cache entry. This requires a newer
+generation, the exact entry used for the proof, and no other owner of
+the projection, membership or object table. If a reader still holds
+one of these or the cache lock is busy, the walk uses copy-on-write.
+No graph traversal or table updates run under the handoff lock.
+
+During the handoff the cache remembers the last published generation.
+An older session can finish its own fetch but cannot install its results
+in the empty slot or replace the newer checkpoint. Cancellation after
+handoff discards the private merge. The next request may have to reload
+the verified checkpoint or rebuild the graph. Ref-only changes, rewinds
+and failed reachability proofs never take ownership this way.
+
+The two-advance test in `projection_cache/incremental.rs` pins the
+original reader across one push, releases the next reader before another
+push and checks map allocation identity on the idle advance. It compares
+both results with independent full walks in both hash formats. These
+checks cover ownership and equivalence. They do not measure fetch latency.
+
 Use `VISIBILITY_PROFILE=merged` with the same command to add a branch at
 the previous main tip, remove it, restart, then rewind main. The first two
 edits must preserve the large checkpoint. Rewinding must replace it.

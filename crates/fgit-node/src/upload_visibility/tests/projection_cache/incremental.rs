@@ -416,13 +416,14 @@ fn check_decoded_seed_merge(root: &Path, node: &OneNode, source: &MemorySource) 
         assert!(seed.checkpoint.get().is_some());
         seed
     };
+    let cache = VisibleProjectionCache::default();
     let advance = |seed: Arc<VisibleProjection>, stop| {
         let delta = try_incremental_delta_walk(source, &current.closure, &key, &seed)
             .unwrap()
             .expect("marker is a monotone advance");
         source.polls.set(0);
         source.stop_at.set(stop);
-        let result = delta.apply(source, &key, seed);
+        let result = delta.apply(source, &key, seed, &cache);
         source.stop_at.set(usize::MAX);
         result
     };
@@ -467,6 +468,60 @@ fn check_decoded_seed_merge(root: &Path, node: &OneNode, source: &MemorySource) 
             current.objects
         );
     }
+    for stop in [1, polls / 2, polls] {
+        let seed = decode();
+        cache.publish(Arc::clone(&seed));
+        let stopped = advance(seed, stop);
+        assert!(matches!(stopped, Err(error) if error.ended_at_deadline()));
+        assert_eq!(source.polls.get(), stop);
+        assert!(cache.lookup_cached(&key).is_none());
+        // Before handoff we still have the old view. After handoff even
+        // a cancellation on the very last poll leaves no partial seed.
+        assert_eq!(cache.seed(&key).is_some(), stop == 1);
+        let retry = cache.seed(&key).unwrap_or_else(decode);
+        assert_eq!(advance(retry, usize::MAX).unwrap().objects, current.objects);
+    }
+
+    // Publish a real marker advance. A late walk at the previous basis
+    // must not take the slot or overwrite disk while the tables are out.
+    let older = decode();
+    let first = Arc::new(advance(decode(), usize::MAX).unwrap());
+    let generation = first.generation().unwrap();
+    let later = generation.next().unwrap();
+    cache.publish(Arc::clone(&first));
+    cache.retire_idle_seed(&first, generation);
+    assert!(cache.lookup_cached(&key).is_some());
+    let pinned = Arc::clone(&first);
+    cache.retire_idle_seed(&first, later);
+    assert!(cache.lookup_cached(&key).is_some());
+    drop(pinned);
+    let membership = Arc::clone(&first.closure);
+    cache.retire_idle_seed(&first, later);
+    assert!(cache.lookup_cached(&key).is_some());
+    drop(membership);
+    let objects = Arc::clone(&first.objects);
+    cache.retire_idle_seed(&first, later);
+    assert!(cache.lookup_cached(&key).is_some());
+    drop(objects);
+    let reader = cache.entry.read().unwrap();
+    cache.retire_idle_seed(&first, later);
+    assert!(reader.as_ref().is_some());
+    drop(reader);
+    // Two references alone are insufficient. A different walk may have
+    // replaced the entry since we first obtained the seed.
+    let other = Arc::clone(&older);
+    cache.retire_idle_seed(&other, later);
+    assert!(cache.lookup_cached(&key).is_some());
+    drop(other);
+    cache.retire_idle_seed(&first, later);
+    assert_eq!(Arc::strong_count(&first), 1);
+    assert!(!cache.is_current_generation(older.generation().unwrap()));
+    cache.publish(older);
+    assert!(cache.seed(&key).is_none());
+    assert!(cache.is_current_generation(generation));
+    cache.publish(Arc::clone(&first));
+    assert!(Arc::ptr_eq(&cache.lookup_cached(&key).unwrap(), &first));
+    assert_eq!(first.objects, current.objects);
 }
 
 #[test]
@@ -542,6 +597,9 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
         };
         let first = advance(&node, base, b"small-first");
         let selected = prepare(&node).unwrap();
+        assert_distinct_projection(&original, &selected);
+        assert!(!original.repository().contains_want(first));
+        assert!(!original.closure.objects().contains(&first));
         assert!(selected.closure.objects().contains(&first));
         assert_bit_identical_to_fresh_oracle(&scratch.0, format, &selected, "first delta");
         let mut delta = MemorySource::new(format);
@@ -550,8 +608,20 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
         assert_eq!(delta.commit(tree, &[base]), first);
         check_decoded_seed_merge(&scratch.0, &node, &delta);
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // This time the service cache is the sole remaining owner.
+        // A real warm advance should keep the three changed map allocations.
+        let objects = Arc::as_ptr(&selected.objects);
+        let facts = Arc::as_ptr(&selected.facts);
+        let hints = Arc::as_ptr(&selected.path_hashes);
+        drop(selected);
         let second = advance(&node, first, b"small-second");
         let warm = prepare(&node).unwrap();
+        assert_eq!(objects, Arc::as_ptr(&warm.objects));
+        assert_eq!(facts, Arc::as_ptr(&warm.facts));
+        assert_eq!(hints, Arc::as_ptr(&warm.path_hashes));
+        assert!(warm.closure.objects().contains(&second));
+        assert!(!original.closure.objects().contains(&second));
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &warm, "idle cache advance");
         assert_eq!(
             node.upload_visibility_persistence_stats()
                 .incremental_deltas,
