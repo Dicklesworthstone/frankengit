@@ -1,0 +1,64 @@
+"""Negative controls for the DISJOINT-001 evidence reader."""
+import unittest
+
+if __package__:
+    from .disjoint_writers import check_history, created_refs, parse_batch
+else:
+    from disjoint_writers import check_history, created_refs, parse_batch
+
+
+def evidence(position, *sequences):
+    header = f"evidence at {position} ({len(sequences)} decisions):\n"
+    lines = [f"  seq={seq} tx=frankengit/ref-txn/v2/v1.0/alg:2/{seq:064x}"
+             f" outcome=committed principal={'44'*16} auth=operator_assertion policy_profile=evaluated_ref_v1_1\n"
+             for seq in sequences]
+    return (header + "".join(lines)).encode()
+
+
+class WriterEvidenceTests(unittest.TestCase):
+    def test_every_created_ref_has_the_requested_source_and_destination(self):
+        refs = ["refs/heads/a", "refs/heads/b"]
+        a = b"*\trefs/heads/a:refs/heads/a\t[new branch]\n"
+        b = b"*\trefs/heads/b:refs/heads/b\t[new branch]\n"
+        self.assertTrue(created_refs(b"To target\n" + b + a + b"Done\n", refs))
+        for bad in (a, a + a, b + a + b, a + b.replace(b"b:", b"a:"),
+                    a + b.replace(b"/b\t", b"/a\t"), a + b.replace(b"*", b"!")):
+            self.assertFalse(created_refs(bad, refs))
+
+    def test_exact_position_sequence_commit_and_actor(self):
+        raw = evidence("latest", 2, 3)
+        self.assertEqual(len(parse_batch(raw, "latest", 3)), 2)
+        for old, replacement in ((b"latest", b"decision:3"), (b"2 decisions", b"1 decisions"),
+                                 (b"seq=2", b"seq=3"), (b"seq=3", b"seq=4"),
+                                 (b"committed", b"refused"), (b"principal=4", b"principal=3"),
+                                 (b"operator_assertion", b"historical_unrecorded"),
+                                 (b"evaluated_ref_v1_1", b"evaluated_ref_v1_1 refusal=Other")):
+            with self.subTest(field=old), self.assertRaises(AssertionError):
+                parse_batch(raw.replace(old, replacement), "latest", 3)
+
+    def test_batch_boundaries_seed_and_unique_ids_across_heads(self):
+        heads = {"latest": evidence("latest", 3, 4),
+                 "decision:2": evidence("decision:2", 2), "decision:1": evidence("decision:1", 1)}
+        events = []
+
+        def read(mapping, mode="multi-ref"):
+            check_history(lambda *args: mapping[args[-2]], "fg", "node", 3, mode,
+                          lambda **row: events.append(row))
+
+        read(heads)
+        self.assertEqual(events[-1]["push_batch_sizes"], [1, 2])
+        self.assertEqual(events[-1]["unique_transactions"], 4)
+        with self.assertRaises(AssertionError):
+            read(heads, "serial")
+        with self.assertRaises(AssertionError):
+            read({**heads, "decision:2": heads["decision:2"].replace(b"0002 outcome", b"0003 outcome")})
+        with self.assertRaises(AssertionError):
+            read({**heads, "decision:2": evidence("decision:2", 1, 2)})
+        singletons = {**heads, "latest": evidence("latest", 4), "decision:3": evidence("decision:3", 3)}
+        read(singletons, "serial")
+        with self.assertRaises(AssertionError):
+            read(singletons)
+
+
+if __name__ == "__main__":
+    unittest.main()
