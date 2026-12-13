@@ -7,7 +7,7 @@ ROOT="$(cd "$E2E_ROOT/../.." && pwd -P)"
 fge_init selected-source-native
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.59
-fge_context non_claim 'One operator entrypoint with a supplied binary, four peer/provider controls and six native scenarios. Only the Unicode cases use native search. No Rust build, independent search oracle, retained authority proof or full operator qualification.'
+fge_context non_claim 'One operator entrypoint with a supplied binary, four peer/provider controls and ten native scenarios. Six scenarios use native Unicode search. No Rust build, independent search oracle, retained authority proof or full operator qualification.'
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
 NODE="${FGE_NODE:-$(command -v node || true)}"
@@ -24,16 +24,18 @@ fge_phase action
 FGE_MAX_CAPTURE=16384 fge_capture native-package-tap fge_run_timeout 480 native-package env FG_NATIVE_BIN="$FG_BIN" TMPDIR="$WORK" \
   "$NODE" --test --test-reporter=tap "$ROOT/scripts/tests/source_package_native.test.mjs" || true
 RC=$FGE_LAST_EXIT
-OUTPUT=$FGE_LAST_STDOUT
+# Check the complete TAP stream even when retained fixture paths make the
+# diagnostic preview longer than the inline capture limit.
+OUTPUT=$FGE_LAST_STDOUT_FILE
 fge_phase assert
 fge_assert_eq NATIVE-PACKAGE-003 0 "$RC" 'Actual native capture/refusal/cancellation scenarios and owned server drains complete'
-tap_count() { awk -v key="$1" '$1 == "#" && $2 == key && NF == 3 {print $3}' <<<"$OUTPUT"; }
-fge_assert_eq NATIVE-PACKAGE-004 10 "$(tap_count pass)" 'All ten declared scenarios passed'
+tap_count() { awk -v key="$1" '$1 == "#" && $2 == key && NF == 3 {print $3}' "$OUTPUT"; }
+fge_assert_eq NATIVE-PACKAGE-004 14 "$(tap_count pass)" 'All fourteen declared scenarios passed'
 fge_assert_eq NATIVE-PACKAGE-005 0 "$(tap_count fail)" 'No test scenario failed'
 fge_assert_eq NATIVE-PACKAGE-006 0 "$(tap_count skipped)" 'Every native scenario executed'
 require_case() {
   local passed
-  passed=$(awk -v name="$2" 'sub(/^ok [0-9]+ - /, "") && $0 == name {n++} END {print n+0}' <<<"$OUTPUT")
+  passed=$(awk -v name="$2" 'sub(/^ok [0-9]+ - /, "") && $0 == name {n++} END {print n+0}' "$OUTPUT")
   fge_assert_eq "$1" 1 "$passed" "$2"
 }
 require_case NATIVE-PACKAGE-007 'sha1: real native proofs gate package publication and offline interchange'
@@ -46,4 +48,8 @@ require_case NATIVE-PACKAGE-013 'native capture requires an independent head bef
 require_case NATIVE-PACKAGE-014 'native capture refuses unsupported URL and proof-call budget before network'
 require_case NATIVE-PACKAGE-015 'successful wrong provider cannot substitute an empty-file native receipt'
 require_case NATIVE-PACKAGE-016 'unknown scratch from an explicit stand-in is retained and reported'
-fge_assert_eq NATIVE-PACKAGE-017 10 "$(tap_count tests)" 'Exactly ten declared tests were discovered'
+fge_assert_eq NATIVE-PACKAGE-017 14 "$(tap_count tests)" 'Exactly fourteen declared tests were discovered'
+require_case NATIVE-PACKAGE-018 'sha1: a real issue write allows explicit Initial reuse and keeps navigation current'
+require_case NATIVE-PACKAGE-019 'sha256: a real issue write allows explicit Initial reuse and keeps navigation current'
+require_case NATIVE-PACKAGE-020 'sha1: native Unicode verification and package capture cross the maximum blob page'
+require_case NATIVE-PACKAGE-021 'sha256: native Unicode verification and package capture cross the maximum blob page'

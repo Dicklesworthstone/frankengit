@@ -317,14 +317,18 @@ pagination, empty/raw-path/shared bodies, corruption, exact/one-under bounds,
 revocation, cancellation, competing publishers and output failure. The actual
 preexisting offline verifier consumes captured output in a fresh process.
 
-Without `FG_NATIVE_BIN`, the package lane explicitly skips the six native
+Without `FG_NATIVE_BIN`, the package lane explicitly skips the ten native
 scenarios. The discovered E2E suite requires a supplied binary and pinned Node,
 refuses skipped cases, and runs both hash domains through real `fg serve-http`
 and `fg verify-read` processes. Four cases use generated saved contexts,
 including raw byte references. Two build a Unicode index with one oversized
 file and capture both strict and revalidated `fg search --context` output.
 They require exit 3, verify the original byte spans and omission, and replay
-both the package and byte proof for the two matching paths. The suite covers
+both the package and byte proof for the two matching paths. Two more cases
+publish an issue, check that strict search refuses the changed snapshot, then
+explicitly reuse the unchanged Git source for progressive retrieval and
+current file reads. The final pair verifies a word spanning the 1 MiB page
+boundary and checks exact and one-under proof request budgets. The suite covers
 CLI create-only publication, offline interchange, proof tampering, native-read
 cancellation, stale pins and grant denial. Peer/provider controls are labeled;
 their results are not native engine evidence. Evidence must name the actual
