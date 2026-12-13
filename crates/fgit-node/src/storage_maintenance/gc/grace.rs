@@ -378,23 +378,35 @@ impl GraceState {
         self.placement_paths.retain(|oid, _| present.contains(oid));
     }
 
-    /// Retire all mature marks durably before any possible physical deletion,
+    /// Retire mature marks belonging to `page_oids` (or all mature marks when
+    /// `page_oids` is `None`) durably before any possible physical deletion,
     /// except OIDs in `defer_retire` whose shared batch segment cannot yet be
     /// unlinked (because a sibling OID in the same `.seg` is still retained or
-    /// still in grace). Keeping those mature marks bound to the unchanged `.seg`
-    /// placement prevents alternating-maturity livelock across sibling OIDs.
-    pub(super) fn prepare_sweep_retaining(
+    /// still in grace). Keeping unvisited pages' mature marks intact preserves
+    /// matured grace horizons across paginated sweeps.
+    pub(super) fn prepare_sweep_for_page_retaining(
         &mut self,
+        page_oids: Option<&BTreeSet<GitOid>>,
         defer_retire: &BTreeSet<GitOid>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(), StorageMaintenanceRefusal> {
         if self.apply {
             let generation = self.snapshot.generation;
-            self.snapshot
-                .entries
-                .retain(|oid, mark| mark.horizon > generation || defer_retire.contains(oid));
+            self.snapshot.entries.retain(|oid, mark| {
+                let on_page = page_oids.is_none_or(|page| page.contains(oid));
+                !on_page || mark.horizon > generation || defer_retire.contains(oid)
+            });
         }
         self.persist(live)
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_sweep_retaining(
+        &mut self,
+        defer_retire: &BTreeSet<GitOid>,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StorageMaintenanceRefusal> {
+        self.prepare_sweep_for_page_retaining(None, defer_retire, live)
     }
 
     pub(super) fn persist(

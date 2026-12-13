@@ -115,7 +115,8 @@ usage: fg account export <identity-storage-root> <tenant-id> <identity-repositor
   --out <new-export-dir> [--repo-storage-root <dir>] [--repo-storage <repo-id>=<dir>]...
   [--repo <repo-id>]... [--page-size <1..100>] [--ndjson-log <path>] [--sha <commit-sha>]
 usage: fg account verify-export <export-dir> [--confirm <manifest-sha256>]
-  [--offline-only | --fresh-storage-root <dir> --principal <32hex> --idempotency-prefix <text>]";
+  [--offline-only | --fresh-storage-root <dir> --principal <32hex> --idempotency-prefix <text>]
+usage: fg account set-read-only|restore-active|close|cancel-close|delete --help";
 
 pub fn run(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
@@ -134,6 +135,11 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "render-credentials" => run_render_credentials(&args[1..]),
         "export" => crate::account_export_commands::run_export(&args[1..]),
         "verify-export" => crate::account_export_commands::run_verify_export(&args[1..]),
+        "set-read-only" => crate::account_close_commands::run_set_read_only(&args[1..]),
+        "restore-active" => crate::account_close_commands::run_restore_active(&args[1..]),
+        "close" => crate::account_close_commands::run_close(&args[1..]),
+        "cancel-close" => crate::account_close_commands::run_cancel_close(&args[1..]),
+        "delete" => crate::account_close_commands::run_delete(&args[1..]),
         other => Err(format!(
             "unknown account subcommand {other:?}\n{ACCOUNT_USAGE}"
         )),
@@ -334,12 +340,19 @@ fn render_account_summary_json(
         .values()
         .filter(|s| s.is_active_at(now_secs))
         .count();
+    let del_date_json = account
+        .lifecycle
+        .deletion_date()
+        .map_or_else(|| "null".to_owned(), |ts| ts.to_string());
     format!(
-        "{{\"number\":{},\"version\":{},\"principal_id\":{},\"kind\":{},\"identity\":{},\"sessions\":{},\"active_sessions\":{},\"ssh_keys\":{},\"repositories\":{}}}",
+        "{{\"number\":{},\"version\":{},\"principal_id\":{},\"kind\":{},\"state\":{},\"writes_permitted\":{},\"deletion_date\":{},\"identity\":{},\"sessions\":{},\"active_sessions\":{},\"ssh_keys\":{},\"repositories\":{}}}",
         account.number.get(),
         account.version.get(),
         quote(&account.principal.to_string()),
         quote(account.kind.as_str()),
+        quote(account.lifecycle.as_str()),
+        account.lifecycle.permits_writes(),
+        del_date_json,
         render_identity_json(&account.identity),
         account.sessions.len(),
         active_sessions,

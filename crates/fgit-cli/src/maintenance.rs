@@ -18,7 +18,7 @@ use super::publication_support::{quote, set_once};
 
 const GC_USAGE: &str = "usage: fg gc <storage-root> <tenant-id> <repository-id> --trusted-local
   [--object-format sha1|sha256] [--apply] [--grace-generations <N>]
-  [--max-candidates <1..65535>] [--hold <native-oid>...]
+  [--max-candidates <1..65535>] [--scan-page-size <1..65536>] [--hold <native-oid>...]
 
 Dry-run by default: runs authenticated root-mark-grace-revalidate via fgit-repair
 against the live RepositoryAuthorityHead and reports exact reclaimable bytes without
@@ -105,6 +105,7 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     let mut apply = false;
     let mut grace_generations = None;
     let mut max_candidates = None;
+    let mut scan_page_size = None;
     let mut raw_holds = Vec::new();
     let mut idx = 3;
     while idx < args.len() {
@@ -153,6 +154,15 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
                         }
                         set_once(&mut max_candidates, parsed, flag)?;
                     }
+                    "--scan-page-size" => {
+                        let parsed: usize = value
+                            .parse()
+                            .map_err(|_| "invalid --scan-page-size integer".to_owned())?;
+                        if parsed == 0 || parsed > 65_536 {
+                            return Err("--scan-page-size must be within 1..=65536".into());
+                        }
+                        set_once(&mut scan_page_size, parsed, flag)?;
+                    }
                     "--hold" => raw_holds.push(value.clone()),
                     _ => return Err(format!("unknown fg gc option {flag}")),
                 }
@@ -173,6 +183,8 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
         grace_generations: grace_generations.unwrap_or(0),
         max_candidates: max_candidates.unwrap_or(4096),
         held_objects,
+        physical_scan_page_size: scan_page_size
+            .unwrap_or(NodeGcOptions::default().physical_scan_page_size),
         ..NodeGcOptions::default()
     };
     let node = open_service_node(storage, tenant, repository, format)?;
@@ -181,12 +193,13 @@ pub fn run_gc(args: &[String]) -> Result<u8, String> {
     let close = node.shutdown().err().map(|e| e.to_string());
     let report = result.map_err(|e| e.to_string())?;
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"superseded_index_bodies\":{},\"deleted_index_bodies\":{},\"reclaimable_index_bytes\":{},\"freed_index_bytes\":{},\"reclaimable_custody_entries\":{},\"deleted_custody_entries\":{},\"reclaimable_custody_bytes\":{},\"freed_custody_bytes\":{},\"reclaimable_compacted_loose_objects\":{},\"reclaimed_compacted_loose_objects\":{},\"reclaimable_compacted_loose_bytes\":{},\"freed_compacted_loose_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
+        "{{\"schema\":\"frankengit.cli.gc.v1\",\"authority_head\":{},\"snapshot_token\":{},\"generation\":{},\"apply\":{},\"retention_root_published\":{},\"physical_scan_pages\":{},\"total_candidates\":{},\"retained_objects\":{},\"retained_on_revalidation\":{},\"tombstoned_in_grace\":{},\"physically_deleted_objects\":{},\"reclaimable_object_bytes\":{},\"freed_object_bytes\":{},\"abandoned_staging_entries\":{},\"freed_staging_bytes\":{},\"superseded_cache_entries\":{},\"freed_cache_bytes\":{},\"superseded_index_bodies\":{},\"deleted_index_bodies\":{},\"reclaimable_index_bytes\":{},\"freed_index_bytes\":{},\"reclaimable_custody_entries\":{},\"deleted_custody_entries\":{},\"reclaimable_custody_bytes\":{},\"freed_custody_bytes\":{},\"reclaimable_compacted_loose_objects\":{},\"reclaimed_compacted_loose_objects\":{},\"reclaimable_compacted_loose_bytes\":{},\"freed_compacted_loose_bytes\":{},\"total_reclaimable_bytes\":{},\"total_freed_bytes\":{},\"node_closed\":{}}}",
         quote(&report.authority_head.to_string()),
         quote(&head_token(report.authority_head)),
         report.generation,
         report.apply,
         report.retention_root_published,
+        report.physical_scan_pages,
         report.total_candidates,
         report.retained_objects,
         report.retained_on_revalidation,

@@ -1077,6 +1077,101 @@ impl LocalFilesystemFabric {
         Ok(results)
     }
 
+    /// Streams untrusted batch-segment candidates under `segments/<ns_hex>/` in
+    /// bounded chunks of at most `page_size.max(1)` files (`frankengit-epic-zy8q.40`),
+    /// eliminating any hard `65_536` inventory cap while keeping per-page memory bounded.
+    pub fn visit_batch_segment_candidates_paginated<F>(
+        &self,
+        page_size: usize,
+        mut on_page: F,
+    ) -> Result<usize, StoreRefusal>
+    where
+        F: FnMut(Vec<(String, PathBuf, u64, Vec<GitOid>)>) -> Result<(), StoreRefusal>,
+    {
+        let page_cap = page_size.max(1);
+        let seg_dir = self.batch_segments_dir();
+        if !self.managed_directory_exists(&seg_dir, StorageOperation::ReadBody)? {
+            return Ok(0);
+        }
+        let entries = match fs::read_dir(&seg_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(storage_error(StorageOperation::ReadBody, err)),
+        };
+        let seg_limits = compacted_segment_limits(&self.envelope_limits);
+        let mut pages = 0_usize;
+        let mut page = Vec::with_capacity(page_cap.min(256));
+        for entry in entries {
+            let entry = entry.map_err(|err| storage_error(StorageOperation::ReadBody, err))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".seg") else {
+                continue;
+            };
+            if stem.len() != 64 || !stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(seg_bytes) = bounded_read::read(&path, COMPACTED_MAX_SEGMENT_BYTES as u64)
+            else {
+                continue;
+            };
+            let Ok(reader) = MicrosegmentReader::open(&seg_bytes, &CryptoDigest, &seg_limits)
+            else {
+                continue;
+            };
+            if reader.namespace() != self.namespace.as_slice()
+                || hex(&reader.segment_digest()) != stem
+            {
+                continue;
+            }
+            let mut oids = Vec::with_capacity(reader.len());
+            for idx in 0..reader.len() {
+                if let Some(rec) = reader.record_location(idx) {
+                    oids.push(rec.identity);
+                }
+            }
+            page.push((name, path, meta.len(), oids));
+            if page.len() >= page_cap {
+                page.sort_by(|a, b| a.0.cmp(&b.0));
+                on_page(std::mem::take(&mut page))?;
+                pages = pages.saturating_add(1);
+            }
+        }
+        if !page.is_empty() {
+            page.sort_by(|a, b| a.0.cmp(&b.0));
+            on_page(page)?;
+            pages = pages.saturating_add(1);
+        }
+        Ok(pages)
+    }
+
+    /// Removes all compacted files under `compacted/<ns_hex>/` after an
+    /// authenticated repository deletion decision and clears in-memory caches.
+    pub(super) fn purge_compacted_namespace_for_deleted_repository(
+        &self,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(u64, u64), StoreRefusal> {
+        let dir = self.compacted_dir();
+        let res = super::purge_managed_dir_contents(&dir, live)?;
+        if let Ok(mut cache) = self.compacted_cache.write() {
+            *cache = super::compacted::CompactedIndexCache::default();
+        }
+        if let Ok(mut cache) = self.segments_cache.write() {
+            cache.indexed_filenames.clear();
+            cache.corrupt_filenames.clear();
+            cache.locations.clear();
+        }
+        Ok(res)
+    }
+
     /// Removes one superseded batch-segment file from `segments/<ns_hex>/` after
     /// authenticated GC revalidation and evicts its cached index entries.
     pub fn remove_superseded_batch_segment(

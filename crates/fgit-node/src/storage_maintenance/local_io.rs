@@ -74,55 +74,128 @@ pub(super) fn open_directory(
     Ok(Some(directory))
 }
 
+/// Verified append-only custody handle for maintenance logs (such as
+/// `tombstones.log`), amortizing directory traversal, `flock`, and `fsync`
+/// across one bounded GC page without weakening `O_NOFOLLOW`/inode checks.
 #[cfg(unix)]
-pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Result<()> {
-    if line.len() > 64 * 1024 || line.contains(['\n', '\r']) {
-        return Err(invalid("maintenance log record is not one bounded line"));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("maintenance log has no parent"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("maintenance log has no filename"))?;
-    let directory = open_directory(root, parent, true, &mut || true)?
-        .ok_or_else(|| invalid("maintenance log parent is absent"))?;
-    let file = File::from(rustix::fs::openat(
-        &directory,
-        name,
-        OFlags::WRONLY
-            | OFlags::CREATE
-            | OFlags::APPEND
-            | OFlags::CLOEXEC
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK,
-        Mode::from_raw_mode(0o600),
-    )?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(invalid("maintenance log must be a private regular file"));
-    }
-    file.try_lock().map_err(io::Error::from)?;
-    struct UnlockOnDrop<'a>(&'a File);
-    impl Drop for UnlockOnDrop<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.unlock();
+pub(crate) struct SyncedAppendLog {
+    directory: File,
+    file: File,
+    buffer: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl SyncedAppendLog {
+    const FLUSH_THRESHOLD_BYTES: usize = 256 * 1024;
+
+    pub(crate) fn open(root: &Path, path: &Path) -> io::Result<Self> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("maintenance log has no parent"))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("maintenance log has no filename"))?;
+        let directory = open_directory(root, parent, true, &mut || true)?
+            .ok_or_else(|| invalid("maintenance log parent is absent"))?;
+        let file = File::from(rustix::fs::openat(
+            &directory,
+            name,
+            OFlags::WRONLY
+                | OFlags::CREATE
+                | OFlags::APPEND
+                | OFlags::CLOEXEC
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK,
+            Mode::from_raw_mode(0o600),
+        )?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(invalid("maintenance log must be a private regular file"));
         }
+        file.try_lock().map_err(io::Error::from)?;
+        let named = match rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) => named,
+            Err(err) => {
+                let _ = file.unlock();
+                return Err(err.into());
+            }
+        };
+        if !same_file_identity(&named, &metadata)
+            || named.st_nlink != 1
+            || rustix::fs::FileType::from_raw_mode(named.st_mode)
+                != rustix::fs::FileType::RegularFile
+        {
+            let _ = file.unlock();
+            return Err(invalid("maintenance log changed while acquiring custody"));
+        }
+        Ok(Self {
+            directory,
+            file,
+            buffer: Vec::new(),
+        })
     }
-    let _unlock = UnlockOnDrop(&file);
-    let named = rustix::fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if !same_file_identity(&named, &metadata)
-        || named.st_nlink != 1
-        || rustix::fs::FileType::from_raw_mode(named.st_mode) != rustix::fs::FileType::RegularFile
-    {
-        return Err(invalid("maintenance log changed while acquiring custody"));
+
+    pub(crate) fn push_line(&mut self, line: &str) -> io::Result<()> {
+        if line.len() > 64 * 1024 || line.contains(['\n', '\r']) {
+            return Err(invalid("maintenance log record is not one bounded line"));
+        }
+        self.buffer.extend_from_slice(line.as_bytes());
+        self.buffer.push(b'\n');
+        if self.buffer.len() >= Self::FLUSH_THRESHOLD_BYTES {
+            (&self.file).write_all(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
     }
-    let mut record = Vec::with_capacity(line.len() + 1);
-    record.extend_from_slice(line.as_bytes());
-    record.push(b'\n');
-    (&file).write_all(&record)?;
-    file.sync_all()?;
-    directory.sync_all()
+
+    pub(crate) fn sync(mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            (&self.file).write_all(&self.buffer)?;
+            self.buffer.clear();
+        }
+        self.file.sync_all()?;
+        self.directory.sync_all()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SyncedAppendLog {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct SyncedAppendLog;
+
+#[cfg(not(unix))]
+impl SyncedAppendLog {
+    pub(crate) fn open(_root: &Path, _path: &Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "maintenance log custody requires the Unix local-store profile",
+        ))
+    }
+
+    pub(crate) fn push_line(&mut self, _line: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "maintenance log custody requires the Unix local-store profile",
+        ))
+    }
+
+    pub(crate) fn sync(self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "maintenance log custody requires the Unix local-store profile",
+        ))
+    }
+}
+
+pub(super) fn append_line_synced(root: &Path, path: &Path, line: &str) -> io::Result<()> {
+    let mut log = SyncedAppendLog::open(root, path)?;
+    log.push_line(line)?;
+    log.sync()
 }
 
 /// Match std's Unix MetadataExt width conversion, including signed dev_t on
@@ -142,14 +215,6 @@ pub(super) fn same_file_identity(named: &rustix::fs::Stat, metadata: &std::fs::M
         i128::from(metadata.ino())
     };
     dev == meta_dev && ino == meta_ino
-}
-
-#[cfg(not(unix))]
-pub(super) fn append_line_synced(_root: &Path, _path: &Path, _line: &str) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "maintenance log custody requires the Unix local-store profile",
-    ))
 }
 
 fn invalid(message: &'static str) -> io::Error {

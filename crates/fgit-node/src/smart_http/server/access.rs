@@ -29,6 +29,7 @@ use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::{AdmissionError, AdmissionLimits};
 use fgit_authority::IdempotencyKey;
 use fgit_forge::aggregate::{AccountNumber, AggregateVersion};
+use fgit_forge::event::account::{AccountLifecycleState, AccountSnapshot};
 use fgit_forge::event::repository_access::{
     AccessDecision, AccessRequirement, CollaboratorPermission, RepositoryAccessSnapshot,
     RepositoryVisibility, effective_visibility, evaluate_repository_access,
@@ -283,6 +284,16 @@ pub(super) fn identity_authority_exists(profile: &Profile) -> bool {
         .is_file()
 }
 
+/// Outcome returned by [`enforce_route_access`].
+pub(super) enum RouteAccessOutcome {
+    /// Proceed with normal request routing (optionally using an attenuated or
+    /// public-anonymous-read profile).
+    Continue(Option<Profile>),
+    /// A typed account lifecycle refusal (`403 Forbidden`) has already been
+    /// written to the HTTP response stream; stop processing this request.
+    RefusedWritten,
+}
+
 /// Read live `(ownership, access)` snapshots for `profile.config.repository_id`
 /// at one authenticated `PublicationBasis` from `profile.identity_lanes()`.
 pub(super) fn read_live_access_context(
@@ -295,8 +306,26 @@ pub(super) fn read_live_access_context(
     ),
     Status,
 > {
+    let (ownership, access, _) = read_live_access_and_owner_context(profile, transport_deadline)?;
+    Ok((ownership, access))
+}
+
+/// Read live `(ownership, access, owner_account)` snapshots for
+/// `profile.config.repository_id` at one authenticated `PublicationBasis` from
+/// `profile.identity_lanes()`.
+fn read_live_access_and_owner_context(
+    profile: &Profile,
+    transport_deadline: &GitDaemonSessionDeadline,
+) -> Result<
+    (
+        Option<RepositoryOwnershipSnapshot>,
+        Option<RepositoryAccessSnapshot>,
+        Option<AccountSnapshot>,
+    ),
+    Status,
+> {
     if !identity_authority_exists(profile) {
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
     let deadline =
         GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
@@ -311,7 +340,7 @@ pub(super) fn read_live_access_context(
     let result = drive_request_while(
         &node,
         &context,
-        node.read_repository_access_context_in(&context, profile.config.repository_id),
+        node.read_repository_access_and_owner_context_in(&context, profile.config.repository_id),
         &mut || !deadline.expired() && !transport_deadline.expired(),
     );
     drop(context);
@@ -387,12 +416,14 @@ pub(super) fn enforce_route_access(
     canonical_authenticated: bool,
     envelope: &Envelope<'_>,
     raw_head: &[u8],
+    writer: &mut impl Write,
     transport_deadline: &GitDaemonSessionDeadline,
-) -> Result<Option<Profile>, Status> {
-    let (ownership, access) = read_live_access_context(profile, transport_deadline)?;
+) -> Result<RouteAccessOutcome, Status> {
+    let (ownership, access, owner_account) =
+        read_live_access_and_owner_context(profile, transport_deadline)?;
     if effective_visibility(ownership.as_ref(), access.as_ref()).is_none() {
         // Legacy uncontrolled repository (no canonical ownership or access).
-        return Ok(None);
+        return Ok(RouteAccessOutcome::Continue(None));
     }
 
     let policy = classify_route_policy(envelope, &profile.route);
@@ -436,25 +467,58 @@ pub(super) fn enforce_route_access(
         }
         p
     };
-    match evaluate_repository_access(
+    let decision = evaluate_repository_access(
         ownership.as_ref(),
         access.as_ref(),
         actor,
         policy.requirement,
-    ) {
-        AccessDecision::Uncontrolled => Ok(owner_principal.map(|_| attach_owner(profile.clone()))),
-        AccessDecision::AllowOwner
-        | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {
-            Ok(owner_principal.map(|_| attach_owner(profile.clone())))
+    );
+    // Evaluate private/unauthenticated access BEFORE lifecycle state so
+    // unauthorized callers never get an existence oracle on closing/read-only
+    // private repositories.
+    match decision {
+        AccessDecision::DenyPrivate | AccessDecision::DenyUnauthenticated => {
+            return Err(Status::Unauthorized);
         }
+        AccessDecision::DenyInsufficientPermission => {
+            return Err(Status::Forbidden);
+        }
+        AccessDecision::Uncontrolled
+        | AccessDecision::AllowOwner
+        | AccessDecision::AllowCollaborator(_)
+        | AccessDecision::AllowPublicRead => {}
+    }
+
+    if let Some(ref owner_acc) = owner_account
+        && write_lifecycle_refusal_if_blocked(
+            writer,
+            envelope.version,
+            envelope.method,
+            owner_acc,
+            policy.requirement,
+        )?
+    {
+        return Ok(RouteAccessOutcome::RefusedWritten);
+    }
+
+    match decision {
+        AccessDecision::Uncontrolled => Ok(RouteAccessOutcome::Continue(
+            owner_principal.map(|_| attach_owner(profile.clone())),
+        )),
+        AccessDecision::AllowOwner
+        | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => Ok(
+            RouteAccessOutcome::Continue(owner_principal.map(|_| attach_owner(profile.clone()))),
+        ),
         AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => {
             if let Some(mut grant) = file_grant {
                 grant.attenuate_to_read_only();
                 let mut adjusted = profile.clone();
                 adjusted.credentials = CredentialSource::AttenuatedGrant { grant };
-                Ok(Some(attach_owner(adjusted)))
+                Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
             } else {
-                Ok(owner_principal.map(|_| attach_owner(profile.clone())))
+                Ok(RouteAccessOutcome::Continue(
+                    owner_principal.map(|_| attach_owner(profile.clone())),
+                ))
             }
         }
         AccessDecision::AllowPublicRead => {
@@ -466,21 +530,89 @@ pub(super) fn enforce_route_access(
                 adjusted.credentials = CredentialSource::PublicAnonymousRead {
                     grant: Grant::public_anonymous_read(),
                 };
-                Ok(Some(attach_owner(adjusted)))
+                Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
             } else if let Some(mut grant) = file_grant {
                 grant.attenuate_to_read_only();
                 let mut adjusted = profile.clone();
                 adjusted.credentials = CredentialSource::AttenuatedGrant { grant };
-                Ok(Some(attach_owner(adjusted)))
+                Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
             } else {
-                Ok(owner_principal.map(|_| attach_owner(profile.clone())))
+                Ok(RouteAccessOutcome::Continue(
+                    owner_principal.map(|_| attach_owner(profile.clone())),
+                ))
             }
         }
-        AccessDecision::DenyPrivate | AccessDecision::DenyUnauthenticated => {
-            Err(Status::Unauthorized)
-        }
-        AccessDecision::DenyInsufficientPermission => Err(Status::Forbidden),
+        AccessDecision::DenyPrivate
+        | AccessDecision::DenyUnauthenticated
+        | AccessDecision::DenyInsufficientPermission => Err(Status::Forbidden),
     }
+}
+
+fn write_lifecycle_refusal_if_blocked(
+    writer: &mut impl Write,
+    version: HttpVersion,
+    method: &str,
+    owner: &AccountSnapshot,
+    requirement: AccessRequirement,
+) -> Result<bool, Status> {
+    let is_read_only_request = requirement == AccessRequirement::Read
+        || (requirement == AccessRequirement::Admin && method == "GET");
+    let (cause, state_str, deletion_date, message) = match &owner.lifecycle {
+        AccountLifecycleState::Active => return Ok(false),
+        AccountLifecycleState::ReadOnly { .. } => {
+            if is_read_only_request {
+                return Ok(false);
+            }
+            (
+                "account_read_only",
+                "read_only",
+                None,
+                "account is read-only; writes are refused while reads, clone, fetch, UI and export remain permitted",
+            )
+        }
+        AccountLifecycleState::Closing { deletion_date, .. } => {
+            if is_read_only_request {
+                return Ok(false);
+            }
+            (
+                "account_closing",
+                "closing",
+                Some(*deletion_date),
+                "account is closing; writes are refused while reads, clone, fetch, UI and export remain permitted",
+            )
+        }
+        AccountLifecycleState::Deleted { deletion_date, .. } => (
+            "account_deleted",
+            "deleted",
+            Some(*deletion_date),
+            "account has been deleted through an authenticated retention decision",
+        ),
+    };
+    let del_json = deletion_date.map_or_else(|| "null".to_owned(), |ts| ts.to_string());
+    let body = format!(
+        concat!(
+            "{{\"type\":\"account_lifecycle_refusal\",\"schema_version\":1,",
+            "\"refusal_cause\":{},\"account_number\":{},\"state\":{},",
+            "\"deletion_date\":{},\"message\":{}}}"
+        ),
+        json_quote(cause),
+        owner.number.get(),
+        json_quote(state_str),
+        del_json,
+        json_quote(message),
+    );
+    let proto = match version {
+        HttpVersion::Http10 => "HTTP/1.0",
+        HttpVersion::Http11 => "HTTP/1.1",
+    };
+    write!(
+        writer,
+        "{proto} 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-FrankenGit-Refusal-Cause: {cause}\r\n{SECURITY}Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .and_then(|()| writer.flush())
+    .map_err(|_| Status::Unavailable)?;
+    Ok(true)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -713,11 +845,11 @@ pub(super) fn serve(
             let res = drive_request_while(
                 &node,
                 &context,
-                node.read_repository_access_context_in(&context, repo_id),
+                node.read_repository_access_and_owner_context_in(&context, repo_id),
                 &mut || !deadline.expired() && !transport_deadline.expired(),
             );
             match res {
-                Ok((ownership, access)) => {
+                Ok((ownership, access, owner_account)) => {
                     let eff = effective_visibility(ownership.as_ref(), access.as_ref());
                     let (controlled, vis_str, version) = match eff {
                         Some(vis) => (
@@ -727,8 +859,16 @@ pub(super) fn serve(
                         ),
                         None => (false, "uncontrolled", 0),
                     };
+                    let account_state_json = owner_account.as_ref().map_or_else(
+                        || "null".to_owned(),
+                        |acc| json_quote(acc.lifecycle.as_str()),
+                    );
+                    let deletion_date_json = owner_account
+                        .as_ref()
+                        .and_then(|acc| acc.lifecycle.deletion_date())
+                        .map_or_else(|| "null".to_owned(), |ts| ts.to_string());
                     let body = format!(
-                        "{{\"type\":\"repository_visibility\",\"schema_version\":1,\"repository_id\":{},\"route\":{},\"visibility\":{},\"version\":{version},\"controlled\":{controlled}}}",
+                        "{{\"type\":\"repository_visibility\",\"schema_version\":1,\"repository_id\":{},\"route\":{},\"visibility\":{},\"version\":{version},\"controlled\":{controlled},\"account_state\":{account_state_json},\"deletion_date\":{deletion_date_json}}}",
                         json_quote(&repo_id.to_string()),
                         json_quote(route_str),
                         json_quote(vis_str),
@@ -1147,7 +1287,10 @@ fn map_access_refusal(refusal: &RepositoryAccessRefusal) -> (Status, String) {
         RepositoryAccessRefusal::RepositoryNotOwned(_)
         | RepositoryAccessRefusal::UnknownAccount(_)
         | RepositoryAccessRefusal::CollaboratorNotFound { .. } => Status::NotFound,
-        RepositoryAccessRefusal::NotRepositoryOwner { .. } => Status::Forbidden,
+        RepositoryAccessRefusal::NotRepositoryOwner { .. }
+        | RepositoryAccessRefusal::AccountReadOnly(_)
+        | RepositoryAccessRefusal::AccountClosing { .. }
+        | RepositoryAccessRefusal::AccountDeleted(_) => Status::Forbidden,
         RepositoryAccessRefusal::CannotGrantOwnerAsCollaborator { .. } => Status::BadRequest,
         RepositoryAccessRefusal::VersionConflict { .. } => Status::Conflict,
         RepositoryAccessRefusal::Transport(err) => match err.as_ref() {

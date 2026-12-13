@@ -25,7 +25,7 @@ use fgit_authority::IdempotencyKey;
 use fgit_forge::aggregate::{ExpectedVersion, PrincipalTokenNumber};
 use fgit_forge::event::account::{
     ACCOUNT_SESSION_TOKEN_PREFIX, AccountAction, AccountCommand, AccountIdentityKey,
-    AccountSnapshot,
+    AccountLifecycleState, AccountSnapshot, DEFAULT_ACCOUNT_CLOSE_NOTICE_SECS,
 };
 use fgit_forge::event::principal_token::{
     KNOWN_TOKEN_SCOPES, PrincipalTokenAction, PrincipalTokenState,
@@ -44,24 +44,32 @@ use crate::plane_channel::{hex_32, json_quote};
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, OneNode};
 
 const ROUTE_PREFIX: &[u8] = b"/api/v1/account";
+const UI_ACCOUNT_SUFFIX: &[u8] = b"/ui/account";
+const UI_ACCOUNT_SLASH_SUFFIX: &[u8] = b"/ui/account/";
 const MAX_ACCOUNT_API_BODY_BYTES: usize = 16 * 1024;
 const ACCOUNT_API_SCHEMA: &str = "frankengit.account-api.v1";
 
-/// Returns `true` iff `target` targets `<repository_route>/api/v1/account` or
-/// any sub-path beneath it.
+/// Returns `true` iff `target` targets `<repository_route>/api/v1/account`,
+/// any sub-path beneath it (excluding `/api/v1/account/usage`), or
+/// `<repository_route>/ui/account[/]`.
 #[must_use]
 pub(super) fn is_route(target: &str, repository_route: &[u8]) -> bool {
     let path = target.split('?').next().unwrap_or("");
     let Some(suffix) = path.as_bytes().strip_prefix(repository_route) else {
         return false;
     };
-    (suffix == ROUTE_PREFIX || suffix.starts_with(b"/api/v1/account/"))
-        && suffix != b"/api/v1/account/usage"
+    ((suffix == ROUTE_PREFIX || suffix.starts_with(b"/api/v1/account/"))
+        && suffix != b"/api/v1/account/usage")
+        || suffix == UI_ACCOUNT_SUFFIX
+        || suffix == UI_ACCOUNT_SLASH_SUFFIX
 }
 
 #[derive(Debug, Eq, PartialEq)]
 enum Endpoint {
     ShowAccount,
+    UiAccount,
+    RequestClose,
+    CancelClose,
     ListTokens,
     CreateToken,
     RevokeToken(PrincipalTokenNumber),
@@ -79,6 +87,12 @@ fn parse_endpoint(method: &str, target: &str, repository_route: &[u8]) -> Result
     let Some(suffix) = target.as_bytes().strip_prefix(repository_route) else {
         return Err(Status::NotFound);
     };
+    if suffix == UI_ACCOUNT_SUFFIX || suffix == UI_ACCOUNT_SLASH_SUFFIX {
+        return match method {
+            "GET" => Ok(Endpoint::UiAccount),
+            _ => Err(Status::Method),
+        };
+    }
     let rest = suffix.strip_prefix(ROUTE_PREFIX).ok_or(Status::NotFound)?;
     let rest = std::str::from_utf8(rest).map_err(|_| Status::BadRequest)?;
     if rest.is_empty() {
@@ -92,6 +106,14 @@ fn parse_endpoint(method: &str, target: &str, repository_route: &[u8]) -> Result
     };
     let segments: Vec<&str> = trimmed.split('/').collect();
     match segments.as_slice() {
+        ["close"] => match method {
+            "POST" => Ok(Endpoint::RequestClose),
+            _ => Err(Status::Method),
+        },
+        ["close", "cancel"] => match method {
+            "POST" => Ok(Endpoint::CancelClose),
+            _ => Err(Status::Method),
+        },
         ["tokens"] => match method {
             "GET" => Ok(Endpoint::ListTokens),
             "POST" => Ok(Endpoint::CreateToken),
@@ -200,7 +222,9 @@ pub(super) fn serve(
 
     let body_bytes = if matches!(
         endpoint,
-        Endpoint::CreateToken
+        Endpoint::RequestClose
+            | Endpoint::CancelClose
+            | Endpoint::CreateToken
             | Endpoint::AddSshKey
             | Endpoint::RevokeToken(_)
             | Endpoint::RemoveSshKey(_)
@@ -267,6 +291,7 @@ pub(super) fn serve(
         }
     };
 
+    let is_html = matches!(endpoint, Endpoint::UiAccount);
     let response = execute_endpoint(
         EndpointContext {
             node: &node,
@@ -291,6 +316,10 @@ pub(super) fn serve(
     }
 
     match response {
+        Ok((code, line, body)) if is_html => {
+            write_html_response(writer, envelope.version, code, line, &body)
+                .map_err(|_| Status::Unavailable)
+        }
         Ok((code, line, body)) => write_json_response(writer, envelope.version, code, line, &body)
             .map_err(|_| Status::Unavailable),
         Err(EndpointError::Client {
@@ -368,8 +397,17 @@ impl EndpointError {
             AccountOperationRefusal::RepositoryNotOwnedByAccount { .. }
             | AccountOperationRefusal::TokenNotOwnedByAccount { .. }
             | AccountOperationRefusal::CredentialNotOwnedByAccount { .. }
-            | AccountOperationRefusal::ScopeNotGranted { .. } => Self::forbidden(cause, message),
-            AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. } => {
+            | AccountOperationRefusal::ScopeNotGranted { .. }
+            | AccountOperationRefusal::AccountReadOnly(_)
+            | AccountOperationRefusal::AccountClosing { .. }
+            | AccountOperationRefusal::AccountDeleted(_) => Self::forbidden(cause, message),
+            AccountOperationRefusal::InvalidLifecycleTransition { .. }
+            | AccountOperationRefusal::CloseCancelWindowExpired { .. }
+            | AccountOperationRefusal::DeletionDateNotReached { .. } => {
+                Self::conflict(cause, message)
+            }
+            AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. }
+            | AccountOperationRefusal::NoticePeriodTooShort { .. } => {
                 Self::bad_request(cause, message)
             }
             AccountOperationRefusal::CapacityCapExceeded(refusal) => match refusal.cap_kind {
@@ -518,12 +556,19 @@ fn execute_endpoint(
                 );
             }
             repo_json.push(']');
+            let (read_only_json, close_notice_json, deletion_record_json) =
+                render_lifecycle_fields(&account.lifecycle);
             let body = format!(
-                "{{\"schema\":{},\"account_number\":{},\"principal_id\":{},\"kind\":{},\"identity\":{},\"owned_repositories\":{},\"active_sessions\":{},\"active_tokens\":{},\"active_ssh_keys\":{}}}",
+                "{{\"schema\":{},\"account_number\":{},\"principal_id\":{},\"kind\":{},\"state\":{},\"writes_permitted\":{},\"read_only_notice\":{},\"close_notice\":{},\"deletion_record\":{},\"identity\":{},\"owned_repositories\":{},\"active_sessions\":{},\"active_tokens\":{},\"active_ssh_keys\":{}}}",
                 json_quote(ACCOUNT_API_SCHEMA),
                 account.number.get(),
                 json_quote(&account.principal.to_string()),
                 json_quote(account.kind.as_str()),
+                json_quote(account.lifecycle.as_str()),
+                account.lifecycle.permits_writes(),
+                read_only_json,
+                close_notice_json,
+                deletion_record_json,
                 render_identity_json(&account.identity),
                 repo_json,
                 active_sessions,
@@ -531,6 +576,129 @@ fn execute_endpoint(
                 active_ssh_keys,
             );
             Ok((200, "200 OK", body))
+        }
+        Endpoint::UiAccount => {
+            let account = load_account_required(node, context, session, &mut keep_running)?;
+            let repos = drive_request_while(
+                node,
+                context,
+                node.list_account_repositories_in(context, session.account_number),
+                &mut keep_running,
+            )
+            .map_err(EndpointError::from_account_refusal)?;
+            let html = render_account_ui_html(&account, repos.len());
+            Ok((200, "200 OK", html))
+        }
+        Endpoint::RequestClose => {
+            let fields = if body_bytes.is_empty() {
+                BTreeMap::new()
+            } else {
+                parse_flat_json_object(body_bytes)
+                    .map_err(|msg| EndpointError::bad_request("invalid_json", msg))?
+            };
+            let notice_period_secs = match fields.get("notice_period_secs") {
+                Some(JsonValue::U64(v)) => *v,
+                Some(_) => {
+                    return Err(EndpointError::bad_request(
+                        "invalid_input",
+                        "notice_period_secs must be an integer",
+                    ));
+                }
+                None => DEFAULT_ACCOUNT_CLOSE_NOTICE_SECS,
+            };
+            let deletion_date = match fields.get("deletion_date") {
+                Some(JsonValue::U64(v)) => *v,
+                Some(_) => {
+                    return Err(EndpointError::bad_request(
+                        "invalid_input",
+                        "deletion_date must be a Unix timestamp integer",
+                    ));
+                }
+                None => now_secs.saturating_add(notice_period_secs),
+            };
+            let reason = fields
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("requested by account owner")
+                .to_owned();
+            let idem_key = resolve_idempotency_key(&fields, "acct-close")?;
+            let recv_session = session.receive_session(idem_key);
+            let (tx_id, terminal) = drive_request_while(
+                node,
+                context,
+                node.request_account_close_in(
+                    context,
+                    &recv_session,
+                    session.account_number,
+                    now_secs,
+                    deletion_date,
+                    notice_period_secs,
+                    reason.clone(),
+                    AdmissionLimits::default(),
+                ),
+                &mut keep_running,
+            )
+            .map_err(EndpointError::from_account_refusal)?;
+            match terminal.outcome {
+                DecisionOutcome::Committed { .. } => {
+                    let body = format!(
+                        "{{\"schema\":{},\"account_number\":{},\"state\":\"closing\",\"requested_by\":{},\"requested_at\":{},\"deletion_date\":{},\"notice_period_secs\":{},\"reason\":{},\"tx_id\":{}}}",
+                        json_quote(ACCOUNT_API_SCHEMA),
+                        session.account_number.get(),
+                        json_quote(&session.principal.to_string()),
+                        now_secs,
+                        deletion_date,
+                        notice_period_secs,
+                        json_quote(&reason),
+                        json_quote(&tx_id.to_string()),
+                    );
+                    Ok((200, "200 OK", body))
+                }
+                DecisionOutcome::Refused { code, .. } => Err(map_admission_refusal(code)),
+            }
+        }
+        Endpoint::CancelClose => {
+            let fields = if body_bytes.is_empty() {
+                BTreeMap::new()
+            } else {
+                parse_flat_json_object(body_bytes)
+                    .map_err(|msg| EndpointError::bad_request("invalid_json", msg))?
+            };
+            let reason = fields
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("cancelled by account owner")
+                .to_owned();
+            let idem_key = resolve_idempotency_key(&fields, "acct-close-cancel")?;
+            let recv_session = session.receive_session(idem_key);
+            let (tx_id, terminal) = drive_request_while(
+                node,
+                context,
+                node.cancel_account_close_in(
+                    context,
+                    &recv_session,
+                    session.account_number,
+                    now_secs,
+                    reason,
+                    AdmissionLimits::default(),
+                ),
+                &mut keep_running,
+            )
+            .map_err(EndpointError::from_account_refusal)?;
+            match terminal.outcome {
+                DecisionOutcome::Committed { .. } => {
+                    let updated = load_account_required(node, context, session, &mut keep_running)?;
+                    let body = format!(
+                        "{{\"schema\":{},\"cancelled\":true,\"account_number\":{},\"state\":{},\"tx_id\":{}}}",
+                        json_quote(ACCOUNT_API_SCHEMA),
+                        session.account_number.get(),
+                        json_quote(updated.lifecycle.as_str()),
+                        json_quote(&tx_id.to_string()),
+                    );
+                    Ok((200, "200 OK", body))
+                }
+                DecisionOutcome::Refused { code, .. } => Err(map_admission_refusal(code)),
+            }
         }
         Endpoint::ListTokens => {
             let tokens = drive_request_while(
@@ -809,6 +977,27 @@ fn execute_endpoint(
                         session.account_number,
                     ))
                 })?;
+            match &account.lifecycle {
+                AccountLifecycleState::Active => {}
+                AccountLifecycleState::ReadOnly { .. } => {
+                    return Err(EndpointError::from_account_refusal(
+                        AccountOperationRefusal::AccountReadOnly(account.number),
+                    ));
+                }
+                AccountLifecycleState::Closing { deletion_date, .. } => {
+                    return Err(EndpointError::from_account_refusal(
+                        AccountOperationRefusal::AccountClosing {
+                            account: account.number,
+                            deletion_date: *deletion_date,
+                        },
+                    ));
+                }
+                AccountLifecycleState::Deleted { .. } => {
+                    return Err(EndpointError::from_account_refusal(
+                        AccountOperationRefusal::AccountDeleted(account.number),
+                    ));
+                }
+            }
             let key_id = account.next_ssh_key_id().ok_or_else(|| {
                 EndpointError::bad_request("resource_budget_exceeded", "SSH key IDs exhausted")
             })?;
@@ -1153,12 +1342,19 @@ fn write_account_refusal(
         AccountOperationRefusal::RepositoryNotOwnedByAccount { .. }
         | AccountOperationRefusal::TokenNotOwnedByAccount { .. }
         | AccountOperationRefusal::CredentialNotOwnedByAccount { .. }
-        | AccountOperationRefusal::ScopeNotGranted { .. } => (403, "403 Forbidden"),
+        | AccountOperationRefusal::ScopeNotGranted { .. }
+        | AccountOperationRefusal::AccountReadOnly(_)
+        | AccountOperationRefusal::AccountClosing { .. }
+        | AccountOperationRefusal::AccountDeleted(_) => (403, "403 Forbidden"),
         AccountOperationRefusal::UnknownAccount(_)
         | AccountOperationRefusal::UnknownAccountPrincipal(_) => (404, "404 Not Found"),
         AccountOperationRefusal::DuplicateSshKey
-        | AccountOperationRefusal::RepositoryAlreadyOwned(_) => (409, "409 Conflict"),
-        AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. } => (400, "400 Bad Request"),
+        | AccountOperationRefusal::RepositoryAlreadyOwned(_)
+        | AccountOperationRefusal::InvalidLifecycleTransition { .. }
+        | AccountOperationRefusal::CloseCancelWindowExpired { .. }
+        | AccountOperationRefusal::DeletionDateNotReached { .. } => (409, "409 Conflict"),
+        AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. }
+        | AccountOperationRefusal::NoticePeriodTooShort { .. } => (400, "400 Bad Request"),
         AccountOperationRefusal::CapacityCapExceeded(refusal) => match refusal.cap_kind {
             crate::capacity_quota::CapacityCapKind::WriteCeiling => (429, "429 Too Many Requests"),
             crate::capacity_quota::CapacityCapKind::AccountStoredBytes
@@ -1196,6 +1392,171 @@ fn write_refusal(
         json_quote(message),
     );
     write_json_response(writer, version, code, status_line, &body).map_err(|_| Status::Unavailable)
+}
+
+fn render_lifecycle_fields(lifecycle: &AccountLifecycleState) -> (String, String, String) {
+    match lifecycle {
+        AccountLifecycleState::Active => ("null".to_owned(), "null".to_owned(), "null".to_owned()),
+        AccountLifecycleState::ReadOnly {
+            changed_by,
+            changed_at,
+            reason,
+        } => (
+            format!(
+                "{{\"changed_by\":{},\"changed_at\":{},\"reason\":{}}}",
+                json_quote(&changed_by.to_string()),
+                changed_at,
+                json_quote(reason),
+            ),
+            "null".to_owned(),
+            "null".to_owned(),
+        ),
+        AccountLifecycleState::Closing {
+            requested_by,
+            requested_at,
+            deletion_date,
+            notice_period_secs,
+            prior_read_only,
+            reason,
+        } => (
+            "null".to_owned(),
+            format!(
+                "{{\"requested_by\":{},\"requested_at\":{},\"deletion_date\":{},\"notice_period_secs\":{},\"prior_read_only\":{},\"reason\":{}}}",
+                json_quote(&requested_by.to_string()),
+                requested_at,
+                deletion_date,
+                notice_period_secs,
+                prior_read_only,
+                json_quote(reason),
+            ),
+            "null".to_owned(),
+        ),
+        AccountLifecycleState::Deleted {
+            decided_by,
+            decided_at,
+            deletion_date,
+            retention_root_sha256,
+            reason,
+        } => (
+            "null".to_owned(),
+            "null".to_owned(),
+            format!(
+                "{{\"decided_by\":{},\"decided_at\":{},\"deletion_date\":{},\"retention_root_sha256\":{},\"reason\":{}}}",
+                json_quote(&decided_by.to_string()),
+                decided_at,
+                deletion_date,
+                json_quote(&hex_32(retention_root_sha256)),
+                json_quote(reason),
+            ),
+        ),
+    }
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_account_ui_html(account: &AccountSnapshot, repo_count: usize) -> String {
+    let state = account.lifecycle.as_str();
+    let notice_section = match &account.lifecycle {
+        AccountLifecycleState::Active => {
+            "<p>Account is active. Reads and writes are permitted.</p>".to_owned()
+        }
+        AccountLifecycleState::ReadOnly {
+            changed_by,
+            changed_at,
+            reason,
+        } => format!(
+            "<section id=\"account-notice\"><h2>Read-Only Notice</h2><p>Writes are disabled; clone, fetch, UI reads, and export remain available.</p><dl><dt>Changed By</dt><dd>{}</dd><dt>Changed At</dt><dd>{changed_at}</dd><dt>Reason</dt><dd>{}</dd></dl></section>",
+            html_escape(&changed_by.to_string()),
+            html_escape(reason),
+        ),
+        AccountLifecycleState::Closing {
+            requested_by,
+            requested_at,
+            deletion_date,
+            notice_period_secs,
+            reason,
+            ..
+        } => format!(
+            "<section id=\"account-close-notice\"><h2>Account Close Notice</h2><p>This account is scheduled for closure. Writes are disabled; clone, fetch, UI reads, and export remain available until deletion.</p><dl><dt>Requested By</dt><dd>{}</dd><dt>Notice Recorded At</dt><dd>{requested_at}</dd><dt>Scheduled Deletion Date</dt><dd>{deletion_date}</dd><dt>Notice Period (s)</dt><dd>{notice_period_secs}</dd><dt>Reason</dt><dd>{}</dd></dl></section>",
+            html_escape(&requested_by.to_string()),
+            html_escape(reason),
+        ),
+        AccountLifecycleState::Deleted {
+            decided_by,
+            decided_at,
+            deletion_date,
+            ..
+        } => format!(
+            "<section id=\"account-deleted-notice\"><h2>Account Deleted</h2><dl><dt>Decided By</dt><dd>{}</dd><dt>Decided At</dt><dd>{decided_at}</dd><dt>Deletion Date</dt><dd>{deletion_date}</dd></dl></section>",
+            html_escape(&decided_by.to_string()),
+        ),
+    };
+    format!(
+        concat!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+            "<title>FrankenGit Account #{}</title></head><body>",
+            "<h1>Account #{}</h1>",
+            "<dl><dt>Principal</dt><dd>{}</dd><dt>State</dt><dd id=\"account-state\">{}</dd>",
+            "<dt>Owned Repositories</dt><dd>{}</dd></dl>",
+            "{}",
+            "</body></html>\n"
+        ),
+        account.number.get(),
+        account.number.get(),
+        html_escape(&account.principal.to_string()),
+        html_escape(state),
+        repo_count,
+        notice_section,
+    )
+}
+
+fn write_html_response(
+    writer: &mut impl Write,
+    version: HttpVersion,
+    code: u16,
+    status_line: &str,
+    body: &str,
+) -> io::Result<()> {
+    let proto = match version {
+        HttpVersion::Http10 => "HTTP/1.0",
+        HttpVersion::Http11 => "HTTP/1.1",
+    };
+    let _ = code;
+    write!(
+        writer,
+        concat!(
+            "{proto} {status_line}\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Length: {len}\r\n",
+            "Cache-Control: no-store\r\n",
+            "Vary: Authorization\r\n",
+            "X-Content-Type-Options: nosniff\r\n",
+            "Referrer-Policy: no-referrer\r\n",
+            "Cross-Origin-Opener-Policy: same-origin\r\n",
+            "Cross-Origin-Resource-Policy: same-origin\r\n",
+            "Content-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n",
+            "Connection: close\r\n\r\n",
+            "{body}"
+        ),
+        proto = proto,
+        status_line = status_line,
+        len = body.len(),
+        body = body,
+    )?;
+    writer.flush()
 }
 
 fn write_json_response(

@@ -29,6 +29,13 @@ impl AccountPlaneIntent {
             AccountAction::StartSession { .. } => Err(malformed(
                 "session credentials must be minted by fg, not supplied by the plane",
             )),
+            AccountAction::SetReadOnly { .. }
+            | AccountAction::RestoreActive { .. }
+            | AccountAction::RequestClose { .. }
+            | AccountAction::CancelClose { .. }
+            | AccountAction::CommitDeletion { .. } => Err(malformed(
+                "account lifecycle transitions use canonical account API or trusted-local operator commands",
+            )),
         }
     }
 
@@ -99,6 +106,15 @@ impl AccountPlaneIntent {
             }
             AccountAction::StartSession { .. } => {
                 return Err(malformed("session credentials must be minted by fg"));
+            }
+            AccountAction::SetReadOnly { .. }
+            | AccountAction::RestoreActive { .. }
+            | AccountAction::RequestClose { .. }
+            | AccountAction::CancelClose { .. }
+            | AccountAction::CommitDeletion { .. } => {
+                return Err(malformed(
+                    "account lifecycle transitions use canonical account API or trusted-local operator commands",
+                ));
             }
         }
         check_length(out.len())?;

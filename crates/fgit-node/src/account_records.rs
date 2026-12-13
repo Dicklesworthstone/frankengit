@@ -24,7 +24,8 @@ use fgit_forge::aggregate::{
     AccountNumber, AggregateVersion, ExpectedVersion, PrincipalTokenNumber,
 };
 use fgit_forge::event::account::{
-    ACCOUNT_SESSION_TOKEN_LEN, ACCOUNT_SESSION_TOKEN_PREFIX, AccountCommand, AccountSnapshot,
+    ACCOUNT_SESSION_TOKEN_LEN, ACCOUNT_SESSION_TOKEN_PREFIX, AccountAction, AccountCommand,
+    AccountLifecycleState, AccountSnapshot, MAX_ACCOUNT_CLOSE_NOTICE_SECS,
     valid_account_session_token as valid_session_secret,
 };
 use fgit_forge::event::agent_credential::{
@@ -239,6 +240,29 @@ pub enum AccountOperationRefusal {
     ScopeNotGranted {
         scope: String,
     },
+    AccountReadOnly(AccountNumber),
+    AccountClosing {
+        account: AccountNumber,
+        deletion_date: u64,
+    },
+    AccountDeleted(AccountNumber),
+    InvalidLifecycleTransition {
+        account: AccountNumber,
+        state: String,
+        detail: String,
+    },
+    NoticePeriodTooShort {
+        deletion_date: u64,
+        earliest_deletion_date: u64,
+    },
+    CloseCancelWindowExpired {
+        deletion_date: u64,
+        now_secs: u64,
+    },
+    DeletionDateNotReached {
+        deletion_date: u64,
+        now_secs: u64,
+    },
     CapacityCapExceeded(Box<crate::capacity_quota::CapacityCapRefusal>),
     Transport(Box<NodeReceiveTransportRefusal>),
 }
@@ -259,6 +283,13 @@ impl AccountOperationRefusal {
             Self::TokenNotOwnedByAccount { .. } => "token_not_owned_by_account",
             Self::CredentialNotOwnedByAccount { .. } => "credential_not_owned_by_account",
             Self::ScopeNotGranted { .. } => "scope_not_granted",
+            Self::AccountReadOnly(_) => "account_read_only",
+            Self::AccountClosing { .. } => "account_closing",
+            Self::AccountDeleted(_) => "account_deleted",
+            Self::InvalidLifecycleTransition { .. } => "invalid_lifecycle_transition",
+            Self::NoticePeriodTooShort { .. } => "notice_period_too_short",
+            Self::CloseCancelWindowExpired { .. } => "close_cancel_window_expired",
+            Self::DeletionDateNotReached { .. } => "deletion_date_not_reached",
             Self::CapacityCapExceeded(refusal) => refusal.refusal_cause(),
             Self::Transport(_) => "admission_unavailable",
         }
@@ -303,6 +334,48 @@ impl Display for AccountOperationRefusal {
                 write!(f, "agent credential is not sponsored by account {account}")
             }
             Self::ScopeNotGranted { scope } => write!(f, "scope {scope:?} is not granted"),
+            Self::AccountReadOnly(account) => {
+                write!(f, "account {account} is read-only; writes are refused")
+            }
+            Self::AccountClosing {
+                account,
+                deletion_date,
+            } => write!(
+                f,
+                "account {account} is closing (scheduled deletion at {deletion_date}); writes are refused"
+            ),
+            Self::AccountDeleted(account) => {
+                write!(f, "account {account} has been deleted")
+            }
+            Self::InvalidLifecycleTransition {
+                account,
+                state,
+                detail,
+            } => write!(
+                f,
+                "invalid lifecycle transition for account {account} in state {state}: {detail}"
+            ),
+            Self::NoticePeriodTooShort {
+                deletion_date,
+                earliest_deletion_date,
+            } => write!(
+                f,
+                "deletion date {deletion_date} is earlier than configured notice minimum {earliest_deletion_date}"
+            ),
+            Self::CloseCancelWindowExpired {
+                deletion_date,
+                now_secs,
+            } => write!(
+                f,
+                "close cannot be cancelled at {now_secs}; deletion date {deletion_date} has been reached"
+            ),
+            Self::DeletionDateNotReached {
+                deletion_date,
+                now_secs,
+            } => write!(
+                f,
+                "deletion refused at {now_secs}; scheduled deletion date {deletion_date} has not been reached"
+            ),
             Self::CapacityCapExceeded(refusal) => write!(f, "{refusal}"),
             Self::Transport(err) => write!(f, "{err}"),
         }
@@ -338,6 +411,12 @@ pub enum RepositoryAccessRefusal {
     VersionConflict {
         repository_id: RepositoryId,
     },
+    AccountReadOnly(AccountNumber),
+    AccountClosing {
+        account: AccountNumber,
+        deletion_date: u64,
+    },
+    AccountDeleted(AccountNumber),
     Transport(Box<NodeReceiveTransportRefusal>),
 }
 
@@ -351,6 +430,9 @@ impl RepositoryAccessRefusal {
             Self::CannotGrantOwnerAsCollaborator { .. } => "cannot_grant_owner_as_collaborator",
             Self::CollaboratorNotFound { .. } => "collaborator_not_found",
             Self::VersionConflict { .. } => "version_conflict",
+            Self::AccountReadOnly(_) => "account_read_only",
+            Self::AccountClosing { .. } => "account_closing",
+            Self::AccountDeleted(_) => "account_deleted",
             Self::Transport(_) => "admission_unavailable",
         }
     }
@@ -389,6 +471,19 @@ impl Display for RepositoryAccessRefusal {
                     f,
                     "stale repository access version for repository {repository_id}"
                 )
+            }
+            Self::AccountReadOnly(account) => {
+                write!(f, "account {account} is read-only; writes are refused")
+            }
+            Self::AccountClosing {
+                account,
+                deletion_date,
+            } => write!(
+                f,
+                "account {account} is closing (scheduled deletion at {deletion_date}); writes are refused"
+            ),
+            Self::AccountDeleted(account) => {
+                write!(f, "account {account} has been deleted")
             }
             Self::Transport(err) => write!(f, "{err}"),
         }
@@ -738,6 +833,9 @@ impl OneNode {
             return Err(AccountOperationRefusal::SessionUnauthenticated);
         }
         let (account, record) = matched.ok_or(AccountOperationRefusal::SessionUnauthenticated)?;
+        if account.lifecycle.is_deleted() {
+            return Err(AccountOperationRefusal::AccountDeleted(account.number));
+        }
         let session_id = SessionId::try_new(record.session_id)
             .ok_or(AccountOperationRefusal::SessionUnauthenticated)?;
         let strength = AuthenticationStrength::from_tag(record.strength_tag)
@@ -899,6 +997,26 @@ impl OneNode {
         )
         .await
         .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+
+        let all_accounts =
+            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                checkpoint(request).is_err()
+            })
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        if all_accounts
+            .iter()
+            .any(|acc| acc.principal == snap.principal && acc.lifecycle.is_deleted())
+        {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
+        if let Some(ref own) = owner
+            && all_accounts
+                .iter()
+                .any(|acc| acc.number == own.owner_account && acc.lifecycle.is_deleted())
+        {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
 
         let mut effective_scopes = snap.scopes;
         let mut effective_ref_write_scope = if snap.ref_scope_spec.is_empty() {
@@ -1067,6 +1185,14 @@ impl OneNode {
                 DeployKeyRefusal::NoBindingForKey
             }));
         };
+        let owner_account = all_accounts
+            .iter()
+            .find(|acc| acc.number == owner.owner_account);
+        if account.lifecycle.is_deleted()
+            || owner_account.is_some_and(|acc| acc.lifecycle.is_deleted())
+        {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+        }
 
         let requirement = match service {
             SshGitService::UploadPack => AccessRequirement::Read,
@@ -1076,16 +1202,29 @@ impl OneNode {
             SshGitService::UploadPack => DeployKeyScope::Read,
             SshGitService::ReceivePack => DeployKeyScope::Write,
         };
+        // Evaluate repository access BEFORE owner lifecycle state so
+        // unauthorized callers on a private repository never get an existence
+        // oracle over SSH (`NoBindingForKey` instead of `ScopeNotGranted`).
         let decision = evaluate_repository_access(
             Some(&owner),
             access.as_ref(),
             Some(account.principal),
             requirement,
         );
+        let owner_read_only = owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes());
         let granted_scopes: &[DeployKeyScope] = match decision {
             AccessDecision::AllowOwner
             | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {
-                &[DeployKeyScope::Read, DeployKeyScope::Write]
+                if owner_read_only {
+                    if requirement == AccessRequirement::Write {
+                        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                            requested: DeployKeyScope::Write,
+                        }));
+                    }
+                    &[DeployKeyScope::Read]
+                } else {
+                    &[DeployKeyScope::Read, DeployKeyScope::Write]
+                }
             }
             AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
             | AccessDecision::AllowPublicRead => &[DeployKeyScope::Read],
@@ -1185,6 +1324,7 @@ impl OneNode {
         let Some(account) = self.read_account_in(request, owner_account).await? else {
             return Err(AccountOperationRefusal::UnknownAccount(owner_account));
         };
+        check_account_writable_for_account_op(&account)?;
         if self
             .read_repository_ownership_in(request, repository_id)
             .await?
@@ -1339,6 +1479,12 @@ impl OneNode {
                 principal: authenticated.principal_id(),
             });
         }
+        if let Some(owner_account) = self
+            .read_account_in(request, ownership.owner_account)
+            .await?
+        {
+            check_account_writable_for_repo_access(&owner_account)?;
+        }
         let expected = resolve_expected_access_version(
             repository_id,
             current.as_ref().map(|snap| snap.version),
@@ -1383,6 +1529,12 @@ impl OneNode {
                 repository_id,
                 principal: authenticated.principal_id(),
             });
+        }
+        if let Some(owner_account) = self
+            .read_account_in(request, ownership.owner_account)
+            .await?
+        {
+            check_account_writable_for_repo_access(&owner_account)?;
         }
         if collaborator_account == ownership.owner_account {
             return Err(RepositoryAccessRefusal::CannotGrantOwnerAsCollaborator {
@@ -1444,6 +1596,12 @@ impl OneNode {
                 repository_id,
                 principal: authenticated.principal_id(),
             });
+        }
+        if let Some(owner_account) = self
+            .read_account_in(request, ownership.owner_account)
+            .await?
+        {
+            check_account_writable_for_repo_access(&owner_account)?;
         }
         let Some(current) = current else {
             return Err(RepositoryAccessRefusal::CollaboratorNotFound {
@@ -1544,6 +1702,254 @@ impl OneNode {
         Ok((ownership, access))
     }
 
+    /// Read canonical ownership, repository access, AND the owning account's
+    /// lifecycle snapshot at ONE authenticated `PublicationBasis`.
+    pub async fn read_repository_access_and_owner_context_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+    ) -> Result<
+        (
+            Option<RepositoryOwnershipSnapshot>,
+            Option<RepositoryAccessSnapshot>,
+            Option<AccountSnapshot>,
+        ),
+        NodeReceiveTransportRefusal,
+    > {
+        let basis = self.select_head_basis_in(request, None).await?;
+        let ownership = repository_ownership::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let owner_account = if let Some(ref own) = ownership {
+            accounts::read_snapshot_at(
+                &self.authority,
+                request.authority(),
+                &basis,
+                own.owner_account,
+                &|| checkpoint(request).is_err(),
+            )
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+        } else {
+            None
+        };
+        Ok((ownership, access, owner_account))
+    }
+
+    /// Transition an active account into persistent read-only mode
+    /// (`frankengit-epic-zy8q.40`).
+    pub async fn set_account_read_only_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        account_number: AccountNumber,
+        changed_at: u64,
+        reason: String,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), AccountOperationRefusal> {
+        let Some(account) = self.read_account_in(request, account_number).await? else {
+            return Err(AccountOperationRefusal::UnknownAccount(account_number));
+        };
+        if !account.lifecycle.is_active() {
+            return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                account: account_number,
+                state: account.lifecycle.as_str().to_owned(),
+                detail: "only an active account can be placed in read-only mode".to_owned(),
+            });
+        }
+        let command = AccountCommand {
+            number: account_number,
+            expected_version: ExpectedVersion::Exactly(account.version),
+            action: AccountAction::SetReadOnly { changed_at, reason },
+        };
+        Ok(self
+            .admit_account_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Restore a read-only account back to active (`frankengit-epic-zy8q.40`).
+    pub async fn restore_account_active_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        account_number: AccountNumber,
+        changed_at: u64,
+        reason: String,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), AccountOperationRefusal> {
+        let Some(account) = self.read_account_in(request, account_number).await? else {
+            return Err(AccountOperationRefusal::UnknownAccount(account_number));
+        };
+        if !account.lifecycle.is_read_only() {
+            return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                account: account_number,
+                state: account.lifecycle.as_str().to_owned(),
+                detail: "only a read-only account can be restored directly to active".to_owned(),
+            });
+        }
+        let command = AccountCommand {
+            number: account_number,
+            expected_version: ExpectedVersion::Exactly(account.version),
+            action: AccountAction::RestoreActive { changed_at, reason },
+        };
+        Ok(self
+            .admit_account_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Record a canonical account close request and notice (`Active | ReadOnly -> Closing`).
+    /// Opens no outbound connection and sends no email (`frankengit-epic-zy8q.40`).
+    pub async fn request_account_close_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        account_number: AccountNumber,
+        requested_at: u64,
+        deletion_date: u64,
+        notice_period_secs: u64,
+        reason: String,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), AccountOperationRefusal> {
+        let Some(account) = self.read_account_in(request, account_number).await? else {
+            return Err(AccountOperationRefusal::UnknownAccount(account_number));
+        };
+        match account.lifecycle {
+            AccountLifecycleState::Active | AccountLifecycleState::ReadOnly { .. } => {}
+            AccountLifecycleState::Closing { .. } | AccountLifecycleState::Deleted { .. } => {
+                return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                    account: account_number,
+                    state: account.lifecycle.as_str().to_owned(),
+                    detail: "account is already closing or deleted".to_owned(),
+                });
+            }
+        }
+        if notice_period_secs == 0 || notice_period_secs > MAX_ACCOUNT_CLOSE_NOTICE_SECS {
+            return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                account: account_number,
+                state: account.lifecycle.as_str().to_owned(),
+                detail: format!(
+                    "notice_period_secs must be within 1..={MAX_ACCOUNT_CLOSE_NOTICE_SECS}"
+                ),
+            });
+        }
+        let earliest = requested_at.saturating_add(notice_period_secs);
+        if deletion_date < earliest {
+            return Err(AccountOperationRefusal::NoticePeriodTooShort {
+                deletion_date,
+                earliest_deletion_date: earliest,
+            });
+        }
+        let command = AccountCommand {
+            number: account_number,
+            expected_version: ExpectedVersion::Exactly(account.version),
+            action: AccountAction::RequestClose {
+                requested_at,
+                deletion_date,
+                notice_period_secs,
+                reason,
+            },
+        };
+        Ok(self
+            .admit_account_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Cancel a pending account close strictly before `deletion_date`.
+    pub async fn cancel_account_close_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        account_number: AccountNumber,
+        cancelled_at: u64,
+        reason: String,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), AccountOperationRefusal> {
+        let Some(account) = self.read_account_in(request, account_number).await? else {
+            return Err(AccountOperationRefusal::UnknownAccount(account_number));
+        };
+        let AccountLifecycleState::Closing { deletion_date, .. } = account.lifecycle else {
+            return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                account: account_number,
+                state: account.lifecycle.as_str().to_owned(),
+                detail: "only a closing account can cancel close".to_owned(),
+            });
+        };
+        if cancelled_at >= deletion_date {
+            return Err(AccountOperationRefusal::CloseCancelWindowExpired {
+                deletion_date,
+                now_secs: cancelled_at,
+            });
+        }
+        let command = AccountCommand {
+            number: account_number,
+            expected_version: ExpectedVersion::Exactly(account.version),
+            action: AccountAction::CancelClose {
+                cancelled_at,
+                reason,
+            },
+        };
+        Ok(self
+            .admit_account_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Commit the separate authenticated retention deletion decision (`Closing -> Deleted`)
+    /// strictly at or after `deletion_date` (`frankengit-epic-zy8q.40`).
+    pub async fn commit_account_deletion_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        account_number: AccountNumber,
+        decided_at: u64,
+        retention_root_sha256: [u8; 32],
+        reason: String,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), AccountOperationRefusal> {
+        let Some(account) = self.read_account_in(request, account_number).await? else {
+            return Err(AccountOperationRefusal::UnknownAccount(account_number));
+        };
+        let AccountLifecycleState::Closing { deletion_date, .. } = account.lifecycle else {
+            return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                account: account_number,
+                state: account.lifecycle.as_str().to_owned(),
+                detail: "account must be in closing state before authenticated deletion".to_owned(),
+            });
+        };
+        if decided_at < deletion_date {
+            return Err(AccountOperationRefusal::DeletionDateNotReached {
+                deletion_date,
+                now_secs: decided_at,
+            });
+        }
+        let command = AccountCommand {
+            number: account_number,
+            expected_version: ExpectedVersion::Exactly(account.version),
+            action: AccountAction::CommitDeletion {
+                decided_at,
+                retention_root_sha256,
+                reason,
+            },
+        };
+        Ok(self
+            .admit_account_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
     /// Create a canonical personal access token bound to `account`'s principal.
     pub async fn create_account_token_in(
         &self,
@@ -1563,6 +1969,7 @@ impl OneNode {
         let Some(account) = self.read_account_in(request, account_number).await? else {
             return Err(AccountOperationRefusal::UnknownAccount(account_number));
         };
+        check_account_writable_for_account_op(&account)?;
         let existing = self.read_principal_tokens_in(request).await?;
         let number = match explicit_number {
             Some(n) => n,
@@ -1680,6 +2087,7 @@ impl OneNode {
         let Some(account) = self.read_account_in(request, account_number).await? else {
             return Err(AccountOperationRefusal::UnknownAccount(account_number));
         };
+        check_account_writable_for_account_op(&account)?;
         let authenticated = session
             .authenticated_session()
             .ok_or(AccountOperationRefusal::SessionUnauthenticated)?;
@@ -1897,16 +2305,28 @@ impl OneNode {
         } else {
             BTreeSet::new()
         };
+        let all_accounts =
+            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                checkpoint(request).is_err()
+            })
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let deleted_principals: BTreeSet<PrincipalId> = all_accounts
+            .iter()
+            .filter(|acc| acc.lifecycle.is_deleted())
+            .map(|acc| acc.principal)
+            .collect();
+        let owner_lifecycle = allowed_owner.and_then(|owner_p| {
+            all_accounts
+                .iter()
+                .find(|acc| acc.principal == owner_p)
+                .map(|acc| &acc.lifecycle)
+        });
+        let owner_is_deleted = owner_lifecycle.is_some_and(AccountLifecycleState::is_deleted);
+        let owner_read_only = owner_lifecycle.is_some_and(|l| !l.permits_writes());
         let account_principals: BTreeSet<PrincipalId> =
             if target_repository == self.repository_id && allowed_owner.is_none() {
-                accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
-                    checkpoint(request).is_err()
-                })
-                .await
-                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
-                .into_iter()
-                .map(|acc| acc.principal)
-                .collect()
+                all_accounts.iter().map(|acc| acc.principal).collect()
             } else {
                 BTreeSet::new()
             };
@@ -1914,6 +2334,9 @@ impl OneNode {
         let mut rows = BTreeMap::<[u8; 32], String>::new();
         for token in tokens {
             if !token.is_active() || token.expires_at.is_some_and(|exp| now_secs >= exp) {
+                continue;
+            }
+            if deleted_principals.contains(&token.principal) || owner_is_deleted {
                 continue;
             }
             if target_repository != self.repository_id {
@@ -1929,7 +2352,13 @@ impl OneNode {
             {
                 continue;
             }
-            let scope_set: BTreeSet<&str> = token.scopes.iter().map(String::as_str).collect();
+            let effective_token_scopes = if owner_read_only {
+                attenuate_scopes_to_read_only(&token.scopes)
+            } else {
+                token.scopes.clone()
+            };
+            let scope_set: BTreeSet<&str> =
+                effective_token_scopes.iter().map(String::as_str).collect();
             let ordered_scopes: Vec<&str> = CREDENTIAL_FILE_V4_SCOPE_ORDER
                 .iter()
                 .copied()
@@ -1938,7 +2367,9 @@ impl OneNode {
             if ordered_scopes.is_empty() {
                 continue;
             }
-            let ref_scope = if token.ref_scope_spec.is_empty() {
+            let ref_scope = if owner_read_only {
+                "none"
+            } else if token.ref_scope_spec.is_empty() {
                 "all"
             } else {
                 token.ref_scope_spec.as_str()
@@ -1999,10 +2430,27 @@ impl OneNode {
 
         let mut rows = BTreeMap::<[u8; 32], String>::new();
         let mut owner_revoked_keys = BTreeSet::<[u8; 32]>::new();
+        let mut owner_deleted = false;
+        let mut owner_read_only = false;
         for account in &all_accounts {
             if allowed_account != Some(account.number) {
                 continue;
             }
+            if account.lifecycle.is_deleted() {
+                owner_deleted = true;
+                for key in account.ssh_keys.values() {
+                    owner_revoked_keys.insert(key.public_key);
+                }
+                continue;
+            }
+            if !account.lifecycle.permits_writes() {
+                owner_read_only = true;
+            }
+            let ssh_scopes = if account.lifecycle.permits_writes() {
+                "read,write"
+            } else {
+                "read"
+            };
             for key in account.ssh_keys.values() {
                 if !key.is_active() {
                     owner_revoked_keys.insert(key.public_key);
@@ -2011,7 +2459,7 @@ impl OneNode {
                 rows.insert(
                     key.public_key,
                     format!(
-                        "{} {} read,write all\n",
+                        "{} {} {ssh_scopes} all\n",
                         encode_hex(&key.public_key),
                         account.principal
                     ),
@@ -2019,7 +2467,7 @@ impl OneNode {
             }
         }
 
-        if target_repository == self.repository_id {
+        if target_repository == self.repository_id && !owner_deleted {
             let deploy_keys = fgit_admission::merge::native::deploy_keys::read_all_at(
                 &self.authority,
                 request.authority(),
@@ -2039,7 +2487,7 @@ impl OneNode {
                 if (dk.scope_bits & DEPLOY_KEY_SCOPE_READ) != 0 {
                     scopes.push("read");
                 }
-                if (dk.scope_bits & DEPLOY_KEY_SCOPE_WRITE) != 0 {
+                if !owner_read_only && (dk.scope_bits & DEPLOY_KEY_SCOPE_WRITE) != 0 {
                     scopes.push("write");
                 }
                 if scopes.is_empty() {
@@ -2068,6 +2516,46 @@ impl OneNode {
             out.push_str(&row);
         }
         Ok(out)
+    }
+}
+
+fn check_account_writable_for_account_op(
+    account: &AccountSnapshot,
+) -> Result<(), AccountOperationRefusal> {
+    match &account.lifecycle {
+        AccountLifecycleState::Active => Ok(()),
+        AccountLifecycleState::ReadOnly { .. } => {
+            Err(AccountOperationRefusal::AccountReadOnly(account.number))
+        }
+        AccountLifecycleState::Closing { deletion_date, .. } => {
+            Err(AccountOperationRefusal::AccountClosing {
+                account: account.number,
+                deletion_date: *deletion_date,
+            })
+        }
+        AccountLifecycleState::Deleted { .. } => {
+            Err(AccountOperationRefusal::AccountDeleted(account.number))
+        }
+    }
+}
+
+fn check_account_writable_for_repo_access(
+    account: &AccountSnapshot,
+) -> Result<(), RepositoryAccessRefusal> {
+    match &account.lifecycle {
+        AccountLifecycleState::Active => Ok(()),
+        AccountLifecycleState::ReadOnly { .. } => {
+            Err(RepositoryAccessRefusal::AccountReadOnly(account.number))
+        }
+        AccountLifecycleState::Closing { deletion_date, .. } => {
+            Err(RepositoryAccessRefusal::AccountClosing {
+                account: account.number,
+                deletion_date: *deletion_date,
+            })
+        }
+        AccountLifecycleState::Deleted { .. } => {
+            Err(RepositoryAccessRefusal::AccountDeleted(account.number))
+        }
     }
 }
 

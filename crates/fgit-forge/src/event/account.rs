@@ -43,6 +43,10 @@ pub const MAX_ACCOUNT_HANDLE_BYTES: usize = 64;
 pub const MAX_ACCOUNT_LABEL_BYTES: usize = 128;
 /// Maximum UTF-8 byte length of an end/removal reason.
 pub const MAX_ACCOUNT_REASON_BYTES: usize = 256;
+/// Default minimum notice period between close request and earliest deletion (7 days).
+pub const DEFAULT_ACCOUNT_CLOSE_NOTICE_SECS: u64 = 7 * 24 * 60 * 60;
+/// Maximum configurable notice period between close request and deletion (365 days).
+pub const MAX_ACCOUNT_CLOSE_NOTICE_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// Wire tag range matching `fgit_identity::session::AuthenticationStrength::tag`.
 pub const MIN_SESSION_STRENGTH_TAG: u32 = 1;
@@ -274,6 +278,30 @@ pub enum AccountAction {
     },
     /// Permanently remove (revoke) one SSH public key from this account.
     RemoveSshKey { key_id: u64, reason: String },
+    /// Move an active account into persistent read-only mode (operator/admin only).
+    /// Writes are refused across every surface; reads, clone, fetch, UI and export remain permitted.
+    SetReadOnly { changed_at: u64, reason: String },
+    /// Restore a read-only account back to active (operator/admin only).
+    /// Cannot restore a closing or deleted account.
+    RestoreActive { changed_at: u64, reason: String },
+    /// Record a canonical close request and notice (`Active | ReadOnly -> Closing`).
+    /// `deletion_date` must be at least `requested_at + notice_period_secs`.
+    /// `fg` sends no email and opens no outbound connection; the notice lives canonically here.
+    RequestClose {
+        requested_at: u64,
+        deletion_date: u64,
+        notice_period_secs: u64,
+        reason: String,
+    },
+    /// Cancel a pending close strictly before `deletion_date` (`Closing -> Active | ReadOnly`).
+    CancelClose { cancelled_at: u64, reason: String },
+    /// Commit the separate authenticated retention deletion decision (`Closing -> Deleted`).
+    /// Requires `decided_at >= deletion_date` and binds the canonical `retention_root_sha256`.
+    CommitDeletion {
+        decided_at: u64,
+        retention_root_sha256: [u8; 32],
+        reason: String,
+    },
 }
 
 impl AccountAction {
@@ -339,6 +367,55 @@ impl AccountAction {
                 }
                 validate_reason(reason)
             }
+            Self::SetReadOnly { changed_at, reason }
+            | Self::RestoreActive { changed_at, reason } => {
+                if *changed_at == 0 {
+                    return Err(invalid_native("account.changed_at"));
+                }
+                validate_reason(reason)
+            }
+            Self::RequestClose {
+                requested_at,
+                deletion_date,
+                notice_period_secs,
+                reason,
+            } => {
+                if *requested_at == 0 {
+                    return Err(invalid_native("account.requested_at"));
+                }
+                if *notice_period_secs == 0 || *notice_period_secs > MAX_ACCOUNT_CLOSE_NOTICE_SECS {
+                    return Err(invalid_native("account.notice_period_secs"));
+                }
+                let earliest = requested_at
+                    .checked_add(*notice_period_secs)
+                    .ok_or_else(|| invalid_native("account.deletion_date"))?;
+                if *deletion_date < earliest {
+                    return Err(invalid_native("account.deletion_date"));
+                }
+                validate_reason(reason)
+            }
+            Self::CancelClose {
+                cancelled_at,
+                reason,
+            } => {
+                if *cancelled_at == 0 {
+                    return Err(invalid_native("account.cancelled_at"));
+                }
+                validate_reason(reason)
+            }
+            Self::CommitDeletion {
+                decided_at,
+                retention_root_sha256,
+                reason,
+            } => {
+                if *decided_at == 0 {
+                    return Err(invalid_native("account.decided_at"));
+                }
+                if retention_root_sha256 == &[0; 32] {
+                    return Err(invalid_native("account.retention_root_sha256"));
+                }
+                validate_reason(reason)
+            }
         }
     }
 
@@ -397,6 +474,46 @@ impl AccountAction {
             Self::RemoveSshKey { key_id, reason } => {
                 out.write_scalar(7_u32);
                 out.write_scalar(*key_id);
+                out.write_bytes("account.reason", reason.as_bytes())?;
+            }
+            Self::SetReadOnly { changed_at, reason } => {
+                out.write_scalar(8_u32);
+                out.write_scalar(*changed_at);
+                out.write_bytes("account.reason", reason.as_bytes())?;
+            }
+            Self::RestoreActive { changed_at, reason } => {
+                out.write_scalar(9_u32);
+                out.write_scalar(*changed_at);
+                out.write_bytes("account.reason", reason.as_bytes())?;
+            }
+            Self::RequestClose {
+                requested_at,
+                deletion_date,
+                notice_period_secs,
+                reason,
+            } => {
+                out.write_scalar(10_u32);
+                out.write_scalar(*requested_at);
+                out.write_scalar(*deletion_date);
+                out.write_scalar(*notice_period_secs);
+                out.write_bytes("account.reason", reason.as_bytes())?;
+            }
+            Self::CancelClose {
+                cancelled_at,
+                reason,
+            } => {
+                out.write_scalar(11_u32);
+                out.write_scalar(*cancelled_at);
+                out.write_bytes("account.reason", reason.as_bytes())?;
+            }
+            Self::CommitDeletion {
+                decided_at,
+                retention_root_sha256,
+                reason,
+            } => {
+                out.write_scalar(12_u32);
+                out.write_scalar(*decided_at);
+                out.write_raw(retention_root_sha256);
                 out.write_bytes("account.reason", reason.as_bytes())?;
             }
         }
@@ -470,6 +587,48 @@ impl AccountAction {
                 let reason = read_utf8(input, "account.reason", MAX_ACCOUNT_REASON_BYTES)?;
                 Self::RemoveSshKey { key_id, reason }
             }
+            8 => {
+                let changed_at = input.read_scalar::<u64>("account.changed_at")?;
+                let reason = read_utf8(input, "account.reason", MAX_ACCOUNT_REASON_BYTES)?;
+                Self::SetReadOnly { changed_at, reason }
+            }
+            9 => {
+                let changed_at = input.read_scalar::<u64>("account.changed_at")?;
+                let reason = read_utf8(input, "account.reason", MAX_ACCOUNT_REASON_BYTES)?;
+                Self::RestoreActive { changed_at, reason }
+            }
+            10 => {
+                let requested_at = input.read_scalar::<u64>("account.requested_at")?;
+                let deletion_date = input.read_scalar::<u64>("account.deletion_date")?;
+                let notice_period_secs = input.read_scalar::<u64>("account.notice_period_secs")?;
+                let reason = read_utf8(input, "account.reason", MAX_ACCOUNT_REASON_BYTES)?;
+                Self::RequestClose {
+                    requested_at,
+                    deletion_date,
+                    notice_period_secs,
+                    reason,
+                }
+            }
+            11 => {
+                let cancelled_at = input.read_scalar::<u64>("account.cancelled_at")?;
+                let reason = read_utf8(input, "account.reason", MAX_ACCOUNT_REASON_BYTES)?;
+                Self::CancelClose {
+                    cancelled_at,
+                    reason,
+                }
+            }
+            12 => {
+                let decided_at = input.read_scalar::<u64>("account.decided_at")?;
+                let mut retention_root_sha256 = [0_u8; 32];
+                retention_root_sha256
+                    .copy_from_slice(input.take("account.retention_root_sha256", 32)?);
+                let reason = read_utf8(input, "account.reason", MAX_ACCOUNT_REASON_BYTES)?;
+                Self::CommitDeletion {
+                    decided_at,
+                    retention_root_sha256,
+                    reason,
+                }
+            }
             observed => {
                 return Err(CodecRefusal::VariantUnknown {
                     field: "account.action",
@@ -530,7 +689,12 @@ impl AccountCommand {
                 | AccountAction::EndSession { .. }
                 | AccountAction::EndAllSessions { .. }
                 | AccountAction::AddSshKey { .. }
-                | AccountAction::RemoveSshKey { .. },
+                | AccountAction::RemoveSshKey { .. }
+                | AccountAction::SetReadOnly { .. }
+                | AccountAction::RestoreActive { .. }
+                | AccountAction::RequestClose { .. }
+                | AccountAction::CancelClose { .. }
+                | AccountAction::CommitDeletion { .. },
             ) => prev
                 .next()
                 .map_err(|_| RefusalCode::ResourceBudgetExceeded)?,
@@ -586,6 +750,103 @@ impl AccountSshKeyRecord {
     }
 }
 
+/// Canonical lifecycle state of a hosted or self-hosted account
+/// (`frankengit-epic-zy8q.40`).
+///
+/// Only an explicit authenticated [`AccountAction::CommitDeletion`] decision
+/// after `deletion_date` moves an account into [`Self::Deleted`]. Entitlement
+/// changes, expiries, or missed pushes never alter this state into `Deleted`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccountLifecycleState {
+    Active,
+    ReadOnly {
+        changed_by: PrincipalId,
+        changed_at: u64,
+        reason: String,
+    },
+    Closing {
+        requested_by: PrincipalId,
+        requested_at: u64,
+        deletion_date: u64,
+        notice_period_secs: u64,
+        prior_read_only: bool,
+        reason: String,
+    },
+    Deleted {
+        decided_by: PrincipalId,
+        decided_at: u64,
+        deletion_date: u64,
+        retention_root_sha256: [u8; 32],
+        reason: String,
+    },
+}
+
+impl AccountLifecycleState {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::ReadOnly { .. } => "read_only",
+            Self::Closing { .. } => "closing",
+            Self::Deleted { .. } => "deleted",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly { .. })
+    }
+
+    #[must_use]
+    pub const fn is_closing(&self) -> bool {
+        matches!(self, Self::Closing { .. })
+    }
+
+    #[must_use]
+    pub const fn is_deleted(&self) -> bool {
+        matches!(self, Self::Deleted { .. })
+    }
+
+    /// True iff normal repository and account writes are permitted.
+    #[must_use]
+    pub const fn permits_writes(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// True iff clone, fetch, UI reads, API reads, and account export are permitted.
+    #[must_use]
+    pub const fn permits_reads(&self) -> bool {
+        !matches!(self, Self::Deleted { .. })
+    }
+
+    /// Returns the scheduled deletion date when closing or deleted.
+    #[must_use]
+    pub const fn deletion_date(&self) -> Option<u64> {
+        match self {
+            Self::Closing { deletion_date, .. } | Self::Deleted { deletion_date, .. } => {
+                Some(*deletion_date)
+            }
+            Self::Active | Self::ReadOnly { .. } => None,
+        }
+    }
+
+    /// Returns the canonical refusal cause string when writes are disallowed.
+    #[must_use]
+    pub const fn write_refusal_cause(&self) -> Option<&'static str> {
+        match self {
+            Self::Active => None,
+            Self::ReadOnly { .. } => Some("account_read_only"),
+            Self::Closing { .. } => Some("account_closing"),
+            Self::Deleted { .. } => Some("account_deleted"),
+        }
+    }
+}
+
 /// Materialized canonical state of one account aggregate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountSnapshot {
@@ -596,6 +857,7 @@ pub struct AccountSnapshot {
     pub identity: AccountIdentityKey,
     pub created_by: PrincipalId,
     pub updated_by: PrincipalId,
+    pub lifecycle: AccountLifecycleState,
     pub sessions: BTreeMap<u64, AccountSessionRecord>,
     pub ssh_keys: BTreeMap<u64, AccountSshKeyRecord>,
 }
@@ -682,12 +944,16 @@ pub fn apply_event(
                 identity: identity.clone(),
                 created_by: ev.actor,
                 updated_by: ev.actor,
+                lifecycle: AccountLifecycleState::Active,
                 sessions: BTreeMap::new(),
                 ssh_keys: BTreeMap::new(),
             })
         }
         (Some(prev), AccountAction::UpdateAttribution { login }) => {
             check_successor(prev, number, event.version)?;
+            if !prev.lifecycle.permits_writes() {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
             let mut next = prev.clone();
             match &mut next.identity {
                 AccountIdentityKey::ExternalNumericId {
@@ -717,6 +983,9 @@ pub fn apply_event(
             },
         ) => {
             check_successor(prev, number, event.version)?;
+            if prev.lifecycle.is_deleted() {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
             if prev.sessions.contains_key(session_id)
                 || prev
                     .sessions
@@ -748,6 +1017,9 @@ pub fn apply_event(
         }
         (Some(prev), AccountAction::EndSession { session_id, reason }) => {
             check_successor(prev, number, event.version)?;
+            if prev.lifecycle.is_deleted() {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
             let Some(existing) = prev.sessions.get(session_id) else {
                 return Err(RefusalCode::EvidenceStale);
             };
@@ -765,6 +1037,9 @@ pub fn apply_event(
         }
         (Some(prev), AccountAction::EndAllSessions { reason }) => {
             check_successor(prev, number, event.version)?;
+            if prev.lifecycle.is_deleted() {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
             let mut next = prev.clone();
             let reason_opt = (!reason.is_empty()).then(|| reason.clone());
             for session in next.sessions.values_mut() {
@@ -786,6 +1061,9 @@ pub fn apply_event(
             },
         ) => {
             check_successor(prev, number, event.version)?;
+            if !prev.lifecycle.permits_writes() {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
             if prev.ssh_keys.contains_key(key_id)
                 || prev
                     .ssh_keys
@@ -814,6 +1092,9 @@ pub fn apply_event(
         }
         (Some(prev), AccountAction::RemoveSshKey { key_id, reason }) => {
             check_successor(prev, number, event.version)?;
+            if prev.lifecycle.is_deleted() {
+                return Err(RefusalCode::ProtectedRefTransitionDenied);
+            }
             let Some(existing) = prev.ssh_keys.get(key_id) else {
                 return Err(RefusalCode::EvidenceStale);
             };
@@ -825,6 +1106,140 @@ pub fn apply_event(
                 key.revoked = true;
                 key.revoke_reason = (!reason.is_empty()).then(|| reason.clone());
             }
+            next.version = event.version;
+            next.updated_by = ev.actor;
+            Ok(next)
+        }
+        (Some(prev), AccountAction::SetReadOnly { changed_at, reason }) => {
+            check_successor(prev, number, event.version)?;
+            if !prev.lifecycle.is_active() {
+                return Err(RefusalCode::EvidenceStale);
+            }
+            let mut next = prev.clone();
+            next.lifecycle = AccountLifecycleState::ReadOnly {
+                changed_by: ev.actor,
+                changed_at: *changed_at,
+                reason: reason.clone(),
+            };
+            next.version = event.version;
+            next.updated_by = ev.actor;
+            Ok(next)
+        }
+        (Some(prev), AccountAction::RestoreActive { reason, .. }) => {
+            check_successor(prev, number, event.version)?;
+            if !prev.lifecycle.is_read_only() {
+                return Err(RefusalCode::EvidenceStale);
+            }
+            let _ = reason;
+            let mut next = prev.clone();
+            next.lifecycle = AccountLifecycleState::Active;
+            next.version = event.version;
+            next.updated_by = ev.actor;
+            Ok(next)
+        }
+        (
+            Some(prev),
+            AccountAction::RequestClose {
+                requested_at,
+                deletion_date,
+                notice_period_secs,
+                reason,
+            },
+        ) => {
+            check_successor(prev, number, event.version)?;
+            let prior_read_only = match &prev.lifecycle {
+                AccountLifecycleState::Active => false,
+                AccountLifecycleState::ReadOnly { .. } => true,
+                AccountLifecycleState::Closing { .. } | AccountLifecycleState::Deleted { .. } => {
+                    return Err(RefusalCode::EvidenceStale);
+                }
+            };
+            let mut next = prev.clone();
+            next.lifecycle = AccountLifecycleState::Closing {
+                requested_by: ev.actor,
+                requested_at: *requested_at,
+                deletion_date: *deletion_date,
+                notice_period_secs: *notice_period_secs,
+                prior_read_only,
+                reason: reason.clone(),
+            };
+            next.version = event.version;
+            next.updated_by = ev.actor;
+            Ok(next)
+        }
+        (
+            Some(prev),
+            AccountAction::CancelClose {
+                cancelled_at,
+                reason,
+            },
+        ) => {
+            check_successor(prev, number, event.version)?;
+            let AccountLifecycleState::Closing {
+                deletion_date,
+                prior_read_only,
+                ..
+            } = &prev.lifecycle
+            else {
+                return Err(RefusalCode::EvidenceStale);
+            };
+            if *cancelled_at >= *deletion_date {
+                return Err(RefusalCode::EvidenceStale);
+            }
+            let mut next = prev.clone();
+            next.lifecycle = if *prior_read_only {
+                AccountLifecycleState::ReadOnly {
+                    changed_by: ev.actor,
+                    changed_at: *cancelled_at,
+                    reason: reason.clone(),
+                }
+            } else {
+                AccountLifecycleState::Active
+            };
+            next.version = event.version;
+            next.updated_by = ev.actor;
+            Ok(next)
+        }
+        (
+            Some(prev),
+            AccountAction::CommitDeletion {
+                decided_at,
+                retention_root_sha256,
+                reason,
+            },
+        ) => {
+            check_successor(prev, number, event.version)?;
+            let AccountLifecycleState::Closing { deletion_date, .. } = &prev.lifecycle else {
+                return Err(RefusalCode::EvidenceStale);
+            };
+            if *decided_at < *deletion_date {
+                return Err(RefusalCode::EvidenceStale);
+            }
+            let mut next = prev.clone();
+            let revoke_reason = if reason.is_empty() {
+                Some("account_deleted".to_owned())
+            } else {
+                Some(reason.clone())
+            };
+            for session in next.sessions.values_mut() {
+                if !session.revoked {
+                    session.revoked = true;
+                    session.revoke_reason = revoke_reason.clone();
+                }
+            }
+            for key in next.ssh_keys.values_mut() {
+                if !key.revoked {
+                    key.revoked = true;
+                    key.revoke_reason = revoke_reason.clone();
+                }
+            }
+            next.lifecycle = AccountLifecycleState::Deleted {
+                decided_by: ev.actor,
+                decided_at: *decided_at,
+                deletion_date: *deletion_date,
+                retention_root_sha256: *retention_root_sha256,
+                reason: reason.clone(),
+            };
             next.version = event.version;
             next.updated_by = ev.actor;
             Ok(next)
@@ -1279,5 +1694,405 @@ mod tests {
         .unwrap();
         snap = apply_event(Some(&snap), &after_expiry).unwrap();
         assert_eq!(snap.unexpired_session_count_at(1_000_600), 1);
+    }
+
+    #[test]
+    fn account_close_lifecycle_state_machine_refusals_paired_with_permitted_transitions() {
+        let admin = PrincipalId::from_bytes([1; 16]);
+        let alice = PrincipalId::from_bytes([2; 16]);
+        let key1 = test_pubkey(21);
+        let key2 = test_pubkey(22);
+        let root_a = [0x42_u8; 32];
+
+        let make_ev = |version: ExpectedVersion, actor: PrincipalId, action: AccountAction| {
+            let ev = AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: version,
+                action,
+            }
+            .proposed_event(actor)
+            .unwrap();
+            let decoded: ForgeEvent =
+                decode_body(&encode_body(&ev).unwrap(), DecodeLimits::DEFAULT).unwrap();
+            assert_eq!(ev, decoded);
+            decoded
+        };
+
+        let snap = apply_event(
+            None,
+            &make_ev(
+                ExpectedVersion::NewStream,
+                admin,
+                AccountAction::Create {
+                    principal: alice,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::ExternalNumericId {
+                        provider: "github".into(),
+                        external_id: 77,
+                        login: "alice".into(),
+                    },
+                },
+            ),
+        )
+        .unwrap();
+        assert!(snap.lifecycle.is_active());
+        assert!(snap.lifecycle.permits_writes());
+        assert!(snap.lifecycle.permits_reads());
+
+        // Seed an active session and SSH key while Active.
+        let snap = apply_event(
+            Some(&snap),
+            &make_ev(
+                ExpectedVersion::Exactly(snap.version),
+                alice,
+                AccountAction::StartSession {
+                    session_id: 1,
+                    token_sha256: [0x11; 32],
+                    strength_tag: 3,
+                    issued_at: 1_000,
+                    expires_at: 100_000,
+                    label: "web".into(),
+                },
+            ),
+        )
+        .unwrap();
+        let snap = apply_event(
+            Some(&snap),
+            &make_ev(
+                ExpectedVersion::Exactly(snap.version),
+                alice,
+                AccountAction::AddSshKey {
+                    key_id: 1,
+                    public_key: key1,
+                    label: "k1".into(),
+                },
+            ),
+        )
+        .unwrap();
+
+        // Refused from Active: RestoreActive, CancelClose, CommitDeletion (must be Closing!).
+        assert_eq!(
+            apply_event(
+                Some(&snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(snap.version),
+                    admin,
+                    AccountAction::RestoreActive {
+                        changed_at: 1_100,
+                        reason: "already-active".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+        assert_eq!(
+            apply_event(
+                Some(&snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(snap.version),
+                    alice,
+                    AccountAction::CancelClose {
+                        cancelled_at: 1_100,
+                        reason: "not-closing".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+        assert_eq!(
+            apply_event(
+                Some(&snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(snap.version),
+                    admin,
+                    AccountAction::CommitDeletion {
+                        decided_at: 1_100,
+                        retention_root_sha256: root_a,
+                        reason: "skip-notice".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+
+        // Refused notice shorter than configured notice_period_secs, paired with exact-boundary accepted!
+        assert_eq!(
+            AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(snap.version),
+                action: AccountAction::RequestClose {
+                    requested_at: 2_000,
+                    deletion_date: 2_000 + 86_399,
+                    notice_period_secs: 86_400,
+                    reason: "too-short".into(),
+                },
+            }
+            .proposed_event(alice),
+            Err(RefusalCode::CanonicalFramingInvalid)
+        );
+
+        // Permitted transition: Active -> ReadOnly.
+        let ro_snap = apply_event(
+            Some(&snap),
+            &make_ev(
+                ExpectedVersion::Exactly(snap.version),
+                admin,
+                AccountAction::SetReadOnly {
+                    changed_at: 1_200,
+                    reason: "operator-hold".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(ro_snap.lifecycle.is_read_only());
+        assert!(!ro_snap.lifecycle.permits_writes());
+        assert!(ro_snap.lifecycle.permits_reads());
+
+        // While ReadOnly: AddSshKey, UpdateAttribution, duplicate SetReadOnly, and direct CommitDeletion are REFUSED.
+        assert_eq!(
+            apply_event(
+                Some(&ro_snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(ro_snap.version),
+                    alice,
+                    AccountAction::AddSshKey {
+                        key_id: 2,
+                        public_key: key2,
+                        label: "blocked".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::ProtectedRefTransitionDenied)
+        );
+        assert_eq!(
+            apply_event(
+                Some(&ro_snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(ro_snap.version),
+                    admin,
+                    AccountAction::UpdateAttribution {
+                        login: "blocked".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::ProtectedRefTransitionDenied)
+        );
+        assert_eq!(
+            apply_event(
+                Some(&ro_snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(ro_snap.version),
+                    admin,
+                    AccountAction::SetReadOnly {
+                        changed_at: 1_250,
+                        reason: "dup".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+        assert_eq!(
+            apply_event(
+                Some(&ro_snap),
+                &make_ev(
+                    ExpectedVersion::Exactly(ro_snap.version),
+                    admin,
+                    AccountAction::CommitDeletion {
+                        decided_at: 500_000,
+                        retention_root_sha256: root_a,
+                        reason: "skip-closing".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+
+        // Security invariant: ReadOnly -> RequestClose -> CancelClose restores ReadOnly (cannot escalate to Active!).
+        let ro_closing = apply_event(
+            Some(&ro_snap),
+            &make_ev(
+                ExpectedVersion::Exactly(ro_snap.version),
+                alice,
+                AccountAction::RequestClose {
+                    requested_at: 1_300,
+                    deletion_date: 1_300 + 3_600,
+                    notice_period_secs: 3_600,
+                    reason: "owner-close".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(ro_closing.lifecycle.is_closing());
+        let ro_cancelled = apply_event(
+            Some(&ro_closing),
+            &make_ev(
+                ExpectedVersion::Exactly(ro_closing.version),
+                alice,
+                AccountAction::CancelClose {
+                    cancelled_at: 2_000,
+                    reason: "changed-mind".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(ro_cancelled.lifecycle.is_read_only());
+
+        // Permitted: ReadOnly -> Active (RestoreActive).
+        let active_again = apply_event(
+            Some(&ro_cancelled),
+            &make_ev(
+                ExpectedVersion::Exactly(ro_cancelled.version),
+                admin,
+                AccountAction::RestoreActive {
+                    changed_at: 2_100,
+                    reason: "resolved".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(active_again.lifecycle.is_active());
+
+        // Permitted: Active -> Closing -> CancelClose -> Active.
+        let closing = apply_event(
+            Some(&active_again),
+            &make_ev(
+                ExpectedVersion::Exactly(active_again.version),
+                alice,
+                AccountAction::RequestClose {
+                    requested_at: 3_000,
+                    deletion_date: 10_000,
+                    notice_period_secs: 3_600,
+                    reason: "leaving".into(),
+                },
+            ),
+        )
+        .unwrap();
+        // Cancel at/after deletion_date is REFUSED, paired with cancel strictly before deletion_date ACCEPTED.
+        assert_eq!(
+            apply_event(
+                Some(&closing),
+                &make_ev(
+                    ExpectedVersion::Exactly(closing.version),
+                    alice,
+                    AccountAction::CancelClose {
+                        cancelled_at: 10_000,
+                        reason: "too-late".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+        let cancelled = apply_event(
+            Some(&closing),
+            &make_ev(
+                ExpectedVersion::Exactly(closing.version),
+                alice,
+                AccountAction::CancelClose {
+                    cancelled_at: 9_999,
+                    reason: "in-time".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(cancelled.lifecycle.is_active());
+
+        // RequestClose again -> test deletion before deletion_date REFUSED, at deletion_date ACCEPTED.
+        let closing2 = apply_event(
+            Some(&cancelled),
+            &make_ev(
+                ExpectedVersion::Exactly(cancelled.version),
+                alice,
+                AccountAction::RequestClose {
+                    requested_at: 20_000,
+                    deletion_date: 30_000,
+                    notice_period_secs: 10_000,
+                    reason: "final-close".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_event(
+                Some(&closing2),
+                &make_ev(
+                    ExpectedVersion::Exactly(closing2.version),
+                    admin,
+                    AccountAction::CommitDeletion {
+                        decided_at: 29_999,
+                        retention_root_sha256: root_a,
+                        reason: "too-early".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+        // Zero retention root digest refused at codec validation.
+        assert_eq!(
+            AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(closing2.version),
+                action: AccountAction::CommitDeletion {
+                    decided_at: 30_000,
+                    retention_root_sha256: [0; 32],
+                    reason: "zero-root".into(),
+                },
+            }
+            .proposed_event(admin),
+            Err(RefusalCode::CanonicalFramingInvalid)
+        );
+
+        let deleted = apply_event(
+            Some(&closing2),
+            &make_ev(
+                ExpectedVersion::Exactly(closing2.version),
+                admin,
+                AccountAction::CommitDeletion {
+                    decided_at: 30_000,
+                    retention_root_sha256: root_a,
+                    reason: "retention-decision".into(),
+                },
+            ),
+        )
+        .unwrap();
+        assert!(deleted.lifecycle.is_deleted());
+        assert!(!deleted.lifecycle.permits_reads());
+        assert!(!deleted.lifecycle.permits_writes());
+        // Deletion atomically revokes all active sessions and SSH keys.
+        assert!(deleted.sessions[&1].revoked);
+        assert!(!deleted.ssh_keys[&1].is_active());
+
+        // Post-deletion: every subsequent mutation is refused.
+        assert_eq!(
+            apply_event(
+                Some(&deleted),
+                &make_ev(
+                    ExpectedVersion::Exactly(deleted.version),
+                    admin,
+                    AccountAction::RestoreActive {
+                        changed_at: 31_000,
+                        reason: "cannot-revive".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::EvidenceStale)
+        );
+        assert_eq!(
+            apply_event(
+                Some(&deleted),
+                &make_ev(
+                    ExpectedVersion::Exactly(deleted.version),
+                    alice,
+                    AccountAction::StartSession {
+                        session_id: 2,
+                        token_sha256: [0x22; 32],
+                        strength_tag: 3,
+                        issued_at: 31_000,
+                        expires_at: 32_000,
+                        label: "no-session".into(),
+                    },
+                ),
+            ),
+            Err(RefusalCode::ProtectedRefTransitionDenied)
+        );
     }
 }

@@ -171,15 +171,22 @@ where
             .protection()
         {
             let authorized = match (&ev.action, previous) {
-                (AccountAction::Create { .. } | AccountAction::UpdateAttribution { .. }, _) => {
-                    policy.administrators.contains(&ev.actor)
-                }
+                (
+                    AccountAction::Create { .. }
+                    | AccountAction::UpdateAttribution { .. }
+                    | AccountAction::SetReadOnly { .. }
+                    | AccountAction::RestoreActive { .. }
+                    | AccountAction::CommitDeletion { .. },
+                    _,
+                ) => policy.administrators.contains(&ev.actor),
                 (
                     AccountAction::StartSession { .. }
                     | AccountAction::EndSession { .. }
                     | AccountAction::EndAllSessions { .. }
                     | AccountAction::AddSshKey { .. }
-                    | AccountAction::RemoveSshKey { .. },
+                    | AccountAction::RemoveSshKey { .. }
+                    | AccountAction::RequestClose { .. }
+                    | AccountAction::CancelClose { .. },
                     prev,
                 ) => {
                     policy.administrators.contains(&ev.actor)
@@ -230,7 +237,12 @@ where
             AccountAction::UpdateAttribution { .. }
             | AccountAction::EndSession { .. }
             | AccountAction::EndAllSessions { .. }
-            | AccountAction::RemoveSshKey { .. } => {}
+            | AccountAction::RemoveSshKey { .. }
+            | AccountAction::SetReadOnly { .. }
+            | AccountAction::RestoreActive { .. }
+            | AccountAction::RequestClose { .. }
+            | AccountAction::CancelClose { .. }
+            | AccountAction::CommitDeletion { .. } => {}
         }
 
         apply_event(previous, event).map_err(ProjectionFailure::Refuse)?;

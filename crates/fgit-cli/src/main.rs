@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod account_close_commands;
 mod account_commands;
 mod account_export_commands;
 mod agent_credentials;

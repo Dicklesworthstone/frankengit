@@ -277,6 +277,8 @@ pub(crate) fn atomic_write_synced(
     })
 }
 
+pub(crate) use local_io::SyncedAppendLog;
+
 pub(crate) fn append_line_synced(
     root: &Path,
     path: &Path,

@@ -50,15 +50,20 @@ impl PlaneCommand {
     #[must_use]
     pub fn intent_kind(&self) -> Option<&'static str> {
         match self {
-            Self::Account(command) => Some(match command.action {
-                AccountAction::Create { .. } => "create_account",
-                AccountAction::UpdateAttribution { .. } => "update_account_attribution",
-                AccountAction::StartSession { .. } => "start_account_session",
-                AccountAction::EndSession { .. } => "end_account_session",
-                AccountAction::EndAllSessions { .. } => "end_all_account_sessions",
-                AccountAction::AddSshKey { .. } => "add_account_ssh_key",
-                AccountAction::RemoveSshKey { .. } => "remove_account_ssh_key",
-            }),
+            Self::Account(command) => match command.action {
+                AccountAction::Create { .. } => Some("create_account"),
+                AccountAction::UpdateAttribution { .. } => Some("update_account_attribution"),
+                AccountAction::StartSession { .. } => Some("start_account_session"),
+                AccountAction::EndSession { .. } => Some("end_account_session"),
+                AccountAction::EndAllSessions { .. } => Some("end_all_account_sessions"),
+                AccountAction::AddSshKey { .. } => Some("add_account_ssh_key"),
+                AccountAction::RemoveSshKey { .. } => Some("remove_account_ssh_key"),
+                AccountAction::SetReadOnly { .. }
+                | AccountAction::RestoreActive { .. }
+                | AccountAction::RequestClose { .. }
+                | AccountAction::CancelClose { .. }
+                | AccountAction::CommitDeletion { .. } => None,
+            },
             Self::PrincipalToken(command) => match command.action {
                 PrincipalTokenAction::Create { .. } => Some("create_account_token"),
                 PrincipalTokenAction::Revoke { .. } => Some("revoke_account_token"),

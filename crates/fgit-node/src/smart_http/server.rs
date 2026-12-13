@@ -2298,13 +2298,17 @@ fn serve_connection_with_routes_and_metrics(
         // to a private repository return `Err(Status::Unauthorized)` at the
         // exact same point as an absent repository route.
         let access_profile = if !is_plane_route && !is_account_route {
-            access::enforce_route_access(
+            match access::enforce_route_access(
                 profile,
                 canonical_profile.is_some(),
                 &pre_envelope,
                 &bytes[..pre_envelope.consumed],
+                &mut writer,
                 &admission_deadline,
-            )?
+            )? {
+                access::RouteAccessOutcome::Continue(adjusted) => adjusted,
+                access::RouteAccessOutcome::RefusedWritten => return Ok(()),
+            }
         } else {
             None
         };

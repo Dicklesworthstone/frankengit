@@ -16,6 +16,15 @@
 
 extern crate self as fgit_node;
 
+pub mod account_close;
+pub use account_close::{
+    ACCOUNT_DELETION_RECEIPT_SCHEMA, AccountDeletionCrashPoint, AccountDeletionOptions,
+    AccountDeletionReceipt, AccountDeletionRefusal, DEFAULT_BACKUP_RETENTION_STATEMENT,
+    DEFAULT_EDGE_GENERATED_PAGES_NOTE, HttpCredentialRegenTarget, MarkerScanReport,
+    REPOSITORY_DELETION_TOMBSTONE_FILE, RepositoryPurgeReceipt, SshKeyRegenTarget,
+    compute_account_deletion_retention_root, execute_account_deletion_from_storage,
+    scan_paths_for_markers,
+};
 pub mod account_export;
 pub use account_export::{
     ACCOUNT_EXPORT_MANIFEST_SCHEMA, AccountExportBounds, AccountExportCredential,

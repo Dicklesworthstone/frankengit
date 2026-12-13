@@ -484,6 +484,177 @@ impl LocalFilesystemFabric {
         Ok(found)
     }
 
+    /// Opens a streaming paginated reader over untrusted loose physical object
+    /// filenames for `format`, yielding `GitOid`-sorted pages of at most
+    /// `page_size.max(1)` entries with bounded per-page memory and no `65_536`
+    /// total-inventory cliff (`frankengit-epic-zy8q.40`).
+    pub fn stream_untrusted_physical_object_candidates(
+        &self,
+        format: fgit_types::GitHashAlgorithm,
+        page_size: usize,
+    ) -> Result<PhysicalObjectPageStream, StoreRefusal> {
+        let page_cap = page_size.max(1);
+        let dir = self
+            .objects_dir()
+            .join(hex(&self.namespace))
+            .join(hex(&format.code_point().to_be_bytes()));
+        if !self.managed_directory_exists(&dir, StorageOperation::ReadBody)? {
+            return Ok(PhysicalObjectPageStream {
+                entries: None,
+                format,
+                page_cap,
+            });
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
+        };
+        Ok(PhysicalObjectPageStream {
+            entries,
+            format,
+            page_cap,
+        })
+    }
+
+    /// Streams untrusted physical object filenames currently present on disk for
+    /// `format` in bounded chunks of at most `page_size.max(1)` entries, invoking
+    /// `on_page` with each `GitOid`-sorted chunk.
+    ///
+    /// Unlike [`Self::list_untrusted_physical_object_candidates`], this removes
+    /// any hard total-object scan cliff (such as `65_536`) while keeping
+    /// per-page memory strictly bounded to `page_size` (`frankengit-epic-zy8q.40`).
+    /// Physical filenames are NEVER retention authority.
+    pub fn visit_untrusted_physical_object_candidates_paginated<F>(
+        &self,
+        format: fgit_types::GitHashAlgorithm,
+        page_size: usize,
+        mut on_page: F,
+    ) -> Result<usize, StoreRefusal>
+    where
+        F: FnMut(Vec<(GitOid, u64)>) -> Result<(), StoreRefusal>,
+    {
+        let mut stream = self.stream_untrusted_physical_object_candidates(format, page_size)?;
+        let mut pages = 0_usize;
+        while let Some(page) = stream.next_page()? {
+            on_page(page)?;
+            pages = pages.saturating_add(1);
+        }
+        Ok(pages)
+    }
+
+    /// Reclaims every physical object, batch segment, compacted segment,
+    /// manifest, and staging file belonging to this repository namespace after
+    /// verifying an authenticated deletion retention root (`frankengit-epic-zy8q.40`).
+    ///
+    /// Every loose object and every batch-segment member is revalidated through
+    /// `registry.permits_placement_deletion(oid)` and the overall purge through
+    /// `registry.revalidate_root(proposal)` before any byte is unlinked.
+    /// Paginates all physical scans by `page_size` so repositories with >65,536
+    /// objects reclaim cleanly without hitting any scan ceiling.
+    ///
+    /// Returns `(items_removed, bytes_reclaimed, pages_scanned)`.
+    pub fn purge_namespace_for_deleted_repository<R: AuthenticatedRetentionRegistry>(
+        &self,
+        registry: &R,
+        proposal: &RetentionRootProposal,
+        page_size: usize,
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(u64, u64, usize), StoreRefusal> {
+        if !live() {
+            return Err(StoreRefusal::RuntimeCheckpointRejected);
+        }
+        registry.revalidate_root(proposal)?;
+        let _ = self.publish_retention_root(registry, proposal)?;
+
+        let mut items_removed = 0_u64;
+        let mut bytes_reclaimed = 0_u64;
+        let mut pages_scanned = 0_usize;
+        let page_cap = page_size.max(1);
+
+        // 1. Loose physical objects across both SHA-1 and SHA-256 (paginated).
+        for format in [
+            fgit_types::GitHashAlgorithm::Sha1,
+            fgit_types::GitHashAlgorithm::Sha256,
+        ] {
+            let mut format_pages = 0_usize;
+            self.visit_untrusted_physical_object_candidates_paginated(format, page_cap, |page| {
+                if !live() {
+                    return Err(StoreRefusal::RuntimeCheckpointRejected);
+                }
+                registry.revalidate_root(proposal)?;
+                format_pages = format_pages.saturating_add(1);
+                for (oid, len) in page {
+                    if !live() {
+                        return Err(StoreRefusal::RuntimeCheckpointRejected);
+                    }
+                    match self.delete_if_unretained(registry, oid)? {
+                        DeletionReceipt::Deleted => {
+                            items_removed = items_removed.saturating_add(1);
+                            bytes_reclaimed = bytes_reclaimed.saturating_add(len);
+                        }
+                        DeletionReceipt::AlreadyAbsent => {}
+                    }
+                }
+                Ok(())
+            })?;
+            pages_scanned = pages_scanned.saturating_add(format_pages);
+        }
+
+        // 2. Batch segments under `segments/<ns_hex>/` (paginated).
+        let mut seg_pages = 0_usize;
+        self.visit_batch_segment_candidates_paginated(page_cap, |page| {
+            if !live() {
+                return Err(StoreRefusal::RuntimeCheckpointRejected);
+            }
+            registry.revalidate_root(proposal)?;
+            seg_pages = seg_pages.saturating_add(1);
+            for (name, _path, len, oids) in page {
+                if !live() {
+                    return Err(StoreRefusal::RuntimeCheckpointRejected);
+                }
+                for oid in oids {
+                    registry.permits_placement_deletion(oid)?;
+                }
+                match self.remove_superseded_batch_segment(&name)? {
+                    DeletionReceipt::Deleted => {
+                        items_removed = items_removed.saturating_add(1);
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(len);
+                    }
+                    DeletionReceipt::AlreadyAbsent => {}
+                }
+            }
+            Ok(())
+        })?;
+        pages_scanned = pages_scanned.saturating_add(seg_pages);
+
+        // 3. Compacted generations, manifests, staging, and prior retention records.
+        registry.revalidate_root(proposal)?;
+        let (compacted_files, compacted_bytes) =
+            self.purge_compacted_namespace_for_deleted_repository(live)?;
+        items_removed = items_removed.saturating_add(compacted_files);
+        bytes_reclaimed = bytes_reclaimed.saturating_add(compacted_bytes);
+
+        let ns_hex = hex(&self.namespace);
+        for dir in [
+            self.manifests_dir().join(&ns_hex),
+            self.staging_dir(),
+            self.retention_bodies_dir(),
+            self.retention_roots_dir(),
+            self.objects_dir().join(&ns_hex),
+            self.batch_segments_dir(),
+        ] {
+            if !live() {
+                return Err(StoreRefusal::RuntimeCheckpointRejected);
+            }
+            let (f, b) = purge_managed_dir_contents(&dir, live)?;
+            items_removed = items_removed.saturating_add(f);
+            bytes_reclaimed = bytes_reclaimed.saturating_add(b);
+        }
+
+        Ok((items_removed, bytes_reclaimed, pages_scanned))
+    }
+
     /// Replaces a missing or corrupt object placement using body-first staging,
     /// fsync, atomic rename, and parent-directory fsync.
     ///
@@ -1678,10 +1849,135 @@ fn directory_chain(root: &Path, directory: &Path) -> Result<Vec<PathBuf>, StoreR
     Ok(directories)
 }
 
+/// Bounded streaming iterator over untrusted loose physical object files
+/// under one fabric namespace (`frankengit-epic-zy8q.40`).
+pub struct PhysicalObjectPageStream {
+    entries: Option<fs::ReadDir>,
+    format: fgit_types::GitHashAlgorithm,
+    page_cap: usize,
+}
+
+impl PhysicalObjectPageStream {
+    /// Returns the next `GitOid`-sorted chunk of up to `page_cap` loose objects,
+    /// or `Ok(None)` once the directory has been completely scanned.
+    pub fn next_page(&mut self) -> Result<Option<Vec<(GitOid, u64)>>, StoreRefusal> {
+        let Some(entries) = self.entries.as_mut() else {
+            return Ok(None);
+        };
+        let mut page = Vec::with_capacity(self.page_cap.min(4096));
+        for entry in entries.by_ref() {
+            let entry = entry.map_err(|error| storage_error(StorageOperation::ReadBody, error))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(oid) = GitOid::from_hex(self.format, &name) else {
+                continue;
+            };
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(storage_error(StorageOperation::ReadBody, error)),
+            };
+            if !metadata.file_type().is_file() {
+                continue;
+            }
+            page.push((oid, metadata.len()));
+            if page.len() >= self.page_cap {
+                page.sort_by_key(|(oid, _)| *oid);
+                page.dedup_by_key(|(oid, _)| *oid);
+                return Ok(Some(page));
+            }
+        }
+        self.entries = None;
+        if page.is_empty() {
+            Ok(None)
+        } else {
+            page.sort_by_key(|(oid, _)| *oid);
+            page.dedup_by_key(|(oid, _)| *oid);
+            Ok(Some(page))
+        }
+    }
+}
+
 fn sync_directory(directory: &Path) -> Result<(), StoreRefusal> {
     File::open(directory)
         .and_then(|file| file.sync_all())
         .map_err(|error| storage_error(StorageOperation::SyncDirectory, error))
+}
+
+/// Safely removes all files and empty subdirectories inside a fabric-managed
+/// directory `dir` without following symlinks, returning `(files_removed, bytes_reclaimed)`.
+pub(super) fn purge_managed_dir_contents(
+    dir: &Path,
+    live: &mut impl FnMut() -> bool,
+) -> Result<(u64, u64), StoreRefusal> {
+    purge_managed_dir_contents_depth(dir, 0, live)
+}
+
+fn purge_managed_dir_contents_depth(
+    dir: &Path,
+    depth: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<(u64, u64), StoreRefusal> {
+    const MAX_DEPTH: usize = 16;
+    if depth > MAX_DEPTH {
+        return Err(StoreRefusal::MalformedStoredObject);
+    }
+    if !live() {
+        return Err(StoreRefusal::RuntimeCheckpointRejected);
+    }
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(storage_error(StorageOperation::RemoveBody, error)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(StoreRefusal::MalformedStoredObject);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(storage_error(StorageOperation::RemoveBody, error)),
+    };
+    let mut files_removed = 0_u64;
+    let mut bytes_reclaimed = 0_u64;
+    for entry in entries {
+        if !live() {
+            return Err(StoreRefusal::RuntimeCheckpointRejected);
+        }
+        let entry = entry.map_err(|error| storage_error(StorageOperation::RemoveBody, error))?;
+        let path = entry.path();
+        let child_meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(storage_error(StorageOperation::RemoveBody, error)),
+        };
+        if child_meta.file_type().is_symlink() {
+            return Err(StoreRefusal::MalformedStoredObject);
+        }
+        if child_meta.file_type().is_dir() {
+            let (f, b) = purge_managed_dir_contents_depth(&path, depth + 1, live)?;
+            files_removed = files_removed.saturating_add(f);
+            bytes_reclaimed = bytes_reclaimed.saturating_add(b);
+            match fs::remove_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage_error(StorageOperation::RemoveBody, error)),
+            }
+        } else if child_meta.file_type().is_file() {
+            let len = child_meta.len();
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    files_removed = files_removed.saturating_add(1);
+                    bytes_reclaimed = bytes_reclaimed.saturating_add(len);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(storage_error(StorageOperation::RemoveBody, error)),
+            }
+        }
+    }
+    sync_directory(dir)?;
+    Ok((files_removed, bytes_reclaimed))
 }
 
 fn hex(source: &[u8]) -> String {
