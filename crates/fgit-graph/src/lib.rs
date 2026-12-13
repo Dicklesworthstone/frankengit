@@ -15,6 +15,8 @@ mod temporal;
 
 /// Persistent lexical document/term graph primitives.
 pub mod lexical;
+/// Pinned cross-repository dependency and artifact impact explanations (`frankengit-9zbb`).
+pub mod org_impact;
 /// Progressive semantic and graph search refinement pipeline (`FG-032c`).
 pub mod refinement;
 
@@ -38,6 +40,16 @@ pub use crate::generation::{
     GenerationAuthorityError, GenerationReadLimits, GenerationRecovery, GraphAuthorityClass,
     GraphAuthorityClassRefusal, GraphGenerationBody, GraphGenerationId, GraphSchemaId,
     GraphSourceStamp, GraphViewId, PinnedGeneration, SelectedGeneration,
+};
+pub use crate::org_impact::{
+    ArchitectureGraphShape, ArtifactLifecycle, ImpactEdge, ImpactEdgeKind, ImpactEvidenceClass,
+    ImpactEvidencePath, ImpactNodeKey, ImpactOmission, ImpactTieGroup, InvalidationReason,
+    MAX_ORG_IMPACT_EDGES, MAX_ORG_IMPACT_LABEL_BYTES, MAX_ORG_IMPACT_NODES,
+    ORG_IMPACT_TIE_BREAK_POLICY, OrgArchitectureSummary, OrgAuthorizationView, OrgImpactCheckpoint,
+    OrgImpactEngine, OrgImpactExecutionOutcome, OrgImpactRefusal, OrgImpactReport,
+    OrgImpactRequest, OrgImpactResourceCounters, OrgImpactSession, OrgImpactSnapshot,
+    OrgImpactStepOutcome, OrgImpactWitness, OrgImpactWorkBudget, OrgLiveState, RepoLiveAuthority,
+    RepoSnapshotBinding,
 };
 pub use crate::temporal::{
     BranchAgentOverlay, CrossTimeJoinPolicy, CrossTimeJoinReceipt, CrossTimeJoinRequest,
