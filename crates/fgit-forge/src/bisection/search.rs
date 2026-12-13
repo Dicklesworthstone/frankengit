@@ -211,9 +211,13 @@ fn monotone(
     expected: Option<TransitionDirection>,
     probe: &mut impl FnMut(u64) -> Result<PredicateOutcome, BisectionRefusal>,
 ) -> Result<Option<DecisionSequence>, BisectionRefusal> {
+    let uniform_target = match expected {
+        Some(TransitionDirection::SatisfiedToUnsatisfied) => PredicateOutcome::Unsatisfied,
+        Some(TransitionDirection::UnsatisfiedToSatisfied) | None => PredicateOutcome::Satisfied,
+    };
     let first = probe(0)?;
     if positions.len() == 1 {
-        return Ok(first.is_satisfied().then(|| positions.at(0)));
+        return Ok((first == uniform_target).then(|| positions.at(0)));
     }
     let last = probe(positions.len() - 1)?;
     let direction = expected.unwrap_or(if first.is_unsatisfied() {
@@ -233,7 +237,7 @@ fn monotone(
         });
     }
     if first == last {
-        return Ok(first.is_satisfied().then(|| positions.at(0)));
+        return Ok((first == uniform_target).then(|| positions.at(0)));
     }
     let (mut low, mut high) = (0, positions.len() - 1);
     while high - low > 1 {

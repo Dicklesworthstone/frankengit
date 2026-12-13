@@ -299,7 +299,8 @@ pub struct ProbeRecord {
 pub enum BisectionTermination {
     /// Search successfully converged to the exact first transition decision sequence.
     Converged {
-        /// The earliest sequence where the predicate became satisfied.
+        /// The earliest sequence where the predicate reached its target transition
+        /// outcome (or became satisfied for exhaustive search).
         transition_sequence: DecisionSequence,
     },
     /// No transition occurred across the entire interval (uniform outcome).
@@ -630,6 +631,30 @@ impl BisectionContext<'_> {
             return Err(BisectionRefusal::CorruptSnapshot {
                 sequence: sequence.get(),
                 reason: "history belongs to another repository".into(),
+            });
+        }
+        if self
+            .available_capsules
+            .iter()
+            .any(|capsule| capsule.capsule.repository_id != self.head_body.repository_id)
+        {
+            return Err(BisectionRefusal::CorruptSnapshot {
+                sequence: sequence.get(),
+                reason: "capsule belongs to another repository".into(),
+            });
+        }
+        if self.historical_batches.iter().any(|batch| {
+            batch.batch.decisions.first().map(|d| d.decision_sequence)
+                != Some(batch.batch.first_decision_sequence)
+                || batch
+                    .batch
+                    .decisions
+                    .windows(2)
+                    .any(|pair| pair[0].decision_sequence >= pair[1].decision_sequence)
+        }) {
+            return Err(BisectionRefusal::CorruptSnapshot {
+                sequence: sequence.get(),
+                reason: "batch decision sequence header or ordering is corrupt".into(),
             });
         }
         if self.historical_batches.iter().any(|batch| {
