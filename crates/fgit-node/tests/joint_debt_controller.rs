@@ -71,11 +71,14 @@ impl Drop for Scratch {
 }
 
 fn feasible_joint_profile() -> JointBudgetProfile {
+    // Tight 4-slot pool (1 protected slot per class, zero unallocated burst slots)
+    // so concurrent foreground + repair + checkpoint + outbox workers genuinely
+    // contend and queue while every class keeps its declared floor without starvation.
     let total = ResourceVector::from_grades(&[
-        (Grade::Bytes, 64 * 1024 * 1024),
-        (Grade::Objects, 4_096),
-        (Grade::CpuMicros, 400_000_000),
-        (Grade::FailureDomainSlots, 5),
+        (Grade::Bytes, 48 * 1024 * 1024),
+        (Grade::Objects, 2_048),
+        (Grade::CpuMicros, 320_000_000),
+        (Grade::FailureDomainSlots, 4),
     ]);
     let floor = ResourceVector::from_grades(&[
         (Grade::Bytes, 12 * 1024 * 1024),
@@ -83,17 +86,11 @@ fn feasible_joint_profile() -> JointBudgetProfile {
         (Grade::CpuMicros, 80_000_000),
         (Grade::FailureDomainSlots, 1),
     ]);
-    let ceiling = ResourceVector::from_grades(&[
-        (Grade::Bytes, 24 * 1024 * 1024),
-        (Grade::Objects, 1_024),
-        (Grade::CpuMicros, 150_000_000),
-        (Grade::FailureDomainSlots, 2),
-    ]);
     let policy = ClassBudgetPolicy {
         service_floor: floor,
-        max_request: ceiling,
-        max_wait_ticks: 4,
-        max_queued: 8,
+        max_request: floor,
+        max_wait_ticks: 40,
+        max_queued: 16,
     };
     JointBudgetProfile::new(total, policy, policy, policy, policy)
         .expect("feasible joint profile must validate")
@@ -708,22 +705,45 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             .shutdown()
             .expect("outbox control shutdown quiescent");
 
-        // --- Joint concurrent mixed load across ALL 4 controllers on ONE real OneNode ---
+        // --- Joint concurrent mixed load across ALL 4 controllers (5 concurrent workers
+        // competing for 4 conserved slots so queueing genuinely occurs!) ---
         let (joint_node, joint_cfg) = open_fresh_node(&scratch.0, "joint-mixed", format, profile);
         let seed = seed_full_repository(&joint_node, &scratch.0, "joint-mixed", format);
         let dest_root = scratch.0.join("dest-joint");
+        let start_barrier = std::sync::Barrier::new(5);
 
         let ((fg_latencies, fg_retries), repair_res, ckpt_res, outbox_res) =
             std::thread::scope(|scope| {
                 let node_ref = &joint_node;
+                let barrier_ref = &start_barrier;
                 let merge_commit = seed.merge_commit;
                 let outbox_key = seed.outbox_key;
+                let half = fg_ops / 2;
 
-                // Thread 1: Foreground ref commits
-                let fg_handle = scope.spawn(move || {
-                    let mut lats = Vec::with_capacity(fg_ops);
+                // Thread 1a & 1b: Two concurrent foreground writers competing for
+                // the single Foreground slot alongside all 3 background classes!
+                let fg_handle_a = scope.spawn(move || {
+                    barrier_ref.wait();
+                    let mut lats = Vec::with_capacity(half);
                     let mut retries = 0_u32;
-                    for i in 0..fg_ops {
+                    for i in 0..half {
+                        let t0 = Instant::now();
+                        let r = admit_fg_branch(
+                            node_ref,
+                            &format!("refs/heads/joint-fg-{i}"),
+                            merge_commit,
+                            &format!("joint-fg-key-{i}"),
+                        );
+                        retries = retries.saturating_add(r);
+                        lats.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    }
+                    (lats, retries)
+                });
+                let fg_handle_b = scope.spawn(move || {
+                    barrier_ref.wait();
+                    let mut lats = Vec::with_capacity(fg_ops - half);
+                    let mut retries = 0_u32;
+                    for i in half..fg_ops {
                         let t0 = Instant::now();
                         let r = admit_fg_branch(
                             node_ref,
@@ -740,6 +760,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                 // Thread 2: RaptorQ repair (retrying ONLY on StaleAuthorityBasis or
                 // concurrent publication-custody WouldBlock — NEVER on JointBudgetRefusal!)
                 let rep_handle = scope.spawn(move || {
+                    barrier_ref.wait();
                     let mut retries = 0_u32;
                     let mut latencies = Vec::new();
                     for _ in 0..64 {
@@ -780,6 +801,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                 // Thread 3: Outcome checkpoint (retrying ONLY on authority head move /
                 // publication-custody contention — NEVER on JointBudgetRefusal!)
                 let ckpt_handle = scope.spawn(move || {
+                    barrier_ref.wait();
                     let mut retries = 0_u32;
                     let mut latencies = Vec::new();
                     for _ in 0..64 {
@@ -817,6 +839,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
 
                 // Thread 4: Durable forge outbox delivery
                 let out_handle = scope.spawn(move || {
+                    barrier_ref.wait();
                     let mut dest = DiskDestination::new(dest_root);
                     let t0 = Instant::now();
                     let state = node_ref
@@ -834,8 +857,11 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                     (state, dest.probes, dest.sends, elapsed)
                 });
 
+                let (mut lats_a, ret_a) = fg_handle_a.join().expect("fg thread a");
+                let (lats_b, ret_b) = fg_handle_b.join().expect("fg thread b");
+                lats_a.extend(lats_b);
                 (
-                    fg_handle.join().expect("fg thread"),
+                    (lats_a, ret_a.saturating_add(ret_b)),
                     rep_handle.join().expect("repair thread"),
                     ckpt_handle.join().expect("checkpoint thread"),
                     out_handle.join().expect("outbox thread"),
@@ -914,6 +940,28 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             );
         }
 
+        let control_fg_p99_us = p99_micros(&ctrl_fg_latencies);
+        let joint_fg_p99_us = p99_micros(&fg_latencies);
+        let peak_wait_ticks = jb.max_observed_wait_ticks();
+        let feasible_outbox_false_acks = u64::from(
+            outbox_state.state() != ObligationState::Acknowledged
+                || outbox_probes != 1
+                || outbox_sends != 1,
+        );
+        assert_eq!(feasible_outbox_false_acks, 0);
+        assert!(
+            peak_wait_ticks >= 1,
+            "{domain}: feasible joint load must exercise real slot queueing (peak_wait_ticks={peak_wait_ticks})"
+        );
+        assert!(
+            peak_wait_ticks <= profile.policy(ServiceClass::Foreground).max_wait_ticks * 2,
+            "{domain}: feasible peak wait ({peak_wait_ticks} ticks) must stay within starvation bound"
+        );
+        assert!(
+            joint_fg_p99_us <= control_fg_p99_us.saturating_mul(25).max(1_500_000),
+            "{domain}: foreground p99 under joint load ({joint_fg_p99_us} us) exceeded bounded envelope vs control ({control_fg_p99_us} us)"
+        );
+
         append_receipt_line(&format!(
             concat!(
                 "{{\"schema\":\"frankengit.joint-debt-receipt.v1\",\"phase\":\"feasible_vs_control\",",
@@ -923,11 +971,11 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                 "\"control_ckpt_us\":{},\"joint_ckpt_p99_us\":{},\"ckpt_cas_retries\":{},",
                 "\"control_outbox_us\":{},\"joint_outbox_us\":{},",
                 "\"fg_completed\":{},\"repair_completed\":{},\"ckpt_completed\":{},\"outbox_completed\":{},",
-                "\"oldest_wait_ticks\":{},\"refused_total\":{},\"pool_conserved\":{},\"unsettled_drops\":{},\"outbox_false_acks\":0}}"
+                "\"oldest_wait_ticks\":{},\"peak_wait_ticks\":{},\"refused_total\":{},\"pool_conserved\":{},\"unsettled_drops\":{},\"outbox_false_acks\":{}}}"
             ),
             domain,
-            p99_micros(&ctrl_fg_latencies),
-            p99_micros(&fg_latencies),
+            control_fg_p99_us,
+            joint_fg_p99_us,
             fg_retries,
             ctrl_rep_us,
             p99_micros(&repair_lats),
@@ -942,12 +990,14 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             jb.class(ServiceClass::Checkpoint).total_completed,
             jb.class(ServiceClass::Outbox).total_completed,
             jb.max_oldest_waiter_age_ticks(),
+            peak_wait_ticks,
             ServiceClass::ALL
                 .into_iter()
                 .map(|c| jb.class(c).total_refused)
                 .sum::<u64>(),
             jb.pool_conserved,
             jb.total_unsettled_drops(),
+            feasible_outbox_false_acks,
         ));
 
         // Verify clean shutdown and cold-restart persistence of all 4 controllers' work.
@@ -1110,11 +1160,10 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
             .runtime()
             .block_on(node.materialize_admission_in(&node.request_context()))
             .expect("materialize retained outbox");
-        assert_eq!(
-            retained_mat.snapshot().outbox.len(),
-            1,
-            "canonical outbox responsibility must remain retained after overload refusal"
-        );
+        let overload_outbox_false_acks = u64::try_from(dest.probes + dest.sends)
+            .unwrap_or(u64::MAX)
+            + u64::from(retained_mat.snapshot().outbox.len() != 1);
+        assert_eq!(overload_outbox_false_acks, 0);
 
         // Also cross foreground capacity -> bounded typed refusal without corrupting refs!
         let hold_fg = node
@@ -1199,7 +1248,9 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
             "cancelled queued outbox must return typed Cancelled refusal, got: {:?}",
             cancel_err.0
         );
-        assert_eq!((cancel_err.1, cancel_err.2), (0, 0));
+        let cancel_outbox_false_acks =
+            u64::try_from(cancel_err.1 + cancel_err.2).unwrap_or(u64::MAX);
+        assert_eq!(cancel_outbox_false_acks, 0);
         assert_eq!(node.joint_budget_diagnostics().total_queued_waiters, 0);
         assert_eq!(node.joint_budget_diagnostics().total_outstanding_permits, 3);
 
@@ -1274,12 +1325,21 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
             "interrupt must have recorded outbox waiter cancellation"
         );
 
+        let measured_outbox_false_acks = overload_outbox_false_acks
+            .saturating_add(cancel_outbox_false_acks)
+            .saturating_add(u64::from(
+                recovered_outbox.state() != ObligationState::Acknowledged
+                    || dest.probes != 1
+                    || dest.sends != 1,
+            ));
+        assert_eq!(measured_outbox_false_acks, 0);
+
         append_receipt_line(&format!(
             concat!(
                 "{{\"schema\":\"frankengit.joint-debt-receipt.v1\",\"phase\":\"overload_recover_interrupt_restart\",",
                 "\"hash_domain\":\"{}\",\"fg_completed\":{},\"repair_completed\":{},\"ckpt_completed\":{},\"outbox_completed\":{},",
                 "\"refused_total\":{},\"outbox_cancelled\":{},\"outbox_sends_after_recovery\":{},",
-                "\"pool_conserved\":{},\"unsettled_drops\":{},\"outbox_false_acks\":0}}"
+                "\"pool_conserved\":{},\"unsettled_drops\":{},\"outbox_false_acks\":{}}}"
             ),
             domain,
             jb.class(ServiceClass::Foreground).total_completed,
@@ -1291,6 +1351,7 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
             dest.sends,
             jb.pool_conserved,
             jb.total_unsettled_drops(),
+            measured_outbox_false_acks,
         ));
 
         // --- Phase D: Cold restart ---
@@ -1336,5 +1397,119 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
         reopened
             .shutdown()
             .expect("post-restart node shutdown quiescent");
+    }
+}
+
+#[test]
+fn cross_process_shared_ledger_enforces_conservation_across_nodes_and_reclaims_dead_pid() {
+    let profile = tight_overload_profile();
+    let scratch = Scratch::new("cross-node-ledger");
+    let (node_a, cfg) =
+        open_fresh_node(&scratch.0, "shared-repo", GitHashAlgorithm::Sha256, profile);
+    node_a
+        .persist_joint_budget_profile()
+        .expect("persist shared tight profile");
+
+    // Second independent OneNode handle opened with default profile adopts the
+    // shared tight 4-slot pool persisted under <storage_root>/maintenance/joint-budget.v1!
+    let default_cfg = NodeConfig::new(scratch.0.join("shared-repo"), TENANT, REPO)
+        .with_object_format(GitHashAlgorithm::Sha256)
+        .with_worker_threads(2);
+    let node_b = OneNode::open_existing(default_cfg.clone()).expect("open peer node B");
+    assert_eq!(
+        node_b
+            .joint_budget_profile()
+            .total_capacity()
+            .get(Grade::FailureDomainSlots),
+        4,
+        "peer handle opening with default profile must inherit persisted shared 4-slot pool"
+    );
+
+    let one_slot = ResourceVector::from_grades(&[
+        (Grade::Bytes, 12 * 1024 * 1024),
+        (Grade::Objects, 512),
+        (Grade::CpuMicros, 80_000_000),
+        (Grade::FailureDomainSlots, 1),
+    ]);
+    let hold_a = node_a
+        .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+        .expect("node A acquires Repair floor");
+
+    // Live observer (simulating `fg doctor --joint-budget`) sees node A's active permit!
+    let doc_live = node_b
+        .runtime()
+        .block_on(node_b.doctor(None))
+        .expect("live doctor");
+    assert!(doc_live.joint_budget().pool_conserved);
+    assert_eq!(doc_live.joint_budget().total_outstanding_permits, 1);
+    assert_eq!(
+        doc_live
+            .joint_budget()
+            .class(ServiceClass::Repair)
+            .active_permits,
+        1
+    );
+
+    // Peer node B competing for the same Repair slot MUST be refused while node A holds it!
+    let refused = node_b
+        .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+        .expect_err("peer node B must contend on shared Repair slot");
+    assert!(matches!(
+        refused,
+        JointBudgetRefusal::CapacityExhausted {
+            class: ServiceClass::Repair,
+            ..
+        } | JointBudgetRefusal::FloorProtected {
+            class: ServiceClass::Repair,
+            ..
+        }
+    ));
+
+    // Meanwhile Foreground floor on peer node B stays protected and admissible!
+    let fg_b = node_b
+        .try_acquire_joint_permit(ServiceClass::Foreground, one_slot)
+        .expect("foreground floor remains protected while repair slot is saturated");
+    fg_b.complete(one_slot);
+
+    hold_a.complete(one_slot);
+    let rep_b = node_b
+        .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+        .expect("peer node B acquires Repair slot once node A releases");
+    rep_b.complete(one_slot);
+
+    node_b.shutdown().expect("shutdown node B");
+    node_a.shutdown().expect("shutdown node A");
+
+    // Simulate a SIGKILL'd process leaving a stale lease line in joint-budget.v1
+    // (nonexistent PID 999_999_999 on Linux) and verify immediate reclamation!
+    #[cfg(target_os = "linux")]
+    {
+        let ledger_path = scratch
+            .0
+            .join("shared-repo")
+            .join("maintenance")
+            .join("joint-budget.v1");
+        let mut raw = fs::read_to_string(&ledger_path).expect("read shared ledger");
+        raw.push_str(
+            "lease 9999 999999999 12345 checkpoint 1 1 9999999999999 12582912,512,80000000,0,0,0,0,0,0,1\n",
+        );
+        fs::write(&ledger_path, raw).expect("inject dead-PID lease");
+
+        let node_c = reopen_node(&cfg);
+        let doc_reclaimed = node_c
+            .runtime()
+            .block_on(node_c.doctor(None))
+            .expect("doctor reclaims dead PID lease");
+        let jb = doc_reclaimed.joint_budget();
+        assert!(jb.pool_conserved);
+        assert_eq!(
+            jb.total_outstanding_permits, 0,
+            "dead PID lease must be reclaimed immediately"
+        );
+        assert_eq!(jb.class(ServiceClass::Checkpoint).unsettled_drops, 1);
+        assert!(jb.class(ServiceClass::Repair).total_completed >= 2);
+        assert!(jb.class(ServiceClass::Repair).total_refused >= 1);
+        assert!(jb.class(ServiceClass::Foreground).total_completed >= 1);
+        node_c.shutdown().expect("shutdown node C");
     }
 }

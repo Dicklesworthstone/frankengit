@@ -44,7 +44,7 @@ fn to_arr(v: ResourceVector) -> [u64; GRADE_COUNT] {
 }
 
 impl ScalarOracle {
-    fn new(profile: JointBudgetProfile) -> Self {
+    fn new(profile: &JointBudgetProfile) -> Self {
         Self {
             cap: to_arr(profile.total_capacity()),
             floors: std::array::from_fn(|c| {
@@ -431,7 +431,7 @@ fn deterministic_multi_class_simulation_matches_conservative_scalar_oracle_exact
     let controller =
         JointBudgetController::new(RegionId::new(42), LeakDisposition::FailFast, profile);
     controller.set_trace_limit(4096).expect("enable trace");
-    let mut oracle = ScalarOracle::new(profile);
+    let mut oracle = ScalarOracle::new(&profile);
     let mut active_permits: BTreeMap<WaiterTicket, JointBudgetPermit> = BTreeMap::new();
     let mut queued_tickets: Vec<WaiterTicket> = Vec::new();
 

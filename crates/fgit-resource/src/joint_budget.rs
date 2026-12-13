@@ -104,6 +104,18 @@ impl ServiceClass {
             Self::Outbox => "outbox",
         }
     }
+
+    /// Parses a canonical lowercase class name.
+    #[must_use]
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name {
+            "foreground" => Some(Self::Foreground),
+            "repair" => Some(Self::Repair),
+            "checkpoint" => Some(Self::Checkpoint),
+            "outbox" => Some(Self::Outbox),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ServiceClass {
@@ -653,6 +665,16 @@ impl JointBudgetSnapshot {
             .unwrap_or(0)
     }
 
+    /// Returns the peak observed admission wait across all four classes.
+    #[must_use]
+    pub fn max_observed_wait_ticks(&self) -> u64 {
+        self.classes
+            .iter()
+            .map(|c| c.max_observed_wait_ticks)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Returns total unsettled drops observed across all four service classes.
     #[must_use]
     pub fn total_unsettled_drops(&self) -> u64 {
@@ -716,14 +738,14 @@ impl SchedulerState {
         }
     }
 
-    fn note_tick(&mut self, now_tick: u64) -> u64 {
+    const fn note_tick(&mut self, now_tick: u64) -> u64 {
         if now_tick > self.last_tick {
             self.last_tick = now_tick;
         }
         self.last_tick
     }
 
-    fn next_ticket(&mut self) -> WaiterTicket {
+    const fn next_ticket(&mut self) -> WaiterTicket {
         let id = self.next_ticket;
         self.next_ticket = self.next_ticket.saturating_add(1);
         WaiterTicket(id)
@@ -850,7 +872,7 @@ impl SchedulerState {
         counter.active_permits = counter.active_permits.saturating_sub(1);
     }
 
-    fn rotation_rank(&self, class: ServiceClass) -> usize {
+    const fn rotation_rank(&self, class: ServiceClass) -> usize {
         match class.background_slot() {
             None => 0,
             Some(slot) => (slot + BACKGROUND_CLASS_COUNT - self.bg_cursor) % BACKGROUND_CLASS_COUNT,
@@ -1641,9 +1663,11 @@ impl fmt::Debug for JointBudgetPermit {
             .field("ticket", &self.ticket)
             .field("class", &self.class)
             .field("requested", &self.requested)
+            .field("enqueued_tick", &self.enqueued_tick)
+            .field("admitted_tick", &self.admitted_tick)
             .field("reason", &self.reason)
             .field("settled", &self.grant.is_none())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

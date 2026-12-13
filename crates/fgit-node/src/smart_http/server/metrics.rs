@@ -502,8 +502,21 @@ impl MetricsRegistry {
     }
 
     /// Renders all listener metrics in Prometheus text exposition format (`0.0.4`).
+    #[cfg(test)]
     #[must_use]
     pub(super) fn render_prometheus(&self, pack_hits: u64, pack_misses: u64) -> String {
+        self.render_prometheus_with_joint_budget(pack_hits, pack_misses, None)
+    }
+
+    /// Renders all listener metrics plus live cross-process joint budget
+    /// diagnostics (`frankengit-6cyf`, Plan A4/O2) in Prometheus text format (`0.0.4`).
+    #[must_use]
+    pub(super) fn render_prometheus_with_joint_budget(
+        &self,
+        pack_hits: u64,
+        pack_misses: u64,
+        joint_budget: Option<&AggregateJointBudgetMetrics>,
+    ) -> String {
         let mut enc = PrometheusEncoder::new();
 
         enc.help(
@@ -757,6 +770,128 @@ impl MetricsRegistry {
             &[],
             self.sampled.sample_errors_total.load(Ordering::Relaxed),
         );
+
+        if let Some(jb) = joint_budget {
+            enc.help(
+                "frankengit_joint_budget_pool_conserved",
+                "Whether cross-process joint budget conservation holds across served storage roots (1 = conserved, 0 = violated/unavailable).",
+            );
+            enc.metric_type("frankengit_joint_budget_pool_conserved", "gauge");
+            enc.sample_u64(
+                "frankengit_joint_budget_pool_conserved",
+                &[],
+                u64::from(jb.all_conserved),
+            );
+
+            enc.help(
+                "frankengit_joint_budget_slots_total",
+                "Total conserved failure-domain slots across served joint budget pools.",
+            );
+            enc.metric_type("frankengit_joint_budget_slots_total", "gauge");
+            enc.sample_u64("frankengit_joint_budget_slots_total", &[], jb.slots_total);
+
+            enc.help(
+                "frankengit_joint_budget_slots_available",
+                "Currently available failure-domain slots across served joint budget pools.",
+            );
+            enc.metric_type("frankengit_joint_budget_slots_available", "gauge");
+            enc.sample_u64(
+                "frankengit_joint_budget_slots_available",
+                &[],
+                jb.slots_available,
+            );
+
+            enc.help(
+                "frankengit_joint_budget_outstanding_permits",
+                "Currently active joint budget permits by service class across processes.",
+            );
+            enc.metric_type("frankengit_joint_budget_outstanding_permits", "gauge");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_outstanding_permits",
+                    &[("class", class.as_str())],
+                    jb.outstanding_permits[class.index()],
+                );
+            }
+
+            enc.help(
+                "frankengit_joint_budget_queued_waiters",
+                "Currently queued joint budget waiters by service class across processes.",
+            );
+            enc.metric_type("frankengit_joint_budget_queued_waiters", "gauge");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_queued_waiters",
+                    &[("class", class.as_str())],
+                    jb.queued_waiters[class.index()],
+                );
+            }
+
+            enc.help(
+                "frankengit_joint_budget_oldest_waiter_age_ticks",
+                "Oldest currently queued waiter age in 5 ms logical ticks by service class.",
+            );
+            enc.metric_type("frankengit_joint_budget_oldest_waiter_age_ticks", "gauge");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_oldest_waiter_age_ticks",
+                    &[("class", class.as_str())],
+                    jb.oldest_waiter_age_ticks[class.index()],
+                );
+            }
+
+            enc.help(
+                "frankengit_joint_budget_max_observed_wait_ticks",
+                "Peak observed admission wait in 5 ms logical ticks by service class.",
+            );
+            enc.metric_type("frankengit_joint_budget_max_observed_wait_ticks", "gauge");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_max_observed_wait_ticks",
+                    &[("class", class.as_str())],
+                    jb.max_observed_wait_ticks[class.index()],
+                );
+            }
+
+            enc.help(
+                "frankengit_joint_budget_completed_total",
+                "Completed cross-process joint budget permits by service class.",
+            );
+            enc.metric_type("frankengit_joint_budget_completed_total", "counter");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_completed_total",
+                    &[("class", class.as_str())],
+                    jb.completed_total[class.index()],
+                );
+            }
+
+            enc.help(
+                "frankengit_joint_budget_refused_total",
+                "Typed joint budget refusals by service class across processes.",
+            );
+            enc.metric_type("frankengit_joint_budget_refused_total", "counter");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_refused_total",
+                    &[("class", class.as_str())],
+                    jb.refused_total[class.index()],
+                );
+            }
+
+            enc.help(
+                "frankengit_joint_budget_escalations_total",
+                "Starvation-escalated joint budget admissions by service class.",
+            );
+            enc.metric_type("frankengit_joint_budget_escalations_total", "counter");
+            for class in fgit_resource::ServiceClass::ALL {
+                enc.sample_u64(
+                    "frankengit_joint_budget_escalations_total",
+                    &[("class", class.as_str())],
+                    jb.escalations_total[class.index()],
+                );
+            }
+        }
 
         let _ = WRITER_WAIT_BUCKET_MICROS;
         enc.finish()
@@ -1217,7 +1352,12 @@ pub(super) fn serve_metrics_request(
             }
         }
         let (pack_hits, pack_misses) = aggregate_pack_cache_stats(ctx.ingress, ctx.routes);
-        Ok(ctx.metrics.render_prometheus(pack_hits, pack_misses))
+        let joint_budget = aggregate_joint_budget_metrics(ctx.ingress, ctx.routes);
+        Ok(ctx.metrics.render_prometheus_with_joint_budget(
+            pack_hits,
+            pack_misses,
+            Some(&joint_budget),
+        ))
     })();
 
     match result {
@@ -1272,6 +1412,91 @@ fn aggregate_pack_cache_stats(ingress: &Profile, routes: Option<&Profiles>) -> (
         }
     }
     (hits, misses)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AggregateJointBudgetMetrics {
+    all_conserved: bool,
+    slots_total: u64,
+    slots_available: u64,
+    outstanding_permits: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+    queued_waiters: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+    oldest_waiter_age_ticks: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+    max_observed_wait_ticks: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+    completed_total: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+    refused_total: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+    escalations_total: [u64; fgit_resource::SERVICE_CLASS_COUNT],
+}
+
+fn aggregate_joint_budget_metrics(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+) -> AggregateJointBudgetMetrics {
+    let mut unique_roots: BTreeSet<&Path> = BTreeSet::new();
+    match routes {
+        Some(Profiles::Routed { routes, .. }) => {
+            for profile in routes.values() {
+                unique_roots.insert(profile.config.storage_root.as_path());
+            }
+        }
+        Some(Profiles::Single(profile)) => {
+            unique_roots.insert(profile.config.storage_root.as_path());
+        }
+        None => {
+            unique_roots.insert(ingress.config.storage_root.as_path());
+        }
+    }
+    let mut agg = AggregateJointBudgetMetrics {
+        all_conserved: true,
+        slots_total: 0,
+        slots_available: 0,
+        outstanding_permits: [0; fgit_resource::SERVICE_CLASS_COUNT],
+        queued_waiters: [0; fgit_resource::SERVICE_CLASS_COUNT],
+        oldest_waiter_age_ticks: [0; fgit_resource::SERVICE_CLASS_COUNT],
+        max_observed_wait_ticks: [0; fgit_resource::SERVICE_CLASS_COUNT],
+        completed_total: [0; fgit_resource::SERVICE_CLASS_COUNT],
+        refused_total: [0; fgit_resource::SERVICE_CLASS_COUNT],
+        escalations_total: [0; fgit_resource::SERVICE_CLASS_COUNT],
+    };
+    let default_slots = fgit_resource::JointBudgetProfile::default_node_profile()
+        .total_capacity()
+        .get(fgit_resource::Grade::FailureDomainSlots);
+    for root in unique_roots {
+        if let Some(snap) = crate::joint_budget::read_shared_joint_budget_snapshot(root) {
+            agg.all_conserved &= snap.pool_conserved;
+            agg.slots_total = agg.slots_total.saturating_add(
+                snap.total_capacity
+                    .get(fgit_resource::Grade::FailureDomainSlots),
+            );
+            agg.slots_available = agg.slots_available.saturating_add(
+                snap.available_capacity
+                    .get(fgit_resource::Grade::FailureDomainSlots),
+            );
+            for class in fgit_resource::ServiceClass::ALL {
+                let idx = class.index();
+                let c = snap.class(class);
+                agg.outstanding_permits[idx] = agg.outstanding_permits[idx].saturating_add(
+                    u64::from(c.active_permits)
+                        .saturating_add(u64::from(c.ready_unclaimed_permits)),
+                );
+                agg.queued_waiters[idx] =
+                    agg.queued_waiters[idx].saturating_add(u64::from(c.queued_waiters));
+                agg.oldest_waiter_age_ticks[idx] =
+                    agg.oldest_waiter_age_ticks[idx].max(c.oldest_waiter_age_ticks);
+                agg.max_observed_wait_ticks[idx] =
+                    agg.max_observed_wait_ticks[idx].max(c.max_observed_wait_ticks);
+                agg.completed_total[idx] =
+                    agg.completed_total[idx].saturating_add(c.total_completed);
+                agg.refused_total[idx] = agg.refused_total[idx].saturating_add(c.total_refused);
+                agg.escalations_total[idx] =
+                    agg.escalations_total[idx].saturating_add(c.total_escalations);
+            }
+        } else {
+            agg.slots_total = agg.slots_total.saturating_add(default_slots);
+            agg.slots_available = agg.slots_available.saturating_add(default_slots);
+        }
+    }
+    agg
 }
 
 fn error_code(status: Status) -> &'static str {

@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # frankengit-6cyf (Plan A4, O2, O5; Goal 48):
 # Joint foreground / repair / checkpoint / outbox finite-budget fairness,
+# cross-process shared ledger arbitration, live /metrics & doctor observability,
 # overload refusal, cancellation drain, recovery, and cold-restart E2E suite.
 #
 # Executes offloaded `cargo test --locked` (never sets RCH_CARGO_WRAPPER_BYPASS=1)
 # across fgit-resource (conservative scalar oracle), fgit-node (real SHA-1 &
-# SHA-256 OneNode repositories), and fgit-cli (doctor --joint-budget), plus an
-# optional live `FG_BIN` invocation when supplied.
+# SHA-256 OneNode repositories + cross-node/dead-PID ledger tests), and
+# fgit-cli (`joint_debt_cli`: real multi-process `fg serve-http` + `fg repair`
+# + `fg checkpoint` + `fg webhook dispatch` + `fg doctor --joint-budget` +
+# `GET /metrics` using `$FG_BIN` when supplied or compiled `fg`).
 
 set -euo pipefail
 
@@ -17,9 +20,11 @@ REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd -P)"
 
 readonly ORACLE_TEST='joint_budget_oracle'
 readonly NODE_TEST='joint_debt_controller'
+readonly CLI_E2E_TEST='joint_debt_cli'
 readonly EXPECTED_ORACLE_TESTS=6
-readonly EXPECTED_NODE_TESTS=2
+readonly EXPECTED_NODE_TESTS=3
 readonly RECEIPT_PREFIX='JOINT_DEBT_RECEIPT_NDJSON: '
+readonly CLI_RECEIPT_PREFIX='JOINT_DEBT_CLI_RECEIPT_NDJSON: '
 
 capture_combined() {
   local out_file="${1:-}"
@@ -36,13 +41,17 @@ main() {
   local oracle_exit=0
   local node_exit=0
   local cli_exit=0
-  local doctor_exit=0
+  local cli_e2e_exit=0
   local oracle_output=''
   local node_output=''
   local cli_test_output=''
+  local cli_e2e_output=''
   local receipt_path=''
+  local cli_receipt_path=''
   local receipt_body=''
+  local cli_receipt_body=''
   local receipt_lines=0
+  local cli_receipt_lines=0
 
   fge_phase setup
   fge_assert_file 'FG-6CYF-E2E-001' \
@@ -53,7 +62,10 @@ main() {
     'real-repository multi-controller joint debt tests are checked in'
   fge_assert_file 'FG-6CYF-E2E-003' \
     "${REPOSITORY_ROOT}/crates/fgit-node/src/joint_budget.rs" \
-    'OneNode joint budget coordination module is checked in'
+    'cross-process shared joint budget coordination module is checked in'
+  fge_assert_file 'FG-6CYF-E2E-004' \
+    "${REPOSITORY_ROOT}/crates/fgit-cli/tests/${CLI_E2E_TEST}.rs" \
+    'real-binary cross-process joint debt CLI E2E test is checked in'
 
   if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     CARGO_TARGET_DIR="$(fge_tempdir joint-debt-target)"
@@ -61,7 +73,9 @@ main() {
   fi
 
   receipt_path="${FGE_ARTIFACT_DIR}/joint-debt-receipt.ndjson"
+  cli_receipt_path="${FGE_ARTIFACT_DIR}/joint-debt-cli-receipt.ndjson"
   : > "${receipt_path}"
+  : > "${cli_receipt_path}"
 
   fge_phase action
   fge_capture 'joint-budget-oracle' \
@@ -99,6 +113,20 @@ main() {
   fi
   cli_test_output="$(capture_combined "${FGE_LAST_STDOUT_FILE:-}" "${FGE_LAST_STDERR_FILE:-}")"
 
+  fge_capture 'fgit-cli-joint-debt-e2e' \
+    cargo test --locked -p fgit-cli --test "${CLI_E2E_TEST}" -- --nocapture \
+    || cli_e2e_exit=$?
+  if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
+    fge_artifact "${FGE_LAST_STDOUT_FILE}" fgit-cli-joint-debt-e2e-stdout
+  fi
+  if [[ -n "${FGE_LAST_STDERR_FILE:-}" && -f "${FGE_LAST_STDERR_FILE}" ]]; then
+    fge_artifact "${FGE_LAST_STDERR_FILE}" fgit-cli-joint-debt-e2e-stderr
+  fi
+  cli_e2e_output="$(capture_combined "${FGE_LAST_STDOUT_FILE:-}" "${FGE_LAST_STDERR_FILE:-}")"
+  printf '%s\n' "${cli_e2e_output}" \
+    | sed -n "s/.*${CLI_RECEIPT_PREFIX}//p" \
+    | tr -d '\r' > "${cli_receipt_path}"
+
   fge_phase assert
   fge_assert_exit 'FG-6CYF-E2E-010' 0 "${oracle_exit}" \
     'deterministic joint budget scheduler matches conservative scalar oracle across ties, saturation, cancellation, and exhaustion'
@@ -108,9 +136,9 @@ main() {
     'no scalar-oracle case was skipped'
 
   fge_assert_exit 'FG-6CYF-E2E-020' 0 "${node_exit}" \
-    'real SHA-1 and SHA-256 OneNode repositories satisfy feasible fairness, overload protection, cancel drain, recovery, and cold restart'
+    'real SHA-1 and SHA-256 OneNode repositories satisfy feasible queueing fairness, overload protection, cancel drain, recovery, cold restart, and cross-node dead-PID reclamation'
   fge_assert_contains 'FG-6CYF-E2E-021' "${node_output}" "${EXPECTED_NODE_TESTS} passed" \
-    'both multi-controller real-repository tests passed'
+    'all three multi-controller and cross-node real-repository tests passed'
   fge_assert_contains 'FG-6CYF-E2E-022' "${node_output}" '0 ignored' \
     'no real-repository multi-controller test was skipped'
 
@@ -118,6 +146,11 @@ main() {
     'fg doctor --joint-budget surfaces conserved diagnostics and refuses duplicate flags'
   fge_assert_contains 'FG-6CYF-E2E-026' "${cli_test_output}" '1 passed' \
     'CLI doctor joint-budget unit test executed and passed'
+
+  fge_assert_exit 'FG-6CYF-E2E-027' 0 "${cli_e2e_exit}" \
+    'real multi-process fg serve-http + repair + checkpoint + webhook + doctor + /metrics E2E passed across SHA-1 and SHA-256'
+  fge_assert_contains 'FG-6CYF-E2E-028' "${cli_e2e_output}" '1 passed' \
+    'real-binary cross-process joint_debt_cli test executed and passed'
 
   fge_assert_file 'FG-6CYF-E2E-030' "${receipt_path}" \
     'joint-debt structured NDJSON receipt was emitted'
@@ -142,36 +175,33 @@ main() {
     fge_assert_contains 'FG-6CYF-E2E-037' "${receipt_body}" '"unsettled_drops":0' \
       'zero stranded permits or unsettled drops occurred'
     fge_assert_contains 'FG-6CYF-E2E-038' "${receipt_body}" '"outbox_false_acks":0' \
-      'zero false outbox acknowledgements occurred under overload or cancellation'
+      'zero measured false outbox acknowledgements occurred under overload or cancellation'
     fge_assert_not_contains 'FG-6CYF-E2E-039' "${receipt_body}" '/tmp/' \
       'receipt redacts private temporary filesystem paths'
     fge_assert_not_contains 'FG-6CYF-E2E-040' "${receipt_body}" '/data/' \
       'receipt redacts private host storage paths'
   fi
 
-  if [[ -n "${FG_BIN:-}" && -x "${FG_BIN}" ]]; then
-    local cli_work=''
-    local cli_out=''
-    cli_work="$(fge_tempdir joint-debt-cli)"
-    fge_capture 'fg-init-sha256' \
-      "${FG_BIN}" init "${cli_work}/node" \
-      '72727272727272727272727272727272' \
-      '73737373737373737373737373737373' sha256 || doctor_exit=$?
-    fge_assert_exit 'FG-6CYF-E2E-050' 0 "${doctor_exit}" \
-      'fg init initializes a real SHA-256 repository for doctor diagnostics'
-    doctor_exit=0
-    fge_capture 'fg-doctor-joint-budget' \
-      "${FG_BIN}" doctor "${cli_work}/node" \
-      '72727272727272727272727272727272' \
-      '73737373737373737373737373737373' --joint-budget || doctor_exit=$?
-    if [[ -n "${FGE_LAST_STDOUT_FILE:-}" && -f "${FGE_LAST_STDOUT_FILE}" ]]; then
-      fge_artifact "${FGE_LAST_STDOUT_FILE}" fg-doctor-joint-budget-stdout
-      cli_out="$(<"${FGE_LAST_STDOUT_FILE}")"
-    fi
-    fge_assert_exit 'FG-6CYF-E2E-051' 0 "${doctor_exit}" \
-      'fg doctor --joint-budget exits cleanly'
-    fge_assert_contains 'FG-6CYF-E2E-052' "${cli_out}" 'joint_budget: pool_conserved=true;' \
-      'fg doctor --joint-budget surfaces conserved joint budget diagnostics'
+  fge_assert_file 'FG-6CYF-E2E-045' "${cli_receipt_path}" \
+    'cross-process real-binary CLI NDJSON receipt was emitted'
+  fge_assert_ndjson 'FG-6CYF-E2E-046' "${cli_receipt_path}" \
+    'cross-process CLI receipt is valid NDJSON'
+  if [[ -f "${cli_receipt_path}" ]]; then
+    fge_artifact "${cli_receipt_path}" joint-debt-cli-receipt
+    cli_receipt_body="$(<"${cli_receipt_path}")"
+    cli_receipt_lines="$(wc -l < "${cli_receipt_path}" | tr -d ' ')"
+    fge_assert_eq 'FG-6CYF-E2E-047' '2' "${cli_receipt_lines}" \
+      'two cross-process CLI receipt records emitted (sha1 and sha256)'
+    fge_assert_contains 'FG-6CYF-E2E-048' "${cli_receipt_body}" '"live_doctor_observed_held":true' \
+      'live fg doctor --joint-budget observed held cross-process permit'
+    fge_assert_contains 'FG-6CYF-E2E-049' "${cli_receipt_body}" '"live_metrics_observed_held":true' \
+      'live fg serve-http /metrics observed held cross-process permit'
+    fge_assert_contains 'FG-6CYF-E2E-050' "${cli_receipt_body}" '"fg_protected_under_repair_sat":true' \
+      'foreground HTTP service stayed protected while Repair slot saturated across processes'
+    fge_assert_not_contains 'FG-6CYF-E2E-051' "${cli_receipt_body}" '/tmp/' \
+      'cross-process CLI receipt redacts temporary paths'
+    fge_assert_not_contains 'FG-6CYF-E2E-052' "${cli_receipt_body}" '/data/' \
+      'cross-process CLI receipt redacts host storage paths'
   fi
 }
 
@@ -180,6 +210,6 @@ fge_kind cargo-test-wrapper
 fge_context bead frankengit-6cyf
 fge_context crates 'fgit-resource,fgit-repair,fgit-node,fgit-cli'
 fge_context plan_refs 'A4,O2,O5,Goal-48'
-fge_context evidence_class bounded_joint_controller_fairness_and_overload
-fge_context non_claim 'Single-node bounded joint budget trial across SHA-1 and SHA-256; does not claim hosted multi-tenant fleet SLOs or FG-065 multi-region evacuation drills.'
+fge_context evidence_class cross_process_joint_controller_fairness_and_overload
+fge_context non_claim 'Single-host multi-process bounded joint budget trial across SHA-1 and SHA-256 (fg serve-http + repair + checkpoint + webhook + doctor + /metrics); does not claim hosted multi-tenant fleet SLOs or FG-065 multi-region evacuation drills.'
 main
