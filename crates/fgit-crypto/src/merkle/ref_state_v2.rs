@@ -103,6 +103,21 @@ pub fn ref_state_merkle_root_v2(
     ))
 }
 
+/// Head-aware root from unique refs in raw name order. Include the HEAD
+/// leaf even when absent and bind its position in the v2 cardinality.
+pub fn ref_map_merkle_root_v2(
+    refs: &std::collections::BTreeMap<RefName, GitOid>,
+    head_target: Option<&RefName>,
+) -> Result<Digest, MerkleRefusal> {
+    let head = ref_state_head_leaf_v2(head_target)?;
+    let direct = refs.iter().map(|(name, oid)| ref_state_leaf_v2(name, oid));
+    let apex = super::ordered_root(ref_state_schema_v2(), std::iter::once(head).chain(direct));
+    Ok(Digest::new(
+        apex.algorithm(),
+        root_envelope(apex.bytes(), refs.len() + 1),
+    ))
+}
+
 /// Prove a direct ref at its v2 index, with the mandatory HEAD leaf included
 /// in the tree. The sibling digest binds HEAD without disclosing its target.
 pub fn ref_state_membership_proof_v2(

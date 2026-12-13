@@ -2545,10 +2545,16 @@ fn serve_connection_with_routes_and_metrics(
                 profile,
             )?
         };
-        let mutation = native_mutation
-            || git_request
-                .as_ref()
-                .is_some_and(|request| request.operation == Operation::Rpc(Service::ReceivePack));
+        let receive = git_request
+            .as_ref()
+            .filter(|request| request.operation == Operation::Rpc(Service::ReceivePack));
+        let mutation = native_mutation || receive.is_some();
+        // Stock Git sends a separate flush-only RPC before a large push.
+        // Retain all authentication, framing and deadline checks for that
+        // request, but spend a mutation slot only on a non-probe payload.
+        let deferred_quota = receive
+            .filter(|request| super::may_be_receive_probe(request.body))
+            .map(|_| profile.quota.as_ref());
         if (default_branch_request.is_some()
             || protection_request.is_some()
             || queue_request.is_some()
@@ -2570,7 +2576,7 @@ fn serve_connection_with_routes_and_metrics(
                 .source_quota
                 .evaluate(&principal)
                 .map_err(|_| Status::RateLimited)?;
-        } else if mutation
+        } else if (mutation && deferred_quota.is_none())
             || pull_request
                 .as_ref()
                 .is_some_and(|request| request.accepts_body())
@@ -2842,17 +2848,22 @@ fn serve_connection_with_routes_and_metrics(
                         }
                         Operation::Rpc(Service::ReceivePack) => {
                             let mut live = || true;
-                            let _outcome = node.smart_http_receive_stream_gated_in(
+                            let outcome = node.smart_http_receive_body_in(
                                 request,
                                 &session,
-                                &mut body,
+                                super::ingress::BodyInput::Reader(&mut body),
                                 profile.http,
                                 fgit_admission::AdmissionLimits::default(),
-                                Some(&profile.writers),
+                                super::ReceiveIntake {
+                                    writers: Some(&profile.writers),
+                                    deferred_quota,
+                                },
                                 &mut live,
                                 &mut writer,
                             )?;
-                            if let Some(active_metrics) = metrics_ref {
+                            if !outcome.commands.is_empty()
+                                && let Some(active_metrics) = metrics_ref
+                            {
                                 active_metrics.record_push_accepted();
                             }
                         }

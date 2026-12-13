@@ -940,7 +940,7 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for NodeNativeMergeProjection<
         Ok(NativeMergeBasis {
             refs: prepared.ref_state,
             root_layout: prepared.root_layout,
-            selected_closure: prepared.selected_closure,
+            selected_closure: std::sync::Arc::unwrap_or_clone(prepared.selected_closure),
             forge: delivery.forge,
             outbox: delivery.outbox,
         })

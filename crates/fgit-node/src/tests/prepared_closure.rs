@@ -78,6 +78,51 @@ fn stage(
 }
 
 #[test]
+fn ref_batch_siblings_share_the_selected_closure_only_at_the_prepared_basis() {
+    let scratch = ScratchDirectory::new();
+    let (node, _) = sha256_node_with_one_published_ref(&scratch);
+    let current = selected(&node);
+    let basis = current.basis();
+    let (context, _, _) = evidence_request(&node);
+    let projection = node.durable_admission_projection(&context).unwrap();
+    let request = node.request_context();
+    let cx = request.authority();
+    assert!(matches!(
+        projection.ref_batch_inputs(basis),
+        Err(AsyncProjectionFailure::Unavailable(
+            RefusalCode::EvidenceMissing
+        ))
+    ));
+    node.runtime()
+        .block_on(projection.snapshot_async(&node.authority, cx, basis, current.authenticated()))
+        .unwrap();
+    let (layout, first) = projection.ref_batch_inputs(basis).unwrap();
+    let (_, sibling) = projection.ref_batch_inputs(basis).unwrap();
+    assert_eq!(layout, current.root_layout());
+    assert!(!first.objects().is_empty());
+    assert_eq!(first.as_ref(), current.selected_closure().closure());
+    assert!(std::sync::Arc::ptr_eq(&first, &sibling));
+
+    let previous = basis.body().predecessor_head_id.unwrap();
+    let body = node
+        .runtime()
+        .block_on(fgit_authority::read_authority_head_body_async(
+            &node.authority,
+            cx,
+            previous,
+        ))
+        .unwrap();
+    assert!(matches!(
+        projection.ref_batch_inputs(&PublicationBasis::new(previous, body)),
+        Err(AsyncProjectionFailure::Unavailable(
+            RefusalCode::AuthorityReceiptStale
+        ))
+    ));
+    drop(projection);
+    node.shutdown().unwrap();
+}
+
+#[test]
 fn a_cached_closure_is_still_written_to_a_different_store_with_the_same_instance_id() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let left_scratch = ScratchDirectory::new();
