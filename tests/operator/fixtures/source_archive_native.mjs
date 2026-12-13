@@ -2,6 +2,7 @@
 // Object bytes/hashes originate here independently of the archive implementation.
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
+import { listenForFetch } from '../../fetch-peer.mjs';
 export const token = 'a'.repeat(64);
 export const nativeHash = (kind, bytes, algorithm) => createHash(algorithm).update(Buffer.from(`${kind} ${bytes.length}\0`)).update(bytes).digest('hex');
 export const hex = bytes => Buffer.from(bytes).toString('hex');
@@ -84,7 +85,7 @@ export async function fixture(t, options = {}) {
     const value = structuredClone(repo.answer(operation, form)); await control.mutate?.(value, call);
     response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(value));
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const endpoint = `http://127.0.0.1:${server.address().port}/repo.git`;
   return { repo, calls, control, server, token: bearerToken, selection: { endpoint, ...repo.scope, ref: 'refs/heads/main', expected_commit: repo.commit } };

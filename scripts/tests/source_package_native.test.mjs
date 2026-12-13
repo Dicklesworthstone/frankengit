@@ -17,6 +17,7 @@ import { validate } from '../operator/source_context.mjs';
 import { createSession, inspectSession, runSessionStep } from '../operator/source_context_session.mjs';
 import { runNativeProcess } from '../lib/native-process-owner.mjs';
 import { fixture, peer, TOKEN, sha256 } from './source_package_fixture.mjs';
+import { listenForFetch } from '../../tests/fetch-peer.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const FG = process.env.FG_NATIVE_BIN;
@@ -200,7 +201,7 @@ async function proxy(t, endpoint, mode) {
     upstream.on('error', () => res.destroy()); res.on('close', () => upstream.destroy()); req.pipe(upstream);
   });
   server.on('connection', s => { sockets.add(s); s.once('close', () => sockets.delete(s)); });
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  await listenForFetch(server);
   t.after(async () => { for (const socket of sockets) socket.destroy(); await new Promise(r => server.close(r)); });
   return { endpoint: `http://127.0.0.1:${server.address().port}${new URL(endpoint).pathname}`, seen, held };
 }
