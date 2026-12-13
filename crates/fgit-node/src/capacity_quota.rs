@@ -43,17 +43,27 @@ const MAX_STORAGE_WALK_FILES: usize = 512_000;
 static RESERVATION_SEQ: AtomicU64 = AtomicU64::new(1);
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn process_lock_map() -> &'static Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> {
-    static MAP: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+struct ProcessStateDirCoord {
+    mutex: Mutex<()>,
+    pending_releases: Mutex<BTreeSet<String>>,
+}
+
+fn process_coord_map() -> &'static Mutex<BTreeMap<PathBuf, Arc<ProcessStateDirCoord>>> {
+    static MAP: OnceLock<Mutex<BTreeMap<PathBuf, Arc<ProcessStateDirCoord>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn process_mutex_for(dir: &Path) -> Arc<Mutex<()>> {
+fn process_coord_for(dir: &Path) -> Arc<ProcessStateDirCoord> {
     let key = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut map = process_lock_map()
+    let mut map = process_coord_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    Arc::clone(map.entry(key).or_insert_with(|| {
+        Arc::new(ProcessStateDirCoord {
+            mutex: Mutex::new(()),
+            pending_releases: Mutex::new(BTreeSet::new()),
+        })
+    }))
 }
 
 fn now_unix_secs() -> u64 {
@@ -155,6 +165,7 @@ pub struct CapacityCapRefusal {
     pub repository: Option<RepositoryId>,
     pub cap_value: u64,
     pub current_usage: u64,
+    pub reserved_bytes: u64,
     pub request_size: u64,
 }
 
@@ -165,18 +176,25 @@ impl CapacityCapRefusal {
     }
 
     #[must_use]
+    pub const fn stored_usage(&self) -> u64 {
+        self.current_usage.saturating_sub(self.reserved_bytes)
+    }
+
+    #[must_use]
     pub fn to_json(&self) -> String {
         let repo_json = match self.repository {
             Some(id) => format!("\"{id}\""),
             None => "null".to_owned(),
         };
         format!(
-            "{{\"type\":\"capacity_cap_refusal\",\"schema_version\":1,\"cap_kind\":\"{}\",\"refusal_cause\":\"{}\",\"account_id\":\"{}\",\"repository\":{repo_json},\"cap_value\":{},\"current_usage\":{},\"request_size\":{}}}",
+            "{{\"type\":\"capacity_cap_refusal\",\"schema_version\":1,\"cap_kind\":\"{}\",\"refusal_cause\":\"{}\",\"account_id\":\"{}\",\"repository\":{repo_json},\"cap_value\":{},\"current_usage\":{},\"stored_usage\":{},\"reserved_bytes\":{},\"request_size\":{}}}",
             self.cap_kind.as_str(),
             self.refusal_cause(),
             self.account,
             self.cap_value,
             self.current_usage,
+            self.stored_usage(),
+            self.reserved_bytes,
             self.request_size,
         )
     }
@@ -184,15 +202,29 @@ impl CapacityCapRefusal {
 
 impl Display for CapacityCapRefusal {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "capacity cap exceeded ({}: {}): current_usage={} + request_size={} > cap={}",
-            self.cap_kind.as_str(),
-            self.refusal_cause(),
-            self.current_usage,
-            self.request_size,
-            self.cap_value,
-        )
+        if self.reserved_bytes > 0 {
+            write!(
+                f,
+                "capacity cap exceeded ({}: {}): stored_usage={} + reserved_bytes={} (current_usage={}) + request_size={} > cap={}",
+                self.cap_kind.as_str(),
+                self.refusal_cause(),
+                self.stored_usage(),
+                self.reserved_bytes,
+                self.current_usage,
+                self.request_size,
+                self.cap_value,
+            )
+        } else {
+            write!(
+                f,
+                "capacity cap exceeded ({}: {}): current_usage={} + request_size={} > cap={}",
+                self.cap_kind.as_str(),
+                self.refusal_cause(),
+                self.current_usage,
+                self.request_size,
+                self.cap_value,
+            )
+        }
     }
 }
 
@@ -525,6 +557,8 @@ pub struct CapacityReconcileReport {
     pub store_breakdown: StoredBytesBreakdown,
     pub drift_bytes: i128,
     pub applied: bool,
+    pub ledger_rebuilt: bool,
+    pub quarantined_ledger: Option<String>,
 }
 
 impl CapacityReconcileReport {
@@ -540,8 +574,12 @@ impl CapacityReconcileReport {
 
     #[must_use]
     pub fn to_json(&self) -> String {
+        let quarantined_json = match &self.quarantined_ledger {
+            Some(name) => format!("\"{name}\""),
+            None => "null".to_owned(),
+        };
         format!(
-            "{{\"type\":\"capacity_reconcile\",\"schema_version\":1,\"account_id\":\"{}\",\"repository_id\":\"{}\",\"ledger_bytes\":{},\"store_bytes\":{},\"drift_bytes\":{},\"zero_drift\":{},\"applied\":{},\"ledger_breakdown\":{},\"store_breakdown\":{}}}",
+            "{{\"type\":\"capacity_reconcile\",\"schema_version\":1,\"account_id\":\"{}\",\"repository_id\":\"{}\",\"ledger_bytes\":{},\"store_bytes\":{},\"drift_bytes\":{},\"zero_drift\":{},\"applied\":{},\"ledger_rebuilt\":{},\"quarantined_ledger\":{quarantined_json},\"ledger_breakdown\":{},\"store_breakdown\":{}}}",
             self.account,
             self.repository_id,
             self.ledger_breakdown.total(),
@@ -549,8 +587,35 @@ impl CapacityReconcileReport {
             self.drift_bytes,
             self.is_zero_drift(),
             self.applied,
+            self.ledger_rebuilt,
             self.ledger_breakdown.to_json(),
             self.store_breakdown.to_json(),
+        )
+    }
+}
+
+/// Typed outcome of an operator ledger repair (`fg quota repair-ledger`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapacityLedgerRepairReport {
+    pub repaired: bool,
+    pub reason: Option<String>,
+    pub quarantined_ledger: Option<String>,
+}
+
+impl CapacityLedgerRepairReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let reason_json = match &self.reason {
+            Some(r) => crate::plane_channel::json_quote(r),
+            None => "null".to_owned(),
+        };
+        let quarantined_json = match &self.quarantined_ledger {
+            Some(name) => crate::plane_channel::json_quote(name),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\"type\":\"capacity_ledger_repair\",\"schema_version\":1,\"repaired\":{},\"reason\":{reason_json},\"quarantined_ledger\":{quarantined_json}}}",
+            self.repaired,
         )
     }
 }
@@ -582,6 +647,17 @@ struct AccountLedgerState {
 }
 
 impl AccountLedgerState {
+    fn is_trivially_empty(&self) -> bool {
+        self.caps.account_stored_bytes_cap.is_none()
+            && self.caps.repo_stored_bytes_cap.is_none()
+            && self.caps.writes_per_window_cap.is_none()
+            && self.caps.active_agent_credentials_cap.is_none()
+            && self.repositories.values().all(|b| b.total() == 0)
+            && self.write_timestamps_ms.is_empty()
+            && self.daily_writes_count == 0
+            && self.active_agent_credentials == 0
+    }
+
     fn total_breakdown(&self) -> StoredBytesBreakdown {
         let mut total = StoredBytesBreakdown::default();
         for b in self.repositories.values() {
@@ -822,6 +898,54 @@ impl LedgerDocument {
             );
         }
         out
+    }
+
+    fn serialize_bounded(
+        &mut self,
+        now_secs: u64,
+        now_ms: u64,
+        max_bytes: u64,
+    ) -> io::Result<String> {
+        let text = self.serialize();
+        if (text.len() as u64) <= max_bytes {
+            return Ok(text);
+        }
+        // Pass 1: reap dead reservations and prune expired write timestamps across all accounts.
+        self.reap_dead_reservations(now_secs);
+        for st in self.accounts.values_mut() {
+            st.prune_writes(now_ms);
+        }
+        let text = self.serialize();
+        if (text.len() as u64) <= max_bytes {
+            return Ok(text);
+        }
+        // Pass 2: trim warning event history while preserving hysteresis `warning_states`.
+        for cap in [8_usize, 1, 0] {
+            for st in self.accounts.values_mut() {
+                if st.warnings.len() > cap {
+                    let drain = st.warnings.len() - cap;
+                    st.warnings.drain(0..drain);
+                }
+            }
+            let text = self.serialize();
+            if (text.len() as u64) <= max_bytes {
+                return Ok(text);
+            }
+        }
+        // Pass 3: drop empty uncapped default account records with zero usage/activity.
+        self.accounts.retain(|_, st| !st.is_trivially_empty());
+        let text = self.serialize();
+        if (text.len() as u64) <= max_bytes {
+            return Ok(text);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "capacity ledger size {} exceeds maximum {} bytes after compaction; shard --capacity-state-dir or rebuild with `fg quota reconcile --apply` / `fg quota repair-ledger`",
+                text.len(),
+                max_bytes,
+            ),
+        ))
     }
 
     fn parse(text: &str) -> io::Result<Self> {
@@ -1085,6 +1209,7 @@ impl CapacityReservationGuard {
                     repository: Some(repo),
                     cap_value: acct_cap,
                     current_usage: acct_effective,
+                    reserved_bytes: other_acct_res,
                     request_size: exact_delta_bytes,
                 }));
             }
@@ -1106,6 +1231,7 @@ impl CapacityReservationGuard {
                     repository: Some(repo),
                     cap_value: repo_cap,
                     current_usage: repo_effective,
+                    reserved_bytes: other_repo_res,
                     request_size: exact_delta_bytes,
                 }));
             }
@@ -1227,10 +1353,16 @@ impl CapacityReservationGuard {
         self.active = false;
         self.reserved_bytes = 0;
         let res_id = self.reservation_id.clone();
-        let _ = self.store.with_locked_ledger(|doc| {
-            doc.reservations.remove(&res_id);
-            Ok(())
-        });
+        if self
+            .store
+            .with_locked_ledger(|doc| {
+                doc.reservations.remove(&res_id);
+                Ok(())
+            })
+            .is_err()
+        {
+            self.store.record_pending_release(res_id);
+        }
     }
 }
 
@@ -1269,7 +1401,56 @@ impl CapacityQuotaStore {
     pub fn open(state_dir: PathBuf) -> io::Result<Self> {
         ensure_private_dir(&state_dir)?;
         ensure_private_dir(&state_dir.join(DAILY_USAGE_DIR))?;
-        Ok(Self { state_dir })
+        let canonical = fs::canonicalize(&state_dir).unwrap_or(state_dir);
+        Ok(Self {
+            state_dir: canonical,
+        })
+    }
+
+    fn record_pending_release(&self, reservation_id: String) {
+        let coord = process_coord_for(&self.state_dir);
+        let mut pending = coord
+            .pending_releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.insert(reservation_id);
+    }
+
+    fn snapshot_pending_releases(coord: &ProcessStateDirCoord) -> Vec<String> {
+        let pending = coord
+            .pending_releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.iter().cloned().collect()
+    }
+
+    fn clear_pending_releases(coord: &ProcessStateDirCoord, drained: &[String]) {
+        if drained.is_empty() {
+            return;
+        }
+        let mut pending = coord
+            .pending_releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in drained {
+            pending.remove(id);
+        }
+    }
+
+    fn apply_pending_releases(doc: &mut LedgerDocument, pending: &[String]) {
+        if pending.is_empty() {
+            return;
+        }
+        let my_pid = std::process::id();
+        let my_ticks = current_pid_start_ticks();
+        let my_ns = current_pid_ns_inode();
+        for id in pending {
+            if doc.reservations.get(id).is_some_and(|r| {
+                r.pid == my_pid && r.pid_start_ticks == my_ticks && r.pid_ns_inode == my_ns
+            }) {
+                doc.reservations.remove(id);
+            }
+        }
     }
 
     #[must_use]
@@ -1338,6 +1519,7 @@ impl CapacityQuotaStore {
                             repository: Some(repository),
                             cap_value: write_cap,
                             current_usage: current_writes,
+                            reserved_bytes: 0,
                             request_size: 1,
                         }));
                     }
@@ -1495,6 +1677,7 @@ impl CapacityQuotaStore {
                         repository: Some(repository),
                         cap_value: write_cap,
                         current_usage: current_writes,
+                        reserved_bytes: 0,
                         request_size: 1,
                     }));
                 }
@@ -1521,6 +1704,7 @@ impl CapacityQuotaStore {
                     repository: Some(repository),
                     cap_value: cap,
                     current_usage: acct_effective,
+                    reserved_bytes: acct_reserved,
                     request_size: delta_total,
                 }));
             }
@@ -1534,6 +1718,7 @@ impl CapacityQuotaStore {
                     repository: Some(repository),
                     cap_value: cap,
                     current_usage: repo_effective,
+                    reserved_bytes: repo_reserved,
                     request_size: delta_total,
                 }));
             }
@@ -1592,6 +1777,7 @@ impl CapacityQuotaStore {
                     repository: None,
                     cap_value: cap,
                     current_usage: current_active_count,
+                    reserved_bytes: 0,
                     request_size: 1,
                 }));
             }
@@ -1646,6 +1832,13 @@ impl CapacityQuotaStore {
     /// against `measured` from a live store walk. When `apply` is true, sets
     /// the ledger entry to `measured`, re-evaluates warnings (which may re-arm
     /// after GC/deletion!), and updates the daily operator usage record.
+    ///
+    /// When the existing ledger file on disk is corrupt or exceeds
+    /// [`MAX_LEDGER_BYTES`] (`io::ErrorKind::InvalidData`):
+    /// - `apply == false` fails closed with an operator recovery hint;
+    /// - `apply == true` quarantines the unreadable ledger file beside the
+    ///   state directory (`capacity-ledger.v1.corrupt-*`), rebuilds a clean
+    ///   ledger populated with `measured`, and reports `ledger_rebuilt = true`.
     pub fn reconcile_repository(
         &self,
         account: PrincipalId,
@@ -1653,10 +1846,47 @@ impl CapacityQuotaStore {
         measured: StoredBytesBreakdown,
         apply: bool,
     ) -> io::Result<CapacityReconcileReport> {
-        let (report, daily_opt) = self.with_locked_ledger(|doc| {
+        let coord = process_coord_for(&self.state_dir);
+        let (report, daily_opt) = {
+            let _proc_guard = coord
+                .mutex
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _file_lock = acquire_exclusive_lock(&self.state_dir.join(LEDGER_LOCK_FILE))?;
+            let ledger_path = self.state_dir.join(LEDGER_FILE);
             let now_secs = now_unix_secs();
             let now_ms = now_unix_ms();
             let today = utc_date_string(now_secs);
+            let pending = Self::snapshot_pending_releases(&coord);
+
+            let (mut doc, ledger_rebuilt, quarantined_ledger) = match read_bounded_regular_file(
+                &ledger_path,
+            )
+            .and_then(|text| LedgerDocument::parse(&text))
+            {
+                Ok(mut doc) => {
+                    Self::apply_pending_releases(&mut doc, &pending);
+                    (doc, false, None)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    (LedgerDocument::default(), false, None)
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                    if !apply {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "capacity ledger is unreadable ({err}); re-run `fg quota reconcile ... --apply` or `fg quota repair-ledger --state-dir {}` to quarantine and rebuild",
+                                self.state_dir.display(),
+                            ),
+                        ));
+                    }
+                    let qname = self.quarantine_unreadable_ledger(&ledger_path, now_secs)?;
+                    (LedgerDocument::default(), true, Some(qname))
+                }
+                Err(err) => return Err(err),
+            };
+
             doc.reap_dead_reservations(now_secs);
             let st = doc.accounts.entry(account).or_default();
             let ledger_breakdown = st
@@ -1679,7 +1909,10 @@ impl CapacityQuotaStore {
             } else {
                 None
             };
-            Ok((
+            let serialized = doc.serialize_bounded(now_secs, now_ms, MAX_LEDGER_BYTES)?;
+            write_private_atomic(&ledger_path, serialized.as_bytes())?;
+            Self::clear_pending_releases(&coord, &pending);
+            (
                 CapacityReconcileReport {
                     account,
                     repository_id,
@@ -1687,14 +1920,76 @@ impl CapacityQuotaStore {
                     store_breakdown: measured,
                     drift_bytes,
                     applied: apply,
+                    ledger_rebuilt,
+                    quarantined_ledger,
                 },
                 daily_opt,
-            ))
-        })?;
+            )
+        };
         if let Some(daily) = daily_opt {
             let _ = self.write_daily_record(&daily);
         }
         Ok(report)
+    }
+
+    /// Quarantine an undecodable or oversized (`> MAX_LEDGER_BYTES`) capacity
+    /// ledger file and replace it with a clean empty ledger.
+    ///
+    /// Idempotent: if the ledger is missing or parses cleanly within bounds,
+    /// returns `repaired = false` without modifying disk state.
+    pub fn repair_unreadable_ledger(&self) -> io::Result<CapacityLedgerRepairReport> {
+        let coord = process_coord_for(&self.state_dir);
+        let _proc_guard = coord
+            .mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _file_lock = acquire_exclusive_lock(&self.state_dir.join(LEDGER_LOCK_FILE))?;
+        let ledger_path = self.state_dir.join(LEDGER_FILE);
+        match read_bounded_regular_file(&ledger_path).and_then(|text| LedgerDocument::parse(&text))
+        {
+            Ok(_) => Ok(CapacityLedgerRepairReport {
+                repaired: false,
+                reason: None,
+                quarantined_ledger: None,
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(CapacityLedgerRepairReport {
+                repaired: false,
+                reason: None,
+                quarantined_ledger: None,
+            }),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let now_secs = now_unix_secs();
+                let qname = self.quarantine_unreadable_ledger(&ledger_path, now_secs)?;
+                let fresh = LedgerDocument::default().serialize();
+                write_private_atomic(&ledger_path, fresh.as_bytes())?;
+                let pending = Self::snapshot_pending_releases(&coord);
+                Self::clear_pending_releases(&coord, &pending);
+                Ok(CapacityLedgerRepairReport {
+                    repaired: true,
+                    reason: Some(err.to_string()),
+                    quarantined_ledger: Some(qname),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn quarantine_unreadable_ledger(
+        &self,
+        ledger_path: &Path,
+        now_secs: u64,
+    ) -> io::Result<String> {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "{LEDGER_FILE}.corrupt-{now_secs}-{}-{seq}",
+            std::process::id()
+        );
+        let target = self.state_dir.join(&name);
+        fs::rename(ledger_path, &target)?;
+        if let Ok(dir) = File::open(&self.state_dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(name)
     }
 
     /// Return the path to the daily operator usage NDJSON file for `date`
@@ -1722,8 +2017,9 @@ impl CapacityQuotaStore {
 
     fn write_daily_record(&self, record: &DailyUsageRecord) -> io::Result<()> {
         let path = self.daily_usage_file_path(Some(&record.date));
-        let proc_mtx = process_mutex_for(&self.state_dir);
-        let _proc_guard = proc_mtx
+        let coord = process_coord_for(&self.state_dir);
+        let _proc_guard = coord
+            .mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = acquire_exclusive_lock(&self.state_dir.join(LEDGER_LOCK_FILE))?;
@@ -1759,8 +2055,9 @@ impl CapacityQuotaStore {
         &self,
         f: impl FnOnce(&mut LedgerDocument) -> io::Result<T>,
     ) -> io::Result<T> {
-        let proc_mtx = process_mutex_for(&self.state_dir);
-        let _proc_guard = proc_mtx
+        let coord = process_coord_for(&self.state_dir);
+        let _proc_guard = coord
+            .mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _file_lock = acquire_exclusive_lock(&self.state_dir.join(LEDGER_LOCK_FILE))?;
@@ -1770,9 +2067,12 @@ impl CapacityQuotaStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => LedgerDocument::default(),
             Err(err) => return Err(err),
         };
+        let pending = Self::snapshot_pending_releases(&coord);
+        Self::apply_pending_releases(&mut doc, &pending);
         let result = f(&mut doc)?;
-        let serialized = doc.serialize();
+        let serialized = doc.serialize_bounded(now_unix_secs(), now_unix_ms(), MAX_LEDGER_BYTES)?;
         write_private_atomic(&ledger_path, serialized.as_bytes())?;
+        Self::clear_pending_releases(&coord, &pending);
         Ok(result)
     }
 }
@@ -2034,7 +2334,11 @@ fn read_bounded_regular_file(path: &Path) -> io::Result<String> {
     if meta.len() > MAX_LEDGER_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "capacity ledger exceeds bounded size",
+            format!(
+                "capacity ledger exceeds bounded size ({} > {} bytes); run `fg quota reconcile ... --apply` or `fg quota repair-ledger` to quarantine and rebuild",
+                meta.len(),
+                MAX_LEDGER_BYTES,
+            ),
         ));
     }
     let file = File::open(path)?;
@@ -2545,5 +2849,279 @@ mod tests {
         assert_eq!(utc_date_string(0), "1970-01-01");
         assert_eq!(utc_date_string(1_767_225_600), "2026-01-01");
         assert_eq!(utc_date_string(1_797_157_200), "2026-12-13");
+    }
+
+    #[test]
+    fn failed_release_while_ledger_unwritable_retries_on_next_access_across_store_instances() {
+        let dir = ScratchDir::new("failed-release-retry");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    account_stored_bytes_cap: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Reserve full 1,000-byte headroom, then make lock path a directory
+        // (EISDIR — root-proof, works even under CAP_DAC_OVERRIDE).
+        let g1 = store
+            .reserve_before_quarantine(ACCT, REPO_1, 10_000)
+            .unwrap();
+        assert_eq!(g1.reserved_bytes(), 1_000);
+
+        let lock_path = store.state_dir().join(LEDGER_LOCK_FILE);
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+
+        // Drop g1 while ledger lock fails with EISDIR; pending release is retained.
+        drop(g1);
+
+        // Restore writability by removing the obstructing directory.
+        fs::remove_dir(&lock_path).unwrap();
+
+        // Open a BRAND NEW store handle (mirroring per-request open in fg serve-http)
+        // and go straight into the next push WITHOUT calling read_account_usage first.
+        let fresh_store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        let mut g2 = fresh_store
+            .reserve_before_quarantine(ACCT, REPO_1, 10_000)
+            .unwrap();
+        assert_eq!(
+            g2.reserved_bytes(),
+            1_000,
+            "pending release must drain before next reserve so account is never locked out"
+        );
+        g2.refine_after_quarantine(1).unwrap();
+        g2.commit(StoredBytesBreakdown {
+            objects_bytes: 1,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let view = fresh_store.read_account_usage(ACCT).unwrap();
+        assert_eq!(view.total_breakdown.total(), 1);
+        assert_eq!(view.active_reserved_bytes, 0);
+        assert_eq!(view.active_reservation_count, 0);
+
+        // Second check: drop while unwritable, then recover via read_account_usage.
+        let g3 = fresh_store
+            .reserve_before_quarantine(ACCT, REPO_1, 10_000)
+            .unwrap();
+        assert_eq!(g3.reserved_bytes(), 999);
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        drop(g3);
+        fs::remove_dir(&lock_path).unwrap();
+
+        let view2 = CapacityQuotaStore::open(dir.path.clone())
+            .unwrap()
+            .read_account_usage(ACCT)
+            .unwrap();
+        assert_eq!(view2.total_breakdown.total(), 1);
+        assert_eq!(view2.active_reserved_bytes, 0);
+        assert_eq!(view2.active_reservation_count, 0);
+    }
+
+    #[test]
+    fn serialize_bounded_compacts_warnings_and_expired_writes_and_refuses_irreducible_oversize() {
+        let mut doc = LedgerDocument::default();
+        let st = doc.accounts.entry(ACCT).or_default();
+        st.caps = AccountCapacityCaps {
+            account_stored_bytes_cap: Some(1_000),
+            writes_per_window_cap: Some(100),
+            write_window_secs: 60,
+            ..Default::default()
+        };
+        st.repositories.insert(
+            REPO_1,
+            StoredBytesBreakdown {
+                objects_bytes: 850,
+                ..Default::default()
+            },
+        );
+        // Add 500 expired write timestamps and 64 warning history rows plus armed/disarmed hysteresis.
+        for i in 0..500_u64 {
+            st.write_timestamps_ms.push(1_000 + i);
+        }
+        st.warning_states.insert(
+            (CapacityCapKind::AccountStoredBytes, None),
+            CapWarningState {
+                warn_80_armed: false,
+                warn_100_armed: true,
+            },
+        );
+        for i in 0..64_u64 {
+            st.warnings.push(CapWarningEvent {
+                recorded_at: 100 + i,
+                cap_kind: CapacityCapKind::AccountStoredBytes,
+                repository: None,
+                threshold: CapWarningThreshold::Percent80,
+                usage: 850,
+                cap_value: 1_000,
+            });
+        }
+        // Also add 20 trivially empty uncapped accounts (~1.1 KiB) so the 1 KiB
+        // budget exercises Pass 1 (expired writes), Pass 2 (warning history),
+        // AND Pass 3 (dropping trivially empty default accounts).
+        let empty_acct = PrincipalId::from_bytes([0xE0; 16]);
+        for tag in 0xE0_u8..0xF4_u8 {
+            doc.accounts
+                .entry(PrincipalId::from_bytes([tag; 16]))
+                .or_default();
+        }
+
+        let uncompacted_len = doc.serialize().len() as u64;
+        assert!(uncompacted_len > 4_000);
+
+        // Compact against a tight 1,024-byte budget: expired writes + warning history +
+        // empty account are shed, while caps, stored bytes, and hysteresis flags survive!
+        let compacted = doc
+            .serialize_bounded(10_000, 10_000_000, 1_024)
+            .expect("compaction should fit within 1024 bytes");
+        assert!(compacted.len() <= 1_024);
+        let parsed = LedgerDocument::parse(&compacted).unwrap();
+        let acct_after = parsed.accounts.get(&ACCT).unwrap();
+        assert_eq!(acct_after.caps.account_stored_bytes_cap, Some(1_000));
+        assert_eq!(acct_after.total_breakdown().total(), 850);
+        assert_eq!(
+            acct_after
+                .warning_states
+                .get(&(CapacityCapKind::AccountStoredBytes, None)),
+            Some(&CapWarningState {
+                warn_80_armed: false,
+                warn_100_armed: true,
+            })
+        );
+        assert!(!parsed.accounts.contains_key(&empty_acct));
+
+        // When irreducible content still exceeds the bound, serialize_bounded refuses
+        // BEFORE writing an unreadable file.
+        let err = doc
+            .serialize_bounded(10_000, 10_000_000, 64)
+            .expect_err("irreducible ledger over bound must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds maximum 64 bytes"));
+    }
+
+    #[test]
+    fn reconcile_apply_and_repair_recover_corrupt_and_oversized_ledger_while_normal_ops_fail_closed()
+     {
+        let dir = ScratchDir::new("corrupt-oversized-recovery");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        let ledger_path = store.state_dir().join(LEDGER_FILE);
+
+        // Case A: corrupt ledger file -> normal reserve, read, and dry-run reconcile fail closed.
+        let corrupt_bytes = b"not-a-valid-capacity-ledger\ngarbage\n";
+        fs::write(&ledger_path, corrupt_bytes).unwrap();
+
+        assert!(store.read_account_usage(ACCT).is_err());
+        assert!(matches!(
+            store.reserve_before_quarantine(ACCT, REPO_1, 1024),
+            Err(CapacityQuotaError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+        let dry_err = store
+            .reconcile_repository(
+                ACCT,
+                REPO_1,
+                StoredBytesBreakdown {
+                    objects_bytes: 333,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(dry_err.kind(), io::ErrorKind::InvalidData);
+        assert!(dry_err.to_string().contains("fg quota reconcile"));
+
+        // reconcile(..., apply=true) quarantines corrupt file and rebuilds with measured bytes!
+        let rec = store
+            .reconcile_repository(
+                ACCT,
+                REPO_1,
+                StoredBytesBreakdown {
+                    objects_bytes: 333,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(rec.ledger_rebuilt);
+        assert!(rec.applied);
+        let qname = rec
+            .quarantined_ledger
+            .as_deref()
+            .expect("quarantined filename");
+        assert_eq!(
+            fs::read(store.state_dir().join(qname)).unwrap(),
+            corrupt_bytes
+        );
+        let view = store.read_account_usage(ACCT).unwrap();
+        assert_eq!(view.total_breakdown.total(), 333);
+
+        // Case B: oversized ledger (> MAX_LEDGER_BYTES) -> normal ops fail closed,
+        // repair_unreadable_ledger quarantines & rebuilds, and second call is idempotent.
+        let oversized = vec![b'X'; usize::try_from(MAX_LEDGER_BYTES + 128).unwrap()];
+        fs::write(&ledger_path, &oversized).unwrap();
+        assert!(matches!(
+            store.reserve_before_quarantine(ACCT, REPO_1, 1024),
+            Err(CapacityQuotaError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
+
+        let rep = store.repair_unreadable_ledger().unwrap();
+        assert!(rep.repaired);
+        let qname2 = rep
+            .quarantined_ledger
+            .as_deref()
+            .expect("quarantined oversized filename");
+        assert_eq!(
+            fs::metadata(store.state_dir().join(qname2)).unwrap().len(),
+            MAX_LEDGER_BYTES + 128
+        );
+
+        // Second repair on a valid ledger is an idempotent no-op.
+        let rep2 = store.repair_unreadable_ledger().unwrap();
+        assert!(!rep2.repaired);
+        assert!(rep2.quarantined_ledger.is_none());
+
+        // Normal admissions work immediately after repair.
+        let g = store.reserve_before_quarantine(ACCT, REPO_1, 512).unwrap();
+        drop(g);
+    }
+
+    #[test]
+    fn refusal_separates_stored_usage_and_reserved_bytes_when_in_flight_reservation_blocks_write() {
+        let dir = ScratchDir::new("refusal-reserved-clarity");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    account_stored_bytes_cap: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let _g1 = store
+            .reserve_before_quarantine(ACCT, REPO_1, 10_000)
+            .unwrap();
+        let mut g2 = store
+            .reserve_before_quarantine(ACCT, REPO_2, 10_000)
+            .unwrap();
+        let err = g2.refine_after_quarantine(1).unwrap_err();
+        let CapacityQuotaError::Refused(refusal) = err else {
+            panic!("expected refusal, got {err:?}");
+        };
+        assert_eq!(refusal.current_usage, 1_000);
+        assert_eq!(refusal.stored_usage(), 0);
+        assert_eq!(refusal.reserved_bytes, 1_000);
+        let rendered = refusal.to_string();
+        assert!(rendered.contains("stored_usage=0"), "{rendered}");
+        assert!(rendered.contains("reserved_bytes=1000"), "{rendered}");
+        let json = refusal.to_json();
+        assert!(json.contains("\"stored_usage\":0"), "{json}");
+        assert!(json.contains("\"reserved_bytes\":1000"), "{json}");
     }
 }

@@ -5,6 +5,7 @@
 //! - `fg quota set-caps --state-dir <dir> --account <32hex> [--account-stored-bytes <N|none>] [--repo-stored-bytes <N|none>] [--writes-per-window <N|none>] [--write-window-secs <N>] [--active-agent-credentials <N|none>]`
 //! - `fg quota show --state-dir <dir> --account <32hex>`
 //! - `fg quota reconcile <storage_root> <tenant_hex> <repo_hex> --state-dir <dir> --account <32hex> [--object-format sha1|sha256] [--http-lfs-root <dir>] [--receive-lfs-root <dir>] [--apply]`
+//! - `fg quota repair-ledger --state-dir <dir>`
 //! - `fg quota daily --state-dir <dir> [--date YYYY-MM-DD]`
 
 use std::collections::BTreeMap;
@@ -19,6 +20,7 @@ usage:
   fg quota set-caps --state-dir <dir> --account <32hex> [--account-stored-bytes <N|none>] [--repo-stored-bytes <N|none>] [--writes-per-window <N|none>] [--write-window-secs <N>] [--active-agent-credentials <N|none>]
   fg quota show --state-dir <dir> --account <32hex>
   fg quota reconcile <storage_root> <tenant_hex> <repo_hex> --state-dir <dir> --account <32hex> [--object-format sha1|sha256] [--http-lfs-root <dir>] [--receive-lfs-root <dir>] [--apply]
+  fg quota repair-ledger --state-dir <dir>
   fg quota daily --state-dir <dir> [--date YYYY-MM-DD]";
 
 pub(crate) fn run(args: &[String]) -> Result<u8, String> {
@@ -29,6 +31,7 @@ pub(crate) fn run(args: &[String]) -> Result<u8, String> {
         "set-caps" => run_set_caps(&args[1..]),
         "show" => run_show(&args[1..]),
         "reconcile" => run_reconcile(&args[1..]),
+        "repair-ledger" => run_repair_ledger(&args[1..]),
         "daily" => run_daily(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
@@ -204,6 +207,18 @@ fn run_reconcile(args: &[String]) -> Result<u8, String> {
     } else {
         Ok(0)
     }
+}
+
+fn run_repair_ledger(args: &[String]) -> Result<u8, String> {
+    let (flags, _) = parse_flags(args, &["--state-dir"], &[])?;
+    let state_dir = PathBuf::from(req(&flags, "--state-dir")?);
+    let store = CapacityQuotaStore::open(state_dir).map_err(|e| e.to_string())?;
+    let report = store
+        .repair_unreadable_ledger()
+        .map_err(|e| e.to_string())?;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", report.to_json()).map_err(|e| e.to_string())?;
+    Ok(0)
 }
 
 fn run_daily(args: &[String]) -> Result<u8, String> {

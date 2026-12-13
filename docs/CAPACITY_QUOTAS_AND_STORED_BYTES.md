@@ -97,3 +97,12 @@ Hysteresis rule:
   - Written inside `<capacity-state-dir>/daily-usage/YYYY-MM-DD.ndjson` (`0600` atomic updates) with per-account stored bytes (broken down by category) and accepted daily writes.
 - **Metrics Privacy Invariant:**
   - `/metrics` exposition NEVER contains any account ID, principal ID, or repository name/ID.
+
+## 6. Resilience, Bounded Ledger Compaction, and Operator Recovery
+
+- **Failed-Release Retry:** If a reservation guard drops while the capacity ledger cannot be locked or written (e.g., transient `ENOSPC`, `EMFILE`, or lock-file I/O error), its reservation ID is recorded in the process-wide coordinator for that `--capacity-state-dir` and automatically drained on that process's next successful ledger access (matching `(pid, start_ticks, pid_ns_inode)`) before headroom or write counts are evaluated, preventing account lockout.
+- **Write-Time 4 MiB Bound & Compaction:** `capacity-ledger.v1` is strictly bounded to `4 MiB` on both read and write. Before persisting, if serialization exceeds `4 MiB`, the store automatically compacts expired write-window timestamps, trims old warning-event history (preserving hysteresis `warning_states`), and drops empty default account entries; if irreducible state still exceeds `4 MiB`, the write refuses cleanly before writing an unreadable file.
+- **Corrupt or Oversized Ledger Recovery:** Normal admission paths fail closed if `capacity-ledger.v1` is corrupt or exceeds `4 MiB`. Operators can recover without losing the forensic artifact via either:
+  - `fg quota reconcile <storage_root> <tenant_hex> <repo_hex> --state-dir <dir> --account <32hex> --apply` (atomically quarantines the unreadable file to `capacity-ledger.v1.corrupt-*`, rebuilds a clean ledger populated with the live store measurement, and emits `ledger_rebuilt: true`); or
+  - `fg quota repair-ledger --state-dir <dir>` (idempotently quarantines an undecodable/oversized ledger and installs a fresh empty ledger so caps and reconciled usage can be re-applied).
+- **Single-Host Scope:** Cross-process PID + PID-namespace liveness applies to processes sharing one Linux host and one `--capacity-state-dir`. Multi-host shared storage roots are outside the single-node edition.
