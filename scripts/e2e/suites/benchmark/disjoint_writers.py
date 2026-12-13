@@ -3,6 +3,9 @@
 The push wave includes Git process startup. CPU includes the server through
 drain and its Git clients. Optional sync counts cover the entire writing
 server, including startup/drain. Compare only runs with the same tracing mode.
+WRITER_COMPARE=1 also reads back the decision batches after each trial.
+The single connection changes Git startup, pack transfer and publication
+together. Its elapsed time cannot isolate a cross-session batching effect.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -11,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import resource
 import selectors
 import shutil
@@ -44,7 +48,7 @@ def sync_counts(path):
 
 
 @contextmanager
-def serve(fg, env, node, writers, trace, record):
+def serve(fg, env, node, writers, trace, record, requests=1):
     phase = "write" if writers else "reopen"
     stop = node.parent / (phase + ".stop")
     sync = node.parent / "sync.txt"
@@ -77,7 +81,7 @@ def serve(fg, env, node, writers, trace, record):
             record(event="drain", phase=phase, accepted=row["accepted"],
                    completed=row["completed_transports"], refused=row["refused_transports"],
                    sync_calls=sync_counts(sync) if trace and writers else None)
-            assert row["accepted"] == row["completed_transports"] > 0 and not row["refused_transports"]
+            assert row["accepted"] == row["completed_transports"] == requests and not row["refused_transports"]
 
 
 def corpus(writers):
@@ -93,7 +97,52 @@ def corpus(writers):
     return bytes(data + b"done\n")
 
 
-def trial(fg, git, root, fmt, count, trace, record):
+def parse_batch(raw, position, end):
+    header, *lines = raw.decode("ascii").splitlines()
+    assert 0 < len(lines) <= end
+    assert header == f"evidence at {position} ({len(lines)} decisions):", header
+    txs = []
+    for seq, line in enumerate(lines, end - len(lines) + 1):
+        match = re.fullmatch(
+            rf"  seq={seq} tx=(frankengit/ref-txn/v2/v1\.0/alg:2/[0-9a-f]{{64}})"
+            rf" outcome=committed principal={OWNER} auth=operator_assertion policy_profile=evaluated_ref_v1_1",
+            line)
+        assert match, f"unexpected decision evidence at {position} for sequence {seq}"
+        txs.append(match[1])
+    return txs
+
+
+def check_history(run, fg, node, count, mode, record):
+    # A historical read selects a head, so step back by its actual batch
+    # size. The initial import owns decision 1 in its own publication.
+    end = count + 1
+    seen = set()
+    sizes = []
+    while end:
+        position = "latest" if end == count + 1 else f"decision:{end}"
+        raw = run(fg, "at", node, TENANT, REPO, position, "evidence")
+        txs = parse_batch(raw, position, end)
+        record(event="batch", last_sequence=end, decisions=len(txs), evidence_sha256=sha(raw))
+        seen.update(txs)
+        sizes.append(len(txs))
+        end -= len(txs)
+    assert len(seen) == count + 1 and sizes.pop() == 1, "duplicate transaction or unexpected seed"
+    sizes.reverse()
+    record(event="history", unique_transactions=len(seen), push_batch_sizes=sizes)
+    if mode == "serial":
+        assert sizes == [1] * count
+    if mode == "multi-ref" and count > 1:
+        assert max(sizes) > 1, "no multi-decision publication observed"
+
+
+def created_refs(stdout, requested):
+    status = [line.split(b"\t") for line in stdout.splitlines() if b"\t" in line]
+    return (len(status) == len(requested)
+            and all(len(row) == 3 and row[0] == b"*" for row in status)
+            and sorted(row[1] for row in status) == sorted(f"{ref}:{ref}".encode() for ref in requested))
+
+
+def trial(fg, git, root, fmt, count, trace, record, mode, compare):
     env = dict(HOME=str(root), LC_ALL="C", PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="git",
                GIT_EXEC_PATH=str(git.parents[1] / "libexec/git-core"))
@@ -104,8 +153,11 @@ def trial(fg, git, root, fmt, count, trace, record):
 
     def inventory(path):
         run(git, "-C", path, "fsck", "--strict", "--no-dangling")
-        return (run(git, "-C", path, "show-ref"),
-                sorted(run(git, "-C", path, "rev-list", "--objects", "--all").splitlines()))
+        objects = sorted(run(git, "-C", path, "rev-list", "--objects", "--all").splitlines())
+        stored = run(git, "-C", path, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)")
+        assert len(objects) == 3 * (count + 1)
+        assert sorted(stored.splitlines()) == sorted(row.split()[0] for row in objects)
+        return run(git, "-C", path, "show-ref"), objects
 
     run(git, "init", "--quiet", "--bare", "--template=", "-b", "main", "--object-format=" + fmt, source)
     run(git, "-C", source, "fast-import", "--quiet", "--done", data=corpus(count))
@@ -130,27 +182,35 @@ def trial(fg, git, root, fmt, count, trace, record):
 
     barrier = threading.Barrier(count, action=start_wave, timeout=60)
 
-    def push(ref):
-        barrier.wait()
+    def push(requested):
+        if mode == "parallel":
+            barrier.wait()
         start = time.monotonic_ns()
-        result = subprocess.run([git, "-C", source, "push", "--porcelain", "--no-progress", target, f"{ref}:{ref}"],
+        result = subprocess.run([git, "-C", source, "push", "--porcelain", "--no-progress", "--no-atomic",
+                                 target, *(f"{ref}:{ref}" for ref in requested)],
                                 cwd=root, env=env, stdout=subprocess.PIPE, timeout=TIMEOUT)
         end = time.monotonic_ns()
-        return dict(ref=ref, elapsed_ns=end-start, offset_ns=start-started, end_ns=end, exit=result.returncode,
-                    created=b"*\t" in result.stdout, stdout_sha256=sha(result.stdout))
+        return dict(ref=requested[0] if len(requested) == 1 else requested, commands=len(requested),
+                    elapsed_ns=end-start, offset_ns=start-started, end_ns=end, exit=result.returncode,
+                    created=created_refs(result.stdout, requested), stdout_sha256=sha(result.stdout))
 
+    requests = [refs] if mode == "multi-ref" else [[ref] for ref in refs]
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    with serve(fg, env, node, count, trace, record) as target, ThreadPoolExecutor(count) as pool:
-        jobs = [pool.submit(push, ref) for ref in refs]
-        samples = [job.result() for job in jobs]
+    with serve(fg, env, node, count, trace, record, len(requests)) as target:
+        if mode == "parallel":
+            with ThreadPoolExecutor(count) as pool:
+                samples = list(pool.map(push, requests))
+        else:
+            start_wave()
+            samples = [push(request) for request in requests]
         elapsed = max(row.pop("end_ns") for row in samples) - started
         for row in samples:
             record(event="push", **row)
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     ordered = sorted(row["elapsed_ns"] for row in samples)
-    accepted = sum(row["exit"] == 0 and row["created"] for row in samples)
-    record(event="wave", accepted=accepted, elapsed_ns=elapsed, accepted_per_s=accepted*1e9/elapsed,
-           p50_ns=ordered[math.ceil(count*.50)-1], p99_ns=ordered[math.ceil(count*.99)-1],
+    accepted = sum(row["commands"] for row in samples if row["exit"] == 0 and row["created"])
+    record(event="wave", requests=len(samples), accepted=accepted, elapsed_ns=elapsed, accepted_per_s=accepted*1e9/elapsed,
+           p50_ns=ordered[math.ceil(len(samples)*.50)-1], p99_ns=ordered[math.ceil(len(samples)*.99)-1],
            user_s=after.ru_utime-before.ru_utime, system_s=after.ru_stime-before.ru_stime)
     with serve(fg, env, node, 0, False, record) as target:
         run(git, "clone", "--quiet", "--mirror", "--template=", target, mirror)
@@ -159,27 +219,37 @@ def trial(fg, git, root, fmt, count, trace, record):
            objects=len(actual[1]), expected_objects=sha(b"\n".join(expected[1])),
            actual_objects=sha(b"\n".join(actual[1])))
     assert accepted == count and actual == expected, "push result or restarted refs and objects differ"
+    if compare:
+        check_history(run, fg, node, count, mode, record)
+    return actual
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Python assertions required")
-    binary, oracle, directory, workers, tracing = sys.argv[1:]
+    binary, oracle, directory, workers, tracing, comparison = sys.argv[1:]
     n = int(workers)
-    assert 1 <= n <= 64 and tracing in ("0", "1")
+    assert 1 <= n <= 64 and tracing in ("0", "1") and comparison in ("0", "1")
+    compare = comparison == "1"
     if tracing == "1" and not shutil.which("strace", path="/usr/bin:/bin"):
         raise SystemExit("WRITER_SYNC_COUNTS=1 requires strace")
     with (Path(directory) / "trials.ndjson").open("x") as log:
         for algorithm in ("sha1", "sha256"):
-            for attempt in ("A", "A-repeat"):
+            baseline = None
+            for attempt in (("serial", "A", "A-repeat", "multi-ref") if compare else ("A", "A-repeat")):
+                mode = "parallel" if attempt in ("A", "A-repeat") else attempt
+
                 def emit(**fields):
-                    print(json.dumps(dict(format=algorithm, attempt=attempt, **fields), sort_keys=True),
+                    print(json.dumps(dict(format=algorithm, attempt=attempt, mode=mode, **fields), sort_keys=True),
                           file=log, flush=True)
 
                 emit(event="begin", writers=n, server_max_in_flight=min(n, MAX_IN_FLIGHT),
                      input_sha256=sha(corpus(n)), traced=tracing == "1")
                 with tempfile.TemporaryDirectory(dir=directory) as tmp:
-                    trial(Path(binary).resolve(strict=True), Path(oracle).resolve(strict=True),
-                          Path(tmp).resolve(), algorithm, n, tracing == "1", emit)
+                    result = trial(Path(binary).resolve(strict=True), Path(oracle).resolve(strict=True),
+                                   Path(tmp).resolve(), algorithm, n, tracing == "1", emit, mode, compare)
+                    if baseline is None:
+                        baseline = result
+                    assert result == baseline, "mirror inventory differs across trials"
                 assert not Path(tmp).exists()
                 emit(event="complete", private_nodes_removed=True)

@@ -3,6 +3,8 @@
 # WRITER_COUNT=64 starts 64 clients against the existing 16-session limit.
 # WRITER_SYNC_COUNTS=1 counts fsync
 # and fdatasync in a separately timed, strace-instrumented Linux run.
+# WRITER_COMPARE=1 adds serial and single non-atomic multi-ref controls
+# and checks persisted decision batch boundaries outside the timed wave.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 # shellcheck source=../../lib.sh
@@ -18,12 +20,13 @@ fge_run pin "$root/oracle/oracle.sh" verify "$pin" || fge_die 'Git pin verificat
 git_bin="${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}/installs/$pin/bin/git"
 fge_context binary_revision "$FG_SOURCE"
 fge_context binary_sha256 "$(fge_digest_file "$FG_BIN")"
-fge_context scope 'Independent disjoint pushes, one server per trial. No multiwriter database or group-commit claim.'
+fge_context scope 'Disjoint refs, one server per trial. No multiwriter database or cross-session batching claim.'
+fge_context writer_compare "${WRITER_COMPARE:-0}"
 work=$(fge_tempdir writers)
 fge_phase action
 rc=0
 python3 -IB "$root/suites/benchmark/disjoint_writers.py" "$FG_BIN" "$git_bin" "$work" \
-  "${WRITER_COUNT:-8}" "${WRITER_SYNC_COUNTS:-0}" || rc=$?
+  "${WRITER_COUNT:-8}" "${WRITER_SYNC_COUNTS:-0}" "${WRITER_COMPARE:-0}" || rc=$?
 fge_phase assert
 if [[ -s $work/trials.ndjson ]]; then
   fge_artifact work/writers/trials.ndjson writer-samples
