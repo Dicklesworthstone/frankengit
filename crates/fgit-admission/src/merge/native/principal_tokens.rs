@@ -127,7 +127,7 @@ where
     .await
 }
 
-struct PrincipalTokenValidation;
+pub(super) struct PrincipalTokenValidation;
 
 impl<S, P> metadata::MetadataValidation<S, P> for PrincipalTokenValidation
 where
