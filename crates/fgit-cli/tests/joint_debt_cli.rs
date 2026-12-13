@@ -693,15 +693,23 @@ fn real_fg_binary_cross_process_joint_budget_live_serve_http_maintenance_doctor_
                         "object_format={fmt_str}&ref=refs/heads/live-fg-{idx}&new_commit={merge_commit}"
                     );
                     let mut ok = false;
+                    let mut key_epoch = 0_u32;
                     for attempt in 0..16_u32 {
                         let req = format!(
-                            "POST {repo_route}/api/v1/source/branches/create HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer {token_ref}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nIdempotency-Key: live-fg-branch-{idx}\r\nConnection: close\r\n\r\n{body}",
+                            "POST {repo_route}/api/v1/source/branches/create HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer {token_ref}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nIdempotency-Key: live-fg-branch-{idx}-{key_epoch}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let (status, resp_body) = http_request(http_addr, &req);
                         if status == 200 || status == 201 {
                             ok = true;
                             break;
+                        }
+                        if status == 409 && resp_body.contains("\"code\":\"AuthorityReceiptStale\"")
+                        {
+                            // A terminal AuthorityReceiptStale refusal is bound to its
+                            // idempotency key; retrying after concurrent checkpoint/outbox
+                            // head advancement requires a fresh idempotency key.
+                            key_epoch = key_epoch.saturating_add(1);
                         }
                         if attempt == 15 {
                             panic!(
