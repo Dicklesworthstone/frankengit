@@ -107,7 +107,17 @@ as a have and no have among the additions, the node can instead select
 just the sorted added IDs. It retains at most one such difference of
 up to 4,096 IDs.
 
-A decoded checkpoint alone establishes neither shortcut. Both require
+A decoded checkpoint alone establishes neither shortcut. The first
+complete unfiltered request for the sole tip after restart uses the
+ordinary walk. With no haves, every ID it finds belongs to the projection
+and appears once. If its count equals the entire membership before any
+tag expansion or partial-clone processing, the walk proves there are no
+disconnected members. After selection and size checks succeed, later
+sessions on that same projection can reuse this result. A checked
+advance can use it as a base. A new projection always gets a separate
+slot, so a late reader cannot update another generation.
+
+Both shortcuts require
 at most 4,096 advertised roots and 4,096 haves. The member count must
 fit both node and frontier budgets, and the visibility walk's edge count
 must fit the selection ceiling. Other requests use the ordinary walks.

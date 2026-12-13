@@ -376,6 +376,81 @@ fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
     }
 }
 
+fn select(
+    view: &VisibleUploadPack,
+    req: &PackRequest,
+    limits: &PackLimits,
+    mut live: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<PackOrderKey>, BTreeSet<GitOid>, usize), NodePackMaterializationRefusal> {
+    view.prepare_selection(
+        req,
+        limits,
+        usize::MAX,
+        &mut |_, _| panic!("no pattern"),
+        &mut live,
+    )
+}
+
+fn check_learned_tip_advance(
+    root: &Path,
+    reopened: OneNode,
+    restored: VisibleUploadPack,
+    clone_request: PackRequest,
+    tree_id: GitOid,
+) {
+    let format = reopened.object_format;
+    let limits = &reopened.selected_pack_limits;
+    let tip = clone_request.wants[0];
+    let clone_expected = select(&restored, &clone_request, limits, &mut || true).unwrap();
+    // Only a checked advance can carry the learned result forward.
+    // A session pinned on the earlier view must keep its original tip.
+    let next_body = commit_bytes(tree_id, &[tip]);
+    let next = git_object_id(format, crypto_object_kind(ObjectType::Commit), &next_body);
+    push_ref_with_objects(
+        &reopened,
+        tip,
+        next,
+        b"refs/heads/public",
+        &[(ObjectType::Commit, next_body)],
+        b"advance-restored",
+    );
+    let advanced = prepare(&reopened).unwrap();
+    let incremental = PackRequest {
+        wants: vec![next],
+        haves: vec![tip],
+        ..clone_request.clone()
+    };
+    let mut advanced_polls = 0;
+    let sent = select(&advanced, &incremental, limits, &mut || {
+        advanced_polls += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(sent.0.len(), 1);
+    assert_eq!(sent.0[0].id, next);
+    assert_eq!(sent.1, *restored.closure.objects());
+    assert!(advanced_polls < 256);
+    assert_eq!(
+        select(&restored, &clone_request, limits, &mut || true).unwrap(),
+        clone_expected
+    );
+    reopened.shutdown().unwrap();
+    let again = OneNode::open_existing(persistent_config(root, format)).unwrap();
+    let cold = prepare(&again).unwrap();
+    assert!(cold.single_tip.get().is_none());
+    assert_eq!(
+        select(
+            &cold,
+            &incremental,
+            &again.selected_pack_limits,
+            &mut || true
+        )
+        .unwrap(),
+        sent
+    );
+    again.shutdown().unwrap();
+}
+
 #[test]
 fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
     use fgit_wire::{ObjectFilter, PackOptions};
@@ -415,11 +490,17 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         initial.push((ObjectType::Commit, body));
         push_ref_with_objects(&node, public, base, branch, &initial, b"wide-base");
         let old = prepare(&node).unwrap();
-        let edges = old.single_tip.as_ref().unwrap().edge_bound;
+        let edges = old.single_tip.get().unwrap().edge_bound;
         assert!(edges >= 2048);
-        assert!(SingleTip::walked(&[base, base], edges).is_some());
-        assert!(SingleTip::walked(&[base, public], edges).is_none());
-        assert!(SingleTip::walked(&vec![base; INDEX_CHECKPOINT_STRIDE + 1], edges).is_none());
+        assert!(SingleTip::walked([base, base].into_iter(), edges).is_some());
+        assert!(SingleTip::walked([base, public].into_iter(), edges).is_none());
+        assert!(
+            SingleTip::walked(
+                std::iter::repeat_n(base, INDEX_CHECKPOINT_STRIDE + 1),
+                edges
+            )
+            .is_none()
+        );
         let tree = tree_bytes(&[(b"100644", b"again", shared)]);
         let tree_id = id(ObjectType::Tree, &tree);
         let body = commit_bytes(tree_id, &[base]);
@@ -433,7 +514,7 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
             b"advance",
         );
         let mut scope = prepare(&node).unwrap();
-        let proof = scope.single_tip.as_ref().unwrap().change.as_ref().unwrap();
+        let proof = scope.single_tip.get().unwrap().change.as_ref().unwrap();
         assert_eq!(proof.base, base);
         assert_eq!(proof.added.len(), 2);
         let reference = OneNode::open_existing(independent_config(&scratch.0, format)).unwrap();
@@ -450,18 +531,6 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
             filter: None,
             options: PackOptions::NONE,
         };
-        let select = |view: &VisibleUploadPack,
-                      req: &PackRequest,
-                      limits: &PackLimits,
-                      mut live: &mut dyn FnMut() -> bool| {
-            view.prepare_selection(
-                req,
-                limits,
-                usize::MAX,
-                &mut |_, _| panic!("no pattern"),
-                &mut live,
-            )
-        };
         let limits = &node.selected_pack_limits;
         let clone_request = PackRequest {
             haves: vec![],
@@ -476,7 +545,7 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
             true
         })
         .unwrap();
-        assert!(fresh.single_tip.take().is_some());
+        assert!(std::mem::take(&mut fresh.single_tip).get().is_some());
         let mut clone_full_polls = 0;
         let clone_expected = select(&fresh, &clone_request, limits, &mut || {
             clone_full_polls += 1;
@@ -484,6 +553,15 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         })
         .unwrap();
         assert_eq!(walked, clone_expected);
+        // Pinned Git 2.54.0 rev-list and cat-file on the same stored packs.
+        assert_eq!(clone_expected.0.len(), 13);
+        assert_eq!(
+            clone_expected.2,
+            match format {
+                GitHashAlgorithm::Sha1 => 78_761,
+                GitHashAlgorithm::Sha256 => 103_577,
+            }
+        );
         assert!(clone_expected.1.is_empty());
         assert_eq!(
             clone_expected
@@ -617,19 +695,49 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         reference.shutdown().unwrap();
         node.shutdown().unwrap();
 
-        let reopened = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let mut reopened = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        reopened.bring_into_service_at_current_head().unwrap();
+        let limits = &reopened.selected_pack_limits;
         let restored = prepare(&reopened).unwrap();
-        assert!(restored.single_tip.is_none());
+        assert!(restored.single_tip.get().is_none());
         assert_eq!(
             reopened
                 .upload_visibility_persistence_stats()
                 .persisted_hits,
             1
         );
+        // An incomplete selection cannot establish reachability. Even if
+        // all wanted objects are present, an extra disconnected member must
+        // keep the shortcut disabled for this projection.
+        let mut excess = prepare(&reopened).unwrap();
+        let mut members = excess.closure.objects().clone();
+        assert!(members.insert(private));
+        excess.closure = Arc::new(PermittedObjectClosure::new(members));
+        assert_eq!(
+            select(&excess, &clone_request, limits, &mut || true).unwrap(),
+            clone_expected
+        );
+        assert!(restored.single_tip.get().is_none());
+        let filtered = PackRequest {
+            filter: Some(ObjectFilter::BlobNone),
+            ..clone_request.clone()
+        };
+        let subset = select(&restored, &filtered, limits, &mut || true).unwrap();
+        assert!(subset.0.len() < clone_expected.0.len());
+        assert!(select(&restored, &clone_request, &short_bytes, &mut || true).is_err());
+        let mut seen = 0;
+        let stopped = select(&restored, &clone_request, limits, &mut || {
+            seen += 1;
+            seen < clone_full_polls
+        })
+        .unwrap_err();
+        assert!(stopped.ended_at_deadline());
+        assert_eq!(seen, clone_full_polls);
         for (req, result, count) in [
             (&request, &expected, full_polls),
             (&clone_request, &clone_expected, clone_full_polls),
         ] {
+            assert!(restored.single_tip.get().is_none());
             let mut restored_polls = 0;
             let selected = select(&restored, req, &reopened.selected_pack_limits, &mut || {
                 restored_polls += 1;
@@ -639,7 +747,20 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
             assert_eq!(&selected, result);
             assert_eq!(restored_polls, count);
         }
-        reopened.shutdown().unwrap();
+        let another = prepare(&reopened).unwrap();
+        assert_eq!(another.single_tip.get().unwrap().tip, tip);
+        let mut warm_polls = 0;
+        assert_eq!(
+            select(&another, &clone_request, limits, &mut || {
+                warm_polls += 1;
+                true
+            })
+            .unwrap(),
+            clone_expected
+        );
+        assert_eq!(warm_polls, walked_polls);
+
+        check_learned_tip_advance(&scratch.0, reopened, restored, clone_request, tree_id);
     }
 }
 
@@ -850,7 +971,7 @@ fn check_decoded_seed_merge(root: &Path, node: &OneNode, source: &MemorySource) 
         let facts = Arc::as_ptr(&seed.facts);
         let old_len = seed.objects.len();
         let next = advance(seed, usize::MAX).unwrap();
-        assert!(next.single_tip.is_none());
+        assert!(next.single_tip.get().is_none());
         assert_eq!(objects == Arc::as_ptr(&next.objects), !shared);
         assert_eq!(facts == Arc::as_ptr(&next.facts), !shared);
         assert_eq!(next.objects.len(), old_len + source.objects.len());

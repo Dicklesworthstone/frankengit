@@ -33,7 +33,7 @@ use fgit_pack::basename_path_hash;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 pub(crate) mod object_info;
 mod partial_clone;
@@ -536,13 +536,13 @@ struct ProjectionKey<'a> {
 // every member is reachable from it. A checked monotone advance preserves
 // the entire old set and adds exactly the delta keys. Keep at most one
 // such difference, never an old projection or a chain of predecessors.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct SingleTip {
     tip: GitOid,
-    /// Charged by the complete visibility walk, including duplicate edges
-    /// and gitlinks. Bounds a selection walk, which skips gitlinks.
+    /// Visibility charge including gitlinks, or the ceiling under which
+    /// a complete selection walk succeeded after restore.
     edge_bound: usize,
-    change: Option<Arc<TipChange>>,
+    change: Option<TipChange>,
 }
 
 #[derive(Debug)]
@@ -552,10 +552,13 @@ struct TipChange {
 }
 
 impl SingleTip {
-    fn walked(roots: &[GitOid], edge_bound: usize) -> Option<Self> {
+    fn walked(mut roots: impl ExactSizeIterator<Item = GitOid>, edge_bound: usize) -> Option<Self> {
         // A branch and its symbolic HEAD may advertise the same ID.
-        let (&tip, aliases) = roots.split_first()?;
-        if roots.len() > INDEX_CHECKPOINT_STRIDE || aliases.iter().any(|&id| id != tip) {
+        if roots.len() > INDEX_CHECKPOINT_STRIDE {
+            return None;
+        }
+        let tip = roots.next()?;
+        if roots.any(|id| id != tip) {
             return None;
         }
         Some(Self {
@@ -566,16 +569,16 @@ impl SingleTip {
     }
 
     fn advance(&self, roots: &[GitOid], delta: &ProjectionDelta) -> Option<Self> {
-        let mut next = Self::walked(roots, delta.totals.total_edges)?;
+        let mut next = Self::walked(roots.iter().copied(), delta.totals.total_edges)?;
         // Bound both memory and work between the merge's cancellation polls.
         if delta.objects.len() <= INDEX_CHECKPOINT_STRIDE && delta.objects.contains_key(&next.tip) {
             let mut added = Vec::new();
             if added.try_reserve_exact(delta.objects.len()).is_ok() {
                 added.extend(delta.objects.keys().copied());
-                next.change = Some(Arc::new(TipChange {
+                next.change = Some(TipChange {
                     base: self.tip,
                     added,
-                }));
+                });
             }
         }
         Some(next)
@@ -588,7 +591,9 @@ struct VisibleProjection {
     /// `None` only when no cache key could be built; such a projection is
     /// used by its own session and never published.
     key: Option<StoredKey>,
-    single_tip: Option<SingleTip>,
+    /// Shared only by sessions pinned to these immutable tables. Empty on
+    /// disk restore until a complete selection independently walks the tip.
+    single_tip: Arc<OnceLock<SingleTip>>,
     closure: Arc<PermittedObjectClosure>,
     tag_targets: Arc<BTreeMap<GitOid, GitOid>>,
     path_hashes: Arc<BTreeMap<GitOid, u64>>,
@@ -646,7 +651,13 @@ impl VisibleProjection {
         } = graph;
         Self {
             key: key.map(StoredKey::from_projection_key),
-            single_tip: key.and_then(|key| SingleTip::walked(key.roots, totals.total_edges)),
+            single_tip: Arc::new(
+                key.and_then(|key| {
+                    SingleTip::walked(key.roots.iter().copied(), totals.total_edges)
+                })
+                .map(OnceLock::from)
+                .unwrap_or_default(),
+            ),
             closure: Arc::new(closure),
             tag_targets: Arc::new(tag_targets),
             path_hashes: Arc::new(path_hashes),
@@ -690,7 +701,7 @@ impl VisibleProjection {
 /// rebuilt from canonical authority whenever missing, corrupt, or stale.
 pub struct VisibleUploadPack {
     basis: PublicationBasis,
-    single_tip: Option<SingleTip>,
+    single_tip: Arc<OnceLock<SingleTip>>,
     closure: Arc<PermittedObjectClosure>,
     repository: AdmissionUploadPackRepository,
     pub(super) tags: tags::TagProjection,
@@ -719,7 +730,7 @@ impl VisibleUploadPack {
         limits: &PackLimits,
         source: &impl PermittedClosureTraversalSource,
     ) -> Result<Option<(Vec<GitOid>, BTreeSet<GitOid>)>, NodePackMaterializationRefusal> {
-        let Some(proof) = &self.single_tip else {
+        let Some(proof) = self.single_tip.get() else {
             return Ok(None);
         };
         let members = self.closure.objects();
@@ -803,7 +814,8 @@ impl VisibleUploadPack {
         load_pattern: &mut partial_clone::PatternLoader<'_>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(Vec<PackOrderKey>, BTreeSet<GitOid>, usize), NodePackMaterializationRefusal> {
-        let (mut ids, held) = if shallow::requested(request) {
+        let shallow = shallow::requested(request);
+        let (mut ids, held) = if shallow {
             (Vec::new(), BTreeSet::new())
         } else {
             let source = PreparedGraphSelection {
@@ -823,6 +835,13 @@ impl VisibleUploadPack {
                 )?,
             }
         };
+        // Before any partial-clone restoration or tag expansion, an
+        // ordinary walk yields distinct members of this exact closure.
+        // Equal cardinality therefore excludes disconnected members.
+        let walked_all = !shallow
+            && request.filter.is_none()
+            && request.haves.is_empty()
+            && ids.len() == self.closure.objects().len();
         self.select_partial(&mut ids, request, limits, load_pattern, live)?;
         if request.options.include_tag() {
             self.tags.extend_selected(&mut ids, limits, live)?;
@@ -872,6 +891,19 @@ impl VisibleUploadPack {
         // Source adapters look up metadata by identity without retaining a
         // second map. The writer independently applies its frozen pack order.
         keys.sort_unstable_by_key(|key| key.id);
+        // Publish only after all selection checks succeed. A racing reader
+        // can only establish the same result for this immutable projection.
+        if walked_all
+            && self.single_tip.get().is_none()
+            && let [want] = request.wants.as_slice()
+            && let Some(proof) = SingleTip::walked(
+                self.repository.advertised_refs().iter().map(|r| r.oid),
+                self.max_edges,
+            )
+            && proof.tip == *want
+        {
+            let _ = self.single_tip.set(proof);
+        }
         Ok((keys, held, expanded_bytes))
     }
 
@@ -1102,7 +1134,7 @@ impl OneNode {
         repository.object_info_enabled = self.service_config.upload_pack_object_info_enabled();
         Ok(VisibleUploadPack {
             basis: materialized.basis().clone(),
-            single_tip: projection.single_tip.clone(),
+            single_tip: Arc::clone(&projection.single_tip),
             closure,
             repository,
             tags,
@@ -2108,7 +2140,7 @@ impl ProjectionDelta {
         source.checkpoint()?;
         let single_tip = seed
             .single_tip
-            .as_ref()
+            .get()
             .and_then(|base| base.advance(key.roots, &self));
         if !self.objects.is_empty() {
             cache.retire_idle_seed(&seed, key.binding.generation());
@@ -2117,7 +2149,7 @@ impl ProjectionDelta {
         // older reader keeps its own snapshot, even on a stopped merge.
         let mut next = Arc::try_unwrap(seed).unwrap_or_else(|prev| VisibleProjection {
             key: None,
-            single_tip: None,
+            single_tip: Arc::default(),
             closure: Arc::clone(&prev.closure),
             tag_targets: Arc::clone(&prev.tag_targets),
             objects: Arc::clone(&prev.objects),
@@ -2127,7 +2159,9 @@ impl ProjectionDelta {
             checkpoint: std::sync::OnceLock::new(),
         });
         next.key = Some(StoredKey::from_projection_key(key));
-        next.single_tip = single_tip;
+        // Even a uniquely owned projection can have pinned session readers.
+        // Never let their late selection populate the new generation.
+        next.single_tip = Arc::new(single_tip.map(OnceLock::from).unwrap_or_default());
         next.totals = self.totals;
         next.checkpoint = std::sync::OnceLock::new();
         if !self.objects.is_empty() {
