@@ -376,6 +376,155 @@ fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
     }
 }
 
+#[test]
+fn roots_keep_their_observed_kind_before_and_after_a_later_edge() {
+    use fgit_types::{
+        CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, RepositoryAuthorityHeadId,
+    };
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut source = MemorySource::new(format);
+        let blob = source.put(ObjectType::Blob, b"shared".to_vec());
+        let base = source.tree(&[(b"100644", b"original", blob)]);
+        let child = source.tree(&[]);
+        let limits = PackLimits {
+            max_entries: 4,
+            ..PackLimits::default()
+        };
+        let binding = |generation, byte| {
+            CacheBinding::new(
+                RepositoryId::from_bytes([1; 16]),
+                RepositoryAuthorityHeadId::from_digest(
+                    DigestAlgorithmId::try_new(1).unwrap(),
+                    CANONICAL_CODEC_VERSION,
+                    DigestBytes::try_new(&[byte; 32]).unwrap(),
+                ),
+                generation,
+                CacheScope::new(OpaqueHandle::new(VISIBLE_PROJECTION_CACHE_SCOPE).unwrap()),
+            )
+        };
+        let original = ProjectionKey {
+            binding: binding(HeadGeneration::FIRST, 1),
+            format,
+            limits: &limits,
+            maximum_object_bytes: limits.max_object_bytes,
+            max_edges: MAX_DISCLOSURE_EDGES,
+            roots: &[base],
+        };
+        let seed = Arc::new(VisibleProjection::new(
+            Some(&original),
+            project_visible_graph(&source, &source.admitted(), [base], &limits).unwrap(),
+        ));
+        let earlier =
+            project_visible_graph(&source, &source.admitted(), [base, child], &limits).unwrap();
+        let memo = ProjectionMemo {
+            objects: &earlier.objects,
+            facts: &earlier.facts,
+        };
+        for child_first in [true, false] {
+            for valid in [true, false] {
+                // Order the roots by their real native IDs. With child first,
+                // its actual kind is the only constraint when the edge arrives.
+                let mode: &[u8] = if valid { b"40000" } else { b"100644" };
+                let parent = (0..256)
+                    .map(|n| source.tree(&[(mode, format!("child{n}").as_bytes(), child)]))
+                    .find(|&id| (child < id) == child_first)
+                    .unwrap();
+                let roots = [base, parent, child, child];
+                let key = ProjectionKey {
+                    binding: binding(HeadGeneration::FIRST.next().unwrap(), 2),
+                    roots: &roots,
+                    ..original
+                };
+                let admitted = source.admitted();
+                let full = |memo| {
+                    walk_visible_graph(
+                        &source,
+                        &admitted,
+                        roots,
+                        &limits,
+                        MAX_DISCLOSURE_EDGES,
+                        memo,
+                    )
+                };
+                let delta = || try_incremental_delta_walk(&source, &admitted, &key, &seed);
+                if !valid {
+                    assert!(delta().unwrap().is_none());
+                    expect_code(full(None), RefusalCode::EvidenceInvalid);
+                    expect_code(full(Some(&memo)), RefusalCode::EvidenceInvalid);
+                    continue;
+                }
+                let fresh = full(None).unwrap();
+                assert_eq!(full(Some(&memo)).unwrap(), fresh);
+                assert_eq!(
+                    fresh.closure.objects(),
+                    &BTreeSet::from([base, blob, parent, child])
+                );
+                assert_eq!(fresh.totals.total_edges, 2);
+                source.polls.set(0);
+                source.reads.borrow_mut().clear();
+                source.header_reads.borrow_mut().clear();
+                let additions = delta().unwrap().unwrap();
+                let polls = source.polls.get();
+                let mut expected = [child, parent];
+                expected.sort();
+                assert_eq!(*source.reads.borrow(), expected);
+                assert!(source.header_reads.borrow().is_empty());
+                let next = additions
+                    .apply(
+                        &source,
+                        &key,
+                        Arc::clone(&seed),
+                        &VisibleProjectionCache::default(),
+                    )
+                    .unwrap();
+                assert_eq!(*next.objects, fresh.objects);
+                assert_eq!(*next.closure, fresh.closure);
+                assert_eq!(*next.facts, fresh.facts);
+                assert_eq!(*next.path_hashes, fresh.path_hashes);
+                assert_eq!(next.totals, fresh.totals);
+                for stop in [1, polls / 2, polls] {
+                    source.polls.set(0);
+                    source.stop_at.set(stop);
+                    assert!(matches!(delta(), Err(error) if error.ended_at_deadline()));
+                    source.stop_at.set(usize::MAX);
+                    assert!(delta().unwrap().is_some());
+                }
+            }
+        }
+        // Streaming bundle selection can resolve a direct blob root from
+        // its header alone. A later tree edge still has to agree with it.
+        for valid in [true, false] {
+            let mode: &[u8] = if valid { b"100644" } else { b"40000" };
+            let parent = (0..1024)
+                .map(|n| source.tree(&[(mode, format!("entry{n}").as_bytes(), blob)]))
+                .find(|&id| blob < id)
+                .unwrap();
+            source.reads.borrow_mut().clear();
+            source.header_reads.borrow_mut().clear();
+            let result = walk_within_edge_budget_and_root_blobs(
+                &source,
+                &source.admitted(),
+                [parent, blob],
+                &limits,
+                1,
+                None,
+                true,
+            );
+            if valid {
+                assert_eq!(
+                    result.unwrap().closure.objects(),
+                    &BTreeSet::from([blob, parent])
+                );
+            } else {
+                expect_code(result, RefusalCode::EvidenceInvalid);
+            }
+            assert_eq!(*source.reads.borrow(), [parent]);
+            assert_eq!(*source.header_reads.borrow(), [blob, parent]);
+        }
+    }
+}
+
 // The real persisted checkpoint predates the marker commit. Supply only the
 // new bodies so the delta cannot accidentally reread anything in the base.
 fn check_decoded_seed_merge(root: &Path, node: &OneNode, source: &MemorySource) {

@@ -117,9 +117,14 @@ The ID returned by that seek must still match exactly. The check polls
 before each seek and every 4,096 inspected entries, including entries
 that appear only in historical admission.
 
-When consecutive names refer to the same object with the same required
-kind, the walk shares their lookup in the pending and known object maps.
-It still charges and polls every edge. A change of kind forces a new
+The full and incremental walks keep one kind constraint per admitted ID
+they visit. If an edge reaches the object first, its read must agree with
+that edge. If an advertised root is read first, its observed kind constrains
+all later edges, even after it leaves the queue. Only completed reads or
+revalidated cached facts enter the visible graph.
+
+Consecutive names that require the same object and kind share a lookup.
+The walk still charges and polls every edge. A change of kind forces a new
 check. The graph retains every name and edge in order. The pack-order
 hint uses the minimum across all names, including nonadjacent ones.
 

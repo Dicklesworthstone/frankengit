@@ -1732,7 +1732,6 @@ fn try_incremental_delta_walk(
     let mut boundary_hits = BTreeSet::new();
     let mut delta_required = BTreeMap::<GitOid, Option<ObjectType>>::new();
     let mut delta_pending = BTreeMap::<GitOid, bool>::new();
-    let mut delta_known = BTreeMap::<GitOid, ObjectType>::new();
     let mut delta_tag_targets = BTreeMap::new();
     let mut delta_objects = BTreeMap::new();
     let mut delta_path_hashes = BTreeMap::new();
@@ -1771,7 +1770,10 @@ fn try_incremental_delta_walk(
         if delta_objects.len().is_multiple_of(DISCLOSURE_ADVICE_STRIDE) {
             source.advise_pending(&mut delta_pending);
         }
-        if delta_required.get(&id) == Some(&Some(ObjectType::Blob)) {
+        let Some(required_kind) = delta_required.get_mut(&id) else {
+            return Ok(None);
+        };
+        if *required_kind == Some(ObjectType::Blob) {
             let header = match source.load_header(id) {
                 Ok(header) => header,
                 Err(err) if is_deadline_or_budget_class_stop(&err) => return Err(err),
@@ -1782,7 +1784,6 @@ fn try_incremental_delta_walk(
             if kind != ObjectType::Blob {
                 return Ok(None);
             }
-            delta_known.insert(id, kind);
             delta_objects.insert(
                 id,
                 partial_clone::FilterObject {
@@ -1818,9 +1819,7 @@ fn try_incremental_delta_walk(
             Some(next) => next,
             None => return Ok(None),
         };
-        if let Some(Some(expected)) = delta_required.get(&id)
-            && kind != *expected
-        {
+        if constrain_kind(required_kind, kind).is_err() {
             return Ok(None);
         }
 
@@ -1876,8 +1875,6 @@ fn try_incremental_delta_walk(
             };
             delta_tag_targets.insert(id, *target);
         }
-        delta_known.insert(id, kind);
-
         for edge in checked_edge_runs(source, &edges) {
             let (child, expected) = edge?;
             if child.is_zero() || child.algorithm() != format {
@@ -1888,31 +1885,20 @@ fn try_incremental_delta_walk(
                     return Ok(None);
                 }
                 boundary_hits.insert(child);
-            } else {
-                if !admitted.objects().contains(&child) {
-                    return Ok(None);
-                }
-                if let Some(actual) = delta_known.get(&child)
-                    && *actual != expected
-                {
-                    return Ok(None);
-                }
-                if let Some(previous) = delta_required.get_mut(&child) {
-                    if let Some(first) = *previous
-                        && first != expected
-                    {
-                        return Ok(None);
-                    }
-                    if previous.is_none() {
-                        *previous = Some(expected);
-                    }
-                } else {
-                    if delta_required.len() >= delta_max_objects {
-                        return Ok(None);
-                    }
-                    delta_required.insert(child, Some(expected));
-                    delta_pending.insert(child, false);
-                }
+            } else if enqueue(
+                format,
+                admitted,
+                child,
+                Some(expected),
+                delta_max_objects,
+                &mut delta_required,
+                &mut delta_pending,
+            )
+            .is_err()
+            {
+                // As with the other speculative checks, let the full walk
+                // establish the refusal in canonical order.
+                return Ok(None);
             }
         }
 
@@ -2119,7 +2105,6 @@ fn walk_within_edge_budget_and_root_blobs(
     let maximum = usize::try_from(limits.max_entries).unwrap_or(usize::MAX);
     let mut required = BTreeMap::<GitOid, Option<ObjectType>>::new();
     let mut pending = BTreeMap::new();
-    let mut known = BTreeMap::<GitOid, ObjectType>::new();
     let mut tag_targets = BTreeMap::new();
     let mut objects = BTreeMap::new();
     let mut path_hashes = BTreeMap::new();
@@ -2153,7 +2138,10 @@ fn walk_within_edge_budget_and_root_blobs(
             source.advise_pending(&mut pending);
         }
         let remembered = memo.and_then(|memo| memo.objects.get(&id).map(|object| (memo, object)));
-        let root_blob = if blob_root_headers && required.get(&id) == Some(&None) {
+        let required_kind = required
+            .get_mut(&id)
+            .ok_or_else(|| disclosure_refusal(RefusalCode::EvidenceInvalid))?;
+        let root_blob = if blob_root_headers && required_kind.is_none() {
             let header = source.load_header(id);
             source.checkpoint()?;
             let header = header?;
@@ -2165,7 +2153,7 @@ fn walk_within_edge_budget_and_root_blobs(
         // walk needs only its kind and size (frankengit-8xyq). Reading the
         // header keeps every ls-remote and fetch independent of blob bytes,
         // and a blob's body is read and verified only when a pack selects it.
-        if required.get(&id) == Some(&Some(ObjectType::Blob)) || root_blob.is_some() {
+        if *required_kind == Some(ObjectType::Blob) || root_blob.is_some() {
             let (kind, size) = if let Some(header) = root_blob {
                 header
             } else if let Some((_, object)) = remembered {
@@ -2180,7 +2168,7 @@ fn walk_within_edge_budget_and_root_blobs(
             // metadata. The pack source checks that limit before any selected
             // body allocation, and verifies the body before emitting bytes.
             require_kind(kind, ObjectType::Blob)?;
-            known.insert(id, kind);
+            *required_kind = Some(kind);
             objects.insert(
                 id,
                 partial_clone::FilterObject {
@@ -2206,9 +2194,7 @@ fn walk_within_edge_budget_and_root_blobs(
             if bytes > limits.max_total_expanded_bytes {
                 return Err(disclosure_refusal(RefusalCode::ResourceBudgetExceeded));
             }
-            if let Some(Some(expected)) = required.get(&id) {
-                require_kind(object.kind, *expected)?;
-            }
+            constrain_kind(required_kind, object.kind)?;
             if object.kind == ObjectType::Blob {
                 has_untyped_blob_root = true;
             }
@@ -2222,7 +2208,6 @@ fn walk_within_edge_budget_and_root_blobs(
                 id,
                 object.kind,
                 &object.edges,
-                &mut known,
                 &mut tag_targets,
                 &mut required,
                 &mut pending,
@@ -2244,9 +2229,7 @@ fn walk_within_edge_budget_and_root_blobs(
         if bytes > limits.max_total_expanded_bytes {
             return Err(disclosure_refusal(RefusalCode::ResourceBudgetExceeded));
         }
-        if let Some(Some(expected)) = required.get(&id) {
-            require_kind(kind, *expected)?;
-        }
+        constrain_kind(required_kind, kind)?;
         if kind == ObjectType::Blob {
             has_untyped_blob_root = true;
         }
@@ -2303,7 +2286,6 @@ fn walk_within_edge_budget_and_root_blobs(
             id,
             kind,
             &edges,
-            &mut known,
             &mut tag_targets,
             &mut required,
             &mut pending,
@@ -2338,7 +2320,7 @@ fn walk_within_edge_budget_and_root_blobs(
     }
     source.checkpoint()?;
     Ok(VisibleGraph {
-        closure: PermittedObjectClosure::new(known.into_keys().collect()),
+        closure: PermittedObjectClosure::new(objects.keys().copied().collect()),
         tag_targets,
         objects,
         path_hashes,
@@ -2368,7 +2350,7 @@ fn checked_edge_runs<'a>(
     })
 }
 
-/// Records a loaded object's kind and tag target, and admits its edges.
+/// Records a loaded object's tag target and admits its edges.
 fn visit_edges(
     source: &impl VisibilitySource,
     admitted: &PermittedObjectClosure,
@@ -2376,7 +2358,6 @@ fn visit_edges(
     id: GitOid,
     kind: ObjectType,
     edges: &[(GitOid, ObjectType)],
-    known: &mut BTreeMap<GitOid, ObjectType>,
     tag_targets: &mut BTreeMap<GitOid, GitOid>,
     required: &mut BTreeMap<GitOid, Option<ObjectType>>,
     pending: &mut BTreeMap<GitOid, bool>,
@@ -2387,12 +2368,8 @@ fn visit_edges(
         };
         tag_targets.insert(id, *target);
     }
-    known.insert(id, kind);
     for edge in checked_edge_runs(source, edges) {
         let (child, expected) = edge?;
-        if let Some(actual) = known.get(&child) {
-            require_kind(*actual, expected)?;
-        }
         enqueue(
             source.format(),
             admitted,
@@ -2506,11 +2483,8 @@ fn enqueue(
         return Err(disclosure_refusal(RefusalCode::ObjectHeaderInvalid));
     }
     if let Some(previous) = required.get_mut(&id) {
-        if let (Some(first), Some(next)) = (*previous, expected) {
-            require_kind(first, next)?;
-        }
-        if previous.is_none() {
-            *previous = expected;
+        if let Some(kind) = expected {
+            constrain_kind(previous, kind)?;
         }
         return Ok(());
     }
@@ -2525,6 +2499,22 @@ fn enqueue(
     required.insert(id, expected);
     pending.insert(id, false);
     Ok(())
+}
+
+// An admitted ID stays in the map after leaving the queue. Either an
+// incoming edge or the read of an untyped root can establish its kind
+// first. Bind it before visiting outgoing edges, including self references.
+fn constrain_kind(
+    slot: &mut Option<ObjectType>,
+    kind: ObjectType,
+) -> Result<(), NodePackMaterializationRefusal> {
+    match *slot {
+        Some(previous) => require_kind(previous, kind),
+        None => {
+            *slot = Some(kind);
+            Ok(())
+        }
+    }
 }
 
 fn require_kind(
