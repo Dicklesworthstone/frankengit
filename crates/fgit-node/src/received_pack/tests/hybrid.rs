@@ -398,6 +398,44 @@ fn warm_overlapping_custody_replays_the_self_contained_hybrid_without_rewriting_
         let converted = converted.into_bytes().unwrap();
         assert_ne!(converted, expected);
         selective::assert_objects(&converted, format, &[retained, base, child], &[]);
+        // Ordinary selective output breaks equal-depth ties by FIFO source.
+        // With the thin source first, its forward REF wins over the native OFS.
+        let thin_first = fixture(
+            format,
+            &[
+                Input::Whole(retained.to_vec()),
+                Input::Ref(
+                    oid(format, base),
+                    literal_delta(base.len(), child),
+                    child.to_vec(),
+                ),
+                Input::Whole(base.to_vec()),
+            ],
+        );
+        assert_eq!(converted, thin_first.raw);
+        // With native custody first, keep both native compressed members,
+        // reframe the OFS as a REF, then append the independent thin entry.
+        let second = &parsed.entries()[1];
+        let start = usize::try_from(second.offset).unwrap();
+        let (_, header) =
+            fgit_pack::decode_entry_header(&native[start..], &limits, &mut || true).unwrap();
+        let Some(ParsedDeltaBase::Ofs { consumed, .. }) = &second.delta_base else {
+            panic!("expected an OFS delta in the native suffix");
+        };
+        let mut native_ref = native[..start + header].to_vec();
+        native_ref[8..12].copy_from_slice(&3u32.to_be_bytes());
+        native_ref[start] += 0x10; // type 6 -> 7, preserving every size bit
+        native_ref.extend_from_slice(oid(format, base).as_bytes());
+        native_ref.extend_from_slice(
+            &native[start + header + *consumed..native.len() - format.digest_len()],
+        );
+        let independent_end = usize::try_from(source.pack.entries()[1].offset).unwrap();
+        native_ref.extend_from_slice(&source.raw[12..independent_end]);
+        match format {
+            GitHashAlgorithm::Sha1 => native_ref.extend(sha1_digest(&native_ref)),
+            GitHashAlgorithm::Sha256 => native_ref.extend(sha256_digest(&native_ref)),
+        }
+        assert_ne!(native_ref, converted);
         let exact = PackLimits {
             max_entries: original.object_count(),
             max_total_expanded_bytes: original.total_object_bytes(),
@@ -443,14 +481,22 @@ fn warm_overlapping_custody_replays_the_self_contained_hybrid_without_rewriting_
                 .unwrap();
             assert_eq!(mixed.receipt().profile(), "received-pack-mixed-v1");
             assert_eq!(mixed.into_bytes().unwrap(), expected);
+            let plain = cold
+                .try_reuse(&selected, &limits, false, &mut || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plain.receipt().ofs_delta_count(), 0);
+            assert_eq!(plain.receipt().ref_delta_count(), 1);
+            let plain = plain.into_bytes().unwrap();
             assert_eq!(
-                cold.try_reuse(&selected, &limits, false, &mut || true)
-                    .unwrap()
-                    .unwrap()
-                    .into_bytes()
-                    .unwrap(),
-                converted
+                &plain,
+                if native_first {
+                    &native_ref
+                } else {
+                    &converted
+                }
             );
+            selective::assert_objects(&plain, format, &[retained, base, child], &[]);
             let mut small = exact.clone();
             small.max_input_bytes -= 1;
             assert!(
