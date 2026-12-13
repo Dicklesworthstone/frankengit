@@ -211,10 +211,9 @@ payload streams these segments without allocating a combined compressed buffer.
 
 ### Selective entries and overlapping representations
 
-Selective reuse starts only after the complete-run paths miss. A live cache
-first tries the single eligible hybrid layout described below. Ordinary
-selective reuse considers
-verified representations of the requested identities, never emits a duplicate,
+Selective reuse starts only after the complete-run paths miss. The selector
+can first try one mixed layout as described below. Ordinary selective reuse
+considers verified representations of the requested identities, never emits a duplicate,
 and does not copy an unwanted entry just to retain its delta support. A whole
 object is an immediately available root; a delta becomes available when its
 selected parent has a usable representation or its external parent has the
@@ -312,10 +311,17 @@ match the complete self-contained suffix in order. The suffix stays contiguous
 in its original byte order. The selector rechecks source integrity, the
 combined graph, current envelope and the newly framed output's full SHA-256.
 
-A missing source, different digest or incompatible request leaves ordinary
-selection available. Cancellation ends the request. A later eligible join
-can replace the hint. Replay gives no guarantee across restarts, eviction,
-or a different complete cover.
+After restart, the node can also reconstruct this layout from two independently
+revalidated sources. When one is thin and the other self-contained, there is
+only one possible self-contained suffix. The selector tries the thin source
+first regardless of slot order, under the same capability, membership, graph,
+integrity and budget checks. This path computes new checksums. It has no
+historical digest to compare against.
+
+A failed partition, different live digest or incompatible request leaves
+ordinary selection available. Cancellation ends the request. A later eligible
+join can replace the hint. Eviction or a different complete cover can change
+the representation.
 
 ### Capture from native output
 
@@ -545,8 +551,8 @@ writer; request cancellation still stops the request.
   counts and graph limits; rewritten OFS entries count as REF entries.
   `source_pack_count()` counts the distinct retained source allocations used,
   even when only part of each source is emitted.
-- `received-pack-replay-v1` records a verified selective prefix followed by
-  the entire previously generated native run. It counts preserved OFS and
+- `received-pack-mixed-v1` records a verified selective prefix followed by
+  one complete self-contained run. It counts preserved OFS and
   emitted REF deltas separately, with zero external bases. Both components
   come from retained sources on this request.
 

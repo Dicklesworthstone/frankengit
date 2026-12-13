@@ -371,13 +371,35 @@ pub(super) fn select(
         );
         state.last_hybrid
     };
-    if allow_ofs_delta
-        && held.is_empty()
-        && let Some(hint) = replay
-        && hint.count as usize == keys.len()
-        && let Some(pack) = replay_hybrid(&snapshot, keys, limits, hint, live)?
-    {
-        return Ok(Some(pack));
+    if allow_ofs_delta && held.is_empty() {
+        let mixed = if let Some(hint) = replay.filter(|hint| hint.count as usize == keys.len())
+            && let Some(source) = snapshot
+                .iter()
+                .position(|entry| entry.receipt.checksum == hint.suffix)
+        {
+            mixed_run(&snapshot[..=source], keys, limits, live)?
+                .filter(|pack| pack.receipt.sha256 == hint.sha256)
+        } else if let [first, second] = snapshot.as_slice() {
+            // Cold restoration has no layout hint, and disk slot order can
+            // invert the pair. A thin source and one self-contained source
+            // admit only one possible independent suffix. Never reorder
+            // the real snapshot or try permutations on a miss.
+            match (
+                first.receipt.external_base_count,
+                second.receipt.external_base_count,
+            ) {
+                (0, 1..) => {
+                    mixed_run(&[Arc::clone(second), Arc::clone(first)], keys, limits, live)?
+                }
+                (1.., 0) => mixed_run(&snapshot, keys, limits, live)?,
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if mixed.is_some() {
+            return Ok(mixed);
+        }
     }
     let Some(resolved) = resolve(&snapshot, keys, held, limits, true, live)? else {
         return Ok(None);
@@ -396,24 +418,20 @@ pub(super) fn select(
     materialize(&snapshot, keys, choices, limits, held, None, live)
 }
 
-/// Reconstruct the earlier prefix without letting the new native run unlock
-/// competing delta variants. Only one FIFO partition is tried. Every missing
+/// Resolve the prefix without letting the complete final run unlock
+/// competing delta variants. Only one partition is tried. Every missing
 /// identity must match the intact suffix in sorted order, with nothing left
 /// over. The ordinary graph and aggregate envelope checks still cover both.
-fn replay_hybrid(
+fn mixed_run(
     snapshot: &[Arc<Entry>],
     keys: &[PackOrderKey],
     limits: &PackLimits,
-    hint: super::hybrid::Replay,
     live: &mut impl Deadline,
 ) -> Result<Option<ReceivedPackPayload>, PackError> {
-    let Some(source) = snapshot
-        .iter()
-        .position(|entry| entry.receipt.checksum == hint.suffix)
-    else {
+    let Some((entry, prefix)) = snapshot.split_last() else {
         return Ok(None);
     };
-    let entry = &snapshot[source];
+    let source = prefix.len();
     let receipt = &entry.receipt;
     if source == 0
         || entry.objects.len() >= keys.len()
@@ -430,13 +448,13 @@ fn replay_hybrid(
     }
     // Partial resolution allocates by key count. Bound that scratch by
     // current pinned membership even if all original prefix sources left.
-    let membership = snapshot[..=source]
+    let membership = snapshot
         .iter()
         .fold(0usize, |n, entry| n.saturating_add(entry.objects.len()));
     if membership < keys.len() {
         return Ok(None);
     }
-    let Some(resolved) = resolve(&snapshot[..source], keys, &[], limits, false, live)? else {
+    let Some(resolved) = resolve(prefix, keys, &[], limits, false, live)? else {
         return Ok(None);
     };
     let mut choices = Vec::new();
@@ -462,8 +480,7 @@ fn replay_hybrid(
     if local != entry.objects.len() || !intact(entry, live)? {
         return Ok(None);
     }
-    let pack = materialize(snapshot, keys, choices, limits, &[], Some(source), live)?;
-    Ok(pack.filter(|pack| pack.receipt.sha256 == hint.sha256))
+    materialize(snapshot, keys, choices, limits, &[], Some(source), live)
 }
 
 /// A closed subset of an exact selection. Missing objects have no retained

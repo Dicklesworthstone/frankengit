@@ -351,7 +351,7 @@ fn warm_overlapping_custody_replays_the_self_contained_hybrid_without_rewriting_
             .unwrap()
             .unwrap();
         let receipt = replay.receipt();
-        assert_eq!(receipt.profile(), "received-pack-replay-v1");
+        assert_eq!(receipt.profile(), "received-pack-mixed-v1");
         assert_eq!(receipt.source_pack_count(), 2);
         assert_eq!(receipt.ofs_delta_count(), 1);
         assert_eq!(receipt.ref_delta_count(), 0);
@@ -412,6 +412,63 @@ fn warm_overlapping_custody_replays_the_self_contained_hybrid_without_rewriting_
             .unwrap()
             .unwrap();
         assert_eq!(bounded.into_bytes().unwrap(), expected);
+        // A fresh process can restore the suffix in an earlier disk slot
+        // than the original thin pack. Neither slot order carries authority.
+        for native_first in [true, false] {
+            let cold = ReceivedPackCache::new(cache.max_bytes());
+            if !native_first {
+                retain(&cold, &source);
+            }
+            let metadata = cache.state.lock().unwrap().entries[1].objects.clone();
+            cold.retain_verified(
+                &parsed,
+                metadata.into_iter(),
+                &offsets,
+                &limits,
+                &mut || true,
+            )
+            .unwrap();
+            if native_first {
+                assert!(
+                    cold.try_reuse(&selected, &limits, true, &mut || true)
+                        .unwrap()
+                        .is_none()
+                );
+                retain(&cold, &source);
+            }
+            assert!(cold.state.lock().unwrap().last_hybrid.is_none());
+            let mixed = cold
+                .try_reuse(&selected, &exact, true, &mut || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(mixed.receipt().profile(), "received-pack-mixed-v1");
+            assert_eq!(mixed.into_bytes().unwrap(), expected);
+            assert_eq!(
+                cold.try_reuse(&selected, &limits, false, &mut || true)
+                    .unwrap()
+                    .unwrap()
+                    .into_bytes()
+                    .unwrap(),
+                converted
+            );
+            let mut small = exact.clone();
+            small.max_input_bytes -= 1;
+            assert!(
+                cold.try_reuse(&selected, &small, true, &mut || true)
+                    .unwrap()
+                    .is_none()
+            );
+            {
+                let mut state = cold.state.lock().unwrap();
+                let entry = Arc::get_mut(&mut state.entries[usize::from(!native_first)]).unwrap();
+                entry.binding[0] ^= 1;
+            }
+            assert!(
+                cold.try_reuse(&selected, &limits, true, &mut || true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         for case in 0..5 {
             let mut smaller = limits.clone();
             match case {

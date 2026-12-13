@@ -94,9 +94,9 @@ impl ReceivedPackReceipt {
     #[must_use]
     pub const fn profile(&self) -> &'static str {
         if self.selective {
-            // Only a replay can carry an intact OFS run after a selective prefix.
+            // An intact OFS run follows a selective prefix.
             if self.ofs_delta_count != 0 {
-                return "received-pack-replay-v1";
+                return "received-pack-mixed-v1";
             }
             return if self.external_base_count == 0 {
                 "received-pack-select-v1"
