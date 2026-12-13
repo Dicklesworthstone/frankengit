@@ -345,6 +345,63 @@ def oversized_preflight(fmt, ordered):
     assert f.count() == 'xx'
     case(fmt, f'{profile}-oversized-preflight-preserves-custody', rejected=rejected, successor=f.tip)
 
+def interrupted_tag(fmt):
+    f = Fixture(fmt, 'tag-interrupted', tail="sleep 30 & echo $! > '{pids}'; wait")
+    ref = 'refs/tags/v1'
+    options = [*f.scope, '--trusted-local', '--object-format', fmt, '--ref', ref]
+    mutation = [*options, '--principal', PRINCIPAL]
+    watch = f.args()
+    watch[watch.index(REF)] = ref
+    watch.extend(['--workflow-step-timeout-secs', '1'])
+
+    def annotate(version):
+        message = f.home / f'annotation-{version}'
+        message.write_text(f'Release annotation {version}\n')
+        receipt = json.loads(invoke('annotate', [
+            'tag', 'annotate', *mutation, '--idempotency-key', f'annotate-{version}',
+            '--target', f.tip, '--target-kind', 'commit', '--timestamp', str(version),
+            '--tagger', 'Release <release@example.invalid>', '--message-file', message,
+        ]))
+        assert receipt['command_committed'] and receipt['node_closed']
+        tag = json.loads(invoke('read-tag', ['tag', 'show', *options]))
+        assert tag['peeled'] == f.tip and tag['tip'] != f.tip
+        return tag['tip']
+
+    def poll(label):
+        rows = [json.loads(line) for line in invoke(label, watch, 1).splitlines()]
+        summary = rows[-1]
+        assert summary['requires_reconciliation'] and summary['node_closed'], summary
+        assert summary['committed_check_decisions'] == 0 and f.count() == 'x'
+        result, = [row['poll'] for row in rows if row['type'] == 'workflow_watch_poll']
+        assert not result['execution_settled']
+        return result
+
+    first = annotate(1)
+    stopped = poll('time-out-tag')
+    assert stopped['event']['tag_tip'] == first
+    run, = stopped['dispatch']['runs']
+    assert run['source_tag_tip'] == first and run['executed_commit'] == f.tip
+    assert not run['workspaces_closed'] and not run['succeeded']
+    step, = run['execution']['jobs'][0]['steps']
+    assert step['outcome'] == 'timed_out' and step['workspace_retained'], step
+    assert not alive(int(f.pids.read_text()))
+    custody = Path(os.fsdecode(bytes.fromhex(stopped['event']['custody_directory_hex'])))
+    assert (custody / 'event.json').is_file()
+    for entry in ('settled', 'check-sources'):
+        assert not (custody / entry).exists()
+    deleted = json.loads(invoke('delete-tag', ['tag', 'delete', *mutation, '--expected-tip', first,
+                                               '--idempotency-key', 'delete-first']))
+    assert deleted['command_committed'] and deleted['node_closed']
+    next_tip = annotate(2)
+    assert first != next_tip
+    blocked = poll('block-reannotated-tag')
+    assert blocked['state'] == 'blocked_unresolved' and blocked['dispatch'] is None, blocked
+    for entry in ('settled', 'check-sources'):
+        assert not (custody / entry).exists()
+    case(fmt, 'interrupted-tag-fences-new-annotation', original=first, successor=next_tip,
+         peeled=f.tip, effects=1, step=step['outcome'])
+
+
 def tag_definition_refusal(fmt):
     f = Fixture(fmt, 'tag-definition-refusal')
     ref = 'refs/tags/v1'
@@ -553,6 +610,7 @@ for fmt in ('sha1','sha256'):
     oversized_preflight(fmt, ordered=False)
     oversized_preflight(fmt, ordered=True)
     tag_definition_refusal(fmt)
+    interrupted_tag(fmt)
     failed_report(fmt, 'batch')
     failed_report(fmt, 'child')
     stop_during_settled_output(fmt)
