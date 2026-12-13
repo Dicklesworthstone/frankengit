@@ -205,7 +205,7 @@ fn read_regular_bounded(path: &Path) -> Result<Option<String>, String> {
     let mut file = crate::bounded_file::open_readonly(path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut buf = Vec::new();
-    file.by_ref()
+    Read::by_ref(&mut file)
         .take((MAX_STORE_BYTES as u64) + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -393,7 +393,7 @@ fn encode_dead_letter_line(entry: &NotificationDeadLetterEntry) -> String {
         lowercase_hex(entry.recipient.as_bytes()),
         lowercase_hex(entry.channel_kind.as_bytes()),
         lowercase_hex(entry.target_redacted.as_bytes()),
-        entry.payload_root.algorithm().get(),
+        entry.payload_root.algorithm().code_point(),
         lowercase_hex(entry.payload_root.bytes().as_bytes()),
         entry.attempts,
         lowercase_hex(entry.terminal_reason.as_bytes()),
@@ -421,7 +421,7 @@ fn read_dead_letter_file(path: &Path) -> Result<Vec<NotificationDeadLetterEntry>
         let recipient = PrincipalId::from_hex(cols[3]).map_err(|_| "bad recipient")?;
         let channel_kind = decode_hex_utf8(cols[4])?;
         let target_redacted = decode_hex_utf8(cols[5])?;
-        let alg = DigestAlgorithmId::try_new(cols[6].parse::<u8>().map_err(|_| "bad alg")?)
+        let alg = DigestAlgorithmId::try_new(cols[6].parse::<u16>().map_err(|_| "bad alg")?)
             .map_err(|_| "invalid digest alg")?;
         let digest_raw = decode_hex(cols[7])?;
         let payload_root = Digest::new(
