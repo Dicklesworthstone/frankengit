@@ -412,6 +412,57 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
 }
 
 #[test]
+fn adding_an_existing_ancestor_as_a_root_shares_indexes_and_saves_the_new_binding() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            ancestor,
+            ..
+        } = super::super::fixture_with_configuration(format, b"old".to_vec(), |cfg| {
+            cfg.with_persistent_upload_visibility(true)
+        });
+        let first = prepare(&node).unwrap();
+        let cache = &node.service_config.upload_visibility_cache;
+        let before = cache.entry.read().unwrap().as_ref().unwrap().clone();
+        push_ref_with_objects(
+            &node,
+            zero_oid(format),
+            ancestor,
+            b"refs/tags/baseline",
+            &[],
+            b"visibility-existing-ancestor",
+        );
+        let next = prepare(&node).unwrap();
+        let after = cache.entry.read().unwrap().as_ref().unwrap().clone();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(&before.tag_targets, &after.tag_targets));
+        assert_ne!(
+            before.key.as_ref().unwrap().roots,
+            after.key.as_ref().unwrap().roots
+        );
+        assert_rebound_projection(&node, &first, &next);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &next, "existing ancestor");
+        assert_eq!(
+            node.upload_visibility_persistence_stats()
+                .incremental_deltas,
+            1
+        );
+        node.shutdown().unwrap();
+
+        let cold = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let restored = prepare(&cold).unwrap();
+        assert_eq!(cold.upload_visibility_persistence_stats().persisted_hits, 1);
+        assert_same_projection(&next, &restored);
+        assert_eq!(
+            next.repository().advertised_refs(),
+            restored.repository().advertised_refs()
+        );
+        cold.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn differential_push_sequence_including_force_push_and_ref_deletions() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let Fixture {
@@ -541,6 +592,9 @@ fn differential_push_sequence_including_force_push_and_ref_deletions() {
             3
         );
         assert_eq!(step4.tags.peels.get(&tag_id), Some(&commit3_id));
+        assert!(!step3.objects.contains_key(&tag_id));
+        assert!(!Arc::ptr_eq(&step3.objects, &step4.objects));
+        assert!(Arc::ptr_eq(&step3.path_hashes, &step4.path_hashes));
         drop(hidden);
         assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step4, "4-annotated-tag");
 

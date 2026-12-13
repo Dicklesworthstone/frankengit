@@ -1148,7 +1148,7 @@ fn decode_and_verify_projection(
         key: Some(stored_key),
         checkpoint: std::sync::OnceLock::new(),
         closure: Arc::new(closure),
-        tag_targets,
+        tag_targets: Arc::new(tag_targets),
         path_hashes: Arc::new(path_hashes),
         objects: Arc::new(objects),
         facts: Arc::new(facts),
