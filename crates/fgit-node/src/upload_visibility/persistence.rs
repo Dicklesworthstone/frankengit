@@ -305,10 +305,12 @@ pub(super) fn store_persisted_projection(
     write_result
 }
 
-/// Checks whether sorted `oids` is a subset of `admitted.objects()` in linear
-/// time over the sorted sets, honoring cancellation checkpoints periodically.
-fn sorted_oids_subset_of(
-    oids: &[GitOid],
+/// Both callers supply strictly increasing, unique IDs, from a BTreeSet or
+/// the checked on-disk table. Merge dense regions linearly. After scanning
+/// one bit-width of the admitted count, seek to the next required ID. This
+/// bounds work per gap by O(log A) even after a large branch disappears.
+pub(super) fn sorted_oids_subset_of<'a>(
+    oids: impl ExactSizeIterator<Item = &'a GitOid>,
     admitted: &PermittedObjectClosure,
     checkpoint: &dyn Fn() -> Result<(), NodePackMaterializationRefusal>,
 ) -> Result<bool, NodePackMaterializationRefusal> {
@@ -316,56 +318,30 @@ fn sorted_oids_subset_of(
     if oids.len() > admitted_set.len() {
         return Ok(false);
     }
-    let mut admitted_iter = admitted_set.iter();
-    let mut current = admitted_iter.next();
-    for (idx, needed) in oids.iter().enumerate() {
-        if idx.is_multiple_of(CHECKPOINT_STRIDE) {
-            checkpoint()?;
-        }
+    let seek_after = usize::BITS - admitted_set.len().leading_zeros();
+    let mut candidates = admitted_set.range(..);
+    let mut inspected = 0_usize;
+    for needed in oids {
+        let mut skipped = 0;
         loop {
-            match current {
-                None => return Ok(false),
-                Some(candidate) if candidate < needed => {
-                    current = admitted_iter.next();
-                }
-                Some(candidate) if candidate == needed => {
-                    current = admitted_iter.next();
-                    break;
-                }
-                Some(_) => return Ok(false),
+            // Poll on the side we actually advance, including non-matches.
+            if inspected.is_multiple_of(CHECKPOINT_STRIDE) {
+                checkpoint()?;
             }
-        }
-    }
-    Ok(true)
-}
-
-/// Checks whether every OID in `subset` is in `admitted` in linear merge order.
-pub(super) fn btreeset_subset_of_admitted(
-    subset: &std::collections::BTreeSet<GitOid>,
-    admitted: &PermittedObjectClosure,
-    checkpoint: &dyn Fn() -> Result<(), NodePackMaterializationRefusal>,
-) -> Result<bool, NodePackMaterializationRefusal> {
-    let admitted_set = admitted.objects();
-    if subset.len() > admitted_set.len() {
-        return Ok(false);
-    }
-    let mut admitted_iter = admitted_set.iter();
-    let mut current = admitted_iter.next();
-    for (idx, needed) in subset.iter().enumerate() {
-        if idx.is_multiple_of(CHECKPOINT_STRIDE) {
-            checkpoint()?;
-        }
-        loop {
-            match current {
-                None => return Ok(false),
-                Some(candidate) if candidate < needed => {
-                    current = admitted_iter.next();
-                }
-                Some(candidate) if candidate == needed => {
-                    current = admitted_iter.next();
-                    break;
-                }
-                Some(_) => return Ok(false),
+            let Some(candidate) = candidates.next() else {
+                return Ok(false);
+            };
+            inspected += 1;
+            match candidate.cmp(needed) {
+                std::cmp::Ordering::Equal => break,
+                std::cmp::Ordering::Greater => return Ok(false),
+                std::cmp::Ordering::Less => skipped += 1,
+            }
+            if skipped == seek_after {
+                checkpoint()?;
+                // A lower bound can be a successor. Require equality above
+                // before advancing to the next requested ID.
+                candidates = admitted_set.range(*needed..);
             }
         }
     }
@@ -1139,7 +1115,7 @@ fn decode_and_verify_projection(
     };
     let exact_key_match = stored_key.matches(requested_key);
     let subset_ok = if exact_key_match {
-        sorted_oids_subset_of(&oids, admitted, checkpoint)?
+        sorted_oids_subset_of(oids.iter(), admitted, checkpoint)?
     } else {
         false
     };

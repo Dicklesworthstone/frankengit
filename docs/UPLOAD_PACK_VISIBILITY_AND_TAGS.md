@@ -107,8 +107,21 @@ breadth-first order, counting duplicates and skipped tree edges. Cancellation
 or deadline exhaustion stops the request. An inconclusive search, including
 one that hits the work limit, takes the ordinary seeded walk under the
 original limits. That walk prunes unreachable objects after a real rewind.
-The membership check still scales with the retained set. The new view
-always has its own basis and advertisement.
+The new view always has its own basis and advertisement.
+
+Restoring an exact checkpoint and advancing a warm view both check the
+sorted retained IDs against the current admitted set. A dense match uses
+a linear merge. After skipping as many admitted IDs as there are bits in
+the admitted count, the merge seeks directly to the next required ID.
+The ID returned by that seek must still match exactly. The check polls
+before each seek and every 4,096 inspected entries, including entries
+that appear only in historical admission.
+
+When consecutive names refer to the same object with the same required
+kind, the walk shares their lookup in the pending and known object maps.
+It still charges and polls every edge. A change of kind forces a new
+check. The graph retains every name and edge in order. The pack-order
+hint uses the minimum across all names, including nonadjacent ones.
 
 ### Bounded reuse of the on-disk checkpoint
 

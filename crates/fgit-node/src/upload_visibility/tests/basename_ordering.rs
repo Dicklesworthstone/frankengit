@@ -142,6 +142,95 @@ fn many_names_retain_one_hint_within_the_existing_unique_object_limit() {
 }
 
 #[test]
+fn duplicate_edges_preserve_names_charges_kind_conflicts_and_interrupts() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut source = MemorySource::new(format);
+        let a = source.put(ObjectType::Blob, vec![1]);
+        let b = source.put(ObjectType::Blob, vec![2]);
+        let names = [
+            (&b"100644"[..], &b"a"[..], a),
+            (b"100755", b"b", a),
+            (b"100644", b"c", b),
+            (b"100644", b"d", a),
+            (b"100644", b"e", a),
+        ];
+        let tree = source.tree(&names);
+        let admitted = source.admitted();
+        let limits = PackLimits::default();
+        let walk = |budget, memo: Option<&ProjectionMemo<'_>>| {
+            walk_visible_graph(&source, &admitted, [tree], &limits, budget, memo)
+        };
+        let fresh = walk(names.len(), None).unwrap();
+        assert_eq!(fresh.totals.total_edges, names.len());
+        assert_eq!(fresh.objects[&tree].edges.len(), names.len());
+        let facts = &fresh.facts[&tree];
+        assert_eq!(facts.names.len(), names.len());
+        let mut expected = BTreeMap::new();
+        for (index, &(_, name, id)) in names.iter().enumerate() {
+            assert_eq!(facts.names[index].as_ref(), name);
+            assert_eq!(fresh.objects[&tree].edges[index], (id, ObjectType::Blob));
+            let hint = basename_path_hash(name);
+            expected
+                .entry(id)
+                .and_modify(|v: &mut u64| *v = (*v).min(hint))
+                .or_insert(hint);
+        }
+        assert_eq!(fresh.path_hashes, expected);
+        let memo = ProjectionMemo {
+            objects: &fresh.objects,
+            facts: &fresh.facts,
+        };
+        assert_eq!(walk(names.len(), Some(&memo)).unwrap(), fresh);
+        for seed in [None, Some(&memo)] {
+            expect_code(
+                walk(names.len() - 1, seed),
+                RefusalCode::ResourceBudgetExceeded,
+            );
+        }
+        let conflict = source.tree(&[(b"100644", b"a", a), (b"40000", b"b", a)]);
+        expect_code(
+            project_visible_graph(&source, &source.admitted(), [conflict], &limits),
+            RefusalCode::EvidenceInvalid,
+        );
+
+        // Stop in the middle of a run, before the next distinct child.
+        let edges = [(a, ObjectType::Blob); 5];
+        source.polls.set(0);
+        source.stop_at.set(3);
+        let stopped = checked_edge_runs(&source, &edges).collect::<Result<Vec<_>, _>>();
+        assert!(matches!(stopped, Err(error) if error.ended_at_deadline()));
+        assert_eq!(source.polls.get(), 3);
+        source.polls.set(0);
+        source.stop_at.set(usize::MAX);
+        let runs = checked_edge_runs(&source, &edges)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(runs, [edges[0]]);
+        assert_eq!(source.polls.get(), edges.len());
+    }
+}
+
+#[test]
+fn wide_hint_reduction_can_stop_and_retry_across_a_run_boundary() {
+    let mut source = MemorySource::new(GitHashAlgorithm::Sha256);
+    let a = source.put(ObjectType::Blob, vec![1]);
+    let b = source.put(ObjectType::Blob, vec![2]);
+    let mut edges = vec![(a, ObjectType::Blob); 8193];
+    edges.extend([(b, ObjectType::Blob), (a, ObjectType::Blob)]);
+    let mut hints = vec![u64::MAX; edges.len()];
+    hints[4096] = 1;
+    hints[8193] = 10;
+    hints[8194] = 2;
+    source.stop_at.set(1);
+    let stopped = merge_path_hints(&source, &edges, &hints, &mut BTreeMap::new());
+    assert!(matches!(stopped, Err(error) if error.ended_at_deadline()));
+    source.stop_at.set(usize::MAX);
+    let mut result = BTreeMap::from([(b, 4)]);
+    merge_path_hints(&source, &edges, &hints, &mut result).unwrap();
+    assert_eq!(result, BTreeMap::from([(a, 1), (b, 4)]));
+}
+
+#[test]
 fn cancellation_during_name_hashing_does_not_publish_a_partial_hint() {
     let mut source = MemorySource::new(GitHashAlgorithm::Sha256);
     let blob = source.put(ObjectType::Blob, b"body".to_vec());
@@ -163,7 +252,7 @@ fn cancellation_during_name_hashing_does_not_publish_a_partial_hint() {
     ));
     // Hints are merged only from a complete result.
     if let Ok((hints, _names)) = hinted {
-        merge_path_hints(&edges, &hints, &mut hashes);
+        merge_path_hints(&source, &edges, &hints, &mut hashes).unwrap();
     }
     assert!(hashes.is_empty());
 }

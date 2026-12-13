@@ -1659,7 +1659,7 @@ fn try_incremental_delta_walk(
 
     // Dynamically prove every object retained from `prev` is still admitted at
     // this authenticated authority head (never assume GC did not run).
-    if !persistence::btreeset_subset_of_admitted(prev.closure.objects(), admitted, &|| {
+    if !persistence::sorted_oids_subset_of(prev.closure.objects().iter(), admitted, &|| {
         source.checkpoint()
     })? {
         return Ok(None);
@@ -1828,8 +1828,8 @@ fn try_incremental_delta_walk(
         }
         delta_known.insert(id, kind);
 
-        for &(child, expected) in &edges {
-            source.checkpoint()?;
+        for edge in checked_edge_runs(source, &edges) {
+            let (child, expected) = edge?;
             if child.is_zero() || child.algorithm() != format {
                 return Ok(None);
             }
@@ -1875,7 +1875,7 @@ fn try_incremental_delta_walk(
         } else {
             (Arc::clone(&empty_hints), Arc::clone(&empty_names))
         };
-        merge_path_hints(&edges, &hints, &mut delta_path_hashes);
+        merge_path_hints(source, &edges, &hints, &mut delta_path_hashes)?;
         delta_objects.insert(
             id,
             partial_clone::FilterObject {
@@ -1933,7 +1933,10 @@ fn try_incremental_delta_walk(
         source.checkpoint()?;
         Arc::make_mut(&mut next.tag_targets).extend(delta_tag_targets);
     }
-    for (child, hint) in delta_path_hashes {
+    for (index, (child, hint)) in delta_path_hashes.into_iter().enumerate() {
+        if index.is_multiple_of(HINT_CHECKPOINT_STRIDE) {
+            source.checkpoint()?;
+        }
         if next.path_hashes.get(&child).is_none_or(|old| hint < *old) {
             Arc::make_mut(&mut next.path_hashes).insert(child, hint);
         }
@@ -2124,7 +2127,7 @@ fn walk_within_edge_budget_and_root_blobs(
                 &mut required,
                 &mut pending,
             )?;
-            merge_path_hints(&object.edges, &stored.hints, &mut path_hashes);
+            merge_path_hints(source, &object.edges, &stored.hints, &mut path_hashes)?;
             objects.insert(id, object.clone());
             facts.insert(id, stored.clone());
             continue;
@@ -2214,7 +2217,7 @@ fn walk_within_edge_budget_and_root_blobs(
         } else {
             (Arc::clone(&empty_hints), Arc::clone(&empty_names))
         };
-        merge_path_hints(&edges, &hints, &mut path_hashes);
+        merge_path_hints(source, &edges, &hints, &mut path_hashes)?;
         objects.insert(
             id,
             partial_clone::FilterObject {
@@ -2248,6 +2251,23 @@ fn walk_within_edge_budget_and_root_blobs(
     })
 }
 
+/// Each edge has already been charged. Poll every occurrence, including
+/// duplicates. Between consecutive identical edges neither the selected
+/// closure nor the child's required kind can change. Only the map lookup
+/// is shared. Keep the original edges for sparse paths and pack selection.
+fn checked_edge_runs<'a>(
+    source: &'a impl VisibilitySource,
+    edges: &'a [(GitOid, ObjectType)],
+) -> impl Iterator<Item = Result<(GitOid, ObjectType), NodePackMaterializationRefusal>> + 'a {
+    let mut previous = None;
+    edges.iter().filter_map(move |edge| {
+        if let Err(error) = source.checkpoint() {
+            return Some(Err(error));
+        }
+        (previous.replace(edge) != Some(edge)).then_some(Ok(*edge))
+    })
+}
+
 /// Records a loaded object's kind and tag target, and admits its edges.
 fn visit_edges(
     source: &impl VisibilitySource,
@@ -2268,9 +2288,8 @@ fn visit_edges(
         tag_targets.insert(id, *target);
     }
     known.insert(id, kind);
-    for &(child, expected) in edges {
-        source.checkpoint()?;
-        // Every edge is checked, including one into an already loaded root.
+    for edge in checked_edge_runs(source, edges) {
+        let (child, expected) = edge?;
         if let Some(actual) = known.get(&child) {
             require_kind(*actual, expected)?;
         }
@@ -2287,18 +2306,36 @@ fn visit_edges(
     Ok(())
 }
 
-/// Keeps the minimum hint per object across every tree that names it.
+const HINT_CHECKPOINT_STRIDE: usize = 4096;
+
+/// Reduce adjacent names locally before merging into the global minimum.
+/// Commit and tag edges carry no name hints.
 fn merge_path_hints(
+    source: &impl VisibilitySource,
     edges: &[(GitOid, ObjectType)],
     hints: &[u64],
     path_hashes: &mut BTreeMap<GitOid, u64>,
-) {
-    for (&(child, _), &hint) in edges.iter().zip(hints) {
+) -> Result<(), NodePackMaterializationRefusal> {
+    let mut minimum = u64::MAX;
+    let mut names = edges.iter().zip(hints).enumerate().peekable();
+    while let Some((index, ((child, _), &hint))) = names.next() {
+        if index != 0 && index.is_multiple_of(HINT_CHECKPOINT_STRIDE) {
+            source.checkpoint()?;
+        }
+        minimum = minimum.min(hint);
+        if names
+            .peek()
+            .is_some_and(|(_, ((next, _), _))| next == child)
+        {
+            continue;
+        }
         path_hashes
-            .entry(child)
-            .and_modify(|previous| *previous = (*previous).min(hint))
-            .or_insert(hint);
+            .entry(*child)
+            .and_modify(|previous| *previous = (*previous).min(minimum))
+            .or_insert(minimum);
+        minimum = u64::MAX;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -248,6 +248,70 @@ fn assert_interruptible_checkpoint_read(node: &OneNode, root: &Path, format: Git
 }
 
 #[test]
+fn current_admission_is_exact_and_interruptible_across_sparse_history() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let oid = |n: u32| {
+            let width = format.digest_len() * 2;
+            GitOid::from_hex(format, &format!("{n:0width$x}")).unwrap()
+        };
+        let admitted = PermittedObjectClosure::new((1..=16_384).map(|n| oid(2 * n)).collect());
+        let source = MemorySource::new(format);
+        let check = |ids: &[GitOid]| {
+            persistence::sorted_oids_subset_of(ids.iter(), &admitted, &|| source.checkpoint())
+        };
+        let last = oid(32_768);
+        // The first two IDs have a long historical gap between them. A
+        // checkpoint only on every 4096th requested ID cannot interrupt it.
+        let sparse = [oid(2), last];
+        source.stop_at.set(2);
+        assert!(matches!(check(&sparse), Err(error) if error.ended_at_deadline()));
+        source.stop_at.set(usize::MAX);
+        assert!(check(&sparse).unwrap());
+        let sha1 = GitOid::from_hex(GitHashAlgorithm::Sha1, &"01".repeat(20)).unwrap();
+        let sha256 = GitOid::from_hex(GitHashAlgorithm::Sha256, &"01".repeat(32)).unwrap();
+        let (native, foreign) = match format {
+            GitHashAlgorithm::Sha1 => (sha1, sha256),
+            GitHashAlgorithm::Sha256 => (sha256, sha1),
+        };
+        let single = PermittedObjectClosure::new(BTreeSet::from([native]));
+        for id in [native, foreign] {
+            assert_eq!(
+                persistence::sorted_oids_subset_of([id].iter(), &single, &|| Ok(())).unwrap(),
+                id == native
+            );
+        }
+        for ids in [
+            vec![],
+            vec![oid(1)],
+            vec![oid(2), oid(32_767), last],
+            vec![oid(2), oid(32_770)],
+            vec![oid(16_384), last],
+            vec![foreign],
+            admitted.objects().iter().copied().collect(),
+            (1..=16_385).map(|n| oid(n * 2)).collect(),
+        ] {
+            let expected = ids.iter().all(|id| admitted.objects().contains(id));
+            assert_eq!(check(&ids).unwrap(), expected);
+            let set: BTreeSet<_> = ids.iter().copied().collect();
+            assert_eq!(
+                persistence::sorted_oids_subset_of(set.iter(), &admitted, &|| source.checkpoint())
+                    .unwrap(),
+                expected
+            );
+        }
+
+        // The retained side fits in one poll interval, but the merge
+        // visits twice as many admitted entries, with no long gap.
+        let alternating: Vec<_> = (1..=4096).map(|n| oid(n * 4)).collect();
+        source.polls.set(0);
+        source.stop_at.set(2);
+        assert!(matches!(check(&alternating), Err(error) if error.ended_at_deadline()));
+        source.stop_at.set(usize::MAX);
+        assert!(check(&alternating).unwrap());
+    }
+}
+
+#[test]
 fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut source = MemorySource::new(format);
