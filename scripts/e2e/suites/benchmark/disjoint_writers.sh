@@ -4,8 +4,8 @@
 # WRITER_SYNC_COUNTS=1 counts fsync
 # and fdatasync in a separately timed, strace-instrumented Linux run.
 # WRITER_COMPARE=1 adds serial and single non-atomic multi-ref controls
-# and checks persisted decision batch boundaries outside the timed wave.
-# At 64 it also checks separate 63-, 65- and 129-command single pushes.
+# and checks persisted decisions, cache-disabled restart and physical placement.
+# At 64 it also checks single pushes at both object and decision boundaries.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 # shellcheck source=../../lib.sh

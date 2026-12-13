@@ -118,6 +118,18 @@ pub(super) struct PendingRefEvidence {
 }
 
 impl PendingRefEvidence {
+    /// Only coalesce writes that will share the same store result. In
+    /// particular, the same key with different bytes must still conflict.
+    /// Scan at most 64 entries, newest first for consecutive ref commands.
+    /// Flush takes the entries, so neither a retry nor a replan can inherit
+    /// a successful placement from a previous group.
+    fn contains(&self, key: &ImmutableKey, frame: &[u8]) -> bool {
+        self.entries
+            .iter()
+            .rev()
+            .any(|(pending, bytes)| pending == key && bytes == frame)
+    }
+
     pub(super) async fn flush<S, C>(
         &mut self,
         store: &S,
@@ -303,6 +315,9 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         self.check()?;
         let key = admission_immutable_key(namespace, repository, root)
             .map_err(AdmissionMaterializationRefusal::Key)?;
+        if self.pending.contains(&key, &frame) {
+            return self.check();
+        }
         let bytes = key.as_bytes().len().saturating_add(frame.len());
         if self.pending.entries.len() == MAX_IMMUTABLE_BATCH_ITEMS
             || bytes > MAX_IMMUTABLE_BATCH_BYTES.saturating_sub(self.pending.bytes)
@@ -348,6 +363,11 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
         self.check()?;
         let key = admission_immutable_key(namespace, repository, root)
             .map_err(AdmissionMaterializationRefusal::Key)?;
+        // Compare the borrowed closure before charging a second copy or
+        // dispatching a full group. Each RCR still binds its own exact root.
+        if self.pending.contains(&key, frame) {
+            return self.check();
+        }
         let bytes = key.as_bytes().len().saturating_add(frame.len());
         if self.pending.entries.is_empty()
             || self.pending.entries.len() == MAX_IMMUTABLE_BATCH_ITEMS

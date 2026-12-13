@@ -61,6 +61,10 @@ def serve(fg, env, node, writers, trace, record, requests=1):
         cmd += ["--receive-principal", OWNER, "--max-in-flight", str(min(writers, MAX_IN_FLIGHT))]
         if trace:
             cmd = ["strace", "-f", "-q", "-c", "-e", "trace=fsync,fdatasync", "-o", sync, *cmd]
+    else:
+        # Force the restarted clone to read canonical objects. A retained
+        # receive pack could otherwise hide a missing durable placement.
+        cmd += ["--received-pack-cache-mib", "0", "--pack-cache-mib", "0"]
     with subprocess.Popen(cmd, cwd=node.parent, env=env, stdout=subprocess.PIPE, start_new_session=True) as proc:
         try:
             with selectors.DefaultSelector() as poll:
@@ -139,6 +143,23 @@ def check_history(run, fg, node, count, mode, record):
         assert sizes == [BATCH_LIMIT] * full + ([tail] if tail else []), sizes
 
 
+def check_placement(node, seed, objects, mode, record):
+    # Each separate push adds three tiny objects. The single-transport
+    # corpus always fits one receive group (at most 129 * 3 new objects).
+    bulk = mode == "multi-ref" and len(objects - seed) >= 64
+    loose = list((node / "objects").glob("*/*/*"))
+    segments = list((node / "segments").glob("*/*.seg"))
+    residue = list((node / "staging").iterdir())
+    record(event="placement", loose=len(loose), segments=len(segments),
+           segment_bytes=sum(path.stat().st_size for path in segments),
+           staged=len(residue), expected_segments=int(bulk))
+    assert not residue, "private staging survived writer drain"
+    assert len(segments) == int(bulk), "unexpected number of durable receive segments"
+    assert all(path.is_file() and path.stat().st_size for path in segments)
+    expected = seed if bulk else objects
+    assert sorted(path.name for path in loose) == sorted(expected), "unexpected loose object inventory"
+
+
 def created_refs(stdout, requested):
     status = [line.split(b"\t") for line in stdout.splitlines() if b"\t" in line]
     return (len(status) == len(requested)
@@ -175,6 +196,10 @@ def trial(fg, git, root, fmt, count, trace, record, mode, compare):
     run(git, "init", "--quiet", "--bare", "--template=", "-b", "main", "--object-format=" + fmt, seed)
     run(git, "-C", seed, "fast-import", "--quiet", "--done", data=corpus(0))
     run(fg, "import", node, TENANT, REPO, OWNER, "base", seed)
+    if compare:
+        base = set(run(git, "-C", seed, "cat-file", "--batch-all-objects",
+                       "--batch-check=%(objectname)").decode("ascii").splitlines())
+        assert len(base) == 3
 
     # Start the wave when the last worker arrives. Thread creation belongs
     # to setup, while launching each Git process is part of its sample.
@@ -225,6 +250,7 @@ def trial(fg, git, root, fmt, count, trace, record, mode, compare):
     assert accepted == count and actual == expected, "push result or restarted refs and objects differ"
     if compare:
         check_history(run, fg, node, count, mode, record)
+        check_placement(node, base, {row.split()[0].decode("ascii") for row in actual[1]}, mode, record)
     return actual
 
 
@@ -244,7 +270,8 @@ if __name__ == "__main__":
         if n == BATCH_LIMIT:
             # Keep the same listener ceiling. Only the number of commands
             # in one transport changes. Keep these out of the matched A/A.
-            for count in (n - 1, n + 1, 2 * n + 1):
+            # 21 and 22 commands place 63 and 66 new objects respectively.
+            for count in (21, 22, n - 1, n + 1, 2 * n + 1):
                 trials.append((f"boundary-{count}", "multi-ref", count))
     with (Path(directory) / "trials.ndjson").open("x") as log:
         for algorithm in ("sha1", "sha256"):

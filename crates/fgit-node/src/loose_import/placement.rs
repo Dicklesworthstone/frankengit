@@ -20,11 +20,7 @@ use fgit_types::GitOid;
 
 const CHUNK_OBJECTS: usize = 256;
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
-/// Minimum total object count at which bulk local imports switch from loose
-/// per-object files to durable immutable batch segments (analogous to upstream
-/// Git's `transfer.unpackLimit`; avoids tiny-segment fragmentation on small
-/// imports while eliminating thousands of per-object `fsync`s on bulk imports).
-pub(super) const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
+pub(super) use crate::receive_staging::SEGMENT_BATCH_MIN_OBJECTS;
 pub(super) const SEGMENT_ESTIMATED_OVERHEAD_PER_OBJECT: usize = 512;
 pub(super) const SEGMENT_TARGET_ENCODED_BYTES: usize = 14 * 1024 * 1024;
 
@@ -210,56 +206,25 @@ impl Placements<'_> {
         if self.objects.is_empty() {
             return Ok(());
         }
-        let reserved_bytes = self
-            .objects
+        let pending_objects = std::mem::take(&mut self.objects);
+        self.bytes = 0;
+        if self.segment_batches
+            && let Some(staging) = self.deferred
+        {
+            let result =
+                staging.stage_segment(self.node, &pending_objects, &mut || control.is_live());
+            return control.after(result, node_error);
+        }
+        let reserved_bytes = pending_objects
             .iter()
             .map(|o| (o.payload().len() as u64).max(1))
             .sum();
         let resources = ResourceVector::from_grades(&[
             (Grade::Bytes, reserved_bytes),
-            (Grade::Objects, self.objects.len() as u64),
+            (Grade::Objects, pending_objects.len() as u64),
         ]);
-        let pending_objects = std::mem::take(&mut self.objects);
-        self.bytes = 0;
         if self.segment_batches {
             let mut is_live = || control.is_live();
-            if let Some(staging) = self.deferred {
-                let staged =
-                    crate::receive_staging::retry_while_staging_busy(&mut is_live, |live| {
-                        let ledger = ObligationLedger::root(
-                            RegionId::new(1),
-                            LeakDisposition::RecordAndContinue,
-                            resources,
-                        );
-                        let grant = match ledger.grant(resources) {
-                            Ok(grant) => grant,
-                            Err(error) => {
-                                return if ledger.close().is_quiescent() {
-                                    Err(NodeRefusal::from(error))
-                                } else {
-                                    Err(NodeRefusal::ResourceContainment)
-                                };
-                            }
-                        };
-                        match self.node.fabric.stage_synced_segment_if_absent(
-                            &pending_objects,
-                            PlacementAdmission::new(&ledger, grant),
-                            live,
-                        ) {
-                            Ok(segment) => Ok((ledger, segment)),
-                            Err(error) => {
-                                if !ledger.close().is_quiescent() {
-                                    return Err(NodeRefusal::ResourceContainment);
-                                }
-                                Err(NodeRefusal::from(error))
-                            }
-                        }
-                    });
-                return match staged {
-                    Ok(pair) => control.after(staging.retain_synced_segment(pair), node_error),
-                    Err(error) => control.after(Err(error), node_error),
-                };
-            }
             let result = crate::receive_staging::retry_while_staging_busy(&mut is_live, |live| {
                 let ledger = ObligationLedger::root(
                     RegionId::new(1),

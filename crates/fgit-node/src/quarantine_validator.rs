@@ -25,6 +25,10 @@ use fgit_admission::{
 use fgit_chronicle::PublicationBasis;
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits, ParsedObject};
 use fgit_object_fabric::fabric::{StoreRefusal, VerifiedObject as FabricObject};
+use fgit_object_fabric::local::{
+    BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES, BATCH_SEGMENT_MAX_PAYLOAD_BYTES,
+    BATCH_SEGMENT_MAX_RECORDS,
+};
 use fgit_pack::{
     CachedResolver, Deadline, ExternalBaseLookup, ObjectId, PackError, PackLimits, ParsedDeltaBase,
     QuarantinedPack, ResolutionBudget, verify_native_object_structure,
@@ -38,7 +42,7 @@ use fgit_wire::receive::{
 
 use crate::pack_spool::ObjectSpool;
 use crate::receive_blob_ceiling::ReceiveBlobCeiling;
-use crate::receive_staging::ReceiveStaging;
+use crate::receive_staging::{ReceiveStaging, SEGMENT_BATCH_MIN_OBJECTS};
 use crate::{
     AuthoritySelectedClosure, MaterializedAdmission, NodeReceiveTransportRefusal, NodeRefusal,
     OneNode,
@@ -909,6 +913,9 @@ impl ProductionQuarantineValidator<'_> {
     ) -> Result<(), RefusalCode> {
         checkpoint(deadline)?;
         let placed = match self.staging {
+            Some(staging) if batch.fits_segment() => {
+                staging.stage_segment(self.node, &batch.objects, &mut || deadline.checkpoint())
+            }
             Some(staging) => {
                 staging.stage(self.node, &batch.objects, &mut || deadline.checkpoint())
             }
@@ -1146,11 +1153,8 @@ impl QuarantineValidator for ProductionQuarantineValidator<'_> {
     }
 }
 
-/// At most 1,024 objects and 32 MiB per placement batch. The fabric syncs
-/// staged files in groups of 256, so the descriptors held stay bounded, and
-/// each batch's directory syncs are paid once per 1,024 objects
-/// (frankengit-pc9g: a 24,000-file push 9.2 s -> 7.8 s, mean of four
-/// interleaved pairs).
+/// At most 1,024 objects and 32 MiB per placement batch. Eligible private
+/// batches use one synced segment. Loose placement syncs in groups of 256.
 const STAGING_BATCH_OBJECTS: usize = 1024;
 const STAGING_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
@@ -1158,6 +1162,19 @@ const STAGING_BATCH_BYTES: usize = 32 * 1024 * 1024;
 struct StagingBatch {
     objects: Vec<FabricObject>,
     bytes: usize,
+}
+
+impl StagingBatch {
+    /// Choose the representation before staging. Batches outside the
+    /// narrower Tier 0 limits keep the existing loose receive envelope.
+    fn fits_segment(&self) -> bool {
+        (SEGMENT_BATCH_MIN_OBJECTS..=BATCH_SEGMENT_MAX_RECORDS).contains(&self.objects.len())
+            && self.bytes as u64 <= BATCH_SEGMENT_MAX_PAYLOAD_BYTES
+            && self
+                .objects
+                .iter()
+                .all(|object| object.payload().len() <= BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES)
+    }
 }
 
 /// One placement refusal vocabulary for single and batched staging.

@@ -1,10 +1,12 @@
 """Negative controls for the DISJOINT-001 evidence reader."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 if __package__:
-    from .disjoint_writers import check_history, created_refs, parse_batch
+    from .disjoint_writers import check_history, check_placement, created_refs, parse_batch
 else:
-    from disjoint_writers import check_history, created_refs, parse_batch
+    from disjoint_writers import check_history, check_placement, created_refs, parse_batch
 
 
 def evidence(position, *sequences):
@@ -16,6 +18,36 @@ def evidence(position, *sequences):
 
 
 class WriterEvidenceTests(unittest.TestCase):
+    def test_bulk_receive_requires_one_segment_and_no_loose_or_staged_copies(self):
+        rows = []
+        with TemporaryDirectory() as tmp:
+            node = Path(tmp)
+            (node / "staging").mkdir()
+            loose = node / "objects" / "namespace" / "0001"
+            loose.mkdir(parents=True)
+            seed = {f"{n:040x}" for n in range(3)}
+            for oid in seed:
+                (loose / oid).write_bytes(b"seed")
+            objects = seed | {f"{n:040x}" for n in range(3, 69)}
+
+            def read():
+                check_placement(node, seed, objects, "multi-ref", lambda **row: rows.append(row))
+
+            with self.assertRaises(AssertionError):
+                read()
+            segments = node / "segments" / "namespace"
+            segments.mkdir(parents=True)
+            (segments / ("a" * 64 + ".seg")).write_bytes(b"segment")
+            read()
+            self.assertEqual(rows[-1]["segment_bytes"], 7)
+            for residue in (loose / f"{3:040x}", node / "staging" / "tmp.stage",
+                            segments / ("b" * 64 + ".seg")):
+                with self.subTest(residue=residue):
+                    residue.write_bytes(b"extra")
+                    with self.assertRaises(AssertionError):
+                        read()
+                    residue.unlink()
+
     def test_every_created_ref_has_the_requested_source_and_destination(self):
         refs = ["refs/heads/a", "refs/heads/b"]
         a = b"*\trefs/heads/a:refs/heads/a\t[new branch]\n"

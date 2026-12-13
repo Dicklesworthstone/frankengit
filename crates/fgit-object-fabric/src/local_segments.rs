@@ -453,8 +453,11 @@ impl LocalFilesystemFabric {
         let locations = std::mem::take(&mut segment.locations);
         let already_present_dirs = std::mem::take(&mut segment.already_present_dirs);
 
-        let published =
-            self.link_synced_segment(stage, digest_hex, locations, already_present_dirs, live);
+        let published = self
+            .recheck_segment_placements(&segment.identities, &entries, live)
+            .and_then(|()| {
+                self.link_synced_segment(stage, digest_hex, locations, already_present_dirs, live)
+            });
         match published {
             Ok(created) => {
                 let epochs = PublicationState::new(true, false, true);
@@ -517,6 +520,54 @@ impl LocalFilesystemFabric {
                 Err(abort_err.unwrap_or(error))
             }
         }
+    }
+
+    /// A receive may have staged its objects while waiting for the writer.
+    /// Linking by segment digest alone cannot catch a competing loose file
+    /// or a different segment covering one of the same native identities.
+    /// Compare verified envelopes with the original placement commitments.
+    fn recheck_segment_placements(
+        &self,
+        identities: &[GitOid],
+        entries: &[SegmentObjectEntry],
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(), StoreRefusal> {
+        segment_checkpoint(live)?;
+        self.ensure_compacted_index_fresh()?;
+        self.refresh_batch_segments_index()?;
+        for (&identity, entry) in identities.iter().zip(entries) {
+            segment_checkpoint(live)?;
+            let expected = match entry {
+                SegmentObjectEntry::AlreadyPresent { placement }
+                | SegmentObjectEntry::Staged { placement, .. } => placement,
+            };
+            let check = |object: VerifiedObject| {
+                if self.placement_for(Self::object_envelope_id(&object)?)? != *expected {
+                    return Err(StoreRefusal::StoredObjectIdentityCollision);
+                }
+                Ok(())
+            };
+            let loose = match self.load_object_path_within(
+                &self.object_path(identity),
+                identity,
+                Some(BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES as u64),
+            ) {
+                Ok(object) => {
+                    check(object)?;
+                    true
+                }
+                Err(StoreRefusal::ObjectAbsent) => false,
+                Err(error) => return Err(error),
+            };
+            if let Some((object, _)) = self.load_existing_from_segments(identity)? {
+                check(object)?;
+            } else if !loose && matches!(entry, SegmentObjectEntry::AlreadyPresent { .. }) {
+                // This member was omitted from the private file. An earlier
+                // observation of its presence cannot publish it now.
+                return Err(StoreRefusal::ObjectAbsent);
+            }
+        }
+        segment_checkpoint(live)
     }
 
     /// Stages and immediately publishes up to `4,096` identity-sorted objects
@@ -2209,6 +2260,71 @@ mod tests {
             "corrupt compacted authority pointer must still refuse put_if_absent: {blocked_put:?}"
         );
         assert!(lcomp.close().is_quiescent());
+    }
+
+    #[test]
+    fn deferred_segment_rechecks_a_late_loose_placement_before_linking() {
+        for alg in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+            for conflict in [true, false] {
+                let dir = TempDirGuard::new("late-loose");
+                let fabric = open_fabric(&dir.0, None);
+                let objects = make_sorted_blobs(alg, 64);
+                let (ledger, grant) = ledger_for(&objects);
+                let staged = fabric
+                    .stage_synced_segment_if_absent(
+                        &objects,
+                        PlacementAdmission::new(&ledger, grant),
+                        &mut || true,
+                    )
+                    .unwrap();
+
+                // A separate writer placed the same native object after
+                // validation. Its complete envelope must also agree.
+                let object = &objects[31];
+                let raced = if conflict {
+                    let envelope = ObjectEnvelope::new(
+                        b"batch-seg-ns".to_vec(),
+                        object.identity(),
+                        ObjectKind::Blob,
+                        object.payload().len() as u64,
+                        object.envelope().payload_commitment(),
+                        b"raw".to_vec(),
+                        [8; 32],
+                        None,
+                        &test_limits(),
+                    )
+                    .unwrap();
+                    VerifiedObject::new(envelope, object.payload().to_vec()).unwrap()
+                } else {
+                    object.clone()
+                };
+                let peer = open_fabric(&dir.0, None);
+                let (other, grant) = ledger_for(std::slice::from_ref(&raced));
+                peer.put_if_absent(raced, PlacementAdmission::new(&other, grant))
+                    .unwrap();
+                assert!(other.close().is_quiescent());
+                let published = fabric.publish_synced_segment(staged, &mut || true);
+                if conflict {
+                    assert_eq!(
+                        published.unwrap_err(),
+                        StoreRefusal::StoredObjectIdentityCollision
+                    );
+                    assert!(!fabric.batch_segments_dir().exists());
+                    assert!(matches!(
+                        fabric.read_whole(objects[0].identity()),
+                        Err(StoreRefusal::ObjectAbsent)
+                    ));
+                } else {
+                    assert_eq!(published.unwrap().len(), objects.len());
+                    assert_eq!(
+                        fabric.read_whole(object.identity()).unwrap().object,
+                        *object
+                    );
+                }
+                assert!(ledger.close().is_quiescent());
+                assert_eq!(fs::read_dir(fabric.staging_dir()).unwrap().count(), 0);
+            }
+        }
     }
 
     #[test]

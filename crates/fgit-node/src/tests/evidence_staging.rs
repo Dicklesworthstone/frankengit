@@ -28,6 +28,7 @@ enum Fault {
     #[default]
     None,
     Conflict(usize),
+    ConflictLast,
     ShortReply,
     LongReply,
     LostAfter(usize),
@@ -86,7 +87,12 @@ impl AsyncAuthorityStore for Observe<'_> {
         self.batches.lock().unwrap().push(entries.len());
         self.frames.lock().unwrap().extend_from_slice(entries);
         fgit_authority::validate_immutable_batch(entries, self.limits())?;
-        if let Fault::Conflict(index) = self.fault {
+        let conflict = match self.fault {
+            Fault::Conflict(index) => Some(index),
+            Fault::ConflictLast => Some(entries.len() - 1),
+            _ => None,
+        };
+        if let Some(index) = conflict {
             assert_eq!(
                 AsyncAuthorityStore::put_if_absent(
                     &self.node.authority,
@@ -556,37 +562,129 @@ fn separate_commits_share_only_physical_puts_and_preserve_every_eager_frame() {
                     prepared.into_materialization(),
                     reference.into_materialization()
                 );
-                if n < 8 {
-                    assert!(grouped.batches.lock().unwrap().is_empty());
-                } else {
-                    assert_eq!(*grouped.batches.lock().unwrap(), [64]);
-                }
+                // Even with no sharing except the closure, 8 + 8 * 7 fits.
+                assert!(grouped.batches.lock().unwrap().is_empty());
             }
             node.runtime()
                 .block_on(pending.flush(&grouped, request.authority(), &|| false))
                 .unwrap();
-            assert_eq!(*grouped.batches.lock().unwrap(), [64, 8]);
             assert_eq!(*eager.batches.lock().unwrap(), [8; 9]);
             assert_eq!(grouped.singles.load(Ordering::Relaxed), 0);
+            let eager_frames = eager.frames.lock().unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            let expected: Vec<_> = eager_frames
+                .iter()
+                .filter(|pair| seen.insert(&pair.0))
+                .cloned()
+                .collect();
+            assert!(expected.len() <= 64);
+            assert_eq!(*grouped.batches.lock().unwrap(), [expected.len()]);
             let grouped_frames = grouped.frames.lock().unwrap();
-            assert_eq!(*grouped_frames, *eager.frames.lock().unwrap());
+            assert_eq!(*grouped_frames, expected, "first occurrence order");
+            for pair in eager_frames.iter() {
+                assert!(grouped_frames.contains(pair), "every eager key and body");
+            }
             assert_ne!(
-                grouped_frames[6].0, grouped_frames[14].0,
+                eager_frames[6].0, eager_frames[14].0,
                 "successive ref-state commitments are distinct"
             );
             assert_eq!(
-                grouped_frames[7], grouped_frames[15],
+                eager_frames[7], eager_frames[15],
                 "shared closure is an identical immutable retry"
             );
             drop(grouped_frames);
+            drop(eager_frames);
             node.shutdown().unwrap();
         }
     }
 }
 
 #[test]
+fn exact_pending_pairs_share_capacity_but_only_until_dispatch() {
+    let scratch = ScratchDirectory::new();
+    let (node, _) = OneNode::init(test_config(scratch.path().to_path_buf())).unwrap();
+    let request = node.request_context();
+    let observer = Observe::new(&node);
+    let repo = node.repository_id();
+    let ns = b"test/pending/";
+    let large = vec![0xab; 600_000];
+    node.runtime().block_on(async {
+        let mut batch = EvidenceBatch::new(&observer, request.authority(), &|| false);
+        batch
+            .push(repo, ns, digest_of(0), large.clone())
+            .await
+            .unwrap();
+        for i in 1..64 {
+            batch.push(repo, ns, digest_of(i), vec![1]).await.unwrap();
+        }
+        // Both item and byte limits would force the very same body out.
+        batch
+            .push(repo, ns, digest_of(0), large.clone())
+            .await
+            .unwrap();
+        assert!(observer.frames.lock().unwrap().is_empty());
+        batch
+            .finish_borrowed(repo, ns, digest_of(0), &large)
+            .await
+            .unwrap();
+        assert_eq!(*observer.batches.lock().unwrap(), [64]);
+        assert_eq!(observer.singles.load(Ordering::Relaxed), 0);
+
+        // The next group must stage the same bytes again, even through
+        // the same owner. A different key must get its own identical bytes.
+        for i in [1, 2, 1] {
+            batch.push(repo, ns, digest_of(i), vec![1]).await.unwrap();
+        }
+        batch.flush().await.unwrap();
+        assert_eq!(*observer.batches.lock().unwrap(), [64, 2]);
+        let frames = observer.frames.lock().unwrap();
+        assert_eq!(frames.len(), 66);
+        assert_eq!(&frames[64..], &frames[1..3]);
+        assert_ne!(frames[1].0, frames[2].0);
+        assert_eq!(frames[0].1, large);
+    });
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn same_key_with_different_bytes_still_reaches_the_authority_and_conflicts() {
+    for borrowed in [false, true] {
+        let scratch = ScratchDirectory::new();
+        let (node, _) = OneNode::init(test_config(scratch.path().to_path_buf())).unwrap();
+        let request = node.request_context();
+        let observer = Observe::new(&node);
+        let repo = node.repository_id();
+        let ns = b"test/pending-conflict/";
+        let root = digest_of(42);
+        node.runtime().block_on(async {
+            let mut batch = EvidenceBatch::new(&observer, request.authority(), &|| false);
+            batch.push(repo, ns, root, vec![1]).await.unwrap();
+            let result = if borrowed {
+                batch.finish_borrowed(repo, ns, root, &[2]).await
+            } else {
+                batch.push(repo, ns, root, vec![2]).await.unwrap();
+                batch.flush().await
+            };
+            assert!(matches!(
+                result,
+                Err(AdmissionMaterializationRefusal::ImmutableConflict)
+            ));
+            assert_eq!(*observer.batches.lock().unwrap(), [2]);
+            let key = crate::admission_immutable_key(ns, repo, root).unwrap();
+            assert_eq!(
+                AsyncAuthorityStore::read_immutable(&node.authority, request.authority(), &key)
+                    .await
+                    .unwrap(),
+                ImmutableRead::Present(vec![1]),
+            );
+        });
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn a_lost_or_cancelled_cross_commit_write_leaves_an_unpublished_retryable_prefix() {
-    for fault in [Fault::LostAfter(8), Fault::CancelAfter, Fault::Conflict(14)] {
+    for fault in [Fault::LostAfter(8), Fault::CancelAfter, Fault::ConflictLast] {
         let scratch = ScratchDirectory::new();
         let (node, _) = OneNode::init(test_config(scratch.path().to_path_buf())).unwrap();
         let request = node.request_context();
@@ -622,8 +720,21 @@ fn a_lost_or_cancelled_cross_commit_write_leaves_an_unpublished_retryable_prefix
                 .await
                 .unwrap_err()
         });
-        assert_eq!(*observer.batches.lock().unwrap(), [16]);
         let frames = observer.frames.lock().unwrap().clone();
+        assert_eq!(*observer.batches.lock().unwrap(), [frames.len()]);
+        assert!((9..=15).contains(&frames.len()));
+        let second = frames.len() - 1;
+        for (i, index) in [6, second].into_iter().enumerate() {
+            assert_eq!(
+                frames[index].0,
+                crate::admission_immutable_key(
+                    crate::ADMISSION_REF_STATE_KEY_PREFIX,
+                    node.repository_id(),
+                    commits[i].1.ref_root(),
+                )
+                .unwrap(),
+            );
+        }
         let ref_state = |index: usize| {
             node.runtime()
                 .block_on(AsyncAuthorityStore::read_immutable(
@@ -642,19 +753,22 @@ fn a_lost_or_cancelled_cross_commit_write_leaves_an_unpublished_retryable_prefix
                     )
                 ));
                 assert_eq!(ref_state(6), ImmutableRead::Present(frames[6].1.clone()));
-                assert_eq!(ref_state(14), ImmutableRead::Absent);
+                assert_eq!(ref_state(second), ImmutableRead::Absent);
             }
             Fault::CancelAfter => {
                 assert!(matches!(failed, AdmissionMaterializationRefusal::Cancelled));
-                assert_eq!(ref_state(14), ImmutableRead::Present(frames[14].1.clone()));
+                assert_eq!(
+                    ref_state(second),
+                    ImmutableRead::Present(frames[second].1.clone())
+                );
             }
-            Fault::Conflict(14) => {
+            Fault::ConflictLast => {
                 assert!(matches!(
                     failed,
                     AdmissionMaterializationRefusal::ImmutableConflict
                 ));
                 assert_eq!(
-                    ref_state(14),
+                    ref_state(second),
                     ImmutableRead::Present(b"pre-existing conflicting bytes".to_vec())
                 );
             }
@@ -666,7 +780,7 @@ fn a_lost_or_cancelled_cross_commit_write_leaves_an_unpublished_retryable_prefix
                 .unwrap(),
             before
         );
-        if !matches!(fault, Fault::Conflict(_)) {
+        if !matches!(fault, Fault::ConflictLast) {
             let retry = Observe::new(&node);
             node.runtime().block_on(async {
                 let mut pending = PendingRefEvidence::default();
@@ -688,7 +802,10 @@ fn a_lost_or_cancelled_cross_commit_write_leaves_an_unpublished_retryable_prefix
                     .unwrap();
             });
             assert_eq!(*retry.frames.lock().unwrap(), frames);
-            assert_eq!(ref_state(14), ImmutableRead::Present(frames[14].1.clone()));
+            assert_eq!(
+                ref_state(second),
+                ImmutableRead::Present(frames[second].1.clone())
+            );
             assert_eq!(
                 node.runtime()
                     .block_on(node.authenticate_authority_head())
@@ -799,7 +916,7 @@ fn grouped_successor_conflicts_and_interruption_never_complete_or_publish() {
                     );
                 }
             }
-            Fault::None => unreachable!(),
+            Fault::None | Fault::ConflictLast => unreachable!(),
         }
         assert_eq!(*observer.batches.lock().unwrap(), [8]);
         assert_eq!(observer.singles.load(Ordering::Relaxed), 0);

@@ -476,6 +476,40 @@ fn a_closure_larger_than_one_placement_batch_is_staged_completely() {
         .runtime()
         .block_on(node.materialize_admission_in(&node.request_context()))
         .expect("the initialized head materializes before receive validation");
+    // A transport owns private custody until admission. The two full
+    // groups each need one file, the final 53 stay loose. Abandonment
+    // must leave the direct-placement oracle below a completely cold store.
+    {
+        let staging = ReceiveStaging::default();
+        let private = node
+            .production_quarantine_validator(&materialized, limits.clone(), ParseLimits::default())
+            .unwrap()
+            .with_receive_staging(&staging);
+        let checked = private
+            .validate(&request, Some(&pack), &quarantine, &mut live)
+            .unwrap();
+        assert_eq!(
+            checked.objects,
+            ids.iter().copied().collect::<BTreeSet<_>>()
+        );
+        let staged = scratch.path().join("staging");
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 2 + 53);
+        for id in &ids {
+            let held = staging
+                .read_object_bounded(&node.fabric, *id, 1024 * 1024)
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.identity(), *id);
+            assert!(node.read_git_object(*id).is_err());
+        }
+        assert!(!node.fabric.batch_segments_dir().exists());
+    }
+    assert_eq!(
+        fs::read_dir(scratch.path().join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
     let validator = node
         .production_quarantine_validator(&materialized, limits, ParseLimits::default())
         .expect("the exact authenticated materialization supplies a validator");
@@ -494,6 +528,156 @@ fn a_closure_larger_than_one_placement_batch_is_staged_completely() {
         );
     }
     node.shutdown().expect("node shuts down after test");
+}
+
+#[test]
+fn receive_segment_limits_are_inclusive_and_keep_oversize_batches_loose() {
+    let scratch = ScratchDirectory::new();
+    let node = test_node(scratch.path().to_path_buf());
+    let mut batch = StagingBatch::default();
+    let append = |batch: &mut StagingBatch, length| {
+        let body = vec![batch.objects.len() as u8; length];
+        batch
+            .objects
+            .push(node.verified_git_object(ObjectType::Blob, body).unwrap());
+        batch.bytes += length;
+    };
+    for _ in 0..61 {
+        append(&mut batch, 1);
+    }
+    let max = BATCH_SEGMENT_MAX_OBJECT_PAYLOAD_BYTES;
+    append(&mut batch, max);
+    append(&mut batch, max);
+    append(&mut batch, max - 61);
+    assert_eq!(batch.bytes as u64, BATCH_SEGMENT_MAX_PAYLOAD_BYTES);
+    assert!(batch.fits_segment());
+    append(&mut batch, 1);
+    assert!(!batch.fits_segment());
+    batch.objects.truncate(61);
+    batch.bytes = 61;
+    append(&mut batch, 1);
+    append(&mut batch, 1);
+    append(&mut batch, max + 1);
+    assert!(!batch.fits_segment());
+    batch.objects.sort_by_key(FabricObject::identity);
+    let staging = ReceiveStaging::default();
+    ProductionQuarantineValidator::new(
+        &node,
+        empty_selected_closure(),
+        PackLimits::default(),
+        ParseLimits::default(),
+    )
+    .with_receive_staging(&staging)
+    .flush_staging(&mut batch, &mut || true)
+    .unwrap();
+    assert_eq!(
+        fs::read_dir(scratch.path().join("staging"))
+            .unwrap()
+            .count(),
+        64
+    );
+    drop(staging);
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn receive_batches_charge_private_bytes_and_survive_publication_and_restart() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for count in [63, 64] {
+            let scratch = ScratchDirectory::new();
+            let config = || {
+                NodeConfig::new(
+                    scratch.path().to_path_buf(),
+                    TenantId::from_bytes([0x71; 16]),
+                    RepositoryId::from_bytes([0x72; 16]),
+                )
+                .with_object_format(format)
+            };
+            let (node, _) = OneNode::init(config()).unwrap();
+            let before = node
+                .runtime()
+                .block_on(node.authenticate_authority_head())
+                .unwrap();
+            let mut objects: Vec<_> = (0..count)
+                .map(|n| {
+                    node.verified_git_object(ObjectType::Blob, format!("received {n}").into_bytes())
+                        .unwrap()
+                })
+                .collect();
+            objects.sort_by_key(FabricObject::identity);
+            let stage = || {
+                let staging = ReceiveStaging::default();
+                let validator = ProductionQuarantineValidator::new(
+                    &node,
+                    empty_selected_closure(),
+                    PackLimits::default(),
+                    ParseLimits::default(),
+                )
+                .with_receive_staging(&staging);
+                let mut batch = StagingBatch {
+                    bytes: objects.iter().map(|object| object.payload().len()).sum(),
+                    objects: objects.clone(),
+                };
+                validator.flush_staging(&mut batch, &mut || true).unwrap();
+                assert!(batch.objects.is_empty());
+                assert_eq!(batch.bytes, 0);
+                staging
+            };
+            let dir = scratch.path().join("staging");
+            let cancelled = stage();
+            let files: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .collect();
+            assert_eq!(files.len(), if count == 64 { 1 } else { 63 });
+            assert_eq!(cancelled.staged_physical_bytes(), files.iter().sum::<u64>());
+            assert!(cancelled.staged_physical_bytes() > 0);
+            assert!(
+                matches!(cancelled.publish(&node.fabric, &mut || false), Err(NodeRefusal::Fabric(e))
+                if matches!(*e, fgit_object_fabric::fabric::StoreRefusal::RuntimeCheckpointRejected))
+            );
+            assert!(cancelled.publish(&node.fabric, &mut || true).is_err());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(!node.fabric.batch_segments_dir().exists());
+            for object in &objects {
+                assert!(node.read_git_object(object.identity()).is_err());
+            }
+            let staging = stage();
+            staging.publish(&node.fabric, &mut || true).unwrap();
+            staging.publish(&node.fabric, &mut || true).unwrap();
+            assert_eq!(staging.staged_physical_bytes(), 0);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            assert_eq!(node.fabric.batch_segments_dir().exists(), count == 64);
+            if count == 64 {
+                assert_eq!(
+                    fs::read_dir(node.fabric.batch_segments_dir())
+                        .unwrap()
+                        .count(),
+                    1
+                );
+            }
+            node.shutdown().unwrap();
+            let reopened = OneNode::open_existing(config()).unwrap();
+            assert_eq!(
+                reopened
+                    .runtime()
+                    .block_on(reopened.authenticate_authority_head())
+                    .unwrap(),
+                before
+            );
+            for object in &objects {
+                assert_eq!(
+                    reopened
+                        .fabric
+                        .read_whole_bounded(object.identity(), 1024)
+                        .unwrap()
+                        .object,
+                    *object
+                );
+            }
+            reopened.shutdown().unwrap();
+        }
+    }
 }
 
 #[test]

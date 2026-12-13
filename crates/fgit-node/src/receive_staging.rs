@@ -45,6 +45,9 @@ use fgit_types::{GitOid, RefusalCode};
 use crate::received_pack::PendingReceivedPack;
 use crate::{NodeRefusal, OneNode, VerifiedFabricPackSource};
 
+/// Bulk import and receive use the same lower bound to avoid tiny segments.
+pub(crate) const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
+
 /// One receive's staged, synced and unpublished verified objects.
 #[derive(Default)]
 pub struct ReceiveStaging {
@@ -258,10 +261,25 @@ impl ReceiveStaging {
         Ok(())
     }
 
+    /// Keep the segment private under the same retry, resource and publication
+    /// owner as a loose batch. An error never retries through loose placement.
+    pub(crate) fn stage_segment(
+        &self,
+        node: &OneNode,
+        objects: &[VerifiedObject],
+        live: &mut impl FnMut() -> bool,
+    ) -> Result<(), NodeRefusal> {
+        let staged = stage_verified(objects, live, |admission, live| {
+            node.fabric
+                .stage_synced_segment_if_absent(objects, admission, live)
+        })?;
+        self.retain_synced_segment(staged)
+    }
+
     /// Retains one already-synced private batch segment (up to `4,096`
     /// objects synced in a single `.seg` file) and its reservation owner
     /// (`frankengit-pc9g`).
-    pub(crate) fn retain_synced_segment(
+    fn retain_synced_segment(
         &self,
         staged: (ObligationLedger, SyncedSegment),
     ) -> Result<(), NodeRefusal> {
@@ -569,50 +587,56 @@ impl OneNode {
         objects: &[VerifiedObject],
         live: &mut impl FnMut() -> bool,
     ) -> Result<(ObligationLedger, SyncedBatch), NodeRefusal> {
-        let mut bytes = 0_u64;
-        for object in objects {
-            let length = u64::try_from(object.payload().len())
-                .map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
-            bytes = bytes
-                .checked_add(length.max(1))
-                .ok_or(NodeRefusal::ObjectLengthOverflow)?;
-        }
-        let count = u64::try_from(objects.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
-        let resources =
-            ResourceVector::from_grades(&[(Grade::Bytes, bytes), (Grade::Objects, count)]);
-        retry_while_staging_busy(live, |live| {
-            let ledger = ObligationLedger::root(
-                RegionId::new(1),
-                LeakDisposition::RecordAndContinue,
-                resources,
-            );
-            let grant = match ledger.grant(resources) {
-                Ok(grant) => grant,
-                Err(error) => {
-                    return if ledger.close().is_quiescent() {
-                        Err(NodeRefusal::from(error))
-                    } else {
-                        Err(NodeRefusal::ResourceContainment)
-                    };
-                }
-            };
-            match self.fabric.stage_synced_batch_if_absent(
-                objects,
-                PlacementAdmission::new(&ledger, grant),
-                live,
-            ) {
-                Ok(batch) => Ok((ledger, batch)),
-                Err(error) => {
-                    // As for a single placement: a leaked region outranks the
-                    // fabric's own refusal.
-                    if !ledger.close().is_quiescent() {
-                        return Err(NodeRefusal::ResourceContainment);
-                    }
-                    Err(NodeRefusal::from(error))
-                }
-            }
+        stage_verified(objects, live, |admission, live| {
+            self.fabric
+                .stage_synced_batch_if_absent(objects, admission, live)
         })
     }
+}
+
+fn stage_verified<T, F: FnMut() -> bool>(
+    objects: &[VerifiedObject],
+    live: &mut F,
+    mut stage: impl FnMut(PlacementAdmission<'_>, &mut F) -> Result<T, StoreRefusal>,
+) -> Result<(ObligationLedger, T), NodeRefusal> {
+    let mut bytes = 0_u64;
+    for object in objects {
+        let length =
+            u64::try_from(object.payload().len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
+        bytes = bytes
+            .checked_add(length.max(1))
+            .ok_or(NodeRefusal::ObjectLengthOverflow)?;
+    }
+    let count = u64::try_from(objects.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
+    let resources = ResourceVector::from_grades(&[(Grade::Bytes, bytes), (Grade::Objects, count)]);
+    retry_while_staging_busy(live, |live| {
+        let ledger = ObligationLedger::root(
+            RegionId::new(1),
+            LeakDisposition::RecordAndContinue,
+            resources,
+        );
+        let grant = match ledger.grant(resources) {
+            Ok(grant) => grant,
+            Err(error) => {
+                return if ledger.close().is_quiescent() {
+                    Err(NodeRefusal::from(error))
+                } else {
+                    Err(NodeRefusal::ResourceContainment)
+                };
+            }
+        };
+        match stage(PlacementAdmission::new(&ledger, grant), live) {
+            Ok(batch) => Ok((ledger, batch)),
+            Err(error) => {
+                // As for a single placement: a leaked region outranks the
+                // fabric's own refusal.
+                if !ledger.close().is_quiescent() {
+                    return Err(NodeRefusal::ResourceContainment);
+                }
+                Err(NodeRefusal::from(error))
+            }
+        }
+    })
 }
 
 /// A candidate validator's source, never an upload or disclosure source.
