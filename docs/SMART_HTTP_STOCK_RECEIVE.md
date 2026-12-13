@@ -97,7 +97,11 @@ object-visibility or policy authority.
 
 After the wait, the node materializes a fresh authenticated head and passes the
 quarantine once to the ordinary native validator. Cancellation during the wait
-is checked again before the handoff. Native object validation, staging, sealing
+is checked again before the handoff. The gate checks the work clock under the
+lock even when a slot is free, including after speculative placement. A stopped
+request leaves the slot available, wakes another waiter and returns the
+pre-admission `writer_capacity` refusal. Only granted permits contribute to
+the wait histogram. Native object validation, staging, sealing
 and publication still use the existing one-writer envelope. A malformed pack
 cannot spend that capacity, and a successful or ambiguous authority result is
 not rewritten because response delivery is cancelled. This preparation split

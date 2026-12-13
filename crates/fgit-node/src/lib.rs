@@ -6997,12 +6997,25 @@ impl WriterGate {
     /// first: nothing of the request was admitted, so the caller answers with
     /// a definite retry-later status, never an unknown outcome.
     pub(crate) fn acquire(&self, deadline: &GitDaemonSessionDeadline) -> Option<WriterPermit<'_>> {
-        let started = Instant::now();
+        self.acquire_until(deadline, Some(Instant::now()))
+    }
+
+    /// Takes a slot only if one is free now, without waiting.
+    fn try_acquire(&self, deadline: &GitDaemonSessionDeadline) -> Option<WriterPermit<'_>> {
+        self.acquire_until(deadline, None)
+    }
+
+    fn acquire_until(
+        &self,
+        deadline: &GitDaemonSessionDeadline,
+        wait_started: Option<Instant>,
+    ) -> Option<WriterPermit<'_>> {
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *active >= self.limit {
+            wait_started?;
             let remaining = deadline.remaining().ok()?;
             active = self
                 .released
@@ -7010,26 +7023,19 @@ impl WriterGate {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
+        // A release can race expiry while preparing, waiting for the lock,
+        // or waking from the condvar. Check at the grant itself. Pass on a
+        // wake-up that a stopped waiter would otherwise consume.
+        if deadline.expired() {
+            drop(active);
+            self.released.notify_one();
+            return None;
+        }
         *active += 1;
         if let Some(histogram) = self.wait_histogram.get() {
-            histogram.observe(started.elapsed());
+            histogram.observe(wait_started.map_or(Duration::ZERO, |started| started.elapsed()));
         }
         Some(WriterPermit(self))
-    }
-
-    /// Takes a slot only if one is free now, without waiting.
-    pub(crate) fn try_acquire(&self) -> Option<WriterPermit<'_>> {
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*active < self.limit).then(|| {
-            *active += 1;
-            if let Some(histogram) = self.wait_histogram.get() {
-                histogram.observe(Duration::ZERO);
-            }
-            WriterPermit(self)
-        })
     }
 }
 
@@ -7065,10 +7071,12 @@ pub(crate) fn admit_writer_prestaging<'gate>(
     let Some(gate) = writers else {
         return Ok(None);
     };
-    if let Some(permit) = gate.try_acquire() {
+    if let Some(permit) = gate.try_acquire(deadline) {
         return Ok(Some(permit));
     }
-    prestage();
+    if !deadline.expired() {
+        prestage();
+    }
     admit_writer(writers, deadline)
 }
 
