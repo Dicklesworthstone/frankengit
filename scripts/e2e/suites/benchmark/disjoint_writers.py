@@ -22,6 +22,9 @@ import time
 
 TENANT, REPO, OWNER = "11" * 16, "22" * 16, "44" * 16
 TIMEOUT = 300
+# The guarded daemon permits 16 simultaneous sessions. Larger waves keep
+# all client processes concurrent and exercise the real listener backlog.
+MAX_IN_FLIGHT = 16
 
 
 def sha(data):
@@ -48,7 +51,7 @@ def serve(fg, env, node, writers, trace, record):
     cmd = [fg, "serve", node, TENANT, REPO, "127.0.0.1:0", "--continuous",
            "--stop-file", stop, "--no-upload-visibility-warmup"]
     if writers:
-        cmd += ["--receive-principal", OWNER, "--max-in-flight", str(writers)]
+        cmd += ["--receive-principal", OWNER, "--max-in-flight", str(min(writers, MAX_IN_FLIGHT))]
         if trace:
             cmd = ["strace", "-f", "-q", "-c", "-e", "trace=fsync,fdatasync", "-o", sync, *cmd]
     with subprocess.Popen(cmd, cwd=node.parent, env=env, stdout=subprocess.PIPE, start_new_session=True) as proc:
@@ -173,7 +176,8 @@ if __name__ == "__main__":
                     print(json.dumps(dict(format=algorithm, attempt=attempt, **fields), sort_keys=True),
                           file=log, flush=True)
 
-                emit(event="begin", writers=n, input_sha256=sha(corpus(n)), traced=tracing == "1")
+                emit(event="begin", writers=n, server_max_in_flight=min(n, MAX_IN_FLIGHT),
+                     input_sha256=sha(corpus(n)), traced=tracing == "1")
                 with tempfile.TemporaryDirectory(dir=directory) as tmp:
                     trial(Path(binary).resolve(strict=True), Path(oracle).resolve(strict=True),
                           Path(tmp).resolve(), algorithm, n, tracing == "1", emit)

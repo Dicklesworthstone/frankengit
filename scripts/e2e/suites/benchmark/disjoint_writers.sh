@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # x2mv.4.9. A/A on disjoint refs over separate connections to a single node.
-# Set WRITER_COUNT=64 for a larger wave. WRITER_SYNC_COUNTS=1 counts fsync
+# WRITER_COUNT=64 starts 64 clients against the existing 16-session limit.
+# WRITER_SYNC_COUNTS=1 counts fsync
 # and fdatasync in a separately timed, strace-instrumented Linux run.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
