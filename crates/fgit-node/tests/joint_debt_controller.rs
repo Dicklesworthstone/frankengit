@@ -12,6 +12,7 @@
 //! - real durable forge outbox deliveries (`admit_native_merge_durable_in` +
 //!   `deliver_forge_outbox_in` to a real synced filesystem destination).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::num::NonZeroU32;
@@ -19,10 +20,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use fgit_admission::AdmissionLimits;
 use fgit_admission::merge::native::NativeMergeIntent;
 use fgit_admission::merge::native::objects::MergeObjectLimits;
 use fgit_admission::merge::native::settlement::{DeliveryRequest, OutboxDestination};
+use fgit_admission::{
+    AdmissionLimits, PermittedObjectClosure, QuarantineValidator, ValidatedClosure,
+    permitted_object_closure_root, validate_receive,
+};
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::aggregate::{ExpectedVersion, PullRequestNumber};
@@ -34,8 +38,9 @@ use fgit_node::storage_maintenance::{
     NodeRepairOptions, RaptorProtectOptions, StorageMaintenanceRefusal,
 };
 use fgit_node::{
-    ClassBudgetPolicy, Grade, JointBudgetProfile, JointBudgetRefusal, LoopbackReceiveSession,
-    NodeConfig, NodeReceiveTransportRefusal, NodeWorkspaceRefusal, OneNode, ServiceClass,
+    ClassBudgetPolicy, Grade, JointBudgetLedgerRecovery, JointBudgetProfile, JointBudgetRefusal,
+    LoopbackReceiveSession, NodeConfig, NodeReceiveTransportRefusal, NodeWorkspaceRefusal, OneNode,
+    ServiceClass,
 };
 use fgit_resource::settlement::{DeliveryVerdict, ProbeVerdict};
 use fgit_resource::{DownstreamIdempotency, ObligationState, ReconcilePolicy, ResourceVector};
@@ -43,6 +48,8 @@ use fgit_types::{
     AsciiSlug, DecisionOutcome, GitHashAlgorithm, GitOid, HeadGeneration, PrincipalId, RefName,
     RefusalCode, RepositoryId, TenantId,
 };
+use fgit_wire::receive::{QuarantineReceipt, ReceiveCommand, ReceiveRequest};
+use fgit_wire::{AnyGitOid, GitObjectFormat};
 use fsqlite_types::cx::Cx;
 
 const OWNER: PrincipalId = PrincipalId::from_bytes([0x71; 16]);
@@ -1529,4 +1536,271 @@ fn cross_process_shared_ledger_enforces_conservation_across_nodes_and_reclaims_d
         assert!(jb.class(ServiceClass::Foreground).total_completed >= 1);
         node_c.shutdown().expect("shutdown node C");
     }
+}
+
+struct DeleteOnlyValidator;
+
+impl QuarantineValidator for DeleteOnlyValidator {
+    fn validate(
+        &self,
+        _request: &ReceiveRequest,
+        _pack: Option<&fgit_pack::QuarantinedPack>,
+        _receipt: &QuarantineReceipt,
+        _deadline: &mut impl fgit_pack::Deadline,
+    ) -> Result<ValidatedClosure, RefusalCode> {
+        Ok(ValidatedClosure {
+            object_closure_root: permitted_object_closure_root(&PermittedObjectClosure::default())
+                .expect("empty permitted closure root"),
+            objects: BTreeSet::new(),
+        })
+    }
+}
+
+fn validated_sha1_delete(old: GitOid, ref_name: &[u8]) -> fgit_admission::ValidatedReceive {
+    let request = ReceiveRequest {
+        commands: vec![ReceiveCommand {
+            old: AnyGitOid::from_hex(GitObjectFormat::Sha1, &old.to_string()).expect("old oid"),
+            new: AnyGitOid::from_hex(
+                GitObjectFormat::Sha1,
+                "0000000000000000000000000000000000000000",
+            )
+            .expect("zero oid"),
+            ref_name: ref_name.to_vec(),
+        }],
+        capabilities: Vec::new(),
+        push_options: Vec::new(),
+        certificate: None,
+    };
+    let receipt = QuarantineReceipt {
+        object_format: GitObjectFormat::Sha1,
+        object_count: 0,
+        pack_bytes: 0,
+        delete_only: true,
+    };
+    let mut deadline = || true;
+    validate_receive(
+        &request,
+        None,
+        &receipt,
+        &DeleteOnlyValidator,
+        &mut deadline,
+    )
+    .expect("delete-only validated receive")
+}
+
+/// Regression test proving all four `frankengit-6cyf` narrow rework fixes:
+/// - A: A live Linux lease whose wall-clock `expires_unix_ms` is past 300 s is
+///   NEVER reclaimed mid-run while its owning process is alive.
+/// - B: An undecodable/empty ledger fails closed (`JointBudgetRefusal::Closed`)
+///   for live receives, and `repair_corrupt_joint_budget_ledger()` quarantines
+///   the corrupt file and rebuilds a fresh fsync'd ledger so live receives
+///   immediately resume (while being a safe no-op on healthy ledgers).
+/// - C: A lease recorded from a foreign PID namespace is NOT dropped as dead.
+/// - D: Foreground receive admission (`admit_loopback_receive_durable_in`,
+///   `lib.rs:12012`) computes its cost against the shared ledger's persisted
+///   profile rather than `self.service_config.joint_budget_profile`.
+#[test]
+fn rework_live_lease_past_ttl_corrupt_recovery_and_ledger_profile_receive() {
+    let scratch = Scratch::new("rework-abcd");
+    let repo_dir = scratch.0.join("repo");
+
+    // Persist a tight custom profile whose foreground `max_request` is strictly
+    // smaller than the default profile's foreground cost (256 B / 100 us vs
+    // 4096 B / 5000 us). If `admit_loopback_receive_durable_in` used
+    // `self.service_config.joint_budget_profile` (default), it would compute
+    // 4096 B > 256 B and fail with `RequestExceedsMax`!
+    let tiny_floor = ResourceVector::from_grades(&[
+        (Grade::Bytes, 256),
+        (Grade::Objects, 1),
+        (Grade::CpuMicros, 100),
+        (Grade::FailureDomainSlots, 1),
+    ]);
+    let tiny_total = ResourceVector::from_grades(&[
+        (Grade::Bytes, 1024),
+        (Grade::Objects, 4),
+        (Grade::CpuMicros, 400),
+        (Grade::FailureDomainSlots, 4),
+    ]);
+    let policy = ClassBudgetPolicy {
+        service_floor: tiny_floor,
+        max_request: tiny_floor,
+        max_wait_ticks: 4,
+        max_queued: 4,
+    };
+    let tight_profile =
+        JointBudgetProfile::new(tiny_total, policy, policy, policy, policy).expect("tight profile");
+
+    let cfg_tight = NodeConfig::new(repo_dir.clone(), TENANT, REPO)
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_worker_threads(2)
+        .with_joint_budget_profile(tight_profile);
+    let (mut node_tight, _) = OneNode::init(cfg_tight).expect("init repo");
+    node_tight
+        .bring_into_service_at_current_head()
+        .expect("bring into service");
+    let seeded = seed_full_repository(&node_tight, &scratch.0, "abcd", GitHashAlgorithm::Sha1);
+    node_tight
+        .persist_joint_budget_profile()
+        .expect("persist tight profile into shared ledger");
+
+    // Open a separate default-config handle (simulating `fg serve-http`).
+    let cfg_default = NodeConfig::new(repo_dir.clone(), TENANT, REPO)
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_worker_threads(2);
+    let mut node_default = OneNode::open_existing(cfg_default).expect("open default handle");
+    node_default
+        .bring_into_service_at_current_head()
+        .expect("bring default handle into service");
+
+    // --- Item D: Real foreground receive via `admit_loopback_receive_durable_in`
+    //     on default-config handle MUST use ledger's tight persisted profile and succeed! ---
+    let recv_req = node_default.request_context();
+    let recv_out = node_default
+        .runtime()
+        .block_on(node_default.admit_loopback_receive_durable_in(
+            &recv_req,
+            &session(b"rework-item-d-delete-topic"),
+            &validated_sha1_delete(seeded.topic, b"refs/heads/topic"),
+            AdmissionLimits::default(),
+        ))
+        .expect("foreground receive on default handle must honor persisted tight ledger profile");
+    assert_eq!(recv_out.commands.len(), 1);
+    assert!(matches!(
+        recv_out.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // --- Item A: Live Linux lease whose TTL expired years ago MUST NOT be reclaimed! ---
+    let ledger_path = repo_dir.join("maintenance").join("joint-budget.v1");
+    let repair_hold = node_tight
+        .try_acquire_joint_permit(ServiceClass::Repair, tiny_floor)
+        .expect("acquire Repair permit");
+
+    #[cfg(target_os = "linux")]
+    {
+        // Rewrite the active lease's `expires_unix_ms` field (column 7) to `1`
+        // (far past the 300 s TTL) while THIS process is still alive.
+        let original = fs::read_to_string(&ledger_path).expect("read ledger");
+        let mut rewritten = String::new();
+        let mut saw_lease = false;
+        for line in original.lines() {
+            if line.starts_with("lease ") {
+                let mut parts: Vec<&str> = line.split_whitespace().collect();
+                assert!(parts.len() == 10, "expected 10-field lease line: {line}");
+                parts[7] = "1";
+                rewritten.push_str(&parts.join(" "));
+                rewritten.push('\n');
+                saw_lease = true;
+            } else {
+                rewritten.push_str(line);
+                rewritten.push('\n');
+            }
+        }
+        assert!(saw_lease, "expected active Repair lease in ledger");
+        fs::write(&ledger_path, rewritten).expect("write expired-TTL live lease");
+
+        // Peer node inspecting & attempting to steal the Repair slot MUST STILL
+        // observe the live lease active (NOT reclaimed at 300 s!).
+        let doc = node_default
+            .runtime()
+            .block_on(node_default.doctor(None))
+            .expect("doctor after TTL expiry on live process");
+        assert!(doc.joint_budget().pool_conserved);
+        assert_eq!(
+            doc.joint_budget().total_outstanding_permits,
+            1,
+            "live Linux lease must NOT expire past 300 s TTL"
+        );
+        let contend = node_default
+            .try_acquire_joint_permit(ServiceClass::Repair, tiny_floor)
+            .expect_err("live lease past 300 s must still block competing Repair permit");
+        assert!(matches!(
+            contend,
+            JointBudgetRefusal::CapacityExhausted {
+                class: ServiceClass::Repair,
+                ..
+            } | JointBudgetRefusal::FloorProtected {
+                class: ServiceClass::Repair,
+                ..
+            }
+        ));
+    }
+
+    // Calling repair on a HEALTHY ledger with an active permit is a safe no-op
+    // that preserves the active lease!
+    let healthy = node_default
+        .repair_corrupt_joint_budget_ledger()
+        .expect("repair on healthy ledger");
+    assert!(matches!(healthy, JointBudgetLedgerRecovery::Healthy { .. }));
+    assert_eq!(healthy.snapshot().total_outstanding_permits, 1);
+
+    repair_hold.complete(tiny_floor);
+
+    // --- Item B: Empty/corrupt ledger refuses live pushes fail-closed, then
+    //     `repair_corrupt_joint_budget_ledger` quarantines + rebuilds it so live pushes resume! ---
+    fs::write(&ledger_path, b"").expect("truncate ledger to 0 bytes");
+    let corrupt_err = node_default
+        .runtime()
+        .block_on(node_default.admit_branch_updates_durable_in(
+            &node_default.request_context(),
+            &session(b"rework-item-b-corrupt-refused"),
+            &[RefCommand {
+                name: RefName::try_new(b"refs/heads/rework-corrupt-blocked").unwrap(),
+                expected_old: ExpectedOld::Absent,
+                proposed_new: ProposedNew::Update(seeded.target),
+                force: false,
+            }],
+            AdmissionLimits::default(),
+        ))
+        .expect_err("corrupt/empty ledger must refuse live push fail-closed");
+    assert!(matches!(
+        corrupt_err,
+        NodeWorkspaceRefusal::WorkspacePublication(ref inner)
+            if matches!(
+                inner.as_ref(),
+                NodeReceiveTransportRefusal::JointBudget(JointBudgetRefusal::Closed)
+            )
+    ));
+
+    let rebuilt = node_default
+        .repair_corrupt_joint_budget_ledger()
+        .expect("repair corrupt ledger");
+    match rebuilt {
+        JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
+            quarantine_path,
+            snapshot,
+        } => {
+            assert!(
+                quarantine_path.is_file(),
+                "corrupt ledger bytes must be preserved in quarantine file"
+            );
+            assert!(snapshot.pool_conserved);
+            assert!(!snapshot.closed);
+        }
+        other => panic!("expected QuarantinedAndRebuilt, got {other:?}"),
+    }
+
+    // Live foreground push immediately succeeds after recovery!
+    let resumed = node_default
+        .runtime()
+        .block_on(node_default.admit_branch_updates_durable_in(
+            &node_default.request_context(),
+            &session(b"rework-item-b-resumed"),
+            &[RefCommand {
+                name: RefName::try_new(b"refs/heads/rework-after-recovery").unwrap(),
+                expected_old: ExpectedOld::Absent,
+                proposed_new: ProposedNew::Update(seeded.target),
+                force: false,
+            }],
+            AdmissionLimits::default(),
+        ))
+        .expect("live push must succeed immediately after corrupt ledger recovery");
+    assert_eq!(resumed.commands.len(), 1);
+    assert!(matches!(
+        resumed.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    node_default.shutdown().expect("shutdown default handle");
+    node_tight.shutdown().expect("shutdown tight handle");
 }

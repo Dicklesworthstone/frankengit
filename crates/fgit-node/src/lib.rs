@@ -101,7 +101,7 @@ pub use fgit_resource::{
     ClassBudgetPolicy, ClassDiagnostics, Grade, JointBudgetProfile, JointBudgetRefusal,
     JointBudgetSnapshot, ServiceClass,
 };
-pub use joint_budget::ScopedJointPermit;
+pub use joint_budget::{JointBudgetLedgerRecovery, ScopedJointPermit};
 pub use node_lanes::{
     CatalogResidencyPolicy, CatalogResidencySnapshot, NodeLaneRefusal, RouteResidencyStats,
 };
@@ -12008,8 +12008,7 @@ impl OneNode {
             checkpoint_pack_context(request.authority()),
             PackContextCheckpoint::Live
         ) {
-            let cost =
-                joint_budget::foreground_branch_cost(1, &self.service_config.joint_budget_profile);
+            let cost = joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
             Some(
                 self.acquire_joint_budget_permit_in(request, ServiceClass::Foreground, cost)
                     .await
@@ -12090,8 +12089,7 @@ impl OneNode {
             checkpoint_pack_context(request.authority()),
             PackContextCheckpoint::Live
         ) {
-            let cost =
-                joint_budget::foreground_branch_cost(1, &self.service_config.joint_budget_profile);
+            let cost = joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
             Some(
                 self.acquire_joint_budget_permit_in(request, ServiceClass::Foreground, cost)
                     .await

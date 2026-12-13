@@ -1059,6 +1059,60 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Ok(fgit_cli::CliOutcome::DoctorWithJointBudgetRecovery { report, recovery }) => {
+            println!(
+                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}",
+                report.authority_head().receipt().generation().get(),
+                report.repository_incarnation_id(),
+                report.object_format().as_str(),
+                report
+                    .sampled_object()
+                    .map_or_else(String::new, |identity| format!(
+                        "; verified object sample {identity}"
+                    ),)
+            );
+            match &recovery {
+                fgit_node::JointBudgetLedgerRecovery::Healthy { .. } => {
+                    println!("joint_budget_recovery: status=healthy");
+                }
+                fgit_node::JointBudgetLedgerRecovery::Initialized { .. } => {
+                    println!("joint_budget_recovery: status=initialized");
+                }
+                fgit_node::JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
+                    quarantine_path,
+                    ..
+                } => {
+                    println!(
+                        "joint_budget_recovery: status=quarantined_and_rebuilt; quarantine_path={}",
+                        quarantine_path.display()
+                    );
+                }
+            }
+            let jb = report.joint_budget();
+            let total_refused: u64 = fgit_node::ServiceClass::ALL
+                .into_iter()
+                .map(|c| jb.class(c).total_refused)
+                .sum();
+            println!(
+                "joint_budget: pool_conserved={}; slots={}/{}; outstanding={}; queued={}; fg_completed={}; repair_completed={}; checkpoint_completed={}; outbox_completed={}; refused={}; oldest_wait_ticks={}; peak_wait_ticks={}",
+                jb.pool_conserved,
+                jb.available_capacity
+                    .get(fgit_node::Grade::FailureDomainSlots),
+                jb.total_capacity.get(fgit_node::Grade::FailureDomainSlots),
+                jb.total_outstanding_permits,
+                jb.total_queued_waiters,
+                jb.class(fgit_node::ServiceClass::Foreground)
+                    .total_completed,
+                jb.class(fgit_node::ServiceClass::Repair).total_completed,
+                jb.class(fgit_node::ServiceClass::Checkpoint)
+                    .total_completed,
+                jb.class(fgit_node::ServiceClass::Outbox).total_completed,
+                total_refused,
+                jb.max_oldest_waiter_age_ticks(),
+                jb.max_observed_wait_ticks(),
+            );
+            ExitCode::SUCCESS
+        }
         Ok(fgit_cli::CliOutcome::Served {
             listen_address,
             service,

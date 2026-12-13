@@ -54,10 +54,21 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessLiveness {
+    /// Process was affirmatively observed alive in the same PID namespace with
+    /// matching start ticks and non-zombie/non-dead state.
+    Alive,
+    /// Process was affirmatively observed absent, zombie/dead, or replaced by
+    /// a recycled PID in the same PID namespace.
+    Dead,
+    /// Process liveness could not be observed (non-Linux host, unreadable or
+    /// unmounted `/proc`, `hidepid`, or foreign container PID namespace).
+    Unknown,
+}
+
 #[cfg(target_os = "linux")]
-fn read_proc_stat_fields(pid: u32) -> Option<(char, u64)> {
-    let path = format!("/proc/{pid}/stat");
-    let text = fs::read_to_string(path).ok()?;
+fn parse_proc_stat_fields(text: &str) -> Option<(char, u64)> {
     let rparen = text.rfind(')')?;
     let tail = text.get(rparen + 2..)?;
     let mut fields = tail.split_whitespace();
@@ -69,8 +80,18 @@ fn read_proc_stat_fields(pid: u32) -> Option<(char, u64)> {
 }
 
 #[cfg(target_os = "linux")]
+fn read_proc_stat_fields(pid: u32) -> io::Result<Option<(char, u64)>> {
+    let path = format!("/proc/{pid}/stat");
+    let text = fs::read_to_string(path)?;
+    Ok(parse_proc_stat_fields(&text))
+}
+
+#[cfg(target_os = "linux")]
 fn current_pid_start_ticks() -> u64 {
-    read_proc_stat_fields(std::process::id()).map_or(0, |(_, start)| start)
+    read_proc_stat_fields(std::process::id())
+        .ok()
+        .flatten()
+        .map_or(0, |(_, start)| start)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -79,22 +100,90 @@ fn current_pid_start_ticks() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn process_is_alive(pid: u32, expected_start_ticks: u64) -> bool {
-    let Some((state, start_ticks)) = read_proc_stat_fields(pid) else {
-        return false;
+fn current_pid_ns_inode() -> u64 {
+    let Ok(target) = fs::read_link("/proc/self/ns/pid") else {
+        return 0;
     };
-    if state == 'Z' || state == 'X' {
-        return false;
-    }
-    if expected_start_ticks != 0 && start_ticks != expected_start_ticks {
-        return false;
-    }
-    true
+    let raw = target.to_string_lossy();
+    raw.strip_prefix("pid:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_is_alive(_pid: u32, _expected_start_ticks: u64) -> bool {
-    true
+fn current_pid_ns_inode() -> u64 {
+    0
+}
+
+#[cfg(target_os = "linux")]
+fn probe_process_liveness(
+    pid: u32,
+    expected_start_ticks: u64,
+    expected_pid_ns_inode: u64,
+) -> ProcessLiveness {
+    if expected_pid_ns_inode != 0 {
+        let my_ns = current_pid_ns_inode();
+        if my_ns == 0 || my_ns != expected_pid_ns_inode {
+            // Different container / PID namespace (or unreadable namespace link):
+            // never treat another namespace's live lease as dead.
+            return ProcessLiveness::Unknown;
+        }
+    }
+    match read_proc_stat_fields(pid) {
+        Ok(Some((state, start_ticks))) => {
+            if state == 'Z' || state == 'X' {
+                return ProcessLiveness::Dead;
+            }
+            if expected_start_ticks != 0 && start_ticks != expected_start_ticks {
+                return ProcessLiveness::Dead;
+            }
+            ProcessLiveness::Alive
+        }
+        Ok(None) => ProcessLiveness::Unknown,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Confirm `/proc/self/stat` is readable before classifying `NotFound`
+            // as dead, so an unmounted `/proc` or restrictive container mount
+            // degrades to `Unknown` rather than dropping live leases.
+            if fs::metadata("/proc/self/stat").is_ok() {
+                ProcessLiveness::Dead
+            } else {
+                ProcessLiveness::Unknown
+            }
+        }
+        Err(_) => ProcessLiveness::Unknown,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_process_liveness(
+    _pid: u32,
+    _expected_start_ticks: u64,
+    _expected_pid_ns_inode: u64,
+) -> ProcessLiveness {
+    ProcessLiveness::Unknown
+}
+
+const fn lease_is_alive(liveness: ProcessLiveness, now_ms: u64, expires_unix_ms: u64) -> bool {
+    match liveness {
+        // An affirmatively live owning process retains its lease regardless of
+        // wall-clock duration (so long repair/checkpoint walks are never
+        // reclaimed mid-run on Linux).
+        ProcessLiveness::Alive => true,
+        ProcessLiveness::Dead => false,
+        // TTL applies strictly as a fallback when process liveness cannot be
+        // observed (non-Linux, unreadable `/proc`, or foreign PID namespace).
+        ProcessLiveness::Unknown => now_ms <= expires_unix_ms,
+    }
+}
+
+const fn waiter_is_alive(liveness: ProcessLiveness, now_ms: u64, heartbeat_unix_ms: u64) -> bool {
+    match liveness {
+        ProcessLiveness::Dead => false,
+        ProcessLiveness::Alive | ProcessLiveness::Unknown => {
+            now_ms.saturating_sub(heartbeat_unix_ms) <= WAITER_HEARTBEAT_TTL_MS
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -219,7 +308,10 @@ impl SharedLedgerLock {
         let tmp_name = format!("{SHARED_LEDGER_FILE}.{}.{seq}.tmp", std::process::id());
         let tmp_path = self.maintenance_root.join(tmp_name);
         let mut tmp = create_private_new(&tmp_path)?;
-        if let Err(err) = tmp.write_all(encoded.as_bytes()).and_then(|()| tmp.flush()) {
+        if let Err(err) = tmp
+            .write_all(encoded.as_bytes())
+            .and_then(|()| tmp.sync_all())
+        {
             drop(tmp);
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
@@ -228,6 +320,9 @@ impl SharedLedgerLock {
         if let Err(err) = fs::rename(&tmp_path, &self.state_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
+        }
+        if let Ok(dir) = File::open(&self.maintenance_root) {
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -252,6 +347,7 @@ struct ActiveLease {
     lease_id: u64,
     pid: u32,
     pid_start_ticks: u64,
+    pid_ns_inode: u64,
     class: ServiceClass,
     requested: ResourceVector,
     enqueued_tick: u64,
@@ -264,6 +360,7 @@ struct ActiveWaiter {
     waiter_id: u64,
     pid: u32,
     pid_start_ticks: u64,
+    pid_ns_inode: u64,
     class: ServiceClass,
     requested: ResourceVector,
     enqueued_tick: u64,
@@ -416,7 +513,7 @@ impl SharedLedgerState {
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
                 format_args!(
-                    "lease {} {} {} {} {} {} {} {}\n",
+                    "lease {} {} {} {} {} {} {} {} {}\n",
                     lease.lease_id,
                     lease.pid,
                     lease.pid_start_ticks,
@@ -425,6 +522,7 @@ impl SharedLedgerState {
                     lease.admitted_tick,
                     lease.expires_unix_ms,
                     encode_vector(lease.requested),
+                    lease.pid_ns_inode,
                 ),
             );
         }
@@ -432,7 +530,7 @@ impl SharedLedgerState {
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
                 format_args!(
-                    "waiter {} {} {} {} {} {} {} {}\n",
+                    "waiter {} {} {} {} {} {} {} {} {}\n",
                     waiter.waiter_id,
                     waiter.pid,
                     waiter.pid_start_ticks,
@@ -441,6 +539,7 @@ impl SharedLedgerState {
                     waiter.heartbeat_unix_ms,
                     waiter.granted_lease_id.unwrap_or(0),
                     encode_vector(waiter.requested),
+                    waiter.pid_ns_inode,
                 ),
             );
         }
@@ -532,15 +631,21 @@ impl SharedLedgerState {
                         total_consumed: decode_vector(parts[11])?,
                     };
                 }
-                Some("lease") if parts.len() == 9 => {
+                Some("lease") if parts.len() == 9 || parts.len() == 10 => {
                     let class = ServiceClass::from_str_name(parts[4])
                         .ok_or_else(|| inv("unknown lease class"))?;
+                    let pid_ns_inode = if parts.len() == 10 {
+                        parts[9].parse::<u64>().map_err(|_| inv("bad pid_ns"))?
+                    } else {
+                        0
+                    };
                     active_leases.push(ActiveLease {
                         lease_id: parts[1].parse::<u64>().map_err(|_| inv("bad lease_id"))?,
                         pid: parts[2].parse::<u32>().map_err(|_| inv("bad pid"))?,
                         pid_start_ticks: parts[3]
                             .parse::<u64>()
                             .map_err(|_| inv("bad pid_start"))?,
+                        pid_ns_inode,
                         class,
                         enqueued_tick: parts[5].parse::<u64>().map_err(|_| inv("bad enq"))?,
                         admitted_tick: parts[6].parse::<u64>().map_err(|_| inv("bad adm"))?,
@@ -548,14 +653,20 @@ impl SharedLedgerState {
                         requested: decode_vector(parts[8])?,
                     });
                 }
-                Some("waiter") if parts.len() == 9 => {
+                Some("waiter") if parts.len() == 9 || parts.len() == 10 => {
                     let class = ServiceClass::from_str_name(parts[4])
                         .ok_or_else(|| inv("unknown waiter class"))?;
                     let raw_lease = parts[7].parse::<u64>().map_err(|_| inv("bad grant_id"))?;
+                    let pid_ns_inode = if parts.len() == 10 {
+                        parts[9].parse::<u64>().map_err(|_| inv("bad wpid_ns"))?
+                    } else {
+                        0
+                    };
                     waiters.push(ActiveWaiter {
                         waiter_id: parts[1].parse::<u64>().map_err(|_| inv("bad waiter_id"))?,
                         pid: parts[2].parse::<u32>().map_err(|_| inv("bad wpid"))?,
                         pid_start_ticks: parts[3].parse::<u64>().map_err(|_| inv("bad wstart"))?,
+                        pid_ns_inode,
                         class,
                         enqueued_tick: parts[5].parse::<u64>().map_err(|_| inv("bad wenq"))?,
                         heartbeat_unix_ms: parts[6].parse::<u64>().map_err(|_| inv("bad whb"))?,
@@ -600,9 +711,8 @@ impl SharedLedgerState {
         // 1. Reclaim dead or heartbeat-expired waiters first (including any unclaimed granted lease).
         let mut surviving_waiters = Vec::with_capacity(self.waiters.len());
         for w in self.waiters.drain(..) {
-            let alive = process_is_alive(w.pid, w.pid_start_ticks)
-                && now_ms.saturating_sub(w.heartbeat_unix_ms) <= WAITER_HEARTBEAT_TTL_MS;
-            if alive {
+            let liveness = probe_process_liveness(w.pid, w.pid_start_ticks, w.pid_ns_inode);
+            if waiter_is_alive(liveness, now_ms, w.heartbeat_unix_ms) {
                 surviving_waiters.push(w);
             } else {
                 changed = true;
@@ -617,16 +727,16 @@ impl SharedLedgerState {
         }
         self.waiters = surviving_waiters;
 
-        // 2. Reclaim dead or TTL-expired active leases (and any lease belonging to a dead waiter).
+        // 2. Reclaim dead or fallback-TTL-expired active leases (and any lease belonging to a dead waiter).
         let mut surviving_leases = Vec::with_capacity(self.active_leases.len());
         for lease in self.active_leases.drain(..) {
             if dead_waiter_leases.contains(&lease.lease_id) {
                 changed = true;
                 continue;
             }
-            let alive = process_is_alive(lease.pid, lease.pid_start_ticks)
-                && now_ms <= lease.expires_unix_ms;
-            if alive {
+            let liveness =
+                probe_process_liveness(lease.pid, lease.pid_start_ticks, lease.pid_ns_inode);
+            if lease_is_alive(liveness, now_ms, lease.expires_unix_ms) {
                 surviving_leases.push(lease);
             } else {
                 changed = true;
@@ -869,6 +979,7 @@ impl SharedLedgerState {
                 lease_id,
                 pid: w.pid,
                 pid_start_ticks: w.pid_start_ticks,
+                pid_ns_inode: w.pid_ns_inode,
                 class: w.class,
                 requested: w.requested,
                 enqueued_tick: w.enqueued_tick,
@@ -889,6 +1000,7 @@ impl SharedLedgerState {
         now_ms: u64,
         pid: u32,
         pid_start_ticks: u64,
+        pid_ns_inode: u64,
     ) -> Result<ActiveLease, JointBudgetRefusal> {
         if let Err(err) = self.profile.validate_request(class, requested) {
             self.counters[class.index()].total_refused =
@@ -920,6 +1032,7 @@ impl SharedLedgerState {
             lease_id,
             pid,
             pid_start_ticks,
+            pid_ns_inode,
             class,
             requested,
             enqueued_tick: now_tick,
@@ -941,6 +1054,7 @@ impl SharedLedgerState {
         now_ms: u64,
         pid: u32,
         pid_start_ticks: u64,
+        pid_ns_inode: u64,
     ) -> Result<Result<ActiveLease, u64>, JointBudgetRefusal> {
         if let Err(err) = self.profile.validate_request(class, requested) {
             self.counters[class.index()].total_refused =
@@ -955,6 +1069,7 @@ impl SharedLedgerState {
                 lease_id,
                 pid,
                 pid_start_ticks,
+                pid_ns_inode,
                 class,
                 requested,
                 enqueued_tick: now_tick,
@@ -985,6 +1100,7 @@ impl SharedLedgerState {
             waiter_id,
             pid,
             pid_start_ticks,
+            pid_ns_inode,
             class,
             requested,
             enqueued_tick: now_tick,
@@ -1279,6 +1395,41 @@ pub(crate) fn read_shared_joint_budget_snapshot(
     }
 }
 
+/// Result of running explicit operator recovery on a repository's shared
+/// cross-process joint-budget ledger (`<storage_root>/maintenance/joint-budget.v1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JointBudgetLedgerRecovery {
+    /// Existing ledger decoded cleanly; no active leases or counters were dropped.
+    Healthy { snapshot: JointBudgetSnapshot },
+    /// No ledger file existed yet; initialized a fresh fsync'd ledger.
+    Initialized { snapshot: JointBudgetSnapshot },
+    /// Existing ledger was empty, truncated, or undecodable; quarantined to
+    /// `quarantine_path` for forensic inspection and replaced with a fresh
+    /// fsync'd ledger so live admission can resume safely.
+    QuarantinedAndRebuilt {
+        quarantine_path: PathBuf,
+        snapshot: JointBudgetSnapshot,
+    },
+}
+
+impl JointBudgetLedgerRecovery {
+    /// Post-recovery conserved snapshot of the shared ledger.
+    #[must_use]
+    pub const fn snapshot(&self) -> &JointBudgetSnapshot {
+        match self {
+            Self::Healthy { snapshot }
+            | Self::Initialized { snapshot }
+            | Self::QuarantinedAndRebuilt { snapshot, .. } => snapshot,
+        }
+    }
+
+    /// Returns `true` iff a corrupt/undecodable ledger was quarantined and rebuilt.
+    #[must_use]
+    pub const fn was_rebuilt(&self) -> bool {
+        matches!(self, Self::QuarantinedAndRebuilt { .. })
+    }
+}
+
 /// Shared node-scoped joint budget owner backed by the per-repository
 /// cross-process ledger `<storage_root>/maintenance/joint-budget.v1`.
 #[derive(Debug)]
@@ -1368,6 +1519,25 @@ impl<'a> ScopedJointPermit<'a> {
     pub fn wait_ticks(&self) -> u64 {
         self.lease
             .map_or(0, |l| l.admitted_tick.saturating_sub(l.enqueued_tick))
+    }
+
+    /// Extends the fallback safety TTL of this active lease in the shared ledger.
+    /// Useful for long-running maintenance loops on hosts or containers where
+    /// cross-process `/proc` liveness cannot be directly observed.
+    pub fn renew(&self) {
+        if let Some(lease) = self.lease {
+            let now_ms = now_unix_ms();
+            if let Ok(Some(lock)) = SharedLedgerLock::acquire(&self.maintenance_root, false)
+                && let Ok(Some(mut state)) = lock.read_state()
+                && let Some(entry) = state
+                    .active_leases
+                    .iter_mut()
+                    .find(|l| l.lease_id == lease.lease_id)
+            {
+                entry.expires_unix_ms = now_ms.saturating_add(LEASE_TTL_MS);
+                let _ = lock.write_state(&state);
+            }
+        }
     }
 
     fn settle_inner(&mut self, outcome: SharedSettlement, actual_consumed: ResourceVector) {
@@ -1657,6 +1827,78 @@ impl OneNode {
         self.service_config.joint_budget_profile
     }
 
+    /// Explicitly inspects and, ONLY if undecodable/truncated/corrupt,
+    /// quarantines `<storage_root>/maintenance/joint-budget.v1` and rebuilds a
+    /// fresh fsync'd ledger under the exclusive cross-process lock.
+    ///
+    /// - Never wipes or drops leases from a healthy, decodable ledger.
+    /// - Refuses symlinks and non-regular files fail-closed.
+    /// - Preserves corrupt bytes in `<storage_root>/maintenance/joint-budget.v1.corrupt.<ts>.<pid>.<seq>`
+    ///   for operator forensics before writing the fresh ledger.
+    pub fn repair_corrupt_joint_budget_ledger(
+        &self,
+    ) -> Result<JointBudgetLedgerRecovery, JointBudgetRefusal> {
+        if self.joint_budget.local_active_permits.is_poisoned() {
+            return Err(JointBudgetRefusal::Closed);
+        }
+        let maintenance_root = self.maintenance_root();
+        let lock = SharedLedgerLock::acquire(&maintenance_root, true)
+            .map_err(|_| JointBudgetRefusal::Closed)?
+            .ok_or(JointBudgetRefusal::Closed)?;
+        ensure_not_symlink(&lock.state_path).map_err(|_| JointBudgetRefusal::Closed)?;
+        let now_ms = now_unix_ms();
+        let is_custom = self.joint_budget_is_custom();
+        match lock.read_state() {
+            Ok(Some(mut state)) => {
+                if state.reclaim_dead_processes(now_ms) {
+                    let _ = lock.write_state(&state);
+                }
+                Ok(JointBudgetLedgerRecovery::Healthy {
+                    snapshot: state.snapshot(now_ms),
+                })
+            }
+            Ok(None) => {
+                let mut fresh = SharedLedgerState::new(
+                    self.service_config.joint_budget_profile,
+                    is_custom,
+                    now_ms,
+                );
+                lock.write_state(&fresh)
+                    .map_err(|_| JointBudgetRefusal::Closed)?;
+                Ok(JointBudgetLedgerRecovery::Initialized {
+                    snapshot: fresh.snapshot(now_ms),
+                })
+            }
+            Err(_) => {
+                let meta = fs::symlink_metadata(&lock.state_path)
+                    .map_err(|_| JointBudgetRefusal::Closed)?;
+                if !meta.file_type().is_file() {
+                    return Err(JointBudgetRefusal::Closed);
+                }
+                let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let quarantine_name = format!(
+                    "{SHARED_LEDGER_FILE}.corrupt.{now_ms}.{}.{seq}",
+                    std::process::id()
+                );
+                let quarantine_path = lock.maintenance_root.join(quarantine_name);
+                ensure_not_symlink(&quarantine_path).map_err(|_| JointBudgetRefusal::Closed)?;
+                fs::rename(&lock.state_path, &quarantine_path)
+                    .map_err(|_| JointBudgetRefusal::Closed)?;
+                let mut fresh = SharedLedgerState::new(
+                    self.service_config.joint_budget_profile,
+                    is_custom,
+                    now_ms,
+                );
+                lock.write_state(&fresh)
+                    .map_err(|_| JointBudgetRefusal::Closed)?;
+                Ok(JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
+                    quarantine_path,
+                    snapshot: fresh.snapshot(now_ms),
+                })
+            }
+        }
+    }
+
     /// Attempts immediate non-blocking cross-process joint-budget admission for
     /// `class`. Useful for overload tests and callers that require immediate
     /// refusal rather than bounded cooperative waiting.
@@ -1667,10 +1909,19 @@ impl OneNode {
     ) -> Result<ScopedJointPermit<'_>, JointBudgetRefusal> {
         let pid = std::process::id();
         let start_ticks = current_pid_start_ticks();
+        let pid_ns_inode = current_pid_ns_inode();
         let lease = self.with_shared_joint_budget(true, |state, now_ms| {
             let tick = state.current_tick(now_ms);
             Ok((
-                state.try_admit_immediate(class, requested, tick, now_ms, pid, start_ticks),
+                state.try_admit_immediate(
+                    class,
+                    requested,
+                    tick,
+                    now_ms,
+                    pid,
+                    start_ticks,
+                    pid_ns_inode,
+                ),
                 true,
             ))
         })??;
@@ -1710,12 +1961,21 @@ impl OneNode {
         }
         let pid = std::process::id();
         let start_ticks = current_pid_start_ticks();
+        let pid_ns_inode = current_pid_ns_inode();
         let maintenance_root = self.maintenance_root();
 
         let (initial, max_wait_ticks) = self.with_shared_joint_budget(true, |state, now_ms| {
             let tick = state.current_tick(now_ms);
             let max_wait = state.profile.policy(class).max_wait_ticks;
-            let res = state.try_admit_or_enqueue(class, requested, tick, now_ms, pid, start_ticks);
+            let res = state.try_admit_or_enqueue(
+                class,
+                requested,
+                tick,
+                now_ms,
+                pid,
+                start_ticks,
+                pid_ns_inode,
+            );
             // Always persist refusal counts too!
             match res {
                 Ok(inner) => Ok(((Ok(inner), max_wait), true)),
@@ -1827,5 +2087,149 @@ impl OneNode {
             )),
             Err(refusal) => Err(refusal),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_liveness_distinguishes_alive_dead_and_unknown_fallback_ttl() {
+        let now_ms = 1_000_000_u64;
+        let past_ttl = now_ms - LEASE_TTL_MS - 1;
+        let future_ttl = now_ms + LEASE_TTL_MS;
+
+        // Item A: affirmatively live process NEVER expires past 300s TTL.
+        assert!(lease_is_alive(ProcessLiveness::Alive, now_ms, past_ttl));
+        assert!(lease_is_alive(ProcessLiveness::Alive, now_ms, future_ttl));
+
+        // Dead process is reclaimed immediately even if TTL is in the future.
+        assert!(!lease_is_alive(ProcessLiveness::Dead, now_ms, future_ttl));
+        assert!(!lease_is_alive(ProcessLiveness::Dead, now_ms, past_ttl));
+
+        // Item C: unobservable liveness (non-Linux / unreadable `/proc` / foreign PID ns)
+        // stays alive within TTL and expires only once past TTL.
+        assert!(lease_is_alive(ProcessLiveness::Unknown, now_ms, future_ttl));
+        assert!(!lease_is_alive(ProcessLiveness::Unknown, now_ms, past_ttl));
+
+        // Waiters respect heartbeat TTL unless affirmatively dead.
+        assert!(!waiter_is_alive(ProcessLiveness::Dead, now_ms, now_ms));
+        assert!(waiter_is_alive(
+            ProcessLiveness::Unknown,
+            now_ms,
+            now_ms - 100
+        ));
+        assert!(!waiter_is_alive(
+            ProcessLiveness::Unknown,
+            now_ms,
+            now_ms - WAITER_HEARTBEAT_TTL_MS - 1
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reclaim_keeps_live_lease_past_ttl_and_protects_foreign_pid_namespace() {
+        let now_ms = 2_000_000_u64;
+        let my_pid = std::process::id();
+        let my_start = current_pid_start_ticks();
+        let my_ns = current_pid_ns_inode();
+        assert_ne!(
+            my_start, 0,
+            "Linux /proc/self/stat should yield start ticks"
+        );
+        assert_ne!(my_ns, 0, "Linux /proc/self/ns/pid should yield ns inode");
+
+        assert_eq!(
+            probe_process_liveness(my_pid, my_start, my_ns),
+            ProcessLiveness::Alive
+        );
+        assert_eq!(
+            probe_process_liveness(999_999_999, 12345, my_ns),
+            ProcessLiveness::Dead
+        );
+        assert_eq!(
+            probe_process_liveness(999_999_999, 12345, my_ns.saturating_add(1)),
+            ProcessLiveness::Unknown,
+            "foreign PID namespace lease must be Unknown, never Dead"
+        );
+
+        let profile = JointBudgetProfile::default_node_profile();
+        let mut state = SharedLedgerState::new(profile, false, now_ms - 600_000);
+        let one_slot = ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]);
+
+        // 1. Live lease owned by THIS process whose TTL expired 10 minutes ago -> MUST SURVIVE!
+        state.active_leases.push(ActiveLease {
+            lease_id: 1,
+            pid: my_pid,
+            pid_start_ticks: my_start,
+            pid_ns_inode: my_ns,
+            class: ServiceClass::Repair,
+            requested: one_slot,
+            enqueued_tick: 1,
+            admitted_tick: 1,
+            expires_unix_ms: now_ms - 600_000,
+        });
+        // 2. Lease from a foreign PID namespace (nonexistent host PID) within TTL -> MUST SURVIVE!
+        state.active_leases.push(ActiveLease {
+            lease_id: 2,
+            pid: 999_999_999,
+            pid_start_ticks: 42,
+            pid_ns_inode: my_ns.saturating_add(7),
+            class: ServiceClass::Checkpoint,
+            requested: one_slot,
+            enqueued_tick: 1,
+            admitted_tick: 1,
+            expires_unix_ms: now_ms + 60_000,
+        });
+        // 3. Dead PID lease in THIS PID namespace with future TTL -> MUST BE RECLAIMED!
+        state.active_leases.push(ActiveLease {
+            lease_id: 3,
+            pid: 999_999_999,
+            pid_start_ticks: 42,
+            pid_ns_inode: my_ns,
+            class: ServiceClass::Outbox,
+            requested: one_slot,
+            enqueued_tick: 1,
+            admitted_tick: 1,
+            expires_unix_ms: now_ms + 60_000,
+        });
+
+        let encoded = state.encode();
+        let mut decoded = SharedLedgerState::decode(&encoded).expect("decode 10-field ledger");
+        assert!(decoded.reclaim_dead_processes(now_ms));
+
+        let remaining_ids: Vec<u64> = decoded.active_leases.iter().map(|l| l.lease_id).collect();
+        assert_eq!(
+            remaining_ids,
+            vec![1, 2],
+            "live lease past 300s TTL (1) and foreign-ns lease within TTL (2) must survive; dead same-ns lease (3) must be reclaimed"
+        );
+        assert_eq!(
+            decoded.counters[ServiceClass::Outbox.index()].unsettled_drops,
+            1
+        );
+
+        // Once the foreign-namespace lease passes its TTL, it IS reclaimed while our live lease (1) STILL survives!
+        assert!(decoded.reclaim_dead_processes(now_ms + 120_000));
+        let remaining_after_ttl: Vec<u64> =
+            decoded.active_leases.iter().map(|l| l.lease_id).collect();
+        assert_eq!(remaining_after_ttl, vec![1]);
+    }
+
+    #[test]
+    fn decode_accepts_legacy_9_field_lease_and_waiter_records() {
+        let profile = JointBudgetProfile::default_node_profile();
+        let state = SharedLedgerState::new(profile, false, 1000);
+        let mut encoded = state.encode();
+        encoded.push_str(
+            "lease 7 12345 67890 repair 1 1 500000 0,0,0,0,0,0,0,0,0,1\n\
+             waiter 8 12345 67890 outbox 2 1000 0 0,0,0,0,0,0,0,0,0,1\n",
+        );
+        let decoded = SharedLedgerState::decode(&encoded).expect("decode 9-field legacy records");
+        assert_eq!(decoded.active_leases.len(), 1);
+        assert_eq!(decoded.active_leases[0].pid_ns_inode, 0);
+        assert_eq!(decoded.waiters.len(), 1);
+        assert_eq!(decoded.waiters[0].pid_ns_inode, 0);
     }
 }
