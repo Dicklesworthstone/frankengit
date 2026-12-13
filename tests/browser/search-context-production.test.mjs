@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { CodeSearch } from '../../crates/fgit-node/src/smart_http/server/browser/search.mjs';
 import { contextReport } from '../../crates/fgit-node/src/smart_http/server/browser/search-context.mjs';
+import { contextVerificationSummary } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 import { input, report, peer, json, TOKEN, hex } from '../operator/source_context_fixtures.mjs';
+import { withRevalidatedSources } from '../operator/source_context_revalidated_fixtures.mjs';
 import { symbolInput, nativeSymbols, FILES, DECLARATIONS } from '../operator/source_context_symbols_fixtures.mjs';
 import { nativeRanked, PROFILE, CORPUS, DECLARATIONS as RANK_DECLARATIONS } from '../operator/source_context_ranking_fixtures.mjs';
 
@@ -45,7 +47,7 @@ async function fixture(t, { format = 'sha1', ranked = false, symbols = false, un
       const bytes = Buffer.from(file.bytes), end = Math.min(offset + Number(form.get('limit')), bytes.length);
       const hit = [...wire.retrieval.content.hits, ...wire.retrieval.path.hits,
         ...(wire.retrieval.symbols.result?.matches ?? [])].find(hit => hit.path_hex === path);
-      return json(response, { ...wire.retrieval.content, type: 'source_blob', path_hex: path, offset,
+      return json(response, { ...wire.retrieval.content, ...wire.retrieval.current_source, type: 'source_blob', path_hex: path, offset,
         symlink_followed: false, kind: 'file', object_id: hit.blob, total_bytes: bytes.length,
         content_hex: hex(bytes.subarray(offset, end)), returned_bytes: end - offset,
         next_offset: end === bytes.length ? null : end });
@@ -61,6 +63,85 @@ function noResultOrCheckpoint(client) {
   assert.equal(client.state.result, null); assert.equal(client.state.pin, null); assert.equal(client.state.scope, null);
   assert.equal(client.state.indexMinimum, null); assert.equal(client.state.symbolMinimum, null);
 }
+const current = 'current-native-v1';
+for (const format of ['sha1', 'sha256']) {
+  test(`revalidated Initial keeps three positions and navigates only at the current pin (${format})`, async t => {
+    const f = await fixture(t, { format, symbols: true });
+    f.wire = withRevalidatedSources(f.wire, { lexicalDigit: '4' });
+    const { current_source: selected, index_sources: original } = f.wire.retrieval;
+    const query = { ...f.request, indexSource: current };
+    const result = await f.client.search(query);
+    assert.equal(new URLSearchParams(f.calls[0].body).get('index_source'), current);
+    assert.equal(result.pin.head, selected.snapshot_token);
+    assert.equal(result.content.pin.head, original.lexical.snapshot_token);
+    assert.equal(result.symbols.result.pin.head, original.symbols.snapshot_token);
+    assert.deepEqual(result.initialSources, { current: selected, ...original });
+    const exported = JSON.parse(contextReport(result));
+    assert.equal(exported.query.indexSource, current);
+    assert.deepEqual(exported.initialSources, result.initialSources);
+    for (const channel of ['content', 'path', 'symbols']) {
+      const file = await f.client.openInitial(channel, 0);
+      assert.ok(file.blobVerified); assert.deepEqual(file.pin, result.pin);
+    }
+    const verified = await f.client.verifyContext();
+    assert.deepEqual(verified.pin, result.pin);
+    assert.deepEqual(verified.initialSources, result.initialSources);
+    assert.deepEqual(contextVerificationSummary(result, verified).initialSources, result.initialSources);
+    verified.initialSources.lexical.snapshot_token = selected.snapshot_token;
+    assert.throws(() => contextVerificationSummary(result, verified), /does not belong/);
+    const { context, ...indexOnly } = query;
+    assert.deepEqual((await f.client.search(indexOnly)).initialSources, result.initialSources);
+    for (const call of f.calls.slice(1)) {
+      const p = new URLSearchParams(call.body);
+      assert.equal(p.get('expected_head'), selected.snapshot_token); assert.equal(p.get('expected_commit'), result.pin.commit);
+    }
+    assert.equal(new URLSearchParams(f.calls.at(-1).body).get('minimum_symbol_number'), '4');
+    f.wire = withRevalidatedSources(f.wire, { currentDigit: 'd' });
+    await assert.rejects(f.client.search(query), /snapshot changed/);
+    assert.deepEqual(f.client.state.pin, result.pin);
+  });
+  test(`current Initial handles an absent declaration index without inventing provenance (${format})`, async t => {
+    const f = await fixture(t, { format, symbols: true, unavailable: 'uninitialized',
+      override: { symbols: { name: 'Recover', match: 'prefix', policy: 'optional' } } });
+    f.wire = withRevalidatedSources(f.wire);
+    const result = await f.client.search({ ...f.request, indexSource: current });
+    assert.equal(result.symbols.state, 'unavailable'); assert.equal(result.initialSources.symbols, null);
+    assert.equal(result.complete, false); assert.equal(f.client.state.symbolMinimum, null);
+  });
+}
+test('combined source selection is explicit and never switches profiles or retries', async t => {
+  const f = await fixture(t, { symbols: true });
+  for (const indexSource of ['current', 'strict', 'revalidated', null, true, undefined]) {
+    await assert.rejects(f.client.search({ ...f.request, indexSource }));
+  }
+  assert.equal(f.calls.length, 0);
+  await assert.rejects(f.client.search({ ...f.request, indexSource: current }));
+  f.wire = withRevalidatedSources(f.wire);
+  await assert.rejects(f.client.search(f.request));
+  noResultOrCheckpoint(f.client); assert.equal(f.calls.length, 2);
+});
+for (const [name, corrupt] of Object.entries({
+  'context selector removed': c => delete c.index_source,
+  'wrong join profile': c => c.retrieval.profile = 'source-initial-retrieval-v1',
+  'unbound current head': c => c.retrieval.current_source.source_head += '0',
+  'foreign lexical tree': c => c.retrieval.index_sources.lexical.root_tree = '1'.repeat(40),
+  'foreign symbol commit': c => c.retrieval.index_sources.symbols.source_commit = '2'.repeat(40),
+  'missing symbol position': c => c.retrieval.index_sources.symbols = null,
+  'wrong symbol original': c => c.retrieval.symbols.result.source_head = c.retrieval.content.source_head,
+  'path moved independently': c => c.retrieval.path.snapshot_token = c.retrieval.snapshot_token,
+  'conflicting forge roots': c => {
+    const { current_source: selected, index_sources: sources, content, path } = c.retrieval;
+    Object.assign(sources.lexical, selected, { forge_position_root: 'alg:2:' + '1'.repeat(64) });
+    for (const channel of [content, path]) Object.assign(channel, sources.lexical);
+  },
+  'undeclared metadata': c => c.retrieval.current_source.credential = 'not-allowed',
+  'missing read labels': c => delete c.retrieval.authorization,
+})) test(`combined revalidation rejects ${name} before installing a result`, async t => {
+  const f = await fixture(t, { symbols: true });
+  f.wire = withRevalidatedSources(f.wire); corrupt(f.wire);
+  await assert.rejects(f.client.search({ ...f.request, indexSource: current }));
+  assert.equal(f.calls.length, 1); noResultOrCheckpoint(f.client);
+});
 for (const format of ['sha1', 'sha256']) for (const ranked of [false, true]) {
   test(`complete production graph accepts native qualified IDs (${format}, ranked=${ranked})`, async t => {
     const f = await fixture(t, { format, ranked, symbols: true, files: CORPUS, declarations: RANK_DECLARATIONS,

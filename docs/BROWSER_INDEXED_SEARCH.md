@@ -26,8 +26,9 @@ The browser displays the sorted, deduplicated conjunction. Path prefixes
 match slash-component boundaries on the original bytes. Standalone searches
 support both **Current Git source** and **Exact index snapshot**. In
 **Combined indexed search**, the profile applies to content, paths, excerpts
-and progressive results on one exact snapshot. The optional Rust declaration
-name remains case-sensitive ASCII.
+and progressive results. Combined search defaults to an exact snapshot and
+has a [separate option for reuse after metadata changes](BROWSER_SOURCE_CONTEXT.md#reuse-after-metadata-changes).
+The optional Rust declaration name remains case-sensitive ASCII.
 
 Before its first Unicode request, the browser checks its word characters and
 lowercase mappings against the pinned Unicode 17 table digest. A mismatch

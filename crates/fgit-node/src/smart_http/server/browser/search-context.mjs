@@ -2,6 +2,7 @@
 // The caller MUST validate reply.retrieval with initialReply before this join.
 // Partial excerpts do not independently prove a Git OID or grant agent authority.
 import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, verifyUnicodeExcerpt } from './search-context-verify.mjs';
+import { CURRENT_INDEX_SOURCE } from './search-current.mjs';
 export const CONTEXT_PROFILE = 'source-initial-context-v1';
 export const CONTEXT_RANKED_PROFILE = 'context-weighted-rrf-q16-v1';
 const PATH_SELECTION = 'raw-path-prefix';
@@ -252,13 +253,16 @@ function witnessBytes(witness, bytesHex, offset, sourceBytes, unicode) {
 export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   const limits = contextLimits(input), labelled = labelledRetrieval(retrieval);
   const unicode = retrieval.query.tokenProfile === UNICODE_WORDS;
+  const current = retrieval.query.indexSource === CURRENT_INDEX_SOURCE;
+  const profile = current ? 'source-initial-context-revalidated-v1' : CONTEXT_PROFILE;
+  if (current && (!retrieval.initialSources || reply?.index_source !== CURRENT_INDEX_SOURCE)) reject('missing revalidated context source.');
   checkpoint();
   object(reply, ['type', 'schema_version', 'profile', 'read_only', 'transaction_created', 'source_material_untrusted',
     'complete', 'candidate_files', 'returned_files', 'omitted_files', 'selection', 'source_blobs_read', 'source_bytes_read',
-    'excerpt_bytes', 'source_file_limit', ...wireNames, 'retrieval', 'files', ...(unicode ? ['token_profile'] : []),
+    'excerpt_bytes', 'source_file_limit', ...wireNames, 'retrieval', 'files', ...(unicode ? ['token_profile'] : []), ...(current ? ['index_source'] : []),
     ...(limits.selection === CONTEXT_RANKED_PROFILE ? ['ranking'] : []), ...(labelled ? ['lineage_metadata_bytes'] : [])]);
   if (reply.type !== 'source_context_initial' || reply.schema_version !== (unicode ? 2 : 1) ||
-      (unicode && reply.token_profile !== UNICODE_WORDS) || reply.profile !== CONTEXT_PROFILE ||
+      (unicode && reply.token_profile !== UNICODE_WORDS) || reply.profile !== profile ||
       reply.read_only !== true || reply.transaction_created !== false || reply.source_material_untrusted !== true ||
       reply.selection !== limits.selection || typeof reply.complete !== 'boolean') reject('unsupported hydration profile.');
   for (let i = 0; i < limitNames.length; i++) if (reply[wireNames[i]] !== limits[limitNames[i]]) reject('context limit echo changed.');
@@ -332,7 +336,7 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   });
   if (reply.source_bytes_read !== sourceBytes || reply.excerpt_bytes !== excerptBytes) reject('aggregate byte accounting changed.');
   checkpoint();
-  return { profile: CONTEXT_PROFILE, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
+  return { profile, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
     omittedFiles: selected.candidateFiles - number, sourceBlobsRead: number, sourceBytesRead: sourceBytes,
     excerptBytes, sourceFileLimit: perFile, limits, files, sourceMaterialUntrusted: true,
     authorization: labelled ? { ...retrieval.authorization } : { state: 'legacy-unlabelled' }, ...(labelled ? { lineageMetadataBytes } : {}) };
@@ -441,6 +445,13 @@ export function contextReport(value) {
           ...(labelled ? ['authorizationLabel', 'positionDomain'] : [])])),
         excerpts: file.excerpts.map(excerpt => pick(excerpt, ['offset', 'bytesHex',
           ...(labelled ? ['lineageCommitment', 'positionDomain'] : [])])) })) } };
+  if (value.query.indexSource === CURRENT_INDEX_SOURCE) {
+    report.query.indexSource = CURRENT_INDEX_SOURCE;
+    const position = source => source === null ? null : pick(source, ['tenant_id', 'repository_id', 'repository_incarnation',
+      'object_format', 'ref', 'ref_hex', 'source_commit', 'root_tree', 'snapshot_token', 'source_head', 'source_rcr', 'forge_position_root']);
+    report.initialSources = { current: position(value.initialSources.current), lexical: position(value.initialSources.lexical),
+      symbols: position(value.initialSources.symbols) };
+  }
   if (labelled) {
     // Retain native lineage without exporting credentials or claiming that the
     // browser recomputed commitments or authenticated this source.

@@ -76,7 +76,7 @@ async function run(dir, label, executable, args, expected = 0) {
   await writeFile(join(dir, `${label}.stderr`), r.stderr, { flag: 'wx', mode: 0o600 });
   assert.equal(r.signal, null); assert.equal(r.code, expected, r.stderr.toString()); return r;
 }
-async function native(t, format, { rawRef = false, indexed = false, boundary = 65536 } = {}) {
+async function native(t, format, { rawRef = false, indexed = false, boundary = 65536, moveHead = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
   const omitted = indexed ? Buffer.alloc(8 * 1024 * 1024 + 1, 120) : null;
@@ -106,8 +106,9 @@ async function native(t, format, { rawRef = false, indexed = false, boundary = 6
   const ids = [f.envelope.tenant_id, f.envelope.repository_id], principal = '4'.repeat(32);
   await run(dir, 'init', FG, ['init', storage, ...ids, format, '--root-layout', 'ref-merkle-v2']);
   await run(dir, 'import', FG, ['import', storage, ...ids, principal, 'source-package-fixture', source]);
-  const show = JSON.parse((await run(dir, 'pin', FG, ['show', storage, ...ids, '--trusted-local',
+  const observe = async label => JSON.parse((await run(dir, label, FG, ['show', storage, ...ids, '--trusted-local',
     '--ref', 'refs/heads/main', '--object-format', format, '--path', 'empty', '--max-bytes', '1'])).stdout);
+  let show = await observe('pin');
   const contexts = [];
   if (indexed) {
     const profile = 'unicode-word-postings-v1';
@@ -139,6 +140,14 @@ async function native(t, format, { rawRef = false, indexed = false, boundary = 6
         [{ query_index: 0, byte_offset: 0, byte_length: 9 }]);
       contexts.push(stdout);
     }
+  }
+  if (moveHead) {
+    const original = show.snapshot_token;
+    await run(dir, 'issue', FG, ['issue', 'open', storage, ...ids, '1', '--trusted-local', '--principal', principal,
+      '--idempotency-key', 'combined-metadata', '--object-format', format, '--expected-version', '0',
+      '--title', 'Metadata only', '--body', '']);
+    show = await observe('after-issue');
+    assert.notEqual(show.snapshot_token, original);
   }
   for (const name of Object.keys(f.envelope)) if (Object.hasOwn(show, name)) f.envelope[name] = show[name];
   if (rawRef) Object.assign(f.envelope, { ref: null, ref_hex: rawReference.toString('hex') });
@@ -388,8 +397,71 @@ async function checkPagedUnicode(p, boundary = 65536) {
     assert.equal(verified.sourceBytesRead, 2 * bytes.length);
     assert.equal(verified.requests, 2 * Math.ceil(bytes.length / boundary));
     assert.equal(verified.searchCoverageVerified, false);
+    const query = { mode: 'initial', tokenProfile: 'unicode-word-postings-v1', indexSource: 'current-native-v1',
+      termsHex: [Buffer.from('i\u0307東京').toString('hex')] };
+    const current = await client.search({ ...query, context: {} });
+    const original = JSON.parse(p.contexts[1]).retrieval;
+    assert.deepEqual(current.initialSources, { current: original.current_source, ...original.index_sources });
+    assert.deepEqual(current.pin, result.pin);
+    assert.deepEqual(current.vector, result.vector);
+    assert.equal(current.content.coverageComplete, false);
+    assert.equal(current.context.profile, 'source-initial-context-revalidated-v1');
+    const openedCurrent = await client.openInitial('content', 0);
+    assert.deepEqual(openedCurrent.initialSources, current.initialSources);
+    assert.ok(bytes.equals(openedCurrent.bytes));
+    const exact = { maxSourceBytes: 2 * bytes.length, maxRequests: verified.requests };
+    const checked = await client.verifyContext(exact);
+    assert.deepEqual(checked.initialSources, current.initialSources);
+    assert.equal(checked.requests, verified.requests);
+    const indexOnly = await client.search(query);
+    assert.deepEqual(indexOnly.initialSources, current.initialSources);
+    assert.equal(indexOnly.context, undefined);
   } finally { client.disconnect(); }
 }
+
+for (const format of ['sha1', 'sha256']) test(format + ': a real issue write allows explicit Initial reuse and keeps navigation current',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, { indexed: true, moveHead: true });
+    const original = JSON.parse(p.contexts[1]).retrieval;
+    const { CodeSearch } = await import('../../crates/fgit-node/src/smart_http/server/browser/search.mjs');
+    const calls = [];
+    const client = new CodeSearch({ href: p.selected.endpoint + '/ui/search/',
+      fetchImpl: (url, options) => {
+        calls.push({ path: url.pathname.split('/').pop(), form: new URLSearchParams(options.body) });
+        const headers = new Headers(options.headers);
+        headers.set('user-agent', 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)');
+        return fetch(url, { ...options, headers });
+      } });
+    await client.connect(TOKEN, p.selected.ref, format);
+    try {
+      const query = { mode: 'initial', tokenProfile: 'unicode-word-postings-v1',
+        termsHex: [Buffer.from('İSTANBUL').toString('hex')], context: { selection: 'context-weighted-rrf-q16-v1' } };
+      await assert.rejects(client.search(query), { status: 409 });
+      assert.equal(calls.length, 1); assert.equal(calls[0].form.has('index_source'), false);
+      assert.equal(client.state.pin, null); assert.equal(client.state.indexMinimum, null);
+      const early = [];
+      const result = await client.search({ ...query, indexSource: 'current-native-v1' },
+        { progressive: true, onInitial: value => early.push(value) });
+      assert.equal(early.length, 1); assert.equal(result.progressive.phase, 'Refined');
+      assert.deepEqual(result.initialSources, early[0].initialSources);
+      assert.deepEqual(result.initialSources.lexical, original.index_sources.lexical);
+      assert.equal(result.pin.head, p.selected.expected_head); assert.equal(result.pin.commit, p.f.commitId);
+      assert.notEqual(result.pin.head, result.content.pin.head);
+      assert.equal(result.vector.lexical.token, original.generation_vector.lexical.index_token);
+      assert.equal(result.content.coverageComplete, false);
+      const opened = await client.openInitial('content', 0);
+      assert.ok(p.f.rows[1].bytes.equals(opened.bytes)); assert.deepEqual(opened.pin, result.pin);
+      const verified = await client.verifyContext();
+      assert.equal(verified.completeSelectedContext, true); assert.equal(verified.searchCoverageVerified, false);
+      assert.equal(calls[1].path, 'search-progressive');
+      assert.equal(calls[1].form.get('index_source'), 'current-native-v1');
+      assert.equal(calls.length, 2 + 3 * Math.ceil(p.f.rows[1].bytes.length / 65536));
+      for (const call of calls.slice(2)) {
+        assert.equal(call.path, 'blob'); assert.equal(call.form.get('expected_head'), p.selected.expected_head);
+        assert.equal(call.form.get('expected_commit'), p.f.commitId);
+      }
+    } finally { client.disconnect(); }
+  });
 
 for (const format of ['sha1', 'sha256']) test(format + ': native Unicode verification and package capture cross the maximum blob page',
   { skip: !FG, timeout: 180000 }, async t => {

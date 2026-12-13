@@ -1,8 +1,8 @@
 // Persisted lexical results. The browser never builds or refreshes the index.
 // Generation tokens are opaque native claims, not authenticated roots here.
 import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
-import { coordinates, fields, FILE_LIMIT, pathHex, same } from './search-data.mjs';
-import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter } from './search-current.mjs';
+import { coordinates, fields, FILE_LIMIT, pathHex, same, sourcePin } from './search-data.mjs';
+import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter, CURRENT_INDEX_SOURCE, initialSources } from './search-current.mjs';
 import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyUnicodeFileSpans, verifyUnicodeSpans } from './search-context-verify.mjs';
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
 export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
@@ -404,7 +404,8 @@ function symbolOmissions(reply, format, partial, stats, matchedBlobs) {
 // One native Initial invocation owns the source and generation join. Never
 // approximate it with parallel single-channel HTTP requests in the browser.
 export function initialQuery(input) {
-  keys(input, ['mode', 'tokenProfile', 'termsHex', 'prefixesHex', 'symbol', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxResultBytes', 'maxFileBytes']);
+  keys(input, ['mode', 'indexSource', 'tokenProfile', 'termsHex', 'prefixesHex', 'symbol', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxResultBytes', 'maxFileBytes']);
+  if (Object.hasOwn(input, 'indexSource') && input.indexSource !== CURRENT_INDEX_SOURCE) fail('Unsupported combined index source.');
   if (input.mode !== 'initial') fail('Select combined indexed search.');
   const lexical = indexQuery({ mode: 'indexed', channel: 'content', termsHex: input.termsHex,
     ...(Object.hasOwn(input, 'tokenProfile') ? { tokenProfile: input.tokenProfile } : {}),
@@ -422,6 +423,7 @@ export function initialQuery(input) {
   const channels = symbol ? 3 : 2;
   if (lexical.maxWork < channels || lexical.maxPayloadBytes < channels) fail('Each combined channel needs a nonzero work and payload share.');
   return { mode: 'initial', termsHex: lexical.termsHex, prefixesHex: lexical.prefixesHex, symbol,
+    ...(input.indexSource ? { indexSource: input.indexSource } : {}),
     ...(lexical.tokenProfile ? { tokenProfile: lexical.tokenProfile } : {}),
     ...(lexical.inputTermsHex ? { inputTermsHex: lexical.inputTermsHex } : {}),
     maxMatches: lexical.maxMatches, maxWork: lexical.maxWork, maxPayloadBytes: lexical.maxPayloadBytes,
@@ -430,6 +432,7 @@ export function initialQuery(input) {
 }
 export function initialCommand(selected, pin, q, minimum = {}) {
   const values = { ...fields(selected, pin), ...lexicalFields(q), path_prefix_hex: q.prefixesHex,
+    ...(q.indexSource ? { index_source: q.indexSource } : {}),
     max_results_per_channel: q.maxMatches, max_work: q.maxWork,
     max_payload_bytes: q.maxPayloadBytes, max_result_bytes: q.maxResultBytes };
   if (q.symbol) Object.assign(values, { symbol_name_hex: q.symbol.nameHex, symbol_match: q.symbol.match,
@@ -491,7 +494,11 @@ function rowAuthorization(raw, authorization, domain) {
 export function initialReply(reply, selected, q, scope = null, pin = null, minimum = {}) {
   record(reply);
   const unicode = requireProfile(reply, q);
-  if (reply.type !== 'source_search_initial' || reply.schema_version !== (unicode ? 2 : 1) || reply.profile !== 'source-initial-retrieval-v1' ||
+  const current = q.indexSource === CURRENT_INDEX_SOURCE;
+  if (reply.type !== 'source_search_initial' || reply.schema_version !== (unicode ? 2 : 1) ||
+      reply.profile !== (current ? 'source-initial-revalidated-v1' : 'source-initial-retrieval-v1') ||
+      (!current && ['current_source', 'index_sources', 'index_source'].some(k => Object.hasOwn(reply, k))) ||
+      (Object.hasOwn(reply, 'published') && reply.published !== false) ||
       reply.phase !== 'Initial' || reply.streaming !== false || reply.semantic_refinement !== false ||
       reply.read_only !== true || reply.transaction_created !== false || reply.source_blobs_read !== 0 || reply.source_bytes_read !== 0 ||
       reply.max_results_per_channel !== q.maxMatches || reply.max_work !== q.maxWork ||
@@ -499,13 +506,18 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
     fail('Invalid combined retrieval profile or shared limits.');
   }
   const authorization = readAuthorization(reply), queries = initialQueries(q);
-  const content = indexReply(reply.content, selected, queries.content, scope, pin, null, minimum.lexical, authorization);
+  if (current && authorization.state !== 'labelled') fail('Revalidated Initial requires source-read labels.');
+  const sources = current ? initialSources(reply) : null;
+  const currentPin = sources ? sourcePin(sources.current, selected, pin) : null;
+  const content = indexReply(reply.content, selected, queries.content, scope, sources ? null : pin, null, minimum.lexical, authorization);
   const path = indexReply(reply.path, selected, queries.path, content.scope, content.pin, null, minimum.lexical, authorization);
-  // The native outer receipt deliberately has no source_head or published
-  // field. Bind its actual fields to the validated child; do not invent them.
-  for (const field of ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format', 'ref', 'ref_hex',
-    'snapshot_token', 'source_rcr', 'source_commit', 'root_tree']) {
-    if (reply[field] !== reply.content[field]) fail('Combined source envelope differs from its channels.');
+  // A strict join shares the channel position. Revalidated envelopes were
+  // bound to their respective positions before validating the child receipts.
+  if (!sources) {
+    for (const field of ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format', 'ref', 'ref_hex',
+      'snapshot_token', 'source_rcr', 'source_commit', 'root_tree']) {
+      if (reply[field] !== reply.content[field]) fail('Combined source envelope differs from its channels.');
+    }
   }
   keys(reply.generation_vector, ['lexical', 'symbols']);
   const lexical = vectorEntry(reply.generation_vector.lexical);
@@ -533,7 +545,7 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
   } else {
     keys(reply.symbols, ['state', 'result']);
     if (reply.symbols.state !== 'available') fail('Requested symbol channel has no result.');
-    const result = symbolReply(reply.symbols.result, selected, queries.symbols, content.scope, content.pin, minimum.symbols, authorization);
+    const result = symbolReply(reply.symbols.result, selected, queries.symbols, content.scope, sources ? null : content.pin, minimum.symbols, authorization);
     symbolGeneration = vectorEntry(reply.generation_vector.symbols);
     // The native child renderer echoes the original symbol-query ceiling.
     // Independently enforce the smaller fixed allowance used by its lookup.
@@ -580,7 +592,8 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
       integer(reply.completed_work_units, 'successful channel work', 0, q.maxWork) !== work || reply.complete !== complete) {
     fail('Combined completion or aggregate accounting disagrees with its channels.');
   }
-  return { scope: content.scope, pin: content.pin, query: copy(q), content, path, symbols, authorization,
+  return { scope: content.scope, pin: currentPin ?? content.pin, query: copy(q), content, path, symbols, authorization,
+    ...(sources ? { initialSources: sources } : {}),
     vector: { lexical, symbols: symbolGeneration }, lexicalCheckpoint: copy(lexicalCheckpoint), complete,
     stats: { retainedBytes: retained, payloadBytes: payload, work },
     totalHits: content.hits.length + path.hits.length + (symbols.state === 'available' ? symbols.result.hits.length : 0) };

@@ -60,6 +60,16 @@ test('combined controls are opt-in and never imply lexical revalidation or sourc
   assert.equal(h.calls.length, 0);
 });
 
+test('combined current source is a distinct opt-in and resets on disconnect', async () => {
+  const { d, connect, actions } = setup();
+  await connect();
+  const option = d.get('initial-revalidate');
+  assert.equal(option.disabled, false);
+  assert.equal('indexSource' in readQuery(d.document), false);
+  option.checked = true; option.emit('change');
+  assert.equal(initialQuery(readQuery(d.document)).indexSource, 'current-native-v1');
+  actions.disconnect(); assert.equal(option.checked, false);
+});
 test('form keeps lexical words and the separate declaration name case and encoding distinct', () => {
   const { d } = setup();
   set(d, 'query', 'Needle\nNEEDLE\n'); set(d, 'symbol-match', 'prefix'); set(d, 'symbol-kind', 'function');

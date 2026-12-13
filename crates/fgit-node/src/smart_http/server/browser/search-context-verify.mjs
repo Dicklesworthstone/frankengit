@@ -278,7 +278,7 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
   const plan = prepare(result, input, check);
   // The production caller owns immutable result state. Copy the bounded plan
   // now so an asynchronous host cannot alter witnesses after preflight.
-  const saved = structuredClone({ plan, scope: result.scope, pin: result.pin, vector: result.vector });
+  const saved = structuredClone({ plan, scope: result.scope, pin: result.pin, vector: result.vector, initialSources: result.initialSources });
   let requests = 0; const verified = [];
   for (const entry of saved.plan.files) {
     check(); let fileRequests = 0;
@@ -313,6 +313,7 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
   check();
   if (requests !== saved.plan.requests) reject('request accounting changed.');
   return { profile: CONTEXT_VERIFY_PROFILE, scope: saved.scope, pin: saved.pin, generationVector: saved.vector,
+    ...(saved.initialSources ? { initialSources: saved.initialSources } : {}),
     completeSelectedContext: true, sourceMaterialUntrusted: true, repositoryMembershipVerified: false,
     searchCoverageVerified: false, declarationSemanticsVerified: false,
     sourceBytesRead: saved.plan.sourceBytes, requests, excerptBytesVerified: saved.plan.excerptBytes,
@@ -329,6 +330,7 @@ export function contextVerificationSummary(result, receipt) {
       receipt.sourceBytesRead !== plan.sourceBytes || receipt.requests !== plan.requests || receipt.excerptBytesVerified !== plan.excerptBytes ||
       !Array.isArray(receipt.files) || receipt.files.length !== plan.files.length ||
       JSON.stringify(receipt.scope) !== JSON.stringify(result.scope) || JSON.stringify(receipt.pin) !== JSON.stringify(result.pin) ||
+      JSON.stringify(receipt.initialSources) !== JSON.stringify(result.initialSources) ||
       JSON.stringify(receipt.generationVector) !== JSON.stringify(result.vector)) reject('verification does not belong to this context.');
   const files = receipt.files.map((row, index) => {
     const expected = plan.files[index];
@@ -341,6 +343,7 @@ export function contextVerificationSummary(result, receipt) {
   });
   return { schema: 'frankengit-context-verification-summary-v1', localObservationOnly: true, independentlyReplayableProof: false,
     profile: CONTEXT_VERIFY_PROFILE, scope: structuredClone(result.scope), pin: structuredClone(result.pin),
+    ...(result.initialSources ? { initialSources: structuredClone(result.initialSources) } : {}),
     generationVector: structuredClone(result.vector), sourceMaterialUntrusted: true, repositoryMembershipVerified: false,
     searchCoverageVerified: false, declarationSemanticsVerified: false, completeSelectedContext: true,
     sourceBytesRead: plan.sourceBytes, requests: plan.requests, excerptBytesVerified: plan.excerptBytes, limits: plan.limits, files };

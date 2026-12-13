@@ -82,6 +82,57 @@ export function currentSources(reply, source, previous = null) {
   return { current, indexed, distinct };
 }
 
+function readSource(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'ref')) refuse('Missing index source reference.');
+  const { ref, ...rest } = value, source = sourceRecord(rest);
+  if (ref !== sourceReference(`hex:${source.ref_hex}`).text) refuse('Index source reference text and bytes disagree.');
+  nativeOid(source.source_commit, source.object_format); nativeOid(source.root_tree, source.object_format);
+  return { ...source, ref };
+}
+
+// Both lexical channels share one immutable position. The declaration index
+// may have been built at a third head. Only the outer position pins new reads.
+export const CURRENT_INDEX_SOURCE = 'current-native-v1';
+export function initialSources(reply) {
+  const indexes = reply.index_sources;
+  if (reply.index_source !== CURRENT_INDEX_SOURCE || !indexes || typeof indexes !== 'object' ||
+      !Object.hasOwn(indexes, 'lexical') || !Object.hasOwn(indexes, 'symbols') || Object.keys(indexes).length !== 2) {
+    refuse('Missing combined index sources.');
+  }
+  function position(value) {
+    const source = readSource(value);
+    const [, algorithm, digest] = source.snapshot_token.split(':');
+    if (digest.length !== 64 || !source.source_head.startsWith('frankengit/authority-head/v1/') ||
+        !source.source_head.endsWith(`/alg:${algorithm}/${digest}`) ||
+        !/^alg:[1-9][0-9]{0,4}:[0-9a-f]{64}$/.test(source.forge_position_root) ||
+        Number(source.forge_position_root.split(':')[1]) > 65535) refuse('Invalid combined source position.');
+    return source;
+  }
+  const current = position(reply.current_source), lexical = position(indexes.lexical);
+  const symbols = reply.symbols?.state === 'available' ? position(indexes.symbols) : null;
+  if (!symbols && indexes.symbols !== null) refuse('Unrequested declaration index source.');
+  function compare(a, b) {
+    if (NATIVE_FIELDS.some(key => a[key] !== b[key]) || a.ref !== b.ref) refuse('Combined indexes disagree on native source.');
+    if ((a.snapshot_token === b.snapshot_token || a.source_head === b.source_head) && !identical(a, b)) {
+      refuse('Contradictory combined provenance at the same head.');
+    }
+  }
+  compare(current, lexical);
+  if (symbols) { compare(current, symbols); compare(lexical, symbols); }
+  function bind(row, source) {
+    if (!row || row.ref !== source.ref) refuse('Combined receipt changed its reference.');
+    for (const key of SOURCE_FIELDS) {
+      // The outer join omits source_head. Only the separate positions
+      // carry forge_position_root. Reject contradictions if either is echoed.
+      if ((key === 'forge_position_root' || (row === reply && key === 'source_head')) && !Object.hasOwn(row, key)) continue;
+      if (row[key] !== source[key]) refuse('Combined receipt changed its source position.');
+    }
+  }
+  bind(reply, current); bind(reply.content, lexical); bind(reply.path, lexical);
+  if (symbols) bind(reply.symbols.result, symbols);
+  return { current, lexical, symbols };
+}
+
 // Symbol revalidation wraps an UNCHANGED strict result, unlike lexical reads.
 // Accept only the native wrapper and bind its original receipt before any
 // caller installs current navigation pins or advances an index checkpoint.
@@ -94,15 +145,6 @@ export function symbolSources(reply) {
       reply.source_mode !== 'revalidated' || reply.read_only !== true || reply.transaction_created !== false || reply.published !== false) {
     refuse('Invalid revalidated declaration envelope.');
   }
-  const readSource = value => {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'ref')) refuse('Missing declaration source reference.');
-    const { ref, ...rest } = value, source = sourceRecord(rest);
-    if (ref !== sourceReference(`hex:${source.ref_hex}`).text) {
-      refuse('Declaration source reference text and bytes disagree.');
-    }
-    nativeOid(source.source_commit, source.object_format); nativeOid(source.root_tree, source.object_format);
-    return { ...source, ref };
-  };
   const current = readSource(reply.current_source), indexed = readSource(reply.indexed_source);
   if (NATIVE_FIELDS.some(key => current[key] !== indexed[key]) || current.ref !== indexed.ref) refuse('Revalidated declaration native source changed.');
   const sameHead = current.snapshot_token === indexed.snapshot_token;

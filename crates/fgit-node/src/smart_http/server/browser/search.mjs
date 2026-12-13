@@ -238,7 +238,7 @@ export class CodeSearch {
     if (!child) fail('The selected combined channel is unavailable.');
     integer(hitIndex, 'combined result hit', 0, child.hits.length - 1);
     const hit = child.hits[hitIndex], lexical = channel !== 'symbols';
-    const result = { ...child, query: { ...child.query, maxFileBytes: combined.query.maxFileBytes } };
+    const result = { ...child, pin: combined.pin, query: { ...child.query, maxFileBytes: combined.query.maxFileBytes } };
     if (lexical && hit.contentBytes > result.query.maxFileBytes) fail('Indexed file exceeds the selected navigation byte limit.');
     return this.#run(async check => {
       const selected = this.#selection;
@@ -248,6 +248,7 @@ export class CodeSearch {
         : await verifyFile(file.bytes, hit, result.query, 0, selected.format, this.#transport.crypto, check);
       check();
       return { hit: copy(hit), query: copy(result.query), scope: copy(result.scope), pin: copy(result.pin),
+        ...(combined.initialSources ? { initialSources: copy(combined.initialSources) } : {}),
         initialChannel: channel, generationVector: copy(combined.vector), ...file, ...verified };
     });
   }

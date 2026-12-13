@@ -93,10 +93,13 @@ export function coordinates(reply, selected, previousScope = null, previousPin =
   const reference = sourceReference(selected.reference);
   if (scope.format !== selected.format || reply.ref !== reference.text || reply.ref_hex !== reference.hex ||
       reply.read_only !== true || reply.transaction_created !== false || reply.published !== false) fail('Wrong source selection or non-read response.');
+  return { scope, pin: sourcePin(reply, selected, previousPin) };
+}
+export function sourcePin(reply, selected, previousPin) {
   const pin = { head: snapshot(reply.snapshot_token), sourceHead: opaque(reply.source_head), rcr: opaque(reply.source_rcr),
     commit: oid(reply.source_commit, selected.format), tree: oid(reply.root_tree, selected.format) };
   if (previousPin && Object.keys(pin).some(key => pin[key] !== previousPin[key])) fail('Source snapshot changed. Refresh explicitly; never combine views.');
-  return { scope, pin };
+  return pin;
 }
 function literalEquals(bytes, needle, matchCase) {
   return bytes.length === needle.length && bytes.every((byte, i) =>

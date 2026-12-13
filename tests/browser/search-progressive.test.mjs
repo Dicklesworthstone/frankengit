@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { connected, clone, deferred, turn, initial, refined, PROFILE, hex } from './search-progressive-fixtures.mjs';
+import { withRevalidatedSources } from '../operator/source_context_revalidated_fixtures.mjs';
 
 function retainedInitial(client, phase = 'Incomplete') {
   const state = client.state;
@@ -12,6 +13,19 @@ function retainedInitial(client, phase = 'Incomplete') {
   return state.result;
 }
 for (const format of ['sha1', 'sha256']) {
+  test(`progressive ${format}: revalidated ranked context retains original positions through EOF`, async t => {
+    const f = await connected(t, { format }), wire = withRevalidatedSources(f.wire);
+    const initialResults = [];
+    const pending = f.client.search({ ...f.request, indexSource: 'current-native-v1' },
+      { progressive: true, onInitial: value => initialResults.push(value) });
+    f.stream.record(initial(wire)); f.stream.record(refined(wire)); f.stream.close();
+    const result = await pending;
+    assert.equal(f.calls[0].body.get('index_source'), 'current-native-v1');
+    assert.equal(result.progressive.phase, 'Refined'); assert.equal(result.context.ranking.selected[0].score_q16, 4279);
+    assert.deepEqual(result.initialSources, initialResults[0].initialSources);
+    assert.equal(result.pin.head, wire.retrieval.current_source.snapshot_token);
+    assert.equal(result.content.pin.head, wire.retrieval.index_sources.lexical.snapshot_token);
+  });
   test(`progressive ${format}: Initial is usable before ranked refinement and EOF`, async t => {
     const f = await connected(t, { format }), first = deferred();
     const original = clone(f.wire);
