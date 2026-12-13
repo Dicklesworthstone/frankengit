@@ -2977,13 +2977,13 @@ impl AdmissionSnapshotProjection for DurableAdmissionMaterializer {
 ///
 /// This is request-scoped derived data, not a second authority store. It is
 /// replaced on every async snapshot. Single-commit materialization consumes
-/// it; batch siblings retain only the matching basis and layout while the
-/// admission driver advances their ref overlay. A CAS replan must refresh it.
+/// it. Batch siblings share this basis's immutable closure while the admission
+/// driver advances their ref overlay. A CAS replan must refresh the snapshot.
 #[derive(Clone, Debug)]
 struct AsyncMaterializedBasis {
     basis: PublicationBasis,
     ref_state: CanonicalRefState,
-    selected_closure: PermittedObjectClosure,
+    selected_closure: Arc<PermittedObjectClosure>,
     root_layout: RootLayoutVersion,
     /// What a receive validator built from this basis would commit to.
     validation_authority: fgit_admission::ReceiveValidationAuthority,
@@ -3313,6 +3313,29 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         }
         Ok(materialization)
     }
+
+    /// Pin this snapshot's closure without copying its object set under the
+    /// projection lock. A concurrent refresh cannot change a command's inputs.
+    fn ref_batch_inputs(
+        &self,
+        basis: &PublicationBasis,
+    ) -> Result<(RootLayoutVersion, Arc<PermittedObjectClosure>), AsyncProjectionFailure> {
+        let prepared = self.prepared.lock().map_err(|_| {
+            AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+        })?;
+        let prepared = prepared
+            .as_ref()
+            .ok_or(AsyncProjectionFailure::Unavailable(
+                RefusalCode::EvidenceMissing,
+            ))?;
+        if prepared.basis != *basis {
+            return Err(AsyncProjectionFailure::Unavailable(
+                RefusalCode::AuthorityReceiptStale,
+            ));
+        }
+        Ok((prepared.root_layout, Arc::clone(&prepared.selected_closure)))
+    }
+
     async fn prepare_ref_batch_commit<'a>(
         &'a self,
         authority: &'a FsqliteAuthorityStore,
@@ -3326,28 +3349,13 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         // Retain only the layout and basis-selected closure from the authenticated
         // snapshot. The opaque admission state owns accepted prior ref effects;
         // no staged intermediate root is passed off as an authenticated authority head.
-        let (root_layout, selected_closure) = {
-            let prepared = self.prepared.lock().map_err(|_| {
-                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
-            })?;
-            let prepared = prepared
-                .as_ref()
-                .ok_or(AsyncProjectionFailure::Unavailable(
-                    RefusalCode::EvidenceMissing,
-                ))?;
-            if prepared.basis != *state.basis() {
-                return Err(AsyncProjectionFailure::Unavailable(
-                    RefusalCode::AuthorityReceiptStale,
-                ));
-            }
-            (prepared.root_layout, prepared.selected_closure.clone())
-        };
+        let (root_layout, selected_closure) = self.ref_batch_inputs(state.basis())?;
         self.stage_ref_commit(
             authority,
             cx,
             state.basis(),
             state.refs().clone(),
-            Some(&selected_closure),
+            Some(selected_closure.as_ref()),
             root_layout,
             request,
             fold,
@@ -3458,14 +3466,14 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
                 .map_err(AsyncProjectionFailure::Unavailable)?,
                 None => CanonicalRefState::new(materialized.snapshot().refs.clone()),
             },
-            selected_closure: materialized.selected_closure().closure().clone(),
             root_layout: materialized.root_layout(),
             validation_authority: quarantine_validator::receive_validation_authority(&materialized),
+            selected_closure: Arc::new(materialized.selected_closure.closure),
         };
         *self.prepared.lock().map_err(|_| {
             AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
         })? = Some(prepared);
-        Ok(materialized.snapshot().clone())
+        Ok(materialized.snapshot)
     }
 
     fn supports_ref_microbatching(&self) -> bool {
@@ -3520,7 +3528,7 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
             cx,
             basis,
             prepared_basis.ref_state,
-            Some(&prepared_basis.selected_closure),
+            Some(prepared_basis.selected_closure.as_ref()),
             prepared_basis.root_layout,
             request,
             fold,
@@ -3689,7 +3697,7 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
                 })?;
         let resolved = fgit_admission::merge::NativeMergeBasis {
             refs: prepared_basis.ref_state,
-            selected_closure: prepared_basis.selected_closure,
+            selected_closure: Arc::unwrap_or_clone(prepared_basis.selected_closure),
             root_layout: prepared_basis.root_layout,
             forge: delivery.forge,
             outbox: delivery.outbox,
