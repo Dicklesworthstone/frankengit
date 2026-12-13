@@ -1239,6 +1239,14 @@ The other three cases exercised the same persistence-enabled
 `Campaign.series` directly. With original custody retained, advances 1 and
 8 completed both hash formats and all three controls in
 `20261213T233740Z-4024719-219a5d64` and
-`20261213T233544Z-3992117-219a5d64` respectively. Keep the exact-byte assertion when
-testing a change to delta selection after the last path to the newer tip
-disappears.
+`20261213T233544Z-3992117-219a5d64` respectively.
+
+Separate reproductions at advance 8 matched both original and rewind pack
+digests in each format. Git 2.54.0 accepted each pack with `index-pack --strict`
+in an empty repository. Matching `verify-pack -v` entries by object ID showed
+that the order changed in both formats. In SHA-1, 134 objects changed delta
+parent or switched between full and delta encoding. The SHA-256 count was
+179. Comparing the compressed streams after the entry and base headers
+found 11 and 14 changed bodies respectively. Replacing REF headers with OFS
+headers alone cannot reproduce either original pack. Keep the exact-byte
+assertion when testing changes to delta selection after rewind.
