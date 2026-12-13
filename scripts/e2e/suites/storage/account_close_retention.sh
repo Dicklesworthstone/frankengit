@@ -452,7 +452,8 @@ async function main() {
 
     // 5. Owner requests close over HTTP (`POST /api/v1/account/close`) -> verify canonical notice
     //    in `GET /api/v1/account`, `GET /ui/account`, and `GET /api/v1/visibility`, and write refusal!
-    const delDate = now + 3600;
+    const closeNow = Math.floor(Date.now() / 1000);
+    const delDate = closeNow + 3660;
     const closeHttp = await httpReq(
       srv.port,
       "POST",

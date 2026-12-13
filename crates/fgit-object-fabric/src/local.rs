@@ -565,7 +565,16 @@ impl LocalFilesystemFabric {
             return Err(StoreRefusal::RuntimeCheckpointRejected);
         }
         registry.revalidate_root(proposal)?;
-        let _ = self.publish_retention_root(registry, proposal)?;
+        // Persist the authenticated deletion retention proposal body keyed by
+        // its own SHA-256 root digest (never overwriting a prior GC retention
+        // root pointer keyed by the same `authority_head`, since a closing
+        // read-only repository commonly ran `fg gc --apply` at its final head).
+        let deletion_body = proposal.canonical_bytes()?;
+        let _ = self.write_immutable_bytes(
+            &self.retention_body_path(proposal.retention_root()),
+            &deletion_body,
+            StorageOperation::PublishRetentionBody,
+        )?;
 
         let mut items_removed = 0_u64;
         let mut bytes_reclaimed = 0_u64;

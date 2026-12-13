@@ -1084,7 +1084,7 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
 
     // Owner requests close over HTTP API (`POST /api/v1/account/close`) with owner session!
     // Notice: fg opens zero outbound connections; notice lives canonically in account state.
-    let del_date = now_secs() + 3_600;
+    let del_date = now_secs() + 3_660;
     let close_resp = http_raw(
         addr,
         "POST",
@@ -1548,6 +1548,28 @@ fn deletion_and_paginated_gc_purge_every_planted_marker_across_all_surfaces() {
         "expected >= 11 pre-deletion marker hits, got {}",
         before_scan.marker_hits
     );
+
+    // Run `run_gc_in(apply: true)` at the repository's final head BEFORE deletion
+    // (real-world scenario: a closing read-only repo already published a GC retention
+    // root at its final authority head and must still delete cleanly without collision).
+    {
+        let mut repo_node =
+            OneNode::open_existing(NodeConfig::new(fx.repo_storage.clone(), TENANT, REPO_A))
+                .unwrap();
+        repo_node.bring_into_service_at_current_head().unwrap();
+        let gc_rep = repo_node
+            .runtime()
+            .block_on(repo_node.run_gc_in(
+                &repo_node.request_context(),
+                NodeGcOptions {
+                    apply: true,
+                    ..NodeGcOptions::default()
+                },
+            ))
+            .expect("pre-deletion fg gc --apply must succeed");
+        assert!(gc_rep.retention_root_published);
+        let _ = repo_node.shutdown();
+    }
 
     // Close and delete Alice's account after deletion_date.
     let t0 = now_secs();
