@@ -490,7 +490,7 @@ struct VisibleProjection {
     /// used by its own session and never published.
     key: Option<StoredKey>,
     closure: Arc<PermittedObjectClosure>,
-    tag_targets: BTreeMap<GitOid, GitOid>,
+    tag_targets: Arc<BTreeMap<GitOid, GitOid>>,
     path_hashes: Arc<BTreeMap<GitOid, u64>>,
     objects: Arc<BTreeMap<GitOid, partial_clone::FilterObject>>,
     facts: Arc<BTreeMap<GitOid, WalkFacts>>,
@@ -547,7 +547,7 @@ impl VisibleProjection {
         Self {
             key: key.map(StoredKey::from_projection_key),
             closure: Arc::new(closure),
-            tag_targets,
+            tag_targets: Arc::new(tag_targets),
             path_hashes: Arc::new(path_hashes),
             objects: Arc::new(objects),
             facts: Arc::new(facts),
@@ -1109,15 +1109,8 @@ impl OneNode {
                         }
                         walk_started = Some(Instant::now());
                         let walked = if let Some(prev) = seed.as_deref() {
-                            match try_incremental_delta_walk(
-                                &source,
-                                admitted,
-                                &roots,
-                                &self.selected_pack_limits,
-                                self.service_config.upload_visible_graph_edges,
-                                prev,
-                            ) {
-                                Ok(Some(graph)) => {
+                            match try_incremental_delta_walk(&source, admitted, key, prev) {
+                                Ok(Some(projection)) => {
                                     cache.record_incremental_delta();
                                     // Only a proven monotone delta may inherit a disk
                                     // checkpoint. A seeded full walk always replaces it.
@@ -1127,7 +1120,7 @@ impl OneNode {
                                     {
                                         prior_checkpoint = prev.checkpoint.get().copied();
                                     }
-                                    Ok(Arc::new(VisibleProjection::new(Some(key), graph)))
+                                    Ok(Arc::new(projection))
                                 }
                                 Ok(None) => {
                                     cache.record_full_walk();
@@ -1540,9 +1533,10 @@ fn is_deadline_or_budget_class_stop(err: &NodePackMaterializationRefusal) -> boo
     }
 }
 
-/// Fast-path O(|delta|) incremental visible-graph update from a verified
-/// previous projection (`prev`) computed under identical format and limit terms
-/// (frankengit-ij46).
+/// Incremental visible-graph update from a verified previous projection
+/// (`prev`) under identical format and limit terms (frankengit-ij46).
+/// The admission subset proof still visits the retained membership. Only
+/// indexes changed by the delta need a history-sized copy (frankengit-cr3p).
 ///
 /// Walks ONLY newly introduced objects outside `prev.objects` from `new_roots`,
 /// stopping at boundary edges into `prev.objects` while verifying expected
@@ -1562,18 +1556,19 @@ fn is_deadline_or_budget_class_stop(err: &NodePackMaterializationRefusal) -> boo
 fn try_incremental_delta_walk(
     source: &impl VisibilitySource,
     admitted: &PermittedObjectClosure,
-    new_roots: &[GitOid],
-    limits: &PackLimits,
-    max_edges: usize,
+    key: &ProjectionKey<'_>,
     prev: &VisibleProjection,
-) -> Result<Option<VisibleGraph>, NodePackMaterializationRefusal> {
+) -> Result<Option<VisibleProjection>, NodePackMaterializationRefusal> {
     source.checkpoint()?;
-    if prev.totals.has_untyped_blob_root {
-        return Ok(None);
-    }
     let Some(prev_key) = prev.key.as_ref() else {
         return Ok(None);
     };
+    if prev.totals.has_untyped_blob_root || !prev_key.same_terms(key) {
+        return Ok(None);
+    }
+    let new_roots = key.roots;
+    let limits = key.limits;
+    let max_edges = key.max_edges;
     let format = source.format();
     let maximum = usize::try_from(limits.max_entries).unwrap_or(usize::MAX);
 
@@ -1846,35 +1841,46 @@ fn try_incremental_delta_walk(
     }
 
     source.checkpoint()?;
-    let mut merged_objects = (*prev.objects).clone();
-    let mut merged_facts = (*prev.facts).clone();
-    let mut merged_tag_targets = prev.tag_targets.clone();
-    let mut merged_path_hashes = (*prev.path_hashes).clone();
-
-    merged_objects.extend(delta_objects);
-    merged_facts.extend(delta_facts);
-    merged_tag_targets.extend(delta_tag_targets);
-    for (child, hint) in delta_path_hashes {
-        merged_path_hashes
-            .entry(child)
-            .and_modify(|previous| *previous = (*previous).min(hint))
-            .or_insert(hint);
-    }
-    let closure = PermittedObjectClosure::new(merged_objects.keys().copied().collect());
-    let totals = WalkTotals {
-        total_bytes: prev.totals.total_bytes + delta_bytes,
-        total_edges: prev.totals.total_edges + delta_edges,
-        has_untyped_blob_root: false,
+    // A ref-only change can have a different root list but introduce no
+    // objects. All roots and the complete retained set have passed this
+    // head's checks. Share only the immutable data, never the old binding
+    // or checkpoint state. The caller derives tag peels from the new refs.
+    let mut next = VisibleProjection {
+        key: Some(StoredKey::from_projection_key(key)),
+        closure: Arc::clone(&prev.closure),
+        tag_targets: Arc::clone(&prev.tag_targets),
+        objects: Arc::clone(&prev.objects),
+        path_hashes: Arc::clone(&prev.path_hashes),
+        facts: Arc::clone(&prev.facts),
+        totals: WalkTotals {
+            total_bytes: prev.totals.total_bytes + delta_bytes,
+            total_edges: prev.totals.total_edges + delta_edges,
+            has_untyped_blob_root: false,
+        },
+        checkpoint: std::sync::OnceLock::new(),
     };
+    if !delta_objects.is_empty() {
+        Arc::make_mut(&mut next.objects).extend(delta_objects);
+        source.checkpoint()?;
+        next.closure = Arc::new(PermittedObjectClosure::new(
+            next.objects.keys().copied().collect(),
+        ));
+    }
+    if !delta_facts.is_empty() {
+        source.checkpoint()?;
+        Arc::make_mut(&mut next.facts).extend(delta_facts);
+    }
+    if !delta_tag_targets.is_empty() {
+        source.checkpoint()?;
+        Arc::make_mut(&mut next.tag_targets).extend(delta_tag_targets);
+    }
+    for (child, hint) in delta_path_hashes {
+        if next.path_hashes.get(&child).is_none_or(|old| hint < *old) {
+            Arc::make_mut(&mut next.path_hashes).insert(child, hint);
+        }
+    }
     source.checkpoint()?;
-    Ok(Some(VisibleGraph {
-        closure,
-        tag_targets: merged_tag_targets,
-        objects: merged_objects,
-        path_hashes: merged_path_hashes,
-        facts: merged_facts,
-        totals,
-    }))
+    Ok(Some(next))
 }
 
 #[cfg(test)]
