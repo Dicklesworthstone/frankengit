@@ -33,8 +33,10 @@ operator removes it after the previous process has quiesced.
 
 ## Independent identity and durable responsibility
 
-Use a separate private state directory for each index profile. Lexical progress
-keeps its exact existing namespace and v1/v2 bytes. Symbol progress adds the
+Use a separate private state directory for each index profile. Unpinned lexical
+progress keeps its existing namespace and v1/v2 bytes. An explicit lexical
+[token selector](SOURCE_INDEX_WORKER.md#maintain-a-unicode-index) binds only
+the lexical worker. Symbol progress adds the
 `symbols1` profile binding to tenant, repository, incarnation and native object
 format. Resuming either profile with the other's checkpoint fails before any
 index work, even when the ref set and generation digest width are identical.
@@ -117,7 +119,7 @@ JSON lines retain `type: index_maintenance`, add `index_kind: symbols` (or
 `preparation_recovered`. Successful observations include the independent index
 token/number and source token/commit. `repository_transaction_created` is false.
 An index can be current for a commit and still exclude files. When this
-happens, the worker adds `schema_version: 2`, `coverage_complete: false`,
+happens, the symbol worker adds `schema_version: 2`, `coverage_complete: false`,
 `omitted_files` and `omitted_source_bytes` to `observed_current`. These
 integer counts come from the same manifest on initial build, refresh and
 resume. Complete observations keep their original fields. To inspect paths

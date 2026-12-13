@@ -10,12 +10,13 @@ mod state;
 use backend::AttemptFailure;
 pub use backend::IndexKind;
 use fgit_crypto::{IdentityDomain, internal_algorithm_id, internal_domain_tag};
-use fgit_graph::lexical::{IndexError, LexicalError};
+use fgit_graph::lexical::{IndexError, LexicalError, LexicalTokenProfile};
 use fgit_graph::{
     GenerationActivation, GenerationAuthorityError, GenerationRecovery, GraphGenerationId,
 };
 use fgit_node::source_retrieval::command_budget::{
-    OperatorDeadline, index_coverage_fields, index_node_config, split_index_blob_limit,
+    OperatorDeadline, index_coverage_fields, index_node_config, lexical_coverage_fields,
+    split_index_blob_limit,
 };
 use fgit_node::{NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
@@ -37,7 +38,7 @@ use std::process::ExitCode;
 use std::task::Poll;
 use std::time::Duration;
 
-const USAGE: &str = "fg-index-maintain [--symbols] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
+const USAGE: &str = "fg-index-maintain [--symbols | --token-profile PROFILE] ROOT TENANT_HEX REPOSITORY_HEX sha1|sha256 PRIVATE_STATE_DIR init|resume PASSES INTERVAL_SECONDS FULL_REF [FULL_REF ...] [--pack-max-blob-mib 1..256]\nExplicit scope: 1-32 refs, 1-3600 passes, up to 24 hours of scheduled waits.\nCreate PRIVATE_STATE_DIR with mode 0700. Create its stop file to request drain.\n--symbols selects Rust declarations; use a separate state directory from lexical maintenance.\n--token-profile pins ascii-word-postings-v1 or unicode-word-postings-v1. Repeat on resume. Default: ASCII genesis, inherit existing profile.\nResume never resets missing progress, takes over a stale lock, or forgets an unresolved attempt.";
 const TICK: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
@@ -56,6 +57,7 @@ struct Options {
     interval: Duration,
     refs: Vec<RefName>,
     profile: IndexKind,
+    token_profile: Option<LexicalTokenProfile>,
     output: ProgressOutput,
 }
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -67,11 +69,23 @@ fn parse_foreground(args: &[OsString]) -> io::Result<(Options, Option<usize>)> {
     let (args, pack_blob_limit) = split_index_blob_limit(args).map_err(invalid)?;
     Ok((parse(args)?, pack_blob_limit))
 }
+fn parse_token_profile(value: &str) -> io::Result<LexicalTokenProfile> {
+    match value {
+        "ascii-word-postings-v1" => Ok(LexicalTokenProfile::AsciiWordV1),
+        "unicode-word-postings-v1" => Ok(LexicalTokenProfile::UnicodeWordV1),
+        _ => Err(invalid(
+            "Expected ascii-word-postings-v1 or unicode-word-postings-v1.",
+        )),
+    }
+}
 fn parse(args: &[OsString]) -> io::Result<Options> {
-    let (profile, args) = if args.first().is_some_and(|a| a == "--symbols") {
-        (IndexKind::Symbols, &args[1..])
-    } else {
-        (IndexKind::Lexical, args)
+    let (profile, token_profile, args) = match args {
+        [flag, rest @ ..] if flag == "--symbols" => (IndexKind::Symbols, None, rest),
+        [flag, value, rest @ ..] if flag == "--token-profile" => {
+            let value = parse_token_profile(value.to_str().ok_or_else(|| invalid(USAGE))?)?;
+            (IndexKind::Lexical, Some(value), rest)
+        }
+        _ => (IndexKind::Lexical, None, args),
     };
     if args.len() < 9 || args.len() > 8 + state::MAX_REFS || args.iter().any(|a| a.len() > 4096) {
         return Err(invalid(USAGE));
@@ -126,6 +140,7 @@ fn parse(args: &[OsString]) -> io::Result<Options> {
         interval: Duration::from_secs(seconds),
         refs,
         profile,
+        token_profile,
         output: ProgressOutput::Stdout,
     })
 }
@@ -432,6 +447,7 @@ fn run_controlled_with_budget(
                         &request,
                         reference,
                         floor.as_ref(),
+                        options.token_profile,
                         &mut before_publish,
                     ),
                     &mut stop,
@@ -465,7 +481,10 @@ fn run_controlled_with_budget(
                             pin_fields(&pin),
                             token(source.source_head.as_internal_object_id()),
                             source.commit,
-                            index_coverage_fields(source.coverage)
+                            match source.token_profile {
+                                Some(profile) => lexical_coverage_fields(source.coverage, profile),
+                                None => index_coverage_fields(source.coverage),
+                            }
                         ),
                     )?;
                 }
@@ -616,13 +635,16 @@ fn run_os_cli_with_timeout(args: &[OsString], timeout: Option<Duration>) -> Exit
         }
         return ExitCode::FAILURE;
     }
-    let binding = options.profile.bind(format!(
-        "{} {} {} {}",
-        options.tenant,
-        options.repository,
-        node.repository_incarnation_id(),
-        options.format.as_str()
-    ));
+    let binding = options.profile.bind(
+        format!(
+            "{} {} {} {}",
+            options.tenant,
+            options.repository,
+            node.repository_incarnation_id(),
+            options.format.as_str()
+        ),
+        options.token_profile,
+    );
     let refs = options
         .refs
         .iter()

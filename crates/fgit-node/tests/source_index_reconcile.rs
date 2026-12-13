@@ -87,6 +87,112 @@ fn add_file(node: &OneNode, base: GitOid, word: &[u8]) -> GitOid {
 }
 
 #[test]
+fn lexical_maintenance_pins_the_profile_before_noop_or_publication() {
+    use fgit_graph::lexical::{
+        LexicalError,
+        LexicalTokenProfile::{AsciiWordV1, UnicodeWordV1},
+    };
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let root = Scratch::new();
+        let config = root.config(format);
+        let (node, commit) = fixture(&root, format);
+        let original = generation(&node);
+        let run = |node: &OneNode, required, floor: Option<&GenerationActivation>, reject: bool| {
+            let mut candidate = None;
+            let result =
+                node.runtime()
+                    .block_on(node.reconcile_source_index_with_metadata_local_in(
+                        &node.outbox_delivery_context(),
+                        &reference(),
+                        None,
+                        floor,
+                        Default::default(),
+                        Default::default(),
+                        required,
+                        &mut |id| {
+                            assert!(candidate.replace(id).is_none());
+                            if reject {
+                                Err(NodeWorkspaceRefusal::RefUnavailable)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    ));
+            (result, candidate)
+        };
+        let (failed, armed) = run(&node, Some(UnicodeWordV1), None, true);
+        assert!(matches!(failed, Err(NodeWorkspaceRefusal::RefUnavailable)));
+        assert!(armed.is_some());
+        assert!(
+            matches!(search(&node, b"needle"), Err(NodeWorkspaceRefusal::SourceIndex(e))
+            if matches!(*e, IndexError::Uninitialized))
+        );
+        let (genesis, candidate) = run(&node, Some(UnicodeWordV1), None, false);
+        let first = genesis.unwrap();
+        assert_eq!(candidate, Some(first.1.generation_id));
+        assert_eq!(first.0.commit, commit);
+        assert_eq!(first.1.authority_generation.get(), 1);
+        assert_eq!(first.2.omitted_files, 0);
+        assert_eq!(first.3, UnicodeWordV1);
+        assert_eq!(generation(&node), original);
+        let mismatch = || {
+            let (result, candidate) = run(&node, Some(AsciiWordV1), Some(&first.1), false);
+            assert!(matches!(result, Err(NodeWorkspaceRefusal::SourceIndex(e))
+                if matches!(*e, IndexError::Lexical(LexicalError::Invalid("token profile mismatch")))));
+            assert_eq!(candidate, None);
+        };
+        mismatch();
+        let (current, candidate) = run(&node, None, Some(&first.1), false);
+        assert_eq!(current.unwrap(), first);
+        assert_eq!(candidate, None);
+        let next = add_file(&node, commit, "İSTANBUL".as_bytes());
+        let updated = generation(&node);
+        mismatch();
+        let (refresh, candidate) = run(&node, None, Some(&first.1), false);
+        let second = refresh.unwrap();
+        assert_eq!(candidate, Some(second.1.generation_id));
+        assert_eq!(second.0.commit, next);
+        assert_eq!(second.1.authority_generation.get(), 2);
+        assert_eq!(second.3, UnicodeWordV1);
+        node.shutdown().unwrap();
+
+        let node = reopen(&config);
+        let (current, candidate) = run(&node, Some(UnicodeWordV1), Some(&second.1), false);
+        assert_eq!(current.unwrap(), second);
+        assert_eq!(candidate, None);
+        let query = LexicalQuery::new_with_profile(
+            UnicodeWordV1,
+            LexicalChannel::Content,
+            &["i\u{307}stanbul".as_bytes().to_vec()],
+            &[],
+        )
+        .unwrap();
+        let page = node
+            .runtime()
+            .block_on(node.search_source_index_local_in(
+                &node.request_context(),
+                &reference(),
+                None,
+                Some(next),
+                Some(&second.1),
+                None,
+                &query,
+                None,
+                Default::default(),
+                Default::default(),
+            ))
+            .unwrap();
+        assert_eq!(page.results.hits.len(), 1);
+        let hit = &page.results.hits[0];
+        assert_eq!(hit.path, b"added.txt");
+        assert_eq!(hit.spans[0].byte_offset, 0);
+        assert_eq!(hit.spans[0].byte_length, 9);
+        assert_eq!(generation(&node), updated);
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn reconcile_builds_genesis_then_remains_idempotent_across_reopen_in_both_formats() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();

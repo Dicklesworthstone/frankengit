@@ -43,6 +43,41 @@ Namespace binding includes tenant, repository, incarnation and object format.
 Missing, malformed, foreign, reordered or truncated progress refuses; `init`
 refuses an existing checkpoint. No repository is created or reset.
 
+### Maintain a Unicode index
+
+Without a token selector the worker creates an ASCII index on an uninitialized
+ref and preserves the authenticated profile of every existing index. To require
+Unicode on every selected ref, put the selector before the node root.
+
+```bash
+env fg index maintain --token-profile unicode-word-postings-v1 \
+  "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 \
+  "$PROGRESS_DIR" init 1 0 refs/heads/main
+env fg index maintain --token-profile unicode-word-postings-v1 \
+  "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 \
+  "$PROGRESS_DIR" resume 1 0 refs/heads/main
+```
+
+For `fg serve-http` and `fg mcp`, add
+`--index-token-profile unicode-word-postings-v1` to the existing
+`--index-profile lexical` or `--index-profile both` options. The other
+supported value is `ascii-word-postings-v1`. Only the lexical controller
+gets this requirement. Symbol-only workers refuse a token selector. A read
+still needs its own authorization and matching [query profile](UNICODE_SOURCE_SEARCH.md).
+
+An explicit selector also applies when the index is already current. If the
+active generation uses another profile, the attempt refuses before staging.
+For a migration, stop the owner, resolve any pending publication and
+[rebuild against the exact predecessor](UNICODE_SOURCE_SEARCH.md#build-or-rebuild-explicitly).
+An existing unpinned worker can resume unchanged and inherit the new profile.
+
+Repeat the original selector (or its absence) on every resume. Pinned workers
+append a space and `ascii1` or `unicode1` to the lexical progress binding.
+Unpinned and symbol checkpoint bytes keep their original format. A different
+binding refuses without changing the checkpoint. Never discard progress to
+switch profiles. These options leave whole-tree limits, scoped heads and the
+generation authority unchanged.
+
 Create `$PROGRESS_DIR/stop` for cooperative stop. Neither its contents nor any
 symlink target is read. The controller checks between attempts, during runtime
 waits, and while a native future is pending. It cancels the original context,
@@ -223,7 +258,7 @@ terminal result, preserving pending candidates and checkpoint floors.
 
 ## Candidate recording BEFORE publication
 
-Maintenance now calls `reconcile_source_index_guarded_local_in`, which carries
+Lexical maintenance calls `reconcile_source_index_with_metadata_local_in`, which carries
 one write-ahead barrier through both native build and refresh. After complete
 verified preparation, and BEFORE any successor index put or root write, the
 barrier durably records the ORIGINAL candidate. A failed barrier prevents those
@@ -296,6 +331,14 @@ catches up. Default revalidated search may continue across forge-only authority
 changes after it proves the indexed commit is still current; explicit exact
 queries retain their stricter source-head pin. `observed_current` describes the
 selected observation, not guaranteed freshness when the observation is emitted.
+
+For a Unicode index, `observed_current` names the actual `token_profile`
+and returns schema 3 with complete coverage or schema 4 with omissions.
+This also applies to inherited profiles and no-op observations after restart.
+ASCII and symbol observations keep their original fields for complete coverage
+and use schema 2 for omissions. Partial observations include
+`coverage_complete: false`, `omitted_files` and `omitted_source_bytes`.
+Read the corresponding generation for individual omission reasons.
 
 Output is bounded JSON per result, with raw reference hex and available source/
 index identities. `preparation_recovered` is not itself an index-freshness claim.

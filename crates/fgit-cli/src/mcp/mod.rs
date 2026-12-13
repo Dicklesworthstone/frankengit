@@ -12,6 +12,7 @@ const USAGE: &str = "usage: fg-mcp <storage-root> <tenant-id> <repository-id>\n 
 const MAINTENANCE_USAGE: &str = "Optional operator-owned index maintenance for either profile:
   --expected-incarnation <id> (--allow-source|--allow-agent-context)
   --index-profile lexical|symbols|both --index-format sha1|sha256
+  [--index-token-profile ascii-word-postings-v1|unicode-word-postings-v1] (lexical or both, repeat on resume)
   --index-state init|resume --index-state-dir <existing-private-directory>
   [--index-symbol-state-dir <separate-private-directory>] (required only for both)
   --index-ref <full-ref> [--index-ref <full-ref> ...]
@@ -321,6 +322,7 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
             | "--artifact-root"
             | "--agent-token-file"
             | "--index-profile"
+            | "--index-token-profile"
             | "--index-format"
             | "--index-state"
             | "--index-state-dir"

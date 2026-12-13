@@ -16,10 +16,11 @@ TENANT = "c1" * 16
 REPOSITORY = "c2" * 16
 PRINCIPAL = "c3" * 16
 AGENT = "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)"
+UNICODE = "unicode-word-postings-v1"
 
 
 @contextlib.contextmanager
-def listening(binary, scope, work, fmt, mode, credentials, *, receive=False):
+def listening(binary, scope, work, fmt, mode, credentials, *, receive=False, token_profile=None):
     stop = work / (mode + ".stop")
     out = work / (mode + ".out")
     err = work / (mode + ".err")
@@ -28,6 +29,8 @@ def listening(binary, scope, work, fmt, mode, credentials, *, receive=False):
             "--index-format", fmt, "--index-state", mode, "--index-state-dir", work / "lexical",
             "--index-symbol-state-dir", work / "symbols", "--index-ref", "refs/heads/main",
             "--index-interval-secs", "1"]
+    if token_profile is not None:
+        args.extend(["--index-token-profile", token_profile])
     if receive:
         args.extend(["--allow-receive", "--receive-max-blob-mib", "64", "--session-timeout-secs", "120"])
     with out.open("xb") as stdout, err.open("xb") as stderr:
@@ -109,7 +112,7 @@ def current(endpoint, token, fmt, word, expected_tip):
     raise TimeoutError((status, body[:500]))
 
 
-def check_maintenance(work, mode, result):
+def check_maintenance(work, mode, result, *, token_profile=None):
     """Match the worker's exact observation, including a no-op after restart."""
     expected = {"lexical": result["content"], "symbols": result["symbols"]["result"]}
     # On resume the previous index is immediately readable. Wait for the
@@ -130,12 +133,20 @@ def check_maintenance(work, mode, result):
             assert row["index_token"] == part["index_token"]
             assert row["index_number"] == int(part["index_number"])
             assert "omissions" not in row
+            unicode_lexical = kind == "lexical" and token_profile == UNICODE
+            if unicode_lexical:
+                assert row.get("token_profile") == part["token_profile"] == UNICODE, (mode, kind, row)
+                assert row["schema_version"] == part["schema_version"] == (4 if part.get("coverage_complete") is False else 3)
+            else:
+                assert "token_profile" not in row
             if part.get("coverage_complete") is False:
-                assert row.get("coverage_complete") is False and row["schema_version"] == 2, (mode, kind, row)
+                assert row.get("coverage_complete") is False and row["schema_version"] == (4 if unicode_lexical else 2), (mode, kind, row)
                 for key in ("omitted_files", "omitted_source_bytes"):
                     assert type(row[key]) is int and row[key] == int(part[key])
             else:
-                assert not {"schema_version", "coverage_complete", "omitted_files", "omitted_source_bytes"} & row.keys()
+                assert not {"coverage_complete", "omitted_files", "omitted_source_bytes"} & row.keys()
+                if not unicode_lexical:
+                    assert "schema_version" not in row
             seen.add(kind)
         if seen == expected.keys():
             return
@@ -231,6 +242,35 @@ def check_current_unicode(binary, scope, fmt, ref, published, page):
     assert indexed["spans"] == [{"query_index": 0, "byte_offset": 26, "byte_length": 9}]
 
 
+def check_unicode_worker(binary, scope, fmt, ref, private, page):
+    """Observe the exact migrated head, then prove a missing selector cannot reset progress."""
+    selector = ["--token-profile", UNICODE]
+    for flags, name in (([], "inherit"), (selector, "pinned")):
+        state = private / name
+        state.mkdir(mode=0o700)
+        def command(options, mode):
+            return [binary, "index", "maintain", *options, *scope, fmt, state, mode, "1", "0", ref,
+                    "--pack-max-blob-mib", "64"]
+
+        for mode in ("init", "resume"):
+            row = json.loads(subprocess.check_output(command(flags, mode), timeout=60))
+            assert row["type"] == "index_maintenance" and row["state"] == "observed_current"
+            assert row["index_kind"] == "lexical" and row["ref_hex"] == ref.encode().hex()
+            assert row["repository_transaction_created"] is False and "omissions" not in row
+            for key in ("source_commit", "snapshot_token", "index_token", "index_number",
+                        "omitted_files", "omitted_source_bytes", "coverage_complete",
+                        "schema_version", "token_profile"):
+                assert row.get(key) == page[key], (name, mode, key, row.get(key), page[key])
+            assert not (state / "run.lock").exists()
+            if mode == "init" and flags:
+                saved = (state / "checkpoint").read_bytes()
+                conflict = subprocess.run(command([], "resume"), capture_output=True, timeout=60)
+                assert conflict.returncode == 1 and not conflict.stdout
+                assert b"progress namespace mismatch" in conflict.stderr, conflict.stderr
+                assert (state / "checkpoint").read_bytes() == saved
+                assert not (state / "run.lock").exists()
+
+
 def writer_receipts(binary, scope, fmt, ref, private, predecessors):
     """After both workers stop, compare each direct publication with its own query."""
     source = [*scope, fmt, ref]
@@ -267,6 +307,8 @@ def writer_receipts(binary, scope, fmt, ref, private, predecessors):
         page = run("index", *source, "query", "content", "İSTANBUL", *profile)
         check_current_unicode(binary, scope, fmt, ref, published, page)
         yield "index-unicode", action, published, page
+
+    check_unicode_worker(binary, scope, fmt, ref, private, page)
 
     for action in ("build", "refresh"):
         published = run("index", "scope", action, *union, *predecessor,
@@ -418,7 +460,57 @@ def oversized(binary, work, fmt, git):
             assert int(published["omitted_source_bytes"]) == large_bytes + (len(many) if kind == "symbol-index" else 0)
             writers.append([kind, action, published["index_token"], published["omitted_files"]])
         assert len(writers) == 10
-    print(json.dumps({"format": fmt, "large_bytes": large_bytes, "observations": observations, "writers": writers}))
+
+        # After the explicit rebuild, let a pinned HTTP worker refresh the
+        # migrated lexical head alongside its independent symbol predecessor.
+        migrated = work / "unicode"
+        migrated.mkdir(mode=0o700)
+        for name in ("lexical", "symbols"):
+            (migrated / name).mkdir(mode=0o700)
+
+        def unicode_result(endpoint, mode, word, ids):
+            tip, good, big, many_blob = ids
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                status, raw = query(endpoint, token, fmt, "İSTANBUL".encode(),
+                                    token_profile=UNICODE, symbol_name_hex=word.hex())
+                if status == 200:
+                    break
+                assert status == 409, (status, raw[:160])
+                time.sleep(0.2)
+            else:
+                raise TimeoutError(f"Unicode maintenance did not reach {tip}")
+            result = json.loads(raw)
+            assert result["schema_version"] == 2 and result["token_profile"] == UNICODE
+            assert result["source_commit"] == tip and result["complete"] is False
+            content, path, symbols = result["content"], result["path"], result["symbols"]["result"]
+            assert content["index_token"] == path["index_token"]
+            assert content["omissions"] == path["omissions"]
+            assert [o["blob"] for o in content["omissions"]] == [big]
+            assert [o["blob"] for o in symbols["omissions"]] == [big, many_blob]
+            hit, = content["hits"]
+            declaration, = symbols["matches"]
+            assert hit["blob"] == declaration["blob"] == good
+            assert bytes.fromhex(declaration["name_hex"]) == word
+            assert hit["spans"] == [{"query_index": 0, "byte_offset": 26, "byte_length": 9}]
+            status, raw = query(endpoint, token, fmt, word)
+            assert status == 400 and json.loads(raw)["code"] == "invalid_index_query"
+            check_maintenance(migrated, mode, result, token_profile=UNICODE)
+            return content["index_token"], symbols["index_token"]
+
+        with listening(binary, scope, migrated, fmt, "init", credentials, receive=True,
+                       token_profile=UNICODE) as endpoint:
+            previous = unicode_result(endpoint, "init", b"NextNeedle", second)
+            assert previous == tuple(next(token_id for kind, _, token_id, _ in reversed(writers)
+                                          if kind == owner) for owner in ("index-unicode", "symbol-index"))
+            third = publish(endpoint, b"MoreNeedle", second[0])
+            advanced = unicode_result(endpoint, "init", b"MoreNeedle", third)
+            assert all(old != new for old, new in zip(previous, advanced, strict=True))
+        with listening(binary, scope, migrated, fmt, "resume", credentials, receive=True,
+                       token_profile=UNICODE) as endpoint:
+            assert unicode_result(endpoint, "resume", b"MoreNeedle", third) == advanced
+    print(json.dumps({"format": fmt, "large_bytes": large_bytes, "observations": observations, "writers": writers,
+                      "unicode_tip": third[0], "unicode_refresh": advanced}))
 
 
 if __name__ == "__main__":

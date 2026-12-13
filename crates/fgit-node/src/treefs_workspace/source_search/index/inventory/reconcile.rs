@@ -116,6 +116,43 @@ impl OneNode {
         read_limits: LexicalReadLimits,
         before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(LexicalSource, GenerationActivation, IndexCoverage), NodeWorkspaceRefusal> {
+        self.reconcile_source_index_with_metadata_local_in(
+            request,
+            reference,
+            expected_head,
+            minimum,
+            limits,
+            read_limits,
+            None,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, coverage, _)| (source, activation, coverage))
+    }
+
+    /// An explicit profile selects genesis and constrains both no-op and refresh.
+    /// Without a pin, preserve legacy ASCII genesis and inherit any predecessor.
+    /// Only an explicit rebuild can migrate an existing index. Return metadata
+    /// from this observation even if a subsequent rebuild races with the reply.
+    pub async fn reconcile_source_index_with_metadata_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        minimum: Option<&GenerationActivation>,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        required_profile: Option<LexicalTokenProfile>,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            IndexCoverage,
+            LexicalTokenProfile,
+        ),
+        NodeWorkspaceRefusal,
+    > {
         limits.validate().map_err(search_error)?;
         stopped(request)?;
         admits_read(self.cell_state(), ReadMode::Current).map_err(NodeWorkspaceRefusal::Cell)?;
@@ -192,6 +229,9 @@ impl OneNode {
         };
         stopped(request)?;
         if let Some(index) = &previous {
+            if required_profile.is_some_and(|profile| profile != index.token_profile()) {
+                return Err(index_error(LexicalError::Invalid("token profile mismatch")));
+            }
             let source = index.source();
             if source.source_head == head
                 && source.commit == commit
@@ -199,7 +239,12 @@ impl OneNode {
                 && source.forge_position_root == forge_position
             {
                 let coverage = IndexCoverage::from_sizes(index.omitted_source_sizes());
-                return Ok((source.clone(), index.activation().clone(), coverage));
+                return Ok((
+                    source.clone(),
+                    index.activation().clone(),
+                    coverage,
+                    index.token_profile(),
+                ));
             }
         }
         let predecessor = previous
@@ -212,6 +257,7 @@ impl OneNode {
         // silently accepted as the target of this same attempt.
         match predecessor {
             None => {
+                let profile = required_profile.unwrap_or(LexicalTokenProfile::AsciiWordV1);
                 self.build_source_index_with_coverage_local_in(
                     request,
                     reference,
@@ -220,12 +266,13 @@ impl OneNode {
                     None,
                     limits,
                     before_publish,
-                    LexicalTokenProfile::AsciiWordV1,
+                    profile,
                 )
                 .await
+                .map(|(source, activation, coverage)| (source, activation, coverage, profile))
             }
             Some(predecessor) => self
-                .refresh_source_index_with_coverage_local_in(
+                .refresh_source_index_with_metadata_local_in(
                     request,
                     reference,
                     Some(head),
@@ -236,7 +283,9 @@ impl OneNode {
                     before_publish,
                 )
                 .await
-                .map(|(source, activation, _stats, coverage)| (source, activation, coverage)),
+                .map(|(source, activation, _stats, coverage, profile)| {
+                    (source, activation, coverage, profile)
+                }),
         }
         // No cancellation probe after the builder confirms root publication.
     }

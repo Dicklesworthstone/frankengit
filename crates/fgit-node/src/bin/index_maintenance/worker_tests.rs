@@ -14,6 +14,44 @@ fn args(tail: &[&str]) -> Vec<OsString> {
     out
 }
 #[test]
+fn token_profile_is_explicit_and_independent_of_the_storage_allowance() {
+    let base = args(&[
+        "init",
+        "1",
+        "0",
+        "refs/heads/main",
+        "--pack-max-blob-mib",
+        "64",
+    ]);
+    assert_eq!(parse_foreground(&base).unwrap().0.token_profile, None);
+    let unicode = LexicalTokenProfile::UnicodeWordV1;
+    for profile in [LexicalTokenProfile::AsciiWordV1, unicode] {
+        let mut input = vec![OsString::from("--token-profile"), profile.as_str().into()];
+        input.extend(base.clone());
+        let (options, limit) = parse_foreground(&input).unwrap();
+        assert_eq!(options.profile, IndexKind::Lexical);
+        assert_eq!(options.token_profile, Some(profile));
+        assert_eq!(limit, Some(64 << 20));
+    }
+    for flags in [
+        &["--token-profile"][..],
+        &["--token-profile", "other"],
+        &["--symbols", "--token-profile", unicode.as_str()],
+        &["--token-profile", unicode.as_str(), "--symbols"],
+        &[
+            "--token-profile",
+            unicode.as_str(),
+            "--token-profile",
+            unicode.as_str(),
+        ],
+    ] {
+        let mut input: Vec<_> = flags.iter().map(OsString::from).collect();
+        input.extend(base.clone());
+        assert!(parse_foreground(&input).is_err(), "{flags:?}");
+    }
+}
+
+#[test]
 fn foreground_blob_profile_preserves_reference_and_schedule_bounds() {
     let key = "--pack-max-blob-mib";
     for symbols in [false, true] {

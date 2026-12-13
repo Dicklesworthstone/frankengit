@@ -67,6 +67,12 @@ Incremental `refresh` inherits its predecessor's token profile. It does not
 silently switch an ASCII generation to Unicode or rewrite the original source
 provenance. An explicit rebuild performs a profile migration.
 
+To create Unicode indexes automatically, use
+`fg index maintain --token-profile unicode-word-postings-v1` or add
+`--index-token-profile unicode-word-postings-v1` to HTTP or MCP lexical
+maintenance. Repeat the selector on resume. An unpinned worker inherits an
+existing Unicode generation. See [worker setup and migration](SOURCE_INDEX_WORKER.md#maintain-a-unicode-index).
+
 For [explicit path unions](SCOPED_INDEX_COMMAND.md#search-unicode-words-in-a-large-repository),
 `fg index scope build` and `fg index scope search` take the same selector.
 Scoped refresh reports the profile of the activated generation, including
