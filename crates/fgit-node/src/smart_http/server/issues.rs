@@ -101,6 +101,96 @@ pub(super) fn ref_fields(name: &'static str, reference: &fgit_types::RefName) ->
     output::ref_fields(name, reference)
 }
 
+/// Pure read-only archive JSON encoders shared with `crate::account_export` so
+/// Rust-generated issue/milestone read archives match the live HTTP API byte-for-byte.
+pub(crate) fn encode_issue_list_page_for_archive(
+    node: &OneNode,
+    after: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::issues::IssuePage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    output::list(
+        node,
+        Page {
+            after,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
+pub(crate) fn encode_issue_history_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::IssueNumber,
+    after_version: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::issues::IssueHistoryPage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    output::history(
+        node,
+        number,
+        Page {
+            after: after_version,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
+pub(crate) fn encode_milestone_list_page_for_archive(
+    node: &OneNode,
+    after: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::milestones::MilestonePage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    milestones::list(
+        node,
+        Page {
+            after,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
+pub(crate) fn encode_milestone_history_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::MilestoneNumber,
+    after_version: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::milestones::MilestoneHistoryPage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    milestones::history(
+        node,
+        number,
+        Page {
+            after: after_version,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ApiError {
     pub(super) status: Status,

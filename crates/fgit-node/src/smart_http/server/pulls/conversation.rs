@@ -19,6 +19,28 @@ use crate::{
     GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession, OneNode,
 };
 
+pub(super) fn encode_comments_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::PullRequestNumber,
+    after: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: Option<&crate::PullRequestCommentsPage>,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    output::page_for_archive(
+        node,
+        number,
+        after,
+        limit,
+        expected_head,
+        result,
+        maximum,
+        live,
+    )
+}
+
 pub(super) fn authenticate(
     request: &Request<'_>,
     envelope: &Envelope<'_>,

@@ -16,6 +16,16 @@
 
 extern crate self as fgit_node;
 
+pub mod account_export;
+pub use account_export::{
+    ACCOUNT_EXPORT_MANIFEST_SCHEMA, AccountExportBounds, AccountExportCredential,
+    AccountExportManifest, AccountExportOptions, AccountExportReceipt, AccountExportRefusal,
+    AccountExportVerificationReceipt, AccountExportVerifyRefusal, DISCUSSION_ARCHIVE_SCHEMA,
+    ExportBoundKind, ExportPartKind, ExportPartManifest, ExportRepositoryManifest,
+    ExportedFileEntry, ISSUE_ARCHIVE_SCHEMA_V2, PULL_ARCHIVE_SCHEMA, PartExportEvent,
+    VerifiedRepositoryReimport, export_account_from_storage, export_account_with_nodes_in,
+    verify_account_export_by_reimport, verify_manifest_files_offline,
+};
 pub mod account_records;
 pub mod capacity_quota;
 pub use capacity_quota::{

@@ -48,6 +48,20 @@ pub use routing::{
     serve_http_catalog_bounded_with_residency, serve_http_catalog_until_stopped_with_reload,
     serve_http_catalog_until_stopped_with_residency,
 };
+pub(crate) mod archive_encoders {
+    pub(crate) use super::discussions::{
+        encode_discussion_history_page_for_archive, encode_discussion_list_page_for_archive,
+    };
+    pub(crate) use super::issues::{
+        ApiError, encode_issue_history_page_for_archive, encode_issue_list_page_for_archive,
+        encode_milestone_history_page_for_archive, encode_milestone_list_page_for_archive,
+    };
+    pub(crate) use super::pulls::{
+        encode_pull_comments_page_for_archive, encode_pull_list_page_for_archive,
+        encode_pull_reviews_page_for_archive, encode_pull_show_page_for_archive,
+    };
+}
+
 mod stock_receive;
 pub mod trusted_proxy;
 mod upload_liveness;

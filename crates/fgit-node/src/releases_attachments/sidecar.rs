@@ -20,6 +20,7 @@ use std::time::Duration;
 static NEXT_SIDECAR_STAGE: AtomicU64 = AtomicU64::new(1);
 
 use fgit_admission::AdmissionLimits;
+use fgit_admission::merge::native::{attachments, releases};
 use fgit_authority::IdempotencyKey;
 use fgit_forge::event::attachment::{
     AttachmentAction, AttachmentCommand, AttachmentSnapshot, AttachmentState, AttachmentTarget,
@@ -28,7 +29,8 @@ use fgit_forge::event::release::{
     ReleaseAction, ReleaseAssetMeta, ReleaseCommand, ReleaseSnapshot, ReleaseState,
 };
 use fgit_forge::{AttachmentNumber, ExpectedVersion, ReleaseNumber};
-use fgit_types::{DecisionOutcome, PrincipalId, RefName};
+use fgit_types::cell::{ReadMode, admits_read};
+use fgit_types::{DecisionOutcome, PrincipalId, RefName, RepositoryAuthorityHeadId};
 
 use super::custody::{
     CustodyDomain, ForgeCustodyStore, open_regular_file_nofollow, verify_existing_regular_file,
@@ -500,8 +502,38 @@ impl OneNode {
         request: &NodeRequestContext,
         out_dir: &Path,
     ) -> Result<SidecarExportReceipt, ReleaseAttachmentRefusal> {
-        let releases = self.list_releases_all_authenticated_in(request).await?;
-        let attachments = self.list_attachments_all_authenticated_in(request).await?;
+        self.export_records_sidecar_at_pinned_head_in(request, out_dir)
+            .await
+            .map(|(_, receipt)| receipt)
+    }
+
+    /// Export all live release and attachment records at ONE single authenticated
+    /// `RepositoryAuthorityHead`, returning both that exact head ID and the
+    /// export receipt.
+    pub async fn export_records_sidecar_at_pinned_head_in(
+        &self,
+        request: &NodeRequestContext,
+        out_dir: &Path,
+    ) -> Result<(RepositoryAuthorityHeadId, SidecarExportReceipt), ReleaseAttachmentRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(ReleaseAttachmentRefusal::Cell)?;
+        let selected = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
+        let basis = selected.basis();
+        let head_id = basis.id();
+        let releases = releases::read_all_at(&self.authority, request.authority(), basis, &|| {
+            !request.is_live()
+        })
+        .await
+        .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
+        let attachments =
+            attachments::read_all_at(&self.authority, request.authority(), basis, &|| {
+                !request.is_live()
+            })
+            .await
+            .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
         let totals = super::compute_custody_totals(&releases, &attachments);
 
         ensure_dir_private(out_dir)?;
@@ -606,14 +638,17 @@ impl OneNode {
         );
         write_atomic_private_file(&out_dir.join("sidecar.json"), sidecar_json.as_bytes())?;
 
-        Ok(SidecarExportReceipt {
-            live_releases,
-            live_release_assets,
-            unique_release_asset_files: exported_release_files.len(),
-            live_attachments,
-            unique_attachment_files: exported_attachment_files.len(),
-            totals,
-        })
+        Ok((
+            head_id,
+            SidecarExportReceipt {
+                live_releases,
+                live_release_assets,
+                unique_release_asset_files: exported_release_files.len(),
+                live_attachments,
+                unique_attachment_files: exported_attachment_files.len(),
+                totals,
+            },
+        ))
     }
 
     /// Verify and import a `frankengit.forge-records-sidecar.v1` directory into

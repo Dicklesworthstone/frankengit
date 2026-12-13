@@ -109,7 +109,13 @@ usage: fg account repo list-collaborators <storage-root> <tenant-id> <repository
   [--object-format sha1|sha256]
 usage: fg account render-credentials <storage-root> <tenant-id> <repository-id> --trusted-local
   [--target-tenant <32hex>] [--target-repo <32hex>] [--target-incarnation <32hex>]
-  [--http-credentials-out <path>] [--ssh-deploy-keys-out <path>] [--object-format sha1|sha256]";
+  [--http-credentials-out <path>] [--ssh-deploy-keys-out <path>] [--object-format sha1|sha256]
+usage: fg account export <identity-storage-root> <tenant-id> <identity-repository-id>
+  --account <1..> (--token-file <0600-file> | --session-token-file <0600-file>)
+  --out <new-export-dir> [--repo-storage-root <dir>] [--repo-storage <repo-id>=<dir>]...
+  [--repo <repo-id>]... [--page-size <1..100>] [--ndjson-log <path>] [--sha <commit-sha>]
+usage: fg account verify-export <export-dir> [--confirm <manifest-sha256>]
+  [--offline-only | --fresh-storage-root <dir> --principal <32hex> --idempotency-prefix <text>]";
 
 pub fn run(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
@@ -126,6 +132,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "agent-credential" => run_agent_credential(&args[1..]),
         "repo" => run_repo(&args[1..]),
         "render-credentials" => run_render_credentials(&args[1..]),
+        "export" => crate::account_export_commands::run_export(&args[1..]),
+        "verify-export" => crate::account_export_commands::run_verify_export(&args[1..]),
         other => Err(format!(
             "unknown account subcommand {other:?}\n{ACCOUNT_USAGE}"
         )),

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod account_commands;
+mod account_export_commands;
 mod agent_credentials;
 mod artifact_command;
 mod bisect_command;

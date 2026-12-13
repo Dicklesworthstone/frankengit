@@ -64,6 +64,29 @@ pub(super) fn inspection_upload<'a>(
     Ok((upload.command, bundle))
 }
 
+pub(super) fn encode_review_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::PullRequestNumber,
+    after: Option<fgit_types::PrincipalId>,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: Option<&fgit_admission::merge::native::pull_request::reviews::ReviewPage>,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    output::page(
+        node,
+        number,
+        request::Page {
+            after,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
 pub(super) fn authenticate(
     request: &Request<'_>,
     envelope: &Envelope<'_>,

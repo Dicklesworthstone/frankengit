@@ -28,6 +28,51 @@ pub(super) fn is_route(target: &str) -> bool {
         .is_some_and(|path| path.contains(ROUTE))
 }
 
+/// Pure read-only archive JSON encoders shared with `crate::account_export`.
+pub(crate) fn encode_discussion_list_page_for_archive(
+    node: &OneNode,
+    after: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::discussions::DiscussionPage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    output::list(
+        node,
+        super::issues::Page {
+            after,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
+pub(crate) fn encode_discussion_history_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::DiscussionNumber,
+    after_version: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::discussions::DiscussionHistoryPage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    output::history(
+        node,
+        number,
+        super::issues::Page {
+            after: after_version,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+    )
+}
+
 pub(super) fn authenticate(
     request: &Request<'_>,
     envelope: &Envelope<'_>,
