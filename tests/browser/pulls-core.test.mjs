@@ -2,8 +2,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PullClient } from '../../crates/fgit-node/src/smart_http/server/browser/pulls.mjs';
-import { metadataCommand, form, integer, decimal, oid, listReply, showReply, reviewsReply, rootFor, Transport, readBytes } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
+import { metadataCommand, form, integer, decimal, oid, listReply, showReply, reviewsReply, rootFor, Transport, readBytes, unhex } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
 import { token, head, ids, scope, row, page, show, data, reviewRow, reviews, metadata, json, options, deferred } from './pulls-fixtures.mjs';
+
+test('page decoding accepts every byte and rejects noncanonical or oversized input', () => {
+  const bytes = Uint8Array.from({ length: 65536 }, (_, i) => i);
+  const raw = Buffer.from(bytes).toString('hex');
+  assert.deepEqual(unhex(raw, bytes.length), bytes);
+  assert.deepEqual(unhex('', 0), new Uint8Array());
+  assert.throws(() => unhex(raw, bytes.length - 1), /Invalid hex bytes/);
+  for (const value of [raw.slice(1), '00\n0', 'é0', '０0', null, ['01'], 'aF', 'Ab', '0g', '/0',
+    raw.slice(0, -1) + ':', '0' + String.fromCharCode(0x130)]) {
+    assert.throws(() => unhex(value, bytes.length), /Invalid hex bytes/);
+  }
+});
 
 test('metadata commands preserve all explicit coordinates, Unicode and percent-encoded content', () => {
   for (const action of ['open', 'update', 'close', 'reopen']) {

@@ -78,6 +78,24 @@ test('Unicode positions count the original bytes and only the first complete mat
   }), /stop scanning/);
 });
 
+test('Unicode scalar boundaries preserve the next word after invalid or partial UTF-8', () => {
+  const q = indexQuery(input('𐐀語'));
+  const word = Buffer.from('𐐀語');
+  // Overlong encodings of ASCII letters, surrogate code points, invalid
+  // continuation bytes, U+110000, truncated prefixes and valid separators.
+  for (const prefix of ['80', 'c181', 'e08181', 'f0808181', 'eda080', 'edbfbf', 'f4908080',
+    'f5808080', 'c2', 'e1', 'e180', 'f1', 'f180', 'f18080', 'efbbbf', 'f48fbfbf', 'f09f8c8d']) {
+    const left = Buffer.concat([Buffer.from('A'), Buffer.from(prefix, 'hex')]);
+    const source = Buffer.concat([left, word, Buffer.from(prefix, 'hex'), Buffer.from('Z')]);
+    verifyWordSpans(source, q, [span(left.length, word.length)]);
+    assert.throws(() => verifyWordSpans(source, q, [span(left.length + 1, word.length)]));
+  }
+  for (const adjacent of ['À', 'ߊ', 'ࠀ', '힣', '𐀀', '𠀀']) {
+    const left = Buffer.from(adjacent);
+    assert.throws(() => verifyWordSpans(Buffer.concat([left, word]), q, [span(left.length, word.length)]));
+  }
+});
+
 test('a long Unicode word never turns into a suffix hit on a later page', async () => {
   const term = Buffer.from('𐐀Kİ'), q = indexQuery(input('𐐨ki\u0307'));
   const body = Buffer.concat([Buffer.alloc(65536, 97), term, Buffer.of(0xc2), term, Buffer.of(255), term]);

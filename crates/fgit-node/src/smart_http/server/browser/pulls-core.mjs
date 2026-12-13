@@ -28,9 +28,16 @@ export function text(value, maximum, name, single = false) {
 }
 export const opaque = value => text(value, 256, 'identity', true);
 export const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+// The whole string is validated before allocating the page. Decode directly
+// into its final buffer without making a substring and array slot per byte.
+const nibble = code => code <= 57 ? code - 48 : code - 87;
 export function unhex(value, maximum = REPLY_LIMIT) {
   if (typeof value !== 'string' || value.length > maximum * 2 || value.length % 2 || !/^[0-9a-f]*$/.test(value)) fail('Invalid hex bytes.');
-  return Uint8Array.from(value.match(/../g) ?? [], pair => Number.parseInt(pair, 16));
+  const bytes = new Uint8Array(value.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = (nibble(value.charCodeAt(2 * i)) << 4) | nibble(value.charCodeAt(2 * i + 1));
+  }
+  return bytes;
 }
 export function format(value) { if (!['sha1', 'sha256'].includes(value)) fail('Choose SHA-1 or SHA-256.'); return value; }
 export function oid(value, algorithm) {

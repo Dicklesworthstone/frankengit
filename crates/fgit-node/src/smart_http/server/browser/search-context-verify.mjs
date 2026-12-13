@@ -51,6 +51,23 @@ export function verifyUnicodeExcerpt(actual, expected, before, after) {
       unicodeWord.test(Array.from(decoder.decode(after))[0] ?? '')) reject('visible word boundary changed.');
 }
 
+// The caller has a C2..F4 lead. Decode at most one scalar without allocating
+// a new byte view and running TextDecoder for every character of a large file.
+// As in the native tokenizer, reject overlong forms, surrogates and values
+// above U+10FFFF. The empty string is a delimiter, never a word character.
+function multibyteScalar(bytes, at, width) {
+  if (at + width > bytes.length) return '';
+  let code = bytes[at] & (0x7f >> width);
+  for (let i = 1; i < width; i++) {
+    const next = bytes[at + i];
+    if ((next & 0xc0) !== 0x80) return '';
+    code = (code << 6) | (next & 0x3f);
+  }
+  if ((width === 3 && code < 0x800) || (width === 4 && code < 0x10000) ||
+      (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return '';
+  return String.fromCodePoint(code);
+}
+
 // Scan original bytes once. Non-ASCII scalars consume their original width.
 // A malformed sequence consumes just its leading byte so a valid following
 // word is never swallowed. Never materialize an over-limit source word.
@@ -76,7 +93,7 @@ function* unicodeSpanScan(actual, terms, spans, check) {
     let width = 1, member = word(lead), scalar;
     if (lead >= 0xc2 && lead <= 0xf4) {
       const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-      scalar = decoder.decode(actual.subarray(at, at + size));
+      scalar = multibyteScalar(actual, at, size);
       member = unicodeWord.test(scalar);
       if (member) width = size;
     }
