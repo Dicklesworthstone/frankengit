@@ -1212,19 +1212,77 @@ fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
         .unwrap();
     });
 
-    // Mode A: make `locked_dir` read-only (0o500) so atomic credential file rewrite fails!
-    #[cfg(unix)]
-    let _perm_guard = {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        DirPermGuard {
-            path: locked_dir.clone(),
-            restore_mode: 0o700,
-        }
-    };
-
+    // Mode A1 (root-proof): a symlinked derived credential file is refused fail-closed
+    // regardless of whether tests execute as an unprivileged user or root (CAP_DAC_OVERRIDE).
     #[cfg(unix)]
     {
+        let symlink_creds = dir.path().join("http.symlink.creds");
+        std::os::unix::fs::symlink(&http_creds_path, &symlink_creds).unwrap();
+        let params_sym = DeprovisionPrincipalRequest {
+            target_principal: ALICE,
+            reason: "containment symlink test".to_owned(),
+            http_credentials_files: vec![symlink_creds.clone()],
+            ssh_deploy_keys_files: Vec::new(),
+            target_repositories: Vec::new(),
+        };
+        let err_sym = node
+            .runtime()
+            .block_on(node.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "deprov-alice-symlink-1"),
+                &params_sym,
+                limits,
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_sym) = err_sym else {
+            panic!("expected ContainmentFailure for symlinked credential file, got {err_sym:?}");
+        };
+        assert!(!rcpt_sym.receipt.is_complete());
+        let expected_sym_loc = format!("file:{}", symlink_creds.display());
+        assert!(
+            rcpt_sym
+                .receipt
+                .containment_failures
+                .iter()
+                .any(|f| f.kind == DeprovisionedCredentialKind::HttpFileToken
+                    && f.location == expected_sym_loc),
+            "containment failure must name the symlinked credential file: {:?}",
+            rcpt_sym.receipt.containment_failures
+        );
+
+        // Idempotent replay of the failed key must still report ContainmentFailure verbatim.
+        let err_sym_replay = node
+            .runtime()
+            .block_on(node.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "deprov-alice-symlink-1"),
+                &params_sym,
+                limits,
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_sym_replay) = err_sym_replay
+        else {
+            panic!("expected ContainmentFailure replay, got {err_sym_replay:?}");
+        };
+        assert!(rcpt_sym_replay.idempotent_replay);
+        assert_eq!(rcpt_sym_replay.receipt, rcpt_sym.receipt);
+
+        // Mode A2 (when DAC permissions are enforced, i.e. non-root): make `locked_dir`
+        // read-only (0o500) so atomic credential file rewrite fails and names `planted_digest`.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let _perm_guard = DirPermGuard {
+            path: locked_dir.clone(),
+            restore_mode: 0o700,
+        };
+        let probe_path = locked_dir.join(".dac-probe");
+        let dac_enforced = match fs::write(&probe_path, b"probe") {
+            Ok(()) => {
+                let _ = fs::remove_file(&probe_path);
+                false
+            }
+            Err(_) => true,
+        };
         let params_a = DeprovisionPrincipalRequest {
             target_principal: ALICE,
             reason: "containment test".to_owned(),
@@ -1232,48 +1290,49 @@ fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
             ssh_deploy_keys_files: Vec::new(),
             target_repositories: Vec::new(),
         };
-        let err_a = node
-            .runtime()
-            .block_on(node.deprovision_principal_in(
-                &req,
-                &op_session(ADMIN, "deprov-alice-locked-1"),
-                &params_a,
-                limits,
-            ))
-            .unwrap_err();
-        let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_a) = err_a else {
-            panic!("expected ContainmentFailure for unwritable file, got {err_a:?}");
-        };
-        assert!(!rcpt_a.receipt.is_complete());
-        assert!(
-            rcpt_a
-                .receipt
-                .containment_failures
-                .iter()
-                .any(|f| f.kind == DeprovisionedCredentialKind::HttpFileToken
-                    && f.id_digest == planted_digest),
-            "containment failure must name the still-live planted file token digest: {:?}",
-            rcpt_a.receipt.containment_failures
-        );
+        if dac_enforced {
+            let err_a = node
+                .runtime()
+                .block_on(node.deprovision_principal_in(
+                    &req,
+                    &op_session(ADMIN, "deprov-alice-locked-1"),
+                    &params_a,
+                    limits,
+                ))
+                .unwrap_err();
+            let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_a) = err_a else {
+                panic!("expected ContainmentFailure for unwritable file, got {err_a:?}");
+            };
+            assert!(!rcpt_a.receipt.is_complete());
+            assert!(
+                rcpt_a
+                    .receipt
+                    .containment_failures
+                    .iter()
+                    .any(|f| f.kind == DeprovisionedCredentialKind::HttpFileToken
+                        && f.id_digest == planted_digest),
+                "containment failure must name the still-live planted file token digest: {:?}",
+                rcpt_a.receipt.containment_failures
+            );
 
-        // Idempotent replay of the failed key must still report ContainmentFailure verbatim.
-        let err_replay = node
-            .runtime()
-            .block_on(node.deprovision_principal_in(
-                &req,
-                &op_session(ADMIN, "deprov-alice-locked-1"),
-                &params_a,
-                limits,
-            ))
-            .unwrap_err();
-        let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_replay) = err_replay else {
-            panic!("expected ContainmentFailure replay, got {err_replay:?}");
-        };
-        assert!(rcpt_replay.idempotent_replay);
-        assert_eq!(rcpt_replay.receipt, rcpt_a.receipt);
+            let err_replay = node
+                .runtime()
+                .block_on(node.deprovision_principal_in(
+                    &req,
+                    &op_session(ADMIN, "deprov-alice-locked-1"),
+                    &params_a,
+                    limits,
+                ))
+                .unwrap_err();
+            let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_replay) = err_replay else {
+                panic!("expected ContainmentFailure replay, got {err_replay:?}");
+            };
+            assert!(rcpt_replay.idempotent_replay);
+            assert_eq!(rcpt_replay.receipt, rcpt_a.receipt);
+        }
 
-        // Restore write permission and retry with a fresh idempotency key -> succeeds completely!
-        use std::os::unix::fs::PermissionsExt;
+        // Restore write permission and retry against the regular file with a fresh
+        // idempotency key -> succeeds completely and strips `planted_digest`!
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let ok_retry = node
             .runtime()
@@ -1283,7 +1342,7 @@ fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
                 &params_a,
                 limits,
             ))
-            .expect("retry after fixing directory permissions must succeed");
+            .expect("retry against writable regular credential file must succeed");
         assert!(ok_retry.receipt.is_complete());
         assert!(
             ok_retry

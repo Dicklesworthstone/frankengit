@@ -878,10 +878,12 @@ async function main() {
       elapsed_ms: Date.now() - t0,
     });
 
-    // STAGE E: Containment failure on unwritable credential file directory (exit 4, names still-live credential!).
+    // STAGE E: Containment failure (both root-proof symlink refusal and, when non-root,
+    // unwritable 0o500 directory refusal -> exit 4, naming still-live credential!).
     const lockedDir = path.join(WORK, "locked-creds");
     fs.mkdirSync(lockedDir, { mode: 0o700 });
     const lockedFile = path.join(lockedDir, "carol.creds");
+    const symlinkFile = path.join(WORK, "carol.symlink.creds");
     const carolPlantedTok = "c8".repeat(32);
     const carolPlantedDigest = sha256Hex(carolPlantedTok);
     fs.writeFileSync(
@@ -889,44 +891,84 @@ async function main() {
       `frankengit-http-credentials-v4 ${TENANT} ${REPO} ${incarnation}\n${carolPlantedDigest} ${CAROL} read all token never\n`,
       { mode: 0o600 }
     );
-    fs.chmodSync(lockedDir, 0o500);
-    try {
-      t0 = Date.now();
-      const failRes = runFg(
-        [
-          "principal", "deprovision", storage, TENANT, REPO, CAROL,
-          "--trusted-local", "--principal", ADMIN,
-          "--idempotency-key", "deprov-carol-locked-1",
-          "--http-credentials-file", lockedFile,
-          "--json",
-        ],
-        { allowFail: true }
-      );
-      assert.equal(failRes.status, 4, `containment failure must exit 4, got ${failRes.status}: ${failRes.stdout} ${failRes.stderr}`);
-      const failRcpt = parseJsonLine(failRes.stdout, "containment failure receipt");
-      assert.equal(failRcpt.complete, false);
-      assert.equal(failRcpt.outcome, "containment_failure");
-      assert.ok(
-        failRcpt.containment_failures.some(
-          (f) => f.kind === "http_file_token" && f.id_digest === carolPlantedDigest
-        ),
-        `containment failure must name still-live carol token digest: ${JSON.stringify(failRcpt)}`
-      );
-      logProbe({
-        principal: CAROL,
-        credential_kind: "http_file_token",
-        credential_id_digest: carolPlantedDigest,
-        stage: "containment_failure",
-        receipt_id: failRcpt.receipt_id,
-        revoked_at: failRcpt.recorded_at,
-        outcome: "containment_failure",
-        refusal_cause: "containment_failure",
-        elapsed_ms: Date.now() - t0,
-      });
-    } finally {
-      fs.chmodSync(lockedDir, 0o700);
+    fs.symlinkSync(lockedFile, symlinkFile);
+
+    // Root-proof symlink containment failure check (works as root or non-root).
+    t0 = Date.now();
+    const symFailRes = runFg(
+      [
+        "principal", "deprovision", storage, TENANT, REPO, CAROL,
+        "--trusted-local", "--principal", ADMIN,
+        "--idempotency-key", "deprov-carol-symlink-1",
+        "--http-credentials-file", symlinkFile,
+        "--json",
+      ],
+      { allowFail: true }
+    );
+    assert.equal(symFailRes.status, 4, `symlink containment failure must exit 4, got ${symFailRes.status}: ${symFailRes.stdout} ${symFailRes.stderr}`);
+    const symFailRcpt = parseJsonLine(symFailRes.stdout, "symlink containment failure receipt");
+    assert.equal(symFailRcpt.complete, false);
+    assert.equal(symFailRcpt.outcome, "containment_failure");
+    assert.ok(
+      symFailRcpt.containment_failures.some(
+        (f) => f.kind === "http_file_token" && f.location === `file:${symlinkFile}`
+      ),
+      `symlink containment failure must name symlinked file: ${JSON.stringify(symFailRcpt)}`
+    );
+    logProbe({
+      principal: CAROL,
+      credential_kind: "http_file_token",
+      credential_id_digest: carolPlantedDigest,
+      stage: "containment_failure_symlink",
+      receipt_id: symFailRcpt.receipt_id,
+      revoked_at: symFailRcpt.recorded_at,
+      outcome: "containment_failure",
+      refusal_cause: "containment_failure",
+      elapsed_ms: Date.now() - t0,
+    });
+
+    // When non-root (DAC enforced), also prove unwritable 0o500 directory names exact planted digest.
+    const isRoot = typeof process.geteuid === "function" && process.geteuid() === 0;
+    if (!isRoot) {
+      fs.chmodSync(lockedDir, 0o500);
+      try {
+        t0 = Date.now();
+        const failRes = runFg(
+          [
+            "principal", "deprovision", storage, TENANT, REPO, CAROL,
+            "--trusted-local", "--principal", ADMIN,
+            "--idempotency-key", "deprov-carol-locked-1",
+            "--http-credentials-file", lockedFile,
+            "--json",
+          ],
+          { allowFail: true }
+        );
+        assert.equal(failRes.status, 4, `containment failure must exit 4, got ${failRes.status}: ${failRes.stdout} ${failRes.stderr}`);
+        const failRcpt = parseJsonLine(failRes.stdout, "containment failure receipt");
+        assert.equal(failRcpt.complete, false);
+        assert.equal(failRcpt.outcome, "containment_failure");
+        assert.ok(
+          failRcpt.containment_failures.some(
+            (f) => f.kind === "http_file_token" && f.id_digest === carolPlantedDigest
+          ),
+          `containment failure must name still-live carol token digest: ${JSON.stringify(failRcpt)}`
+        );
+        logProbe({
+          principal: CAROL,
+          credential_kind: "http_file_token",
+          credential_id_digest: carolPlantedDigest,
+          stage: "containment_failure",
+          receipt_id: failRcpt.receipt_id,
+          revoked_at: failRcpt.recorded_at,
+          outcome: "containment_failure",
+          refusal_cause: "containment_failure",
+          elapsed_ms: Date.now() - t0,
+        });
+      } finally {
+        fs.chmodSync(lockedDir, 0o700);
+      }
     }
-    // Retry Carol with fresh key after restoring directory permissions -> succeeds completely!
+    // Retry Carol with fresh key against regular writable file -> succeeds completely!
     const carolOk = parseJsonLine(
       runFg([
         "principal", "deprovision", storage, TENANT, REPO, CAROL,
