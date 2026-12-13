@@ -394,26 +394,26 @@ fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
         let id = |kind, body: &[u8]| git_object_id(format, crypto_object_kind(kind), body);
         let blob = b"shared".to_vec();
         let shared = id(ObjectType::Blob, &blob);
+        // The stored-pack fixture writes one u16-sized DEFLATE block per
+        // object. Keep the full 2,048 edges in two native subtrees.
+        let mut initial = vec![(ObjectType::Blob, blob)];
         let mut tree = Vec::new();
-        for n in 0..2048 {
-            tree.extend_from_slice(format!("100644 name{n:04}\0").as_bytes());
-            tree.extend_from_slice(shared.as_bytes());
+        for group in 0..2 {
+            let mut entries = Vec::new();
+            for n in 0..1024 {
+                entries.extend_from_slice(format!("100644 name{group}-{n:04}\0").as_bytes());
+                entries.extend_from_slice(shared.as_bytes());
+            }
+            tree.extend_from_slice(format!("40000 group{group}\0").as_bytes());
+            tree.extend_from_slice(id(ObjectType::Tree, &entries).as_bytes());
+            initial.push((ObjectType::Tree, entries));
         }
         let body = commit_bytes(id(ObjectType::Tree, &tree), &[public]);
         let base = id(ObjectType::Commit, &body);
         let branch = b"refs/heads/public";
-        push_ref_with_objects(
-            &node,
-            public,
-            base,
-            branch,
-            &[
-                (ObjectType::Blob, blob),
-                (ObjectType::Tree, tree),
-                (ObjectType::Commit, body),
-            ],
-            b"wide-base",
-        );
+        initial.push((ObjectType::Tree, tree));
+        initial.push((ObjectType::Commit, body));
+        push_ref_with_objects(&node, public, base, branch, &initial, b"wide-base");
         let old = prepare(&node).unwrap();
         assert!(SingleTip::walked(&[base, base]).is_some());
         assert!(SingleTip::walked(&[base, public]).is_none());
