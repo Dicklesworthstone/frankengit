@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CodeSearch } from '../../crates/fgit-node/src/smart_http/server/browser/search.mjs';
+import { verifyFileWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 import { indexCommand, indexQuery, initialCommand, initialQuery, initialReply, verifyIndexedFile, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-index.mjs';
 import { crypto, token, href, hex, fixture, json, nativeHash, deferred } from './search-index-fixtures.mjs';
 import { partialReply, revalidatedReply } from './search-index-omission-fixtures.mjs';
@@ -14,6 +15,23 @@ const profile = 'unicode-word-postings-v1';
 const selected = { reference: 'refs/heads/main', format: 'sha1' };
 const input = (...terms) => ({ mode: 'indexed', channel: 'content', tokenProfile: profile, termsHex: terms.map(hex) });
 const span = (offset, length) => ({ queryIndex: 0, offset, length });
+
+test('a word at the scan boundary polls before EOF or a crossing scalar’s delimiter', async () => {
+  const query = indexQuery(input('𐐀'));
+  for (const [offset, suffix, expectedPolls] of [[65532, '', 18], [65535, '\n', 19]]) {
+    const body = Buffer.concat([Buffer.alloc(offset, 32), Buffer.from('𐐀' + suffix)]);
+    let polls = 0;
+    // Sixteen 4 KiB polls precede the boundary. A pending cancellation
+    // must win over even an invalid witness when the word is completed.
+    await assert.rejects(verifyFileWordSpans(body, query, [span(offset + 1, 4)], () => {
+      if (++polls === 17) throw new Error('cancelled at boundary');
+    }), /cancelled at boundary/);
+    polls = 0;
+    const result = await verifyFileWordSpans(body, query, [span(offset, 4)], () => { polls++; });
+    assert.deepEqual(result, [{ line: 1, column: offset + 1 }]);
+    assert.equal(polls, expectedPolls);
+  }
+});
 
 test('Unicode query order is canonical but the wire keeps one bounded input spelling per term', () => {
   const expanded = 'İ'.repeat(64);

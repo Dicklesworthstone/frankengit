@@ -101,38 +101,43 @@ function* wordSpanScan(actual, query, spans, check, positions = null) {
       yield;
     }
     if (at >= nextCheck) { check(); nextCheck = at + 4096; }
-    const lead = actual[at];
-    let width = 1, member = word(lead), scalar;
-    if (unicode && lead >= 0xc2 && lead <= 0xf4) {
-      const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-      scalar = multibyteScalar(actual, at, size);
-      member = unicodeWord.test(scalar);
-      if (member) width = size;
-    }
-    if (member) {
-      if (start < 0) start = at;
-      if (at + width - start <= maximum) {
-        text += scalar === undefined ? String.fromCharCode(fold(lead)) : scalar.toLowerCase();
+    // Check the budget at chunk boundaries. Finish a crossing scalar before
+    // polling or yielding, retaining the start of any word in progress.
+    const end = Math.min(nextCheck, nextYield, actual.length + 1);
+    do {
+      const lead = at < actual.length ? actual[at] : 0;
+      let width = 1, member = word(lead), scalar;
+      if (unicode && lead >= 0xc2 && lead <= 0xf4) {
+        const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+        scalar = multibyteScalar(actual, at, size);
+        member = unicodeWord.test(scalar);
+        if (member) width = size;
       }
-    } else if (start >= 0) {
-      if (at - start <= maximum) {
-        const i = wanted.get(text);
-        if (i !== undefined) {
-          const span = spans[i];
-          if (span?.queryIndex !== i || span.offset !== start || span.length !== at - start) {
-            reject('lexical spans do not reproduce the first complete words.');
-          }
-          // The word ends before this delimiter. Record the position before
-          // counting a terminating LF, in query order and original bytes.
-          if (positions) positions[i] = { line, column: start - lineStart + 1 };
-          wanted.delete(text);
-          if (!wanted.size) break;
+      if (member) {
+        if (start < 0) start = at;
+        if (at + width - start <= maximum) {
+          text += scalar === undefined ? String.fromCharCode(fold(lead)) : scalar.toLowerCase();
         }
+      } else if (start >= 0) {
+        if (at - start <= maximum) {
+          const i = wanted.get(text);
+          if (i !== undefined) {
+            const span = spans[i];
+            if (span?.queryIndex !== i || span.offset !== start || span.length !== at - start) {
+              reject('lexical spans do not reproduce the first complete words.');
+            }
+            // The word ends before this delimiter. Record the position before
+            // counting a terminating LF, in query order and original bytes.
+            if (positions) positions[i] = { line, column: start - lineStart + 1 };
+            wanted.delete(text);
+            if (!wanted.size) { check(); return; }
+          }
+        }
+        start = -1; text = '';
       }
-      start = -1; text = '';
-    }
-    if (lead === 10) { line++; lineStart = at + 1; }
-    at += width;
+      if (lead === 10) { line++; lineStart = at + 1; }
+      at += width;
+    } while (at < end);
   }
   check();
   if (wanted.size) reject('missing first complete words in the verified bytes.');
