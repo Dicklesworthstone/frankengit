@@ -532,12 +532,58 @@ struct ProjectionKey<'a> {
     roots: &'a [GitOid],
 }
 
+// A completed walk from a single distinct advertised tip proved that
+// every member is reachable from it. A checked monotone advance preserves
+// the entire old set and adds exactly the delta keys. Keep at most one
+// such difference, never an old projection or a chain of predecessors.
+#[derive(Clone, Debug)]
+struct SingleTip {
+    tip: GitOid,
+    change: Option<Arc<TipChange>>,
+}
+
+#[derive(Debug)]
+struct TipChange {
+    base: GitOid,
+    added: Vec<GitOid>,
+    edge_bound: usize,
+}
+
+impl SingleTip {
+    fn walked(roots: &[GitOid]) -> Option<Self> {
+        // A branch and its symbolic HEAD may advertise the same ID.
+        let (&tip, aliases) = roots.split_first()?;
+        if roots.len() > INDEX_CHECKPOINT_STRIDE || aliases.iter().any(|&id| id != tip) {
+            return None;
+        }
+        Some(Self { tip, change: None })
+    }
+
+    fn advance(&self, roots: &[GitOid], delta: &ProjectionDelta) -> Option<Self> {
+        let mut next = Self::walked(roots)?;
+        // Bound both memory and work between the merge's cancellation polls.
+        if delta.objects.len() <= INDEX_CHECKPOINT_STRIDE && delta.objects.contains_key(&next.tip) {
+            let mut added = Vec::new();
+            if added.try_reserve_exact(delta.objects.len()).is_ok() {
+                added.extend(delta.objects.keys().copied());
+                next.change = Some(Arc::new(TipChange {
+                    base: self.tip,
+                    added,
+                    edge_bound: delta.totals.total_edges,
+                }));
+            }
+        }
+        Some(next)
+    }
+}
+
 /// The session-independent part of a [`VisibleUploadPack`].
 #[derive(Debug)]
 struct VisibleProjection {
     /// `None` only when no cache key could be built; such a projection is
     /// used by its own session and never published.
     key: Option<StoredKey>,
+    single_tip: Option<SingleTip>,
     closure: Arc<PermittedObjectClosure>,
     tag_targets: Arc<BTreeMap<GitOid, GitOid>>,
     path_hashes: Arc<BTreeMap<GitOid, u64>>,
@@ -595,6 +641,7 @@ impl VisibleProjection {
         } = graph;
         Self {
             key: key.map(StoredKey::from_projection_key),
+            single_tip: key.and_then(|key| SingleTip::walked(key.roots)),
             closure: Arc::new(closure),
             tag_targets: Arc::new(tag_targets),
             path_hashes: Arc::new(path_hashes),
@@ -638,6 +685,7 @@ impl VisibleProjection {
 /// rebuilt from canonical authority whenever missing, corrupt, or stale.
 pub struct VisibleUploadPack {
     basis: PublicationBasis,
+    single_tip: Option<SingleTip>,
     closure: Arc<PermittedObjectClosure>,
     repository: AdmissionUploadPackRepository,
     pub(super) tags: tags::TagProjection,
@@ -657,6 +705,72 @@ pub struct VisibleUploadPack {
 }
 
 impl VisibleUploadPack {
+    /// Use only a difference already proved by this immutable projection.
+    /// Any uncertainty takes the ordinary bounded walks, including their
+    /// exact refusal order when an envelope is too small.
+    fn select_tip_change(
+        &self,
+        request: &PackRequest,
+        limits: &PackLimits,
+        source: &impl PermittedClosureTraversalSource,
+    ) -> Result<Option<(Vec<GitOid>, BTreeSet<GitOid>)>, NodePackMaterializationRefusal> {
+        let Some(SingleTip {
+            tip,
+            change: Some(change),
+        }) = &self.single_tip
+        else {
+            return Ok(None);
+        };
+        let members = self.closure.objects();
+        let bounds = super::ClosureTraversalLimits::from(limits);
+        if request.wants.as_slice() != [*tip]
+            || request.filter.is_some()
+            || request.haves.is_empty()
+            || request.haves.len() > INDEX_CHECKPOINT_STRIDE
+            || members.len() > bounds.unique_nodes.min(bounds.frontier)
+            || change.edge_bound > self.max_edges
+        {
+            return Ok(None);
+        }
+        // A have in the delta can exclude more than the old graph. Other
+        // haves are either already in that graph or outside disclosure.
+        let mut held_base = false;
+        for have in &request.haves {
+            source.selection_checkpoint()?;
+            if change.added.binary_search(have).is_ok() {
+                return Ok(None);
+            }
+            held_base |= *have == change.base;
+        }
+        if !held_base {
+            return Ok(None);
+        }
+        // Preserve the complete held set for thin-pack and custody checks.
+        // Both inputs are immutable and in native ID order.
+        let mut held = BTreeSet::new();
+        let mut added = change.added.iter().copied().peekable();
+        for &id in members {
+            source.selection_checkpoint()?;
+            if added.next_if_eq(&id).is_none() {
+                held.insert(id);
+            }
+        }
+        if added.next().is_some() || !held.contains(&change.base) {
+            return Ok(None);
+        }
+        source.selection_checkpoint()?;
+        let mut selected = Vec::new();
+        selected
+            .try_reserve_exact(change.added.len())
+            .map_err(|_| {
+                PackWriteError::from(PackError::AllocationFailed {
+                    requested: change.added.len(),
+                })
+            })?;
+        selected.extend_from_slice(&change.added);
+        Ok(Some((selected, held)))
+    }
+
     /// Selects once over the verified graph, then counts the final pack's exact
     /// object bytes. Sparse filters may read their bounded authorized pattern
     /// blobs; no selected pack body is read by this preparation.
@@ -676,14 +790,17 @@ impl VisibleUploadPack {
                 objects: &self.objects,
                 live: RefCell::new(&mut *live),
             };
-            selected_pack_ids_and_held_with_edge_limit(
-                &source,
-                &self.closure,
-                Some(&request.wants),
-                &request.haves,
-                limits,
-                self.max_edges,
-            )?
+            match self.select_tip_change(request, limits, &source)? {
+                Some(selection) => selection,
+                None => selected_pack_ids_and_held_with_edge_limit(
+                    &source,
+                    &self.closure,
+                    Some(&request.wants),
+                    &request.haves,
+                    limits,
+                    self.max_edges,
+                )?,
+            }
         };
         self.select_partial(&mut ids, request, limits, load_pattern, live)?;
         if request.options.include_tag() {
@@ -964,6 +1081,7 @@ impl OneNode {
         repository.object_info_enabled = self.service_config.upload_pack_object_info_enabled();
         Ok(VisibleUploadPack {
             basis: materialized.basis().clone(),
+            single_tip: projection.single_tip.clone(),
             closure,
             repository,
             tags,
@@ -1967,6 +2085,10 @@ impl ProjectionDelta {
         cache: &VisibleProjectionCache,
     ) -> Result<VisibleProjection, NodePackMaterializationRefusal> {
         source.checkpoint()?;
+        let single_tip = seed
+            .single_tip
+            .as_ref()
+            .and_then(|base| base.advance(key.roots, &self));
         if !self.objects.is_empty() {
             cache.retire_idle_seed(&seed, key.binding.generation());
         }
@@ -1974,6 +2096,7 @@ impl ProjectionDelta {
         // older reader keeps its own snapshot, even on a stopped merge.
         let mut next = Arc::try_unwrap(seed).unwrap_or_else(|prev| VisibleProjection {
             key: None,
+            single_tip: None,
             closure: Arc::clone(&prev.closure),
             tag_targets: Arc::clone(&prev.tag_targets),
             objects: Arc::clone(&prev.objects),
@@ -1983,6 +2106,7 @@ impl ProjectionDelta {
             checkpoint: std::sync::OnceLock::new(),
         });
         next.key = Some(StoredKey::from_projection_key(key));
+        next.single_tip = single_tip;
         next.totals = self.totals;
         next.checkpoint = std::sync::OnceLock::new();
         if !self.objects.is_empty() {

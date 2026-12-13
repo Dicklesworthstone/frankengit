@@ -1122,6 +1122,9 @@ fn decode_and_verify_projection(
     let closure = PermittedObjectClosure::new(oids.into_iter().collect());
     let projection = Arc::new(VisibleProjection {
         key: Some(stored_key),
+        // Membership and admission alone do not prove a single tip's
+        // exact reachable set. Only a completed walk can start that proof.
+        single_tip: None,
         checkpoint: std::sync::OnceLock::new(),
         closure: Arc::new(closure),
         tag_targets: Arc::new(tag_targets),

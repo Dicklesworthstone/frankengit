@@ -377,6 +377,206 @@ fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
 }
 
 #[test]
+fn exact_tip_fetch_reuses_only_a_walked_base_and_matches_both_closures() {
+    use fgit_wire::{ObjectFilter, PackOptions};
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            public,
+            private,
+            ancestor,
+            ..
+        } = super::super::fixture_with_configuration(format, b"old".to_vec(), |config| {
+            config.with_persistent_upload_visibility(true)
+        });
+        delete_private(&node, private);
+        let id = |kind, body: &[u8]| git_object_id(format, crypto_object_kind(kind), body);
+        let blob = b"shared".to_vec();
+        let shared = id(ObjectType::Blob, &blob);
+        let mut tree = Vec::new();
+        for n in 0..2048 {
+            tree.extend_from_slice(format!("100644 name{n:04}\0").as_bytes());
+            tree.extend_from_slice(shared.as_bytes());
+        }
+        let body = commit_bytes(id(ObjectType::Tree, &tree), &[public]);
+        let base = id(ObjectType::Commit, &body);
+        let branch = b"refs/heads/public";
+        push_ref_with_objects(
+            &node,
+            public,
+            base,
+            branch,
+            &[
+                (ObjectType::Blob, blob),
+                (ObjectType::Tree, tree),
+                (ObjectType::Commit, body),
+            ],
+            b"wide-base",
+        );
+        let old = prepare(&node).unwrap();
+        assert!(SingleTip::walked(&[base, base]).is_some());
+        assert!(SingleTip::walked(&[base, public]).is_none());
+        assert!(SingleTip::walked(&vec![base; INDEX_CHECKPOINT_STRIDE + 1]).is_none());
+        let tree = tree_bytes(&[(b"100644", b"again", shared)]);
+        let tree_id = id(ObjectType::Tree, &tree);
+        let body = commit_bytes(tree_id, &[base]);
+        let tip = id(ObjectType::Commit, &body);
+        push_ref_with_objects(
+            &node,
+            base,
+            tip,
+            branch,
+            &[(ObjectType::Tree, tree), (ObjectType::Commit, body)],
+            b"advance",
+        );
+        let mut scope = prepare(&node).unwrap();
+        let proof = scope.single_tip.as_ref().unwrap().change.as_ref().unwrap();
+        assert_eq!(proof.base, base);
+        assert_eq!(proof.added.len(), 2);
+        let reference = OneNode::open_existing(independent_config(&scratch.0, format)).unwrap();
+        let fresh = prepare(&reference).unwrap();
+        let request = PackRequest {
+            version: UploadPackVersion::V2,
+            wants: vec![tip],
+            // Duplicate, deleted and earlier haves add no held IDs.
+            haves: vec![ancestor, base, private, base],
+            shallows: vec![],
+            deepen: None,
+            deepen_since: None,
+            deepen_not: vec![],
+            filter: None,
+            options: PackOptions::NONE,
+        };
+        let select = |view: &VisibleUploadPack,
+                      req: &PackRequest,
+                      limits: &PackLimits,
+                      mut live: &mut dyn FnMut() -> bool| {
+            view.prepare_selection(
+                req,
+                limits,
+                usize::MAX,
+                &mut |_, _| panic!("no pattern"),
+                &mut live,
+            )
+        };
+        let limits = &node.selected_pack_limits;
+        let mut full_polls = 0;
+        let expected = select(&fresh, &request, limits, &mut || {
+            full_polls += 1;
+            true
+        })
+        .unwrap();
+        let mut polls = 0;
+        let actual = select(&scope, &request, limits, &mut || {
+            polls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.1, *old.closure.objects());
+        assert_eq!(
+            actual.0.iter().map(|k| k.id).collect::<BTreeSet<_>>(),
+            BTreeSet::from([tip, tree_id])
+        );
+        assert!(!actual.1.contains(&private));
+        assert!(full_polls >= 4096 && polls < 256, "{full_polls} vs {polls}");
+        for stop in 1..=polls {
+            let mut seen = 0;
+            let err = select(&scope, &request, limits, &mut || {
+                seen += 1;
+                seen < stop
+            })
+            .unwrap_err();
+            assert!(err.ended_at_deadline());
+            assert_eq!(seen, stop);
+        }
+        assert_eq!(
+            select(&scope, &request, limits, &mut || true).unwrap(),
+            expected
+        );
+        for haves in [vec![], vec![ancestor], vec![base, tree_id], vec![base, tip]] {
+            let other = PackRequest {
+                haves,
+                ..request.clone()
+            };
+            assert_eq!(
+                select(&scope, &other, limits, &mut || true).unwrap(),
+                select(&fresh, &other, limits, &mut || true).unwrap()
+            );
+        }
+        for other in [
+            PackRequest {
+                wants: vec![base],
+                ..request.clone()
+            },
+            PackRequest {
+                wants: vec![tip, shared],
+                ..request.clone()
+            },
+            PackRequest {
+                filter: Some(ObjectFilter::BlobNone),
+                ..request.clone()
+            },
+        ] {
+            assert_eq!(
+                select(&scope, &other, limits, &mut || true).unwrap(),
+                select(&fresh, &other, limits, &mut || true).unwrap()
+            );
+        }
+        let forbidden = PackRequest {
+            wants: vec![private],
+            ..request.clone()
+        };
+        assert!(matches!(select(&scope, &forbidden, limits, &mut || true),
+            Err(NodePackMaterializationRefusal::RequestedWantOutsideClosure(oid)) if oid == private));
+        let tight = PackLimits {
+            max_entries: 2,
+            ..limits.clone()
+        };
+        assert!(matches!(
+            select(&scope, &request, &tight, &mut || true),
+            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
+                error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 3, limit: 2 }))
+        ));
+        scope.max_edges = 2047;
+        assert!(matches!(
+            select(&scope, &request, limits, &mut || true),
+            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(
+                error.as_ref(), PackWriteError::Pack(PackError::EntryCountLimit { actual: 2048, limit: 2047 }))
+        ));
+        reference.shutdown().unwrap();
+        node.shutdown().unwrap();
+
+        let reopened = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let restored = prepare(&reopened).unwrap();
+        assert!(restored.single_tip.is_none());
+        assert_eq!(
+            reopened
+                .upload_visibility_persistence_stats()
+                .persisted_hits,
+            1
+        );
+        let mut restored_polls = 0;
+        assert_eq!(
+            select(
+                &restored,
+                &request,
+                &reopened.selected_pack_limits,
+                &mut || {
+                    restored_polls += 1;
+                    true
+                }
+            )
+            .unwrap(),
+            expected
+        );
+        assert_eq!(restored_polls, full_polls);
+        reopened.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn roots_keep_their_observed_kind_before_and_after_a_later_edge() {
     use fgit_types::{
         CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, RepositoryAuthorityHeadId,
@@ -583,6 +783,7 @@ fn check_decoded_seed_merge(root: &Path, node: &OneNode, source: &MemorySource) 
         let facts = Arc::as_ptr(&seed.facts);
         let old_len = seed.objects.len();
         let next = advance(seed, usize::MAX).unwrap();
+        assert!(next.single_tip.is_none());
         assert_eq!(objects == Arc::as_ptr(&next.objects), !shared);
         assert_eq!(facts == Arc::as_ptr(&next.facts), !shared);
         assert_eq!(next.objects.len(), old_len + source.objects.len());

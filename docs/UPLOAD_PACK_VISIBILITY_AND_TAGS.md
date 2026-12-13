@@ -91,6 +91,27 @@ adapter replacement, and independent deadlines. A component test builds a
 membership allocation; it is an ownership check, not a transport throughput or
 process-RSS measurement.
 
+### Selecting a small advance from one advertised tip
+
+An ordinary fetch can reuse the difference between two consecutive
+in-memory projections when both graphs had one distinct advertised tip.
+Aliases such as HEAD may name that same tip. A complete walk establishes
+the earlier tip's reachable set. A successful incremental walk checks
+current admission, proves the old tip remains reachable and verifies every
+addition. The node keeps just the previous tip and sorted added IDs with
+the new tip. A decoded checkpoint cannot establish this shortcut.
+
+The client must want only the new tip and report the previous one as a
+have. A have among the additions, a different selection, a shallow or
+filtered request, or a tighter budget that the proof cannot cover uses
+the ordinary walks. The shortcut considers at most 4,096 advertised roots,
+4,096 new IDs and 4,096 haves. It keeps no chain of earlier projections.
+The node still checks cancellation for each have and each member while
+reconstructing the complete held set for thin packs. This work scales with
+the number of visible objects. It avoids visiting the original tree edges
+twice. Pack ordering, tag inclusion, selected byte limits, body checks and
+the exact authority basis remain in force.
+
 Deleting a merged branch can leave every object visible. For example, if
 `main` descends from `topic`, deleting `topic` removes the name from the next
 advertisement while its tip remains reachable. The incremental walk first
