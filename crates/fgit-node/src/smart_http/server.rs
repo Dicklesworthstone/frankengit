@@ -2310,6 +2310,14 @@ fn serve_connection_with_routes_and_metrics(
                 access::RouteAccessOutcome::RefusedWritten => return Ok(()),
             }
         } else {
+            access::enforce_private_special_route_access(
+                profile,
+                is_account_route,
+                is_plane_route,
+                &pre_envelope,
+                local,
+                &admission_deadline,
+            )?;
             None
         };
         let profile = access_profile.as_ref().unwrap_or(profile);

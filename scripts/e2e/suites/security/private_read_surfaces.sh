@@ -443,6 +443,12 @@ async function main() {
     const privRegexQuery = `object_format=sha1&ref=refs/heads/main&pattern_hex=${canaryHex}`;
     const pubRegexQuery = `object_format=sha1&ref=refs/heads/main&pattern_hex=${pubMarkerHex}`;
     const privIssueSearch = `query=${CANARY}&state=all&after=0&limit=10&max_scan=50`;
+    const lfsOid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const lfsDlBatch = JSON.stringify({
+      operation: "download",
+      transfers: ["basic"],
+      objects: [{ oid: lfsOid, size: 16 }],
+    });
     const surfaces = [
       { name: "git_upload_discovery", method: "GET", suffix: "/info/refs?service=git-upload-pack" },
       { name: "git_upload_rpc", method: "POST", suffix: "/git-upload-pack", body: "" },
@@ -451,6 +457,18 @@ async function main() {
       { name: "g8fo_attempt_receive_rpc", method: "POST", suffix: `/.fgit-receive/${RECEIVE_NONCE}/git-receive-pack`, body: "" },
       { name: "ui_shell", method: "GET", suffix: "/ui/" },
       { name: "ui_script", method: "GET", suffix: "/ui/browser.mjs" },
+      { name: "ui_account", method: "GET", suffix: "/ui/account" },
+      { name: "ui_usage", method: "GET", suffix: "/ui/usage" },
+      { name: "account_show", method: "GET", suffix: "/api/v1/account" },
+      { name: "account_tokens", method: "GET", suffix: "/api/v1/account/tokens" },
+      { name: "account_query", method: "GET", suffix: "/api/v1/account?x=1" },
+      { name: "account_put", method: "PUT", suffix: "/api/v1/account" },
+      { name: "account_nope", method: "GET", suffix: "/api/v1/account/nope" },
+      { name: "account_usage", method: "GET", suffix: "/api/v1/account/usage" },
+      { name: "plane_intent_post", method: "POST", suffix: "/api/v1/plane/intent", body: "" },
+      { name: "plane_intent_get", method: "GET", suffix: "/api/v1/plane/intent" },
+      { name: "lfs_batch_download", method: "POST", suffix: "/info/lfs/objects/batch", contentType: "application/vnd.git-lfs+json", body: lfsDlBatch },
+      { name: "lfs_object_put", method: "PUT", suffix: `/info/lfs/objects/${lfsOid}`, body: "" },
       { name: "source_tree", method: "POST", suffix: "/api/v1/source/tree", contentType: "application/x-www-form-urlencoded", body: treeQuery },
       { name: "source_search_regex", method: "POST", suffix: "/api/v1/source/search-regex", contentType: "application/x-www-form-urlencoded", body: privRegexQuery },
       { name: "issues_list", method: "GET", suffix: "/api/v1/issues" },
@@ -813,7 +831,7 @@ fge_assert_cmd PRS-013 "measured summary confirms exact private==absent matches,
   node -e '
 const fs = require("node:fs");
 const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-if (!(s.exact_private_absent_matches >= 51)) process.exit(1);
+if (!(s.exact_private_absent_matches >= 87)) process.exit(1);
 if (!(s.public_list_before_count === 1 && s.public_list_after_count === 0)) process.exit(1);
 if (!(s.visibility_before === "public" && s.visibility_after === "private")) process.exit(1);
 if (!(s.bob_git_revoked_exit !== 0 && s.carol_git_active_exit === 0 && s.pub_now_priv_git_exit !== 0)) process.exit(1);

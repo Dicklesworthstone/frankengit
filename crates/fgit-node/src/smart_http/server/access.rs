@@ -24,12 +24,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 
 use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::{AdmissionError, AdmissionLimits};
 use fgit_authority::IdempotencyKey;
 use fgit_forge::aggregate::{AccountNumber, AggregateVersion};
-use fgit_forge::event::account::{AccountLifecycleState, AccountSnapshot};
+use fgit_forge::event::account::{
+    ACCOUNT_SESSION_TOKEN_PREFIX, AccountLifecycleState, AccountSnapshot,
+};
 use fgit_forge::event::repository_access::{
     AccessDecision, AccessRequirement, CollaboratorPermission, RepositoryAccessSnapshot,
     RepositoryVisibility, effective_visibility, evaluate_repository_access,
@@ -43,7 +46,9 @@ use fgit_wire::smart_http::{
 use super::super::drive_request_while;
 use super::credentials::{CredentialFailure, CredentialSource, Grant};
 use super::{Profile, Status, discussions, issues, pulls, queues, retry_key, source};
-use crate::account_records::RepositoryAccessRefusal;
+use crate::account_records::{
+    AccountOperationRefusal, RepositoryAccessRefusal, valid_account_session_token,
+};
 use crate::plane_channel::json_quote;
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession};
 
@@ -243,6 +248,15 @@ fn classify_route_policy(envelope: &Envelope<'_>, repository_route: &[u8]) -> Ro
         return RoutePolicy {
             requirement: AccessRequirement::Write,
             allow_anonymous_on_public: false,
+        };
+    }
+    if suffix == "/info/lfs/objects/batch" && envelope.method == "POST" {
+        // Git LFS download protocol uses POST /info/lfs/objects/batch with
+        // operation="download". `lfs.rs` enforces `lfs-write` on upload batches
+        // and PUT/verify/tus while attenuated read-only grants permit downloads.
+        return RoutePolicy {
+            requirement: AccessRequirement::Read,
+            allow_anonymous_on_public: true,
         };
     }
     if suffix.starts_with("/info/lfs/") {
@@ -501,25 +515,43 @@ pub(super) fn enforce_route_access(
         return Ok(RouteAccessOutcome::RefusedWritten);
     }
 
+    let owner_read_only = owner_account
+        .as_ref()
+        .is_some_and(|acc| !acc.lifecycle.permits_writes());
+    let attenuate_profile_to_read_only = |mut p: Profile, fg: Option<Grant>| -> Profile {
+        match &mut p.credentials {
+            CredentialSource::CanonicalToken { grant, .. }
+            | CredentialSource::AttenuatedGrant { grant } => grant.attenuate_to_read_only(),
+            _ => {
+                if let Some(mut g) = fg {
+                    g.attenuate_to_read_only();
+                    p.credentials = CredentialSource::AttenuatedGrant { grant: g };
+                }
+            }
+        }
+        p
+    };
+
     match decision {
         AccessDecision::Uncontrolled => Ok(RouteAccessOutcome::Continue(
             owner_principal.map(|_| attach_owner(profile.clone())),
         )),
         AccessDecision::AllowOwner
-        | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => Ok(
-            RouteAccessOutcome::Continue(owner_principal.map(|_| attach_owner(profile.clone()))),
-        ),
-        AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => {
-            if let Some(mut grant) = file_grant {
-                grant.attenuate_to_read_only();
-                let mut adjusted = profile.clone();
-                adjusted.credentials = CredentialSource::AttenuatedGrant { grant };
-                Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
+        | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {
+            if owner_read_only {
+                Ok(RouteAccessOutcome::Continue(Some(attach_owner(
+                    attenuate_profile_to_read_only(profile.clone(), file_grant),
+                ))))
             } else {
                 Ok(RouteAccessOutcome::Continue(
                     owner_principal.map(|_| attach_owner(profile.clone())),
                 ))
             }
+        }
+        AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => {
+            Ok(RouteAccessOutcome::Continue(Some(attach_owner(
+                attenuate_profile_to_read_only(profile.clone(), file_grant),
+            ))))
         }
         AccessDecision::AllowPublicRead => {
             if actor.is_none() {
@@ -531,15 +563,10 @@ pub(super) fn enforce_route_access(
                     grant: Grant::public_anonymous_read(),
                 };
                 Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
-            } else if let Some(mut grant) = file_grant {
-                grant.attenuate_to_read_only();
-                let mut adjusted = profile.clone();
-                adjusted.credentials = CredentialSource::AttenuatedGrant { grant };
-                Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
             } else {
-                Ok(RouteAccessOutcome::Continue(
-                    owner_principal.map(|_| attach_owner(profile.clone())),
-                ))
+                Ok(RouteAccessOutcome::Continue(Some(attach_owner(
+                    attenuate_profile_to_read_only(profile.clone(), file_grant),
+                ))))
             }
         }
         AccessDecision::DenyPrivate
@@ -613,6 +640,108 @@ fn write_lifecycle_refusal_if_blocked(
     .and_then(|()| writer.flush())
     .map_err(|_| Status::Unavailable)?;
     Ok(true)
+}
+
+/// Fail-closed privacy guard for repository-mounted special routes
+/// (`accounts::is_route` and `plane_channel::is_route`, `frankengit-epic-zy8q.28`).
+///
+/// On a canonically `Private` repository, any request to `<route>/api/v1/account*`,
+/// `<route>/ui/account[/]`, or `<route>/api/v1/plane/intent` that cannot prove
+/// authorized private-repository access MUST return `Err(Status::Unauthorized)`
+/// before query/method/path parsing or handler-specific 400/401-JSON/404/405
+/// responses, yielding byte-for-byte identical output to an absent repository route.
+pub(super) fn enforce_private_special_route_access(
+    profile: &Profile,
+    is_account_route: bool,
+    is_plane_route: bool,
+    envelope: &Envelope<'_>,
+    local: Option<SocketAddr>,
+    transport_deadline: &GitDaemonSessionDeadline,
+) -> Result<(), Status> {
+    let (ownership, access, _) = read_live_access_and_owner_context(profile, transport_deadline)?;
+    if effective_visibility(ownership.as_ref(), access.as_ref())
+        != Some(RepositoryVisibility::Private)
+    {
+        return Ok(());
+    }
+
+    if is_plane_route {
+        if profile.config.plane_channel().is_none()
+            || !local.is_some_and(|addr| addr.ip().is_loopback())
+            || envelope.method != "POST"
+            || envelope.target.contains('?')
+            || matches!(
+                envelope.body,
+                BodyFraming::Empty | BodyFraming::ContentLength(0)
+            )
+        {
+            return Err(Status::Unauthorized);
+        }
+        return Ok(());
+    }
+
+    if is_account_route {
+        let Some(raw_session) = envelope
+            .authorization()
+            .and_then(|header| header.split_once(' '))
+            .filter(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer")
+                    && token.trim().starts_with(ACCOUNT_SESSION_TOKEN_PREFIX)
+            })
+            .map(|(_, token)| token.trim().as_bytes())
+        else {
+            return Err(Status::Unauthorized);
+        };
+        if !valid_account_session_token(raw_session) {
+            return Err(Status::Unauthorized);
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Status::Unavailable)?
+            .as_secs();
+        let deadline =
+            GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+        let lanes = profile.identity_lanes();
+        let node = lanes
+            .lease_with_cancel(&|| !deadline.expired() && !transport_deadline.expired())
+            .map_err(|error| match error {
+                crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+                _ => Status::Unavailable,
+            })?;
+        let context = node.session_request_context(&deadline);
+        let auth_result = drive_request_while(
+            &node,
+            &context,
+            node.authenticate_account_session_in(
+                &context,
+                raw_session,
+                now_secs,
+                Some(profile.config.repository_id),
+            ),
+            &mut || !deadline.expired() && !transport_deadline.expired(),
+        );
+        drop(context);
+        let cleanup = match &auth_result {
+            Err(AccountOperationRefusal::Transport(_)) => node.shutdown(),
+            _ => lanes.restore(node),
+        };
+        if let Err(err) = cleanup {
+            super::log_cleanup(&err);
+            return Err(Status::Unavailable);
+        }
+        let session = auth_result.map_err(|_| Status::Unauthorized)?;
+        match evaluate_repository_access(
+            ownership.as_ref(),
+            access.as_ref(),
+            Some(session.principal),
+            AccessRequirement::Read,
+        ) {
+            AccessDecision::AllowOwner | AccessDecision::AllowCollaborator(_) => return Ok(()),
+            _ => return Err(Status::Unauthorized),
+        }
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1420,6 +1549,21 @@ mod tests {
             ),
             (
                 "POST /r.git/api/v1/issues HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                AccessRequirement::Write,
+                false,
+            ),
+            (
+                "POST /r.git/info/lfs/objects/batch HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                AccessRequirement::Read,
+                true,
+            ),
+            (
+                "PUT /r.git/info/lfs/objects/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                AccessRequirement::Write,
+                false,
+            ),
+            (
+                "POST /r.git/info/lfs/verify HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
                 AccessRequirement::Write,
                 false,
             ),

@@ -42,7 +42,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
-use fgit_crypto::{DsseEd25519SigningKey, GitObjectKind, git_object_id};
+use fgit_crypto::{DsseEd25519SigningKey, GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
 use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, SOURCE_READ};
 use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
@@ -53,6 +53,7 @@ use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices}
 use fgit_node::{
     CreateAccountAgentCredentialRequest, CreateAccountTokenRequest, HttpMetricsConfig,
     IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, OneNode,
+    generate_account_session_token,
 };
 use fgit_ssh::AuthRefusal;
 use fgit_ssh::command::SshGitService;
@@ -140,12 +141,25 @@ fn init_serving_node(
     repo: RepositoryId,
     format: GitHashAlgorithm,
     metrics: Option<HttpMetricsConfig>,
+    lfs_root: Option<PathBuf>,
 ) -> OneNode {
     let mut config = NodeConfig::new(root.to_path_buf(), TENANT, repo)
         .with_object_format(format)
         .with_http_protection_admin();
     if let Some(m) = metrics {
         config = config.with_http_metrics(m);
+    }
+    if let Some(lfs) = lfs_root {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&lfs).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(&lfs).unwrap();
+        }
+        config = config.with_http_lfs_root(lfs);
     }
     let (mut node, _) = OneNode::init(config).unwrap();
     node.bring_into_service_at_current_head().unwrap();
@@ -322,7 +336,7 @@ fn create_account_with_pat_and_ssh(
     principal: PrincipalId,
     handle: &str,
     ssh_seed: u8,
-) -> (String, [u8; 32]) {
+) -> (String, [u8; 32], String) {
     let req = id_node.request_context();
     let acc_num = AccountNumber::try_new(num).unwrap();
     let (_, out) = id_node
@@ -371,6 +385,35 @@ fn create_account_with_pat_and_ssh(
         .unwrap();
     assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
 
+    let session_token = generate_account_session_token();
+    let now = now_secs();
+    let snap = id_node
+        .runtime()
+        .block_on(id_node.read_account_in(&req, acc_num))
+        .unwrap()
+        .unwrap();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, &format!("session-{num}")),
+            &AccountCommand {
+                number: acc_num,
+                expected_version: ExpectedVersion::Exactly(snap.version),
+                action: AccountAction::StartSession {
+                    session_id: 1,
+                    token_sha256: sha256_digest(session_token.as_bytes()),
+                    strength_tag: 3,
+                    issued_at: now.saturating_sub(60),
+                    expires_at: now.saturating_add(86_400),
+                    label: format!("{handle}-session"),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
     let issued = id_node
         .runtime()
         .block_on(id_node.create_account_token_in(
@@ -382,6 +425,8 @@ fn create_account_with_pat_and_ssh(
                 scopes: vec![
                     "read".into(),
                     "receive".into(),
+                    "lfs-read".into(),
+                    "lfs-write".into(),
                     "source-read".into(),
                     "issues-read".into(),
                     "issues-write".into(),
@@ -403,7 +448,7 @@ fn create_account_with_pat_and_ssh(
         issued.outcome.outcome,
         DecisionOutcome::Committed { .. }
     ));
-    (issued.raw_token, pubkey)
+    (issued.raw_token, pubkey, session_token)
 }
 
 fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
@@ -419,9 +464,21 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         ..HttpMetricsConfig::default()
     };
 
-    let id_node = init_serving_node(&id_root, IDENTITY_REPO, format, None);
-    let private_node = init_serving_node(&private_root, PRIVATE_REPO, format, Some(metrics_cfg));
-    let public_node = init_serving_node(&public_root, PUBLIC_REPO, format, None);
+    let id_node = init_serving_node(&id_root, IDENTITY_REPO, format, None, None);
+    let private_node = init_serving_node(
+        &private_root,
+        PRIVATE_REPO,
+        format,
+        Some(metrics_cfg),
+        Some(dir.path().join("private-lfs")),
+    );
+    let public_node = init_serving_node(
+        &public_root,
+        PUBLIC_REPO,
+        format,
+        None,
+        Some(dir.path().join("public-lfs")),
+    );
 
     // Seed real Git blobs/commits into both repositories.
     seed_repo_commit(
@@ -442,10 +499,14 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
     );
 
     // Create 4 accounts on the shared identity authority.
-    let (pat_alice, ssh_alice) = create_account_with_pat_and_ssh(&id_node, 1, ALICE, "alice", 0xA1);
-    let (pat_bob, ssh_bob) = create_account_with_pat_and_ssh(&id_node, 2, BOB, "bob", 0xB2);
-    let (pat_carol, ssh_carol) = create_account_with_pat_and_ssh(&id_node, 3, CAROL, "carol", 0xC3);
-    let (pat_dave, ssh_dave) = create_account_with_pat_and_ssh(&id_node, 4, DAVE, "dave", 0xD4);
+    let (pat_alice, ssh_alice, ses_alice) =
+        create_account_with_pat_and_ssh(&id_node, 1, ALICE, "alice", 0xA1);
+    let (pat_bob, ssh_bob, ses_bob) =
+        create_account_with_pat_and_ssh(&id_node, 2, BOB, "bob", 0xB2);
+    let (pat_carol, ssh_carol, _ses_carol) =
+        create_account_with_pat_and_ssh(&id_node, 3, CAROL, "carol", 0xC3);
+    let (pat_dave, ssh_dave, ses_dave) =
+        create_account_with_pat_and_ssh(&id_node, 4, DAVE, "dave", 0xD4);
 
     let req = id_node.request_context();
     for (repo, route, key) in [
@@ -683,6 +744,14 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
     );
     let issue_query = format!("query={PRIVATE_CANARY}&state=all&after=0&limit=10&max_scan=50");
     let pub_issue_query = format!("query={PUBLIC_MARKER}&state=all&after=0&limit=10&max_scan=50");
+    let lfs_oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let lfs_download_batch = format!(
+        "{{\"operation\":\"download\",\"transfers\":[\"basic\"],\"objects\":[{{\"oid\":\"{lfs_oid}\",\"size\":16}}]}}"
+    );
+    let lfs_upload_batch = format!(
+        "{{\"operation\":\"upload\",\"transfers\":[\"basic\"],\"objects\":[{{\"oid\":\"{lfs_oid}\",\"size\":16}}]}}"
+    );
+    let lfs_put_path = format!("/info/lfs/objects/{lfs_oid}");
     let surfaces: Vec<(&str, &str, Option<&str>, Option<&str>)> = vec![
         ("GET", "/info/refs?service=git-upload-pack", None, None),
         ("POST", "/git-upload-pack", None, Some("")),
@@ -691,6 +760,23 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         ("POST", &receive_alias_rpc, None, Some("")),
         ("GET", "/ui/", None, None),
         ("GET", "/ui/browser.mjs", None, None),
+        ("GET", "/ui/account", None, None),
+        ("GET", "/ui/usage", None, None),
+        ("GET", "/api/v1/account", None, None),
+        ("GET", "/api/v1/account/tokens", None, None),
+        ("GET", "/api/v1/account?x=1", None, None),
+        ("PUT", "/api/v1/account", None, None),
+        ("GET", "/api/v1/account/nope", None, None),
+        ("GET", "/api/v1/account/usage", None, None),
+        ("POST", "/api/v1/plane/intent", None, Some("")),
+        ("GET", "/api/v1/plane/intent", None, None),
+        (
+            "POST",
+            "/info/lfs/objects/batch",
+            Some("application/vnd.git-lfs+json"),
+            Some(&lfs_download_batch),
+        ),
+        ("PUT", &lfs_put_path, None, Some("")),
         (
             "POST",
             "/api/v1/source/tree",
@@ -725,7 +811,8 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
 
     for (actor_name, token) in [
         ("anonymous", None),
-        ("stranger_dave", Some(pat_dave.as_str())),
+        ("stranger_dave_pat", Some(pat_dave.as_str())),
+        ("stranger_dave_session", Some(ses_dave.as_str())),
     ] {
         for &(method, suffix, ct, body) in &surfaces {
             let priv_resp = http_raw(
@@ -876,6 +963,121 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         pub_events.body
     );
 
+    // Public repo Git LFS download batch is permitted anonymously AND for stranger
+    // Dave, while LFS upload batch is refused (403 lfs_scope_not_granted) for BOTH!
+    let pub_lfs_anon_dl = http_raw(
+        addr,
+        "POST",
+        &format!("{PUBLIC_ROUTE}/info/lfs/objects/batch"),
+        None,
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_download_batch),
+    );
+    assert_eq!(
+        pub_lfs_anon_dl.status, 200,
+        "anonymous public LFS download batch must succeed: {}",
+        pub_lfs_anon_dl.body
+    );
+    let pub_lfs_anon_ul = http_raw(
+        addr,
+        "POST",
+        &format!("{PUBLIC_ROUTE}/info/lfs/objects/batch"),
+        None,
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_upload_batch),
+    );
+    assert_eq!(
+        pub_lfs_anon_ul.status, 403,
+        "anonymous public LFS upload batch must be refused 403: {}",
+        pub_lfs_anon_ul.body
+    );
+    let pub_lfs_dave_dl = http_raw(
+        addr,
+        "POST",
+        &format!("{PUBLIC_ROUTE}/info/lfs/objects/batch"),
+        Some(&pat_dave),
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_download_batch),
+    );
+    assert_eq!(
+        pub_lfs_dave_dl.status, 200,
+        "stranger public LFS download batch must succeed: {}",
+        pub_lfs_dave_dl.body
+    );
+    let pub_lfs_dave_ul = http_raw(
+        addr,
+        "POST",
+        &format!("{PUBLIC_ROUTE}/info/lfs/objects/batch"),
+        Some(&pat_dave),
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_upload_batch),
+    );
+    assert_eq!(
+        pub_lfs_dave_ul.status, 403,
+        "stranger public LFS upload batch must be refused 403 even with lfs-write PAT: {}",
+        pub_lfs_dave_ul.body
+    );
+
+    // Paired permitted twin for repository-mounted account routes on Private repo:
+    // Owner Alice with a live fg_ses_ session succeeds (200) on BOTH JSON and UI,
+    // whereas stranger Dave and non-owner Bob with live fg_ses_ sessions get 401
+    // byte-identical to absent (zero 403 RepositoryNotOwnedByAccount oracle!).
+    let alice_acct_on_priv = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/account"),
+        Some(&ses_alice),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(
+        alice_acct_on_priv.status, 200,
+        "owner Alice session on private /api/v1/account: {}",
+        alice_acct_on_priv.body
+    );
+    let alice_ui_acct_on_priv = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/ui/account"),
+        Some(&ses_alice),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(
+        alice_ui_acct_on_priv.status, 200,
+        "owner Alice session on private /ui/account: {}",
+        alice_ui_acct_on_priv.body
+    );
+    let bob_acct_on_priv = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/account"),
+        Some(&ses_bob),
+        None,
+        "",
+        None,
+    );
+    let bob_acct_on_absent = http_raw(
+        addr,
+        "GET",
+        &format!("{ABSENT_ROUTE}/api/v1/account"),
+        Some(&ses_bob),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(bob_acct_on_priv.status, 401);
+    assert_eq!(
+        bob_acct_on_priv.raw, bob_acct_on_absent.raw,
+        "non-owner session on private /api/v1/account must match absent byte-for-byte"
+    );
+
     // Public repo writes remain closed: anonymous -> 401, stranger Dave -> 403.
     let pub_anon_write = http_raw(
         addr,
@@ -971,6 +1173,78 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         )
         .status,
         200
+    );
+    // Read collaborator Bob CAN run Git LFS download batch (200) on private repo,
+    // CANNOT run LFS upload batch (403) or PUT object (403), while Owner Alice
+    // and Write collaborator Carol CAN run LFS upload batch (200)!
+    let bob_lfs_dl = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/info/lfs/objects/batch"),
+        Some(&pat_bob),
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_download_batch),
+    );
+    assert_eq!(
+        bob_lfs_dl.status, 200,
+        "Read collaborator Bob LFS download batch on private repo must succeed: {}",
+        bob_lfs_dl.body
+    );
+    let bob_lfs_ul = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/info/lfs/objects/batch"),
+        Some(&pat_bob),
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_upload_batch),
+    );
+    assert_eq!(
+        bob_lfs_ul.status, 403,
+        "Read collaborator Bob LFS upload batch on private repo must be refused 403: {}",
+        bob_lfs_ul.body
+    );
+    let bob_lfs_put = http_raw(
+        addr,
+        "PUT",
+        &format!("{PRIVATE_ROUTE}{lfs_put_path}"),
+        Some(&pat_bob),
+        None,
+        "",
+        Some("0123456789abcdef"),
+    );
+    assert_eq!(
+        bob_lfs_put.status, 403,
+        "Read collaborator Bob LFS PUT on private repo must be refused 403"
+    );
+    let alice_lfs_ul = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/info/lfs/objects/batch"),
+        Some(&pat_alice),
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_upload_batch),
+    );
+    assert_eq!(
+        alice_lfs_ul.status, 200,
+        "Owner Alice LFS upload batch on private repo must succeed: {}",
+        alice_lfs_ul.body
+    );
+    let carol_lfs_ul = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/info/lfs/objects/batch"),
+        Some(&pat_carol),
+        Some("application/vnd.git-lfs+json"),
+        "Accept: application/vnd.git-lfs+json\r\n",
+        Some(&lfs_upload_batch),
+    );
+    assert_eq!(
+        carol_lfs_ul.status, 200,
+        "Write collaborator Carol LFS upload batch on private repo must succeed: {}",
+        carol_lfs_ul.body
     );
     // ...and Bob's agent credential can read issues, but CANNOT write issues while Bob is Read-only!
     let bob_agent_read = http_raw(
@@ -1173,32 +1447,38 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
     );
 
     // IMMEDIATELY on the very next request:
-    // 1. Revoked Bob (PAT) is refused (401 byte-identical to absent!) on EVERY route!
-    for &(method, suffix, ct, body) in &surfaces {
-        let rev_resp = http_raw(
-            addr,
-            method,
-            &format!("{PRIVATE_ROUTE}{suffix}"),
-            Some(&pat_bob),
-            ct,
-            "",
-            body,
-        );
-        let absent_resp = http_raw(
-            addr,
-            method,
-            &format!("{ABSENT_ROUTE}{suffix}"),
-            Some(&pat_bob),
-            ct,
-            "",
-            body,
-        );
-        assert_eq!(rev_resp.status, 401);
-        assert_eq!(
-            rev_resp.raw, absent_resp.raw,
-            "revoked collaborator {method} {suffix} diverged from absent!"
-        );
-        assert_no_private_canary(&rev_resp, &format!("revoked Bob {method} {suffix}"));
+    // 1. Revoked Bob (PAT and live fg_ses_ session) is refused (401 byte-identical
+    //    to absent!) on EVERY route!
+    for (bob_label, bob_tok) in [
+        ("revoked_bob_pat", pat_bob.as_str()),
+        ("revoked_bob_session", ses_bob.as_str()),
+    ] {
+        for &(method, suffix, ct, body) in &surfaces {
+            let rev_resp = http_raw(
+                addr,
+                method,
+                &format!("{PRIVATE_ROUTE}{suffix}"),
+                Some(bob_tok),
+                ct,
+                "",
+                body,
+            );
+            let absent_resp = http_raw(
+                addr,
+                method,
+                &format!("{ABSENT_ROUTE}{suffix}"),
+                Some(bob_tok),
+                ct,
+                "",
+                body,
+            );
+            assert_eq!(rev_resp.status, 401);
+            assert_eq!(
+                rev_resp.raw, absent_resp.raw,
+                "{bob_label} {method} {suffix} diverged from absent!"
+            );
+            assert_no_private_canary(&rev_resp, &format!("{bob_label} {method} {suffix}"));
+        }
     }
 
     // 2. Revoked Bob's sponsored agent credential is refused (401 byte-identical to absent!)
