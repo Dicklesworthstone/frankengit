@@ -39,6 +39,7 @@ pub mod initial_commit;
 pub mod issue_search;
 pub mod merge;
 pub mod merge_queue;
+pub mod notification_delivery;
 pub mod preparation;
 pub mod pull_request_search;
 pub mod review;

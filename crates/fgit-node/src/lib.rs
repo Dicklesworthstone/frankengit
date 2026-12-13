@@ -316,6 +316,7 @@ pub use upload_visibility::{
     DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES, MAX_UPLOAD_VISIBLE_GRAPH_EDGES,
     VisibleProjectionCacheStats, VisibleProjectionPersistenceStats,
 };
+pub mod notification_delivery;
 mod verified_reads;
 pub mod webhook;
 

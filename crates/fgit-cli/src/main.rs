@@ -24,6 +24,7 @@ mod merge_apply;
 mod mfa_proof;
 mod milestones;
 mod notification_commands;
+mod notification_dispatch_commands;
 mod patch_command;
 mod principal_commands;
 mod protection;
@@ -603,6 +604,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"webhook_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "notification")
+    {
+        return match notification_dispatch_commands::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"notification_error\",\"schema_version\":1,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)
