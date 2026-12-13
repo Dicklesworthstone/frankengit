@@ -8,6 +8,96 @@ const reject = message => { throw new Error(`Context verification: ${message}`);
 const encoder = new TextEncoder();
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
 const fold = b => b >= 65 && b <= 90 ? b + 32 : b;
+export const UNICODE_WORDS = 'unicode-word-postings-v1';
+export const MAX_SOURCE_WORD_BYTES = 1152;
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+const unicodeWord = /^[\p{Alphabetic}\p{Number}\p{Mark}_]+$/u;
+// Unicode 17 in fgit-graph/src/lexical/tokenizer.rs and unicode_marks.rs:
+// for each word scalar in code point order, hash its UTF-8, its scalar
+// lowercase UTF-8 and a NUL. The 150,270 entries occupy 1,246,512 bytes.
+// Yield between planes so a superseding read can cancel this local check.
+export async function unicodeTableDigest(crypto, check) {
+  const data = new Uint8Array(1246512);
+  let at = 0;
+  for (let base = 0; base < 0x110000; base += 0x10000) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check();
+    let chunk = '';
+    for (let code = base; code < base + 0x10000; code++) {
+      const scalar = String.fromCodePoint(code);
+      if (unicodeWord.test(scalar)) chunk += scalar + scalar.toLowerCase() + '\0';
+    }
+    const { read, written } = encoder.encodeInto(chunk, data.subarray(at));
+    if (read !== chunk.length) reject('browser word tables differ from Unicode 17.');
+    at += written;
+  }
+  if (at !== data.length) reject('browser word tables differ from Unicode 17.');
+  check();
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+}
+// The native tokenizer lowercases individual scalars. Lowercasing a whole
+// string would, for example, turn a final Greek sigma into a different word.
+// The decoder replaces malformed input with U+FFFD, which is never a word.
+export function normalizedWord(raw) {
+  const text = decoder.decode(raw);
+  if (!unicodeWord.test(text)) reject('invalid Unicode word.');
+  return Array.from(text, scalar => scalar.toLowerCase()).join('');
+}
+export function verifyUnicodeExcerpt(actual, expected, before, after) {
+  if (normalizedWord(actual) !== decoder.decode(expected)) reject('content word bytes changed.');
+  // Check only complete adjacent scalars in the visible excerpt. Slicing
+  // four bytes can leave an incomplete scalar on the far side.
+  if (unicodeWord.test(Array.from(decoder.decode(before)).at(-1) ?? '') ||
+      unicodeWord.test(Array.from(decoder.decode(after))[0] ?? '')) reject('visible word boundary changed.');
+}
+
+// Scan original bytes once. Non-ASCII scalars consume their original width.
+// A malformed sequence consumes just its leading byte so a valid following
+// word is never swallowed. Never materialize an over-limit source word.
+export function verifyUnicodeSpans(actual, terms, spans, check) {
+  if (!Array.isArray(terms) || !terms.length || terms.length > 32 ||
+      !Array.isArray(spans) || spans.length !== terms.length) reject('invalid lexical witness.');
+  const wanted = new Map();
+  for (const [i, term] of terms.entries()) {
+    const raw = bytes(term, 384), text = normalizedWord(raw);
+    if (text !== decoder.decode(raw) || wanted.has(text)) reject('invalid normalized Unicode term.');
+    wanted.set(text, i);
+  }
+  let start = -1, nextCheck = 0, text = '';
+  for (let at = 0; at <= actual.length;) {
+    if (at >= nextCheck) { check(); nextCheck = at + 4096; }
+    const lead = actual[at];
+    let width = 1, member = word(lead), scalar;
+    if (lead >= 0xc2 && lead <= 0xf4) {
+      const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+      scalar = decoder.decode(actual.subarray(at, at + size));
+      member = unicodeWord.test(scalar);
+      if (member) width = size;
+    }
+    if (member) {
+      if (start < 0) start = at;
+      if (at + width - start <= MAX_SOURCE_WORD_BYTES) {
+        text += scalar === undefined ? String.fromCharCode(fold(lead)) : scalar.toLowerCase();
+      }
+    } else if (start >= 0) {
+      if (at - start <= MAX_SOURCE_WORD_BYTES) {
+        const i = wanted.get(text);
+        if (i !== undefined) {
+          const span = spans[i];
+          if (span.queryIndex !== i || span.offset !== start || span.length !== at - start) {
+            reject('lexical span is not the first complete word in the verified bytes.');
+          }
+          wanted.delete(text);
+          if (!wanted.size) break;
+        }
+      }
+      start = -1; text = '';
+    }
+    at += width;
+  }
+  check();
+  if (wanted.size) reject('missing Unicode word in the verified bytes.');
+}
 function count(n, min, max) { if (!Number.isSafeInteger(n) || n < min || n > max) reject('invalid resource or coordinate bound.'); return n; }
 function bytes(value, max) {
   if (typeof value !== 'string' || value.length % 2 || value.length > 2 * max || /[^0-9a-f]/u.test(value)) reject('invalid exact bytes.');
@@ -27,6 +117,7 @@ function equalRange(actual, offset, expected, check) {
   }
 }
 function firstWords(actual, query, spans, check) {
+  if (query.tokenProfile === UNICODE_WORDS) return verifyUnicodeSpans(actual, query.termsHex, spans, check);
   if (!Array.isArray(query.termsHex) || !query.termsHex.length || query.termsHex.length > 32 ||
       !Array.isArray(spans) || spans.length !== query.termsHex.length) reject('invalid lexical witness.');
   const wanted = new Map();
@@ -113,6 +204,7 @@ function prepare(result, input, check) {
     for (const channel of ['content', 'path']) {
       const child = result[channel];
       if (!child || !Array.isArray(child.hits) || child.hits.length > 100) reject('invalid Initial channel.');
+      if (child.query?.tokenProfile !== result.query.tokenProfile) reject('Initial word profile changed.');
       const hits = child.hits.filter(hit => hit.pathHex === file.pathHex);
       if (hits.length > 1) reject('duplicate lexical document.');
       for (const hit of hits) {

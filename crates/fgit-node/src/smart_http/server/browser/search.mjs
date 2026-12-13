@@ -1,12 +1,12 @@
 // Same-snapshot search and independently hash-checked source navigation. Tokens,
 // queries and source bytes are ephemeral; there is no mutation/recovery surface.
-import { Transport, copy, fail, form, integer, keys } from './pulls-core.mjs';
+import { Transport, copy, fail, form, hex, integer, keys } from './pulls-core.mjs';
 import { PAGE_BYTES, fields, filePage, query, searchCommand, searchReply, selection, verifyFile } from './search-data.mjs';
 
 import { indexCommand, indexQuery, indexReply, verifyIndexedFile, symbolCommand, symbolQuery, symbolReply, initialCommand, initialQuery, initialReply } from './search-index.mjs';
 
 import { CONTEXT_RANKED_PROFILE, splitContextQuery, contextCommand, joinInitialContext } from './search-context.mjs';
-import { verifyContextFiles } from './search-context-verify.mjs';
+import { UNICODE_WORDS, unicodeTableDigest, verifyContextFiles } from './search-context-verify.mjs';
 import { acquireContextMembership } from './search-context-membership.mjs';
 import { acquireContextPackage } from './search-context-package.mjs';
 
@@ -36,6 +36,7 @@ function sameInitial(left, right, check) {
 }
 
 export class CodeSearch {
+  #unicodeChecked = false;
   #transport; #selection = null; #scope = null; #pin = null; #result = null; #generation = 0; #timeout; #indexMinimum = null; #symbolMinimum = null;
   constructor(options) {
     this.#timeout = integer(options.timeoutMs ?? 30_000, 'operation timeout', 1, 300_000);
@@ -91,6 +92,16 @@ export class CodeSearch {
       fail('Progressive search requires combined search with explicitly ranked source excerpts.');
     }
     return this.#run(async check => {
+      // Browsers expose no Unicode version. Compare their actual word and
+      // lowercase tables once per client, before transmitting a Unicode query.
+      if (q.tokenProfile === UNICODE_WORDS && !this.#unicodeChecked) {
+        const digest = await unicodeTableDigest(this.#transport.crypto, check);
+        check();
+        if (hex(digest) !== '549b0c905f996abd1b247e7b74eb05d2ffc1eb625f82c696a47cde18f8dd2efd') {
+          fail('This browser does not match the Unicode 17 index tables.');
+        }
+        this.#unicodeChecked = true;
+      }
       if (progressive) return this.#progressive(q, check, hydration.limits, onInitial);
       if (q.mode === 'indexed') return this.#indexed(q, null, check);
       if (q.mode === 'symbols') return this.#symbols(q, check);

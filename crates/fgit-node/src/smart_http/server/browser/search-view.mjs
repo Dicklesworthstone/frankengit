@@ -3,7 +3,7 @@ import { CodeSearch } from './search.mjs';
 import { byteInput } from './search-data.mjs';
 import { sourceMode } from './search-current.mjs';
 import { CONTEXT_RANKED_PROFILE, mountContextControls, readContextQuery, renderSourceContext } from './search-context.mjs';
-import { mountContextVerification } from './search-context-verify.mjs';
+import { mountContextVerification, UNICODE_WORDS } from './search-context-verify.mjs';
 import { mountContextMembership } from './search-context-membership.mjs';
 import { mountContextPackage } from './search-context-package-view.mjs';
 import { decimal, fail, unhex } from './pulls-core.mjs';
@@ -42,8 +42,10 @@ export function readQuery(document) {
   const value = id => document.getElementById(id).value;
   const mode = value('mode'), encoding = value('encoding');
   const raw = value('query'), prefixes = value('prefixes');
+  const profile = document.getElementById('index-token-profile')?.value ?? 'ascii-word-postings-v1';
+  const lexical = profile === 'ascii-word-postings-v1' ? {} : { tokenProfile: profile };
   if (mode === 'initial') return {
-    ...readContextQuery(document), mode, termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
+    ...readContextQuery(document), ...lexical, mode, termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
     prefixesHex: prefixes === '' ? [] : lines(prefixes, 128).map(line => byteInput(line, value('prefix-encoding'), 4096)),
     symbol: value('initial-symbol-name') === '' ? null : {
       nameHex: byteInput(value('initial-symbol-name'), encoding, 128), match: value('symbol-match'),
@@ -68,7 +70,7 @@ export function readQuery(document) {
   };
   if (indexedMode(mode)) return {
     ...(indexMode === 'revalidated' ? { sourceMode: indexMode } : {}),
-    mode: 'indexed', channel: mode === 'indexed-path' ? 'path' : 'content',
+    ...lexical, mode: 'indexed', channel: mode === 'indexed-path' ? 'path' : 'content',
     termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
     prefixesHex: prefixes === '' ? [] : lines(prefixes, 128).map(line => byteInput(line, value('prefix-encoding'), 4096)),
     maxMatches: decimal(value('max-matches'), 'indexed page size', 1),
@@ -125,11 +127,16 @@ export function mount(document, location, options = {}) {
     get('initial-symbol-name').disabled = !combined; get('initial-symbol-policy').disabled = !(combined && symbolEnabled);
     get('initial-result-bytes').disabled = !combined;
     if (get('index-source-mode')) get('index-source-mode').disabled = !(indexed || symbols);
+    const profile = get('index-token-profile');
+    if (profile) profile.disabled = !(indexed || combined);
     get('index-source-help').hidden = !(indexed || symbols);
     get('index-help').hidden = !indexed; get('max-matches').max = indexed || symbols || combined ? '100' : '4096';
     get('max-steps').disabled = !regex;
     get('regex-help').hidden = !regex;
-    get('query-help').textContent = combined
+    get('query-help').textContent = (indexed || combined) && profile?.value === UNICODE_WORDS
+      ? 'Enter one whole Unicode word per line, up to 32 words of 128 UTF-8 bytes each. Letters, numbers, marks and underscores stay together. Case is lowered one character at a time without normalization. Choose this only for a Unicode index.' +
+        (combined ? ' Content and paths are searched separately. Declaration names remain case-sensitive ASCII.' : '')
+      : combined
       ? 'One whole ASCII word per line (AND), searched separately in content and paths by one native request. Add a separate case-sensitive declaration name below. Query encoding applies to both inputs; up to 100 results per channel.'
       : symbols
       ? 'One case-sensitive ASCII declaration name, up to 128 bytes. Query type to find r#type. Exact or prefix matching and an optional declaration-kind filter; not regex or references/call sites.'
@@ -380,7 +387,7 @@ export function mount(document, location, options = {}) {
   function renderIndexed(value, region, version, openHit = openIndexed, allowNext = true) {
     const stats = value.stats;
     region.append(element('h2', `${value.hits.length} indexed documents in this page`),
-      element('p', `AND in ${value.query.channel}: ${value.query.termsHex.map(t => display(unhex(t))).join(' AND ')}`),
+      element('p', `${value.query.tokenProfile === UNICODE_WORDS ? 'Unicode 17 · ' : ''}AND in ${value.query.channel}: ${value.query.termsHex.map(t => display(unhex(t))).join(' AND ')}`),
       element('pre', `Queried index ${value.index.number}: ${value.index.token}\nObserved index head ${value.selectedIndex.number}: ${value.selectedIndex.token}`),
       element('p', `${stats.documents} indexed regular files · ${stats.sourceBytes} indexed source bytes · ${stats.nonRegular} non-regular entries excluded.`),
       element('p', `This page read ${stats.segments} segments / ${stats.payloadBytes} payload bytes / ${stats.generationBytes} generation bytes and used ${stats.work} native work units. This is not a live source scan.`),
@@ -567,6 +574,7 @@ export function mount(document, location, options = {}) {
   }
   for (const event of ['input', 'change']) {
     get('index-source-mode')?.addEventListener(event, invalidate);
+    get('index-token-profile')?.addEventListener(event, invalidate);
     get('progressive-enabled')?.addEventListener(event, invalidate);
   }
   const connectionChanged = () => {

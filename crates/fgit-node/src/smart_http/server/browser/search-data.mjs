@@ -86,9 +86,9 @@ export function searchCommand(selected, pin, q) {
 }
 export function coordinates(reply, selected, previousScope = null, previousPin = null, schemaVersion = 1) {
   record(reply);
-  if (![1, 2].includes(schemaVersion) || reply.schema_version !== schemaVersion) fail('Unsupported source response version.');
-  // Symbol v2 keeps the exact v1 source envelope. The caller must first select
-  // its closed v2 profile; only shared envelope validation uses this projection.
+  if (![1, 2, 3, 4].includes(schemaVersion) || reply.schema_version !== schemaVersion) fail('Unsupported source response version.');
+  // Symbol v2 and Unicode lexical v3/v4 keep the v1 source envelope.
+  // The caller selects the exact profile before this shared projection.
   const scope = binding(schemaVersion === 1 ? reply : { ...reply, schema_version: 1 }, previousScope);
   const reference = sourceReference(selected.reference);
   if (scope.format !== selected.format || reply.ref !== reference.text || reply.ref_hex !== reference.hex ||

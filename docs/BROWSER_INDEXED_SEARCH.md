@@ -9,13 +9,30 @@ See `INDEXED_SEARCH_HTTP.md` for operator setup and the native protocol.
 ## Query and navigate
 
 Connect a source-read token, a complete commit-valued ref and the repository's
-SHA-1 or SHA-256 format. Choose an indexed mode and enter one whole ASCII word
-per line (or its exact lowercase hex bytes). Words contain only letters, digits
-and underscore; A-Z folds to a-z. Terms are sorted and deduplicated and every
-term must occur in the selected channel. There is no implicit substring, phrase,
-regex, symbol or Unicode-word interpretation. The normalized conjunction is
-shown with the results. Optional path prefixes remain lossless byte inputs and
-match slash-component boundaries, not arbitrary string prefixes.
+SHA-1 or SHA-256 format. Choose an indexed mode and enter one whole word per
+line as UTF-8 text or lowercase hex bytes. Set **Indexed words** to the profile
+used to build the index, even when the query contains only ASCII.
+
+- **ASCII** is the default. It accepts letters, digits and underscore and folds
+  A–Z to a–z. Existing queries keep their original wire format.
+- **Unicode 17** selects [Unicode word postings](UNICODE_SOURCE_SEARCH.md).
+  Letters, numbers, combining marks and underscore stay together. Enter
+  `東京` on one line and `İSTANBUL` on the next to require both words.
+  Lowercasing applies to each character independently. Composed and decomposed
+  spellings remain distinct. Invalid UTF-8 bytes in source files or paths
+  separate words.
+
+The browser displays the sorted, deduplicated conjunction. Path prefixes
+match slash-component boundaries on the original bytes. Standalone searches
+support both **Current Git source** and **Exact index snapshot**. In
+**Combined indexed search**, the profile applies to content, paths, excerpts
+and progressive results on one exact snapshot. The optional Rust declaration
+name remains case-sensitive ASCII.
+
+Before its first Unicode request, the browser checks its word characters and
+lowercase mappings against the pinned Unicode 17 table digest. A mismatch
+stops the request. Changing the profile clears results and keeps the snapshot
+and index checkpoints. Selecting a different profile never rebuilds the index.
 
 Each result is one indexed regular file with its absolute document ID, raw path,
 blob identity, file size and the first byte span of every normalized query term.
@@ -57,7 +74,7 @@ query changes, disconnect and page exit.
 
 The first successful query selects a canonical source snapshot and an immutable
 index identity/authority-position pair. **Next indexed page** sends the original
-normalized query, source head, source commit, index token, index number and last
+profile, one bounded input spelling per term, source head, source commit, index token, index number and last
 absolute document ID. It does not reread the form or substitute the newest index.
 Both document IDs and raw paths must advance. Corpus metadata must stay fixed.
 The server's extra-hit guarantee permits continuation only after a full limited
@@ -84,7 +101,12 @@ literal/regex scanning. Those other modes remain explicit user choices.
 
 ## Limits and authority
 
-The browser admits 1-32 terms of at most 128 bytes, up to 128 prefixes (4096 bytes
+The browser admits 1–32 terms of at most 128 input bytes each. Unicode
+lowercase keys can occupy up to 384 bytes. The browser checks the original
+source span (up to 1,152 bytes), so the nine source bytes of `İSTANBUL` still
+highlight correctly when its lowercase key occupies ten bytes.
+
+Other limits include up to 128 prefixes (4096 bytes
 each, 32 KiB combined), at most 100 documents per page, 16,777,216 native query
 work units and 33,554,432 index payload bytes per request. Users can narrow work
 and payload budgets. Complete-file navigation is at most 8 MiB in 64 KiB pages
@@ -105,8 +127,14 @@ server, index coverage, authority signatures or other documents.
 ## Executable evidence and limits
 
 ```sh
-node --test tests/browser/search-index.test.mjs tests/browser/search-index-view.test.mjs
+node --test tests/browser/search-index.test.mjs tests/browser/search-index-view.test.mjs tests/browser/search-unicode.test.mjs
 ```
+
+The Unicode tests exercise the browser controller and mounted controls with
+protocol fixtures. They check native blob identities, original spans, coverage
+and continuation pins. They require the project's pinned Node runtime.
+
+### Historical ASCII implementation run
 
 The implementation run passed 82 focused tests: 64 client/protocol cases and 18
 mounted-interface/import-route cases. The combined selected-file browser suite

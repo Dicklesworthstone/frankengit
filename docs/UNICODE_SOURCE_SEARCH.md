@@ -15,7 +15,9 @@ CLI, HTTP and MCP selectors are described below. The JavaScript
 Unicode context, including one with file omissions. Their verification
 covers selected source bytes. The [remote source context operator](REMOTE_SOURCE_CONTEXT.md#query-and-source-constraints)
 can also query these indexes directly, inspect captures offline and continue
-from the pinned profile in a session. Browser queries still require ASCII indexes.
+from the pinned profile in a session. In the [code browser](BROWSER_INDEXED_SEARCH.md),
+select **Unicode 17** under **Indexed words** for content, paths or combined
+search. The browser checks its local tokenizer tables before sending the query.
 
 ## Word semantics and byte spans
 
