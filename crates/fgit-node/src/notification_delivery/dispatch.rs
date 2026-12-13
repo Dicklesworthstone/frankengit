@@ -126,10 +126,14 @@ where
 
         // 1. Evaluate CURRENT canonical hidden-ref policy + recipient preferences
         //    strictly BEFORE rendering any email or push-digest payload.
-        let evaluation = self
-            .node
-            .evaluate_notification_for_route_in(self.request, &route, delivery_request, checkpoint)
-            .await?;
+        //    Box::pin keeps the combined async state machine compact on 2 MiB stacks.
+        let evaluation = Box::pin(self.node.evaluate_notification_for_route_in(
+            self.request,
+            &route,
+            delivery_request,
+            checkpoint,
+        ))
+        .await?;
 
         let bundle = match evaluation {
             OutboundEvaluation::Suppressed {
@@ -257,8 +261,7 @@ impl OneNode {
         checkpoint: &(dyn Fn() -> Result<(), RefusalCode> + Sync),
     ) -> Result<OutboundEvaluation, RefusalCode> {
         checkpoint()?;
-        let selected = self
-            .materialize_admission_in(request)
+        let selected = Box::pin(self.materialize_admission_in(request))
             .await
             .map_err(|_| RefusalCode::EvidenceMissing)?;
         let basis = selected.basis();
@@ -273,14 +276,14 @@ impl OneNode {
             NotificationTargetKind::PullRequest,
         ] {
             checkpoint()?;
-            let snapshot = read_source_for_kind_at(
+            let snapshot = Box::pin(read_source_for_kind_at(
                 &self.authority,
                 request.authority(),
                 basis,
                 route.recipient,
                 kind,
                 &cancelled,
-            )
+            ))
             .await
             .map_err(|_| RefusalCode::EvidenceMissing)?;
             for thread in snapshot.threads {
@@ -425,17 +428,16 @@ impl OneNode {
             observations: Vec::new(),
         };
 
-        let dispatch = self
-            .dispatch_forge_outbox_in(
-                request,
-                session,
-                key,
-                &mut transport,
-                config.send_allowance,
-                limits,
-                now_millis,
-            )
-            .await?;
+        let dispatch = Box::pin(self.dispatch_forge_outbox_in(
+            request,
+            session,
+            key,
+            &mut transport,
+            config.send_allowance,
+            limits,
+            now_millis,
+        ))
+        .await?;
 
         Ok(NotificationDispatchReport {
             dispatch,

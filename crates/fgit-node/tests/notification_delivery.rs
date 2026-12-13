@@ -682,6 +682,8 @@ fn loopback_authenticated_smtp_retry_idempotency_and_canonical_settlement_sha1_a
             emails[0].auth_line,
             format!("AUTH PLAIN {}", auth.encode_auth_plain_base64())
         );
+        assert_eq!(emails[0].mail_from, "MAIL FROM:<noreply@frankengit.test>");
+        assert_eq!(emails[0].rcpt_to, "RCPT TO:<alice@example.org>");
         assert_eq!(emails[0].auth_line, emails[1].auth_line);
         let key0 = extract_header(&emails[0].body, "X-FrankenGit-Idempotency-Key").unwrap();
         let key1 = extract_header(&emails[1].body, "X-FrankenGit-Idempotency-Key").unwrap();
