@@ -35,7 +35,7 @@ use fgit_forge::{ExpectedVersion, IssueNumber, PullRequestNumber};
 use fgit_node::notification_delivery::NotificationDispatchConfig;
 use fgit_node::webhook::{DeliveryVerdict, ObligationState};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_runtime::{BudgetClass, RuntimeConfig, RuntimeHandle};
+use fgit_runtime::{BudgetClass, RuntimeProfile};
 use fgit_types::{
     DecisionOutcome, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, GitOid, HeadGeneration,
     PrincipalId, RefName, RepositoryId, TenantId, TxId,
@@ -435,14 +435,18 @@ fn git_commit_bytes(tree: GitOid, parent: Option<GitOid>, msg: &str) -> Vec<u8> 
 }
 
 fn publish_hidden_ref_policy(node_dir: &Path, rules: &[&[u8]]) {
-    let runtime = RuntimeHandle::new(RuntimeConfig::default().with_worker_threads(2)).unwrap();
+    let runtime = RuntimeProfile::production(1).build().unwrap();
     {
         let cx = FsqliteCx::new();
         cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
         let store = runtime
             .block_on(FsqliteAuthorityStore::open(
                 &cx,
-                node_dir.join("authority.fsqlite"),
+                node_dir
+                    .join("authority.fsqlite")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
                 StoreInstanceId::from_raw(1),
                 AuthorityLimits::default(),
             ))
