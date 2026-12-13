@@ -590,7 +590,7 @@ impl MetricsRegistry {
 
         enc.help(
             "frankengit_git_pushes_accepted_total",
-            "Accepted Git Smart HTTP receive-pack RPC requests.",
+            "Accepted Git Smart HTTP receive-pack RPC requests with ref commands.",
         );
         enc.metric_type("frankengit_git_pushes_accepted_total", "counter");
         enc.sample_u64(

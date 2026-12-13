@@ -122,7 +122,12 @@ member, including its trailer, before releasing any reply. Cancellation,
 truncated framing, corrupt compression and resource limits still refuse.
 Receive probes create no quarantine handoff, terminal decision or session
 binding; consuming a probe through a probe-unaware handoff still refuses.
-Authentication, route and service permissions apply to every probe.
+Authentication, route and service permissions apply to every probe. A complete
+probe counts as an HTTP request and uses the ordinary connection, body and
+time limits. It leaves both the listener's shared mutation quota and the
+node's push quota available for the subsequent push. For chunked or four-byte
+bodies the decoder charges both quotas on the first non-probe payload before
+Git parsing. The listener still charges known pushes before `100 Continue`.
 
 The `frankengit-wh86.1` regressions extend the original `frankengit-wh86`
 scope: split transport reads, both native hash domains, upload protocols
