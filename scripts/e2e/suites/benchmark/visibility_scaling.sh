@@ -3,6 +3,7 @@
 # Full uses >10M tree edges. Smoke is a harness and correctness check only.
 # VISIBILITY_PROFILE=checkpoint tests both sides of bounded checkpoint reuse
 # across restart, cumulative advances and a rewind on generated repositories.
+# merged and merged-top delete a still-reachable branch before a real rewind.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 # shellcheck source=../../lib.sh

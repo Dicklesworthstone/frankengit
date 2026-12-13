@@ -294,9 +294,12 @@ class Campaign:
                 require(not after, "disabled persistence created a projection")
             return result
 
-        def refs(label, target, expected):
+        def refs(label, target, expected, merged=None):
             actual = measured(label, source, "ls-remote", "--refs", target)
-            require(actual == f"{expected}\t{REF}\n".encode(), "advertisement differs from Git")
+            advertised = f"{expected}\t{REF}\n"
+            if merged:
+                advertised += f"{base}\t{merged}\n"
+            require(actual == advertised.encode(), "advertisement differs from Git")
             if persist:
                 require(projection(storage).get("bytes", 0) > 0, "projection absent")
 
@@ -343,12 +346,13 @@ class Campaign:
             require(count == inventory[1], "extra downloaded objects")
             self.client(client, "fsck", "--strict", "--no-dangling")
             self.record("verified", stage=label, objects=count, objects_and_names_sha256=inventory[0])
+            return wire
 
         with self.server(storage, persist, "initial") as target:
             refs("cold", target, base)
             initial = projection(storage)
             refs("hot", target, base)
-            fetch("base-fetch", target, mirror, base)
+            base_wire = fetch("base-fetch", target, mirror, base)
             measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
             refs("after-push", target, tip)
             fetch("incremental-fetch", target, mirror, tip)
@@ -363,8 +367,26 @@ class Campaign:
             refs("restart", target, tip)
             fresh = folder / "fresh"
             self.init(fresh, fmt)
-            fetch("fresh-fetch", target, fresh, tip)
+            tip_wire = fetch("fresh-fetch", target, fresh, tip)
             expect_file("restart", initial if reuse else after_push, False)
+            if self.info["profile"] in ("merged", "merged-top"):
+                # The old main tip is still an ancestor. Adding and then
+                # removing its branch changes the advertisement twice but
+                # never changes the set of reachable objects.
+                merged = "refs/heads/merged"
+                measured("create-merged", source, "push", "--quiet", f"--force-with-lease={merged}:",
+                         target, f"{base}:{merged}")
+                refs("both-branches", target, tip, merged)
+                expect_file("both-branches", initial, False)
+                measured("delete-merged", source, "push", "--quiet", f"--force-with-lease={merged}:{base}",
+                         target, f":{merged}")
+                refs("merged-removed", target, tip)
+                expect_file("merged-removed", initial, False)
+                after_delete = projection(storage)
+                client = folder / "after-delete"
+                self.init(client, fmt)
+                require(fetch("merged-fetch", target, client, tip) == tip_wire,
+                        "dropping a merged branch changed negotiation or pack bytes")
             if checkpoint:
                 # 256 trees of width 257 and 511 commit edges give 66,303
                 # edges. Each new tree + commit adds 259. Fifteen commits
@@ -383,14 +405,32 @@ class Campaign:
                     fetch(stage + "-fetch", target, client, expected)
                     expect_file(stage, previous, replace)
                     tip, previous = expected, projection(storage)
+        if self.info["profile"] in ("merged", "merged-top"):
+            with self.server(storage, persist, "after-delete") as target:
+                refs("restart-removed", target, tip)
+                expect_file("restart-removed", after_delete, False)
+                client = folder / "after-restart"
+                self.init(client, fmt)
+                require(fetch("restart-removed-fetch", target, client, tip) == tip_wire,
+                        "restart after branch removal changed the fetch")
+                # Dropping the last path to tip must instead prune it.
+                measured("rewind-push", source, "push", "--quiet", f"--force-with-lease={REF}:{tip}",
+                         target, f"{base}:{REF}")
+                refs("rewind", target, base)
+                expect_file("rewind", after_delete, True)
+                client = folder / "after-rewind"
+                self.init(client, fmt)
+                require(fetch("rewind-fetch", target, client, base) == base_wire,
+                        "rewind did not restore the original base fetch")
 
     def campaign(self):
         profile = self.info["profile"]
-        require(profile in ("smoke", "full", "top", "checkpoint"), "expected smoke, full, top or checkpoint")
+        require(profile in ("smoke", "full", "top", "checkpoint", "merged", "merged-top"),
+                "expected smoke, full, top, checkpoint, merged or merged-top")
         rungs = [(8, 2), (32, 8)] if profile == "smoke" else [(4096, 8), (4096, 256), (4096, 2500)]
-        if profile == "top":
+        if profile in ("top", "merged-top"):
             rungs = rungs[-1:]
-        if profile == "checkpoint":
+        if profile in ("checkpoint", "merged"):
             rungs = [(256, 256)]
         self.record("begin", rungs=rungs)
         try:

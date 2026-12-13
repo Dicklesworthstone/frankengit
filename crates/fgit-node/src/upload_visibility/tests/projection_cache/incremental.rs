@@ -248,6 +248,71 @@ fn assert_interruptible_checkpoint_read(node: &OneNode, root: &Path, format: Git
 }
 
 #[test]
+fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut source = MemorySource::new(format);
+        let tree = source.tree(&[]);
+        let base = source.commit(tree, &[]);
+        let side = source.commit(tree, &[base]);
+        let other = source.commit(tree, &[side]);
+        let merge = source.commit(tree, &[base, side]);
+        let tag = source.put(ObjectType::Tag, tag_bytes(merge, "commit"));
+        let graph = project_visible_graph(
+            &source,
+            &source.admitted(),
+            [tag, other],
+            &PackLimits::default(),
+        )
+        .unwrap();
+        source.reads.borrow_mut().clear();
+        let prove = |roots: &[GitOid], boundary: &[GitOid]| {
+            previous_roots_reachable(
+                &source,
+                &graph.objects,
+                roots,
+                boundary.iter().copied().collect(),
+            )
+        };
+        let roots = [tag, base, side, side];
+        source.polls.set(0);
+        assert!(prove(&roots, &[tag]).unwrap());
+        let polls = source.polls.get();
+        assert!(polls > 1);
+        for stop in 1..=polls {
+            source.polls.set(0);
+            source.stop_at.set(stop);
+            assert!(matches!(prove(&roots, &[tag]), Err(e) if e.ended_at_deadline()));
+            assert_eq!(source.polls.get(), stop);
+        }
+        source.stop_at.set(usize::MAX);
+        // A sibling with the very same tree and a tag's target provide
+        // no path to the sibling or to the tag itself.
+        assert!(!prove(&[side, other], &[tag]).unwrap());
+        assert!(!prove(&[tag], &[merge]).unwrap());
+        assert!(!prove(&[side], &[]).unwrap());
+        assert!(source.reads.borrow().is_empty());
+        assert!(source.header_reads.borrow().is_empty());
+
+        // Each non-root commit contributes its tree and one parent.
+        let mut chain = vec![base];
+        for _ in 0..=MAX_RETAINED_ANCESTRY_EDGES / 2 {
+            chain.push(source.commit(tree, &[*chain.last().unwrap()]));
+        }
+        let tip = *chain.last().unwrap();
+        let history =
+            project_visible_graph(&source, &source.admitted(), [tip], &PackLimits::default())
+                .unwrap();
+        let retained = |old| {
+            previous_roots_reachable(&source, &history.objects, &[old], BTreeSet::from([tip]))
+                .unwrap()
+        };
+        assert!(retained(chain[1]));
+        assert!(!retained(base));
+        assert!(history.closure.objects().contains(&base));
+    }
+}
+
+#[test]
 fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let Fixture {
@@ -333,6 +398,21 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
             node.upload_visibility_persistence_stats().persisted_writes,
             1
         );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // Rediscovering an old root through two parents after removing
+        // its branch must preserve the saved checkpoint and all indexes.
+        let alias = b"refs/heads/merged";
+        push_ref_with_objects(&node, zero_oid(format), base, alias, &[], b"add-merged");
+        let with_alias = prepare(&node).unwrap();
+        assert_rebound_projection(&node, &warm, &with_alias);
+        delete_named_ref(&node, base, alias, b"remove-merged");
+        let removed = prepare(&node).unwrap();
+        assert_rebound_projection(&node, &with_alias, &removed);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &removed, "merged branch removed");
+        let stats = node.upload_visibility_persistence_stats();
+        assert_eq!(stats.incremental_deltas, 4);
+        assert_eq!(stats.full_walks, 1);
+        assert_eq!(stats.persisted_writes, 1);
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         node.shutdown().unwrap();
 

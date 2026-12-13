@@ -88,8 +88,8 @@ pub struct VisibleProjectionPersistenceStats {
     pub persisted_seeds: u64,
     /// Verified projections written atomically to the derived-index file.
     pub persisted_writes: u64,
-    /// Head advances completed via the O(|delta|) fast incremental update
-    /// without re-walking unchanged history edges.
+    /// Advances proved by the delta walk, optionally following a bounded
+    /// number of cached ancestry edges instead of rebuilding the graph.
     pub incremental_deltas: u64,
     /// Projections computed via a full (unseeded or seeded) graph walk.
     pub full_walks: u64,
@@ -1533,6 +1533,73 @@ fn is_deadline_or_budget_class_stop(err: &NodePackMaterializationRefusal) -> boo
     }
 }
 
+// Cap speculative work independently of repository size. Exhaustion just
+// sends the request to the ordinary seeded walk under its original limits.
+const MAX_RETAINED_ANCESTRY_EDGES: usize = 4096;
+
+/// Every boundary object is reachable from a current advertised root.
+/// A deleted branch may still be an ancestor of one of those objects. Prove
+/// this using only the same verified edges available to the seeded walk.
+/// Never infer reachability from membership in the admitted or cached set.
+fn previous_roots_reachable(
+    source: &impl VisibilitySource,
+    objects: &BTreeMap<GitOid, partial_clone::FilterObject>,
+    previous_roots: &[GitOid],
+    mut reached: BTreeSet<GitOid>,
+) -> Result<bool, NodePackMaterializationRefusal> {
+    let mut missing = BTreeSet::new();
+    for (index, &root) in previous_roots.iter().enumerate() {
+        if index.is_multiple_of(4096) {
+            source.checkpoint()?;
+        }
+        if !reached.contains(&root) {
+            if reached.len() > MAX_RETAINED_ANCESTRY_EDGES
+                || !matches!(
+                    objects.get(&root).map(|object| object.kind),
+                    Some(ObjectType::Commit | ObjectType::Tag)
+                )
+            {
+                return Ok(false);
+            }
+            missing.insert(root);
+            if missing.len() > MAX_RETAINED_ANCESTRY_EDGES {
+                return Ok(false);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(true);
+    }
+
+    // Breadth first from the sorted boundary. Charge even repeated parents
+    // and non-ancestry edges. Never expand a tree or follow a gitlink.
+    let mut pending: std::collections::VecDeque<_> = reached.iter().copied().collect();
+    let mut remaining = MAX_RETAINED_ANCESTRY_EDGES;
+    while let Some(id) = pending.pop_front() {
+        source.checkpoint()?;
+        let Some(object) = objects.get(&id) else {
+            return Ok(false);
+        };
+        if !matches!(object.kind, ObjectType::Commit | ObjectType::Tag) {
+            continue;
+        }
+        for &(child, kind) in &object.edges {
+            if remaining == 0 {
+                return Ok(false);
+            }
+            remaining -= 1;
+            source.checkpoint()?;
+            if matches!(kind, ObjectType::Commit | ObjectType::Tag) && reached.insert(child) {
+                if missing.remove(&child) && missing.is_empty() {
+                    return Ok(true);
+                }
+                pending.push_back(child);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Incremental visible-graph update from a verified previous projection
 /// (`prev`) under identical format and limit terms (frankengit-ij46).
 /// The admission subset proof still visits the retained membership. Only
@@ -1543,13 +1610,13 @@ fn is_deadline_or_budget_class_stop(err: &NodePackMaterializationRefusal) -> boo
 /// object kinds and current `admitted` membership. Succeeds and merges with
 /// `prev` ONLY when:
 /// 1. `prev` has no untyped blob root and `prev.closure ⊆ admitted`;
-/// 2. every root of `prev` is still reachable from `new_roots` (either still a
-///    root or reached as a boundary target of the new delta frontier), proving
+/// 2. every root of `prev` is still reachable from `new_roots` (on the delta
+///    boundary or reached through its cached commit or tag ancestry), proving
 ///    `Reach(new_roots) == prev.objects ⊔ delta`; and
 /// 3. combined object count, non-blob byte budget, and edge budget stay within
 ///    exact limits.
 ///
-/// Returns `Ok(None)` for force-pushes, ref deletions, budget boundary cases,
+/// Returns `Ok(None)` for unproven prior roots, budget boundary cases,
 /// untyped blob roots, or any refusal so the caller runs the canonical seeded
 /// walk and preserves bit-for-bit identical output and refusal precedence.
 /// Propagates deadline/cancellation and root-validation refusals immediately.
@@ -1828,15 +1895,7 @@ fn try_incremental_delta_walk(
         );
     }
 
-    // Prove EVERY previous root is still reachable from `new_roots` (either
-    // still a root or directly reached from `delta`). If any old root was
-    // dropped (force-push, ref deletion, or rewind), fall back to the canonical
-    // seeded walk so dead objects are pruned exactly.
-    if !prev_key
-        .roots
-        .iter()
-        .all(|old_root| boundary_hits.contains(old_root))
-    {
+    if !previous_roots_reachable(source, &prev.objects, &prev_key.roots, boundary_hits)? {
         return Ok(None);
     }
 
