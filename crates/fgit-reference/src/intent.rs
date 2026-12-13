@@ -271,6 +271,14 @@ pub enum ForgeEventKind {
     RepositoryAccessChanged {
         access: ForgeEntityId,
     },
+    /// Canonical 1:1 external identity-provider subject link for one principal.
+    ExternalSubjectLinkChanged {
+        link: ForgeEntityId,
+    },
+    /// Canonical principal deprovisioning receipt or membership-only reactivation.
+    PrincipalLifecycleChanged {
+        lifecycle: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -299,6 +307,8 @@ impl ForgeEventKind {
             | Self::AccountChanged { .. }
             | Self::RepositoryOwnershipChanged { .. }
             | Self::RepositoryAccessChanged { .. }
+            | Self::ExternalSubjectLinkChanged { .. }
+            | Self::PrincipalLifecycleChanged { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -335,6 +345,8 @@ impl ForgeEventKind {
             Self::AccountChanged { account } => *account,
             Self::RepositoryOwnershipChanged { ownership } => *ownership,
             Self::RepositoryAccessChanged { access } => *access,
+            Self::ExternalSubjectLinkChanged { link } => *link,
+            Self::PrincipalLifecycleChanged { lifecycle } => *lifecycle,
         }
     }
 }

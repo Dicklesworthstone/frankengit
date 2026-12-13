@@ -23,6 +23,7 @@ mod mfa_proof;
 mod milestones;
 mod notification_commands;
 mod patch_command;
+mod principal_commands;
 mod protection;
 mod publication_support;
 mod pull_request;
@@ -155,6 +156,21 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"account_command_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "principal")
+    {
+        return match principal_commands::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"principal_command_error\",\"schema_version\":1,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)

@@ -556,6 +556,8 @@ const fn named_ref(intent: &Intent) -> Option<&RefName> {
             | ForgeEventKind::AccountChanged { .. }
             | ForgeEventKind::RepositoryOwnershipChanged { .. }
             | ForgeEventKind::RepositoryAccessChanged { .. }
+            | ForgeEventKind::ExternalSubjectLinkChanged { .. }
+            | ForgeEventKind::PrincipalLifecycleChanged { .. }
             | ForgeEventKind::PullRequestCommented { .. }
             | ForgeEventKind::ReviewProtectionChanged { .. } => None,
         },

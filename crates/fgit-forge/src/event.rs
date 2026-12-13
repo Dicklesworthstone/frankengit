@@ -21,11 +21,13 @@ pub mod attachment;
 pub mod deploy_key;
 pub mod discussion;
 pub mod evolution;
+pub mod external_subject_link;
 pub mod issue;
 pub mod milestone;
 pub mod notification;
 pub mod organisation;
 pub mod plane_channel;
+pub mod principal_lifecycle;
 pub mod principal_token;
 pub mod protection;
 pub mod pull_request;
@@ -86,6 +88,8 @@ const KIND_NATIVE_TEAM_CHANGED: u32 = 40;
 const KIND_NATIVE_ACCOUNT_CHANGED: u32 = 41;
 const KIND_NATIVE_REPOSITORY_OWNERSHIP_CHANGED: u32 = 42;
 const KIND_NATIVE_REPOSITORY_ACCESS_CHANGED: u32 = 43;
+const KIND_NATIVE_EXTERNAL_SUBJECT_LINK_CHANGED: u32 = 44;
+const KIND_NATIVE_PRINCIPAL_LIFECYCLE_CHANGED: u32 = 45;
 
 /// Complete native coordinates of one merge. The resulting target is always
 /// `merge_commit`; there is no independently writable, contradictory after-tip.
@@ -222,6 +226,10 @@ pub enum ForgeEventPayload {
     RepositoryOwnershipChangedNative(repository_ownership::NativeRepositoryOwnershipEvent),
     /// Canonical repository visibility and collaborator access change, required wire kind 43.
     RepositoryAccessChangedNative(repository_access::NativeRepositoryAccessEvent),
+    /// Canonical 1:1 external identity-provider subject link change, required wire kind 44.
+    ExternalSubjectLinkChangedNative(external_subject_link::NativeExternalSubjectLinkEvent),
+    /// Canonical principal deprovisioning receipt or reactivation, required wire kind 45.
+    PrincipalLifecycleChangedNative(principal_lifecycle::NativePrincipalLifecycleEvent),
     /// Independent discussion lifecycle and conversation, required wire kind 24.
     DiscussionChangedNative(discussion::NativeDiscussionEvent),
     NotificationPreferenceChangedNative(notification::NativeNotificationEvent),
@@ -268,6 +276,8 @@ impl ForgeEventPayload {
             Self::AccountChangedNative(_) => KIND_NATIVE_ACCOUNT_CHANGED,
             Self::RepositoryOwnershipChangedNative(_) => KIND_NATIVE_REPOSITORY_OWNERSHIP_CHANGED,
             Self::RepositoryAccessChangedNative(_) => KIND_NATIVE_REPOSITORY_ACCESS_CHANGED,
+            Self::ExternalSubjectLinkChangedNative(_) => KIND_NATIVE_EXTERNAL_SUBJECT_LINK_CHANGED,
+            Self::PrincipalLifecycleChangedNative(_) => KIND_NATIVE_PRINCIPAL_LIFECYCLE_CHANGED,
             Self::DiscussionChangedNative(_) => KIND_NATIVE_DISCUSSION_CHANGED,
             Self::NotificationPreferenceChangedNative(_) => {
                 KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED
@@ -412,6 +422,16 @@ fn write_aggregate(out: &mut Encoder, aggregate: AggregateId) {
             out.write_scalar(0_u64);
             out.write_scalar(crate::aggregate::AGGREGATE_KIND_REPOSITORY_ACCESS);
             out.write_opaque_id(repo_id.as_bytes());
+        }
+        AggregateId::ExternalSubjectLink(principal) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_EXTERNAL_SUBJECT_LINK);
+            out.write_opaque_id(principal.as_bytes());
+        }
+        AggregateId::PrincipalLifecycle(principal) => {
+            out.write_scalar(0_u64);
+            out.write_scalar(crate::aggregate::AGGREGATE_KIND_PRINCIPAL_LIFECYCLE);
+            out.write_opaque_id(principal.as_bytes());
         }
         AggregateId::PullRequestConversation(number) => {
             out.write_scalar(0_u64);
@@ -562,6 +582,16 @@ fn read_aggregate(input: &mut Decoder<'_>) -> Result<AggregateId, CodecRefusal> 
                 input.read_opaque_id("aggregate.repository_access")?,
             ),
         )),
+        crate::aggregate::AGGREGATE_KIND_EXTERNAL_SUBJECT_LINK => Ok(
+            AggregateId::ExternalSubjectLink(fgit_types::PrincipalId::from_bytes(
+                input.read_opaque_id("aggregate.external_subject_link")?,
+            )),
+        ),
+        crate::aggregate::AGGREGATE_KIND_PRINCIPAL_LIFECYCLE => Ok(
+            AggregateId::PrincipalLifecycle(fgit_types::PrincipalId::from_bytes(
+                input.read_opaque_id("aggregate.principal_lifecycle")?,
+            )),
+        ),
         crate::aggregate::AGGREGATE_KIND_PULL_REQUEST_CONVERSATION => {
             Ok(AggregateId::PullRequestConversation(counter(
                 "aggregate.conversation",
@@ -690,6 +720,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
     account::validate_event_shape(event)?;
     repository_ownership::validate_event_shape(event)?;
     repository_access::validate_event_shape(event)?;
+    external_subject_link::validate_event_shape(event)?;
+    principal_lifecycle::validate_event_shape(event)?;
     notification::validate_event(event)?;
     validate_issue(event)?;
     validate_queue(event)?;
@@ -757,6 +789,8 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
         ForgeEventPayload::AccountChangedNative(change) => change.write(out)?,
         ForgeEventPayload::RepositoryOwnershipChangedNative(change) => change.write(out)?,
         ForgeEventPayload::RepositoryAccessChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::ExternalSubjectLinkChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::PrincipalLifecycleChangedNative(change) => change.write(out)?,
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
         ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
@@ -864,6 +898,16 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
         KIND_NATIVE_REPOSITORY_ACCESS_CHANGED => ForgeEventPayload::RepositoryAccessChangedNative(
             repository_access::NativeRepositoryAccessEvent::read(input)?,
         ),
+        KIND_NATIVE_EXTERNAL_SUBJECT_LINK_CHANGED => {
+            ForgeEventPayload::ExternalSubjectLinkChangedNative(
+                external_subject_link::NativeExternalSubjectLinkEvent::read(input)?,
+            )
+        }
+        KIND_NATIVE_PRINCIPAL_LIFECYCLE_CHANGED => {
+            ForgeEventPayload::PrincipalLifecycleChangedNative(
+                principal_lifecycle::NativePrincipalLifecycleEvent::read(input)?,
+            )
+        }
         KIND_NATIVE_NOTIFICATION_PREFERENCE_CHANGED => {
             ForgeEventPayload::NotificationPreferenceChangedNative(
                 notification::NativeNotificationEvent::read(input)?,
@@ -961,6 +1005,8 @@ fn read_event(input: &mut Decoder<'_>) -> Result<ForgeEvent, CodecRefusal> {
     account::validate_event_shape(&event)?;
     repository_ownership::validate_event_shape(&event)?;
     repository_access::validate_event_shape(&event)?;
+    external_subject_link::validate_event_shape(&event)?;
+    principal_lifecycle::validate_event_shape(&event)?;
     notification::validate_event(&event)?;
     validate_queue(&event)?;
     workflow_check::validate_event(&event)?;

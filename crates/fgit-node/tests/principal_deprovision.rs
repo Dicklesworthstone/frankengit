@@ -1,0 +1,1328 @@
+#![forbid(unsafe_code)]
+//! Integration tests for canonical external-subject linking, single-operation
+//! principal deprovisioning fan-out, typed containment failure, idempotent
+//! receipt replay, and membership-only reactivation (`frankengit-epic-zy8q.69`).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fgit_admission::AdmissionLimits;
+use fgit_authority::IdempotencyKey;
+use fgit_crypto::{DsseEd25519SigningKey, sha256_digest};
+use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
+use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, SOURCE_READ};
+use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_ALL, DeployKeyAction, DeployKeyCommand};
+use fgit_forge::event::organisation::{OrganisationAction, OrganisationCommand, OrganisationRole};
+use fgit_forge::event::principal_lifecycle::DeprovisionedCredentialKind;
+use fgit_forge::event::principal_token::{
+    PRINCIPAL_TOKEN_PREFIX, PrincipalTokenAction, PrincipalTokenCommand,
+};
+use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
+use fgit_forge::event::team::{TeamAction, TeamCommand};
+use fgit_forge::{
+    AccountNumber, DeployKeyNumber, ExpectedVersion, OrganisationNumber, PrincipalTokenNumber,
+    TeamNumber,
+};
+use fgit_identity::session::AuthenticationStrength;
+use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
+use fgit_node::{
+    CanonicalDeployKeyAuthorizer, CreateAccountAgentCredentialRequest, CreateAccountTokenRequest,
+    DeprovisionPrincipalRequest, ExternalSubjectLinkRefusal, FileDeployKeyAuthorizer,
+    IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, OneNode,
+    PrincipalDeprovisionRefusal, generate_account_session_token, write_private_derived_file_atomic,
+};
+use fgit_ssh::SshCommandAuthorizer;
+use fgit_ssh::command::SshGitService;
+use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> std::io::Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fgit-principal-deprov-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+struct DirPermGuard {
+    path: PathBuf,
+    restore_mode: u32,
+}
+
+#[cfg(unix)]
+impl Drop for DirPermGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.restore_mode));
+    }
+}
+
+const TENANT: TenantId = TenantId::from_bytes([0x19; 16]);
+const REPO_ID: RepositoryId = RepositoryId::from_bytes([0x29; 16]);
+const ADMIN: PrincipalId = PrincipalId::from_bytes([0x31; 16]);
+const ALICE: PrincipalId = PrincipalId::from_bytes([0x41; 16]);
+const BOB: PrincipalId = PrincipalId::from_bytes([0x42; 16]);
+const CAROL: PrincipalId = PrincipalId::from_bytes([0x43; 16]);
+const AGENT_ALICE: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
+const AGENT_BOB: PrincipalId = PrincipalId::from_bytes([0x52; 16]);
+const ROUTE_PATH: &str = "/acme/repo.git";
+
+fn op_session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
+    LoopbackReceiveSession::authenticated(
+        principal,
+        IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
+    )
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn test_pubkey(seed: u8) -> [u8; 32] {
+    *DsseEd25519SigningKey::from_seed([seed; 32])
+        .verifying_key()
+        .as_bytes()
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn init_serving_node(root: &Path, repo: RepositoryId, fmt: GitHashAlgorithm) -> OneNode {
+    let config = NodeConfig::new(root.to_path_buf(), TENANT, repo).with_object_format(fmt);
+    let (mut node, _) = OneNode::init(config).unwrap();
+    node.bring_into_service_at_current_head().unwrap();
+    node
+}
+
+fn open_serving_node(root: &Path, repo: RepositoryId, fmt: GitHashAlgorithm) -> OneNode {
+    let config = NodeConfig::new(root.to_path_buf(), TENANT, repo).with_object_format(fmt);
+    let mut node = OneNode::open_existing(config).unwrap();
+    node.bring_into_service_at_current_head().unwrap();
+    node
+}
+
+fn http_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let payload = body.unwrap_or("");
+    let auth_line = match bearer {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
+    let content_line = if body.is_some() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+    } else {
+        "Content-Length: 0\r\n".to_owned()
+    };
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_line}{content_line}Connection: close\r\n\r\n{payload}",
+        addr.port()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_out = text
+        .split_once("\r\n\r\n")
+        .map_or_else(String::new, |(_, b)| b.to_owned());
+    (status, body_out)
+}
+
+#[test]
+fn external_subject_link_table_enforces_exact_one_to_one_mapping_and_unlink() {
+    let dir = TempDir::new("ext-links").unwrap();
+    let node = init_serving_node(dir.path(), REPO_ID, GitHashAlgorithm::Sha1);
+    let req = node.request_context();
+    let limits = AdmissionLimits::default();
+    let issuer = "https://idp.example.test/realms/acme";
+
+    node.runtime().block_on(async {
+        // 1. Fresh link succeeds.
+        let (_, out) = node
+            .link_external_subject_in(
+                &req,
+                &op_session(ADMIN, "link-alice-1"),
+                ALICE,
+                issuer.to_owned(),
+                "sub-alice-001".to_owned(),
+                limits,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+        // Exact lookup works both directions.
+        let resolved = node
+            .resolve_external_subject_in(&req, issuer, "sub-alice-001")
+            .await
+            .unwrap()
+            .expect("linked subject must resolve");
+        assert_eq!(resolved.principal, ALICE);
+        let binding = resolved.active.as_ref().expect("active binding");
+        assert_eq!(binding.issuer, issuer);
+        assert_eq!(binding.subject, "sub-alice-001");
+
+        // 2. Second subject claiming an already-linked principal is REFUSED.
+        let err_principal = node
+            .link_external_subject_in(
+                &req,
+                &op_session(ADMIN, "link-alice-dup-principal"),
+                ALICE,
+                issuer.to_owned(),
+                "sub-alice-002".to_owned(),
+                limits,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_principal, ExternalSubjectLinkRefusal::PrincipalAlreadyLinked { principal } if principal == ALICE),
+            "expected PrincipalAlreadyLinked, got {err_principal:?}"
+        );
+
+        // 3. Already-linked (issuer, subject) claiming another principal is REFUSED.
+        let err_subject = node
+            .link_external_subject_in(
+                &req,
+                &op_session(ADMIN, "link-bob-steal-alice-sub"),
+                BOB,
+                issuer.to_owned(),
+                "sub-alice-001".to_owned(),
+                limits,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_subject, ExternalSubjectLinkRefusal::SubjectAlreadyLinked { existing_principal, .. } if existing_principal == ALICE),
+            "expected SubjectAlreadyLinked(ALICE), got {err_subject:?}"
+        );
+
+        // 4. Permitted twin: distinct subject links to BOB cleanly.
+        let (_, bob_out) = node
+            .link_external_subject_in(
+                &req,
+                &op_session(ADMIN, "link-bob-1"),
+                BOB,
+                issuer.to_owned(),
+                "sub-bob-001".to_owned(),
+                limits,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(bob_out.outcome, DecisionOutcome::Committed { .. }));
+        assert_eq!(
+            node.resolve_external_subject_in(&req, issuer, "sub-bob-001")
+                .await
+                .unwrap()
+                .unwrap()
+                .principal,
+            BOB
+        );
+
+        // 5. Explicit unlink frees both principal and subject; fresh re-link succeeds.
+        let (_, unlink_out) = node
+            .unlink_external_subject_in(
+                &req,
+                &op_session(ADMIN, "unlink-alice-1"),
+                ALICE,
+                "directory rotation".to_owned(),
+                limits,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(unlink_out.outcome, DecisionOutcome::Committed { .. }));
+        assert!(
+            node.resolve_external_subject_in(&req, issuer, "sub-alice-001")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            node.read_external_subject_link_in(&req, ALICE)
+                .await
+                .unwrap()
+                .is_some_and(|s| !s.is_active())
+        );
+
+        // Now sub-alice-001 can link to CAROL, and ALICE can link to a fresh subject.
+        node.link_external_subject_in(
+            &req,
+            &op_session(ADMIN, "link-carol-reclaim"),
+            CAROL,
+            issuer.to_owned(),
+            "sub-alice-001".to_owned(),
+            limits,
+        )
+        .await
+        .unwrap();
+        node.link_external_subject_in(
+            &req,
+            &op_session(ADMIN, "link-alice-fresh"),
+            ALICE,
+            "https://idp2.example.test".to_owned(),
+            "sub-alice-v2".to_owned(),
+            limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            node.resolve_external_subject_in(&req, issuer, "sub-alice-001")
+                .await
+                .unwrap()
+                .unwrap()
+                .principal,
+            CAROL
+        );
+        assert_eq!(
+            node.resolve_external_subject_in(&req, "https://idp2.example.test", "sub-alice-v2")
+                .await
+                .unwrap()
+                .unwrap()
+                .principal,
+            ALICE
+        );
+    });
+
+    drop(req);
+    node.shutdown().unwrap();
+}
+
+fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
+    let dir = TempDir::new(if fmt == GitHashAlgorithm::Sha256 {
+        "full-sha256"
+    } else {
+        "full-sha1"
+    })
+    .unwrap();
+    let repo_root = dir.path().join("repo");
+    fs::create_dir_all(&repo_root).unwrap();
+    let http_creds_path = dir.path().join("http.creds");
+    let ssh_keys_path = dir.path().join("ssh.keys");
+
+    let node = init_serving_node(&repo_root, REPO_ID, fmt);
+    let req = node.request_context();
+    let limits = AdmissionLimits::default();
+    let now = now_secs();
+
+    let admin_acct = AccountNumber::try_new(1).unwrap();
+    let alice_acct = AccountNumber::try_new(2).unwrap();
+    let bob_acct = AccountNumber::try_new(3).unwrap();
+    let org_num = OrganisationNumber::try_new(1).unwrap();
+    let team_num = TeamNumber::try_new(1).unwrap();
+
+    let alice_acct_ssh_pk = test_pubkey(0xA1);
+    let alice_orphan_dk_pk = test_pubkey(0xA2);
+    let alice_file_ssh_pk = test_pubkey(0xA3);
+    let bob_acct_ssh_pk = test_pubkey(0xB1);
+    let bob_orphan_dk_pk = test_pubkey(0xB2);
+    let bob_file_ssh_pk = test_pubkey(0xB3);
+
+    let alice_orphan_pat_raw = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "a1".repeat(32));
+    let bob_orphan_pat_raw = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "b1".repeat(32));
+    let alice_file_http_tok = "a5".repeat(32);
+    let bob_file_http_tok = "b5".repeat(32);
+
+    let (
+        alice_session_tok,
+        bob_session_tok,
+        alice_acct_pat,
+        bob_acct_pat,
+        alice_agent_tok,
+        bob_agent_tok,
+        alice_agent_id,
+    ) = node.runtime().block_on(async {
+        // 1. Create ADMIN, ALICE, BOB accounts + assign repo to ADMIN + Private visibility + collaborator Write grants for ALICE & BOB.
+        for (num, principal, handle, key) in [
+            (admin_acct, ADMIN, "admin", "acct-admin"),
+            (alice_acct, ALICE, "alice", "acct-alice"),
+            (bob_acct, BOB, "bob", "acct-bob"),
+        ] {
+            let (_, out) = node
+                .admit_account_durable_in(
+                    &req,
+                    &op_session(ADMIN, key),
+                    &AccountCommand {
+                        number: num,
+                        expected_version: ExpectedVersion::NewStream,
+                        action: AccountAction::Create {
+                            principal,
+                            kind: AccountKind::Human,
+                            identity: AccountIdentityKey::OperatorHandle {
+                                handle: handle.to_owned(),
+                            },
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "assign-owner"),
+            REPO_ID,
+            admin_acct,
+            ROUTE_PATH.to_owned(),
+            limits,
+        )
+        .await
+        .unwrap();
+        node.set_repository_visibility_in(
+            &req,
+            &op_session(ADMIN, "set-private"),
+            REPO_ID,
+            RepositoryVisibility::Private,
+            None,
+            limits,
+        )
+        .await
+        .unwrap();
+        node.grant_repository_collaborator_in(
+            &req,
+            &op_session(ADMIN, "collab-alice"),
+            REPO_ID,
+            alice_acct,
+            CollaboratorPermission::Write,
+            None,
+            limits,
+        )
+        .await
+        .unwrap();
+        node.grant_repository_collaborator_in(
+            &req,
+            &op_session(ADMIN, "collab-bob"),
+            REPO_ID,
+            bob_acct,
+            CollaboratorPermission::Write,
+            None,
+            limits,
+        )
+        .await
+        .unwrap();
+
+        // 2. Create Org #1 (owned by ADMIN, members ALICE & BOB) and Team #1 (members ALICE & BOB).
+        let (_, org_out) = node
+            .admit_organisation_durable_in(
+                &req,
+                &op_session(ADMIN, "org-1-create"),
+                &OrganisationCommand {
+                    number: org_num,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: OrganisationAction::Create {
+                        slug: "acme".to_owned(),
+                        display_name: "Acme Corp".to_owned(),
+                        initial_owners: vec![ADMIN],
+                    },
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(org_out.outcome, DecisionOutcome::Committed { .. }));
+        node.admit_organisation_durable_in(
+            &req,
+            &op_session(ADMIN, "org-1-add-alice"),
+            &OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::Exactly(
+                    fgit_forge::AggregateVersion::try_new(1).unwrap(),
+                ),
+                action: OrganisationAction::AddMember {
+                    principal: ALICE,
+                    role: OrganisationRole::Member,
+                },
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+        node.admit_organisation_durable_in(
+            &req,
+            &op_session(ADMIN, "org-1-add-bob"),
+            &OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::Exactly(
+                    fgit_forge::AggregateVersion::try_new(2).unwrap(),
+                ),
+                action: OrganisationAction::AddMember {
+                    principal: BOB,
+                    role: OrganisationRole::Member,
+                },
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+
+        let (_, team_out) = node
+            .admit_team_durable_in(
+                &req,
+                &op_session(ADMIN, "team-1-create"),
+                &TeamCommand {
+                    number: team_num,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: TeamAction::Create {
+                        organisation: org_num,
+                        slug: "core".to_owned(),
+                        display_name: "Core Engineers".to_owned(),
+                        initial_members: vec![ALICE, BOB],
+                    },
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(team_out.outcome, DecisionOutcome::Committed { .. }));
+
+        // 3. Issue Account sessions for ALICE & BOB.
+        let alice_ses = generate_account_session_token();
+        let bob_ses = generate_account_session_token();
+        for (acct, tok, key) in [
+            (alice_acct, &alice_ses, "ses-alice"),
+            (bob_acct, &bob_ses, "ses-bob"),
+        ] {
+            let snap = node.read_account_in(&req, acct).await.unwrap().unwrap();
+            let (_, out) = node
+                .admit_account_durable_in(
+                    &req,
+                    &op_session(ADMIN, key),
+                    &AccountCommand {
+                        number: acct,
+                        expected_version: ExpectedVersion::Exactly(snap.version),
+                        action: AccountAction::StartSession {
+                            session_id: 1,
+                            token_sha256: sha256_digest(tok.as_bytes()),
+                            strength_tag: AuthenticationStrength::SingleFactor.tag(),
+                            issued_at: now.saturating_sub(10),
+                            expires_at: now + 3600,
+                            label: "browser".to_owned(),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        // 4. Add Account SSH keys for ALICE & BOB.
+        for (acct, pk, key) in [
+            (alice_acct, alice_acct_ssh_pk, "ssh-alice"),
+            (bob_acct, bob_acct_ssh_pk, "ssh-bob"),
+        ] {
+            let snap = node.read_account_in(&req, acct).await.unwrap().unwrap();
+            let (_, out) = node
+                .admit_account_durable_in(
+                    &req,
+                    &op_session(ADMIN, key),
+                    &AccountCommand {
+                        number: acct,
+                        expected_version: ExpectedVersion::Exactly(snap.version),
+                        action: AccountAction::AddSshKey {
+                            key_id: 1,
+                            public_key: pk,
+                            label: "laptop".to_owned(),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        // 5. Issue Account PATs for ALICE & BOB.
+        let alice_pat = node
+            .create_account_token_in(
+                &req,
+                &op_session(ADMIN, "pat-alice"),
+                CreateAccountTokenRequest {
+                    account_number: alice_acct,
+                    explicit_number: Some(PrincipalTokenNumber::try_new(1).unwrap()),
+                    scopes: vec![
+                        "issues-read".to_owned(),
+                        "read".to_owned(),
+                        "receive".to_owned(),
+                    ],
+                    ref_scope_spec: "all".to_owned(),
+                    expires_at: None,
+                    label: "alice-pat".to_owned(),
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+        let bob_pat = node
+            .create_account_token_in(
+                &req,
+                &op_session(ADMIN, "pat-bob"),
+                CreateAccountTokenRequest {
+                    account_number: bob_acct,
+                    explicit_number: Some(PrincipalTokenNumber::try_new(2).unwrap()),
+                    scopes: vec![
+                        "issues-read".to_owned(),
+                        "read".to_owned(),
+                        "receive".to_owned(),
+                    ],
+                    ref_scope_spec: "all".to_owned(),
+                    expires_at: None,
+                    label: "bob-pat".to_owned(),
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+
+        // 6. Plant STANDALONE / ORPHAN canonical PrincipalTokens directly (numbers 50 & 51).
+        for (num, principal, raw, key) in [
+            (50_u64, ALICE, &alice_orphan_pat_raw, "orphan-pat-alice"),
+            (51_u64, BOB, &bob_orphan_pat_raw, "orphan-pat-bob"),
+        ] {
+            let (_, out) = node
+                .admit_principal_token_durable_in(
+                    &req,
+                    &op_session(ADMIN, key),
+                    &PrincipalTokenCommand {
+                        number: PrincipalTokenNumber::try_new(num).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: PrincipalTokenAction::Create {
+                            principal,
+                            token_sha256: sha256_digest(raw.as_bytes()),
+                            scopes: vec!["read".to_owned()],
+                            ref_scope_spec: "all".to_owned(),
+                            expires_at: None,
+                            label: "orphan-pat".to_owned(),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        // 7. Plant STANDALONE / ORPHAN canonical DeployKeys (numbers 60 & 61).
+        for (num, principal, pk, key) in [
+            (60_u64, ALICE, alice_orphan_dk_pk, "orphan-dk-alice"),
+            (61_u64, BOB, bob_orphan_dk_pk, "orphan-dk-bob"),
+        ] {
+            let (_, out) = node
+                .admit_deploy_key_durable_in(
+                    &req,
+                    &op_session(ADMIN, key),
+                    &DeployKeyCommand {
+                        number: DeployKeyNumber::try_new(num).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: DeployKeyAction::Create {
+                            principal,
+                            public_key: pk,
+                            scope_bits: DEPLOY_KEY_SCOPE_ALL,
+                            ref_scope_spec: "all".to_owned(),
+                            label: "orphan-deploy-key".to_owned(),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        // 8. Issue Sponsored Agent Credentials for ALICE & BOB (signed by sponsor principal).
+        let alice_agent = node
+            .create_account_agent_credential_in(
+                &req,
+                &op_session(ALICE, "agent-alice"),
+                CreateAccountAgentCredentialRequest {
+                    account_number: alice_acct,
+                    agent_principal: AGENT_ALICE,
+                    operations: ISSUES_READ | ISSUES_WRITE | SOURCE_READ,
+                    issued_at: now.saturating_sub(10),
+                    expires_at: now + 3600,
+                    source_scope: None,
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+        let bob_agent = node
+            .create_account_agent_credential_in(
+                &req,
+                &op_session(BOB, "agent-bob"),
+                CreateAccountAgentCredentialRequest {
+                    account_number: bob_acct,
+                    agent_principal: AGENT_BOB,
+                    operations: ISSUES_READ | ISSUES_WRITE | SOURCE_READ,
+                    issued_at: now.saturating_sub(10),
+                    expires_at: now + 3600,
+                    source_scope: None,
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+
+        // 9. Write derived HTTP credentials file & SSH deploy-keys file containing
+        //    planted orphan file-only credentials for BOTH ALICE and BOB.
+        let http_content = format!(
+            "frankengit-http-credentials-v4 {} {} {}\n{} {} read all token never\n{} {} read all token never\n",
+            TENANT,
+            REPO_ID,
+            node.repository_incarnation_id(),
+            hex_bytes(&sha256_digest(alice_file_http_tok.as_bytes())),
+            ALICE,
+            hex_bytes(&sha256_digest(bob_file_http_tok.as_bytes())),
+            BOB,
+        );
+        write_private_derived_file_atomic(&http_creds_path, http_content.as_bytes()).unwrap();
+
+        let ssh_content = format!(
+            "frankengit-ssh-deploy-keys-v2\n{} {} read,write all\n{} {} read,write all\n",
+            hex_bytes(&alice_file_ssh_pk),
+            ALICE,
+            hex_bytes(&bob_file_ssh_pk),
+            BOB,
+        );
+        write_private_derived_file_atomic(&ssh_keys_path, ssh_content.as_bytes()).unwrap();
+
+        (
+            alice_ses,
+            bob_ses,
+            alice_pat.raw_token,
+            bob_pat.raw_token,
+            alice_agent.raw_token,
+            bob_agent.raw_token,
+            alice_agent.credential_id,
+        )
+    });
+
+    drop(req);
+    node.shutdown().unwrap();
+
+    // Start a REAL multi-route HTTP server serving `/acme/repo.git` with BOTH
+    // derived file credentials (`http_creds_path`) AND live canonical identity authority.
+    let srv_node = open_serving_node(&repo_root, REPO_ID, fmt);
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let identity_cfg = IdentityAuthorityConfig {
+        storage_root: repo_root.clone(),
+        tenant_id: TENANT,
+        repository_id: REPO_ID,
+        object_format: fmt,
+        expected_incarnation: None,
+    };
+    let route =
+        HttpRepositoryRoute::try_new(ROUTE_PATH.into(), &srv_node, &http_creds_path, services)
+            .unwrap()
+            .with_identity_authority(identity_cfg.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag_srv = Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        let res =
+            srv_node.serve_http_repositories_until_stopped(&listener, 4, vec![route], &|| {
+                Ok(stop_flag_srv.load(Ordering::Acquire))
+            });
+        let _ = srv_node.shutdown();
+        res
+    });
+
+    // Helper: live canonical SSH + file SSH authorizer checks.
+    let check_ssh_canonical_account = |pk: &[u8; 32]| -> Result<PrincipalId, String> {
+        let cfg = NodeConfig::new(repo_root.clone(), TENANT, REPO_ID).with_object_format(fmt);
+        let auth = CanonicalDeployKeyAuthorizer::new(cfg, REPO_ID, REPO_ID, None)
+            .with_identity_authority(identity_cfg.clone());
+        auth.authorize_command(pk, REPO_ID, SshGitService::UploadPack)
+            .map_err(|e| format!("{e:?}"))
+    };
+    let check_ssh_file = |pk: &[u8; 32]| -> Result<PrincipalId, String> {
+        let auth = FileDeployKeyAuthorizer::try_new(ssh_keys_path.clone(), REPO_ID, REPO_ID)
+            .map_err(|e| e.to_string())?;
+        auth.authorize_command(pk, REPO_ID, SshGitService::UploadPack)
+            .map_err(|e| format!("{e:?}"))
+    };
+
+    // === BEFORE DEPROVISION: prove EVERY Alice & Bob credential WORKS LIVE ===
+    let (st, body) = http_call(
+        addr,
+        "GET",
+        &format!("{ROUTE_PATH}/api/v1/account/tokens"),
+        Some(&alice_session_tok),
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "Alice session must work before deprovision: {body}"
+    );
+    let (st, body) = http_call(
+        addr,
+        "GET",
+        &format!("{ROUTE_PATH}/api/v1/account/tokens"),
+        Some(&bob_session_tok),
+        None,
+    );
+    assert_eq!(st, 200, "Bob session must work before deprovision: {body}");
+
+    for (label, tok) in [
+        ("Alice account PAT", alice_acct_pat.as_str()),
+        ("Bob account PAT", bob_acct_pat.as_str()),
+        ("Alice orphan PAT", alice_orphan_pat_raw.as_str()),
+        ("Bob orphan PAT", bob_orphan_pat_raw.as_str()),
+        (
+            "Alice planted file HTTP token",
+            alice_file_http_tok.as_str(),
+        ),
+        ("Bob planted file HTTP token", bob_file_http_tok.as_str()),
+    ] {
+        let (st, body) = http_call(
+            addr,
+            "GET",
+            &format!("{ROUTE_PATH}/info/refs?service=git-upload-pack"),
+            Some(tok),
+            None,
+        );
+        assert_eq!(st, 200, "{label} must work before deprovision: {body}");
+    }
+    for (label, tok) in [
+        ("Alice agent cred", alice_agent_tok.as_str()),
+        ("Bob agent cred", bob_agent_tok.as_str()),
+    ] {
+        let (st, body) = http_call(
+            addr,
+            "GET",
+            &format!("{ROUTE_PATH}/api/v1/issues"),
+            Some(tok),
+            None,
+        );
+        assert_eq!(st, 200, "{label} must work before deprovision: {body}");
+    }
+    assert_eq!(
+        check_ssh_canonical_account(&alice_acct_ssh_pk).unwrap(),
+        ALICE
+    );
+    assert_eq!(check_ssh_canonical_account(&bob_acct_ssh_pk).unwrap(), BOB);
+    assert_eq!(
+        check_ssh_canonical_account(&alice_orphan_dk_pk).unwrap(),
+        ALICE
+    );
+    assert_eq!(check_ssh_canonical_account(&bob_orphan_dk_pk).unwrap(), BOB);
+    assert_eq!(check_ssh_file(&alice_file_ssh_pk).unwrap(), ALICE);
+    assert_eq!(check_ssh_file(&bob_file_ssh_pk).unwrap(), BOB);
+
+    // === SINGLE-OPERATION DEPROVISION OF ALICE ===
+    let op_node = open_serving_node(&repo_root, REPO_ID, fmt);
+    let op_req = op_node.request_context();
+    let deprov_params = DeprovisionPrincipalRequest {
+        target_principal: ALICE,
+        reason: "employee departed".to_owned(),
+        http_credentials_files: vec![http_creds_path.clone()],
+        ssh_deploy_keys_files: vec![ssh_keys_path.clone()],
+        target_repositories: Vec::new(),
+    };
+    let receipt = op_node
+        .runtime()
+        .block_on(op_node.deprovision_principal_in(
+            &op_req,
+            &op_session(ADMIN, "deprov-alice-001"),
+            &deprov_params,
+            limits,
+        ))
+        .expect("full deprovision of Alice must succeed completely");
+    assert!(!receipt.idempotent_replay);
+    assert!(receipt.receipt.is_complete());
+    assert!(receipt.receipt.containment_failures.is_empty());
+
+    // Verify receipt explicitly accounts for EVERY revoked credential & membership kind.
+    for required_kind in [
+        DeprovisionedCredentialKind::AccountSession,
+        DeprovisionedCredentialKind::AccountSshKey,
+        DeprovisionedCredentialKind::PersonalAccessToken,
+        DeprovisionedCredentialKind::CanonicalDeployKey,
+        DeprovisionedCredentialKind::AgentCredential,
+        DeprovisionedCredentialKind::RepositoryCollaborator,
+        DeprovisionedCredentialKind::TeamMembership,
+        DeprovisionedCredentialKind::OrganisationMembership,
+        DeprovisionedCredentialKind::HttpFileToken,
+        DeprovisionedCredentialKind::SshFileDeployKey,
+    ] {
+        assert!(
+            receipt
+                .receipt
+                .revoked_credentials
+                .iter()
+                .any(|e| e.kind == required_kind),
+            "receipt must record revoked {required_kind:?}, got: {:?}",
+            receipt.receipt.revoked_credentials
+        );
+    }
+    assert!(
+        receipt
+            .receipt
+            .revoked_credentials
+            .iter()
+            .any(|e| e.kind == DeprovisionedCredentialKind::AgentCredential
+                && e.id_digest == alice_agent_id.to_string()),
+        "receipt must record Alice's agent credential ID digest"
+    );
+
+    // === IMMEDIATELY ON THE VERY NEXT REQUEST: EVERY ALICE CREDENTIAL REFUSED, EVERY BOB CREDENTIAL PERMITTED ===
+    let (st, _) = http_call(
+        addr,
+        "GET",
+        &format!("{ROUTE_PATH}/api/v1/account/tokens"),
+        Some(&alice_session_tok),
+        None,
+    );
+    assert_eq!(st, 401, "Alice session must be refused immediately");
+    let (st, body) = http_call(
+        addr,
+        "GET",
+        &format!("{ROUTE_PATH}/api/v1/account/tokens"),
+        Some(&bob_session_tok),
+        None,
+    );
+    assert_eq!(st, 200, "Bob session must STILL work: {body}");
+
+    for (label, tok) in [
+        ("Alice account PAT", alice_acct_pat.as_str()),
+        ("Alice orphan PAT", alice_orphan_pat_raw.as_str()),
+        (
+            "Alice planted file HTTP token",
+            alice_file_http_tok.as_str(),
+        ),
+    ] {
+        let (st, _) = http_call(
+            addr,
+            "GET",
+            &format!("{ROUTE_PATH}/info/refs?service=git-upload-pack"),
+            Some(tok),
+            None,
+        );
+        assert_eq!(st, 401, "{label} must be refused immediately");
+    }
+    for (label, tok) in [
+        ("Bob account PAT", bob_acct_pat.as_str()),
+        ("Bob orphan PAT", bob_orphan_pat_raw.as_str()),
+        ("Bob planted file HTTP token", bob_file_http_tok.as_str()),
+    ] {
+        let (st, body) = http_call(
+            addr,
+            "GET",
+            &format!("{ROUTE_PATH}/info/refs?service=git-upload-pack"),
+            Some(tok),
+            None,
+        );
+        assert_eq!(st, 200, "{label} must STILL work: {body}");
+    }
+
+    let (st, _) = http_call(
+        addr,
+        "GET",
+        &format!("{ROUTE_PATH}/api/v1/issues"),
+        Some(&alice_agent_tok),
+        None,
+    );
+    assert_eq!(st, 401, "Alice agent cred must be refused immediately");
+    let (st, body) = http_call(
+        addr,
+        "GET",
+        &format!("{ROUTE_PATH}/api/v1/issues"),
+        Some(&bob_agent_tok),
+        None,
+    );
+    assert_eq!(st, 200, "Bob agent cred must STILL work: {body}");
+
+    assert!(
+        check_ssh_canonical_account(&alice_acct_ssh_pk).is_err(),
+        "Alice account SSH key must be refused immediately"
+    );
+    assert!(
+        check_ssh_canonical_account(&alice_orphan_dk_pk).is_err(),
+        "Alice orphan deploy key must be refused immediately"
+    );
+    assert!(
+        check_ssh_file(&alice_file_ssh_pk).is_err(),
+        "Alice planted file SSH key must be refused immediately"
+    );
+    assert_eq!(check_ssh_canonical_account(&bob_acct_ssh_pk).unwrap(), BOB);
+    assert_eq!(check_ssh_canonical_account(&bob_orphan_dk_pk).unwrap(), BOB);
+    assert_eq!(check_ssh_file(&bob_file_ssh_pk).unwrap(), BOB);
+
+    // Canonical org & team membership removed for Alice, preserved for Bob.
+    op_node.runtime().block_on(async {
+        let orgs = op_node.read_organisations_in(&op_req).await.unwrap();
+        let org = orgs.iter().find(|o| o.number == org_num).unwrap();
+        assert!(!org.members.contains_key(&ALICE));
+        assert_eq!(org.members.get(&BOB), Some(&OrganisationRole::Member));
+
+        let teams = op_node.read_teams_in(&op_req).await.unwrap();
+        let team = teams.iter().find(|t| t.number == team_num).unwrap();
+        assert!(!team.members.contains(&ALICE));
+        assert!(team.members.contains(&BOB));
+    });
+
+    // === IDEMPOTENT RERUN: returns original receipt verbatim and revokes NOTHING new ===
+    let post_deprov_pat = op_node
+        .runtime()
+        .block_on(op_node.create_account_token_in(
+            &op_req,
+            &op_session(ADMIN, "post-deprov-fresh-pat"),
+            CreateAccountTokenRequest {
+                account_number: alice_acct,
+                explicit_number: Some(PrincipalTokenNumber::try_new(99).unwrap()),
+                scopes: vec!["read".to_owned()],
+                ref_scope_spec: "all".to_owned(),
+                expires_at: None,
+                label: "post-deprov-test".to_owned(),
+            },
+            limits,
+        ))
+        .unwrap();
+
+    let replay = op_node
+        .runtime()
+        .block_on(op_node.deprovision_principal_in(
+            &op_req,
+            &op_session(ADMIN, "deprov-alice-001"),
+            &deprov_params,
+            limits,
+        ))
+        .expect("idempotent rerun must return original receipt verbatim");
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.receipt, receipt.receipt);
+
+    // Prove the idempotent rerun did NOT touch the newly issued PAT #99.
+    let pat99_active = op_node.runtime().block_on(async {
+        op_node
+            .read_principal_tokens_in(&op_req)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.number == post_deprov_pat.number)
+            .unwrap()
+            .is_active()
+    });
+    assert!(
+        pat99_active,
+        "idempotent replay must NEVER revoke new credentials issued after original deprovision"
+    );
+
+    // === MEMBERSHIP-ONLY REACTIVATION: restores Org & Team ONLY, NEVER any revoked credential ===
+    let react = op_node
+        .runtime()
+        .block_on(op_node.reactivate_principal_in(
+            &op_req,
+            &op_session(ADMIN, "react-alice-001"),
+            ALICE,
+            "rehired".to_owned(),
+            limits,
+        ))
+        .expect("reactivation of deprovisioned Alice must succeed");
+    assert!(!react.idempotent_replay);
+    assert_eq!(react.record.restored_organisations.len(), 1);
+    assert_eq!(react.record.restored_organisations[0].organisation, org_num);
+    assert_eq!(
+        react.record.restored_organisations[0].role,
+        OrganisationRole::Member
+    );
+    assert_eq!(react.record.restored_teams, vec![team_num]);
+
+    // Idempotent reactivation replay returns verbatim.
+    let react_replay = op_node
+        .runtime()
+        .block_on(op_node.reactivate_principal_in(
+            &op_req,
+            &op_session(ADMIN, "react-alice-001"),
+            ALICE,
+            "rehired".to_owned(),
+            limits,
+        ))
+        .unwrap();
+    assert!(react_replay.idempotent_replay);
+    assert_eq!(react_replay.record, react.record);
+
+    // Org & team restored for Alice...
+    op_node.runtime().block_on(async {
+        let orgs = op_node.read_organisations_in(&op_req).await.unwrap();
+        let org = orgs.iter().find(|o| o.number == org_num).unwrap();
+        assert_eq!(org.members.get(&ALICE), Some(&OrganisationRole::Member));
+        let teams = op_node.read_teams_in(&op_req).await.unwrap();
+        let team = teams.iter().find(|t| t.number == team_num).unwrap();
+        assert!(team.members.contains(&ALICE));
+    });
+    // ...while EVERY previously revoked credential STILL refuses!
+    for (label, path, tok) in [
+        (
+            "Alice revoked session",
+            format!("{ROUTE_PATH}/api/v1/account/tokens"),
+            alice_session_tok.as_str(),
+        ),
+        (
+            "Alice revoked account PAT",
+            format!("{ROUTE_PATH}/info/refs?service=git-upload-pack"),
+            alice_acct_pat.as_str(),
+        ),
+        (
+            "Alice revoked orphan PAT",
+            format!("{ROUTE_PATH}/info/refs?service=git-upload-pack"),
+            alice_orphan_pat_raw.as_str(),
+        ),
+        (
+            "Alice revoked file HTTP token",
+            format!("{ROUTE_PATH}/info/refs?service=git-upload-pack"),
+            alice_file_http_tok.as_str(),
+        ),
+        (
+            "Alice revoked agent cred",
+            format!("{ROUTE_PATH}/api/v1/issues"),
+            alice_agent_tok.as_str(),
+        ),
+    ] {
+        let (st, _) = http_call(addr, "GET", &path, Some(tok), None);
+        assert_eq!(
+            st, 401,
+            "{label} must remain refused even after membership-only reactivation"
+        );
+    }
+    assert!(check_ssh_canonical_account(&alice_acct_ssh_pk).is_err());
+    assert!(check_ssh_canonical_account(&alice_orphan_dk_pk).is_err());
+    assert!(check_ssh_file(&alice_file_ssh_pk).is_err());
+
+    drop(op_req);
+    op_node.shutdown().unwrap();
+    stop_flag.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    server_handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn principal_deprovision_full_fanout_sha1() {
+    run_full_deprovision_scenario(GitHashAlgorithm::Sha1);
+}
+
+#[test]
+fn principal_deprovision_full_fanout_sha256() {
+    run_full_deprovision_scenario(GitHashAlgorithm::Sha256);
+}
+
+#[test]
+fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
+    let dir = TempDir::new("containment").unwrap();
+    let repo_root = dir.path().join("repo");
+    fs::create_dir_all(&repo_root).unwrap();
+    let locked_dir = dir.path().join("locked");
+    fs::create_dir_all(&locked_dir).unwrap();
+    let http_creds_path = locked_dir.join("http.creds");
+
+    let node = init_serving_node(&repo_root, REPO_ID, GitHashAlgorithm::Sha1);
+    let req = node.request_context();
+    let limits = AdmissionLimits::default();
+
+    let planted_tok = "c7".repeat(32);
+    let planted_digest = hex_bytes(&sha256_digest(planted_tok.as_bytes()));
+    let http_content = format!(
+        "frankengit-http-credentials-v4 {} {} {}\n{} {} read all token never\n",
+        TENANT,
+        REPO_ID,
+        node.repository_incarnation_id(),
+        planted_digest,
+        ALICE,
+    );
+    write_private_derived_file_atomic(&http_creds_path, http_content.as_bytes()).unwrap();
+
+    // Mode B setup: CAROL is the SOLE owner of Org #2 (cannot be removed until ownership transfers).
+    let org2 = OrganisationNumber::try_new(2).unwrap();
+    node.runtime().block_on(async {
+        node.admit_organisation_durable_in(
+            &req,
+            &op_session(CAROL, "org-2-create-sole-owner"),
+            &OrganisationCommand {
+                number: org2,
+                expected_version: ExpectedVersion::NewStream,
+                action: OrganisationAction::Create {
+                    slug: "solo-org".to_owned(),
+                    display_name: "Solo Owner Org".to_owned(),
+                    initial_owners: vec![CAROL],
+                },
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+    });
+
+    // Mode A: make `locked_dir` read-only (0o500) so atomic credential file rewrite fails!
+    #[cfg(unix)]
+    let _perm_guard = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        DirPermGuard {
+            path: locked_dir.clone(),
+            restore_mode: 0o700,
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        let params_a = DeprovisionPrincipalRequest {
+            target_principal: ALICE,
+            reason: "containment test".to_owned(),
+            http_credentials_files: vec![http_creds_path.clone()],
+            ssh_deploy_keys_files: Vec::new(),
+            target_repositories: Vec::new(),
+        };
+        let err_a = node
+            .runtime()
+            .block_on(node.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "deprov-alice-locked-1"),
+                &params_a,
+                limits,
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_a) = err_a else {
+            panic!("expected ContainmentFailure for unwritable file, got {err_a:?}");
+        };
+        assert!(!rcpt_a.receipt.is_complete());
+        assert!(
+            rcpt_a
+                .receipt
+                .containment_failures
+                .iter()
+                .any(|f| f.kind == DeprovisionedCredentialKind::HttpFileToken
+                    && f.id_digest == planted_digest),
+            "containment failure must name the still-live planted file token digest: {:?}",
+            rcpt_a.receipt.containment_failures
+        );
+
+        // Idempotent replay of the failed key must still report ContainmentFailure verbatim.
+        let err_replay = node
+            .runtime()
+            .block_on(node.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "deprov-alice-locked-1"),
+                &params_a,
+                limits,
+            ))
+            .unwrap_err();
+        let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_replay) = err_replay else {
+            panic!("expected ContainmentFailure replay, got {err_replay:?}");
+        };
+        assert!(rcpt_replay.idempotent_replay);
+        assert_eq!(rcpt_replay.receipt, rcpt_a.receipt);
+
+        // Restore write permission and retry with a fresh idempotency key -> succeeds completely!
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let ok_retry = node
+            .runtime()
+            .block_on(node.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "deprov-alice-unlocked-2"),
+                &params_a,
+                limits,
+            ))
+            .expect("retry after fixing directory permissions must succeed");
+        assert!(ok_retry.receipt.is_complete());
+        assert!(
+            ok_retry
+                .receipt
+                .revoked_credentials
+                .iter()
+                .any(|r| r.kind == DeprovisionedCredentialKind::HttpFileToken
+                    && r.id_digest == planted_digest)
+        );
+    }
+
+    // Mode B: CAROL is sole owner of Org #2 -> typed ContainmentFailure naming canonical:org/2!
+    let params_b = DeprovisionPrincipalRequest {
+        target_principal: CAROL,
+        reason: "sole owner deprovision test".to_owned(),
+        http_credentials_files: Vec::new(),
+        ssh_deploy_keys_files: Vec::new(),
+        target_repositories: Vec::new(),
+    };
+    let err_b = node
+        .runtime()
+        .block_on(node.deprovision_principal_in(
+            &req,
+            &op_session(CAROL, "deprov-carol-sole-owner"),
+            &params_b,
+            limits,
+        ))
+        .unwrap_err();
+    let PrincipalDeprovisionRefusal::ContainmentFailure(rcpt_b) = err_b else {
+        panic!("expected ContainmentFailure for sole org owner, got {err_b:?}");
+    };
+    assert!(
+        rcpt_b.receipt.containment_failures.iter().any(|f| f.kind
+            == DeprovisionedCredentialKind::OrganisationMembership
+            && f.location == "canonical:org/2"),
+        "containment failure must explicitly name still-live canonical:org/2: {:?}",
+        rcpt_b.receipt.containment_failures
+    );
+
+    drop(req);
+    node.shutdown().unwrap();
+}

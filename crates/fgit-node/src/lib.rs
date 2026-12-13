@@ -17,6 +17,11 @@
 extern crate self as fgit_node;
 
 pub mod account_records;
+pub mod principal_deprovision;
+pub use principal_deprovision::{
+    DeprovisionPrincipalRequest, DeprovisionTargetRepository, ExternalSubjectLinkRefusal,
+    PrincipalDeprovisionReceipt, PrincipalDeprovisionRefusal, PrincipalReactivationReceipt,
+};
 mod admission_authentication;
 pub mod agent_credentials;
 pub mod agent_journal;

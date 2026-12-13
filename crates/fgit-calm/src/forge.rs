@@ -48,6 +48,8 @@ pub enum ForgeOperation {
     AccountChange,
     RepositoryOwnershipChange,
     RepositoryAccessChange,
+    ExternalSubjectLinkChange,
+    PrincipalLifecycleChange,
     NotificationPreferenceChange,
     ReviewProtection,
     MergeQueueChange,
@@ -124,6 +126,8 @@ pub const fn forge_admission_rule(operation: ForgeOperation) -> ForgeAdmissionRu
         | ForgeOperation::AccountChange
         | ForgeOperation::RepositoryOwnershipChange
         | ForgeOperation::RepositoryAccessChange
+        | ForgeOperation::ExternalSubjectLinkChange
+        | ForgeOperation::PrincipalLifecycleChange
         | ForgeOperation::NotificationPreferenceChange
         | ForgeOperation::ReviewProtection
         | ForgeOperation::MergeQueueChange
@@ -177,6 +181,8 @@ mod tests {
             ForgeOperation::AccountChange,
             ForgeOperation::RepositoryOwnershipChange,
             ForgeOperation::RepositoryAccessChange,
+            ForgeOperation::ExternalSubjectLinkChange,
+            ForgeOperation::PrincipalLifecycleChange,
             ForgeOperation::NotificationPreferenceChange,
             ForgeOperation::ReviewProtection,
             ForgeOperation::MergeQueueChange,
