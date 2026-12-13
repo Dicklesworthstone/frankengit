@@ -184,14 +184,19 @@ fn every_connection_message_requires_authentication_and_an_actual_channel() {
         };
         let (mut session, mut peer) = transport();
         assert_protocol_refusal(peer.send(&mut session, &packet));
-        assert!(session.channel_input_data.is_empty());
+        assert!(
+            session
+                .channels
+                .get(&0)
+                .is_none_or(|c| c.input_data.is_empty())
+        );
         assert_eq!(session.phase, SessionPhase::Closed);
 
         // Authenticated but unopened is a different invalid state.
         let (mut session, mut peer) = transport();
         authenticate(&mut session, &mut peer);
         assert_protocol_refusal(peer.send(&mut session, &packet));
-        assert!(session.client_channel_id.is_none());
+        assert!(session.client_channel_id().is_none());
 
         // The same bytes are legal once that exact channel exists.
         let (mut session, mut peer) = connected();
@@ -200,7 +205,7 @@ fn every_connection_message_requires_authentication_and_an_actual_channel() {
     }
     let (mut session, mut peer) = transport();
     assert_protocol_refusal(peer.send(&mut session, &open(REMOTE_CHANNEL, 100, 40)));
-    assert!(session.client_channel_id.is_none());
+    assert!(session.client_channel_id().is_none());
 }
 
 #[test]
@@ -301,8 +306,8 @@ fn another_channel_is_refused_without_overwriting_the_first() {
     let responses = peer.receive(&mut session);
     assert_eq!(responses.len(), 1);
     assert_response_channel(&responses[0], msg::CHANNEL_OPEN_FAILURE, 99);
-    assert_eq!(session.client_channel_id, Some(REMOTE_CHANNEL));
-    assert_eq!(session.client_window_size, DEFAULT_WINDOW_SIZE);
+    assert_eq!(session.client_channel_id(), Some(REMOTE_CHANNEL));
+    assert_eq!(session.client_window(), DEFAULT_WINDOW_SIZE);
     peer.send(&mut session, &data(0, b"first channel"))
         .expect("first channel is intact");
     assert_eq!(session.take_channel_input(), b"first channel".to_vec());
@@ -329,10 +334,15 @@ fn local_and_remote_channel_identifiers_are_never_interchangeable() {
             _ => channel_message(kind, REMOTE_CHANNEL).into_bytes(),
         };
         assert_protocol_refusal(peer.send(&mut session, &packet));
-        assert!(session.channel_input_data.is_empty());
-        assert_eq!(session.client_window_size, DEFAULT_WINDOW_SIZE);
-        assert!(!session.channel_teardown.eof_received);
-        assert!(!session.channel_teardown.close_received);
+        assert!(
+            session
+                .channels
+                .get(&0)
+                .is_none_or(|c| c.input_data.is_empty())
+        );
+        assert_eq!(session.client_window(), DEFAULT_WINDOW_SIZE);
+        assert!(!session.is_channel_eof_received());
+        assert!(!session.is_channel_closed());
     }
     let (mut session, mut peer) = connected();
     for (name, kind) in [
@@ -367,8 +377,13 @@ fn malformed_or_trailing_packets_do_not_mutate_or_leave_a_resumable_session() {
     ] {
         let (mut session, mut peer) = connected();
         assert!(peer.send(&mut session, &packet).is_err());
-        assert!(!session.channel_teardown.eof_received);
-        assert!(session.channel_input_data.is_empty());
+        assert!(!session.is_channel_eof_received());
+        assert!(
+            session
+                .channels
+                .get(&0)
+                .is_none_or(|c| c.input_data.is_empty())
+        );
         assert_eq!(session.phase, SessionPhase::Closed);
         assert!(matches!(
             peer.send(&mut session, &data(0, b"retry")),
@@ -378,7 +393,7 @@ fn malformed_or_trailing_packets_do_not_mutate_or_leave_a_resumable_session() {
     }
     let (mut session, mut peer) = connected();
     peer.send(&mut session, &valid).expect("well-formed EOF");
-    assert!(session.channel_teardown.eof_received);
+    assert!(session.is_channel_eof_received());
 }
 
 #[test]
@@ -395,8 +410,19 @@ fn advertised_packet_limit_and_eof_are_enforced_before_buffering() {
             assert_eq!(session.take_channel_input(), bytes);
         } else {
             assert_protocol_refusal(result);
-            assert!(session.channel_input_data.is_empty());
-            assert_eq!(session.server_window_size, DEFAULT_WINDOW_SIZE);
+            assert!(
+                session
+                    .channels
+                    .get(&0)
+                    .is_none_or(|c| c.input_data.is_empty())
+            );
+            assert_eq!(
+                session
+                    .channels
+                    .get(&0)
+                    .map_or(DEFAULT_WINDOW_SIZE, |c| c.server_window_size),
+                DEFAULT_WINDOW_SIZE
+            );
         }
     }
     let (mut session, mut peer) = connected();
@@ -406,23 +432,28 @@ fn advertised_packet_limit_and_eof_are_enforced_before_buffering() {
     )
     .expect("EOF");
     assert_protocol_refusal(peer.send(&mut session, &data(0, b"after EOF")));
-    assert!(session.channel_input_data.is_empty());
+    assert!(
+        session
+            .channels
+            .get(&0)
+            .is_none_or(|c| c.input_data.is_empty())
+    );
 }
 
 #[test]
 fn window_overflow_is_refused_but_the_exact_uint32_boundary_is_valid() {
     for increment in [1, 2] {
         let (mut session, mut peer) = connected();
-        session.client_window_size = u32::MAX - 1;
+        session.channels.get_mut(&0).unwrap().client_window_size = u32::MAX - 1;
         let mut w = channel_message(msg::CHANNEL_WINDOW_ADJUST, 0);
         w.write_u32(increment);
         let result = peer.send(&mut session, &w.into_bytes());
         if increment == 1 {
             result.expect("exact boundary");
-            assert_eq!(session.client_window_size, u32::MAX);
+            assert_eq!(session.client_window(), u32::MAX);
         } else {
             assert_protocol_refusal(result);
-            assert_eq!(session.client_window_size, u32::MAX - 1);
+            assert_eq!(session.client_window(), u32::MAX - 1);
         }
     }
 }
@@ -439,7 +470,7 @@ fn unusable_packet_sizes_do_not_create_a_channel_and_a_usable_retry_succeeds() {
             msg::CHANNEL_OPEN_FAILURE,
             REMOTE_CHANNEL,
         );
-        assert!(session.client_channel_id.is_none());
+        assert!(session.client_channel_id().is_none());
     }
     peer.send(
         &mut session,

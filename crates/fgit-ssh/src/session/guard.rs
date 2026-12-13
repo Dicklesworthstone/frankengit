@@ -3,7 +3,8 @@
 //! SSH packet integrity is not permission to use a different protocol phase,
 //! replace a running command, or address a channel that was never opened.
 
-use super::{DEFAULT_MAX_PACKET_SIZE, SessionPhase, SshServerSession, SshSessionError, msg};
+use super::{SessionPhase, SshServerSession, SshSessionError, msg};
+use crate::handlers::{MAX_EXT_INFO_ENTRIES, MAX_EXT_INFO_FIELD_BYTES};
 use crate::wire::WireReader;
 
 fn require(condition: bool, reason: &'static str) -> Result<(), SshSessionError> {
@@ -44,11 +45,37 @@ impl SshServerSession {
         }
         // RFC 4252 sections 5.1/5.3: successful authentication is final.
         // Ignore subsequent authentication messages instead of replacing the
-        // key underneath an already authorized command.
-        if (50..80).contains(&kind) && self.authenticated_key.is_some() {
+        // identity underneath already authorized channels.
+        if (50..80).contains(&kind) && self.authenticated {
             return Ok(());
         }
         match kind {
+            msg::EXT_INFO => {
+                require(
+                    self.phase == SessionPhase::UserAuth
+                        && self.inbound_cipher.is_some()
+                        && self.outbound_cipher.is_some()
+                        && self.pending_inbound_key.is_none()
+                        && !self.userauth_service_accepted
+                        && !self.peer_ext_info_received,
+                    "EXT_INFO is only valid once immediately after initial NEWKEYS",
+                )?;
+                let count = reader.read_u32()? as usize;
+                require(
+                    count <= MAX_EXT_INFO_ENTRIES,
+                    "EXT_INFO extension count exceeds limit",
+                )?;
+                for _ in 0..count {
+                    let name = reader.read_utf8()?;
+                    let value = reader.read_utf8()?;
+                    require(
+                        !name.is_empty()
+                            && name.len() <= MAX_EXT_INFO_FIELD_BYTES
+                            && value.len() <= MAX_EXT_INFO_FIELD_BYTES,
+                        "EXT_INFO extension entry exceeds bounds",
+                    )?;
+                }
+            }
             msg::KEXINIT => {
                 require(
                     (self.phase == SessionPhase::KeyExchange
@@ -104,27 +131,44 @@ impl SshServerSession {
                     self.userauth_service_accepted,
                     "authentication service was not requested",
                 )?;
-                reader.read_utf8()?; // username is signed, never an authorization grant
+                reader.read_utf8()?; // username is signed / passed to auth handler
                 require(
                     reader.read_utf8()? == "ssh-connection",
                     "unsupported authenticated service",
                 )?;
                 let method = reader.read_utf8()?;
-                if method != "publickey" {
-                    return Ok(()); // unsupported methods receive USERAUTH_FAILURE
-                }
-                let signed = reader.read_bool()?;
-                reader.read_utf8()?; // algorithm checked before signature verification
-                reader.read_string()?;
-                if signed {
-                    reader.read_string()?;
+                match method {
+                    "publickey" => {
+                        let signed = reader.read_bool()?;
+                        reader.read_utf8()?; // algorithm checked before signature verification
+                        reader.read_string()?;
+                        if signed {
+                            reader.read_string()?;
+                        }
+                    }
+                    "password" if self.user_auth.is_some() => {
+                        let change = reader.read_bool()?;
+                        reader.read_string()?;
+                        if change {
+                            reader.read_string()?;
+                        }
+                    }
+                    "none" if self.user_auth.is_some() => {}
+                    _ => return Ok(()), // unsupported or custom method handled by dispatcher
                 }
             }
             msg::GLOBAL_REQUEST => {
-                let name = reader.read_string()?;
+                let name = reader.read_utf8()?;
                 reader.read_bool()?;
-                if name != b"keepalive@openssh.com" {
-                    return Ok(()); // Refused requests may have opaque request-specific fields.
+                match name {
+                    "keepalive@openssh.com" => {}
+                    "tcpip-forward" | "cancel-tcpip-forward"
+                        if self.connection_handler.is_some() =>
+                    {
+                        reader.read_utf8()?;
+                        reader.read_u32()?;
+                    }
+                    _ => return Ok(()), // Refused or custom requests may carry opaque fields.
                 }
             }
             msg::CHANNEL_OPEN => {
@@ -132,18 +176,26 @@ impl SshServerSession {
                 reader.read_u32()?; // sender's channel, not our local channel
                 reader.read_u32()?; // window may legitimately start at zero
                 reader.read_u32()?;
-                if channel_type != "session" {
-                    return Ok(()); // unknown channel types have their own opaque fields
+                match channel_type {
+                    "session" => {}
+                    "direct-tcpip" | "forwarded-tcpip" if self.connection_handler.is_some() => {
+                        reader.read_utf8()?;
+                        reader.read_u32()?;
+                        reader.read_utf8()?;
+                        reader.read_u32()?;
+                    }
+                    _ => return Ok(()), // unknown/custom channel types carry opaque fields
                 }
             }
             msg::CHANNEL_REQUEST => {
-                self.validate_channel(&mut reader)?;
-                require(
-                    !self.channel_teardown.close_sent,
-                    "request after channel close",
-                )?;
+                let local_id = self.validate_channel(&mut reader)?;
+                let slot = &self.channels[&local_id];
+                require(!slot.teardown.close_sent, "request after channel close")?;
                 let request = reader.read_utf8()?;
                 reader.read_bool()?;
+                if self.connection_handler.is_some() {
+                    return Ok(());
+                }
                 match request {
                     "exec" => {
                         reader.read_utf8()?;
@@ -156,26 +208,28 @@ impl SshServerSession {
                 }
             }
             msg::CHANNEL_DATA => {
-                self.validate_channel(&mut reader)?;
+                let local_id = self.validate_channel(&mut reader)?;
+                let slot = &self.channels[&local_id];
                 require(
-                    !self.channel_teardown.eof_received && !self.channel_teardown.close_sent,
+                    !slot.teardown.eof_received && !slot.teardown.close_sent,
                     "channel data after EOF or close",
                 )?;
                 let data = reader.read_string()?;
                 require(
-                    data.len() <= DEFAULT_MAX_PACKET_SIZE as usize,
+                    data.len() <= slot.server_max_packet as usize,
                     "channel data exceeds the advertised maximum packet size",
                 )?;
                 require(
-                    data.len() <= self.server_window_size as usize,
+                    data.len() <= slot.server_window_size as usize,
                     "client sent channel data beyond the advertised window",
                 )?;
             }
             msg::CHANNEL_WINDOW_ADJUST => {
-                self.validate_channel(&mut reader)?;
+                let local_id = self.validate_channel(&mut reader)?;
+                let slot = &self.channels[&local_id];
                 let increment = reader.read_u32()?;
                 require(
-                    self.client_window_size.checked_add(increment).is_some(),
+                    slot.client_window_size.checked_add(increment).is_some(),
                     "channel window adjustment overflows uint32",
                 )?;
             }
@@ -205,22 +259,20 @@ impl SshServerSession {
             matches!(
                 self.phase,
                 SessionPhase::ChannelReady | SessionPhase::ActiveChannel
-            ) && self.authenticated_key.is_some()
+            ) && self.authenticated
                 && self.inbound_cipher.is_some()
                 && self.outbound_cipher.is_some(),
             "SSH connection message before authentication",
         )
     }
 
-    fn validate_channel(&self, reader: &mut WireReader<'_>) -> Result<(), SshSessionError> {
+    fn validate_channel(&self, reader: &mut WireReader<'_>) -> Result<u32, SshSessionError> {
         self.require_authenticated_connection()?;
+        let local_id = reader.read_u32()?;
         require(
-            self.client_channel_id.is_some(),
-            "SSH channel has not been opened",
-        )?;
-        require(
-            reader.read_u32()? == self.server_channel_id,
+            self.channels.contains_key(&local_id),
             "SSH message addressed to an unknown local channel",
-        )
+        )?;
+        Ok(local_id)
     }
 }

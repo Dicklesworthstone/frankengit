@@ -28,8 +28,9 @@ fn ready() -> SshServerSession {
     let mut session = fresh();
     session.phase = SessionPhase::ChannelReady;
     session.session_id = Some([0x55; 32]);
+    session.authenticated = true;
     session.authenticated_key = Some([0x22; 32]);
-    session.client_channel_id = Some(37);
+    session.insert_test_channel(0, 37);
     session.inbound_cipher = Some(OpenSshChaCha20Poly1305::new_with_sequence(&CLIENT_KEY, 0));
     session.outbound_cipher = Some(OpenSshChaCha20Poly1305::new_with_sequence(&SERVER_KEY, 0));
     session

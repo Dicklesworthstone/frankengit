@@ -2,8 +2,9 @@
 //! does not select it: both directional offers must actually admit it.
 
 use super::{
-    CIPHER_CHACHA20_POLY1305, Curve25519Kex, KEX_CURVE25519_SHA256, KEX_CURVE25519_SHA256_LIBSSH,
-    KEX_STRICT_CLIENT, SSH_ED25519_ALGORITHM, SshServerSession, SshSessionError, WireReader, msg,
+    CIPHER_CHACHA20_POLY1305, Curve25519Kex, EXT_INFO_CLIENT, KEX_CURVE25519_SHA256,
+    KEX_CURVE25519_SHA256_LIBSSH, KEX_STRICT_CLIENT, SshServerSession, SshSessionError, WireReader,
+    msg,
 };
 
 fn refusal(reason: &'static str) -> SshSessionError {
@@ -55,12 +56,13 @@ impl SshServerSession {
             return Err(refusal("invalid SSH algorithm name-list"));
         }
         // RFC 4253 section 7.1: client order chooses the first common KEX.
-        // Extension markers are not key-exchange methods.
+        // Extension markers (`kex-strict-c-*`, `ext-info-c`) are not key-exchange methods.
         let selected_kex = lists[0]
             .split(',')
             .find(|name| *name == KEX_CURVE25519_SHA256 || *name == KEX_CURVE25519_SHA256_LIBSSH)
             .ok_or_else(|| refusal("no mutually supported key-exchange algorithm"))?;
-        if !contains(lists[1], SSH_ED25519_ALGORITHM) {
+        let host_algorithm = self.host_signer.algorithm();
+        if !contains(lists[1], host_algorithm) {
             return Err(refusal("no mutually supported host-key algorithm"));
         }
         if !contains(lists[2], CIPHER_CHACHA20_POLY1305)
@@ -83,10 +85,11 @@ impl SshServerSession {
             ));
         }
         let wrong_guess = lists[0].split(',').next() != Some(selected_kex)
-            || lists[1].split(',').next() != Some(SSH_ED25519_ALGORITHM);
+            || lists[1].split(',').next() != Some(host_algorithm);
 
         if initial {
             self.strict_kex = strict;
+            self.peer_ext_info = contains(lists[0], EXT_INFO_CLIENT);
         } else {
             // All ten lists and the tail were checked before any new state.
             // A peer's reply to our KEXINIT must not emit a second offer.

@@ -103,6 +103,13 @@ impl<'a> WireReader<'a> {
         self.offset
     }
 
+    /// Consumes and returns all remaining unread bytes in the buffer.
+    pub fn read_rest(&mut self) -> &'a [u8] {
+        let rest = &self.buf[self.offset..];
+        self.offset = self.buf.len();
+        rest
+    }
+
     /// Reads a single byte.
     pub const fn read_u8(&mut self) -> Result<u8, WireError> {
         if self.offset >= self.buf.len() {

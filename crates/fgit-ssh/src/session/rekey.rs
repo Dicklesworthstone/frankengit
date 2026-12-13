@@ -130,11 +130,15 @@ impl SshServerSession {
         self.phase = SessionPhase::Closed;
         self.terminal_error = Some(error);
         self.incoming_buffer.clear();
-        self.channel_input_data.clear();
+        for slot in self.channels.values_mut() {
+            slot.input_data.clear();
+        }
         self.ephemeral_kex = None;
         self.pending_inbound_key = None;
         self.discard_next_kex_packet = false;
         self.userauth_service_accepted = false;
+        self.authenticated = false;
+        self.authenticated_identity = None;
         self.authenticated_key = None;
         self.authenticated_grant = None;
         self.active_command = None;
