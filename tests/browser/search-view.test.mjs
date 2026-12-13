@@ -94,6 +94,23 @@ test('explicit snapshot release requires another search and does not fetch or ad
   d.f.identity.repository_incarnation = 'foreign'; await d.view.search();
   assert.equal(d.get('results').textContent, ''); assert.match(d.get('status').textContent, /incarnation changed/); d.view.disconnect();
 });
+test('editing the query while connecting cannot enable an unselected client', async () => {
+  const d = dom(), f = fixture();
+  const view = mount(d.document, new URL(HREF), f.options);
+  d.get('token').value = TOKEN;
+  const pending = view.connect();
+  d.get('query').emit('input');
+  await pending;
+  d.get('query').value = 'needle'; d.get('query').emit('input');
+  assert.equal(d.get('submit-search').disabled, true);
+  assert.equal(d.get('refresh').disabled, true);
+  assert.equal(f.calls.length, 0);
+  d.get('token').value = TOKEN; await view.connect();
+  assert.equal(d.get('submit-search').disabled, false);
+  await view.search();
+  assert.match(d.get('results').textContent, /2 returned matches/);
+  view.disconnect();
+});
 test('connection settings changes require explicit reconnection and remove old result handles', async () => {
   for (const id of ['reference', 'format', 'token']) {
     const d = await setup(); await d.view.search(); const old = d.buttons('results')[0], count = d.f.calls.length;

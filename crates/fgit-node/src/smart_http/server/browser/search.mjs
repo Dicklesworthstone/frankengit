@@ -42,7 +42,7 @@ export class CodeSearch {
     this.#timeout = integer(options.timeoutMs ?? 30_000, 'operation timeout', 1, 300_000);
     this.#transport = new Transport({ ...options, pageSuffix: '/ui/search/' });
   }
-  get connected() { return this.#transport.connected; }
+  get connected() { return this.#selection !== null && this.#transport.connected; }
   get canContinueIndexed() { return this.#result?.query.mode === 'indexed' && this.#result.nextAfter !== null; }
   get state() { return copy({ connected: this.connected, selection: this.#selection, scope: this.#scope, pin: this.#pin, result: this.#result, indexMinimum: this.#indexMinimum, symbolMinimum: this.#symbolMinimum }); }
   async connect(token, reference, algorithm) {
@@ -57,6 +57,9 @@ export class CodeSearch {
     this.#selection = null; this.#scope = null; this.#pin = null; this.#result = null; this.#indexMinimum = null; this.#symbolMinimum = null;
   }
   cancel() {
+    // Before the reference is installed, connect may still be awaiting its
+    // fingerprint. Invalidate that transport epoch as well as the read.
+    if (this.#selection === null) { this.disconnect(); return; }
     this.#generation += 1; this.#transport.cancelReads();
     // A superseded live stream must not leave its early answer installed.
     if (this.#result?.progressive?.phase === 'Initial') this.#result = null;
@@ -94,17 +97,22 @@ export class CodeSearch {
       this.#install(result);
       return output;
     } catch (error) {
+      // A transport interruption can arrive after the deadline but before
+      // the timer runs. Decide once, before retiring a continuation. A real
+      // server refusal or invalid page still carries its own outcome.
+      const timedOut = expired || error?.name === 'TimeoutError' ||
+        (error?.name === 'AbortError' && performance.now() >= deadline);
       if (generation === this.#generation) {
         if (!this.connected) this.disconnect();
         else if (search && this.#result?.progressive?.phase === 'Initial') {
           this.#result = { ...this.#result, progressive: { phase: 'Incomplete' } };
-        } else if (continuation && !expired && error.status !== 429 && error.status !== 503) {
+        } else if (continuation && !timedOut && error?.status !== 429 && error?.status !== 503) {
           // A rejected page, including stale or inconsistent provenance,
           // invalidates the cursor. Only this operation can retire it.
           this.#result = null;
         }
       }
-      if (expired || performance.now() >= deadline) fail('Search operation exceeded its total time limit.');
+      if (timedOut) fail('Search operation exceeded its total time limit.');
       throw error;
     } finally { clearTimeout(timer); }
   }
@@ -237,6 +245,7 @@ export class CodeSearch {
   async openInitial(channel, hitIndex) {
     const combined = this.#result;
     if (!combined || combined.query.mode !== 'initial' || !['content', 'path', 'symbols'].includes(channel)) fail('Select a combined search result channel.');
+    if (combined.progressive?.phase === 'Initial') fail('Wait for progressive search to finish before opening a file.');
     const child = channel === 'symbols' ? combined.symbols.result : combined[channel];
     if (!child) fail('The selected combined channel is unavailable.');
     integer(hitIndex, 'combined result hit', 0, child.hits.length - 1);

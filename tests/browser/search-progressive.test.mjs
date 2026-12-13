@@ -201,6 +201,19 @@ for (const action of ['cancel', 'disconnect']) {
     }
   });
 }
+test('opening a live Initial cannot cancel refinement or start file reads before EOF', async t => {
+  const f = await connected(t), first = deferred();
+  const pending = f.client.search(f.request, { progressive: true, onInitial: first.resolve });
+  pending.catch(first.reject);
+  f.stream.record(initial(f.wire)); await first.promise;
+  for (const channel of ['content', 'path', 'symbols']) {
+    await assert.rejects(f.client.openInitial(channel, 0), /progressive search/i);
+  }
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.client.state.result.progressive.phase, 'Initial');
+  f.stream.record(refined(f.wire)); f.stream.close();
+  assert.equal((await pending).progressive.phase, 'Refined');
+});
 test('a superseding search owns the result even when the old stream fails later', async t => {
   const f = await connected(t), first = deferred();
   const stale = f.client.search(f.request, { progressive: true, onInitial: first.resolve });

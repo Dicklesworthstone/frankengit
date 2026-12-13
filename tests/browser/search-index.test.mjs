@@ -9,6 +9,54 @@ import { indexQuery, indexReply, verifyWordSpans, INDEX_WORK, INDEX_PAYLOAD } fr
 import { crypto, token, href, hex, fixture, json, deferred } from './search-index-fixtures.mjs';
 const input = (channel = 'content') => ({ mode: 'indexed', channel, termsHex: [hex('BETA'), hex('alpha'), hex('beta')], maxMatches: 1 });
 async function connect(f, options = {}) { const c = new CodeSearch({ href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, ...options }); await c.connect(token, f.common.ref, f.algorithm); return c; }
+for (const replacement of [false, true]) {
+  test(`cancel during connection cannot install a partial selection (replacement: ${replacement})`, async t => {
+    const f = fixture(), gate = deferred();
+    let first = true;
+    const c = new CodeSearch({ href, fetchImpl: f.fetchImpl, cryptoImpl: { subtle: {
+      async digest(...args) {
+        if (first) { first = false; await gate.promise; }
+        return crypto.subtle.digest(...args);
+      },
+    } } });
+    t.after(() => c.disconnect());
+    const superseded = assert.rejects(c.connect(token, f.common.ref, 'sha256'), /superseded/);
+    c.cancel();
+    if (replacement) await c.connect(token, f.common.ref, f.algorithm);
+    gate.resolve(); await superseded;
+    assert.equal(c.connected, replacement);
+    assert.equal(c.state.selection?.format ?? null, replacement ? f.algorithm : null);
+    assert.equal(f.calls.length, 0);
+    if (!replacement) await c.connect(token, f.common.ref, f.algorithm);
+    assert.equal((await c.search(input())).seen, 1);
+  });
+}
+for (const reason of ['TimeoutError', 'AbortError', 403, 409]) {
+  test(`indexed continuation settles before a delayed deadline timer: ${reason}`, async t => {
+    const f = fixture(), c = await connect(f);
+    t.after(() => c.disconnect());
+    const page = await c.search(input());
+    let now = performance.now();
+    t.mock.method(performance, 'now', () => now);
+    f.config.fail = () => {
+      now += 30_001;
+      if (typeof reason === 'number') return json({}, reason);
+      throw new DOMException('interrupted', reason);
+    };
+    await assert.rejects(c.nextIndexed(), error =>
+      typeof reason === 'number' ? error.status === reason : /total time limit/.test(error.message));
+    assert.equal(f.calls.length, 2);
+    if (typeof reason === 'number') {
+      assert.equal(c.state.result, null);
+      assert.equal(c.canContinueIndexed, false);
+    } else {
+      assert.deepEqual(c.state.result, page);
+      f.config.fail = null;
+      assert.equal((await c.nextIndexed()).seen, 2);
+      assert.equal(f.calls[2].body, f.calls[1].body);
+    }
+  });
+}
 for (const status of [401, 403, 404, 409, 413, 429, 503]) {
   test(`indexed continuation HTTP ${status} only permits explicit retry for quota or service interruption`, async () => {
     const f = fixture(), c = await connect(f), first = await c.search(input());
