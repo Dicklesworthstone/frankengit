@@ -43,6 +43,7 @@ export class CodeSearch {
     this.#transport = new Transport({ ...options, pageSuffix: '/ui/search/' });
   }
   get connected() { return this.#transport.connected; }
+  get canContinueIndexed() { return this.#result?.query.mode === 'indexed' && this.#result.nextAfter !== null; }
   get state() { return copy({ connected: this.connected, selection: this.#selection, scope: this.#scope, pin: this.#pin, result: this.#result, indexMinimum: this.#indexMinimum, symbolMinimum: this.#symbolMinimum }); }
   async connect(token, reference, algorithm) {
     this.disconnect();
@@ -62,20 +63,47 @@ export class CodeSearch {
   }
   discardResults() { this.cancel(); this.#result = null; }
   refreshSnapshot() { this.discardResults(); this.#pin = null; } // Keep the repository/incarnation binding.
-  async #run(action) {
+  #install(result) {
+    if (result.query.mode === 'indexed') this.#indexMinimum = result.selectedIndex;
+    if (result.query.mode === 'symbols') this.#symbolMinimum = result.index;
+    if (result.query.mode === 'initial') {
+      this.#indexMinimum = result.lexicalCheckpoint;
+      if (result.symbols.state === 'available') this.#symbolMinimum = result.symbols.result.index;
+    }
+    this.#scope = result.scope; this.#pin = result.pin; this.#result = result;
+  }
+  async #run(action, { search = false, continuation = false } = {}) {
     if (!this.connected || !this.#selection) fail('Connect a read-scoped token and reference first.');
     this.cancel();
     const generation = this.#generation, epoch = this.#transport.epoch;
     const deadline = performance.now() + this.#timeout;
     let expired = false;
     const check = () => {
-      if (expired || performance.now() >= deadline) fail('Search operation exceeded its total time limit.');
+      if (expired || performance.now() >= deadline) { expired = true; fail('Search operation exceeded its total time limit.'); }
       if (generation !== this.#generation || epoch !== this.#transport.epoch || !this.connected) fail('Read superseded or disconnected.');
     };
     const timer = setTimeout(() => { expired = true; if (generation === this.#generation) this.#transport.cancelReads(); }, this.#timeout);
-    try { const result = await action(check); check(); return result; }
-    catch (error) {
-      if (generation === this.#generation && !this.connected) this.disconnect();
+    try {
+      const result = await action(check);
+      check();
+      if (!search && !continuation) return result;
+      // Copying a large result is part of this operation. Until it succeeds,
+      // neither the page nor its observed generation can become current.
+      const output = copy(result);
+      check();
+      this.#install(result);
+      return output;
+    } catch (error) {
+      if (generation === this.#generation) {
+        if (!this.connected) this.disconnect();
+        else if (search && this.#result?.progressive?.phase === 'Initial') {
+          this.#result = { ...this.#result, progressive: { phase: 'Incomplete' } };
+        } else if (continuation && !expired && error.status !== 429 && error.status !== 503) {
+          // A rejected page, including stale or inconsistent provenance,
+          // invalidates the cursor. Only this operation can retire it.
+          this.#result = null;
+        }
+      }
       if (expired || performance.now() >= deadline) fail('Search operation exceeded its total time limit.');
       throw error;
     } finally { clearTimeout(timer); }
@@ -109,31 +137,22 @@ export class CodeSearch {
       const selected = this.#selection, command = searchCommand(selected, this.#pin, q);
       const response = await this.#transport.request(command.path, { method: 'POST', body: command.body });
       check();
-      const result = searchReply(response.value, selected, q, this.#scope, this.#pin);
-      check();
-      this.#scope = result.scope; this.#pin = result.pin; this.#result = result;
-      return copy(result);
-    });
+      return searchReply(response.value, selected, q, this.#scope, this.#pin);
+    }, { search: true });
   }
   async #indexed(q, previous, check) {
     const selected = this.#selection, minimum = this.#indexMinimum;
     const body = indexCommand(selected, this.#pin, q, previous, minimum);
     const response = await this.#transport.request('source/search-index', { method: 'POST', body });
     check();
-    const result = indexReply(response.value, selected, q, this.#scope, this.#pin, previous, minimum);
-    check();
-    this.#scope = result.scope; this.#pin = result.pin; this.#indexMinimum = result.selectedIndex; this.#result = result;
-    return copy(result);
+    return indexReply(response.value, selected, q, this.#scope, this.#pin, previous, minimum);
   }
   async #symbols(q, check) {
     const selected = this.#selection, minimum = this.#symbolMinimum;
     const body = symbolCommand(selected, this.#pin, q, minimum);
     const response = await this.#transport.request('source/search-symbols-index', { method: 'POST', body });
     check();
-    const result = symbolReply(response.value, selected, q, this.#scope, this.#pin, minimum);
-    check();
-    this.#scope = result.scope; this.#pin = result.pin; this.#symbolMinimum = result.index; this.#result = result;
-    return copy(result);
+    return symbolReply(response.value, selected, q, this.#scope, this.#pin, minimum);
   }
   async #initial(q, check, context = null) {
     const selected = this.#selection, minimum = { lexical: this.#indexMinimum, symbols: this.#symbolMinimum };
@@ -142,66 +161,50 @@ export class CodeSearch {
       { method: 'POST', body: context ? contextCommand(body, context) : body });
     check();
     const validate = value => initialReply(value, selected, q, this.#scope, this.#pin, minimum);
-    const result = context ? joinInitialContext(response.value, validate, context, check) : validate(response.value);
-    check();
-    // Install the source, both checkpoints and all results only after every
-    // channel, aggregate receipt and any requested hydration have passed validation.
-    this.#scope = result.scope; this.#pin = result.pin; this.#indexMinimum = result.lexicalCheckpoint;
-    if (result.symbols.state === 'available') this.#symbolMinimum = result.symbols.result.index;
-    this.#result = result;
-    return copy(result);
+    return context ? joinInitialContext(response.value, validate, context, check) : validate(response.value);
   }
   async #progressive(q, check, context, onInitial) {
     const selected = this.#selection, minimum = { lexical: this.#indexMinimum, symbols: this.#symbolMinimum };
     const body = contextCommand(initialCommand(selected, this.#pin, q, minimum), context);
     let initial = null, original = null, terminal = null;
-    try {
-      await this.#transport.request('source/search-progressive', {
-        method: 'POST', body, onRecord: async (row, index) => {
+    await this.#transport.request('source/search-progressive', {
+      method: 'POST', body, onRecord: async (row, index) => {
+        check();
+        if (index === 0) {
+          keys(row, ['phase', 'answer']);
+          if (row.phase !== 'Initial' || !Object.hasOwn(row, 'answer') || initial !== null) fail('Progressive search must begin with one Initial record.');
+          original = copy(row.answer);
+          const value = initialReply(original, selected, q, this.#scope, this.#pin, minimum);
           check();
-          if (index === 0) {
+          initial = { ...value, progressive: { phase: 'Initial' } };
+          const early = onInitial === null ? null : copy(initial);
+          check();
+          this.#install(initial);
+          if (onInitial !== null) { await onInitial(early); check(); }
+        } else if (index === 1 && initial !== null && terminal === null) {
+          if (row?.phase === 'Refined') {
             keys(row, ['phase', 'answer']);
-            if (row.phase !== 'Initial' || !Object.hasOwn(row, 'answer') || initial !== null) fail('Progressive search must begin with one Initial record.');
-            original = copy(row.answer);
-            const value = initialReply(original, selected, q, this.#scope, this.#pin, minimum);
-            check();
-            initial = { ...value, progressive: { phase: 'Initial' } };
-            this.#scope = initial.scope; this.#pin = initial.pin; this.#indexMinimum = initial.lexicalCheckpoint;
-            if (initial.symbols.state === 'available') this.#symbolMinimum = initial.symbols.result.index;
-            this.#result = initial;
-            if (onInitial !== null) { await onInitial(copy(initial)); check(); }
-          } else if (index === 1 && initial !== null && terminal === null) {
-            if (row?.phase === 'Refined') {
-              keys(row, ['phase', 'answer']);
-              if (!Object.hasOwn(row, 'answer')) fail('Progressive refinement has no answer.');
-              const value = joinInitialContext(row.answer, raw => {
-                if (!sameInitial(raw, original, check)) fail('Progressive refinement changed its original Initial receipt.');
-                return initialReply(raw, selected, q, initial.scope, initial.pin, minimum);
-              }, context, check);
-              terminal = { ...value, progressive: { phase: 'Refined' } };
-            } else {
-              keys(row, ['phase', 'code']);
-              if (row.phase !== 'RefinementFailed' || typeof row.code !== 'string' ||
-                  !/^[a-z][a-z0-9_]{0,95}$/.test(row.code)) fail('Invalid progressive refinement refusal.');
-              terminal = { ...initial, progressive: { phase: 'RefinementFailed', code: row.code } };
-            }
-          } else fail('Unexpected progressive search record.');
-          check();
-        },
-      });
-      check();
-      if (!initial || !terminal) fail('Progressive search ended without both records.');
-      // The terminal stays private until Transport verifies EOF, record count,
-      // byte framing and cancellation. A trailing record cannot publish context.
-      const result = copy(terminal);
-      check(); this.#result = terminal;
-      return result;
-    } catch (error) {
-      if (initial !== null && this.#result === initial && this.connected) {
-        this.#result = { ...initial, progressive: { phase: 'Incomplete' } };
-      }
-      throw error;
-    }
+            if (!Object.hasOwn(row, 'answer')) fail('Progressive refinement has no answer.');
+            const value = joinInitialContext(row.answer, raw => {
+              if (!sameInitial(raw, original, check)) fail('Progressive refinement changed its original Initial receipt.');
+              return initialReply(raw, selected, q, initial.scope, initial.pin, minimum);
+            }, context, check);
+            terminal = { ...value, progressive: { phase: 'Refined' } };
+          } else {
+            keys(row, ['phase', 'code']);
+            if (row.phase !== 'RefinementFailed' || typeof row.code !== 'string' ||
+                !/^[a-z][a-z0-9_]{0,95}$/.test(row.code)) fail('Invalid progressive refinement refusal.');
+            terminal = { ...initial, progressive: { phase: 'RefinementFailed', code: row.code } };
+          }
+        } else fail('Unexpected progressive search record.');
+        check();
+      },
+    });
+    check();
+    if (!initial || !terminal) fail('Progressive search ended without both records.');
+    // The terminal stays private until Transport verifies EOF, record count,
+    // byte framing and cancellation. A trailing record cannot publish context.
+    return terminal;
   }
   // Explicit second read: verify every hydrated file, not just the clicked hit.
   // One operation owns every page, hash and witness check; no pin is refreshed.
@@ -266,11 +269,10 @@ export class CodeSearch {
   }
   async nextIndexed() {
     const previous = this.#result;
-    if (!previous || previous.query.mode !== 'indexed' || previous.nextAfter === null) fail('No indexed continuation remains.');
-    this.discardResults();
+    if (!this.canContinueIndexed) fail('No indexed continuation remains.');
     // Reuse the saved normalized query, original source and index. No form input
     // can refresh its leases or turn a continuation into an unrelated query.
-    return this.#run(check => this.#indexed(previous.query, previous, check));
+    return this.#run(check => this.#indexed(previous.query, previous, check), { continuation: true });
   }
   async openIndexed(hitIndex) {
     const result = this.#result;

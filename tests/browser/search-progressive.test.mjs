@@ -62,6 +62,34 @@ for (const format of ['sha1', 'sha256']) {
     assert.deepEqual(f.wire, original, 'wire receipts are never mutated');
   });
 }
+for (const phase of ['Initial', 'Refined']) {
+  test(`progressive ${phase} copy is covered by the operation deadline`, async t => {
+    const f = await connected(t, { timeoutMs: 30_000 });
+    const before = f.client.state, duplicate = structuredClone;
+    let now = performance.now(), notifications = 0, expired = false;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.method(globalThis, 'structuredClone', value => {
+      const result = duplicate(value);
+      if (!expired && value?.progressive?.phase === phase) {
+        expired = true;
+        now += 30_001;
+      }
+      return result;
+    });
+    const pending = f.client.search(f.request, { progressive: true, onInitial: () => { notifications++; } });
+    const rejection = assert.rejects(pending, /time limit/);
+    f.stream.record(initial(f.wire)); f.stream.record(refined(f.wire)); f.stream.close();
+    await rejection;
+    assert.equal(expired, true);
+    if (phase === 'Initial') {
+      assert.equal(notifications, 0);
+      assert.deepEqual(f.client.state, before);
+    } else {
+      assert.equal(notifications, 1);
+      retainedInitial(f.client);
+    }
+  });
+}
 test('Refined accepts reordered JSON keys, while preserving array order', async t => {
   const f = await connected(t);
   const reorder = value => Array.isArray(value) ? value.map(reorder) : value && typeof value === 'object'

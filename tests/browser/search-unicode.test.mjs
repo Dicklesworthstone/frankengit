@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CodeSearch } from '../../crates/fgit-node/src/smart_http/server/browser/search.mjs';
 import { indexCommand, indexQuery, initialCommand, initialQuery, initialReply, verifyIndexedFile, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-index.mjs';
-import { crypto, token, href, hex, fixture, json, nativeHash } from './search-index-fixtures.mjs';
+import { crypto, token, href, hex, fixture, json, nativeHash, deferred } from './search-index-fixtures.mjs';
 import { partialReply, revalidatedReply } from './search-index-omission-fixtures.mjs';
 import { fixture as combinedFixture } from './search-initial-fixtures.mjs';
 import { mount, readQuery } from '../../crates/fgit-node/src/smart_http/server/browser/search-view.mjs';
@@ -152,6 +152,31 @@ for (const format of ['sha1', 'sha256']) for (const channel of ['content', 'path
     assert.equal(params.get('after'), '1');
     assert.equal(params.get('expected_head'), first.pin.head);
     assert.deepEqual(Buffer.from((await c.openIndexed(0)).bytes), f.docs[1].bytes);
+  });
+}
+
+for (const format of ['sha1', 'sha256']) for (const sourceMode of ['exact', 'revalidated']) {
+  test(`${format} ${sourceMode} Unicode continuation cancellation retains the accepted cursor and witnesses`, async () => {
+    const { f, query } = page(format, 'path'), c = await connected(f), good = f.config.query;
+    f.config.query = (r, call) => {
+      good(r, call);
+      partialReply(r);
+      Object.assign(r, { schema_version: 4, index_profile: 'unicode-word-postings-omissions-v1' });
+      if (sourceMode === 'revalidated') revalidatedReply(r);
+    };
+    const first = await c.search({ ...query, sourceMode }), stable = f.config.query, hold = deferred();
+    const accepted = c.state;
+    first.query.termsHex[0] = hex('unrelated'); first.nextAfter = 42;
+    f.config.query = (r, call) => { stable(r, call); return hold.promise; };
+    const pending = assert.rejects(c.nextIndexed());
+    c.cancel(); hold.resolve(); await pending;
+    assert.deepEqual(c.state, accepted);
+    assert.equal(f.calls.length, 2);
+    f.config.query = stable;
+    assert.deepEqual(Buffer.from((await c.openIndexed(0)).bytes), f.docs[0].bytes);
+    const next = await c.nextIndexed();
+    assert.equal(next.seen, 2); assert.deepEqual(next.omissions, accepted.result.omissions);
+    assert.equal(f.calls[1].body, f.calls[3].body);
   });
 }
 

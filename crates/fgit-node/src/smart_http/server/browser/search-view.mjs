@@ -172,7 +172,9 @@ export function mount(document, location, options = {}) {
     work++; busy = false; client.cancel();
     if (result?.progressive?.phase === 'Initial') clearResults();
     contextVerification?.invalidate(); contextMembership?.invalidate(); contextPackage?.invalidate();
-    clearFile(); sync(); status('Read canceled. No write or retry was attempted.');
+    clearFile(); sync(); status(client.canContinueIndexed
+      ? 'Read canceled. The current page is still available. Choose Next indexed page to continue.'
+      : 'Read canceled. No write or retry was attempted.');
   }
   function refresh() {
     work++; busy = false; client.refreshSnapshot(); clearResults(); showPin(); sync();
@@ -434,13 +436,19 @@ export function mount(document, location, options = {}) {
   }
   async function nextIndexed() {
     if (busy || result?.query.mode !== 'indexed' || result.nextAfter === null) return;
-    work++; const id = work; busy = true; clearResults(); sync(); status('Reading the next page from the original source and index generation…');
+    work++; const id = work; busy = true; clearFile(); sync(); status('Reading the next page from the original source and index generation…');
     try {
       const value = await client.nextIndexed();
       if (id !== work) return;
-      busy = false; result = value; renderSearch(value); showPin(); sync();
+      busy = false; clearResults(); result = value; renderSearch(value); showPin(); sync();
       status(indexedStatus(value));
-    } catch (error) { errorAt(error, id); }
+    } catch (error) {
+      if (id !== work) return;
+      if (!client.canContinueIndexed) clearResults();
+      errorAt(error, id);
+      if (client.canContinueIndexed) status(get('status').textContent +
+        ' The current page is still available. Choose Next indexed page to retry.');
+    }
   }
   async function search() {
     work++; const id = work; busy = true; client.discardResults(); clearResults(); sync(); status('Searching the selected repository…');

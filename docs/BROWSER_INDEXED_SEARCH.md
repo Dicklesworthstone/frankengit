@@ -83,6 +83,20 @@ page; an empty next page, repeated result, missing cursor or generation switch
 refuses rather than becoming successful completion. Only the current result page
 is retained. Native completeness remains a server claim, not a browser proof.
 
+When you choose **Next indexed page**, the previous page stays visible with
+its buttons disabled. Any open file and its download handle are released.
+If you cancel, the operation times out, or the server returns HTTP 429 or
+503, you can open a previous hit or choose **Next indexed page** again.
+That explicit retry uses the same query, source, index and cursor. It still
+requires a fresh authorized response. A stale checkpoint, malformed response
+or denied request clears the result and cursor. The client never retries on
+its own.
+
+The deadline covers copying the result for display. The page, source pin
+and observed index checkpoint advance together only after this copy and
+the final cancellation check. Progressive search can still display a
+validated Initial result while refinement runs.
+
 A newer selected index head may be observed while querying the original immutable
 index. The latest observed identity/position is retained in page memory and sent
 as the minimum checkpoint on following queries and continuations. A lower head

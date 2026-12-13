@@ -9,6 +9,72 @@ import { indexQuery, indexReply, verifyWordSpans, INDEX_WORK, INDEX_PAYLOAD } fr
 import { crypto, token, href, hex, fixture, json, deferred } from './search-index-fixtures.mjs';
 const input = (channel = 'content') => ({ mode: 'indexed', channel, termsHex: [hex('BETA'), hex('alpha'), hex('beta')], maxMatches: 1 });
 async function connect(f, options = {}) { const c = new CodeSearch({ href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, ...options }); await c.connect(token, f.common.ref, f.algorithm); return c; }
+for (const status of [401, 403, 404, 409, 413, 429, 503]) {
+  test(`indexed continuation HTTP ${status} only permits explicit retry for quota or service interruption`, async () => {
+    const f = fixture(), c = await connect(f), first = await c.search(input());
+    f.config.fail = () => json({ error: 'source_index_stale' }, status);
+    await assert.rejects(c.nextIndexed(), e => e.status === status);
+    assert.equal(f.calls.length, 2);
+    if (status === 429 || status === 503) {
+      assert.deepEqual(c.state.result, first);
+      f.config.fail = null;
+      const next = await c.nextIndexed();
+      assert.equal(next.seen, 2);
+      assert.equal(f.calls[2].body, f.calls[1].body);
+    } else {
+      assert.equal(c.state.result, null);
+      await assert.rejects(c.nextIndexed(), /No indexed continuation/);
+      assert.equal(f.calls.length, 2);
+      if (status === 401) assert.equal(c.connected, false);
+    }
+  });
+}
+for (const action of ['discardResults', 'refreshSnapshot', 'disconnect', 'search', 'nextIndexed', 'openIndexed']) {
+  test(`late indexed continuation cannot overwrite or erase ${action}`, async () => {
+    const f = fixture(), c = await connect(f), first = await c.search(input()), pending = deferred();
+    f.config.query = () => pending.promise;
+    const old = assert.rejects(c.nextIndexed());
+    f.config.query = null;
+    let replacement;
+    try { replacement = await c[action](action === 'search' ? input('content') : 0); }
+    finally { pending.resolve(); await old; }
+    if (action === 'openIndexed') {
+      assert.deepEqual(replacement.hit, first.hits[0]);
+      assert.deepEqual(c.state.result, first);
+    } else if (replacement) {
+      assert.deepEqual(c.state.result, replacement);
+      assert.equal(replacement.seen, action === 'search' ? 1 : 2);
+    } else {
+      assert.equal(c.state.result, null);
+      assert.deepEqual(c.state.pin, action === 'discardResults' ? first.pin : null);
+    }
+  });
+}
+for (const phase of ['search', 'nextIndexed']) {
+  test(`indexed ${phase} cannot publish a page or checkpoint if copying crosses the deadline`, async t => {
+    const f = fixture(), c = await connect(f);
+    if (phase === 'nextIndexed') await c.search(input());
+    const before = c.state, clone = structuredClone;
+    let now = performance.now(), expired = false;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.method(globalThis, 'structuredClone', value => {
+      const out = clone(value);
+      if (value?.query?.mode === 'indexed' && value.selectedIndex && !expired) {
+        expired = true;
+        now += 30_001;
+      }
+      return out;
+    });
+    f.config.selected = { token: `alg:2:${'6'.repeat(64)}`, number: 8 };
+    await assert.rejects(c[phase](input()), /total time limit/);
+    assert.equal(expired, true);
+    assert.deepEqual(c.state, before);
+    const retry = await c[phase](input());
+    assert.equal(retry.seen, phase === 'search' ? 1 : 2);
+    assert.equal(c.state.indexMinimum.number, 8);
+    assert.equal(f.calls.at(-1).body, f.calls.at(-2).body);
+  });
+}
 for (const algorithm of ['sha1', 'sha256']) {
   test(`${algorithm}: indexed navigation uses the native page ceiling only for large files`, async () => {
     const page = 1024 * 1024;

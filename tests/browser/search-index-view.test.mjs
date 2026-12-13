@@ -56,6 +56,39 @@ async function mounted(f = fixture()) {
   return { doc, ui, f, blobs, revoked, get: id => doc.getElementById(id) };
 }
 const tick = () => new Promise(setImmediate);
+for (const outcome of ['cancel', 'quota', 'unavailable', 'stale', 'denied', 'changed']) {
+  test(`mounted indexed continuation after ${outcome} respects the last accepted page`, async () => {
+    const { doc, ui, f, get, revoked } = await mounted();
+    const next = () => buttons(doc, 'results').find(b => b.textContent === 'Next indexed page');
+    await ui.search(); await ui.nextIndexed();
+    const current = get('results').textContent, saved = next();
+    await ui.openIndexed(0); buttons(doc, 'file')[0].click();
+    const d = deferred();
+    if (outcome === 'cancel') f.config.query = () => d.promise;
+    else if (outcome === 'changed') f.config.query = r => r.hits[0].document_id = 2;
+    else f.config.fail = () => json({}, { quota: 429, unavailable: 503, stale: 409, denied: 403 }[outcome]);
+    const pending = ui.nextIndexed();
+    assert.equal(get('file').textContent, '');
+    assert.equal(revoked.length, 1);
+    if (outcome === 'cancel') { ui.cancel(); d.resolve(); }
+    await pending;
+    assert.equal(f.calls.length, 4);
+    if (['stale', 'denied', 'changed'].includes(outcome)) {
+      assert.equal(get('results').textContent, '');
+      saved.click(); await tick(); assert.equal(f.calls.length, 4);
+      return;
+    }
+    assert.equal(get('results').textContent, current);
+    assert.equal(next().disabled, false);
+    assert.match(get('status').textContent, /Next indexed page/);
+    f.config.fail = null; f.config.query = null;
+    await ui.nextIndexed();
+    assert.equal(f.calls[4].body, f.calls[3].body);
+    assert.equal(f.calls[4].params.get('after'), '2');
+    assert.match(get('results').textContent, /3 matching documents visited/);
+    saved.click(); await tick(); assert.equal(f.calls.length, 5);
+  });
+}
 for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: one search page exposes index pins, exact next pages and verified byte downloads`, async () => {
   const { doc, ui, f, get, blobs, revoked } = await mounted(fixture(algorithm));
   assert.equal(get('token').value, ''); assert.equal(f.calls.length, 0); await ui.search();
