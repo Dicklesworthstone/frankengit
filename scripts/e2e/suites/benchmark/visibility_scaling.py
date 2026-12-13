@@ -21,6 +21,7 @@ TENANT = "11" * 16
 REPO = "22" * 16
 OWNER = "44" * 16
 REF = "refs/heads/main"
+MERGED_PROFILES = ("merged", "merged-top", "second-parent")
 TIMEOUT = 1800
 
 
@@ -101,22 +102,48 @@ class Campaign:
         # Some campaigns stop at the first advance. The checkpoint case also
         # crosses a cumulative replay boundary after a cold restart.
         checkpoint = self.info["profile"] == "checkpoint"
+        merge = self.info["profile"] == "second-parent"
         changes = 16 if checkpoint else self.info["advance"]
+        fork, side = blobs + 1, blobs + 2
         for step in range(depth + changes):
             marker = str(step)
-            stream.extend((f"commit {REF}\ncommitter Test <fixture@example.invalid> {1700000000+step} +0000\n"
-                           f"data 1\nm\nM 100644 inline marker\ndata {len(marker)}\n{marker}\n").encode())
+            stamp = f"committer Test <fixture@example.invalid> {1700000000+step} +0000\n"
+            last_step = step == depth + changes - 1
+            if merge and last_step:
+                # Fork before the base, even for a single main-line advance.
+                # Keep the side history reachable only via the second parent.
+                stream.extend((f"commit refs/heads/side\nmark :{side}\n{stamp}data 1\ns\nfrom :{fork}\n"
+                               "M 100644 inline marker\ndata 4\nside\n\n").encode())
+            stream.extend(f"commit {REF}\n".encode())
+            if merge and step == depth - 2:
+                stream.extend(f"mark :{fork}\n".encode())
+            stream.extend(f"{stamp}data 1\nm\n".encode())
+            if merge and last_step:
+                stream.extend(f"merge :{side}\n".encode())
+            stream.extend(f"M 100644 inline marker\ndata {len(marker)}\n{marker}\n".encode())
             if not step:
                 for i in range(width):
                     mark = (i // (width // 2) if layout == "grouped" else i % blobs) + 1
                     stream.extend(f"M 100644 :{mark} file-{i:05}\n".encode())
             stream.extend(b"\n")
+        if merge:
+            stream.extend(b"reset refs/heads/side\n\n")
         stream.extend(b"done\n")
         self.info.update(input_sha256=digest(stream))
         self.client(source, "fast-import", "--quiet", "--done", data=bytes(stream))
         last = self.client(source, "rev-parse", REF).strip().decode()
         base = self.client(source, "rev-parse", f"{REF}~{changes}").strip().decode()
         tip = last
+        if merge:
+            _, first, second = self.client(source, "rev-list", "--parents", "-1", tip).decode().split()
+            fork_point = self.client(source, "merge-base", first, second)
+            require(fork_point == self.client(source, "rev-parse", base + "^"), "side did not diverge")
+            unique = self.client(source, "rev-list", "--objects", second, "^" + first).splitlines()
+            require(len(unique) == 3 and self.client(source, "show", second + ":marker") == b"side",
+                    "expected a unique second-parent commit, tree and marker blob")
+            require(self.client(source, "for-each-ref", "--format=%(refname)") == (REF + "\n").encode(),
+                    "a side ref would leak the side history into the base import")
+            self.info.update(second_parent=second)
         if checkpoint:
             self.info.update(rollover=last, prior=self.client(source, "rev-parse", REF + "^").strip().decode())
             tip = self.client(source, "rev-parse", f"{REF}~{changes-self.info['advance']}").strip().decode()
@@ -264,6 +291,7 @@ class Campaign:
         mirror = folder / "mirror"
         self.init(mirror, fmt)
         checkpoint = self.info["profile"] == "checkpoint"
+        branch_tip = self.info.get("second_parent", base)
 
         def expect_file(label, previous, replace):
             if not persist:
@@ -298,7 +326,7 @@ class Campaign:
             actual = measured(label, source, "ls-remote", "--refs", target)
             advertised = f"{expected}\t{REF}\n"
             if merged:
-                advertised += f"{base}\t{merged}\n"
+                advertised += f"{branch_tip}\t{merged}\n"
             require(actual == advertised.encode(), "advertisement differs from Git")
             if persist:
                 require(projection(storage).get("bytes", 0) > 0, "projection absent")
@@ -369,16 +397,16 @@ class Campaign:
             self.init(fresh, fmt)
             tip_wire = fetch("fresh-fetch", target, fresh, tip)
             expect_file("restart", initial if reuse else after_push, False)
-            if self.info["profile"] in ("merged", "merged-top"):
-                # The old main tip is still an ancestor. Adding and then
+            if self.info["profile"] in MERGED_PROFILES:
+                # The branch tip is already an ancestor. Adding and then
                 # removing its branch changes the advertisement twice but
                 # never changes the set of reachable objects.
                 merged = "refs/heads/merged"
                 measured("create-merged", source, "push", "--quiet", f"--force-with-lease={merged}:",
-                         target, f"{base}:{merged}")
+                         target, f"{branch_tip}:{merged}")
                 refs("both-branches", target, tip, merged)
                 expect_file("both-branches", initial, False)
-                measured("delete-merged", source, "push", "--quiet", f"--force-with-lease={merged}:{base}",
+                measured("delete-merged", source, "push", "--quiet", f"--force-with-lease={merged}:{branch_tip}",
                          target, f":{merged}")
                 refs("merged-removed", target, tip)
                 expect_file("merged-removed", initial, False)
@@ -405,7 +433,7 @@ class Campaign:
                     fetch(stage + "-fetch", target, client, expected)
                     expect_file(stage, previous, replace)
                     tip, previous = expected, projection(storage)
-        if self.info["profile"] in ("merged", "merged-top"):
+        if self.info["profile"] in MERGED_PROFILES:
             with self.server(storage, persist, "after-delete") as target:
                 refs("restart-removed", target, tip)
                 expect_file("restart-removed", after_delete, False)
@@ -425,12 +453,12 @@ class Campaign:
 
     def campaign(self):
         profile = self.info["profile"]
-        require(profile in ("smoke", "full", "top", "checkpoint", "merged", "merged-top"),
-                "expected smoke, full, top, checkpoint, merged or merged-top")
+        require(profile in ("smoke", "full", "top", "checkpoint", *MERGED_PROFILES),
+                "expected smoke, full, top, checkpoint, merged, merged-top or second-parent")
         rungs = [(8, 2), (32, 8)] if profile == "smoke" else [(4096, 8), (4096, 256), (4096, 2500)]
         if profile in ("top", "merged-top"):
             rungs = rungs[-1:]
-        if profile in ("checkpoint", "merged"):
+        if profile in ("checkpoint", "merged", "second-parent"):
             rungs = [(256, 256)]
         self.record("begin", rungs=rungs)
         try:

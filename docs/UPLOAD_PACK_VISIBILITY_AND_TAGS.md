@@ -169,6 +169,13 @@ and strict object integrity. `VISIBILITY_PROFILE=merged-top` repeats the
 sequence on the 10,242,500-tree-edge history. Both profiles accept
 `VISIBILITY_ADVANCE=1` or `8`.
 
+`VISIBILITY_PROFILE=second-parent` exercises the same operations on a real
+merge. A side commit forks one commit before the base. Its tree and marker
+blob occur only in the second parent's history. The extra branch names that
+parent. Deleting the branch must preserve all three objects even after a
+restart. A fresh fetch after rewinding main to the base must contain none
+of them. The advance counts first-parent commits.
+
 To isolate repeated object IDs during fetch, keep the profile, advance and
 binary fixed and change `VISIBILITY_LAYOUT`. The default `shared` keeps
 the original input bytes. The `grouped` and `alternating` histories use
