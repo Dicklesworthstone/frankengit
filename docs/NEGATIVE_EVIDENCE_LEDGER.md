@@ -1190,3 +1190,36 @@ were 297.3, 300.3 and 226.7 ms for A, AA and B. Other work overlapped the run.
 This measures a verifier workload only. Revisit per-byte checks if repeated
 measurements on a target engine recover total latency while preserving the
 same checks, yields, original byte positions and cancellation precedence.
+
+### NEG-057 — Selecting the same objects from overlapping packs can change the wire bytes (`frankengit-cr3p`)
+
+An unchanged disclosure and negotiation did not preserve the pack after a
+native writer filled gaps in a thin push. In the [two retained samples](evidence/received-pack-overlap-2026-12-13.ndjson),
+Git 2.54.0 verified the same 1,051 objects and names before and after removing
+a merged branch. The SHA-1 pack grew from 78,341 to 87,682 bytes. The SHA-256
+pack grew from 117,089 to 132,542 bytes. The warm selector changed 515 and
+513 OFS deltas to REF respectively. Six and four entries also changed bases.
+
+The client and server ran on loopback with debug `fg` at
+`6497d189b359c7ca345e4643de484d7c2be374ac` and the driver at
+`86f0c0edfb4972b9f4096e8ced98ee527a61e755`. To reproduce, set `FG_BIN` and
+`FG_SOURCE` for the executable and run
+
+```sh
+VISIBILITY_COLD_BASE=absent VISIBILITY_PROFILE=second-parent \
+VISIBILITY_LAYOUT=distinct VISIBILITY_ADVANCE=8 \
+  scripts/e2e/suites/benchmark/visibility_scaling.sh
+```
+
+`VIS-SCALE-001` stopped on SHA-1 in run `20261213T223916Z-3247293-219a5d64`.
+The rows retain individual `Campaign.series` reproductions for both formats.
+Each started with only the incremental representation available at restart.
+Stock Git indexed the original base and fixed the thin pack in a separate
+oracle repository. Its entry identities and delta parents identified 18
+independent entries and nine overlapping entries. Joining the 18 to the
+complete 1,033-entry native run reproduced the first pack byte for byte in
+both formats. This comparison used captured bytes from the older server.
+
+Keep the strict byte comparison. Recheck the mixed representation on a
+matching binary through a second restart and the rewind to the original
+base. The rewind removes potential delta parents and needs its own result.
