@@ -318,6 +318,7 @@ impl OneNode {
                 .checkpoint_predecessor_in(request, &selected, &guarded)
                 .await?;
             live(request)?;
+            joint_permit.maybe_renew();
             let outcomes = match predecessor.outcomes.take() {
                 Some(outcomes) => outcomes,
                 None => crate::outcome_collection::collect(
@@ -331,6 +332,7 @@ impl OneNode {
                 .map_err(OutcomeCheckpointRefusal::Outcomes)?,
             };
             live(request)?;
+            joint_permit.maybe_renew();
             if outcomes.len() > limits.max_decisions {
                 return Err(OutcomeCheckpointRefusal::LimitExceeded(
                     "terminal decisions",
@@ -660,6 +662,7 @@ impl OneNode {
                 .checkpoint_predecessor_in(request, &selected, &guarded)
                 .await?;
             live(request)?;
+            joint_permit.maybe_renew();
             let outcomes = match predecessor.outcomes.take() {
                 Some(outcomes) => outcomes,
                 None => crate::outcome_collection::collect(
@@ -673,6 +676,7 @@ impl OneNode {
                 .map_err(OutcomeCheckpointRefusal::Outcomes)?,
             };
             live(request)?;
+            joint_permit.maybe_renew();
             if outcomes.len() > limits.max_decisions {
                 return Err(OutcomeCheckpointRefusal::LimitExceeded(
                     "terminal decisions",
@@ -723,8 +727,9 @@ impl OneNode {
             // Always verify the complete admitted Git object closure in fabric
             // before returning an idempotent receipt or staging a new capsule.
             let graph_report =
-                self.verify_repository_object_graph_in(request, &selected, limits)?;
+                self.verify_repository_object_graph_in(request, &selected, limits, &joint_permit)?;
             live(request)?;
+            joint_permit.maybe_renew();
 
             if let Some((root, _)) = exact
                 && predecessor.current_root == Some(*root)
@@ -981,6 +986,7 @@ impl OneNode {
         request: &NodeRequestContext,
         selected: &MaterializedAdmission,
         limits: RepositoryCheckpointLimits,
+        joint_permit: &crate::ScopedJointPermit<'_>,
     ) -> Result<GraphReport, OutcomeCheckpointRefusal> {
         let objects = selected.selected_closure().closure().objects();
         if objects.len() > limits.max_objects {
@@ -1009,6 +1015,7 @@ impl OneNode {
         .map_err(graph_refusal)?;
         for &oid in objects {
             live(request)?;
+            joint_permit.maybe_renew();
             let header = self.git_object_header(oid).map_err(|cause| {
                 OutcomeCheckpointRefusal::GitObject {
                     oid,

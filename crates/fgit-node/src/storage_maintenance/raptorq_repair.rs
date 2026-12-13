@@ -1601,6 +1601,7 @@ impl OneNode {
                 });
                 let verified_epochs = RefCell::new(BTreeSet::<u32>::new());
                 let resolve_target_security = |target: &AuthenticatedScrubTarget| {
+                    joint_permit.maybe_renew();
                     let meta = source
                         .key_metadata_for(target.identity())
                         .ok_or(RaptorRefusal::AuthenticationRejected)?;
@@ -1621,6 +1622,7 @@ impl OneNode {
                     if !live() {
                         break Err(StorageMaintenanceRefusal::Cancelled);
                     }
+                    joint_permit.maybe_renew();
                     let page_budget = match ledger.grant(ledger.snapshot().available()) {
                         Ok(grant) => grant,
                         Err(err) => break Err(ScrubRefusal::Resource(err).into()),

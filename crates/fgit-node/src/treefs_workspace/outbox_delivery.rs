@@ -88,6 +88,10 @@ impl OneNode {
                 return Err(NodeReceiveTransportRefusal::Admission(Box::new(error)));
             }
         };
+        let deliver_checkpoint = || {
+            joint_permit.maybe_renew();
+            checkpoint()
+        };
         let result = deliver_outbox_async(
             &self.authority,
             request.authority(),
@@ -97,7 +101,7 @@ impl OneNode {
             destination,
             policy,
             limits,
-            &checkpoint,
+            &deliver_checkpoint,
         )
         .await
         .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
@@ -169,6 +173,10 @@ impl OneNode {
                 return Err(NodeReceiveTransportRefusal::Admission(Box::new(e)));
             }
         };
+        let dispatch_checkpoint = || {
+            joint_permit.maybe_renew();
+            checkpoint()
+        };
         let result = dispatch_outbox_async(
             &self.authority,
             request.authority(),
@@ -178,7 +186,7 @@ impl OneNode {
             transport,
             send_allowance,
             limits,
-            &checkpoint,
+            &dispatch_checkpoint,
             now,
         )
         .await

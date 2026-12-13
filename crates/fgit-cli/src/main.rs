@@ -1091,6 +1091,11 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                 jb.max_oldest_waiter_age_ticks(),
                 jb.max_observed_wait_ticks(),
             );
+            if jb.closed || !jb.pool_conserved {
+                println!(
+                    "joint_budget_recovery_hint: ledger is unreadable or closed; run `fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget` to quarantine and rebuild maintenance/joint-budget.v1"
+                );
+            }
             ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::DoctorWithJointBudgetRecovery { report, recovery }) => {
@@ -1145,6 +1150,11 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                 jb.max_oldest_waiter_age_ticks(),
                 jb.max_observed_wait_ticks(),
             );
+            if jb.closed || !jb.pool_conserved {
+                println!(
+                    "joint_budget_recovery_hint: ledger is unreadable or closed; run `fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget` to quarantine and rebuild maintenance/joint-budget.v1"
+                );
+            }
             ExitCode::SUCCESS
         }
         Ok(fgit_cli::CliOutcome::Served {

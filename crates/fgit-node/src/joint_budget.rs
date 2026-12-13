@@ -12,11 +12,12 @@
 //! monotonic logical ticks (invariant to waiter count), and dead-PID lease
 //! reclamation so crashed processes never strand conserved slots.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fgit_resource::{
@@ -41,10 +42,82 @@ const MAX_SHARED_LEDGER_BYTES: u64 = 512 * 1024;
 /// On Linux, dead PIDs are additionally reclaimed immediately on the next lock acquisition.
 const LEASE_TTL_MS: u64 = 300_000;
 
+/// Rate-limit interval for automatic lease renewals inside long-running
+/// maintenance loops (`30 s` vs `300 s` fallback TTL -> 10x safety margin,
+/// zero extra disk writes on fast operations).
+const LEASE_RENEW_INTERVAL_MS: u64 = 30_000;
+
 /// Waiter heartbeat TTL so dead or vanished waiters are reclaimed promptly.
 const WAITER_HEARTBEAT_TTL_MS: u64 = 10_000;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingSettlement {
+    lease_id: u64,
+    pid: u32,
+    pid_start_ticks: u64,
+    pid_ns_inode: u64,
+    outcome: SharedSettlement,
+    actual_consumed: ResourceVector,
+}
+
+fn pending_settlements_map() -> &'static Mutex<BTreeMap<PathBuf, Vec<PendingSettlement>>> {
+    static MAP: OnceLock<Mutex<BTreeMap<PathBuf, Vec<PendingSettlement>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn canonical_maint_key(maintenance_root: &Path) -> PathBuf {
+    fs::canonicalize(maintenance_root).unwrap_or_else(|_| maintenance_root.to_path_buf())
+}
+
+fn record_pending_settlement(maintenance_root: &Path, pending: PendingSettlement) {
+    let key = canonical_maint_key(maintenance_root);
+    let mut map = pending_settlements_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let list = map.entry(key).or_default();
+    if !list.iter().any(|existing| {
+        existing.lease_id == pending.lease_id
+            && existing.pid == pending.pid
+            && existing.pid_start_ticks == pending.pid_start_ticks
+            && existing.pid_ns_inode == pending.pid_ns_inode
+    }) {
+        list.push(pending);
+    }
+}
+
+fn snapshot_pending_settlements(maintenance_root: &Path) -> Vec<PendingSettlement> {
+    let key = canonical_maint_key(maintenance_root);
+    let map = pending_settlements_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(&key).cloned().unwrap_or_default()
+}
+
+fn clear_pending_settlements(maintenance_root: &Path, drained: &[PendingSettlement]) {
+    if drained.is_empty() {
+        return;
+    }
+    let key = canonical_maint_key(maintenance_root);
+    let mut map = pending_settlements_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(list) = map.get_mut(&key) {
+        list.retain(|entry| !drained.contains(entry));
+        if list.is_empty() {
+            map.remove(&key);
+        }
+    }
+}
+
+fn clear_all_pending_settlements(maintenance_root: &Path) {
+    let key = canonical_maint_key(maintenance_root);
+    let mut map = pending_settlements_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.remove(&key);
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -1171,19 +1244,44 @@ impl SharedLedgerState {
         Err(JointBudgetRefusal::Closed)
     }
 
-    fn settle_lease(
+    fn renew_lease_owned(
         &mut self,
         lease_id: u64,
+        pid: u32,
+        pid_start_ticks: u64,
+        pid_ns_inode: u64,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(entry) = self.active_leases.iter_mut().find(|l| {
+            l.lease_id == lease_id
+                && l.pid == pid
+                && l.pid_start_ticks == pid_start_ticks
+                && l.pid_ns_inode == pid_ns_inode
+        }) {
+            entry.expires_unix_ms = now_ms.saturating_add(LEASE_TTL_MS);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn settle_lease_owned(
+        &mut self,
+        lease_id: u64,
+        pid: u32,
+        pid_start_ticks: u64,
+        pid_ns_inode: u64,
         outcome: SharedSettlement,
         actual_consumed: ResourceVector,
         now_tick: u64,
         now_ms: u64,
-    ) {
-        if let Some(pos) = self
-            .active_leases
-            .iter()
-            .position(|l| l.lease_id == lease_id)
-        {
+    ) -> bool {
+        if let Some(pos) = self.active_leases.iter().position(|l| {
+            l.lease_id == lease_id
+                && l.pid == pid
+                && l.pid_start_ticks == pid_start_ticks
+                && l.pid_ns_inode == pid_ns_inode
+        }) {
             let lease = self.active_leases.remove(pos);
             let c = &mut self.counters[lease.class.index()];
             match outcome {
@@ -1201,7 +1299,33 @@ impl SharedLedgerState {
                 c.total_consumed = sum;
             }
             let _ = self.dispatch_ready(now_tick, now_ms);
+            true
+        } else {
+            false
         }
+    }
+
+    fn apply_pending_settlements(&mut self, pending: &[PendingSettlement], now_ms: u64) -> bool {
+        if pending.is_empty() {
+            return false;
+        }
+        let tick = self.current_tick(now_ms);
+        let mut changed = false;
+        for ps in pending {
+            if self.settle_lease_owned(
+                ps.lease_id,
+                ps.pid,
+                ps.pid_start_ticks,
+                ps.pid_ns_inode,
+                ps.outcome,
+                ps.actual_consumed,
+                tick,
+                now_ms,
+            ) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn snapshot(&mut self, now_ms: u64) -> JointBudgetSnapshot {
@@ -1314,7 +1438,7 @@ impl SharedLedgerState {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SharedSettlement {
     Completed,
     Failed,
@@ -1383,8 +1507,15 @@ pub(crate) fn read_shared_joint_budget_snapshot(
     let now_ms = now_unix_ms();
     match lock.read_state() {
         Ok(Some(mut state)) => {
+            let pending = snapshot_pending_settlements(&maintenance_root);
+            let mut changed = state.apply_pending_settlements(&pending, now_ms);
             if state.reclaim_dead_processes(now_ms) {
-                let _ = lock.write_state(&state);
+                changed = true;
+            }
+            if changed && lock.write_state(&state).is_ok() {
+                clear_pending_settlements(&maintenance_root, &pending);
+            } else if !pending.is_empty() && !changed {
+                clear_pending_settlements(&maintenance_root, &pending);
             }
             Some(state.snapshot(now_ms))
         }
@@ -1488,6 +1619,7 @@ pub struct ScopedJointPermit<'a> {
     owner: &'a NodeJointBudget,
     maintenance_root: PathBuf,
     lease: Option<ActiveLease>,
+    last_renew_unix_ms: AtomicU64,
 }
 
 impl std::fmt::Debug for ScopedJointPermit<'_> {
@@ -1501,10 +1633,12 @@ impl std::fmt::Debug for ScopedJointPermit<'_> {
 impl<'a> ScopedJointPermit<'a> {
     fn new(owner: &'a NodeJointBudget, maintenance_root: PathBuf, lease: ActiveLease) -> Self {
         owner.record_local_acquire();
+        let canonical_root = canonical_maint_key(&maintenance_root);
         Self {
             owner,
-            maintenance_root,
+            maintenance_root: canonical_root,
             lease: Some(lease),
+            last_renew_unix_ms: AtomicU64::new(now_unix_ms()),
         }
     }
 
@@ -1525,31 +1659,88 @@ impl<'a> ScopedJointPermit<'a> {
     /// Useful for long-running maintenance loops on hosts or containers where
     /// cross-process `/proc` liveness cannot be directly observed.
     pub fn renew(&self) {
-        if let Some(lease) = self.lease {
-            let now_ms = now_unix_ms();
-            if let Ok(Some(lock)) = SharedLedgerLock::acquire(&self.maintenance_root, false)
-                && let Ok(Some(mut state)) = lock.read_state()
-                && let Some(entry) = state
-                    .active_leases
-                    .iter_mut()
-                    .find(|l| l.lease_id == lease.lease_id)
-            {
-                entry.expires_unix_ms = now_ms.saturating_add(LEASE_TTL_MS);
-                let _ = lock.write_state(&state);
+        let now_ms = now_unix_ms();
+        if self.renew_at(now_ms) {
+            self.last_renew_unix_ms.store(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Rate-limited lease renewal intended for hot loops in repair walks,
+    /// repository checkpoints, and outbox drains. Avoids disk I/O unless at
+    /// least [`LEASE_RENEW_INTERVAL_MS`] has elapsed since the previous renewal.
+    pub fn maybe_renew(&self) {
+        let now_ms = now_unix_ms();
+        let last = self.last_renew_unix_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= LEASE_RENEW_INTERVAL_MS
+            && self
+                .last_renew_unix_ms
+                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = self.renew_at(now_ms);
+        }
+    }
+
+    fn renew_at(&self, now_ms: u64) -> bool {
+        let Some(lease) = self.lease else {
+            return false;
+        };
+        if let Ok(Some(lock)) = SharedLedgerLock::acquire(&self.maintenance_root, false)
+            && let Ok(Some(mut state)) = lock.read_state()
+        {
+            let pending = snapshot_pending_settlements(&self.maintenance_root);
+            let drained_any = state.apply_pending_settlements(&pending, now_ms);
+            let renewed = state.renew_lease_owned(
+                lease.lease_id,
+                lease.pid,
+                lease.pid_start_ticks,
+                lease.pid_ns_inode,
+                now_ms,
+            );
+            if (renewed || drained_any) && lock.write_state(&state).is_ok() {
+                clear_pending_settlements(&self.maintenance_root, &pending);
+                return renewed;
             }
         }
+        false
     }
 
     fn settle_inner(&mut self, outcome: SharedSettlement, actual_consumed: ResourceVector) {
         if let Some(lease) = self.lease.take() {
             let now_ms = now_unix_ms();
+            let this_settlement = PendingSettlement {
+                lease_id: lease.lease_id,
+                pid: lease.pid,
+                pid_start_ticks: lease.pid_start_ticks,
+                pid_ns_inode: lease.pid_ns_inode,
+                outcome,
+                actual_consumed,
+            };
+            let mut persisted = false;
             if let Ok(Some(lock)) = SharedLedgerLock::acquire(&self.maintenance_root, false)
                 && let Ok(Some(mut state)) = lock.read_state()
             {
+                let pending = snapshot_pending_settlements(&self.maintenance_root);
+                let _ = state.apply_pending_settlements(&pending, now_ms);
                 let _ = state.reclaim_dead_processes(now_ms);
                 let tick = state.current_tick(now_ms);
-                state.settle_lease(lease.lease_id, outcome, actual_consumed, tick, now_ms);
-                let _ = lock.write_state(&state);
+                let _ = state.settle_lease_owned(
+                    lease.lease_id,
+                    lease.pid,
+                    lease.pid_start_ticks,
+                    lease.pid_ns_inode,
+                    outcome,
+                    actual_consumed,
+                    tick,
+                    now_ms,
+                );
+                if lock.write_state(&state).is_ok() {
+                    clear_pending_settlements(&self.maintenance_root, &pending);
+                    persisted = true;
+                }
+            }
+            if !persisted {
+                record_pending_settlement(&self.maintenance_root, this_settlement);
             }
             self.owner.record_local_release();
         }
@@ -1737,8 +1928,11 @@ impl OneNode {
             .ok_or(JointBudgetRefusal::Closed)?;
         let now_ms = now_unix_ms();
         let is_custom = self.joint_budget_is_custom();
+        let pending = snapshot_pending_settlements(&maintenance_root);
+        let mut drained_pending = false;
         let mut state = match lock.read_state() {
             Ok(Some(mut existing)) => {
+                drained_pending = existing.apply_pending_settlements(&pending, now_ms);
                 let _ = existing.reclaim_dead_processes(now_ms);
                 existing.sync_profile(self.service_config.joint_budget_profile, is_custom);
                 existing
@@ -1749,9 +1943,12 @@ impl OneNode {
             Err(_) => return Err(JointBudgetRefusal::Closed),
         };
         let (out, dirty) = f(&mut state, now_ms)?;
-        if dirty || !lock.state_path.exists() {
+        if dirty || drained_pending || !lock.state_path.exists() {
             lock.write_state(&state)
                 .map_err(|_| JointBudgetRefusal::Closed)?;
+            clear_pending_settlements(&maintenance_root, &pending);
+        } else if !pending.is_empty() {
+            clear_pending_settlements(&maintenance_root, &pending);
         }
         Ok(out)
     }
@@ -1794,8 +1991,15 @@ impl OneNode {
         };
         match lock.read_state() {
             Ok(Some(mut state)) => {
+                let pending = snapshot_pending_settlements(&maintenance_root);
+                let mut changed = state.apply_pending_settlements(&pending, now_ms);
                 if state.reclaim_dead_processes(now_ms) {
-                    let _ = lock.write_state(&state);
+                    changed = true;
+                }
+                if changed && lock.write_state(&state).is_ok() {
+                    clear_pending_settlements(&maintenance_root, &pending);
+                } else if !pending.is_empty() && !changed {
+                    clear_pending_settlements(&maintenance_root, &pending);
                 }
                 state.snapshot(now_ms)
             }
@@ -1889,8 +2093,14 @@ impl OneNode {
                     is_custom,
                     now_ms,
                 );
+                // Seed monotonic IDs from wall-clock ms so any in-flight permit
+                // held from a pre-rebuild ledger cannot collide with new IDs.
+                let monotonic_seed = now_ms.saturating_mul(1_000).max(1);
+                fresh.next_lease_id = monotonic_seed;
+                fresh.next_waiter_id = monotonic_seed;
                 lock.write_state(&fresh)
                     .map_err(|_| JointBudgetRefusal::Closed)?;
+                clear_all_pending_settlements(&maintenance_root);
                 Ok(JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
                     quarantine_path,
                     snapshot: fresh.snapshot(now_ms),
@@ -2231,5 +2441,319 @@ mod tests {
         assert_eq!(decoded.active_leases[0].pid_ns_inode, 0);
         assert_eq!(decoded.waiters.len(), 1);
         assert_eq!(decoded.waiters[0].pid_ns_inode, 0);
+    }
+
+    #[test]
+    fn foreign_namespace_lease_survives_past_ttl_while_renewed_and_blocks_double_grant() {
+        let one_slot = ResourceVector::from_grades(&[
+            (Grade::Bytes, 64 * 1024),
+            (Grade::Objects, 4),
+            (Grade::CpuMicros, 100_000),
+            (Grade::FailureDomainSlots, 1),
+        ]);
+        let total = ResourceVector::from_grades(&[
+            (Grade::Bytes, 256 * 1024),
+            (Grade::Objects, 16),
+            (Grade::CpuMicros, 400_000),
+            (Grade::FailureDomainSlots, 4),
+        ]);
+        let policy = ClassBudgetPolicy {
+            service_floor: one_slot,
+            max_request: one_slot,
+            max_wait_ticks: 10,
+            max_queued: 4,
+        };
+        let profile = JointBudgetProfile::new(total, policy, policy, policy, policy).unwrap();
+
+        let t0 = 10_000_000_u64;
+        let foreign_pid = 999_999_999_u32;
+        let foreign_ticks = 777_u64;
+        let foreign_ns = current_pid_ns_inode().saturating_add(99);
+        assert_eq!(
+            probe_process_liveness(foreign_pid, foreign_ticks, foreign_ns),
+            ProcessLiveness::Unknown
+        );
+
+        let mut state = SharedLedgerState::new(profile, true, t0);
+        let lease = state
+            .try_admit_immediate(
+                ServiceClass::Repair,
+                one_slot,
+                1,
+                t0,
+                foreign_pid,
+                foreign_ticks,
+                foreign_ns,
+            )
+            .expect("initial foreign-namespace repair lease admitted");
+        assert_eq!(lease.expires_unix_ms, t0 + LEASE_TTL_MS);
+
+        // At t0 + 200s (before 300s TTL), the long-running repair worker renews its lease.
+        let t_renew = t0 + 200_000;
+        assert!(state.renew_lease_owned(
+            lease.lease_id,
+            foreign_pid,
+            foreign_ticks,
+            foreign_ns,
+            t_renew,
+        ));
+        assert_eq!(
+            state.active_leases[0].expires_unix_ms,
+            t_renew + LEASE_TTL_MS
+        );
+
+        // At t0 + 400s (>300s after acquisition, <300s after renewal):
+        // lease MUST survive reclamation AND competing repair admission MUST be refused (no double-grant!).
+        let t_past_initial_ttl = t0 + 400_000;
+        assert!(!state.reclaim_dead_processes(t_past_initial_ttl));
+        assert_eq!(state.active_leases.len(), 1);
+        assert_eq!(
+            state.counters[ServiceClass::Repair.index()].unsettled_drops,
+            0
+        );
+        let tick_past = state.current_tick(t_past_initial_ttl);
+        let competing = state.try_admit_immediate(
+            ServiceClass::Repair,
+            one_slot,
+            tick_past,
+            t_past_initial_ttl,
+            std::process::id(),
+            current_pid_start_ticks(),
+            current_pid_ns_inode(),
+        );
+        assert!(
+            matches!(
+                competing,
+                Err(JointBudgetRefusal::FloorProtected { .. }
+                    | JointBudgetRefusal::CapacityExhausted { .. })
+            ),
+            "renewed foreign-ns lease past initial 300s TTL must prevent double-grant, got {competing:?}"
+        );
+
+        // Paired control: once renewals stop and time passes t_renew + LEASE_TTL_MS + 1,
+        // the abandoned foreign-ns lease IS reclaimed and the competing admission succeeds.
+        let t_abandoned = t_renew + LEASE_TTL_MS + 1;
+        assert!(state.reclaim_dead_processes(t_abandoned));
+        assert!(state.active_leases.is_empty());
+        assert_eq!(
+            state.counters[ServiceClass::Repair.index()].unsettled_drops,
+            1
+        );
+        let tick_abandoned = state.current_tick(t_abandoned);
+        let granted_after = state.try_admit_immediate(
+            ServiceClass::Repair,
+            one_slot,
+            tick_abandoned,
+            t_abandoned,
+            std::process::id(),
+            current_pid_start_ticks(),
+            current_pid_ns_inode(),
+        );
+        assert!(granted_after.is_ok());
+
+        // Also exercise real on-disk ScopedJointPermit::renew() against a shortened TTL.
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("fgit-jb-renew-unit-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::NodeConfig::new(
+            tmp.clone(),
+            fgit_types::TenantId::from_bytes([0x61; 16]),
+            fgit_types::RepositoryId::from_bytes([0x62; 16]),
+        )
+        .with_joint_budget_profile(profile);
+        let (node, _) = OneNode::init(cfg).unwrap();
+        let permit = node
+            .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+            .unwrap();
+        let maint = node.maintenance_root();
+        let orig_expiry = {
+            let lock = SharedLedgerLock::acquire(&maint, false).unwrap().unwrap();
+            let mut st = lock.read_state().unwrap().unwrap();
+            st.active_leases[0].expires_unix_ms = 1234;
+            lock.write_state(&st).unwrap();
+            1234_u64
+        };
+        permit.renew();
+        let renewed_expiry = {
+            let lock = SharedLedgerLock::acquire(&maint, false).unwrap().unwrap();
+            let st = lock.read_state().unwrap().unwrap();
+            st.active_leases[0].expires_unix_ms
+        };
+        assert!(
+            renewed_expiry > orig_expiry + 60_000,
+            "ScopedJointPermit::renew() must extend on-disk expires_unix_ms (got {renewed_expiry})"
+        );
+        permit.complete_full();
+        let _ = node.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failed_settlement_while_ledger_unwritable_retries_on_next_access_root_proof() {
+        let one_slot = ResourceVector::from_grades(&[
+            (Grade::Bytes, 64 * 1024),
+            (Grade::Objects, 4),
+            (Grade::CpuMicros, 100_000),
+            (Grade::FailureDomainSlots, 1),
+        ]);
+        let total = ResourceVector::from_grades(&[
+            (Grade::Bytes, 256 * 1024),
+            (Grade::Objects, 16),
+            (Grade::CpuMicros, 400_000),
+            (Grade::FailureDomainSlots, 4),
+        ]);
+        let policy = ClassBudgetPolicy {
+            service_floor: one_slot,
+            max_request: one_slot,
+            max_wait_ticks: 10,
+            max_queued: 4,
+        };
+        let profile = JointBudgetProfile::new(total, policy, policy, policy, policy).unwrap();
+
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("fgit-jb-settle-retry-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::NodeConfig::new(
+            tmp.clone(),
+            fgit_types::TenantId::from_bytes([0x63; 16]),
+            fgit_types::RepositoryId::from_bytes([0x64; 16]),
+        )
+        .with_joint_budget_profile(profile);
+        let (node, _) = OneNode::init(cfg).unwrap();
+        let maint = node.maintenance_root();
+        let lock_path = maint.join(SHARED_LEDGER_LOCK_FILE);
+
+        // 1. Acquire full repair slot, then obstruct the lock path with a directory (EISDIR — root-proof).
+        let p1 = node
+            .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+            .unwrap();
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+
+        // Settle while ledger lock fails -> queued as pending settlement.
+        p1.complete(one_slot);
+
+        // Restore writability.
+        fs::remove_dir(&lock_path).unwrap();
+
+        // Next acquisition goes STRAIGHT in without needing diagnostics first -> drains p1 and succeeds!
+        let p2 = node
+            .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+            .expect("pending settlement must drain so repair capacity is not leaked");
+
+        // 2. Drop p2 while unwritable again, then recover via joint_budget_diagnostics().
+        let _ = fs::remove_file(&lock_path);
+        fs::create_dir(&lock_path).unwrap();
+        drop(p2);
+        fs::remove_dir(&lock_path).unwrap();
+
+        let snap = node.joint_budget_diagnostics();
+        assert!(snap.pool_conserved);
+        assert_eq!(snap.total_outstanding_permits, 0);
+        assert_eq!(snap.class(ServiceClass::Repair).total_completed, 1);
+        assert_eq!(
+            snap.class(ServiceClass::Repair).total_cancelled_in_flight,
+            1
+        );
+
+        let _ = node.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stale_settlement_cannot_remove_different_owner_or_post_rebuild_lease() {
+        let profile = JointBudgetProfile::default_node_profile();
+        let one_slot = ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]);
+        let mut state = SharedLedgerState::new(profile, false, 10_000);
+        let lease = state
+            .try_admit_immediate(ServiceClass::Repair, one_slot, 1, 10_000, 100, 555, 999)
+            .unwrap();
+
+        // Mismatched PID, start_ticks, or pid_ns_inode must NOT remove the lease.
+        assert!(!state.settle_lease_owned(
+            lease.lease_id,
+            101,
+            555,
+            999,
+            SharedSettlement::Completed,
+            one_slot,
+            2,
+            10_010,
+        ));
+        assert!(!state.settle_lease_owned(
+            lease.lease_id,
+            100,
+            556,
+            999,
+            SharedSettlement::Completed,
+            one_slot,
+            2,
+            10_010,
+        ));
+        assert!(!state.settle_lease_owned(
+            lease.lease_id,
+            100,
+            555,
+            998,
+            SharedSettlement::Completed,
+            one_slot,
+            2,
+            10_010,
+        ));
+        assert_eq!(state.active_leases.len(), 1);
+
+        // Exact matching tuple settles cleanly.
+        assert!(state.settle_lease_owned(
+            lease.lease_id,
+            100,
+            555,
+            999,
+            SharedSettlement::Completed,
+            one_slot,
+            2,
+            10_010,
+        ));
+        assert!(state.active_leases.is_empty());
+
+        // Rebuild seeds monotonic next_lease_id so pre-rebuild permit (lease_id=1)
+        // cannot evict a post-rebuild lease issued by the same process.
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("fgit-jb-rebuild-id-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = crate::NodeConfig::new(
+            tmp.clone(),
+            fgit_types::TenantId::from_bytes([0x65; 16]),
+            fgit_types::RepositoryId::from_bytes([0x66; 16]),
+        );
+        let (node, _) = OneNode::init(cfg).unwrap();
+        let old_permit = node
+            .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+            .unwrap();
+        let ledger_path = node.maintenance_root().join(SHARED_LEDGER_FILE);
+        fs::write(&ledger_path, b"corrupt").unwrap();
+        let rec = node.repair_corrupt_joint_budget_ledger().unwrap();
+        assert!(rec.was_rebuilt());
+
+        let new_permit = node
+            .try_acquire_joint_permit(ServiceClass::Repair, one_slot)
+            .unwrap();
+        // Settling old_permit (lease_id=1) MUST NOT evict new_permit!
+        old_permit.complete(one_slot);
+        let snap = node.joint_budget_diagnostics();
+        assert_eq!(
+            snap.total_outstanding_permits, 1,
+            "settling pre-rebuild permit must never remove a newly issued post-rebuild lease"
+        );
+        new_permit.complete(one_slot);
+        assert_eq!(node.joint_budget_diagnostics().total_outstanding_permits, 0);
+
+        let _ = node.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

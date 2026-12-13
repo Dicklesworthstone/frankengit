@@ -542,7 +542,9 @@ impl fmt::Display for JointBudgetRefusal {
                 "{class} capacity exhausted in grade {grade}: available={available}, requested={requested}"
             ),
             Self::Cancelled { class } => write!(f, "{class} joint budget wait cancelled"),
-            Self::Closed => f.write_str("joint budget controller is closed"),
+            Self::Closed => f.write_str(
+                "joint budget controller is closed (if maintenance/joint-budget.v1 is corrupt or unreadable, run `fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> --repair-joint-budget`)",
+            ),
             Self::LedgerPoisoned => f.write_str("joint budget controller lock poisoned"),
             Self::Resource(err) => write!(f, "joint budget resource error: {err}"),
         }
