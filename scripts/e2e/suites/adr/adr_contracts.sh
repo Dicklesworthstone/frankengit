@@ -166,6 +166,18 @@ fge_step decision-status
 # The set of ruling comments is derived from the tracker export, never from a
 # list maintained here, so a new ruling needs no edit to this suite and a
 # retracted one stops authorising anything the moment it leaves the export.
+#
+# Two citation forms are accepted, both strictly verified against
+# .beads/issues.jsonl (and every accepted clause on a Status line — including
+# amendments — is verified independently):
+#   1. `fg061 comment <id>`: must exist on frankengit-fg061-adr-sweep-hx4o with
+#      author != JadeFalcon (the sweeping agent).
+#   2. `<bead-id> comment <id>`: must exist on <bead-id> in .beads/issues.jsonl,
+#      its author must be independent (neither JadeFalcon, nor the ADR's
+#      authoring bead assignee/implementer, nor the git author who last set the
+#      Status line), and its text must either (a) name the ADR number and state
+#      acceptance, or (b) record an explicit OWNER RULING with acceptance on a
+#      bead explicitly bound by the ADR's `- **Binds:**` line.
 adr_sweep_author="JadeFalcon"
 adr_rulings=$(LC_ALL=C grep -oE '\{"id":[0-9]+,"issue_id":"frankengit-fg061-adr-sweep-hx4o","author":"[A-Za-z0-9_-]+"' \
   "$ADR_REPO/.beads/issues.jsonl" 2>/dev/null |
@@ -174,51 +186,223 @@ adr_rulings=$(LC_ALL=C grep -oE '\{"id":[0-9]+,"issue_id":"frankengit-fg061-adr-
 adr_ruling_count=$(printf '%s\n' "$adr_rulings" | LC_ALL=C grep -c . || true)
 fge_field independent_rulings "$adr_ruling_count"
 
-adr_badstatus=""
-for file in "${adr_files[@]}"; do
-  case ${file##*/} in
-    ADR-0001-* | ADR-0002-* | ADR-0003-*) continue ;;
-  esac
-  # Emphasis around the status word is formatting, not meaning. The first
-  # version of this check matched only a bare `proposed` and therefore flagged
-  # ADR-0016, which was correctly proposed and said so in bold -- a false
-  # positive against an author who had done exactly the right thing, and one
-  # that reddened a shared lane for someone else's commit. A gate that cannot
-  # tell formatting from substance is worse than no gate on that axis, because
-  # its accusation is specific and wrong.
-  if LC_ALL=C grep -qE '^- \*\*Status:\*\* *[*_]*proposed' "$file"; then
-    continue
-  fi
-  # Not proposed: it must be an acceptance citing an independent ruling.
-  # `.*` not `[^\n]*`: inside a bracket expression a backslash is LITERAL, so
-  # `[^\n]` means "not a backslash and not the letter n" and stops dead at the
-  # `n` in "accepted". grep is line-oriented, so `.*` is both correct and
-  # unambiguous. The guard keeps a non-matching line a RESULT rather than a
-  # pipefail abort.
-  adr_cited=$( { LC_ALL=C grep -m1 -oE '^- \*\*Status:\*\*.*fg061 comment [0-9]+' "$file" || true; } |
-    { LC_ALL=C grep -oE '[0-9]+$' || true; } )
-  if [ -z "$adr_cited" ]; then
-    adr_badstatus="$adr_badstatus ${file##*/}(no-ruling-cited)"
-    continue
-  fi
-  if ! printf '%s\n' "$adr_rulings" | LC_ALL=C grep -qx "$adr_cited"; then
-    adr_badstatus="$adr_badstatus ${file##*/}(ruling-$adr_cited-not-an-independent-fg061-comment)"
-  fi
-done
+cat >"$ADR_WORK/verify_adr_status.py" <<'PYEOF'
+import json
+import os
+import re
+import subprocess
+import sys
+
+repo = sys.argv[1]
+mode = sys.argv[2]
+
+issues = {}
+with open(os.path.join(repo, ".beads", "issues.jsonl"), "r", encoding="utf-8") as fh:
+    for raw in fh:
+        raw = raw.strip()
+        if not raw:
+            continue
+        item = json.loads(raw)
+        issues[item["id"]] = item
+
+FG061 = "frankengit-fg061-adr-sweep-hx4o"
+SWEEP_AUTHOR = "JadeFalcon"
+BEAD_RE = re.compile(r"frankengit-[a-z0-9][a-z0-9._-]*[a-z0-9]")
+CITE_FG061_RE = re.compile(r"\bfg061\s+comment\s+([0-9]+)\b")
+CITE_BEAD_RE = re.compile(r"\b(frankengit-[a-z0-9][a-z0-9._-]*[a-z0-9])\s+comment\s+([0-9]+)\b")
+ACCEPT_WORD_RE = re.compile(r"\b(accepted|approved|ratified)\b", re.IGNORECASE)
+OWNER_RULING_RE = re.compile(r"\bowner\s+ruling\b", re.IGNORECASE)
+ADR_NUM_RE = re.compile(r"(ADR-[0-9]{4})", re.IGNORECASE)
+PROPOSED_RE = re.compile(r"^[*_`]*proposed\b", re.IGNORECASE)
+
+
+def find_comment(bead_id, cid):
+    bead = issues.get(bead_id)
+    if not bead:
+        return None
+    for c in bead.get("comments", []):
+        if c.get("id") == cid:
+            return c
+    return None
+
+
+def excluded_authors_for_adr(rel_path, adr_text):
+    excluded = {SWEEP_AUTHOR}
+    bead_ids = set()
+    # Extract authoring beads from git history when .git is available.
+    try:
+        log = subprocess.check_output(
+            ["git", "-C", repo, "log", "--format=%an%x09%s", "--", rel_path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in log.splitlines():
+            if "\t" not in line:
+                continue
+            git_author, subject = line.split("\t", 1)
+            if git_author.strip():
+                excluded.add(git_author.strip())
+            bead_ids.update(BEAD_RE.findall(subject))
+    except Exception:
+        pass
+    try:
+        blame = subprocess.check_output(
+            ["git", "-C", repo, "log", "-n", "1", "-S", "- **Status:**", "--format=%an", "--", rel_path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if blame:
+            excluded.add(blame)
+    except Exception:
+        pass
+    # Also derive authoring beads/authors from ADR text so independence checks
+    # remain active in .git-less clean exports (e.g. git archive verifiers).
+    for m in re.finditer(r"\b(?:authored|drafted)\s+by\s+`?([A-Za-z][A-Za-z0-9_-]{2,})`?", adr_text, re.IGNORECASE):
+        excluded.add(m.group(1))
+    for m in re.finditer(r"\bnot\s+the\s+author\s+`?([A-Za-z][A-Za-z0-9_-]{2,})`?", adr_text, re.IGNORECASE):
+        excluded.add(m.group(1))
+    for m in re.finditer(r"\b(?:codified\s+by|amendment\s+[0-9]+\s*\([^)]*)\s*`?(frankengit-[a-z0-9][a-z0-9._-]*[a-z0-9])", adr_text, re.IGNORECASE):
+        bead_ids.add(m.group(1))
+    for bid in bead_ids:
+        bead = issues.get(bid)
+        if not bead:
+            continue
+        assignee = bead.get("assignee")
+        if assignee:
+            excluded.add(assignee)
+        for c in bead.get("comments", []):
+            txt = c.get("text", "")
+            if re.search(
+                r"\b(implemented adr-|drafted and committed|propose adr-)",
+                txt,
+                re.IGNORECASE,
+            ):
+                if c.get("author"):
+                    excluded.add(c["author"])
+    return excluded
+
+
+def verify_status(adr_name, status_line, binds_set, excluded_authors):
+    m_num = ADR_NUM_RE.search(adr_name)
+    if not m_num:
+        return f"{adr_name}(bad-adr-name)"
+    adr_num = m_num.group(1).upper()
+    body = re.sub(r"^- \*\*Status:\*\*\s*", "", status_line.strip())
+    clauses = [c.strip() for c in body.split(";") if c.strip()]
+    if not clauses:
+        return f"{adr_name}(empty-status)"
+
+    # Split into primary status clause + any explicit Amendment/accepted clauses.
+    # Every clause that claims acceptance (or the primary clause if not proposed)
+    # must cite an independently verified ruling.
+    for idx, clause in enumerate(clauses):
+        if idx == 0 and PROPOSED_RE.match(clause):
+            continue
+        is_amendment = re.search(r"\bamendment\b", clause, re.IGNORECASE) is not None
+        claims_accept = ACCEPT_WORD_RE.search(clause) is not None
+        if idx > 0 and not claims_accept:
+            # Non-acceptance trailing metadata clause (e.g. "reversible by owner" or "Amendment 1: proposed").
+            continue
+        if is_amendment and re.search(r":\s*[*_`]*proposed\b", clause, re.IGNORECASE):
+            continue
+
+        fg_cites = [int(x) for x in CITE_FG061_RE.findall(clause)]
+        bead_cites = [(b, int(c)) for b, c in CITE_BEAD_RE.findall(clause)]
+        if not fg_cites and not bead_cites:
+            return f"{adr_name}(no-ruling-cited)"
+
+        verified_any = False
+        last_reason = "no-ruling-cited"
+
+        for cid in fg_cites:
+            c = find_comment(FG061, cid)
+            if not c:
+                last_reason = f"ruling-{cid}-not-found-on-fg061"
+                continue
+            author = c.get("author", "")
+            if not author or author == SWEEP_AUTHOR:
+                last_reason = f"ruling-{cid}-not-an-independent-fg061-comment"
+                continue
+            verified_any = True
+            break
+
+        if not verified_any:
+            for bid, cid in bead_cites:
+                c = find_comment(bid, cid)
+                if not c:
+                    last_reason = f"ruling-{bid}-comment-{cid}-missing"
+                    continue
+                author = c.get("author", "")
+                if not author or author in excluded_authors:
+                    last_reason = f"ruling-{bid}-comment-{cid}-not-independent({author})"
+                    continue
+                text = c.get("text", "")
+                names_adr = re.search(r"\b" + re.escape(adr_num) + r"\b", text, re.IGNORECASE) is not None
+                says_accept = ACCEPT_WORD_RE.search(text) is not None
+                is_bound_owner_ruling = (
+                    bid in binds_set
+                    and OWNER_RULING_RE.search(text) is not None
+                    and says_accept
+                )
+                if not ((names_adr and says_accept) or is_bound_owner_ruling):
+                    last_reason = f"ruling-{bid}-comment-{cid}-lacks-adr-acceptance"
+                    continue
+                verified_any = True
+                break
+
+        if not verified_any:
+            return f"{adr_name}({last_reason})"
+    return ""
+
+
+if mode == "check-all":
+    failures = []
+    for path in sys.argv[3:]:
+        name = os.path.basename(path)
+        if name.startswith(("ADR-0001-", "ADR-0002-", "ADR-0003-")):
+            continue
+        status_line = ""
+        binds_set = set()
+        with open(path, "r", encoding="utf-8") as fh:
+            adr_text = fh.read()
+        for line in adr_text.splitlines():
+            if not status_line and line.startswith("- **Status:**"):
+                status_line = line
+            elif line.startswith("- **Binds:**"):
+                binds_set.update(BEAD_RE.findall(line))
+        rel_path = os.path.relpath(path, repo)
+        excluded = excluded_authors_for_adr(rel_path, adr_text)
+        err = verify_status(name, status_line, binds_set, excluded)
+        if err:
+            failures.append(err)
+    print(" ".join(failures))
+elif mode == "check-one":
+    adr_name = sys.argv[3]
+    status_line = sys.argv[4]
+    binds_csv = sys.argv[5]
+    excluded_csv = sys.argv[6]
+    binds_set = {x for x in binds_csv.split(",") if x}
+    excluded = {x for x in excluded_csv.split(",") if x} | {SWEEP_AUTHOR}
+    print(verify_status(adr_name, status_line, binds_set, excluded))
+else:
+    sys.exit(2)
+PYEOF
+
+adr_badstatus=$(python3 "$ADR_WORK/verify_adr_status.py" "$ADR_REPO" check-all "${adr_files[@]}")
 
 if [ "$adr_ruling_count" -lt 1 ]; then
   fge_fail fg061-adrs-not-self-accepted \
     "no independent ruling comments found on fg061; the extraction is broken and this check is vacuous"
 elif [ -z "$adr_badstatus" ]; then
   fge_pass fg061-adrs-not-self-accepted \
-    "every swept ADR is proposed, or accepted citing one of $adr_ruling_count independent fg061 rulings"
+    "every swept ADR is proposed, or accepted citing an independently verified fg061 or bead ruling comment"
 else
-  fge_fail fg061-adrs-not-self-accepted "ADRs claiming a status this bead may not grant:$adr_badstatus"
+  fge_fail fg061-adrs-not-self-accepted "ADRs claiming a status this bead may not grant: $adr_badstatus"
 fi
 
 # The check must be able to fail, or the flip just turned a guard into a
-# rubber stamp. A citation of a comment authored by the sweeping agent, and a
-# citation of a comment that does not exist, must both be rejected.
+# rubber stamp. Forged citations on BOTH the fg061 path and the <bead-id>
+# comment <id> path must be rejected by the real verifier above.
 adr_selfcite_rejected=0
 printf '%s\n' "$adr_rulings" | LC_ALL=C grep -qx "1048" || adr_selfcite_rejected=1
 fge_assert_eq fg061-selfauthored-ruling-rejected 1 "$adr_selfcite_rejected" \
@@ -228,6 +412,41 @@ adr_absent_rejected=0
 printf '%s\n' "$adr_rulings" | LC_ALL=C grep -qx "999999" || adr_absent_rejected=1
 fge_assert_eq fg061-absent-ruling-rejected 1 "$adr_absent_rejected" \
   "a citation of a comment that does not exist is not usable as an acceptance ruling"
+
+adr_wrong_bead_err=$(python3 "$ADR_WORK/verify_adr_status.py" "$ADR_REPO" check-one \
+  "ADR-0004-TEST.md" \
+  "- **Status:** **accepted (frankengit-epic-zy8q.52 comment 6493)**" \
+  "frankengit-epic-zy8q.52" "TanBluff")
+fge_assert_eq fg061-wrong-bead-ruling-rejected 1 "$([ -n "$adr_wrong_bead_err" ] && echo 1 || echo 0)" \
+  "a comment id cited under the wrong bead is rejected ($adr_wrong_bead_err)"
+
+adr_missing_bead_comment_err=$(python3 "$ADR_WORK/verify_adr_status.py" "$ADR_REPO" check-one \
+  "ADR-0004-TEST.md" \
+  "- **Status:** **accepted (frankengit-epic-zy8q.52 comment 999999)**" \
+  "frankengit-epic-zy8q.52" "TanBluff")
+fge_assert_eq fg061-missing-bead-comment-rejected 1 "$([ -n "$adr_missing_bead_comment_err" ] && echo 1 || echo 0)" \
+  "a nonexistent bead comment id is rejected ($adr_missing_bead_comment_err)"
+
+adr_author_self_comment_err=$(python3 "$ADR_WORK/verify_adr_status.py" "$ADR_REPO" check-one \
+  "ADR-0004-TEST.md" \
+  "- **Status:** **accepted (frankengit-epic-zy8q.52 comment 6946)**" \
+  "frankengit-epic-zy8q.52" "TanBluff")
+fge_assert_eq fg061-author-self-comment-rejected 1 "$([ -n "$adr_author_self_comment_err" ] && echo 1 || echo 0)" \
+  "an ADR author's own bead comment is rejected as an acceptance ruling ($adr_author_self_comment_err)"
+
+adr_wrong_adr_ruling_err=$(python3 "$ADR_WORK/verify_adr_status.py" "$ADR_REPO" check-one \
+  "ADR-0004-TEST.md" \
+  "- **Status:** **accepted (frankengit-epic-zy8q.1 comment 6493)**" \
+  "frankengit-fg020-microsegment-kj9" "TanBluff")
+fge_assert_eq fg061-unbound-wrong-adr-ruling-rejected 1 "$([ -n "$adr_wrong_adr_ruling_err" ] && echo 1 || echo 0)" \
+  "an unrelated bead ruling that neither names the ADR nor is bound by it is rejected ($adr_wrong_adr_ruling_err)"
+
+adr_smuggled_amendment_err=$(python3 "$ADR_WORK/verify_adr_status.py" "$ADR_REPO" check-one \
+  "ADR-0004-TEST.md" \
+  "- **Status:** **accepted 2026-08-21 by GoldLotus ruling (fg061 comment 1093)**; **Amendment 1: accepted (frankengit-epic-zy8q.52 comment 6946)**" \
+  "frankengit-fg020-microsegment-kj9" "TanBluff")
+fge_assert_eq fg061-smuggled-self-accepted-amendment-rejected 1 "$([ -n "$adr_smuggled_amendment_err" ] && echo 1 || echo 0)" \
+  "a self-accepted amendment behind an accepted base ADR is rejected ($adr_smuggled_amendment_err)"
 
 # The proposed-detector must accept the emphasised spelling, or it resumes
 # flagging correct ADRs. Both forms are checked against the real matcher.

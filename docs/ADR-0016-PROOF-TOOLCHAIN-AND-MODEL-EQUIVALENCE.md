@@ -1,6 +1,6 @@
 # ADR-0016: Proof Toolchain Selection Is Evidence-Gated, and Model/Code Equivalence Is a Failing Local Lane
 
-- **Status:** **accepted (2026-08-23 owner ruling)** — `leanprover/lean4:v4.32.0` is admitted only as the pinned, sandboxed, non-production checker for the FG-041 ordered-residue proof lane. The selected model proof is not a proof of Rust implementation equivalence; that bridge remains an explicit later gate.
+- **Status:** **accepted (2026-08-23 owner ruling, `frankengit-fg041b-proof-theorems-qpa comment 3159`)** — `leanprover/lean4:v4.32.0` is admitted only as the pinned, sandboxed, non-production checker for the FG-041 ordered-residue proof lane. The selected model proof is not a proof of Rust implementation equivalence; that bridge remains an explicit later gate.
 - **Date:** 2026-08-21
 - **Decision owners:** FrankenGit architecture and verification
 - **Scope:** FG-041's ordered residue only: seals, terminal outcomes, batch normal form, authority-head replacement, and root-last publication. This ADR does not broaden the proof target to Git parsing, storage implementations, authorization policy, performance, or the hosted service.

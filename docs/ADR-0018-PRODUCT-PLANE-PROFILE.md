@@ -1,6 +1,6 @@
 # ADR-0018: External Product-Plane Profile, Closed Component List, and Zero-Authority Boundary
 
-- **Status:** accepted (owner ruling `2026-12-09` on `frankengit-epic-zy8q.1`; reversible by the repository owner)
+- **Status:** accepted (owner ruling `2026-12-09`, `frankengit-epic-zy8q.1 comment 6493`; reversible by the repository owner)
 - **Date:** 2026-12-09
 - **Decision owners:** Repository owner (recorded by `PlumMink` on `frankengit-epic-zy8q.1`, codified by `frankengit-epic-zy8q.76`)
 - **Scope:** hosted and self-hosted product plane outside `fg` (`web/worker.js`, `web/src/viewer/*`, and small companion services)
