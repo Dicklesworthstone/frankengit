@@ -3,7 +3,8 @@
 import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
 import { coordinates, fields, FILE_LIMIT, pathHex, same, sourcePin } from './search-data.mjs';
 import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter, CURRENT_INDEX_SOURCE, initialSources } from './search-current.mjs';
-import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyUnicodeFileSpans, verifyUnicodeSpans } from './search-context-verify.mjs';
+import { ASCII_WORDS, MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyFileWordSpans, verifyWordSpans } from './search-context-verify.mjs';
+export { verifyWordSpans };
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
 export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
 export const SYMBOL_INDEX_PAYLOAD = 64 * 1024 * 1024;
@@ -13,8 +14,6 @@ const SYMBOL_INDEX_DECLARATIONS = 131_072, SYMBOL_TABLE_DECLARATIONS = 20_000;
 export const INDEX_PAGE = 100;
 const word = b => (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b === 95;
 const fold = b => b >= 65 && b <= 90 ? b + 32 : b;
-const string = bytes => Array.from(bytes, b => String.fromCharCode(fold(b))).join('');
-const ASCII_WORDS = 'ascii-word-postings-v1';
 
 function lexicalTerms(input) {
   const profile = input.tokenProfile;
@@ -91,25 +90,6 @@ export function indexCommand(selected, pin, q, previous = null, minimum = null) 
   }
   if (minimum) Object.assign(values, { minimum_index_token: minimum.token, minimum_index_number: minimum.number });
   return form(values);
-}
-// One scalar scan reproduces all FIRST token spans together. It never runs a
-// user pattern, fetches source, builds a server index or claims search coverage.
-export function verifyWordSpans(bytes, q, spans, checkpoint = () => {}) {
-  if (q.tokenProfile === UNICODE_WORDS) return verifyUnicodeSpans(bytes, q.termsHex, spans, checkpoint);
-  const wanted = new Map(q.termsHex.map((term, i) => [string(unhex(term, 128)), i]));
-  const found = new Map(); let start = -1;
-  for (let at = 0; at <= bytes.length; at++) {
-    if ((at & 4095) === 0) checkpoint();
-    if (at < bytes.length && word(bytes[at])) { if (start < 0) start = at; continue; }
-    if (start < 0) continue;
-    if (at - start <= 128) {
-      const index = wanted.get(string(bytes.subarray(start, at)));
-      if (index !== undefined && !found.has(index)) found.set(index, start);
-    }
-    start = -1;
-  }
-  if (spans.length !== q.termsHex.length || spans.some((s, i) => s.queryIndex !== i || found.get(i) !== s.offset || s.length !== q.termsHex[i].length / 2)) fail('Indexed spans do not reproduce the first complete words.');
-  checkpoint();
 }
 export function indexReply(reply, selected, q, scope = null, pin = null, previous = null, minimum = null, authorization = null) {
   record(reply);
@@ -225,9 +205,8 @@ export async function verifyIndexedFile(bytes, hit, q, algorithm, crypto, checkp
   checkpoint(); if (actual !== hit.blob) fail('Indexed file native blob identity mismatch.');
   // Reproduce content witnesses on the owned snapshot passed to WebCrypto.
   const source = q.channel === 'path' ? unhex(hit.pathHex, 4096) : framed.subarray(prefix.length);
-  if (q.channel === 'content' && q.tokenProfile === UNICODE_WORDS) {
-    await verifyUnicodeFileSpans(source, q.termsHex, hit.spans, checkpoint);
-  } else verifyWordSpans(source, q, hit.spans, checkpoint);
+  if (q.channel === 'content') await verifyFileWordSpans(source, q, hit.spans, checkpoint);
+  else verifyWordSpans(source, q, hit.spans, checkpoint);
   return { blobVerified: true, wordSpansVerified: true, coverageVerified: false, channel: q.channel };
 }
 

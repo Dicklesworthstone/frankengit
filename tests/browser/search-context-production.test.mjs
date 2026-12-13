@@ -30,7 +30,7 @@ function query(q, ranked = false) {
     kinds: q.symbols.kinds ?? [], policy: q.symbols.policy ?? 'optional' };
   return browser;
 }
-async function fixture(t, { format = 'sha1', ranked = false, symbols = false, unavailable = null,
+async function fixture(t, { format = 'sha1', ranked = false, symbols = false, unavailable = null, cryptoImpl = webcrypto,
   files = symbols ? FILES : CORPUS, declarations = DECLARATIONS, limits = {}, override = {} } = {}) {
   const q = symbols ? symbolInput(format, { limits, ...override }) : input(format, { limits, ...override });
   let wire = ranked ? nativeRanked(q, files, declarations, unavailable)
@@ -54,7 +54,7 @@ async function fixture(t, { format = 'sha1', ranked = false, symbols = false, un
     }
     response.writeHead(404); response.end();
   });
-  const client = new CodeSearch({ href: `${endpoint}/ui/search/`, cryptoImpl: webcrypto });
+  const client = new CodeSearch({ href: `${endpoint}/ui/search/`, cryptoImpl });
   t.after(() => client.disconnect()); await client.connect(TOKEN, q.reference, format);
   return { client, calls, q, request: query(q, ranked), files,
     get wire() { return wire; }, set wire(value) { wire = value; }, set intercept(value) { intercept = value; } };
@@ -297,6 +297,56 @@ test('failed hydration cannot poison previously validated pins or generation flo
   assert.deepEqual(f.client.state.indexMinimum, before.indexMinimum); assert.deepEqual(f.client.state.symbolMinimum, before.symbolMinimum);
   assert.equal(f.calls.length, 2);
 });
+
+for (const format of ['sha1', 'sha256']) {
+  for (const route of ['openIndexed', 'openInitial', 'verifyContext']) {
+    test(`${format} ${route} honors queued cancellation during an ASCII word and retries on the same pin`, async t => {
+      // Make the first complete term start on one page and finish on the next.
+      const bytes = Buffer.concat([Buffer.alloc(65534, 32), Buffer.from('ReCoVeR recover')]);
+      let armed = false;
+      const cryptoImpl = { subtle: { digest: async (...args) => {
+        const hash = await webcrypto.subtle.digest(...args);
+        if (armed) {
+          armed = false;
+          setTimeout(() => f.client.cancel(), 0);
+        }
+        return hash;
+      } } };
+      const f = await fixture(t, { format, cryptoImpl, files: [{ path: Buffer.from('recover.txt'), bytes }] });
+      const indexed = route === 'openIndexed';
+      if (indexed) f.intercept = (req, res) => {
+        if (!req.url.endsWith('/source/search-index')) return false;
+        json(res, f.wire.retrieval.content);
+        return true;
+      };
+      const result = await f.client.search(indexed
+        ? { mode: 'indexed', channel: 'content', termsHex: f.request.termsHex } : f.request);
+      const hit = (indexed ? result : result.content).hits[0];
+      assert.deepEqual(hit.spans, [{ queryIndex: 0, offset: 65534, length: 7 }]);
+      const before = f.client.state;
+      const open = () => indexed ? f.client.openIndexed(0)
+        : route === 'openInitial' ? f.client.openInitial('content', 0) : f.client.verifyContext();
+      armed = true;
+      await assert.rejects(open(), /superseded/);
+      assert.deepEqual(f.client.state, before);
+      const retry = await open();
+      if (route === 'verifyContext') {
+        assert.ok(retry.completeSelectedContext);
+        assert.equal(retry.requests, 2);
+        assert.equal(retry.sourceBytesRead, bytes.length);
+      } else {
+        assert.ok(retry.wordSpansVerified && retry.blobVerified);
+        assert.deepEqual(Buffer.from(retry.bytes), bytes);
+      }
+      assert.deepEqual(f.calls.slice(1).map(call => {
+        const fields = new URLSearchParams(call.body);
+        assert.equal(fields.get('expected_head'), before.pin.head);
+        assert.equal(fields.get('expected_commit'), before.pin.commit);
+        return Number(fields.get('offset'));
+      }), [0, 65536, 0, 65536]);
+    });
+  }
+}
 
 test('multi-page full-blob verification preserves exact snapshot and byte identity', async t => {
   const bytes = Buffer.concat([Buffer.from('recover\n'), Buffer.alloc(140000, 32)]);

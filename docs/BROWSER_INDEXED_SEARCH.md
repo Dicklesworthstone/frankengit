@@ -108,10 +108,13 @@ source span (up to 1,152 bytes), so the nine source bytes of `İSTANBUL` still
 highlight correctly when its lowercase key occupies ten bytes.
 
 When opening a hit or checking a complete Initial context, the browser
-reproduces content matches on the same byte snapshot it hashed. Long
-Unicode scans let the browser handle cancellation at 64 KiB boundaries,
+reproduces content matches on the same byte snapshot it hashed. Long ASCII
+and Unicode scans let the browser handle cancellation at 64 KiB boundaries,
 finishing the current scalar first. A word crossing a boundary keeps its
-original position and length. Cancelling the read discards partial checks.
+original position and length. Verification stops scanning once it has checked
+the first complete occurrence of every term. It still hashes the entire file.
+Cancelling the read discards partial checks. Retrying uses the same result,
+source snapshot and index checkpoint.
 
 Other limits include up to 128 prefixes (4096 bytes
 each, 32 KiB combined), at most 100 documents per page, 16,777,216 native query
@@ -138,6 +141,7 @@ server, index coverage, authority signatures or other documents.
 
 ```sh
 node --test tests/browser/search-index.test.mjs tests/browser/search-index-view.test.mjs tests/browser/search-unicode.test.mjs
+node --test tests/browser/search-context-production.test.mjs
 ```
 
 The Unicode tests exercise the browser controller and mounted controls with

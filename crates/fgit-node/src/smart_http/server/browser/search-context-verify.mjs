@@ -9,6 +9,7 @@ const reject = message => { throw new Error(`Context verification: ${message}`);
 const encoder = new TextEncoder();
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
 const fold = b => b >= 65 && b <= 90 ? b + 32 : b;
+export const ASCII_WORDS = 'ascii-word-postings-v1';
 export const UNICODE_WORDS = 'unicode-word-postings-v1';
 export const MAX_SOURCE_WORD_BYTES = 1152;
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
@@ -69,18 +70,26 @@ function multibyteScalar(bytes, at, width) {
   return String.fromCodePoint(code);
 }
 
-// Scan original bytes once. Non-ASCII scalars consume their original width.
-// A malformed sequence consumes just its leading byte so a valid following
-// word is never swallowed. Never materialize an over-limit source word.
-function* unicodeSpanScan(actual, terms, spans, check) {
+// Match each term at its first complete occurrence. ASCII treats every high
+// byte as a delimiter. Unicode tracks original scalar widths and consumes
+// malformed bytes one at a time. Keep an overlong word open until a real
+// delimiter so neither a prefix nor a suffix can become a false hit.
+function* wordSpanScan(actual, query, spans, check) {
+  const { termsHex: terms, tokenProfile } = query;
+  const unicode = tokenProfile === UNICODE_WORDS;
+  if (!unicode && tokenProfile !== undefined && tokenProfile !== ASCII_WORDS) reject('unknown word profile.');
   if (!Array.isArray(terms) || !terms.length || terms.length > 32 ||
       !Array.isArray(spans) || spans.length !== terms.length) reject('invalid lexical witness.');
   const wanted = new Map();
   for (const [i, term] of terms.entries()) {
-    const raw = bytes(term, 384), text = normalizedWord(raw);
-    if (text !== decoder.decode(raw) || wanted.has(text)) reject('invalid normalized Unicode term.');
+    const raw = bytes(term, unicode ? 384 : 128);
+    if (!unicode && (!raw.length || !raw.every(word))) reject('invalid lexical word.');
+    const text = unicode ? normalizedWord(raw) : String.fromCharCode(...raw.map(fold));
+    if (unicode && text !== decoder.decode(raw)) reject('invalid normalized Unicode term.');
+    if (wanted.has(text)) reject('duplicate lexical word.');
     wanted.set(text, i);
   }
+  const maximum = unicode ? MAX_SOURCE_WORD_BYTES : 128;
   let start = -1, nextCheck = 0, nextYield = SCAN_INTERVAL, text = '';
   for (let at = 0; at <= actual.length;) {
     // Pause only between scalars. Keep the partial word and its original
@@ -92,7 +101,7 @@ function* unicodeSpanScan(actual, terms, spans, check) {
     if (at >= nextCheck) { check(); nextCheck = at + 4096; }
     const lead = actual[at];
     let width = 1, member = word(lead), scalar;
-    if (lead >= 0xc2 && lead <= 0xf4) {
+    if (unicode && lead >= 0xc2 && lead <= 0xf4) {
       const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
       scalar = multibyteScalar(actual, at, size);
       member = unicodeWord.test(scalar);
@@ -100,16 +109,16 @@ function* unicodeSpanScan(actual, terms, spans, check) {
     }
     if (member) {
       if (start < 0) start = at;
-      if (at + width - start <= MAX_SOURCE_WORD_BYTES) {
+      if (at + width - start <= maximum) {
         text += scalar === undefined ? String.fromCharCode(fold(lead)) : scalar.toLowerCase();
       }
     } else if (start >= 0) {
-      if (at - start <= MAX_SOURCE_WORD_BYTES) {
+      if (at - start <= maximum) {
         const i = wanted.get(text);
         if (i !== undefined) {
           const span = spans[i];
-          if (span.queryIndex !== i || span.offset !== start || span.length !== at - start) {
-            reject('lexical span is not the first complete word in the verified bytes.');
+          if (span?.queryIndex !== i || span.offset !== start || span.length !== at - start) {
+            reject('lexical spans do not reproduce the first complete words.');
           }
           wanted.delete(text);
           if (!wanted.size) break;
@@ -120,15 +129,15 @@ function* unicodeSpanScan(actual, terms, spans, check) {
     at += width;
   }
   check();
-  if (wanted.size) reject('missing Unicode word in the verified bytes.');
+  if (wanted.size) reject('missing first complete words in the verified bytes.');
 }
 // Raw paths are bounded to 4096 bytes and checked during reply validation.
-export function verifyUnicodeSpans(actual, terms, spans, check) {
-  const scan = unicodeSpanScan(actual, terms, spans, check);
+export function verifyWordSpans(actual, query, spans, check = () => {}) {
+  const scan = wordSpanScan(actual, query, spans, check);
   while (!scan.next().done) check();
 }
-export async function verifyUnicodeFileSpans(actual, terms, spans, check) {
-  const scan = unicodeSpanScan(actual, terms, spans, check);
+export async function verifyFileWordSpans(actual, query, spans, check) {
+  const scan = wordSpanScan(actual, query, spans, check);
   while (!scan.next().done) {
     // A checkpoint alone cannot deliver queued cancel or navigation events.
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -152,36 +161,6 @@ function equalRange(actual, offset, expected, check) {
     if ((i & 4095) === 0) check();
     if (actual[offset + i] !== expected[i]) reject('excerpt or declaration differs from the verified bytes.');
   }
-}
-function firstWords(actual, query, spans, check) {
-  if (query.tokenProfile === UNICODE_WORDS) return verifyUnicodeSpans(actual, query.termsHex, spans, check);
-  if (!Array.isArray(query.termsHex) || !query.termsHex.length || query.termsHex.length > 32 ||
-      !Array.isArray(spans) || spans.length !== query.termsHex.length) reject('invalid lexical witness.');
-  const wanted = new Map();
-  query.termsHex.forEach((term, index) => {
-    const value = bytes(term, 128);
-    if (!value.length || !value.every(word)) reject('invalid lexical word.');
-    const text = String.fromCharCode(...value.map(fold));
-    if (wanted.has(text)) reject('duplicate lexical word.');
-    wanted.set(text, index);
-  });
-  const found = new Map(); let start = -1;
-  for (let at = 0; at <= actual.length; at++) {
-    if ((at & 4095) === 0) check();
-    if (at < actual.length && word(actual[at])) { if (start < 0) start = at; continue; }
-    if (start < 0) continue;
-    if (at - start <= 128) {
-      const index = wanted.get(String.fromCharCode(...actual.subarray(start, at).map(fold)));
-      if (index !== undefined && !found.has(index)) found.set(index, start);
-    }
-    start = -1;
-  }
-  spans.forEach((span, index) => {
-    if (span.queryIndex !== index || span.length !== query.termsHex[index].length / 2 || found.get(index) !== span.offset) {
-      reject('lexical span is not the first complete word in the verified bytes.');
-    }
-  });
-  check();
 }
 function declarations(actual, hits, check) {
   let at = 0, line = 1, start = 0, previous = -1;
@@ -300,11 +279,8 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     if (id !== entry.file.blob) reject('complete native blob hash mismatch.');
     const actual = framed.subarray(header.length);
     for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, 1024 * 1024), check);
-    for (const { hit, query } of entry.content) {
-      if (query.tokenProfile === UNICODE_WORDS) await verifyUnicodeFileSpans(actual, query.termsHex, hit.spans, check);
-      else firstWords(actual, query, hit.spans, check);
-    }
-    for (const { hit, query } of entry.pathHits) firstWords(entry.path, query, hit.spans, check);
+    for (const { hit, query } of entry.content) await verifyFileWordSpans(actual, query, hit.spans, check);
+    for (const { hit, query } of entry.pathHits) verifyWordSpans(entry.path, query, hit.spans, check);
     declarations(actual, entry.symbols, check); check();
     verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length,
       excerptBytes: entry.file.excerpts.reduce((n, e) => n + e.bytesHex.length / 2, 0),

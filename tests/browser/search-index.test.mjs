@@ -138,6 +138,28 @@ test('path spans are checked before accepting the index page', async () => {
   const f = fixture(), c = await connect(f); f.config.query = r => { r.hits[0].spans[0].byte_offset++; };
   await assert.rejects(c.search({ ...input('path'), termsHex: [hex('src')] }));
 });
+test('ASCII verification keeps original delimiters, first offsets, prefixes and 128-byte words through EOF', () => {
+  const long = 'q'.repeat(128);
+  const q = indexQuery({ ...input(), termsHex: [hex(long), hex('ALPHA'), hex('Alpha_7')] });
+  const bytes = Buffer.concat([
+    Buffer.from('alpha_77 ' + long + 'alpha ' + 'x' + long), Buffer.of(0xff),
+    Buffer.from('aLpHa_7 aLPHa alpha ' + long),
+  ]);
+  const start = bytes.indexOf('aLpHa_7');
+  const spans = [
+    { queryIndex: 0, offset: start + 8, length: 5 },
+    { queryIndex: 1, offset: start, length: 7 },
+    { queryIndex: 2, offset: bytes.length - 128, length: 128 },
+  ];
+  verifyWordSpans(bytes, q, spans);
+  for (const [index, offset] of [[0, start + 14], [0, start], [1, 0], [2, 9], [2, start - 129]]) {
+    const changed = structuredClone(spans);
+    changed[index].offset = offset;
+    assert.throws(() => verifyWordSpans(bytes, q, changed), /first complete word/);
+  }
+  assert.throws(() => verifyWordSpans(bytes.subarray(0, -1), q, spans), /first complete word/);
+  assert.throws(() => verifyWordSpans(bytes, q, spans.slice(0, -1)));
+});
 test('file corruption, stale source and advertised length changes cannot be verified', async () => {
   for (const change of [r => { r.content_hex = r.content_hex.replace('41', '42'); }, r => { r.source_commit = 'd'.repeat(40); },
     r => { r.total_bytes++; }, r => { r.symlink_followed = true; }, r => { r.object_id = 'd'.repeat(40); }]) {
