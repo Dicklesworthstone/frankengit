@@ -413,16 +413,34 @@ pub(super) fn serve(
     let session = grant.session(idempotency_key);
 
     // 4. Lease a pooled OneNode and execute under the request deadline.
-    let Some(node) = ctx.profile.nodes.lease() else {
-        return finish_error(
-            writer,
-            ctx.envelope.version,
-            &fields,
-            Status::Unavailable,
-            "node_pool_exhausted",
-            "repository node pool unavailable",
-            started,
-        );
+    let node = match ctx
+        .profile
+        .nodes
+        .lease_with_cancel(&|| !ctx.deadline.expired())
+    {
+        Ok(node) => node,
+        Err(crate::node_lanes::NodeLaneRefusal::Cancelled) => {
+            return finish_error(
+                writer,
+                ctx.envelope.version,
+                &fields,
+                Status::Timeout,
+                "request_timeout",
+                "request deadline expired before repository node lease",
+                started,
+            );
+        }
+        Err(_) => {
+            return finish_error(
+                writer,
+                ctx.envelope.version,
+                &fields,
+                Status::Unavailable,
+                "node_pool_exhausted",
+                "repository node pool unavailable",
+                started,
+            );
+        }
     };
 
     let mut restored_ok = true;
@@ -1769,6 +1787,7 @@ fn finish_refusal(
         408 => (408, "408 Request Timeout"),
         409 => (409, "409 Conflict"),
         413 => (413, "413 Payload Too Large"),
+        429 => (429, "429 Too Many Requests"),
         _ => (503, "503 Service Unavailable"),
     };
     let cause = refusal.cause_code();
@@ -1788,6 +1807,13 @@ fn finish_refusal(
         ReleaseAttachmentRefusal::LengthMismatch { declared, observed } => {
             format!(",\"declared\":{declared},\"observed\":{observed}")
         }
+        ReleaseAttachmentRefusal::CapacityCapExceeded(refusal) => format!(
+            ",\"cap_kind\":\"{}\",\"cap_value\":{},\"current_usage\":{},\"request_size\":{}",
+            refusal.cap_kind.as_str(),
+            refusal.cap_value,
+            refusal.current_usage,
+            refusal.request_size,
+        ),
         _ => String::new(),
     };
     emit_audit_log(fields, status_code, "refused", Some(cause), started);

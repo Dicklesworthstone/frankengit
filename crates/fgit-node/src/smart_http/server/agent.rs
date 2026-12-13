@@ -87,21 +87,20 @@ pub(super) fn authenticate(
     let key = IdempotencyKey::new(key.to_vec()).map_err(|_| Status::BadRequest)?;
     let mut selected = profile.clone();
     // These are the actual parser/response envelopes reserved by IntentRun.
-    let maximum_body = if let Some((_, _, cap)) =
-        releases_attachments::classify_agent_operation(envelope)?
-    {
-        cap
-    } else if operation == SOURCE_CANDIDATES || operation == SOURCE_PUBLISH {
-        let request = source::Request::parse(envelope).map_err(|error| error.status)?;
-        if operation == SOURCE_PUBLISH {
-            request.publication_upload_maximum()
+    let maximum_body =
+        if let Some((_, _, cap)) = releases_attachments::classify_agent_operation(envelope)? {
+            cap
+        } else if operation == SOURCE_CANDIDATES || operation == SOURCE_PUBLISH {
+            let request = source::Request::parse(envelope).map_err(|error| error.status)?;
+            if operation == SOURCE_PUBLISH {
+                request.publication_upload_maximum()
+            } else {
+                request.candidate_upload_maximum()
+            }
+            .ok_or(Status::Forbidden)?
         } else {
-            request.candidate_upload_maximum()
-        }
-        .ok_or(Status::Forbidden)?
-    } else {
-        issues::MAX_FORM_BYTES as u64
-    };
+            issues::MAX_FORM_BYTES as u64
+        };
     // Source uploads may exceed the metadata form ceiling, but the whole
     // wire request (headers and chunk framing included) still fits the original
     // finite sponsored reservation and the operator's configured HTTP limits.
@@ -167,6 +166,28 @@ pub(super) fn authenticate(
         },
         _ => Status::Unavailable,
     })?;
+    // Enforce live canonical ownership/visibility/collaborator grants against
+    // the route's identity authority (which may be a shared authority separate
+    // from `profile.nodes` in multi-repository deployments).
+    let (ownership, access) = super::access::read_live_access_context(profile, transport_deadline)?;
+    match fgit_forge::event::repository_access::evaluate_repository_access(
+        ownership.as_ref(),
+        access.as_ref(),
+        Some(request.authentication.sponsor()),
+        crate::agent_credentials::agent_operation_access_requirement(operation),
+    ) {
+        fgit_forge::event::repository_access::AccessDecision::Uncontrolled
+        | fgit_forge::event::repository_access::AccessDecision::AllowOwner
+        | fgit_forge::event::repository_access::AccessDecision::AllowCollaborator(_)
+        | fgit_forge::event::repository_access::AccessDecision::AllowPublicRead => {}
+        fgit_forge::event::repository_access::AccessDecision::DenyPrivate => {
+            return Err(Status::Unauthorized);
+        }
+        fgit_forge::event::repository_access::AccessDecision::DenyUnauthenticated
+        | fgit_forge::event::repository_access::AccessDecision::DenyInsufficientPermission => {
+            return Err(Status::Forbidden);
+        }
+    }
     request.constrain_deadline(transport_deadline.started + transport_deadline.budget());
     request.constrain_deadline(deadline.started + deadline.budget());
     selected.credentials = credentials::CredentialSource::AgentRequest {
@@ -356,16 +377,32 @@ mod tests {
         for (method, path, expected) in [
             ("GET", "/repo/api/v1/releases", Some(RELEASES_READ)),
             ("GET", "/repo/api/v1/releases/1", Some(RELEASES_READ)),
-            ("GET", "/repo/api/v1/releases/1/assets/fg.bin", Some(RELEASES_READ)),
+            (
+                "GET",
+                "/repo/api/v1/releases/1/assets/fg.bin",
+                Some(RELEASES_READ),
+            ),
             ("GET", "/repo/api/v1/releases/export", Some(RELEASES_READ)),
             ("GET", "/repo/api/v1/releases/totals", Some(RELEASES_READ)),
             ("POST", "/repo/api/v1/releases", Some(RELEASES_WRITE)),
-            ("POST", "/repo/api/v1/releases/1/assets", Some(RELEASES_WRITE)),
+            (
+                "POST",
+                "/repo/api/v1/releases/1/assets",
+                Some(RELEASES_WRITE),
+            ),
             ("DELETE", "/repo/api/v1/releases/1", Some(RELEASES_WRITE)),
             ("GET", "/repo/api/v1/attachments", Some(ATTACHMENTS_READ)),
-            ("GET", "/repo/api/v1/attachments/1/content", Some(ATTACHMENTS_READ)),
+            (
+                "GET",
+                "/repo/api/v1/attachments/1/content",
+                Some(ATTACHMENTS_READ),
+            ),
             ("POST", "/repo/api/v1/attachments", Some(ATTACHMENTS_WRITE)),
-            ("DELETE", "/repo/api/v1/attachments/1", Some(ATTACHMENTS_WRITE)),
+            (
+                "DELETE",
+                "/repo/api/v1/attachments/1",
+                Some(ATTACHMENTS_WRITE),
+            ),
             ("GET", "/repo/api/v1/releases/1/unknown-subpath", None),
             ("GET", "/repo/api/v1/attachments/1/unknown-subpath", None),
             ("PUT", "/repo/api/v1/releases", None),

@@ -14,13 +14,15 @@
 //! clothes. The whole value of this file is that its expected values could not
 //! have been produced by the code under test.
 
-use fgit_codec::{CodecRefusal, DecodeLimits, decode_body, encode_body};
+use fgit_codec::{CodecRefusal, DecodeLimits, decode_body, encode_body, split_frame};
 use fgit_forge::event::ForgeEventBatch;
+use fgit_forge::event::organisation::{NativeOrganisationEvent, OrganisationAction};
+use fgit_forge::event::team::{NativeTeamEvent, TeamAction};
 use fgit_forge::{
     AggregateId, AggregateVersion, ForgeEvent, ForgeEventPayload, OrganisationNumber,
     PullRequestNumber, TeamNumber,
 };
-use fgit_types::{Digest, DigestAlgorithmId, DigestBytes};
+use fgit_types::{Digest, DigestAlgorithmId, DigestBytes, PrincipalId};
 
 const FIXTURE_ALGORITHM_CODE_POINT: u16 = 0xfff1;
 const _: () = assert!(FIXTURE_ALGORITHM_CODE_POINT >= 0xfff0);
@@ -153,118 +155,168 @@ fn existing_pull_request_batches_keep_their_exact_canonical_bytes() {
     }
 }
 
-/// The new aggregates round-trip as themselves.
+fn closed_pull_request() -> ForgeEvent {
+    ForgeEvent {
+        aggregate: AggregateId::PullRequest(pull_request()),
+        version: version(),
+        payload: ForgeEventPayload::PullRequestClosed { withdrawn: false },
+    }
+}
+
+/// Removing the same member gives both native events equal-width payloads
+/// without assigning a pull-request action to an unrelated aggregate.
+fn membership_events(id: u64) -> [ForgeEvent; 2] {
+    let actor = PrincipalId::from_bytes([0x31; 16]);
+    let principal = PrincipalId::from_bytes([0x52; 16]);
+    [
+        ForgeEvent {
+            aggregate: AggregateId::Organisation(OrganisationNumber::try_new(id).expect("nonzero")),
+            version: version(),
+            payload: ForgeEventPayload::OrganisationChangedNative(NativeOrganisationEvent {
+                actor,
+                action: OrganisationAction::RemoveMember { principal },
+            }),
+        },
+        ForgeEvent {
+            aggregate: AggregateId::Team(TeamNumber::try_new(id).expect("nonzero")),
+            version: version(),
+            payload: ForgeEventPayload::TeamChangedNative(NativeTeamEvent {
+                actor,
+                action: TeamAction::RemoveMember { principal },
+            }),
+        },
+    ]
+}
+
+fn body(frame: &[u8]) -> &[u8] {
+    split_frame(frame, DecodeLimits::DEFAULT)
+        .expect("canonical frame")
+        .1
+}
+
 #[test]
 fn organisation_and_team_aggregates_survive_the_roundtrip() {
-    let aggregates = [
-        AggregateId::Organisation(OrganisationNumber::try_new(11).expect("nonzero")),
-        AggregateId::Team(TeamNumber::try_new(12).expect("nonzero")),
-        AggregateId::PullRequest(pull_request()),
-    ];
-    for aggregate in aggregates {
-        let event = ForgeEvent {
-            aggregate,
-            version: version(),
-            payload: ForgeEventPayload::PullRequestClosed { withdrawn: false },
-        };
+    let [organisation, team] = membership_events(12);
+    for event in [organisation, team, closed_pull_request()] {
         let bytes = encode_body(&event).expect("encodes");
         let decoded: ForgeEvent = decode_body(&bytes, DecodeLimits::DEFAULT).expect("decodes");
-        assert_eq!(decoded.aggregate, aggregate);
+        assert_eq!(decoded.aggregate, event.aggregate);
         assert_eq!(decoded, event);
     }
 }
 
-/// A non-pull-request aggregate is strictly longer, which is what makes the
-/// pull-request encoding able to stay bare.
 #[test]
 fn only_the_new_aggregates_pay_for_the_discriminant() {
-    let closed = ForgeEventPayload::PullRequestClosed { withdrawn: false };
-    let pr = encode_body(&ForgeEvent {
-        aggregate: AggregateId::PullRequest(pull_request()),
-        version: version(),
-        payload: closed.clone(),
-    })
-    .expect("encodes");
-    let org = encode_body(&ForgeEvent {
-        aggregate: AggregateId::Organisation(OrganisationNumber::try_new(11).expect("nonzero")),
-        version: version(),
-        payload: closed,
-    })
-    .expect("encodes");
-    assert_eq!(
-        org.len() - pr.len(),
-        12,
-        "an organisation slot costs exactly the u32 kind plus the u64 id"
-    );
+    let pr = encode_body(&closed_pull_request()).expect("encodes");
+    let pr = body(&pr);
+    assert_eq!(&pr[..8], &7_u64.to_be_bytes());
+    assert_eq!(&pr[8..16], &3_u64.to_be_bytes());
+
+    // Pin the boundary before the version. The complete frames also include
+    // different event kinds and actions, so their length delta is unrelated.
+    let [organisation, team] = membership_events(11);
+    for (event, kind) in [(organisation, 1_u32), (team, 2_u32)] {
+        let frame = encode_body(&event).expect("encodes");
+        let bytes = body(&frame);
+        assert_eq!(&bytes[..8], &0_u64.to_be_bytes());
+        assert_eq!(&bytes[8..12], &kind.to_be_bytes());
+        assert_eq!(&bytes[12..20], &11_u64.to_be_bytes());
+        assert_eq!(&bytes[20..28], &pr[8..16]);
+        // Both tails contain an event tag, actor, action tag and member.
+        let slot_len = bytes.len() - (8 + 4 + 16 + 4 + 16);
+        let pr_slot_len = pr.len() - (8 + 4 + 1);
+        assert_eq!(slot_len - pr_slot_len, 12);
+    }
 }
 
-/// An unknown aggregate kind behind the zero escape is refused, and a known one
-/// is not.
 #[test]
 fn an_unknown_aggregate_kind_is_refused_and_a_known_one_is_not() {
-    let team = AggregateId::Team(TeamNumber::try_new(12).expect("nonzero"));
-    let organisation = AggregateId::Organisation(OrganisationNumber::try_new(12).expect("nonzero"));
-    let event = |aggregate| ForgeEvent {
-        aggregate,
-        version: version(),
-        payload: ForgeEventPayload::PullRequestClosed { withdrawn: false },
-    };
-    let team_bytes = encode_body(&event(team)).expect("encodes");
-    let organisation_bytes = encode_body(&event(organisation)).expect("encodes");
+    let [organisation, team] = membership_events(12);
+    let mut bytes = encode_body(&team).expect("encodes");
+    let org_bytes = encode_body(&organisation).expect("encodes");
+    assert_eq!(bytes.len(), org_bytes.len());
     assert_eq!(
-        team_bytes.len(),
-        organisation_bytes.len(),
-        "the two frames must be the same length for the locator to be sound"
+        decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT),
+        Ok(team)
+    );
+    assert_eq!(
+        decode_body::<ForgeEvent>(&org_bytes, DecodeLimits::DEFAULT),
+        Ok(organisation)
     );
 
-    // The permitted twin decodes.
-    assert!(decode_body::<ForgeEvent>(&team_bytes, DecodeLimits::DEFAULT).is_ok());
-
-    // The kind tag is the only byte where a team and an organisation of the
-    // same number differ.
-    let divergence = team_bytes
-        .iter()
-        .zip(organisation_bytes.iter())
-        .position(|(left, right)| left != right)
-        .expect("the frames differ at the kind tag");
-    let mut tampered = team_bytes;
-    tampered[divergence] = 0x5a;
-    let refusal = decode_body::<ForgeEvent>(&tampered, DecodeLimits::DEFAULT)
-        .expect_err("an unknown aggregate kind is refused");
-    assert!(
-        matches!(
-            refusal,
-            CodecRefusal::VariantUnknown {
-                field: "aggregate.kind",
-                ..
-            }
-        ),
-        "expected an unknown-variant refusal naming the aggregate kind, got {refusal:?}"
+    // The first difference must still be the low byte of the kind. The
+    // event and action tags also differ later in these coherent frames.
+    let start = bytes.len() - body(&bytes).len();
+    assert_eq!(
+        bytes.iter().zip(&org_bytes).position(|(a, b)| a != b),
+        Some(start + 11)
     );
+    // A known organisation kind paired with a team payload must reach the
+    // coherence check, independently of the unknown-kind rejection.
+    bytes[start + 11] = 1;
+    assert_eq!(
+        decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT),
+        Err(CodecRefusal::ValueUnrepresentable {
+            field: "organisation.aggregate_kind",
+            observed: 0,
+            limit: 1
+        })
+    );
+    bytes[start + 11] = 0x5a;
+    assert!(matches!(
+        decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT),
+        Err(CodecRefusal::VariantUnknown {
+            field: "aggregate.kind",
+            observed: 0x5a,
+            ..
+        })
+    ));
 }
 
-/// A zero id behind the escape is refused: the counters are gap-free and zero
-/// is reserved on both sides of the discriminant, not merely in front of it.
 #[test]
 fn a_zero_aggregate_id_behind_the_escape_is_refused() {
-    let organisation = AggregateId::Organisation(OrganisationNumber::try_new(1).expect("nonzero"));
-    let bytes = encode_body(&ForgeEvent {
-        aggregate: organisation,
-        version: version(),
-        payload: ForgeEventPayload::PullRequestClosed { withdrawn: false },
-    })
-    .expect("encodes");
-    // The id is the last eight bytes of the aggregate slot, which sits at the
-    // very start of the payload: zero it and the counter must refuse.
-    let mut tampered = bytes.clone();
-    let id_end = bytes
-        .windows(8)
-        .position(|w| w == 1_u64.to_be_bytes())
-        .expect("the organisation id is present as a big-endian one");
-    tampered[id_end..id_end + 8].copy_from_slice(&0_u64.to_be_bytes());
-    assert!(
-        decode_body::<ForgeEvent>(&tampered, DecodeLimits::DEFAULT).is_err(),
-        "a zero organisation number must be refused, as PullRequestNumber zero always was"
-    );
-    assert!(decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT).is_ok());
+    for (event, field) in membership_events(1)
+        .into_iter()
+        .zip(["aggregate.organisation", "aggregate.team"])
+    {
+        let mut bytes = encode_body(&event).expect("encodes");
+        assert_eq!(
+            decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT),
+            Ok(event)
+        );
+        // The organisation kind itself ends in 1. Searching for a u64 one
+        // can find the escape and kind instead of the actual counter.
+        let id = bytes.len() - body(&bytes).len() + 12;
+        assert_eq!(&bytes[id..id + 8], &1_u64.to_be_bytes());
+        bytes[id..id + 8].fill(0);
+        assert_eq!(
+            decode_body::<ForgeEvent>(&bytes, DecodeLimits::DEFAULT),
+            Err(CodecRefusal::ValueUnrepresentable {
+                field,
+                observed: 0,
+                limit: 1
+            })
+        );
+    }
+}
+
+#[test]
+fn membership_and_pull_request_payloads_cannot_exchange_aggregate_slots() {
+    for (mut event, field) in membership_events(12)
+        .into_iter()
+        .zip(["organisation.aggregate_kind", "team.aggregate_kind"])
+    {
+        let mut pull = closed_pull_request();
+        std::mem::swap(&mut event.payload, &mut pull.payload);
+        for mismatch in [event, pull] {
+            assert_eq!(
+                encode_body(&mismatch),
+                Err(CodecRefusal::ValueUnrepresentable {
+                    field,
+                    observed: 0,
+                    limit: 1
+                })
+            );
+        }
+    }
 }

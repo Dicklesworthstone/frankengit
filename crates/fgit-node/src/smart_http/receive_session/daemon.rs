@@ -490,6 +490,29 @@ impl OneNode {
                 }
                 alive
             };
+            // Phase 1 per-account capacity reservation BEFORE pack quarantine
+            // (`frankengit-epic-zy8q.38`).
+            let capacity_request = NodeRequestContext {
+                authority: self
+                    .receive_admission_authority_context(input_bytes, processing.deadline()),
+            };
+            let receive_envelope_bytes =
+                u64::try_from(receive_limits.pack.max_input_bytes).unwrap_or(u64::MAX);
+            let mut capacity_guard = if let Some(auth) = session.authenticated_session() {
+                drive_request_while(
+                    self,
+                    &capacity_request,
+                    self.reserve_capacity_before_quarantine_in(
+                        &capacity_request,
+                        auth,
+                        receive_envelope_bytes,
+                    ),
+                    &mut live,
+                )
+                .map_err(|err| NodeSmartHttpRefusal::ReceiveTransport(Box::new(err)))?
+            } else {
+                None
+            };
             // Structural pack inflate/checksum work owns only this request's
             // bounded quarantine and can run alongside other writers. Select
             // the authoritative validation basis only after writer admission.
@@ -563,8 +586,35 @@ impl OneNode {
                 completion => completion?,
             };
             let validated = handoff.into_validated_receive()?;
+            // Phase 2 capacity refinement AFTER quarantine computes exact
+            // staged-byte delta (`frankengit-epic-zy8q.38`).
+            let staged_delta_bytes = staging.staged_physical_bytes();
+            if let Some(guard) = capacity_guard.as_mut() {
+                if let Err(err) = guard.refine_after_quarantine(staged_delta_bytes) {
+                    drop(writer_permit);
+                    return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+                        Self::map_capacity_error(err),
+                    )));
+                }
+            }
             admission_started = true;
             let outcome = admit(&request, &session, &validated, Some(&staging), &mut live)?;
+            let any_committed = outcome.commands.iter().any(|c| {
+                matches!(
+                    c.terminal.outcome,
+                    fgit_types::DecisionOutcome::Committed { .. }
+                )
+            });
+            if any_committed {
+                if let Some(guard) = capacity_guard.take() {
+                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                        objects_bytes: staged_delta_bytes,
+                        ..Default::default()
+                    });
+                }
+            } else if let Some(guard) = capacity_guard.take() {
+                guard.release();
+            }
             // Publication and outcome resolution are complete. A stalled
             // receiver may delay its own response, never another writer.
             drop(writer_permit);

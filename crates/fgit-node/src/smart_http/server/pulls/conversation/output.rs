@@ -74,16 +74,51 @@ fn page_with_binding(
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, ApiError> {
+    page_with_binding_parts(scope, request.number, request.page, result, maximum, live)
+}
+
+pub(super) fn page_for_archive(
+    node: &OneNode,
+    number: PullRequestNumber,
+    after: u64,
+    limit: u16,
+    expected_head: Option<RepositoryAuthorityHeadId>,
+    result: Option<&PullRequestCommentsPage>,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    page_with_binding_parts(
+        &binding(node),
+        number,
+        super::super::super::issues::Page {
+            after,
+            limit,
+            expected_head,
+            render: None,
+        },
+        result,
+        maximum,
+        live,
+    )
+}
+
+fn page_with_binding_parts(
+    scope: &str,
+    number: PullRequestNumber,
+    page_req: super::super::super::issues::Page,
+    result: Option<&PullRequestCommentsPage>,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
     if let Some(page) = result {
-        if page.number != request.number
-            || request
-                .page
+        if page.number != number
+            || page_req
                 .expected_head
                 .is_some_and(|head| head != page.source_head)
         {
             return Err(ApiError::unavailable());
         }
-        page.validate_window(request.page.after, request.page.limit)
+        page.validate_window(page_req.after, page_req.limit)
             .map_err(|_| ApiError::unavailable())?;
     }
     if !live() {
@@ -113,13 +148,13 @@ fn page_with_binding(
                 "\"merge_permission\":null,\"transaction_created\":false,\"comments\":["
             ),
             scope,
-            request.number.get(),
+            number.get(),
             result.is_some(),
             head,
             snapshot,
             version,
-            request.page.after,
-            request.page.limit,
+            page_req.after,
+            page_req.limit,
             optional(next),
             next.is_none(),
         ),
@@ -133,7 +168,7 @@ fn page_with_binding(
             if index != 0 {
                 append(&mut out, ",", maximum)?;
             }
-            let rendered = request.page.render.map_or_else(String::new, |rendering| {
+            let rendered = page_req.render.map_or_else(String::new, |rendering| {
                 format!(",\"body_rendered\":{}", render_body(&row.body, rendering))
             });
             let anchor = match (&row.anchor, row.anchor_status) {

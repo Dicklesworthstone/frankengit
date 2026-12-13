@@ -10,6 +10,7 @@ use super::{
     ObjectSource, ObjectSourceError, SearchCompletion, SearchError, SearchLimits, SourceQuery,
     SourceSearchReport, TreeCapability, check, discover, discover_selected, native,
 };
+use crate::source_retrieval::IndexCoverage;
 use crate::{NodeRequestContext, NodeWorkspaceRefusal, OneNode};
 use fgit_crypto::{Sha1, Sha256};
 use fgit_forge::source_browse::SourceBrowseError;
@@ -17,7 +18,7 @@ use fgit_forge::source_search::SearchCase;
 use fgit_graph::lexical::scoped::ScopedLexicalReuse;
 use fgit_graph::lexical::{
     LexicalError, LexicalIndexStore, LexicalOmission, LexicalOmissionReason, LexicalReadLimits,
-    LexicalRefreshStats, LexicalReuse, LexicalSource, RefreshDocument,
+    LexicalRefreshStats, LexicalReuse, LexicalSource, LexicalTokenProfile, RefreshDocument,
 };
 use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGenerationId};
 use fgit_types::cell::{ReadMode, admits_read, admits_staging_intake};
@@ -308,6 +309,77 @@ impl OneNode {
         before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(LexicalSource, GenerationActivation, LexicalRefreshStats), NodeWorkspaceRefusal>
     {
+        self.refresh_source_index_with_coverage_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            read_limits,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, stats, _)| (source, activation, stats))
+    }
+
+    /// Same guarded publication as [`Self::refresh_source_index_guarded_local_in`],
+    /// with omission totals from the exact generation that was activated.
+    pub async fn refresh_source_index_with_coverage_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            LexicalRefreshStats,
+            IndexCoverage,
+        ),
+        NodeWorkspaceRefusal,
+    > {
+        self.refresh_source_index_with_metadata_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            read_limits,
+            before_publish,
+        )
+        .await
+        .map(|(source, activation, stats, coverage, _)| (source, activation, stats, coverage))
+    }
+
+    /// Return the exact successor's profile and omitted-file totals together.
+    /// A later rebuild may change the profile immediately after activation.
+    pub async fn refresh_source_index_with_metadata_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: GraphGenerationId,
+        limits: SearchLimits,
+        read_limits: LexicalReadLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<
+        (
+            LexicalSource,
+            GenerationActivation,
+            LexicalRefreshStats,
+            IndexCoverage,
+            LexicalTokenProfile,
+        ),
+        NodeWorkspaceRefusal,
+    > {
         limits.validate().map_err(search_error)?;
         live(request)?;
         admits_staging_intake(self.cell_state()).map_err(NodeWorkspaceRefusal::Cell)?;
@@ -455,6 +527,8 @@ impl OneNode {
         drop(inventory);
         drop(query);
         drop(reuse); // No old posting buffers or fresh source buffers across staging.
+        let coverage =
+            IndexCoverage::from_sizes(prepared.omissions().iter().map(|row| row.source_bytes));
         let candidate = store
             .candidate_id(&prepared, Some(predecessor))
             .map_err(index_error)?;
@@ -475,6 +549,12 @@ impl OneNode {
                 candidate,
                 error: Box::new(error),
             })?;
-        Ok((source, activation, stats))
+        Ok((
+            source,
+            activation,
+            stats,
+            coverage,
+            prepared.token_profile(),
+        ))
     }
 }

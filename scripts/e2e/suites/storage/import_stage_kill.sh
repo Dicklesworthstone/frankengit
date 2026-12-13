@@ -6,7 +6,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fge_init import-stage-kill
 fge_kind e2e-binary
 fge_context bead frankengit-pc9g
-fge_context non_claim 'Six observed object-placement/lost-response stages; no power-loss, complete CAS/SQLite boundary matrix, pinned-Git differential, or throughput claim.'
+fge_context non_claim 'Eight observed segment-placement, head-CAS write/sync, and lost-response stages; no power-loss, complete CAS/SQLite instruction-boundary matrix, pinned-Git differential, or throughput claim.'
 if [[ -z "${FG_BIN:-}" || ! -x "$FG_BIN" ||
       ! "${FG_IMPORT_STAGE_SOURCE_CUT:-}" =~ ^[0-9a-f]{40}$ ]]; then
     fge_unsupported IMPORT-STAGE-001 'A qualified prebuilt native FG_BIN and its exact FG_IMPORT_STAGE_SOURCE_CUT are required.'
@@ -31,4 +31,4 @@ fge_phase assert
 for artifact in "$WORK"/*.json "$WORK"/*.strace; do
     [[ -f "$artifact" ]] && fge_artifact "$artifact" import_stage_raw
 done
-fge_note IMPORT-STAGE-005 'The driver requires the complete two-format/six-stage kill-and-twin matrix, exact cold refs and authority, exact physical payload/native identities, and stable same-key recovery; no subset succeeds.'
+fge_note IMPORT-STAGE-005 'The driver requires the complete two-format/eight-stage kill-and-twin matrix across segment publication and head CAS, exact cold refs and authority, exact physical FGOB/FGMS payload/native identities, and stable same-key recovery; no subset succeeds.'

@@ -282,6 +282,11 @@ impl LexicalSelection {
     pub const fn source(&self) -> &LexicalSource {
         &self.manifest.source
     }
+    /// Sizes recorded by this authenticated manifest. Maintenance can
+    /// summarize coverage without loading postings or exporting file names.
+    pub fn omitted_source_sizes(&self) -> impl ExactSizeIterator<Item = usize> {
+        self.manifest.omissions.iter().map(|row| row.source_bytes)
+    }
     #[must_use]
     pub const fn token_profile(&self) -> LexicalTokenProfile {
         self.manifest.token_profile

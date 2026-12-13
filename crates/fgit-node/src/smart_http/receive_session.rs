@@ -208,6 +208,12 @@ impl OneNode {
                 ReceiveError::AuthoritativeRefusal(RefusalCode::CancellationInProgress).into(),
             );
         }
+        let receive_envelope_bytes =
+            u64::try_from(receive_context.limits.pack.max_input_bytes).unwrap_or(u64::MAX);
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(request, authenticated, receive_envelope_bytes)
+            .await
+            .map_err(|err| NodeSmartHttpRefusal::ReceiveTransport(Box::new(err)))?;
         // Verified objects are published only if admission commits
         // (frankengit-tz5z); every other exit drops `staging`, removing them.
         let staging = crate::receive_staging::ReceiveStaging::default();
@@ -234,6 +240,14 @@ impl OneNode {
                 ReceiveError::AuthoritativeRefusal(RefusalCode::CancellationInProgress).into(),
             );
         }
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes)
+                .map_err(|err| {
+                    NodeSmartHttpRefusal::ReceiveTransport(Box::new(Self::map_capacity_error(err)))
+                })?;
+        }
         let mut admission = pin!(self.admit_receive_session_publishing_in(
             request,
             session,
@@ -248,14 +262,23 @@ impl OneNode {
             admission.as_mut().poll(cx)
         })
         .await?;
-        if result.commands.iter().any(|c| {
+        let any_committed = result.commands.iter().any(|c| {
             matches!(
                 c.terminal.outcome,
                 fgit_types::DecisionOutcome::Committed { .. }
             )
-        }) {
+        });
+        if any_committed {
+            if let Some(guard) = capacity_guard.take() {
+                let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                    objects_bytes: staged_delta_bytes,
+                    ..Default::default()
+                });
+            }
             self.refresh_graph_ancestry_index_best_effort_in(request)
                 .await;
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
         }
         Ok(result)
     }

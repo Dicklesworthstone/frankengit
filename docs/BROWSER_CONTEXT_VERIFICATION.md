@@ -37,7 +37,10 @@ clears the selected verification summary. No retries or fallback reads run.
 
 The source-byte ceiling is at most 64 MiB; the page-request ceiling is at most
 1,056. Existing context limits admit at most 32 files, and the original search's
-navigation limit (at most 8 MiB per file) still applies. An empty file requires
+navigation limit (at most 8 MiB per file) still applies. The browser counts
+1 MiB pages for each file of at least 1 MiB and 64 KiB pages for smaller files,
+rounding up separately for each path. Unicode scanning still yields at 64 KiB
+intervals regardless of the transport page size. An empty file requires
 one page request and verification of its empty native blob. An empty selection
 does not enable the verification button or establish absence elsewhere.
 

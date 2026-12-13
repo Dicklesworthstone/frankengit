@@ -72,7 +72,29 @@ const searchRead = `
   fg.set('query', 'gazpacho');
   fg.submit('search-form');
   await fg.until(() => !/^(Searching|Read token ready|Query changed)/.test(fg.text('status')) && fg.text('status') !== '', 'the search outcome');
-  return { status: fg.text('status').slice(0, 300), results: fg.text('results').slice(0, 800) };
+  const literal = { status: fg.text('status').slice(0, 300), results: fg.text('results').slice(0, 800) };
+  // A denied literal can disconnect the page. Start a separate read with
+  // the same grant so each endpoint must enforce its own scope.
+  fg.click('disconnect');
+  fg.set('token', token);
+  fg.submit('connection');
+  await fg.until(() => /Read token ready/.test(fg.text('status')), 'the indexed connection');
+  fg.set('mode', 'indexed-content');
+  const defaultProfile = document.getElementById('index-token-profile').value;
+  fg.set('index-token-profile', 'unicode-word-postings-v1');
+  fg.set('query', 'i\\u0307stanbul\\n東京');
+  fg.submit('search-form');
+  await fg.until(() => !/^Searching/.test(fg.text('status')), 'the indexed outcome');
+  const open = document.querySelector('#results article button');
+  if (open) {
+    open.click();
+    await fg.until(() => fg.enabled('submit-search'), 'indexed file verification');
+  }
+  return { ...literal, indexed: {
+    defaultProfile, status: fg.text('status').slice(0, 300), results: fg.text('results').slice(0, 2000),
+    snapshot: fg.text('snapshot'), path: open?.textContent, file: fg.text('file').slice(0, 1000),
+    matches: [...document.querySelectorAll('#file mark')].map(el => el.textContent),
+  } };
 `;
 
 const exportVerify = `

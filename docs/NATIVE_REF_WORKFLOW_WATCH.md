@@ -250,6 +250,28 @@ before repository open. A replaced parent, symlink, special file or failed stop
 observation stops work with an error. These controls govern the local service,
 not repository authorization.
 
+### Let the current step finish on a stop file
+
+Add `--drain-current-step` to the continuous command above when a normal
+operator stop should allow an already admitted trusted step to finish. By
+default the stop file interrupts the step immediately. SIGTERM and SIGINT
+always interrupt it, including while draining. A failed stop-file observation
+or an expired deadline also interrupts the request. Poll selection, check
+publication and idle waits receive no extra time. This option applies only to
+`fg workflow watch --continuous --stop-file ...`.
+
+After observing the file, the owner admits no later step. A successful
+step can belong to a cancelled job. Inspect the poll's `execution_settled`
+and the final `requires_reconciliation` before restarting. An interrupted
+dispatch exits nonzero even if its workspace closed. Keep the run parent
+and original publisher configuration, then restart with a fresh, absent
+stop path. When closure and the retained plan verify, the new owner can
+publish the cancelled check once without rerunning the script. A forced
+cleanup can leave the event unresolved and block later work. See
+[workflow recovery](NATIVE_WORKFLOW_WATCH_RECOVERY.md#cooperative-cancellation-after-proved-closure).
+
+### Continuous watch limits and observations
+
 `--continuous` and `--polls` are mutually exclusive. Without an explicit global
 `--timeout-secs`, the service has no fixed lifetime deadline. Each attempt still
 has a fresh finite request: pending check recovery, one poll/dispatch, and the

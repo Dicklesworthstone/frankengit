@@ -21,6 +21,7 @@ TENANT = "11" * 16
 REPO = "22" * 16
 OWNER = "44" * 16
 REF = "refs/heads/main"
+MERGED_PROFILES = ("merged", "merged-top", "second-parent")
 TIMEOUT = 1800
 
 
@@ -43,7 +44,9 @@ def projection(storage):
 
 
 class Campaign:
-    def __init__(self, fg, revision, prefix, work, profile, advance):
+    def __init__(self, fg, revision, prefix, work, profile, advance, layout="shared"):
+        require(layout in ("shared", "grouped", "alternating", "distinct"),
+                "expected shared, grouped, alternating or distinct blob layout")
         self.fg = Path(fg).resolve(strict=True)
         self.git = Path(prefix).resolve(strict=True) / "bin/git"
         self.work = Path(work).resolve(strict=True)
@@ -54,7 +57,7 @@ class Campaign:
             "GIT_EXEC_PATH": str(self.git.parents[1] / "libexec/git-core"),
         }
         require(advance in ("1", "8"), "unsupported advance")
-        self.info = dict(profile=profile, advance=int(advance), fg_source=revision,
+        self.info = dict(profile=profile, advance=int(advance), layout=layout, fg_source=revision,
                          fg_sha256=digest(self.fg.read_bytes()), git_sha256=digest(self.git.read_bytes()))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
         self.step = "client"
@@ -87,34 +90,83 @@ class Campaign:
 
     def corpus(self, source, fmt, width, depth):
         self.init(source, fmt)
-        # One new marker per tree. The wide, shared content is constant.
-        stream = bytearray(b"blob\nmark :1\ndata 1\nx\n")
+        # Retain the original shared corpus byte for byte. Grouped and
+        # alternating use the same two blobs equally often. Only the map
+        # from fixed-width filenames to object IDs differs.
+        layout = self.info["layout"]
+        blobs = {"shared": 1, "grouped": 2, "alternating": 2, "distinct": width}[layout]
+        stream = bytearray()
+        for mark in range(1, blobs + 1):
+            value = "x" if mark == 1 else f"x{mark}"
+            stream.extend(f"blob\nmark :{mark}\ndata {len(value)}\n{value}\n".encode())
         # Some campaigns stop at the first advance. The checkpoint case also
         # crosses a cumulative replay boundary after a cold restart.
         checkpoint = self.info["profile"] == "checkpoint"
+        merge = self.info["profile"] == "second-parent"
         changes = 16 if checkpoint else self.info["advance"]
+        fork, side = blobs + 1, blobs + 2
         for step in range(depth + changes):
             marker = str(step)
-            stream.extend((f"commit {REF}\ncommitter Test <fixture@example.invalid> {1700000000+step} +0000\n"
-                           f"data 1\nm\nM 100644 inline marker\ndata {len(marker)}\n{marker}\n").encode())
+            stamp = f"committer Test <fixture@example.invalid> {1700000000+step} +0000\n"
+            last_step = step == depth + changes - 1
+            if merge and last_step:
+                # Fork before the base, even for a single main-line advance.
+                # Keep the side history reachable only via the second parent.
+                stream.extend((f"commit refs/heads/side\nmark :{side}\n{stamp}data 1\ns\nfrom :{fork}\n"
+                               "M 100644 inline marker\ndata 4\nside\n\n").encode())
+            stream.extend(f"commit {REF}\n".encode())
+            if merge and step == depth - 2:
+                stream.extend(f"mark :{fork}\n".encode())
+            stream.extend(f"{stamp}data 1\nm\n".encode())
+            if merge and last_step:
+                stream.extend(f"merge :{side}\n".encode())
+            stream.extend(f"M 100644 inline marker\ndata {len(marker)}\n{marker}\n".encode())
             if not step:
                 for i in range(width):
-                    stream.extend(f"M 100644 :1 file-{i:05}\n".encode())
+                    mark = (i // (width // 2) if layout == "grouped" else i % blobs) + 1
+                    stream.extend(f"M 100644 :{mark} file-{i:05}\n".encode())
             stream.extend(b"\n")
+        if merge:
+            stream.extend(b"reset refs/heads/side\n\n")
         stream.extend(b"done\n")
         self.info.update(input_sha256=digest(stream))
         self.client(source, "fast-import", "--quiet", "--done", data=bytes(stream))
         last = self.client(source, "rev-parse", REF).strip().decode()
         base = self.client(source, "rev-parse", f"{REF}~{changes}").strip().decode()
         tip = last
+        if merge:
+            _, first, second = self.client(source, "rev-list", "--parents", "-1", tip).decode().split()
+            fork_point = self.client(source, "merge-base", first, second)
+            require(fork_point == self.client(source, "rev-parse", base + "^"), "side did not diverge")
+            unique = self.client(source, "rev-list", "--objects", second, "^" + first).splitlines()
+            require(len(unique) == 3 and self.client(source, "show", second + ":marker") == b"side",
+                    "expected a unique second-parent commit, tree and marker blob")
+            require(self.client(source, "for-each-ref", "--format=%(refname)") == (REF + "\n").encode(),
+                    "a side ref would leak the side history into the base import")
+            self.info.update(second_parent=second)
         if checkpoint:
             self.info.update(rollover=last, prior=self.client(source, "rev-parse", REF + "^").strip().decode())
             tip = self.client(source, "rev-parse", f"{REF}~{changes-self.info['advance']}").strip().decode()
         # Count real distinct trees, including every edge in each tree.
         trees = self.client(source, "log", "--format=%T", base).splitlines()
         require(len(set(trees)) == len(trees) == depth, "unexpected source depth")
-        require(len(self.client(source, "ls-tree", "-z", base).split(b"\0")) == width + 2,
-                "unexpected tree width")
+        entries = self.client(source, "ls-tree", "-z", base).split(b"\0")
+        require(len(entries) == width + 2 and entries[-1] == b"" and entries[-2].endswith(b"\tmarker"),
+                "unexpected tree width or marker")
+        ids = []
+        for index, entry in enumerate(entries[:-2]):
+            meta, name = entry.split(b"\t")
+            require(name == f"file-{index:05}".encode() and meta.startswith(b"100644 blob "),
+                    "unexpected file name or mode")
+            ids.append(meta.split()[2])
+        adjacent = sum(a == b for a, b in zip(ids, ids[1:]))
+        require(len(set(ids)) == blobs and entries[-2].split()[2] not in ids,
+                "unexpected distinct blob count")
+        if blobs == 2:
+            require(ids.count(ids[0]) == width // 2, "unbalanced two-blob corpus")
+        require(adjacent == (0 if layout == "alternating" else width - blobs),
+                "unexpected adjacent references")
+        self.info.update(fixed_blobs=blobs, adjacent_per_tree=adjacent)
         require(self.client(source, "diff", "--name-only", base, tip) == b"marker\n",
                 "advance must change exactly one file")
         self.client(source, "update-ref", REF, base, last)
@@ -239,6 +291,7 @@ class Campaign:
         mirror = folder / "mirror"
         self.init(mirror, fmt)
         checkpoint = self.info["profile"] == "checkpoint"
+        branch_tip = self.info.get("second_parent", base)
 
         def expect_file(label, previous, replace):
             if not persist:
@@ -269,9 +322,12 @@ class Campaign:
                 require(not after, "disabled persistence created a projection")
             return result
 
-        def refs(label, target, expected):
+        def refs(label, target, expected, merged=None):
             actual = measured(label, source, "ls-remote", "--refs", target)
-            require(actual == f"{expected}\t{REF}\n".encode(), "advertisement differs from Git")
+            advertised = f"{expected}\t{REF}\n"
+            if merged:
+                advertised += f"{branch_tip}\t{merged}\n"
+            require(actual == advertised.encode(), "advertisement differs from Git")
             if persist:
                 require(projection(storage).get("bytes", 0) > 0, "projection absent")
 
@@ -306,8 +362,10 @@ class Campaign:
             self.record("wire", stage=label, pack_bytes=pack.stat().st_size, sent=sent,
                         pack_sha256=pack_digest, needed=needed, redundant=sent-needed, negotiation_sha256=order,
                         negotiation_packets=len(negotiation))
-            require(controls.setdefault(label, (order, sent)) == (order, sent),
-                    "negotiation or pack count changed across controls")
+            require(sent == needed, "redundant pack entries for this exact history")
+            wire = (order, sent, pack_digest)
+            require(controls.setdefault(label, wire) == wire,
+                    "negotiation, pack count or pack bytes changed across controls")
             inventory = self.inventory(client, REF)
             require(inventory == self.inventory(source, expected), "object/name inventory mismatch")
             # Do not accept an identical reachable set with extra unreachable objects.
@@ -316,12 +374,13 @@ class Campaign:
             require(count == inventory[1], "extra downloaded objects")
             self.client(client, "fsck", "--strict", "--no-dangling")
             self.record("verified", stage=label, objects=count, objects_and_names_sha256=inventory[0])
+            return wire
 
         with self.server(storage, persist, "initial") as target:
             refs("cold", target, base)
             initial = projection(storage)
             refs("hot", target, base)
-            fetch("base-fetch", target, mirror, base)
+            base_wire = fetch("base-fetch", target, mirror, base)
             measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
             refs("after-push", target, tip)
             fetch("incremental-fetch", target, mirror, tip)
@@ -336,8 +395,26 @@ class Campaign:
             refs("restart", target, tip)
             fresh = folder / "fresh"
             self.init(fresh, fmt)
-            fetch("fresh-fetch", target, fresh, tip)
+            tip_wire = fetch("fresh-fetch", target, fresh, tip)
             expect_file("restart", initial if reuse else after_push, False)
+            if self.info["profile"] in MERGED_PROFILES:
+                # The branch tip is already an ancestor. Adding and then
+                # removing its branch changes the advertisement twice but
+                # never changes the set of reachable objects.
+                merged = "refs/heads/merged"
+                measured("create-merged", source, "push", "--quiet", f"--force-with-lease={merged}:",
+                         target, f"{branch_tip}:{merged}")
+                refs("both-branches", target, tip, merged)
+                expect_file("both-branches", initial, False)
+                measured("delete-merged", source, "push", "--quiet", f"--force-with-lease={merged}:{branch_tip}",
+                         target, f":{merged}")
+                refs("merged-removed", target, tip)
+                expect_file("merged-removed", initial, False)
+                after_delete = projection(storage)
+                client = folder / "after-delete"
+                self.init(client, fmt)
+                require(fetch("merged-fetch", target, client, tip) == tip_wire,
+                        "dropping a merged branch changed negotiation or pack bytes")
             if checkpoint:
                 # 256 trees of width 257 and 511 commit edges give 66,303
                 # edges. Each new tree + commit adds 259. Fifteen commits
@@ -356,14 +433,32 @@ class Campaign:
                     fetch(stage + "-fetch", target, client, expected)
                     expect_file(stage, previous, replace)
                     tip, previous = expected, projection(storage)
+        if self.info["profile"] in MERGED_PROFILES:
+            with self.server(storage, persist, "after-delete") as target:
+                refs("restart-removed", target, tip)
+                expect_file("restart-removed", after_delete, False)
+                client = folder / "after-restart"
+                self.init(client, fmt)
+                require(fetch("restart-removed-fetch", target, client, tip) == tip_wire,
+                        "restart after branch removal changed the fetch")
+                # Dropping the last path to tip must instead prune it.
+                measured("rewind-push", source, "push", "--quiet", f"--force-with-lease={REF}:{tip}",
+                         target, f"{base}:{REF}")
+                refs("rewind", target, base)
+                expect_file("rewind", after_delete, True)
+                client = folder / "after-rewind"
+                self.init(client, fmt)
+                require(fetch("rewind-fetch", target, client, base) == base_wire,
+                        "rewind did not restore the original base fetch")
 
     def campaign(self):
         profile = self.info["profile"]
-        require(profile in ("smoke", "full", "top", "checkpoint"), "expected smoke, full, top or checkpoint")
+        require(profile in ("smoke", "full", "top", "checkpoint", *MERGED_PROFILES),
+                "expected smoke, full, top, checkpoint, merged, merged-top or second-parent")
         rungs = [(8, 2), (32, 8)] if profile == "smoke" else [(4096, 8), (4096, 256), (4096, 2500)]
-        if profile == "top":
+        if profile in ("top", "merged-top"):
             rungs = rungs[-1:]
-        if profile == "checkpoint":
+        if profile in ("checkpoint", "merged", "second-parent"):
             rungs = [(256, 256)]
         self.record("begin", rungs=rungs)
         try:

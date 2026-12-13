@@ -217,8 +217,11 @@ impl Running {
         ready.recv_timeout(Duration::from_secs(15)).unwrap();
         running
     }
-    fn stop(mut self) -> WorkflowWatchReceipt {
+    fn stop(self) -> WorkflowWatchReceipt {
         self.control.request_stop();
+        self.join()
+    }
+    fn join(mut self) -> WorkflowWatchReceipt {
         assert!(
             self.task
                 .as_ref()
@@ -445,13 +448,23 @@ fn fixed_pr_service_and_collection_share_the_same_member_owner() {
 
 #[test]
 fn collection_stop_drains_active_member_and_never_admits_a_second_child() {
-    let f = setup(GitHashAlgorithm::Sha1, "sleep 30 & wait");
+    let f = Fixture::with_command(GitHashAlgorithm::Sha1, "pull_request", |root| {
+        format!(
+            "while test ! -f '{}'; do sleep 0.01; done; printf done > '{}'",
+            root.join("release").display(),
+            root.join("finished").display(),
+        )
+    });
+    f.update_ref(target(), ExpectedOld::Absent, f.tip, b"collection-base");
     open(&f, 2);
     open(&f, 9);
     let watch = config(&f, 2);
     let running = Running::start(&f, watch.clone());
     wait_for(&f, || f.count() == "x");
-    let receipt = running.stop();
+    running.control.request_drain();
+    fs::write(f.root.join("release"), b"continue").unwrap();
+    let receipt = running.join();
+    assert_eq!(fs::read(f.root.join("finished")).unwrap(), b"done");
     assert!(receipt.node_closed);
     assert!(receipt.interrupted);
     assert!(receipt.non_green);
@@ -461,5 +474,26 @@ fn collection_stop_drains_active_member_and_never_admits_a_second_child() {
     let recovered = initialize(&f, watch);
     assert_eq!(recovered.dispatched, 0);
     assert!(!recovered.requires_reconciliation);
+    assert_eq!(f.count(), "x");
+}
+
+#[test]
+fn immediate_collection_stop_overrides_a_drain_and_preserves_unproved_custody() {
+    let f = setup(GitHashAlgorithm::Sha1, "sleep 30 & wait");
+    open(&f, 2);
+    open(&f, 9);
+    let watch = config(&f, 2);
+    let running = Running::start(&f, watch.clone());
+    wait_for(&f, || f.count() == "x");
+    running.control.request_drain();
+    running.control.request_stop();
+    running.control.request_drain();
+    let receipt = running.join();
+    assert!(receipt.node_closed && receipt.interrupted && receipt.non_green);
+    assert!(receipt.requires_reconciliation, "{receipt:?}");
+    assert_eq!(receipt.dispatched, 1);
+    assert_eq!(f.count(), "x");
+    assert_eq!(reported(&f), 0);
+    assert!(refused_before_ready(&f, watch).contains("unresolved"));
     assert_eq!(f.count(), "x");
 }

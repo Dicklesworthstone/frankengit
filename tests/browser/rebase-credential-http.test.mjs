@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { createHash } from 'node:crypto';
 import { RebaseClient } from '../../crates/fgit-node/src/smart_http/server/browser/rebase.mjs';
 import { fixture, token, actor, crypto } from './rebase-session-fixtures.mjs';
@@ -47,7 +47,7 @@ async function service(t, algorithm) {
     }
     res.writeHead(reply.status, Object.fromEntries(reply.headers)); res.end(Buffer.from(await reply.arrayBuffer()));
   })().catch(error => { t.diagnostic(`Protocol double error: ${error}`); if (!res.destroyed) send(res, 500, { error: String(error) }); }); });
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  await listenForFetch(server);
   t.after(async () => { const closed = new Promise(resolve => server.close(resolve)); server.closeAllConnections(); await closed; });
   const href = `http://127.0.0.1:${server.address().port}/repo.git/ui/rebase/`;
   const options = { href, cryptoImpl: crypto, timeoutMs: 3000 }; // no fetchImpl: exercise default Fetch

@@ -316,256 +316,290 @@ impl OneNode {
         self.push_quota
             .evaluate(&authenticated.principal_id())
             .map_err(receive_error)?;
-        let materialized = self
-            .materialize_admission_in(request)
+        let cost = crate::joint_budget::foreground_branch_cost(
+            commands.len(),
+            &self.joint_budget_profile(),
+        );
+        let joint_permit = self
+            .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Foreground, cost)
             .await
-            .map_err(|error| NodeWorkspaceRefusal::Authority(Box::new(error)))?;
-        if let Some(proof) = source_publication {
-            proof.checkpoint().map_err(|code| {
-                admission_error(fgit_admission::AdmissionError::AsyncProjectionUnavailable(
-                    code,
-                ))
-            })?;
-            proof
-                .validate_snapshot(materialized.snapshot())
-                .map_err(|_| NodeWorkspaceRefusal::RefUnavailable)?;
-        }
-        for command in attempt.request.ref_commands() {
-            if materialized
-                .snapshot()
-                .hidden_refs
-                .hides(command.name.as_bytes())
-            {
-                return Err(NodeWorkspaceRefusal::RefUnavailable);
+            .map_err(|err| receive_error(NodeReceiveTransportRefusal::JointBudget(err)))?;
+        let outcome: Result<AdmissionResult, NodeWorkspaceRefusal> = async {
+            let materialized = self
+                .materialize_admission_in(request)
+                .await
+                .map_err(|error| NodeWorkspaceRefusal::Authority(Box::new(error)))?;
+            if let Some(proof) = source_publication {
+                proof.checkpoint().map_err(|code| {
+                    admission_error(fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                        code,
+                    ))
+                })?;
+                proof
+                    .validate_snapshot(materialized.snapshot())
+                    .map_err(|_| NodeWorkspaceRefusal::RefUnavailable)?;
             }
-            let is_default = materialized.snapshot().head_target.as_ref() == Some(&command.name)
-                || (materialized.snapshot().head_target.is_none()
-                    && command.name.as_bytes() == b"refs/heads/main");
-            if matches!(command.proposed_new, ProposedNew::Delete) && is_default {
-                return Err(invalid(
-                    "the authority-selected default branch cannot be deleted or renamed",
-                ));
-            }
-        }
-        let mut receive_limits = ReceiveLimits::default();
-        receive_limits.max_commands = commands.len();
-        receive_limits.pack.max_object_bytes = receive_limits
-            .pack
-            .max_object_bytes
-            .min(usize::try_from(self.max_object_bytes).unwrap_or(usize::MAX));
-        let parse_limits = ParseLimits {
-            tree_reference_bytes: self.object_format.digest_len(),
-            max_object_bytes: receive_limits.pack.max_object_bytes,
-            ..ParseLimits::default()
-        };
-        let exhaustion = Cell::new(None);
-        let source = VerifiedFabricPackSource {
-            fabric: &self.fabric,
-            object_format: self.object_format,
-            maximum_object_bytes: receive_limits.pack.max_object_bytes,
-            database_context: request.authority(),
-            database_exhaustion: &exhaustion,
-            session_is_live: None,
-        };
-        let mut live = || workspace_request_live(request);
-        let ancestry = AncestryMetadataAccess::for_node_at_head(self, materialized.basis().id());
-        // Check branch kinds using verified object bytes, not object-ID shape.
-        // The materialized basis closure already established visible reachability before kind disclosure.
-        for command in attempt.request.ref_commands() {
-            if let ProposedNew::Update(oid) = command.proposed_new {
-                if !materialized
-                    .selected_closure()
-                    .closure()
-                    .objects()
-                    .contains(&oid)
+            for command in attempt.request.ref_commands() {
+                if materialized
+                    .snapshot()
+                    .hidden_refs
+                    .hides(command.name.as_bytes())
                 {
                     return Err(NodeWorkspaceRefusal::RefUnavailable);
                 }
-                if !live() {
-                    return Err(NodeWorkspaceRefusal::Cancelled {
-                        exhaustion: exhaustion.get(),
-                    });
+                let is_default = materialized.snapshot().head_target.as_ref()
+                    == Some(&command.name)
+                    || (materialized.snapshot().head_target.is_none()
+                        && command.name.as_bytes() == b"refs/heads/main");
+                if matches!(command.proposed_new, ProposedNew::Delete) && is_default {
+                    return Err(invalid(
+                        "the authority-selected default branch cannot be deleted or renamed",
+                    ));
                 }
-                let object = source.read_object(&oid);
-                if !live() {
-                    return Err(NodeWorkspaceRefusal::Cancelled {
-                        exhaustion: exhaustion.get(),
-                    });
-                }
-                let (kind, _) =
-                    object.map_err(|_| invalid("branch target could not be verified"))?;
-                if kind != ObjectType::Commit {
-                    return Err(NodeWorkspaceRefusal::CommitRequired);
-                }
-                if let ExpectedOld::Exactly(old_oid) = command.expected_old
-                    && old_oid != oid
-                {
-                    let fast_forward = match ancestry.indexed_fast_forward(
-                        materialized.selected_closure(),
-                        old_oid,
-                        oid,
-                        &parse_limits,
-                        source.buffered_object_limit(),
-                        || {
-                            if !workspace_request_live(request) {
-                                return Err(fgit_forge::preparation::MergeSourceError::Cancelled);
-                            }
-                            if source.session_checkpoint().is_err()
-                                || !source.database_read_is_live()
-                            {
-                                return Err(
-                                    fgit_forge::preparation::MergeSourceError::Unavailable(oid),
-                                );
-                            }
-                            Ok(())
-                        },
-                    ) {
-                        Some(Ok(answer)) => answer,
-                        Some(Err(fgit_forge::preparation::MergeSourceError::Cancelled)) => {
-                            return Err(NodeWorkspaceRefusal::Cancelled {
-                                exhaustion: exhaustion.get(),
-                            });
-                        }
-                        Some(Err(_)) | None => is_fast_forward(
-                            &source,
-                            self.object_format,
+            }
+            let mut receive_limits = ReceiveLimits::default();
+            receive_limits.max_commands = commands.len();
+            receive_limits.pack.max_object_bytes = receive_limits
+                .pack
+                .max_object_bytes
+                .min(usize::try_from(self.max_object_bytes).unwrap_or(usize::MAX));
+            let parse_limits = ParseLimits {
+                tree_reference_bytes: self.object_format.digest_len(),
+                max_object_bytes: receive_limits.pack.max_object_bytes,
+                ..ParseLimits::default()
+            };
+            let exhaustion = Cell::new(None);
+            let source = VerifiedFabricPackSource {
+                fabric: &self.fabric,
+                object_format: self.object_format,
+                maximum_object_bytes: receive_limits.pack.max_object_bytes,
+                database_context: request.authority(),
+                database_exhaustion: &exhaustion,
+                session_is_live: None,
+            };
+            let mut live = || workspace_request_live(request);
+            let ancestry =
+                AncestryMetadataAccess::for_node_at_head(self, materialized.basis().id());
+            // Check branch kinds using verified object bytes, not object-ID shape.
+            // The materialized basis closure already established visible reachability before kind disclosure.
+            for command in attempt.request.ref_commands() {
+                if let ProposedNew::Update(oid) = command.proposed_new {
+                    if !materialized
+                        .selected_closure()
+                        .closure()
+                        .objects()
+                        .contains(&oid)
+                    {
+                        return Err(NodeWorkspaceRefusal::RefUnavailable);
+                    }
+                    if !live() {
+                        return Err(NodeWorkspaceRefusal::Cancelled {
+                            exhaustion: exhaustion.get(),
+                        });
+                    }
+                    let object = source.read_object(&oid);
+                    if !live() {
+                        return Err(NodeWorkspaceRefusal::Cancelled {
+                            exhaustion: exhaustion.get(),
+                        });
+                    }
+                    let (kind, _) =
+                        object.map_err(|_| invalid("branch target could not be verified"))?;
+                    if kind != ObjectType::Commit {
+                        return Err(NodeWorkspaceRefusal::CommitRequired);
+                    }
+                    if let ExpectedOld::Exactly(old_oid) = command.expected_old
+                        && old_oid != oid
+                    {
+                        let fast_forward = match ancestry.indexed_fast_forward(
+                            materialized.selected_closure(),
                             old_oid,
                             oid,
-                            materialized.selected_closure().closure().objects(),
                             &parse_limits,
-                            Some(&ancestry),
-                            &mut live,
-                        )?,
-                    };
-                    if !fast_forward {
-                        return Err(invalid("non-fast-forward branch update is not permitted"));
+                            source.buffered_object_limit(),
+                            || {
+                                if !workspace_request_live(request) {
+                                    return Err(
+                                        fgit_forge::preparation::MergeSourceError::Cancelled,
+                                    );
+                                }
+                                if source.session_checkpoint().is_err()
+                                    || !source.database_read_is_live()
+                                {
+                                    return Err(
+                                        fgit_forge::preparation::MergeSourceError::Unavailable(oid),
+                                    );
+                                }
+                                Ok(())
+                            },
+                        ) {
+                            Some(Ok(answer)) => answer,
+                            Some(Err(fgit_forge::preparation::MergeSourceError::Cancelled)) => {
+                                return Err(NodeWorkspaceRefusal::Cancelled {
+                                    exhaustion: exhaustion.get(),
+                                });
+                            }
+                            Some(Err(_)) | None => is_fast_forward(
+                                &source,
+                                self.object_format,
+                                old_oid,
+                                oid,
+                                materialized.selected_closure().closure().objects(),
+                                &parse_limits,
+                                Some(&ancestry),
+                                &mut live,
+                            )?,
+                        };
+                        if !fast_forward {
+                            return Err(invalid("non-fast-forward branch update is not permitted"));
+                        }
                     }
                 }
             }
-        }
-        let capability_bytes = format!(
-            "report-status atomic delete-refs object-format={}",
-            self.object_format.as_str()
-        );
-        let capabilities =
-            Capabilities::parse_v1(capability_bytes.as_bytes(), &receive_limits.wire)
-                .map_err(|_| invalid("branch receive capabilities could not be encoded"))?;
-        let zero = "0".repeat(self.object_format.digest_len() * 2);
-        let mut packets = Vec::with_capacity(commands.len() + 1);
-        for (index, command) in attempt.request.ref_commands().iter().enumerate() {
-            let old = match command.expected_old {
-                ExpectedOld::Absent => zero.clone(),
-                ExpectedOld::Exactly(oid) => oid.to_string(),
-                ExpectedOld::Unspecified => {
-                    return Err(invalid("an exact expected-old condition is required"));
-                }
-            };
-            let new = match command.proposed_new {
-                ProposedNew::Delete => zero.clone(),
-                ProposedNew::Update(oid) => oid.to_string(),
-            };
-            let mut data = format!("{old} {new} ").into_bytes();
-            data.extend_from_slice(command.name.as_bytes());
-            if index == 0 {
-                data.push(0);
-                data.extend_from_slice(capability_bytes.as_bytes());
-            }
-            packets.push(Packet::Data(data));
-        }
-        packets.push(Packet::Flush);
-        let prefix = encode_packets(&packets, &receive_limits.wire)
-            .map_err(|_| invalid("branch commands exceed the wire envelope"))?;
-        let validator = self
-            .production_quarantine_validator(
-                &materialized,
-                receive_limits.pack.clone(),
-                parse_limits,
-            )
-            .map_err(|code| {
-                receive_error(fgit_wire::receive::ReceiveError::AuthoritativeRefusal(code))
-            })?;
-        let format = match self.object_format {
-            GitHashAlgorithm::Sha1 => GitObjectFormat::Sha1,
-            GitHashAlgorithm::Sha256 => GitObjectFormat::Sha256,
-        };
-        let context = ReceiveContext::new(
-            format,
-            capabilities,
-            receive_limits.clone(),
-            SignedPushProfile::Refuse,
-        )
-        .map_err(receive_error)?;
-        let mut receive = ReceivePack::new(context).map_err(receive_error)?;
-        crate::bounded_receive_intake::push(&mut receive, &prefix, &receive_limits.wire, &mut live)
-            .map_err(receive_error)?;
-        if attempt
-            .request
-            .ref_commands()
-            .iter()
-            .any(|command| matches!(command.proposed_new, ProposedNew::Update(_)))
-        {
-            let planner = PackPlanner::new(
-                self.object_format,
-                PackWriteProfile::STORED_V1,
-                receive_limits.pack.clone(),
+            let capability_bytes = format!(
+                "report-status atomic delete-refs object-format={}",
+                self.object_format.as_str()
             );
-            let plan = planner
-                .plan(&source, &[], &mut live)
-                .map_err(|error| NodeWorkspaceRefusal::MergePack(Box::new(error)))?;
-            let (pack, _) = PackWriter::new(receive_limits.pack)
-                .write(&plan, &mut live)
-                .map_err(|error| NodeWorkspaceRefusal::MergePack(Box::new(error)))?;
+            let capabilities =
+                Capabilities::parse_v1(capability_bytes.as_bytes(), &receive_limits.wire)
+                    .map_err(|_| invalid("branch receive capabilities could not be encoded"))?;
+            let zero = "0".repeat(self.object_format.digest_len() * 2);
+            let mut packets = Vec::with_capacity(commands.len() + 1);
+            for (index, command) in attempt.request.ref_commands().iter().enumerate() {
+                let old = match command.expected_old {
+                    ExpectedOld::Absent => zero.clone(),
+                    ExpectedOld::Exactly(oid) => oid.to_string(),
+                    ExpectedOld::Unspecified => {
+                        return Err(invalid("an exact expected-old condition is required"));
+                    }
+                };
+                let new = match command.proposed_new {
+                    ProposedNew::Delete => zero.clone(),
+                    ProposedNew::Update(oid) => oid.to_string(),
+                };
+                let mut data = format!("{old} {new} ").into_bytes();
+                data.extend_from_slice(command.name.as_bytes());
+                if index == 0 {
+                    data.push(0);
+                    data.extend_from_slice(capability_bytes.as_bytes());
+                }
+                packets.push(Packet::Data(data));
+            }
+            packets.push(Packet::Flush);
+            let prefix = encode_packets(&packets, &receive_limits.wire)
+                .map_err(|_| invalid("branch commands exceed the wire envelope"))?;
+            let validator = self
+                .production_quarantine_validator(
+                    &materialized,
+                    receive_limits.pack.clone(),
+                    parse_limits,
+                )
+                .map_err(|code| {
+                    receive_error(fgit_wire::receive::ReceiveError::AuthoritativeRefusal(code))
+                })?;
+            let format = match self.object_format {
+                GitHashAlgorithm::Sha1 => GitObjectFormat::Sha1,
+                GitHashAlgorithm::Sha256 => GitObjectFormat::Sha256,
+            };
+            let context = ReceiveContext::new(
+                format,
+                capabilities,
+                receive_limits.clone(),
+                SignedPushProfile::Refuse,
+            )
+            .map_err(receive_error)?;
+            let mut receive = ReceivePack::new(context).map_err(receive_error)?;
             crate::bounded_receive_intake::push(
                 &mut receive,
-                &pack,
+                &prefix,
                 &receive_limits.wire,
                 &mut live,
             )
             .map_err(receive_error)?;
+            if attempt
+                .request
+                .ref_commands()
+                .iter()
+                .any(|command| matches!(command.proposed_new, ProposedNew::Update(_)))
+            {
+                let planner = PackPlanner::new(
+                    self.object_format,
+                    PackWriteProfile::STORED_V1,
+                    receive_limits.pack.clone(),
+                );
+                let plan = planner
+                    .plan(&source, &[], &mut live)
+                    .map_err(|error| NodeWorkspaceRefusal::MergePack(Box::new(error)))?;
+                let (pack, _) = PackWriter::new(receive_limits.pack)
+                    .write(&plan, &mut live)
+                    .map_err(|error| NodeWorkspaceRefusal::MergePack(Box::new(error)))?;
+                crate::bounded_receive_intake::push(
+                    &mut receive,
+                    &pack,
+                    &receive_limits.wire,
+                    &mut live,
+                )
+                .map_err(receive_error)?;
+            }
+            let mut handoff =
+                ProductionReceiveQuarantineHandoff::new(validator, materialized.basis().clone());
+            receive
+                .finish_with_handoff(&mut handoff, &mut live)
+                .map_err(receive_error)?;
+            let validated = handoff.into_validated_receive().map_err(receive_error)?;
+            let context = AdmissionContext {
+                head_key: self.head_key.clone(),
+                tenant_id: self.tenant_id,
+                repository_id: self.repository_id,
+                principal_id: authenticated.principal_id(),
+                idempotency_key: authenticated.client_idempotency_key().clone(),
+                object_format: self.object_format,
+            };
+            let result = if let Some(proof) = source_publication {
+                self.admit_basis_bound_scoped_source_receive_in(
+                    request, &context, &validated, None, proof, limits,
+                )
+                .await
+                .map_err(admission_error)?
+            } else {
+                self.admit_basis_bound_validated_receive_with_authentication_in(
+                    request,
+                    &context,
+                    &validated,
+                    limits,
+                    None,
+                    authenticated.authentication(),
+                )
+                .await
+                .map_err(admission_error)?
+            };
+            if result.commands.iter().any(|c| {
+                matches!(
+                    c.terminal.outcome,
+                    fgit_types::DecisionOutcome::Committed { .. }
+                )
+            }) {
+                self.notify_upload_visibility_head_changed();
+                self.refresh_graph_ancestry_index_best_effort_in(request)
+                    .await;
+            }
+            Ok(result)
         }
-        let mut handoff =
-            ProductionReceiveQuarantineHandoff::new(validator, materialized.basis().clone());
-        receive
-            .finish_with_handoff(&mut handoff, &mut live)
-            .map_err(receive_error)?;
-        let validated = handoff.into_validated_receive().map_err(receive_error)?;
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id: authenticated.principal_id(),
-            idempotency_key: authenticated.client_idempotency_key().clone(),
-            object_format: self.object_format,
-        };
-        let result = if let Some(proof) = source_publication {
-            self.admit_basis_bound_scoped_source_receive_in(
-                request, &context, &validated, None, proof, limits,
-            )
-            .await
-            .map_err(admission_error)?
-        } else {
-            self.admit_basis_bound_validated_receive_with_authentication_in(
-                request,
-                &context,
-                &validated,
-                limits,
-                None,
-                authenticated.authentication(),
-            )
-            .await
-            .map_err(admission_error)?
-        };
-        if result.commands.iter().any(|c| {
-            matches!(
-                c.terminal.outcome,
-                fgit_types::DecisionOutcome::Committed { .. }
-            )
-        }) {
-            self.notify_upload_visibility_head_changed();
-            self.refresh_graph_ancestry_index_best_effort_in(request)
-                .await;
+        .await;
+        match outcome {
+            Ok(result) => {
+                joint_permit.complete_full();
+                Ok(result)
+            }
+            Err(NodeWorkspaceRefusal::Cancelled { exhaustion }) => {
+                joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
+                Err(NodeWorkspaceRefusal::Cancelled { exhaustion })
+            }
+            Err(err) => {
+                joint_permit.fail(fgit_resource::ResourceVector::ZERO);
+                Err(err)
+            }
         }
-        Ok(result)
     }
 
     /// Bounded, byte-ordered branch listing at one authenticated current head.

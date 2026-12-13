@@ -1,6 +1,8 @@
 // Bounded, inert source excerpts from the native source/context-initial read.
 // The caller MUST validate reply.retrieval with initialReply before this join.
 // Partial excerpts do not independently prove a Git OID or grant agent authority.
+import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, verifyUnicodeExcerpt } from './search-context-verify.mjs';
+import { CURRENT_INDEX_SOURCE } from './search-current.mjs';
 export const CONTEXT_PROFILE = 'source-initial-context-v1';
 export const CONTEXT_RANKED_PROFILE = 'context-weighted-rrf-q16-v1';
 const PATH_SELECTION = 'raw-path-prefix';
@@ -161,10 +163,11 @@ function plan(retrieval, limits, checkpoint) {
     const file = selected.get(hit.pathHex);
     if (!file) return;
     if (++anchors > MAX_ANCHORS) reject('anchor budget exceeded.');
-    hexBytes(expected, 128);
+    const unicode = channel !== 'symbol' && retrieval.query.tokenProfile === UNICODE_WORDS;
+    hexBytes(expected, unicode ? 384 : 128);
     count(offset, 'anchor offset', 0, channel === 'path' ? hit.pathHex.length / 2 : MAX_FILE);
-    count(length, 'anchor length', 1, 128);
-    if (expected.length / 2 !== length || typeof raw !== 'boolean' || (raw && offset < 2)) reject('invalid anchor evidence.');
+    count(length, 'anchor length', 1, unicode ? MAX_SOURCE_WORD_BYTES : 128);
+    if (!expected.length || (!unicode && expected.length / 2 !== length) || typeof raw !== 'boolean' || (raw && offset < 2)) reject('invalid anchor evidence.');
     file.witnesses.push({ channel, offset, length, expected, raw,
       ...(labelled ? { authorizationLabel: hit.authorizationLabel } : {}) });
   }
@@ -224,7 +227,7 @@ function windows(witnesses, sourceBytes, radius) {
   }
   return merged;
 }
-function witnessBytes(witness, bytesHex, offset, sourceBytes) {
+function witnessBytes(witness, bytesHex, offset, sourceBytes, unicode) {
   const start = witness.offset - offset, end = start + witness.length;
   if (start < 0 || end * 2 > bytesHex.length) reject('excerpt omits its anchor.');
   const actual = decode(bytesHex.slice(start * 2, end * 2)), expected = decode(witness.expected);
@@ -235,6 +238,9 @@ function witnessBytes(witness, bytesHex, offset, sourceBytes) {
     if (witness.raw) for (const [relative, byte] of [[start - 2, '72'], [start - 1, '23']]) {
       if (relative >= 0 && bytesHex.slice(relative * 2, (relative + 1) * 2) !== byte) reject('raw identifier prefix changed.');
     }
+  } else if (unicode) {
+    verifyUnicodeExcerpt(actual, expected, decode(bytesHex.slice(Math.max(0, start - 4) * 2, start * 2)),
+      decode(bytesHex.slice(end * 2, (end + 4) * 2)));
   } else {
     if (!same([...actual].map(fold), [...expected].map(fold))) reject('content word bytes changed.');
     const before = start > 0 ? Number.parseInt(bytesHex.slice((start - 1) * 2, start * 2), 16) : null;
@@ -246,12 +252,17 @@ function witnessBytes(witness, bytesHex, offset, sourceBytes) {
 
 export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   const limits = contextLimits(input), labelled = labelledRetrieval(retrieval);
+  const unicode = retrieval.query.tokenProfile === UNICODE_WORDS;
+  const current = retrieval.query.indexSource === CURRENT_INDEX_SOURCE;
+  const profile = current ? 'source-initial-context-revalidated-v1' : CONTEXT_PROFILE;
+  if (current && (!retrieval.initialSources || reply?.index_source !== CURRENT_INDEX_SOURCE)) reject('missing revalidated context source.');
   checkpoint();
   object(reply, ['type', 'schema_version', 'profile', 'read_only', 'transaction_created', 'source_material_untrusted',
     'complete', 'candidate_files', 'returned_files', 'omitted_files', 'selection', 'source_blobs_read', 'source_bytes_read',
-    'excerpt_bytes', 'source_file_limit', ...wireNames, 'retrieval', 'files',
+    'excerpt_bytes', 'source_file_limit', ...wireNames, 'retrieval', 'files', ...(unicode ? ['token_profile'] : []), ...(current ? ['index_source'] : []),
     ...(limits.selection === CONTEXT_RANKED_PROFILE ? ['ranking'] : []), ...(labelled ? ['lineage_metadata_bytes'] : [])]);
-  if (reply.type !== 'source_context_initial' || reply.schema_version !== 1 || reply.profile !== CONTEXT_PROFILE ||
+  if (reply.type !== 'source_context_initial' || reply.schema_version !== (unicode ? 2 : 1) ||
+      (unicode && reply.token_profile !== UNICODE_WORDS) || reply.profile !== profile ||
       reply.read_only !== true || reply.transaction_created !== false || reply.source_material_untrusted !== true ||
       reply.selection !== limits.selection || typeof reply.complete !== 'boolean') reject('unsupported hydration profile.');
   for (let i = 0; i < limitNames.length; i++) if (reply[wireNames[i]] !== limits[limitNames[i]]) reject('context limit echo changed.');
@@ -262,6 +273,7 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
     for (const file of selected.files) {
       checkpoint();
       lineageMetadataBytes += file.authorizationLabels.length * 256 + file.witnesses.length * 256 + 1024;
+      for (const witness of file.witnesses) lineageMetadataBytes += Math.max(0, witness.expected.length / 2 - 128);
       maximumWindows += Math.max(1, file.witnesses.filter(witness => witness.channel !== 'path').length);
     }
     lineageMetadataBytes += Math.min(maximumWindows, MAX_WINDOWS) * 192;
@@ -296,7 +308,7 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
         ...(labelled ? ['authorization_label', 'position_domain'] : [])]), witness = file.witnesses[a];
       if (anchor.channel !== witness.channel || anchor.byte_offset !== witness.offset || anchor.byte_length !== witness.length) reject('anchor changed or reordered.');
       if (labelled && (anchor.authorization_label !== witness.authorizationLabel || anchor.position_domain !== positionDomain(witness.channel))) reject('anchor original label or position domain changed.');
-      if (witness.channel === 'path') witnessBytes(witness, file.pathHex, 0, file.pathHex.length / 2);
+      if (witness.channel === 'path') witnessBytes(witness, file.pathHex, 0, file.pathHex.length / 2, unicode);
     }
     const expected = windows(file.witnesses, bytes, limits.radiusBytes);
     totalWindows += expected.length;
@@ -311,7 +323,7 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
       for (const witness of file.witnesses) {
         checkpoint();
         if (witness.channel !== 'path' && witness.offset >= start && witness.offset + witness.length <= end) {
-          witnessBytes(witness, value, start, bytes);
+          witnessBytes(witness, value, start, bytes, unicode);
         }
       }
       return { offset: start, bytesHex: value,
@@ -324,7 +336,7 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
   });
   if (reply.source_bytes_read !== sourceBytes || reply.excerpt_bytes !== excerptBytes) reject('aggregate byte accounting changed.');
   checkpoint();
-  return { profile: CONTEXT_PROFILE, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
+  return { profile, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
     omittedFiles: selected.candidateFiles - number, sourceBlobsRead: number, sourceBytesRead: sourceBytes,
     excerptBytes, sourceFileLimit: perFile, limits, files, sourceMaterialUntrusted: true,
     authorization: labelled ? { ...retrieval.authorization } : { state: 'legacy-unlabelled' }, ...(labelled ? { lineageMetadataBytes } : {}) };
@@ -418,6 +430,7 @@ export function contextReport(value) {
     generationVector: { lexical: pick(value.vector.lexical, ['token', 'number']),
       symbols: value.vector.symbols === null ? null : pick(value.vector.symbols, ['token', 'number']) },
     query: { ...pick(value.query, ['mode', 'termsHex', 'prefixesHex', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxResultBytes', 'maxFileBytes']),
+      ...(value.query.tokenProfile ? { tokenProfile: value.query.tokenProfile } : {}),
       symbol: value.query.symbol ? pick(value.query.symbol, ['nameHex', 'match', 'kinds', 'policy']) : null },
     retrieval: { complete: value.complete,
       stats: pick(value.stats, ['retainedBytes', 'payloadBytes', 'work']),
@@ -432,6 +445,13 @@ export function contextReport(value) {
           ...(labelled ? ['authorizationLabel', 'positionDomain'] : [])])),
         excerpts: file.excerpts.map(excerpt => pick(excerpt, ['offset', 'bytesHex',
           ...(labelled ? ['lineageCommitment', 'positionDomain'] : [])])) })) } };
+  if (value.query.indexSource === CURRENT_INDEX_SOURCE) {
+    report.query.indexSource = CURRENT_INDEX_SOURCE;
+    const position = source => source === null ? null : pick(source, ['tenant_id', 'repository_id', 'repository_incarnation',
+      'object_format', 'ref', 'ref_hex', 'source_commit', 'root_tree', 'snapshot_token', 'source_head', 'source_rcr', 'forge_position_root']);
+    report.initialSources = { current: position(value.initialSources.current), lexical: position(value.initialSources.lexical),
+      symbols: position(value.initialSources.symbols) };
+  }
   if (labelled) {
     // Retain native lineage without exporting credentials or claiming that the
     // browser recomputed commitments or authenticated this source.

@@ -15,6 +15,26 @@ fn envelope_refusal() -> NodePackMaterializationRefusal {
 }
 
 #[test]
+fn buffered_object_size_replaces_retry_advice_without_suggesting_a_blob_flag() {
+    let over = || NodePackMaterializationRefusal::BufferedObjectLimit {
+        actual: 33_554_433,
+        limit: 33_554_432,
+    };
+    for error in [
+        NodeSmartHttpRefusal::from(over()),
+        NodeSmartHttpRefusal::from(NodeGitDaemonServeRefusal::from(over())),
+    ] {
+        let message = configured_bound_message(&error).unwrap();
+        assert_eq!(message, over().to_string().as_bytes());
+        assert!(
+            !std::str::from_utf8(&message)
+                .unwrap()
+                .contains("--pack-max-blob-mib")
+        );
+    }
+}
+
+#[test]
 fn only_public_resource_causes_are_exposed_in_git_errors() {
     let direct = line(&NodeSmartHttpRefusal::from(envelope_refusal())).unwrap();
     let nested = line(&NodeSmartHttpRefusal::from(

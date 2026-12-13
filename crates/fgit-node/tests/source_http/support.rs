@@ -194,15 +194,20 @@ pub fn fixture_with_text_and_link(
         b"must never be read through a repository link",
     )
     .unwrap();
+    // Match fg import's one bounded reservation through validation and
+    // admission. A large source can exhaust a plain Database request before
+    // the separately budgeted index or HTTP operation even starts.
+    let request = node.import_request_context(None);
     let imported = node
         .runtime()
         .block_on(node.import_loose_git_directory_durable_in(
-            &node.request_context(),
+            &request,
             &git,
             OWNER,
             b"source-http-fixture",
         ))
         .unwrap();
+    assert!(!imported.commands.is_empty(), "main must be imported");
     assert!(
         imported
             .commands

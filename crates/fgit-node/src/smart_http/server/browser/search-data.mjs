@@ -6,7 +6,7 @@ import { referenceField, sourceReference } from './source-reference.mjs';
 export const FILE_LIMIT = 8 * 1024 * 1024;
 export const TOTAL_LIMIT = 64 * 1024 * 1024;
 export const STEP_LIMIT = 64 * 1024 * 1024;
-export const PAGE_BYTES = 64 * 1024;
+const SMALL_PAGE = 64 * 1024, LARGE_PAGE = 1024 * 1024;
 const ROW_LIMIT = 4096;
 const RETAINED_LIMIT = 2 * 1024 * 1024;
 export const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
@@ -86,17 +86,20 @@ export function searchCommand(selected, pin, q) {
 }
 export function coordinates(reply, selected, previousScope = null, previousPin = null, schemaVersion = 1) {
   record(reply);
-  if (![1, 2].includes(schemaVersion) || reply.schema_version !== schemaVersion) fail('Unsupported source response version.');
-  // Symbol v2 keeps the exact v1 source envelope. The caller must first select
-  // its closed v2 profile; only shared envelope validation uses this projection.
+  if (![1, 2, 3, 4].includes(schemaVersion) || reply.schema_version !== schemaVersion) fail('Unsupported source response version.');
+  // Symbol v2 and Unicode lexical v3/v4 keep the v1 source envelope.
+  // The caller selects the exact profile before this shared projection.
   const scope = binding(schemaVersion === 1 ? reply : { ...reply, schema_version: 1 }, previousScope);
   const reference = sourceReference(selected.reference);
   if (scope.format !== selected.format || reply.ref !== reference.text || reply.ref_hex !== reference.hex ||
       reply.read_only !== true || reply.transaction_created !== false || reply.published !== false) fail('Wrong source selection or non-read response.');
+  return { scope, pin: sourcePin(reply, selected, previousPin) };
+}
+export function sourcePin(reply, selected, previousPin) {
   const pin = { head: snapshot(reply.snapshot_token), sourceHead: opaque(reply.source_head), rcr: opaque(reply.source_rcr),
     commit: oid(reply.source_commit, selected.format), tree: oid(reply.root_tree, selected.format) };
   if (previousPin && Object.keys(pin).some(key => pin[key] !== previousPin[key])) fail('Source snapshot changed. Refresh explicitly; never combine views.');
-  return { scope, pin };
+  return pin;
 }
 function literalEquals(bytes, needle, matchCase) {
   return bytes.length === needle.length && bytes.every((byte, i) =>
@@ -179,6 +182,20 @@ export function searchReply(reply, selected, q, previousScope = null, previousPi
   if (blobs.size > stats.filesRead) fail('Matched files exceed the read count.');
   return { ...source, query: copy(q), stats, groups, totalMatches: total };
 }
+// Use the native ceiling for large, admitted files. A reply cannot enlarge
+// its own request by reporting a large total when the size is unknown.
+function pageSize(total) {
+  return total !== null && total >= LARGE_PAGE ? LARGE_PAGE : SMALL_PAGE;
+}
+export function filePageCount(total) {
+  return Math.max(1, Math.ceil(total / pageSize(total)));
+}
+export function filePageRequest(selected, pin, hit, offset, total) {
+  const limit = pageSize(total);
+  const bytes = total === null ? limit : Math.min(limit, total - offset);
+  return { method: 'POST', body: form({ ...fields(selected, pin), path_hex: hit.pathHex, offset, limit }),
+    maximum: 2 * bytes + 65536 }; // hex payload plus bounded source coordinates
+}
 export function filePage(reply, selected, result, hit, offset, total = null) {
   coordinates(reply, selected, result.scope, result.pin);
   if (reply.type !== 'source_blob' || reply.path_hex !== hit.pathHex || reply.offset !== offset || reply.symlink_followed !== false ||
@@ -186,8 +203,9 @@ export function filePage(reply, selected, result, hit, offset, total = null) {
   const count = integer(reply.total_bytes, 'complete file bytes', 0, result.query.maxFileBytes);
   if (total !== null && count !== total) fail('File size changed between pages.');
   if (offset > count) fail('File page starts past EOF.');
-  const bytes = unhex(reply.content_hex, PAGE_BYTES), end = offset + bytes.length;
-  if (bytes.length !== Math.min(PAGE_BYTES, count - offset) || reply.returned_bytes !== bytes.length || reply.next_offset !== (end < count ? end : null)) fail('Incomplete or inconsistent file page.');
+  const expected = Math.min(pageSize(total), count - offset);
+  const bytes = unhex(reply.content_hex, expected), end = offset + bytes.length;
+  if (bytes.length !== expected || reply.returned_bytes !== bytes.length || reply.next_offset !== (end < count ? end : null)) fail('Incomplete or inconsistent file page.');
   return { bytes, total: count, next: reply.next_offset, kind: reply.kind };
 }
 export async function verifyFile(bytes, hit, q, groupIndex, algorithm, cryptoImpl, checkpoint) {

@@ -9,6 +9,7 @@ use super::{OsString, State, generation, parse};
 #[cfg(test)]
 use fgit_forge::source_search::{SearchError, SearchLimits};
 use fgit_forge::source_symbols::index as symbols;
+use fgit_graph::lexical::LexicalTokenProfile;
 use fgit_node::source_retrieval::command_budget::{
     lexical_writer_diagnostic, symbol_writer_diagnostic,
 };
@@ -24,6 +25,8 @@ pub enum IndexKind {
 pub struct Source {
     pub source_head: RepositoryAuthorityHeadId,
     pub commit: GitOid,
+    pub coverage: fgit_node::source_retrieval::IndexCoverage,
+    pub token_profile: Option<LexicalTokenProfile>,
 }
 pub enum AttemptFailure {
     Refused(String),
@@ -86,10 +89,18 @@ impl IndexKind {
             Self::Symbols => "symbols",
         }
     }
-    pub(super) fn bind(self, namespace: String) -> String {
-        match self {
-            Self::Lexical => namespace, // Preserve all existing v1/v2 progress bytes.
-            Self::Symbols => format!("{namespace} symbols1"),
+    pub(super) fn bind(self, namespace: String, required: Option<LexicalTokenProfile>) -> String {
+        // Keep legacy progress bytes exact. Only a pinned lexical worker
+        // adds a suffix so a restart cannot silently drop its requirement.
+        match (self, required) {
+            (Self::Lexical, None) => namespace,
+            (Self::Lexical, Some(LexicalTokenProfile::AsciiWordV1)) => {
+                format!("{namespace} ascii1")
+            }
+            (Self::Lexical, Some(LexicalTokenProfile::UnicodeWordV1)) => {
+                format!("{namespace} unicode1")
+            }
+            (Self::Symbols, _) => format!("{namespace} symbols1"),
         }
     }
     pub(super) async fn recover(
@@ -129,31 +140,35 @@ impl IndexKind {
         request: &NodeRequestContext,
         reference: &RefName,
         minimum: Option<&GenerationActivation>,
+        required_profile: Option<LexicalTokenProfile>,
         barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(Source, GenerationActivation), AttemptFailure> {
         match self {
             Self::Lexical => node
-                .reconcile_source_index_guarded_local_in(
+                .reconcile_source_index_with_metadata_local_in(
                     request,
                     reference,
                     None,
                     minimum,
                     Default::default(),
                     Default::default(),
+                    required_profile,
                     barrier,
                 )
                 .await
-                .map(|(source, activation)| {
+                .map(|(source, activation, coverage, token_profile)| {
                     (
                         Source {
                             source_head: source.source_head,
                             commit: source.commit,
+                            coverage,
+                            token_profile: Some(token_profile),
                         },
                         activation,
                     )
                 })
                 .map_err(AttemptFailure::from),
-            Self::Symbols => Box::pin(node.reconcile_source_symbol_index_guarded_local_in(
+            Self::Symbols => Box::pin(node.reconcile_source_symbol_index_with_coverage_local_in(
                 request,
                 reference,
                 None,
@@ -163,11 +178,13 @@ impl IndexKind {
                 barrier,
             ))
             .await
-            .map(|(source, activation)| {
+            .map(|(source, activation, coverage)| {
                 (
                     Source {
                         source_head: source.head,
                         commit: source.commit,
+                        coverage,
+                        token_profile: None,
                     },
                     activation,
                 )
@@ -232,9 +249,13 @@ mod tests {
     fn symbol_progress_cannot_be_resumed_as_lexical_or_vice_versa() {
         let namespace = "tenant repository incarnation sha1".to_owned();
         let refs = [b"refs/heads/main".to_vec()];
-        let lexical = State::new(IndexKind::Lexical.bind(namespace.clone()), &refs).unwrap();
-        let symbols = State::new(IndexKind::Symbols.bind(namespace.clone()), &refs).unwrap();
-        assert_eq!(IndexKind::Lexical.bind(namespace.clone()), namespace);
+        let lexical = State::new(IndexKind::Lexical.bind(namespace.clone(), None), &refs).unwrap();
+        let symbols = State::new(IndexKind::Symbols.bind(namespace.clone(), None), &refs).unwrap();
+        assert_eq!(IndexKind::Lexical.bind(namespace.clone(), None), namespace);
+        assert_eq!(
+            IndexKind::Symbols.bind(namespace.clone(), None),
+            format!("{namespace} symbols1")
+        );
         assert_ne!(lexical.encode().unwrap(), symbols.encode().unwrap());
         assert!(State::decode(&lexical.encode().unwrap(), &symbols).is_err());
         assert!(State::decode(&symbols.encode().unwrap(), &lexical).is_err());
@@ -242,6 +263,22 @@ mod tests {
             State::decode(&symbols.encode().unwrap(), &symbols).unwrap(),
             symbols
         );
+        let pinned = |profile| {
+            State::new(
+                IndexKind::Lexical.bind(namespace.clone(), Some(profile)),
+                &refs,
+            )
+            .unwrap()
+        };
+        let ascii = pinned(LexicalTokenProfile::AsciiWordV1);
+        let unicode = pinned(LexicalTokenProfile::UnicodeWordV1);
+        let modes = [&lexical, &symbols, &ascii, &unicode];
+        for (i, source) in modes.iter().enumerate() {
+            let bytes = source.encode().unwrap();
+            for (j, target) in modes.iter().enumerate() {
+                assert_eq!(State::decode(&bytes, target).is_ok(), i == j);
+            }
+        }
     }
     #[test]
     fn symbols_share_only_the_same_definitive_race_classification() {

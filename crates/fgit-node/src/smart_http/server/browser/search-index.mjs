@@ -1,8 +1,9 @@
-// Persisted ASCII-word results, not a scan accelerator or index-write API.
+// Persisted lexical results. The browser never builds or refreshes the index.
 // Generation tokens are opaque native claims, not authenticated roots here.
 import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
-import { coordinates, fields, FILE_LIMIT, pathHex, same } from './search-data.mjs';
-import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter } from './search-current.mjs';
+import { coordinates, fields, FILE_LIMIT, pathHex, same, sourcePin } from './search-data.mjs';
+import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter, CURRENT_INDEX_SOURCE, initialSources } from './search-current.mjs';
+import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyUnicodeFileSpans, verifyUnicodeSpans } from './search-context-verify.mjs';
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
 export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
 export const SYMBOL_INDEX_PAYLOAD = 64 * 1024 * 1024;
@@ -13,17 +14,49 @@ export const INDEX_PAGE = 100;
 const word = b => (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b === 95;
 const fold = b => b >= 65 && b <= 90 ? b + 32 : b;
 const string = bytes => Array.from(bytes, b => String.fromCharCode(fold(b))).join('');
+const ASCII_WORDS = 'ascii-word-postings-v1';
+
+function lexicalTerms(input) {
+  const profile = input.tokenProfile;
+  if (Object.hasOwn(input, 'tokenProfile') && ![ASCII_WORDS, UNICODE_WORDS].includes(profile)) fail('Unsupported lexical profile.');
+  if (!Array.isArray(input.termsHex) || !input.termsHex.length || input.termsHex.length > 32) fail('Supply 1–32 whole words.');
+  // The wire caps the original spelling at 128 bytes. Send the least raw
+  // spelling of each normalized token even when lowercase expands past 128.
+  const original = new Map();
+  for (const value of input.termsHex) {
+    const raw = unhex(value, 128);
+    let key;
+    if (profile === UNICODE_WORDS) {
+      key = hex(utf8.encode(normalizedWord(raw)));
+      if (key.length > 384 * 2) fail('Normalized word exceeds the index limit.');
+    } else {
+      if (!raw.length || !raw.every(word)) fail('Indexed terms are whole ASCII alphanumeric/underscore words, not patterns.');
+      key = hex(Uint8Array.from(raw, fold));
+    }
+    if (!original.has(key) || value < original.get(key)) original.set(key, value);
+  }
+  const termsHex = [...original.keys()].sort();
+  return { termsHex, ...(profile ? { tokenProfile: profile } : {}),
+    ...(profile === UNICODE_WORDS ? { inputTermsHex: termsHex.map(key => original.get(key)) } : {}) };
+}
+function lexicalFields(q) {
+  return { term_hex: q.inputTermsHex ?? q.termsHex, ...(q.tokenProfile ? { token_profile: q.tokenProfile } : {}) };
+}
+function requireProfile(reply, q) {
+  const unicode = q.tokenProfile === UNICODE_WORDS;
+  if (unicode ? reply.token_profile !== UNICODE_WORDS : Object.hasOwn(reply, 'token_profile')) fail('Lexical token profile changed.');
+  return unicode;
+}
+function checkContinuation(previous, q) {
+  if (sourceMode(previous.query.sourceMode) !== sourceMode(q.sourceMode)) fail('Indexed continuation changed source mode.');
+  if (previous.query.tokenProfile !== q.tokenProfile) fail('Indexed continuation changed token profile.');
+}
 
 export function indexQuery(input) {
-  keys(input, ['mode', 'sourceMode', 'channel', 'termsHex', 'prefixesHex', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxFileBytes']);
+  keys(input, ['mode', 'sourceMode', 'channel', 'tokenProfile', 'termsHex', 'prefixesHex', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxFileBytes']);
   const mode = sourceMode(input.sourceMode);
   if (input.mode !== 'indexed' || !['content', 'path'].includes(input.channel)) fail('Select an indexed content or path channel.');
-  if (!Array.isArray(input.termsHex) || !input.termsHex.length || input.termsHex.length > 32) fail('Supply 1–32 whole ASCII words.');
-  const terms = input.termsHex.map(value => {
-    const bytes = unhex(value, 128);
-    if (!bytes.length || !bytes.every(word)) fail('Indexed terms are whole ASCII alphanumeric/underscore words, not patterns.');
-    return hex(Uint8Array.from(bytes, fold));
-  });
+  const terms = lexicalTerms(input);
   const prefixes = input.prefixesHex ?? [];
   if (!Array.isArray(prefixes) || prefixes.length > 128) fail('Too many index path prefixes.');
   let size = 0;
@@ -31,7 +64,7 @@ export function indexQuery(input) {
     pathHex(prefix); const bytes = unhex(prefix, 4096);
     if (bytes.filter(b => b === 47).length >= 64 || (size += bytes.length) > 32 * 1024) fail('Indexed path scope exceeds its bounds.');
   }
-  return { mode: 'indexed', ...(mode === 'revalidated' ? { sourceMode: mode } : {}), channel: input.channel, termsHex: [...new Set(terms)].sort(), prefixesHex: [...new Set(prefixes)].sort(),
+  return { mode: 'indexed', ...(mode === 'revalidated' ? { sourceMode: mode } : {}), channel: input.channel, ...terms, prefixesHex: [...new Set(prefixes)].sort(),
     maxMatches: integer(input.maxMatches ?? INDEX_PAGE, 'indexed page limit', 1, INDEX_PAGE),
     maxWork: integer(input.maxWork ?? INDEX_WORK, 'index work', 1, INDEX_WORK),
     maxPayloadBytes: integer(input.maxPayloadBytes ?? INDEX_PAYLOAD, 'index payload bytes', 1, INDEX_PAYLOAD),
@@ -48,11 +81,11 @@ function atLeast(observed, floor) {
   if (order < 0 || (order === 0 && observed.token !== floor.token)) fail('Index checkpoint regressed or changed identity.');
 }
 export function indexCommand(selected, pin, q, previous = null, minimum = null) {
-  const values = { ...fields(selected, pin), channel: q.channel, term_hex: q.termsHex,
+  const values = { ...fields(selected, pin), channel: q.channel, ...lexicalFields(q),
     path_prefix_hex: q.prefixesHex, limit: q.maxMatches, max_work: q.maxWork, max_payload_bytes: q.maxPayloadBytes };
   values.source_mode = sourceMode(q.sourceMode);
   if (previous) {
-    if (sourceMode(previous.query.sourceMode) !== sourceMode(q.sourceMode)) fail('Indexed continuation changed source mode.');
+    checkContinuation(previous, q);
     if (!pin || previous.nextAfter === null) fail('No pinned indexed continuation remains.');
     Object.assign(values, { index_token: previous.index.token, index_number: previous.index.number, after: previous.nextAfter });
   }
@@ -62,6 +95,7 @@ export function indexCommand(selected, pin, q, previous = null, minimum = null) 
 // One scalar scan reproduces all FIRST token spans together. It never runs a
 // user pattern, fetches source, builds a server index or claims search coverage.
 export function verifyWordSpans(bytes, q, spans, checkpoint = () => {}) {
+  if (q.tokenProfile === UNICODE_WORDS) return verifyUnicodeSpans(bytes, q.termsHex, spans, checkpoint);
   const wanted = new Map(q.termsHex.map((term, i) => [string(unhex(term, 128)), i]));
   const found = new Map(); let start = -1;
   for (let at = 0; at <= bytes.length; at++) {
@@ -79,14 +113,15 @@ export function verifyWordSpans(bytes, q, spans, checkpoint = () => {}) {
 }
 export function indexReply(reply, selected, q, scope = null, pin = null, previous = null, minimum = null, authorization = null) {
   record(reply);
-  const partial = reply.schema_version === 2;
-  if (partial && reply.index_profile !== 'ascii-word-postings-omissions-v1') fail('Unsupported indexed coverage profile.');
-  const source = coordinates(reply, selected, scope, pin, partial ? 2 : 1);
+  const unicode = requireProfile(reply, q), version = unicode ? 3 : 1;
+  const partial = reply.schema_version === version + 1;
+  if (partial && reply.index_profile !== (unicode ? 'unicode-word-postings-omissions-v1' : 'ascii-word-postings-omissions-v1')) fail('Unsupported indexed coverage profile.');
+  const source = coordinates(reply, selected, scope, pin, partial ? version + 1 : version);
   const mode = sourceMode(q.sourceMode), revalidated = mode === 'revalidated';
-  if (previous && sourceMode(previous.query.sourceMode) !== mode) fail('Indexed continuation changed source mode.');
+  if (previous) checkContinuation(previous, q);
   const sources = revalidated ? currentSources(reply, source, previous) : null;
   if (reply.type !== (revalidated ? 'source_search_index_current' : 'source_search_index') ||
-      reply.profile !== (revalidated ? 'source-lexical-revalidated-v1' : 'ascii-word-postings-v1') || reply.channel !== q.channel ||
+      reply.profile !== (revalidated ? 'source-lexical-revalidated-v1' : q.tokenProfile ?? ASCII_WORDS) || reply.channel !== q.channel ||
       !Array.isArray(reply.terms_hex) || !same(reply.terms_hex, q.termsHex) ||
       !Array.isArray(reply.path_prefix_hex) || !same(reply.path_prefix_hex, q.prefixesHex) ||
       reply.after !== (previous?.nextAfter ?? null) || reply.limit !== q.maxMatches ||
@@ -118,8 +153,8 @@ export function indexReply(reply, selected, q, scope = null, pin = null, previou
     if (contentBytes > stats.sourceBytes || !Array.isArray(raw.spans) || raw.spans.length !== q.termsHex.length) fail('Incomplete indexed document.');
     const bound = q.channel === 'content' ? contentBytes : path.length;
     const spans = raw.spans.map((s, i) => {
-      record(s); const offset = integer(s.byte_offset, 'term offset', 0, bound), length = integer(s.byte_length, 'term length', 1, 128);
-      if (s.query_index !== i || length !== q.termsHex[i].length / 2 || offset + length > bound) fail('Indexed word span changed.');
+      record(s); const offset = integer(s.byte_offset, 'term offset', 0, bound), length = integer(s.byte_length, 'term length', 1, unicode ? MAX_SOURCE_WORD_BYTES : 128);
+      if (s.query_index !== i || (!unicode && length !== q.termsHex[i].length / 2) || offset + length > bound) fail('Indexed word span changed.');
       return { queryIndex: i, offset, length };
     });
     retained += path.length + spans.length * 24 + 64;
@@ -146,7 +181,7 @@ function sameOmissions(left, right) {
 function lexicalOmissions(reply, format, partial, stats, matchedPaths, retained) {
   const fields = ['index_profile', 'coverage_complete', 'coverage_scope', 'omitted_files', 'omitted_source_bytes', 'omissions'];
   if (!partial) {
-    if (fields.some(field => Object.hasOwn(reply, field))) fail('A v1 indexed result cannot carry omission metadata.');
+    if (fields.some(field => Object.hasOwn(reply, field))) fail('A complete indexed result cannot carry omission metadata.');
     return [];
   }
   if (reply.coverage_complete !== false || Object.hasOwn(reply, 'coverage_scope') ||
@@ -188,7 +223,11 @@ export async function verifyIndexedFile(bytes, hit, q, algorithm, crypto, checkp
   framed.set(prefix); framed.set(bytes, prefix.length);
   const actual = hex(new Uint8Array(await crypto.subtle.digest(algorithm === 'sha1' ? 'SHA-1' : 'SHA-256', framed)));
   checkpoint(); if (actual !== hit.blob) fail('Indexed file native blob identity mismatch.');
-  verifyWordSpans(q.channel === 'path' ? unhex(hit.pathHex, 4096) : bytes, q, hit.spans, checkpoint);
+  // Reproduce content witnesses on the owned snapshot passed to WebCrypto.
+  const source = q.channel === 'path' ? unhex(hit.pathHex, 4096) : framed.subarray(prefix.length);
+  if (q.channel === 'content' && q.tokenProfile === UNICODE_WORDS) {
+    await verifyUnicodeFileSpans(source, q.termsHex, hit.spans, checkpoint);
+  } else verifyWordSpans(source, q, hit.spans, checkpoint);
   return { blobVerified: true, wordSpansVerified: true, coverageVerified: false, channel: q.channel };
 }
 
@@ -244,6 +283,7 @@ export function symbolReply(reply, selected, q, scope = null, pin = null, minimu
 }
 function exactSymbolReply(reply, selected, q, scope = null, pin = null, minimum = null, authorization = null) {
   record(reply);
+  if (Object.hasOwn(reply, 'token_profile')) fail('A declaration result cannot select a lexical token profile.');
   const partial = reply.schema_version === 2;
   if (reply.schema_version !== (partial ? 2 : 1) ||
       reply.index_profile !== (partial ? 'rust-declaration-omissions-v1' : 'rust-declaration-tables-v1')) fail('Unsupported declaration coverage profile.');
@@ -364,9 +404,11 @@ function symbolOmissions(reply, format, partial, stats, matchedBlobs) {
 // One native Initial invocation owns the source and generation join. Never
 // approximate it with parallel single-channel HTTP requests in the browser.
 export function initialQuery(input) {
-  keys(input, ['mode', 'termsHex', 'prefixesHex', 'symbol', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxResultBytes', 'maxFileBytes']);
+  keys(input, ['mode', 'indexSource', 'tokenProfile', 'termsHex', 'prefixesHex', 'symbol', 'maxMatches', 'maxWork', 'maxPayloadBytes', 'maxResultBytes', 'maxFileBytes']);
+  if (Object.hasOwn(input, 'indexSource') && input.indexSource !== CURRENT_INDEX_SOURCE) fail('Unsupported combined index source.');
   if (input.mode !== 'initial') fail('Select combined indexed search.');
   const lexical = indexQuery({ mode: 'indexed', channel: 'content', termsHex: input.termsHex,
+    ...(Object.hasOwn(input, 'tokenProfile') ? { tokenProfile: input.tokenProfile } : {}),
     prefixesHex: input.prefixesHex, maxMatches: input.maxMatches, maxWork: input.maxWork,
     maxPayloadBytes: input.maxPayloadBytes, maxFileBytes: input.maxFileBytes });
   let symbol = null;
@@ -381,12 +423,16 @@ export function initialQuery(input) {
   const channels = symbol ? 3 : 2;
   if (lexical.maxWork < channels || lexical.maxPayloadBytes < channels) fail('Each combined channel needs a nonzero work and payload share.');
   return { mode: 'initial', termsHex: lexical.termsHex, prefixesHex: lexical.prefixesHex, symbol,
+    ...(input.indexSource ? { indexSource: input.indexSource } : {}),
+    ...(lexical.tokenProfile ? { tokenProfile: lexical.tokenProfile } : {}),
+    ...(lexical.inputTermsHex ? { inputTermsHex: lexical.inputTermsHex } : {}),
     maxMatches: lexical.maxMatches, maxWork: lexical.maxWork, maxPayloadBytes: lexical.maxPayloadBytes,
     maxResultBytes: integer(input.maxResultBytes ?? 2 * 1024 * 1024, 'combined result bytes', 1, 2 * 1024 * 1024),
     maxFileBytes: lexical.maxFileBytes };
 }
 export function initialCommand(selected, pin, q, minimum = {}) {
-  const values = { ...fields(selected, pin), term_hex: q.termsHex, path_prefix_hex: q.prefixesHex,
+  const values = { ...fields(selected, pin), ...lexicalFields(q), path_prefix_hex: q.prefixesHex,
+    ...(q.indexSource ? { index_source: q.indexSource } : {}),
     max_results_per_channel: q.maxMatches, max_work: q.maxWork,
     max_payload_bytes: q.maxPayloadBytes, max_result_bytes: q.maxResultBytes };
   if (q.symbol) Object.assign(values, { symbol_name_hex: q.symbol.nameHex, symbol_match: q.symbol.match,
@@ -403,7 +449,8 @@ export function initialCommand(selected, pin, q, minimum = {}) {
 function initialQueries(q) {
   const count = q.symbol ? 3 : 2;
   const share = (total, ordinal) => Math.floor(total / count) + Number(ordinal < total % count);
-  const lexical = channel => indexQuery({ mode: 'indexed', channel, termsHex: q.termsHex,
+  const lexical = channel => indexQuery({ mode: 'indexed', channel, termsHex: q.inputTermsHex ?? q.termsHex,
+    ...(q.tokenProfile ? { tokenProfile: q.tokenProfile } : {}),
     prefixesHex: q.prefixesHex, maxMatches: q.maxMatches, maxWork: share(q.maxWork, channel === 'content' ? 0 : 1),
     maxPayloadBytes: share(q.maxPayloadBytes, channel === 'content' ? 0 : 1), maxFileBytes: q.maxFileBytes });
   return { content: lexical('content'), path: lexical('path'),
@@ -446,7 +493,12 @@ function rowAuthorization(raw, authorization, domain) {
 }
 export function initialReply(reply, selected, q, scope = null, pin = null, minimum = {}) {
   record(reply);
-  if (reply.type !== 'source_search_initial' || reply.schema_version !== 1 || reply.profile !== 'source-initial-retrieval-v1' ||
+  const unicode = requireProfile(reply, q);
+  const current = q.indexSource === CURRENT_INDEX_SOURCE;
+  if (reply.type !== 'source_search_initial' || reply.schema_version !== (unicode ? 2 : 1) ||
+      reply.profile !== (current ? 'source-initial-revalidated-v1' : 'source-initial-retrieval-v1') ||
+      (!current && ['current_source', 'index_sources', 'index_source'].some(k => Object.hasOwn(reply, k))) ||
+      (Object.hasOwn(reply, 'published') && reply.published !== false) ||
       reply.phase !== 'Initial' || reply.streaming !== false || reply.semantic_refinement !== false ||
       reply.read_only !== true || reply.transaction_created !== false || reply.source_blobs_read !== 0 || reply.source_bytes_read !== 0 ||
       reply.max_results_per_channel !== q.maxMatches || reply.max_work !== q.maxWork ||
@@ -454,13 +506,18 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
     fail('Invalid combined retrieval profile or shared limits.');
   }
   const authorization = readAuthorization(reply), queries = initialQueries(q);
-  const content = indexReply(reply.content, selected, queries.content, scope, pin, null, minimum.lexical, authorization);
+  if (current && authorization.state !== 'labelled') fail('Revalidated Initial requires source-read labels.');
+  const sources = current ? initialSources(reply) : null;
+  const currentPin = sources ? sourcePin(sources.current, selected, pin) : null;
+  const content = indexReply(reply.content, selected, queries.content, scope, sources ? null : pin, null, minimum.lexical, authorization);
   const path = indexReply(reply.path, selected, queries.path, content.scope, content.pin, null, minimum.lexical, authorization);
-  // The native outer receipt deliberately has no source_head or published
-  // field. Bind its actual fields to the validated child; do not invent them.
-  for (const field of ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format', 'ref', 'ref_hex',
-    'snapshot_token', 'source_rcr', 'source_commit', 'root_tree']) {
-    if (reply[field] !== reply.content[field]) fail('Combined source envelope differs from its channels.');
+  // A strict join shares the channel position. Revalidated envelopes were
+  // bound to their respective positions before validating the child receipts.
+  if (!sources) {
+    for (const field of ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format', 'ref', 'ref_hex',
+      'snapshot_token', 'source_rcr', 'source_commit', 'root_tree']) {
+      if (reply[field] !== reply.content[field]) fail('Combined source envelope differs from its channels.');
+    }
   }
   keys(reply.generation_vector, ['lexical', 'symbols']);
   const lexical = vectorEntry(reply.generation_vector.lexical);
@@ -488,7 +545,7 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
   } else {
     keys(reply.symbols, ['state', 'result']);
     if (reply.symbols.state !== 'available') fail('Requested symbol channel has no result.');
-    const result = symbolReply(reply.symbols.result, selected, queries.symbols, content.scope, content.pin, minimum.symbols, authorization);
+    const result = symbolReply(reply.symbols.result, selected, queries.symbols, content.scope, sources ? null : content.pin, minimum.symbols, authorization);
     symbolGeneration = vectorEntry(reply.generation_vector.symbols);
     // The native child renderer echoes the original symbol-query ceiling.
     // Independently enforce the smaller fixed allowance used by its lookup.
@@ -535,7 +592,8 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
       integer(reply.completed_work_units, 'successful channel work', 0, q.maxWork) !== work || reply.complete !== complete) {
     fail('Combined completion or aggregate accounting disagrees with its channels.');
   }
-  return { scope: content.scope, pin: content.pin, query: copy(q), content, path, symbols, authorization,
+  return { scope: content.scope, pin: currentPin ?? content.pin, query: copy(q), content, path, symbols, authorization,
+    ...(sources ? { initialSources: sources } : {}),
     vector: { lexical, symbols: symbolGeneration }, lexicalCheckpoint: copy(lexicalCheckpoint), complete,
     stats: { retainedBytes: retained, payloadBytes: payload, work },
     totalHits: content.hits.length + path.hits.length + (symbols.state === 'available' ? symbols.result.hits.length : 0) };

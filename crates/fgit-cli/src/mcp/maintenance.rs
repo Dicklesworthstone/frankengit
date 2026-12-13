@@ -76,6 +76,9 @@ pub(super) fn parse(
         );
     }
     MaintenanceGroup::try_new(configs)
+        .and_then(|group| {
+            group.with_token_profile_option(flags.get("--index-token-profile").copied())
+        })
         .map(Some)
         .map_err(|error| error.to_string())
 }

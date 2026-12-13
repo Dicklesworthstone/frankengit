@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isCredentialToken } from './credential_token.mjs';
-import { CURRENT_INDEX_SOURCE, contextProvenance } from './source_context_provenance.mjs';
+import { CURRENT_INDEX_SOURCE, UNICODE, contextProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 
 // Match the persistent symbol corpus profile without widening per-file tables
@@ -125,16 +125,42 @@ function atLeast(observed, floor) {
   if (floor && (BigInt(observed.number) < BigInt(floor.number) ||
       (observed.number === floor.number && observed.token !== floor.token))) fail('context_index_checkpoint_regressed');
 }
+const ASCII = 'ascii-word-postings-v1';
+const unicodeWord = /^[\p{Alphabetic}\p{Number}\p{Mark}_]+$/u;
+// Mirror fgit-graph's Unicode 17 tokenizer. Lowercase each scalar separately
+// (whole-string lowercasing would change a final Greek sigma).
+function folded(text) {
+  return Buffer.from(Array.from(text, scalar => scalar.toLowerCase()).join(''));
+}
+export function validContextTerm(term, unicode) {
+  return typeof term === 'string' && term.length <= 128 && (unicode
+    ? Buffer.byteLength(term) <= 128 && unicodeWord.test(term)
+    : /^[A-Za-z0-9_]+$/.test(term));
+}
+function queryTerms(input) {
+  const unicode = input.token_profile === UNICODE;
+  if (Object.hasOwn(input, 'token_profile') && !unicode && input.token_profile !== ASCII) fail('unsupported_context_token_profile');
+  if (unicode && process.versions.unicode !== '17.0') fail('unsupported_context_unicode_version');
+  if (!Array.isArray(input.terms) || !input.terms.length || input.terms.length > 32 ||
+      !Array.from(input.terms).every(term => validContextTerm(term, unicode))) {
+    fail(unicode ? 'context_requires_whole_unicode_words' : 'context_requires_whole_ascii_words');
+  }
+  if (!unicode) return [...new Set(input.terms.map(t => t.toLowerCase()))].sort();
+  // Native queries limit the input spelling to 128 bytes, even when its
+  // normalized form is longer. Send one deterministic original per token.
+  const terms = input.terms.map(text => ({ text, raw: Buffer.from(text), key: folded(text) }));
+  terms.sort((a, b) => a.key.compare(b.key) || a.raw.compare(b.raw));
+  return terms.filter((t, i) => !i || !t.key.equals(terms[i - 1].key)).map(t => t.text);
+}
 export function query(input) {
-  keys(input, ['schema', 'scope', 'reference', 'terms', 'prefixes_hex', 'expected_head', 'expected_commit', 'minimum_lexical', 'symbols', 'minimum_symbol', 'selection', 'limits', 'index_source'],
+  keys(input, ['schema', 'scope', 'reference', 'terms', 'prefixes_hex', 'expected_head', 'expected_commit', 'minimum_lexical', 'symbols', 'minimum_symbol', 'selection', 'limits', 'index_source', 'token_profile'],
     ['schema', 'scope', 'reference', 'terms']);
   if (input.schema !== 'frankengit-source-context-query-v1') fail('unsupported_context_query');
   keys(input.scope, ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format']);
   const scope = { ...input.scope };
   for (const key of ['tenant_id', 'repository_id', 'repository_incarnation']) identifier(scope[key]);
   if (!['sha1', 'sha256'].includes(scope.object_format)) fail('unsupported_context_object_format');
-  if (!Array.isArray(input.terms) || !input.terms.length || input.terms.length > 32 ||
-      input.terms.some(t => typeof t !== 'string' || !/^[A-Za-z0-9_]{1,128}$/.test(t))) fail('context_requires_whole_ascii_words');
+  const terms = queryTerms(input);
   const prefixes = input.prefixes_hex ?? [];
   if (!Array.isArray(prefixes) || prefixes.length > 128) fail('context_path_scope_limit');
   let prefixBytes = 0;
@@ -162,7 +188,8 @@ export function query(input) {
     ['max_payload_bytes', LIMITS.payload, symbols ? 3 : 2], ['max_result_bytes', 2 * 1024 * 1024, 1], ['context_max_files', 32, 1],
     ['context_radius_bytes', 4096, 0], ['context_max_source_bytes', LIMITS.source, 1], ['context_max_excerpt_bytes', LIMITS.excerpts, 1]]) count(selected[name], maximum, minimum);
   return { schema: input.schema, scope, reference: reference(input.reference),
-    terms: [...new Set(input.terms.map(t => t.toLowerCase()))].sort(), prefixes_hex: [...new Set(prefixes)].sort(),
+    terms, ...(input.token_profile ? { token_profile: input.token_profile } : {}),
+    prefixes_hex: [...new Set(prefixes)].sort(),
     expected_head: input.expected_head == null ? null : token(input.expected_head),
     expected_commit: input.expected_commit == null ? null : oid(input.expected_commit, scope.object_format),
     minimum_lexical: input.minimum_lexical == null ? null : activation(input.minimum_lexical), limits: selected,
@@ -180,6 +207,7 @@ export function command(input) {
   if (q.minimum_symbol) Object.assign(values, { minimum_symbol_token: q.minimum_symbol.token, minimum_symbol_number: q.minimum_symbol.number });
   if (q.selection) values.context_selection = q.selection;
   if (q.index_source) values.index_source = q.index_source;
+  if (q.token_profile) values.token_profile = q.token_profile;
   const body = new URLSearchParams(values);
   for (const kind of q.symbols?.kinds ?? []) body.append('symbol_kind', kind);
   for (const t of q.terms) body.append('term_hex', Buffer.from(t).toString('hex'));
@@ -211,20 +239,31 @@ function source(value, q, prior = null, checkHead = true) {
   return selected;
 }
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
-function matchWord(bytes, offset, expected) {
-  const actual = bytes.subarray(offset, offset + expected.length);
+function matchWord(bytes, offset, length, expected, unicode) {
+  const actual = bytes.subarray(offset, offset + length);
+  if (unicode) {
+    let text;
+    try { text = decoder.decode(actual); } catch { return false; }
+    return actual.length === length && unicodeWord.test(text) && folded(text).equals(expected);
+  }
   return actual.length === expected.length && actual.every((b, i) => (b >= 65 && b <= 90 ? b + 32 : b) === expected[i]);
 }
-function verifyPathWord(bytes, span, expected) {
-  if (!matchWord(bytes, span.byte_offset, expected) || (span.byte_offset && word(bytes[span.byte_offset - 1])) ||
-      (span.byte_offset + span.byte_length < bytes.length && word(bytes[span.byte_offset + span.byte_length]))) fail('context_path_anchor_mismatch');
+function insideWord(bytes, start, end, unicode) {
+  if (!unicode) return (start && word(bytes[start - 1])) || (end < bytes.length && word(bytes[end]));
+  // Decode only adjacent scalars. Invalid bytes delimit words. A partial
+  // excerpt cannot witness a boundary outside its own range.
+  const previous = Array.from(bytes.toString('utf8', Math.max(0, start - 4), start)).at(-1);
+  const next = Array.from(bytes.toString('utf8', end, end + 4))[0];
+  return unicodeWord.test(previous ?? '') || unicodeWord.test(next ?? '');
 }
-function lexical(value, name, q, selected, generation, ordinal, check, evidence) {
+function lexical(value, name, q, selected, generation, ordinal, check, evidence, terms) {
   source(value, q, selected, q.index_source !== CURRENT_INDEX_SOURCE); opaque(value.source_head);
   const limits = q.limits, share = total => channelShare(total, q, ordinal);
-  if (value.type !== 'source_search_index' || ![1, 2].includes(value.schema_version) || value.profile !== 'ascii-word-postings-v1' ||
+  const unicode = q.token_profile === UNICODE;
+  const version = unicode ? 3 : 1;
+  if (value.type !== 'source_search_index' || ![version, version + 1].includes(value.schema_version) || value.profile !== (q.token_profile ?? ASCII) ||
       value.published !== false || value.channel !== name || value.after !== null || value.limit !== limits.max_results_per_channel ||
-      !same(value.terms_hex, q.terms.map(t => Buffer.from(t).toString('hex'))) || !same(value.path_prefix_hex, q.prefixes_hex) ||
+      !same(value.terms_hex, terms.map(t => t.toString('hex'))) || !same(value.path_prefix_hex, q.prefixes_hex) ||
       !Array.isArray(value.hits) || value.hits.length > limits.max_results_per_channel || value.returned_hits !== value.hits.length ||
       typeof value.complete !== 'boolean') fail('invalid_context_retrieval_channel');
   const index = activation({ token: value.index_token, number: value.index_number });
@@ -244,19 +283,21 @@ function lexical(value, name, q, selected, generation, ordinal, check, evidence)
     count(hit.content_bytes, LIMITS.file);
     if (hit.content_bytes > value.indexed_source_bytes || !Array.isArray(hit.spans) || hit.spans.length !== q.terms.length) fail('invalid_context_hit');
     const extent = name === 'path' ? hit.path_hex.length / 2 : hit.content_bytes;
+    const pathBytes = name === 'path' ? Buffer.from(hit.path_hex, 'hex') : null;
     for (let i = 0; i < hit.spans.length; i++) {
-      const span = record(hit.spans[i]); count(span.byte_offset, extent); count(span.byte_length, 128, 1);
-      if (span.query_index !== i || span.byte_length !== q.terms[i].length || span.byte_offset + span.byte_length > extent) fail('invalid_context_anchor');
-      if (name === 'path') verifyPathWord(Buffer.from(hit.path_hex, 'hex'), span, Buffer.from(q.terms[i]));
+      const span = record(hit.spans[i]); count(span.byte_offset, extent); count(span.byte_length, unicode ? 1152 : 128, 1);
+      if (span.query_index !== i || (!unicode && span.byte_length !== terms[i].length) || span.byte_offset + span.byte_length > extent) fail('invalid_context_anchor');
+      if (pathBytes && (!matchWord(pathBytes, span.byte_offset, span.byte_length, terms[i], unicode) ||
+          insideWord(pathBytes, span.byte_offset, span.byte_offset + span.byte_length, unicode))) fail('context_path_anchor_mismatch');
     }
   }
   if (value.complete ? value.next_after !== null : (!value.hits.length || value.hits.length !== limits.max_results_per_channel ||
       exact(value.next_after) !== lastId.toString() || value.hits.length >= value.indexed_documents)) fail('invalid_context_retrieval_completion');
-  if (value.schema_version === 1) {
+  if (value.schema_version === version) {
     if (['index_profile', 'coverage_complete', 'omitted_files', 'omissions', 'omitted_source_bytes', 'coverage_scope'].some(k => Object.hasOwn(value, k))) fail('ambiguous_context_coverage');
     return true;
   }
-  if (value.index_profile !== 'ascii-word-postings-omissions-v1' || value.coverage_complete !== false ||
+  if (value.index_profile !== (unicode ? 'unicode-word-postings-omissions-v1' : 'ascii-word-postings-omissions-v1') || value.coverage_complete !== false ||
       Object.hasOwn(value, 'coverage_scope') || !Array.isArray(value.omissions) || !value.omissions.length ||
       value.omitted_files !== value.omissions.length || value.indexed_documents + value.omissions.length > 20000) fail('invalid_context_omissions');
   let total = 0; previous = ''; const paths = new Set(value.hits.map(h => h.path_hex));
@@ -388,9 +429,9 @@ function symbols(channel, vector, q, selected, sourceHead, check, evidence) {
 function plannedWitnesses(row) {
   const channels = ['content', 'path', 'symbol'];
   const ordered = [...row.witnesses].sort((left, right) => channels.indexOf(left.channel) - channels.indexOf(right.channel) ||
-    left.offset - right.offset || left.word.length - right.word.length || Buffer.compare(left.word, right.word) || Number(!!left.raw) - Number(!!right.raw));
+    left.offset - right.offset || left.length - right.length || Buffer.compare(left.word, right.word) || Number(!!left.raw) - Number(!!right.raw));
   return ordered.filter((value, i, values) => !i || value.channel !== values[i - 1].channel || value.offset !== values[i - 1].offset ||
-    value.word.length !== values[i - 1].word.length || !value.word.equals(values[i - 1].word) || !!value.raw !== !!values[i - 1].raw);
+    value.length !== values[i - 1].length || !value.word.equals(values[i - 1].word) || !!value.raw !== !!values[i - 1].raw);
 }
 
 // Recompute the COMPLETE returned candidate ordering, not just the scores in
@@ -456,7 +497,9 @@ export function validate(reply, input, check = () => {}) {
   const q = query(input), limits = q.limits; check(); record(reply);
   const provenance = contextProvenance(reply, fail, check);
   if ((provenance?.mode ?? null) !== (q.index_source ?? null)) fail('context_index_source_changed');
-  if (reply.type !== 'source_context_initial' || reply.schema_version !== 1 ||
+  const unicode = q.token_profile === UNICODE;
+  if (reply.schema_version !== (unicode ? 2 : 1)) fail('context_token_profile_changed');
+  if (reply.type !== 'source_context_initial' ||
       reply.read_only !== true || reply.transaction_created !== false || reply.source_material_untrusted !== true ||
       reply.selection !== (q.selection ?? 'raw-path-prefix') ||
       (reply.selection === 'raw-path-prefix' && Object.hasOwn(reply, 'ranking')) || !Array.isArray(reply.files)) fail('unsupported_native_context');
@@ -464,7 +507,7 @@ export function validate(reply, input, check = () => {}) {
   const r = record(reply.retrieval), selected = source(r, q);
   const evidence = readLabels(r), labelled = evidence.state === 'labelled';
   if (provenance && !labelled) fail('undeclared_context_read_labels');
-  if (r.type !== 'source_search_initial' || r.schema_version !== 1 || r.phase !== 'Initial' ||
+  if (r.type !== 'source_search_initial' || r.schema_version !== reply.schema_version || r.phase !== 'Initial' ||
       r.streaming !== false || r.semantic_refinement !== false || r.source_blobs_read !== 0 || r.source_bytes_read !== 0) fail('unsupported_context_retrieval');
   for (const k of ['max_results_per_channel', 'max_work', 'max_payload_bytes', 'max_result_bytes']) if (r[k] !== limits[k]) fail('context_query_budget_changed');
   keys(r.generation_vector, ['lexical', 'symbols']);
@@ -475,8 +518,9 @@ export function validate(reply, input, check = () => {}) {
   // identity equal while these validators retain each original source record.
   const lexicalSource = provenance ? source(r.content, q, null, false) : selected;
   const symbolSource = provenance?.symbols ? source(r.symbols.result, q, null, false) : selected;
-  const contentCoverage = lexical(r.content, 'content', q, lexicalSource, generation, 0, check, evidence);
-  const pathCoverage = lexical(r.path, 'path', q, lexicalSource, generation, 1, check, evidence);
+  const terms = q.terms.map(t => unicode ? folded(t) : Buffer.from(t));
+  const contentCoverage = lexical(r.content, 'content', q, lexicalSource, generation, 0, check, evidence, terms);
+  const pathCoverage = lexical(r.path, 'path', q, lexicalSource, generation, 1, check, evidence, terms);
   const symbol = symbols(r.symbols, r.generation_vector.symbols, q, symbolSource,
     provenance?.symbols?.source_head ?? r.content.source_head, check, evidence);
   if (r.content.source_head !== r.path.source_head || r.content.indexed_documents !== r.path.indexed_documents ||
@@ -504,7 +548,7 @@ export function validate(reply, input, check = () => {}) {
     if (labelled && !row.origins.includes(hit.authorization_label)) row.origins.push(hit.authorization_label);
     hit.spans.forEach((s, i) => {
       row.anchors.push({ channel, byte_offset: s.byte_offset, byte_length: s.byte_length });
-      row.witnesses.push({ channel, offset: s.byte_offset, word: Buffer.from(q.terms[i]),
+      row.witnesses.push({ channel, offset: s.byte_offset, length: s.byte_length, word: terms[i],
         ...(labelled ? { authorization_label: hit.authorization_label } : {}) });
     }); candidates.set(hit.path_hex, row);
   }
@@ -516,7 +560,7 @@ export function validate(reply, input, check = () => {}) {
     if (labelled && !row.origins.includes(hit.authorization_label)) row.origins.push(hit.authorization_label);
     row.minimum = Math.max(row.minimum ?? 0, minimum);
     row.anchors.push({ channel: 'symbol', byte_offset: hit.byte_offset, byte_length: hit.match_length });
-    row.witnesses.push({ channel: 'symbol', offset: hit.byte_offset, word: Buffer.from(hit.name_hex, 'hex'),
+    row.witnesses.push({ channel: 'symbol', offset: hit.byte_offset, length: hit.match_length, word: Buffer.from(hit.name_hex, 'hex'),
       raw: hit.raw_identifier, excerptOffset: hit.excerpt_offset, excerpt: Buffer.from(hit.excerpt_hex, 'hex'),
       ...(labelled ? { authorization_label: hit.authorization_label } : {}) });
     candidates.set(hit.path_hex, row);
@@ -531,6 +575,9 @@ export function validate(reply, input, check = () => {}) {
     const witnesses = plannedWitnesses(row); plans.set(p, witnesses);
     if (labelled) {
       lineageBytes += row.origins.length * 256 + witnesses.length * 256 + 1024;
+      // Native lineage reserves 128 normalized bytes per deduplicated
+      // witness. A Unicode token can expand beyond that initial allowance.
+      for (const witness of witnesses) lineageBytes += Math.max(0, witness.word.length - 128);
       maximumWindows += Math.max(1, witnesses.filter(w => w.channel !== 'path').length);
     }
   }
@@ -545,7 +592,7 @@ export function validate(reply, input, check = () => {}) {
   let sourceBytes = 0, symbolSourceBytes = 0, excerptBytes = 0, windows = 0; const fullBlobs = [];
   for (let i = 0; i < paths.length; i++) {
     check(); const file = record(reply.files[i]), expected = candidates.get(paths[i]);
-    const anchors = plans.get(paths[i]).map(w => ({ channel: w.channel, byte_offset: w.offset, byte_length: w.word.length,
+    const anchors = plans.get(paths[i]).map(w => ({ channel: w.channel, byte_offset: w.offset, byte_length: w.length,
       ...(labelled ? { authorization_label: w.authorization_label, position_domain: positionDomain(w.channel) } : {}) }));
     if (labelled) {
       keys(file, ['path_hex', 'blob', 'source_bytes', 'anchors', 'excerpts', 'authorization_labels', 'lineage_commitment', 'position_domain']);
@@ -574,10 +621,10 @@ export function validate(reply, input, check = () => {}) {
       return value;
     });
     for (const witness of expected.witnesses.filter(w => w.channel === 'content')) {
-      const index = merged.findIndex(([from, to]) => from <= witness.offset && to >= witness.offset + witness.word.length);
-      if (index < 0 || !matchWord(bytes[index], witness.offset - merged[index][0], witness.word)) fail('context_excerpt_anchor_mismatch');
-      const [from] = merged[index], offset = witness.offset - from, end = offset + witness.word.length;
-      if ((offset && word(bytes[index][offset - 1])) || (end < bytes[index].length && word(bytes[index][end]))) fail('context_excerpt_word_boundary_mismatch');
+      const index = merged.findIndex(([from, to]) => from <= witness.offset && to >= witness.offset + witness.length);
+      if (index < 0 || !matchWord(bytes[index], witness.offset - merged[index][0], witness.length, witness.word, unicode)) fail('context_excerpt_anchor_mismatch');
+      const offset = witness.offset - merged[index][0];
+      if (insideWord(bytes[index], offset, offset + witness.length, unicode)) fail('context_excerpt_word_boundary_mismatch');
       // Missing boundary bytes at a zero-radius window are not independent proof.
     }
     for (const witness of expected.witnesses.filter(w => w.channel === 'symbol')) {

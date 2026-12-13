@@ -55,7 +55,12 @@ pub(super) fn authenticate(
     let deadline =
         GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
     let lanes = profile.identity_lanes();
-    let node = lanes.lease().ok_or(Status::Unavailable)?;
+    let node = lanes
+        .lease_with_cancel(&|| !deadline.expired())
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+            _ => Status::Unavailable,
+        })?;
     let context = node.session_request_context(&deadline);
     let authenticated = drive_request_while(
         &node,

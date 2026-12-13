@@ -91,17 +91,9 @@ def build_fixture_workspace(root: Path, *, owner_statuses: dict[str, str] | None
     e2e_dir.mkdir(parents=True)
     shutil.copy2(REPO_ROOT / "scripts" / "e2e" / "run_all.sh", e2e_dir / "run_all.sh")
     shutil.copy2(REPO_ROOT / "scripts" / "e2e" / "lib.sh", e2e_dir / "lib.sh")
-    shutil.copy2(
-        REPO_ROOT / "scripts" / "e2e" / "build_reuse_campaign.sh",
-        e2e_dir / "build_reuse_campaign.sh",
-    )
-    shutil.copy2(
-        REPO_ROOT / "scripts" / "e2e" / "security_program.sh",
-        e2e_dir / "security_program.sh",
-    )
+    for name in ("build_reuse_campaign.sh", "security_program.sh", "search_generation_campaign.sh"):
+        shutil.copy2(REPO_ROOT / "scripts" / "e2e" / name, e2e_dir / name)
     os.chmod(e2e_dir / "run_all.sh", 0o755)
-    os.chmod(e2e_dir / "build_reuse_campaign.sh", 0o755)
-    os.chmod(e2e_dir / "security_program.sh", 0o755)
 
     suite_a = e2e_dir / "suites" / "alpha" / "check_a.sh"
     suite_b = e2e_dir / "suites" / "beta" / "check_b.sh"
@@ -606,6 +598,37 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             rec_open = json.loads(proc_open.stdout.strip().splitlines()[-1])
             self.assertEqual(rec_open["outcome"], "dormant_open_owners")
             self.assertEqual(rec_open["owners_open"], ["frankengit-owner-b"])
+
+    def test_search_generation_campaign_is_required_only_in_default_discovery(self) -> None:
+        e2e = REPO_ROOT / "scripts/e2e"
+        campaign = "search_generation_campaign"
+        default = subprocess.run([e2e / "run_all.sh", "--list"], check=True,
+                                 capture_output=True, text=True)
+        self.assertEqual(default.stdout.splitlines().count(f"{campaign}\t{e2e}/{campaign}.sh"), 1)
+        with tempfile.TemporaryDirectory(prefix="fg-search-discovery-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            fixture = root / "scripts/e2e"
+            runner = fixture / "run_all.sh"
+            isolated = subprocess.run([runner, "--list", "--dir", fixture / "suites/alpha"],
+                                      check=True, capture_output=True, text=True)
+            self.assertEqual([s.split("\t")[0] for s in isolated.stdout.splitlines()],
+                             ["check_a", "optional_note"])
+            selected = subprocess.run([runner, "--list", "--profile", "single-node"],
+                                      check=True, capture_output=True, text=True)
+            self.assertNotIn(campaign, selected.stdout)
+            out = root / "receipts"
+            subprocess.run([runner, "--profile", "single-node", "--out", out],
+                           check=True, capture_output=True, text=True)
+            terminal = json.loads((out / "receipt.ndjson").read_text().splitlines()[-1])
+            for sid in ("build_reuse_campaign", "security_program", campaign):
+                self.assertEqual(terminal["discovered"].count(sid), 1)
+                self.assertIn(sid, terminal["filtered"])
+                self.assertNotIn(sid, terminal["started"])
+            (fixture / f"{campaign}.sh").chmod(0o644)
+            missing = subprocess.run([runner, "--list"], capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn(f"{campaign}.sh", missing.stderr)
 
     def test_closed_owner_campaigns_are_discovered_once(self) -> None:
         e2e = REPO_ROOT / "scripts/e2e"

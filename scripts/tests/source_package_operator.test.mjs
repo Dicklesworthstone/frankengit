@@ -91,6 +91,84 @@ for (const format of ['sha1', 'sha256']) test(`${format}: actual joined retrieva
   const p = await peer(t, fixture(format)); joinedContext(p);
   const result = await capture(p); assert.equal((await inspect(p, result)).verified.commit, p.f.commitId);
 });
+// Only the native source projection is under test. Neither retrieval ranking
+// nor the completeness of the index is established by this HTTP peer.
+function indexedContext(p, unicode, partial) {
+  joinedContext(p);
+  updateContext(p, context => {
+    const r = context.retrieval;
+    const profile = unicode ? 'unicode-word-postings-v1' : 'ascii-word-postings-v1';
+    if (unicode) for (const v of [context, r, r.content, r.path]) {
+      v.schema_version = 2; v.token_profile = profile;
+    }
+    for (const channel of [r.content, r.path]) {
+      channel.profile = profile;
+      channel.schema_version = (unicode ? 3 : 1) + Number(partial);
+      if (partial) Object.assign(channel, {
+        index_profile: unicode ? 'unicode-word-postings-omissions-v1' : 'ascii-word-postings-omissions-v1',
+        coverage_complete: false, omitted_files: 1, omitted_source_bytes: 9000000,
+        omissions: [{ path_hex: '7a', blob: 'e'.repeat(p.f.commitId.length), source_bytes: 9000000,
+          reason: 'file_bytes', limit: 8388608 }],
+      });
+    }
+  });
+}
+for (const format of ['sha1', 'sha256']) for (const [name, unicode, partial] of [
+  ['partial ASCII', false, true], ['complete Unicode', true, false], ['partial Unicode', true, true],
+]) test(`${format}: joined ${name} produces identical verified source bytes`, async t => {
+  const p = await peer(t, fixture(format)), baseline = await capture(p);
+  indexedContext(p, unicode, partial);
+  const original = Buffer.from(p.context), result = await capture(p), replay = await inspect(p, result);
+  assert.deepEqual(result.bytes, baseline.bytes);
+  assert.deepEqual(p.context, original);
+  assert.equal(replay.verified.commit, p.f.commitId);
+  assert.equal(replay.context_excerpt_bytes_verified, true);
+  assert.equal(replay.verified.authorityVerified, false);
+});
+for (const [name, mutate] of [
+  ['outer version', c => c.schema_version = 1],
+  ['missing outer token profile', c => delete c.token_profile],
+  ['retrieval version', c => c.retrieval.schema_version = 1],
+  ['retrieval token profile', c => c.retrieval.token_profile = 'ascii-word-postings-v1'],
+  ['incomplete envelope', c => delete c.retrieval.path],
+  ['channel profile', c => c.retrieval.path.profile = 'ascii-word-postings-v1'],
+  ['channel token profile', c => delete c.retrieval.content.token_profile],
+  ['channel version', c => c.retrieval.content.schema_version = 2],
+  ['coverage version', c => c.retrieval.path.schema_version = 3],
+  ['omission profile', c => c.retrieval.path.index_profile = 'ascii-word-postings-omissions-v1'],
+  ['coverage flag', c => c.retrieval.path.coverage_complete = true],
+  ['empty omission list', c => c.retrieval.content.omissions = []],
+  ['unmatched omission', c => c.retrieval.path.omissions[0].blob = 'a'.repeat(40)],
+  ['omission byte total', c => {
+    for (const channel of [c.retrieval.content, c.retrieval.path]) channel.omitted_source_bytes++;
+  }],
+  ['mixed index', c => c.retrieval.path.index_number = 12],
+  ['downgraded token profile', c => {
+    for (const v of [c, c.retrieval]) { v.schema_version = 1; delete v.token_profile; }
+  }],
+  ['source head', c => c.retrieval.path.source_head = 'changed-head'],
+  ['publication', c => c.retrieval.content.published = true],
+  ['independent blob', c => c.files[0].blob = '1'.repeat(40)],
+]) test(`joined Unicode refuses changed ${name} before source reads`, async t => {
+  const p = await peer(t); indexedContext(p, true, true); updateContext(p, mutate);
+  await assert.rejects(capture(p)); assert.equal(p.requests.length, 0);
+});
+test('joined partial coverage never substitutes omitted bytes for a committed file', async t => {
+  const p = await peer(t);
+  indexedContext(p, true, true);
+  const stop = new AbortController(); stop.abort();
+  await assert.rejects(capture(p, { signal: stop.signal }));
+  assert.equal(p.requests.length, 0);
+  const acquired = await capture(p);
+  updateContext(p, c => {
+    const excerpt = c.files.find(f => f.excerpts[0].untrusted_bytes_hex).excerpts[0];
+    const bytes = Buffer.from(excerpt.untrusted_bytes_hex, 'hex');
+    bytes[0] ^= 1;
+    excerpt.untrusted_bytes_hex = bytes.toString('hex');
+  });
+  await assert.rejects(inspect(p, acquired), /saved excerpt differs/);
+  await assert.rejects(capture(p), /saved excerpt differs/);
+});
 for (const [name, mutate] of [
   ['root snapshot', r => r.snapshot_token = 'alg:1:bb'],
   ['root read flag', r => r.read_only = false],

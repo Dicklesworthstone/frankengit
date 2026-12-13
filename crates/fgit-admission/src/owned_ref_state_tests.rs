@@ -112,3 +112,73 @@ fn owned_transitions_preserve_immutable_basis_and_exact_refusal_semantics() {
         }
     }
 }
+
+#[test]
+fn ref_state_and_deletion_delta_match_generic_canonical_map_bytes() {
+    // Compare against the old encoder, independently of the optimized
+    // writer and decoder. Length prefixes change order across 255/256.
+    let mut refs = BTreeMap::new();
+    let mut changes = BTreeMap::new();
+    let mut keys = vec![
+        name("refs/heads/z"),
+        name("refs/heads/a"),
+        name("refs/heads/alpha"),
+        RefName::try_new(b"refs/heads/\xff").unwrap(),
+        name("refs/tags/v1"),
+    ];
+    for len in [256, 255, fgit_types::MAX_REF_NAME_LEN] {
+        let mut bytes = b"refs/heads/".to_vec();
+        bytes.resize(len, if len == 255 { b'c' } else { b'b' });
+        keys.push(RefName::try_new(&bytes).unwrap());
+    }
+    for index in 0..=keys.len() {
+        let target = name("refs/heads/z");
+        let state = CanonicalRefState::new_with_head_target(refs.clone(), target.clone()).unwrap();
+        let delta = CanonicalRefDelta {
+            changes: changes.clone(),
+        };
+        let mut old = Encoder::new();
+        old.write_canonical_map(
+            "ref-state.refs",
+            &refs.clone().into_iter().collect::<Vec<_>>(),
+            |out, key| out.write_ref_name(key),
+            |out, value| {
+                out.write_git_oid(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+        old.write_option(Some(&target), |out, key| out.write_ref_name(key))
+            .unwrap();
+        let mut current = Encoder::new();
+        state.write_payload(&mut current).unwrap();
+        assert_eq!(current.as_bytes(), old.as_bytes());
+
+        let mut old = Encoder::new();
+        old.write_canonical_map(
+            "ref-delta.changes",
+            &changes.clone().into_iter().collect::<Vec<_>>(),
+            |out, key| out.write_ref_name(key),
+            |out, value| {
+                out.write_option(value.as_ref(), |out, object| {
+                    out.write_git_oid(object);
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+        let mut current = Encoder::new();
+        delta.write_payload(&mut current).unwrap();
+        assert_eq!(current.as_bytes(), old.as_bytes());
+
+        if let Some(key) = keys.get(index) {
+            let object = if index.is_multiple_of(2) {
+                oid(GitHashAlgorithm::Sha1, 1)
+            } else {
+                oid(GitHashAlgorithm::Sha256, 2)
+            };
+            refs.insert(key.clone(), object);
+            changes.insert(key.clone(), (!index.is_multiple_of(3)).then_some(object));
+        }
+    }
+}

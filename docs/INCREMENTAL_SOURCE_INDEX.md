@@ -33,6 +33,14 @@ and modeled build-work bytes. `prior_documents_not_reused` includes replacements
 and renamed paths as well as deletions. These are work counters, not elapsed-time,
 throughput or peak-memory measurements. `repository_transaction_created` is false.
 
+Refresh inherits the lexical token profile authenticated by the predecessor.
+For [Unicode](UNICODE_SOURCE_SEARCH.md), both build and refresh include
+`token_profile: "unicode-word-postings-v1"` and use schema 3 for complete
+coverage or 4 when files were omitted. Use the same profile to query the
+reported index and verify its token before comparing omitted-file counts.
+ASCII keeps its original complete receipt and uses schema 2 for partial
+coverage. Switch profiles by rebuilding against the exact predecessor.
+
 Source writes may make the selected source stale while refresh runs. A successful
 receipt names what was indexed, not a stronger claim of freshness when printed.
 The existing HTTP `/api/v1/source/search-index` reads a refreshed generation

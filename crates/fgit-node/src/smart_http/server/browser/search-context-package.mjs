@@ -1,7 +1,7 @@
 // Portable selected source, not an authority receipt or a complete repository.
 // Only the caller's independent root/selection is trusted during offline replay.
-import { copy, form, hex, integer, keys, oid, unhex, utf8 } from './pulls-core.mjs';
-import { fields, filePage, PAGE_BYTES } from './search-data.mjs';
+import { copy, hex, integer, keys, oid, unhex, utf8 } from './pulls-core.mjs';
+import { filePageCount, filePageRequest, filePage } from './search-data.mjs';
 import { acquireContextMembership, contextMembershipSelection, membershipLimits,
   MEMBERSHIP_PROFILE, verifyMembershipProof } from './search-context-membership.mjs';
 
@@ -134,7 +134,7 @@ export function contextPackageCost(result, independentCommit, input = {}) {
   let sourceBytes = 0, blobRequests = 0;
   for (const file of result.context.files) {
     sourceBytes += integer(file.sourceBytes, 'complete file size', 0, fileLimit);
-    blobRequests += Math.max(1, Math.ceil(file.sourceBytes / PAGE_BYTES));
+    blobRequests += filePageCount(file.sourceBytes);
   }
   if (sourceBytes > limits.maxSourceBytes || blobRequests > limits.maxBlobRequests) fail('complete selection exceeds its budget; nothing was read.');
   return { expected, limits, sourceBytes, blobRequests };
@@ -153,15 +153,14 @@ export async function acquireContextPackage(result, reference, independentCommit
     context: { files: result.context.files.map(({ pathHex, blob, sourceBytes }) => ({ pathHex, blob, sourceBytes })) } });
   const member = await acquireContextMembership(basis, reference, cost.expected.commit, request, crypto, check, cost.limits.membership);
   check(); const blobs = new Map(); let requests = 0, readBytes = 0;
+  const selected = { reference, format: basis.scope.format };
   for (let i = 0; i < basis.context.files.length; i++) {
     check(); const file = basis.context.files[i], committed = member.verified.files[i];
     let offset = 0, bytes = null;
     do {
       check(); if (++requests > cost.limits.maxBlobRequests) fail('blob request limit exceeded.');
-      const reply = await request('source/blob', { method: 'POST', body: form({
-        ...fields({ reference, format: basis.scope.format }, basis.pin), path_hex: file.pathHex, offset, limit: PAGE_BYTES }),
-        maximum: PAGE_BYTES * 2 + 65536 });
-      check(); const page = filePage(reply.value, { reference, format: basis.scope.format }, basis, file, offset, file.sourceBytes);
+      const reply = await request('source/blob', filePageRequest(selected, basis.pin, file, offset, file.sourceBytes));
+      check(); const page = filePage(reply.value, selected, basis, file, offset, file.sourceBytes);
       if (page.kind !== committed.kind) fail('blob mode differs from committed membership.');
       if (bytes === null) bytes = new Uint8Array(page.total);
       bytes.set(page.bytes, offset); readBytes += page.bytes.length; offset = page.next;

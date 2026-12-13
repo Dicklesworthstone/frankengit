@@ -3,6 +3,8 @@
 # Full uses >10M tree edges. Smoke is a harness and correctness check only.
 # VISIBILITY_PROFILE=checkpoint tests both sides of bounded checkpoint reuse
 # across restart, cumulative advances and a rewind on generated repositories.
+# merged and merged-top delete a still-reachable branch before a real rewind.
+# second-parent repeats the deletion on the side of a two-parent merge.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 # shellcheck source=../../lib.sh
@@ -13,9 +15,15 @@ fge_kind benchmark
 fge_context bead frankengit-cr3p
 profile="${VISIBILITY_PROFILE:-full}"
 advance="${VISIBILITY_ADVANCE:-1}"
+layout="${VISIBILITY_LAYOUT-shared}"
 [[ $advance == 1 || $advance == 8 ]] || fge_die 'expected VISIBILITY_ADVANCE=1 or 8'
+case "$layout" in
+  shared|grouped|alternating|distinct) ;;
+  *) fge_die 'expected VISIBILITY_LAYOUT=shared, grouped, alternating or distinct' ;;
+esac
 fge_context profile "$profile"
 fge_context advance "$advance"
+fge_context layout "$layout"
 fge_context non_claim 'Loopback measurements. Internal durations are available only when emitted by the supplied server. Missing events do not establish zero cost.'
 fge_phase setup
 : "${FG_BIN:?prebuilt fg required}" "${FG_SOURCE:?supply source SHA}"
@@ -31,7 +39,7 @@ work=$(fge_tempdir visibility-scaling)
 fge_phase action
 rc=0
 python3 -B "$root/scripts/e2e/suites/benchmark/visibility_scaling.py" \
-  "$FG_BIN" "$FG_SOURCE" "$prefix" "$work" "$profile" "$advance" || rc=$?
+  "$FG_BIN" "$FG_SOURCE" "$prefix" "$work" "$profile" "$advance" "$layout" || rc=$?
 fge_phase assert
 if [[ -s "$work/observations.ndjson" ]]; then
   fge_artifact work/visibility-scaling/observations.ndjson visibility-samples

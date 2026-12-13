@@ -101,6 +101,38 @@ fn explicit_operator_maintenance_is_independent_of_tool_profile_and_grants() {
 }
 
 #[test]
+fn lexical_token_selection_only_reaches_the_lexical_controller() {
+    for profile in ["lexical", "both", "symbols"] {
+        let mut values = args(profile, "sha256", false, false);
+        values.extend(["--index-token-profile", "unicode-word-postings-v1"].map(str::to_owned));
+        if profile == "symbols" {
+            assert!(parse_options(&values).is_err());
+            continue;
+        }
+        let options = parse_options(&values).unwrap();
+        let group = options.index_maintenance.as_ref().unwrap();
+        assert_eq!(
+            group.configs()[0].token_profile().unwrap().as_str(),
+            "unicode-word-postings-v1"
+        );
+        if profile == "both" {
+            assert!(group.configs()[1].token_profile().is_none());
+        }
+        assert!(!options.writes.any());
+        set(&mut values, "--index-token-profile", "guess");
+        assert!(parse_options(&values).is_err());
+        set(
+            &mut values,
+            "--index-token-profile",
+            "ascii-word-postings-v1",
+        );
+        assert!(parse_options(&values).is_ok());
+        values.extend(["--index-token-profile", "ascii-word-postings-v1"].map(str::to_owned));
+        assert!(parse_options(&values).is_err());
+    }
+}
+
+#[test]
 fn partial_or_conflicting_configuration_is_never_silently_disabled() {
     for flag in [
         "--index-profile",

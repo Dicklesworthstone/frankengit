@@ -10,6 +10,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{NodeWorkspaceRefusal, RepositoryId, TICK, TenantId, drive};
+use fgit_graph::lexical::LexicalTokenProfile;
 use fgit_runtime::BudgetClass;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
@@ -23,6 +24,7 @@ const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug)]
 pub struct MaintenanceConfig {
     kind: IndexKind,
+    token_profile: Option<LexicalTokenProfile>,
     format: GitHashAlgorithm,
     directory: PathBuf,
     initialize: bool,
@@ -65,6 +67,7 @@ impl MaintenanceConfig {
         }
         Ok(Self {
             kind,
+            token_profile: None,
             format,
             directory,
             initialize,
@@ -77,6 +80,13 @@ impl MaintenanceConfig {
     #[must_use]
     pub const fn kind(&self) -> IndexKind {
         self.kind
+    }
+
+    /// None means ASCII genesis and inherited refresh for lexical workers.
+    /// Symbol workers never carry a lexical profile.
+    #[must_use]
+    pub const fn token_profile(&self) -> Option<LexicalTokenProfile> {
+        self.token_profile
     }
 
     #[must_use]
@@ -163,6 +173,22 @@ impl MaintenanceGroup {
             IndexKind::Symbols => 1,
         });
         Ok(Self { configs })
+    }
+
+    /// Apply the operator's optional pin only to the lexical controller.
+    /// HTTP and MCP share the foreground worker's closed token grammar.
+    pub fn with_token_profile_option(mut self, value: Option<&str>) -> io::Result<Self> {
+        if let Some(value) = value {
+            let config = self
+                .configs
+                .iter_mut()
+                .find(|c| c.kind == IndexKind::Lexical)
+                .ok_or_else(|| {
+                    invalid("--index-token-profile requires --index-profile lexical or both")
+                })?;
+            config.token_profile = Some(super::parse_token_profile(value)?);
+        }
+        Ok(self)
     }
 
     #[must_use]
@@ -348,13 +374,16 @@ pub fn run_service_with_ready(
     if let Err(error) = ready {
         return finish(node, None, Err(MaintenanceError::Authority(error)), false);
     }
-    let binding = config.kind.bind(format!(
-        "{} {} {} {}",
-        node.tenant_id(),
-        node.repository_id(),
-        node.repository_incarnation_id(),
-        config.format.as_str()
-    ));
+    let binding = config.kind.bind(
+        format!(
+            "{} {} {} {}",
+            node.tenant_id(),
+            node.repository_id(),
+            node.repository_incarnation_id(),
+            config.format.as_str()
+        ),
+        config.token_profile,
+    );
     let refs = config
         .refs
         .iter()
@@ -432,6 +461,7 @@ pub fn run_service_with_ready(
         interval: config.interval,
         refs: config.refs,
         profile: config.kind,
+        token_profile: config.token_profile,
         output: ProgressOutput::Stderr,
     };
     let mut receipt = MaintenanceReceipt::default();

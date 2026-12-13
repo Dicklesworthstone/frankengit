@@ -1,15 +1,17 @@
 //! 100% read-only streaming object corpus reader for both stock Git bare mirrors
 //! (`.pack`/`.idx` + loose objects) and existing FrankenGit `fg` storage roots
-//! (`objects/??/*` FGOB frames), plus in-memory synthetic corpora for tests.
+//! (read through `fgit_object_fabric::LocalFilesystemFabric` across loose
+//! objects, `pc9g` batch microsegments, and compacted segments), plus in-memory
+//! synthetic corpora for tests.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fgit_git_object::{AcceptanceProfile, ObjectType, ParseLimits, parse_tree};
-use fgit_object_fabric::{ObjectEnvelope, ObjectKind, SegmentLimits};
+use fgit_object_fabric::local::LocalFilesystemFabric;
+use fgit_object_fabric::{ObjectKind, SegmentLimits};
 use fgit_pack::{
     EntryKind, IdxV2, ObjectFormat, PackLimits, ParsedDeltaBase, apply_delta, basename_path_hash,
     decode_entry_header, parse_delta_base, parse_pack_header,
@@ -18,8 +20,11 @@ use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1, GitOidSha256};
 
 use super::codec::{compute_native_oid, decompress_zlib};
 
-const FGOB_MAGIC: &[u8; 4] = b"FGOB";
 const PACK_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const MAX_FG_ROOT_NAMESPACES: usize = 1_024;
+const MAX_FG_ROOT_BATCH_SEGMENTS: usize = 65_536;
+const MAX_FG_ROOT_LOOSE_OBJECTS: usize = 4_000_000;
+const MAX_FG_ROOT_OBJECT_BYTES: u64 = 512 * 1024 * 1024;
 /// Exact loose FGOB per-object framing overhead measured in `frankengit-epic-zy8q.49`
 /// (187 B for SHA-1, 199 B for SHA-256 = +12 B digest difference).
 pub const SHA1_FGOB_OVERHEAD_BYTES: u64 = 187;
@@ -93,7 +98,8 @@ impl PackLruCache {
 
 enum CorpusBackend {
     FgRoot {
-        paths: HashMap<GitOid, PathBuf>,
+        fabrics: Vec<LocalFilesystemFabric>,
+        oid_to_fabric: HashMap<GitOid, usize>,
     },
     GitMirror {
         packs: Vec<PackFileState>,
@@ -118,77 +124,134 @@ pub struct ObjectCorpus {
 }
 
 impl ObjectCorpus {
-    /// Opens an existing FrankenGit `fg` storage root strictly read-only.
+    /// Opens an existing FrankenGit `fg` storage root strictly read-only
+    /// through [`LocalFilesystemFabric`], covering compacted segments, `pc9g`
+    /// batch microsegments (`segments/<ns>/*.seg`), and loose `FGOB` objects.
     /// Never creates, writes, or renames any file inside `root`.
     pub fn open_fg_root(root: &Path, packed_bytes_override: Option<u64>) -> Result<Self, String> {
-        let objects_dir = root.join("objects");
-        if !objects_dir.is_dir() {
+        let namespaces =
+            LocalFilesystemFabric::discover_namespaces_read_only(root, MAX_FG_ROOT_NAMESPACES)
+                .map_err(|e| format!("discover fg root namespaces {}: {e}", root.display()))?;
+        if namespaces.is_empty() {
             return Err(format!(
-                "fg storage root missing objects/ directory: {}",
-                objects_dir.display()
+                "no Git objects found in fg root: {}",
+                root.display()
             ));
         }
+
         let limits = SegmentLimits::default();
-        let mut paths: HashMap<GitOid, PathBuf> = HashMap::new();
+        let mut fabrics: Vec<LocalFilesystemFabric> = Vec::with_capacity(namespaces.len());
+        let mut oid_to_fabric: HashMap<GitOid, usize> = HashMap::new();
         let mut metas: Vec<ObjectMeta> = Vec::new();
         let mut detected_algo: Option<GitHashAlgorithm> = None;
 
-        let mut fgob_files: Vec<PathBuf> = Vec::new();
-        collect_regular_files_recursive(&objects_dir, &mut fgob_files)?;
-        fgob_files.sort();
-        for obj_path in fgob_files {
-            let file_len = fs::symlink_metadata(&obj_path)
-                .map_err(|e| format!("stat {}: {e}", obj_path.display()))?
-                .len();
-            if file_len < 8 {
-                continue;
-            }
-            let mut f =
-                File::open(&obj_path).map_err(|e| format!("open {}: {e}", obj_path.display()))?;
-            let mut prefix = [0u8; 8];
-            f.read_exact(&mut prefix)
-                .map_err(|e| format!("read header {}: {e}", obj_path.display()))?;
-            if &prefix[0..4] != FGOB_MAGIC {
-                continue;
-            }
-            let env_len = u32::from_be_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
-            let env_len_usize =
-                usize::try_from(env_len).map_err(|_| "envelope length overflow".to_owned())?;
-            if env_len_usize > limits.max_envelope_bytes {
-                return Err(format!(
-                    "FGOB envelope exceeds limit in {}",
-                    obj_path.display()
-                ));
-            }
-            let mut env_bytes = vec![0u8; env_len_usize];
-            f.read_exact(&mut env_bytes)
-                .map_err(|e| format!("read envelope {}: {e}", obj_path.display()))?;
-            let envelope = ObjectEnvelope::decode(&env_bytes, &limits)
-                .map_err(|e| format!("decode FGOB envelope {}: {e}", obj_path.display()))?;
-            let Some(object_type) = object_kind_to_type(envelope.object_kind()) else {
-                // Skip internal non-Git objects if any exist
-                continue;
-            };
-            let oid = envelope.object_identity();
-            if let Some(prev) = detected_algo {
-                if prev != oid.algorithm() {
-                    return Err("mixed SHA-1 and SHA-256 objects in fg root".into());
+        for namespace in namespaces {
+            let fabric = LocalFilesystemFabric::open_read_only_for_inspection(
+                root.to_path_buf(),
+                namespace,
+                MAX_FG_ROOT_OBJECT_BYTES,
+                limits.clone(),
+            )
+            .map_err(|e| format!("open read-only fg fabric {}: {e}", root.display()))?;
+            let fabric_idx = fabrics.len();
+
+            // 1. Active compacted segment objects (if a compacted generation is published).
+            let compacted_oids = fabric
+                .active_compacted_object_ids()
+                .map_err(|e| format!("list compacted objects: {e}"))?;
+            if !compacted_oids.is_empty() {
+                let total_compacted_bytes = fabric
+                    .active_compaction_info()
+                    .map_err(|e| format!("read active compaction info: {e}"))?
+                    .map_or(0, |info| info.total_segment_bytes);
+                let mut group: Vec<(GitOid, ObjectType, usize)> = Vec::new();
+                for oid in compacted_oids {
+                    if oid_to_fabric.contains_key(&oid) {
+                        continue;
+                    }
+                    let header = fabric
+                        .read_header_bounded(oid, MAX_FG_ROOT_OBJECT_BYTES)
+                        .map_err(|e| format!("read compacted header {oid}: {e}"))?;
+                    let Some(object_type) = object_kind_to_type(header.kind) else {
+                        continue;
+                    };
+                    check_or_set_algo(&mut detected_algo, oid.algorithm())?;
+                    let expanded_len = usize::try_from(header.payload_length)
+                        .map_err(|_| "object length overflow".to_owned())?;
+                    group.push((oid, object_type, expanded_len));
                 }
-            } else {
-                detected_algo = Some(oid.algorithm());
+                append_segment_group_metas(
+                    &group,
+                    total_compacted_bytes,
+                    fabric_idx,
+                    &mut oid_to_fabric,
+                    &mut metas,
+                );
             }
-            let expanded_len = usize::try_from(envelope.declared_length())
-                .map_err(|_| "object length overflow".to_owned())?;
-            if paths.insert(oid, obj_path).is_none() {
-                metas.push(ObjectMeta {
-                    oid,
-                    object_type,
-                    expanded_len,
-                    path_hash: 0,
-                    baseline_fgob_bytes: file_len,
-                });
+
+            // 2. Immutable batch microsegments (`frankengit-pc9g`, under `segments/<ns>/*.seg`).
+            let batch_segments = fabric
+                .list_batch_segment_candidates(MAX_FG_ROOT_BATCH_SEGMENTS)
+                .map_err(|e| format!("list batch segments: {e}"))?;
+            for (_name, _path, seg_file_len, seg_oids) in batch_segments {
+                let mut group: Vec<(GitOid, ObjectType, usize)> = Vec::new();
+                let mut seen_in_seg: HashSet<GitOid> = HashSet::new();
+                for oid in seg_oids {
+                    if oid_to_fabric.contains_key(&oid) || !seen_in_seg.insert(oid) {
+                        continue;
+                    }
+                    let header = fabric
+                        .read_header_bounded(oid, MAX_FG_ROOT_OBJECT_BYTES)
+                        .map_err(|e| format!("read batch-segment header {oid}: {e}"))?;
+                    let Some(object_type) = object_kind_to_type(header.kind) else {
+                        continue;
+                    };
+                    check_or_set_algo(&mut detected_algo, oid.algorithm())?;
+                    let expanded_len = usize::try_from(header.payload_length)
+                        .map_err(|_| "object length overflow".to_owned())?;
+                    group.push((oid, object_type, expanded_len));
+                }
+                append_segment_group_metas(
+                    &group,
+                    seg_file_len,
+                    fabric_idx,
+                    &mut oid_to_fabric,
+                    &mut metas,
+                );
             }
+
+            // 3. Loose `FGOB` objects (`objects/<ns>/<fmt>/<oid>`, e.g. >4 MiB blobs or pre-pc9g roots).
+            for algo in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+                let loose_candidates = fabric
+                    .list_untrusted_physical_object_candidates(algo, MAX_FG_ROOT_LOOSE_OBJECTS)
+                    .map_err(|e| format!("list loose objects: {e}"))?;
+                for (oid, file_len) in loose_candidates {
+                    if oid_to_fabric.contains_key(&oid) {
+                        continue;
+                    }
+                    let header = fabric
+                        .read_header_bounded(oid, MAX_FG_ROOT_OBJECT_BYTES)
+                        .map_err(|e| format!("read loose header {oid}: {e}"))?;
+                    let Some(object_type) = object_kind_to_type(header.kind) else {
+                        continue;
+                    };
+                    check_or_set_algo(&mut detected_algo, oid.algorithm())?;
+                    let expanded_len = usize::try_from(header.payload_length)
+                        .map_err(|_| "object length overflow".to_owned())?;
+                    oid_to_fabric.insert(oid, fabric_idx);
+                    metas.push(ObjectMeta {
+                        oid,
+                        object_type,
+                        expanded_len,
+                        path_hash: 0,
+                        baseline_fgob_bytes: file_len,
+                    });
+                }
+            }
+
+            fabrics.push(fabric);
         }
+
         let algorithm =
             detected_algo.ok_or_else(|| "no Git objects found in fg root".to_owned())?;
         metas.sort_by_key(|m| m.oid);
@@ -202,7 +265,10 @@ impl ObjectCorpus {
             algorithm,
             packed_bytes,
             objects: metas,
-            backend: CorpusBackend::FgRoot { paths },
+            backend: CorpusBackend::FgRoot {
+                fabrics,
+                oid_to_fabric,
+            },
         };
         corpus.populate_path_hashes()?;
         Ok(corpus)
@@ -418,27 +484,19 @@ impl ObjectCorpus {
                 .get(&oid)
                 .cloned()
                 .ok_or_else(|| format!("missing in-memory object {oid}")),
-            CorpusBackend::FgRoot { paths } => {
-                let path = paths
+            CorpusBackend::FgRoot {
+                fabrics,
+                oid_to_fabric,
+            } => {
+                let &idx = oid_to_fabric
                     .get(&oid)
-                    .ok_or_else(|| format!("missing FGOB object {oid}"))?;
-                let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-                if raw.len() < 8 || &raw[0..4] != FGOB_MAGIC {
-                    return Err(format!("invalid FGOB magic in {}", path.display()));
-                }
-                let env_len = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
-                let payload_start = 8usize
-                    .checked_add(env_len)
-                    .ok_or_else(|| "FGOB offset overflow".to_owned())?;
-                if payload_start > raw.len() {
-                    return Err(format!("truncated FGOB envelope in {}", path.display()));
-                }
-                let envelope =
-                    ObjectEnvelope::decode(&raw[8..payload_start], &SegmentLimits::default())
-                        .map_err(|e| format!("decode FGOB envelope {}: {e}", path.display()))?;
-                let kind = object_kind_to_type(envelope.object_kind())
-                    .ok_or_else(|| format!("non-Git object kind in {}", path.display()))?;
-                Ok((kind, raw[payload_start..].to_vec()))
+                    .ok_or_else(|| format!("missing fg fabric object {oid}"))?;
+                let whole = fabrics[idx]
+                    .read_whole_bounded(oid, MAX_FG_ROOT_OBJECT_BYTES)
+                    .map_err(|e| format!("read fg fabric object {oid}: {e}"))?;
+                let kind = object_kind_to_type(whole.object.envelope().object_kind())
+                    .ok_or_else(|| format!("non-Git object kind for {oid}"))?;
+                Ok((kind, whole.object.payload().to_vec()))
             }
             CorpusBackend::GitMirror {
                 packs,
@@ -548,25 +606,51 @@ impl ObjectCorpus {
     }
 }
 
-fn collect_regular_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("read {}: {e}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("dir entry: {e}"))?
-        .into_iter()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let meta =
-            fs::symlink_metadata(&path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
-        if meta.is_dir() {
-            collect_regular_files_recursive(&path, out)?;
-        } else if meta.is_file() {
-            out.push(path);
+fn check_or_set_algo(
+    detected_algo: &mut Option<GitHashAlgorithm>,
+    algo: GitHashAlgorithm,
+) -> Result<(), String> {
+    if let Some(prev) = *detected_algo {
+        if prev != algo {
+            return Err("mixed SHA-1 and SHA-256 objects in fg root".into());
         }
+    } else {
+        *detected_algo = Some(algo);
     }
     Ok(())
+}
+
+fn append_segment_group_metas(
+    group: &[(GitOid, ObjectType, usize)],
+    total_segment_bytes: u64,
+    fabric_idx: usize,
+    oid_to_fabric: &mut HashMap<GitOid, usize>,
+    metas: &mut Vec<ObjectMeta>,
+) {
+    if group.is_empty() {
+        return;
+    }
+    let count = group.len() as u64;
+    let sum_expanded: u64 = group
+        .iter()
+        .map(|(_, _, len)| *len as u64)
+        .fold(0u64, u64::saturating_add);
+    let framing_bytes = total_segment_bytes.saturating_sub(sum_expanded);
+    let per_obj_framing = framing_bytes / count;
+    let remainder = framing_bytes % count;
+    for (idx, &(oid, object_type, expanded_len)) in group.iter().enumerate() {
+        let extra = u64::from((idx as u64) < remainder);
+        oid_to_fabric.insert(oid, fabric_idx);
+        metas.push(ObjectMeta {
+            oid,
+            object_type,
+            expanded_len,
+            path_hash: 0,
+            baseline_fgob_bytes: (expanded_len as u64)
+                .saturating_add(per_obj_framing)
+                .saturating_add(extra),
+        });
+    }
 }
 
 fn object_kind_to_type(kind: ObjectKind) -> Option<ObjectType> {

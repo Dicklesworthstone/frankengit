@@ -28,16 +28,214 @@ use fgit_resource::kinds::{
 use fgit_resource::{BudgetGrant, ObligationLedger, ResourceVector};
 use fgit_types::{RepositoryAuthorityHeadId, SegmentManifestId};
 
-/// Registry row naming the protected durable class.
+/// Registry row naming the protected microsegment durable class.
 pub const DURABLE_CLASS: &str = "DUR-016";
-/// Stable coding-profile identifier named by the durable-object registry.
+/// Stable coding-profile identifier named by the durable-object registry for microsegments.
 pub const PROFILE_ID: &str = "microsegment_v1";
+/// Registry row naming the multi-tier repository segment durable class.
+pub const REPOSITORY_SEGMENT_CLASS: &str = "DUR-002";
+/// Stable coding-profile identifier named by the durable-object registry for multi-tier segments.
+pub const ADAPTIVE_SEGMENT_PROFILE_ID: &str = "adaptive_segment_v1";
+
+/// Default repair overhead for multi-tier `DUR-002` segments in per-mille (12.5%).
+pub const DEFAULT_REPAIR_OVERHEAD_PER_MILLE: u16 = 125;
+/// Minimum permitted configurable repair overhead in per-mille (5.0%).
+pub const MIN_REPAIR_OVERHEAD_PER_MILLE: u16 = 50;
+/// Maximum permitted configurable repair overhead in per-mille (50.0%).
+pub const MAX_REPAIR_OVERHEAD_PER_MILLE: u16 = 500;
+
+/// Largest canonical segment byte length across all registered `RaptorQ` tiers
+/// (`LargeSegmentV1`: 4 source blocks × 66 × 16 KiB = 4,325,376 B, accommodating
+/// a 4 MiB Git blob plus canonical segment framing).
+pub const MAX_SEGMENT_SOURCE_BYTES: usize = 4 * 66 * 16_384;
+
+/// Maximum serialized `FGRQSG02` wire frame length across all registered tiers,
+/// plus the custody layer's 32-byte trailing SHA-256 checksum.
+pub const MAX_PROTECTED_WIRE_BYTES: usize = 8
+    + 1
+    + 2
+    + 4
+    + 32
+    + 2
+    + 256
+    + 8
+    + 32
+    + 32
+    + 4
+    + 2
+    + (4 * (66 + 16)) * (1 + 4 + 1 + 32 + 2 + 16_384)
+    + 32;
+
+/// Registered `RaptorQ` segment coding tiers covering both `DUR-016`
+/// (`microsegment_v1`, `<= 8 KiB`) and `DUR-002` (`adaptive_segment_v1`,
+/// medium `<= 68 KiB` and striped large `<= 4.125 MiB` segments).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum RaptorSegmentTier {
+    /// `DUR-016` / `microsegment_v1`: 1 block, <= 8 KiB, 128 B symbols, fixed 8 repair symbols.
+    MicrosegmentV1 = 1,
+    /// `DUR-002` / `adaptive_segment_v1` (medium): 1 block, <= 68 KiB, 1 KiB symbols, K <= 68.
+    MediumSegmentV1 = 2,
+    /// `DUR-002` / `adaptive_segment_v1` (striped large): up to 4 blocks of 66 × 16 KiB
+    /// (`<= 4,325,376 B`), 16 KiB symbols, K <= 66 per block.
+    LargeSegmentV1 = 3,
+}
+
+impl RaptorSegmentTier {
+    /// Stable wire tag written in `FGRQSG02` frames.
+    #[must_use]
+    pub const fn wire_code(self) -> u8 {
+        self as u8
+    }
+
+    /// Parses the stable wire tag from an `FGRQSG02` frame.
+    #[must_use]
+    pub const fn from_wire_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::MicrosegmentV1),
+            2 => Some(Self::MediumSegmentV1),
+            3 => Some(Self::LargeSegmentV1),
+            _ => None,
+        }
+    }
+
+    /// Registry durable-class identifier (`DUR-016` or `DUR-002`).
+    #[must_use]
+    pub const fn durable_class(self) -> &'static str {
+        match self {
+            Self::MicrosegmentV1 => DURABLE_CLASS,
+            Self::MediumSegmentV1 | Self::LargeSegmentV1 => REPOSITORY_SEGMENT_CLASS,
+        }
+    }
+
+    /// Registry coding-profile identifier (`microsegment_v1` or `adaptive_segment_v1`).
+    #[must_use]
+    pub const fn profile_id(self) -> &'static str {
+        match self {
+            Self::MicrosegmentV1 => PROFILE_ID,
+            Self::MediumSegmentV1 | Self::LargeSegmentV1 => ADAPTIVE_SEGMENT_PROFILE_ID,
+        }
+    }
+
+    /// Bytes per source or repair symbol for this tier.
+    #[must_use]
+    pub const fn symbol_bytes(self) -> u16 {
+        match self {
+            Self::MicrosegmentV1 => MicrosegmentRaptorProfile::SYMBOL_BYTES,
+            Self::MediumSegmentV1 => 1_024,
+            Self::LargeSegmentV1 => 16_384,
+        }
+    }
+
+    /// Maximum bytes in one source block.
+    #[must_use]
+    pub const fn max_block_bytes(self) -> usize {
+        match self {
+            Self::MicrosegmentV1 => MicrosegmentRaptorProfile::MAX_SOURCE_BYTES,
+            Self::MediumSegmentV1 => 68 * 1_024,
+            Self::LargeSegmentV1 => 66 * 16_384,
+        }
+    }
+
+    /// Maximum source blocks permitted by this tier.
+    #[must_use]
+    pub const fn max_blocks(self) -> u8 {
+        match self {
+            Self::MicrosegmentV1 | Self::MediumSegmentV1 => 1,
+            Self::LargeSegmentV1 => 4,
+        }
+    }
+
+    /// Largest canonical segment admitted by this tier.
+    #[must_use]
+    pub const fn max_source_bytes(self) -> usize {
+        self.max_block_bytes() * (self.max_blocks() as usize)
+    }
+
+    /// Minimum repair symbols per source block (deterministic floor).
+    #[must_use]
+    pub const fn min_repair_symbols_per_block(self) -> u16 {
+        match self {
+            Self::MicrosegmentV1 => MicrosegmentRaptorProfile::REPAIR_SYMBOLS as u16,
+            Self::MediumSegmentV1 | Self::LargeSegmentV1 => 4,
+        }
+    }
+
+    /// Maximum repair symbols per source block.
+    #[must_use]
+    pub const fn max_repair_symbols_per_block(self) -> u16 {
+        match self {
+            Self::MicrosegmentV1 => MicrosegmentRaptorProfile::REPAIR_SYMBOLS as u16,
+            Self::MediumSegmentV1 | Self::LargeSegmentV1 => 16,
+        }
+    }
+
+    /// Maximum symbols buffered per single source block.
+    #[must_use]
+    pub const fn max_symbols_per_block(self) -> usize {
+        let max_k = self.max_block_bytes() / (self.symbol_bytes() as usize);
+        max_k + (self.max_repair_symbols_per_block() as usize)
+    }
+
+    /// Maximum total symbols admitted across all source blocks for one decode attempt.
+    #[must_use]
+    pub const fn max_decode_symbols(self) -> usize {
+        self.max_symbols_per_block() * (self.max_blocks() as usize)
+    }
+
+    /// Deterministic repair symbol count per block given the first block's `K`
+    /// and a bounded repair overhead ratio in per-mille (`50..=500`).
+    #[must_use]
+    pub const fn repair_symbols_for_block(
+        self,
+        first_block_k: u16,
+        overhead_per_mille: u16,
+    ) -> u16 {
+        match self {
+            Self::MicrosegmentV1 => MicrosegmentRaptorProfile::REPAIR_SYMBOLS as u16,
+            Self::MediumSegmentV1 | Self::LargeSegmentV1 => {
+                let clamped_overhead = if overhead_per_mille < MIN_REPAIR_OVERHEAD_PER_MILLE {
+                    MIN_REPAIR_OVERHEAD_PER_MILLE
+                } else if overhead_per_mille > MAX_REPAIR_OVERHEAD_PER_MILLE {
+                    MAX_REPAIR_OVERHEAD_PER_MILLE
+                } else {
+                    overhead_per_mille
+                };
+                let scaled = (first_block_k as u32)
+                    .saturating_mul(clamped_overhead as u32)
+                    .saturating_add(999)
+                    / 1_000;
+                let min_r = self.min_repair_symbols_per_block() as u32;
+                let max_r = self.max_repair_symbols_per_block() as u32;
+                if scaled < min_r {
+                    min_r as u16
+                } else if scaled > max_r {
+                    max_r as u16
+                } else {
+                    scaled as u16
+                }
+            }
+        }
+    }
+}
+
+/// Authenticated key-epoch metadata persisted alongside `FGRQSG02` bundles so
+/// repair verification enforces `fgit-crypto` `KeyLifecycle` rotation and
+/// revocation before any symbol reaches the decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedKeyMetadata {
+    /// Monotone non-zero `KeyEpoch` number.
+    pub key_epoch: u32,
+    /// `KeyId::commitment()` of the derived secret key for this epoch/scope.
+    pub key_commitment: [u8; 32],
+}
 
 /// Fixed, deterministic `RaptorQ` parameters for [`PROFILE_ID`].
 ///
-/// One profile covers a single source block up to 8 KiB. Larger microsegments
-/// are a typed refusal until a separately registered multi-block profile is
-/// admitted; callers must not silently split canonical bytes themselves.
+/// One profile covers a single source block up to 8 KiB. Larger segments use
+/// [`RaptorSegmentTier::MediumSegmentV1`] or [`RaptorSegmentTier::LargeSegmentV1`]
+/// under `DUR-002` (`adaptive_segment_v1`); callers must never silently split
+/// canonical bytes outside a registered tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MicrosegmentRaptorProfile;
 
@@ -75,18 +273,28 @@ pub struct MicrosegmentScope {
     segment_digest: Commitment,
     merkle_root: Commitment,
     record_count: u32,
+    tier: RaptorSegmentTier,
+    repair_symbols_per_block: u16,
 }
 
 impl MicrosegmentScope {
-    fn from_verified_reader(
+    fn from_verified_reader_for_tier(
         reader: &MicrosegmentReader<'_, CryptoDigest>,
         source_len: usize,
+        tier: RaptorSegmentTier,
+        repair_symbols_per_block: u16,
     ) -> Result<Self, RaptorRefusal> {
         let record_count =
             u32::try_from(reader.len()).map_err(|_| RaptorRefusal::RecordCountTooLarge)?;
+        if repair_symbols_per_block < tier.min_repair_symbols_per_block()
+            || repair_symbols_per_block > tier.max_repair_symbols_per_block()
+        {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
+        let max_bytes = u64::try_from(tier.max_source_bytes()).unwrap_or(u64::MAX);
         let source_len = u64::try_from(source_len).map_err(|_| RaptorRefusal::SourceTooLarge {
             offered: u64::MAX,
-            maximum: u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES).unwrap_or(u64::MAX),
+            maximum: max_bytes,
         })?;
         Ok(Self {
             namespace: reader.namespace().to_vec(),
@@ -94,7 +302,33 @@ impl MicrosegmentScope {
             segment_digest: reader.segment_digest(),
             merkle_root: reader.merkle_root(),
             record_count,
+            tier,
+            repair_symbols_per_block,
         })
+    }
+
+    /// Coding tier (`DUR-016` microsegment or `DUR-002` medium/large segment).
+    #[must_use]
+    pub const fn tier(&self) -> RaptorSegmentTier {
+        self.tier
+    }
+
+    /// Registry durable-class identifier for this segment scope.
+    #[must_use]
+    pub const fn durable_class(&self) -> &'static str {
+        self.tier.durable_class()
+    }
+
+    /// Registry coding-profile identifier for this segment scope.
+    #[must_use]
+    pub const fn profile_id(&self) -> &'static str {
+        self.tier.profile_id()
+    }
+
+    /// Declared repair symbols per source block.
+    #[must_use]
+    pub const fn repair_symbols_per_block(&self) -> u16 {
+        self.repair_symbols_per_block
     }
 
     /// Canonical object-fabric namespace.
@@ -153,26 +387,67 @@ impl MicrosegmentScope {
         ObjectId::new(high, low)
     }
 
-    fn source_symbols(&self) -> Result<u16, RaptorRefusal> {
+    fn validated_source_len(&self) -> Result<usize, RaptorRefusal> {
+        let max_bytes = self.tier.max_source_bytes();
+        let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         let source_len =
             usize::try_from(self.source_len).map_err(|_| RaptorRefusal::SourceTooLarge {
                 offered: self.source_len,
-                maximum: u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
-                    .unwrap_or(u64::MAX),
+                maximum: max_u64,
             })?;
-        if source_len == 0 || source_len > MicrosegmentRaptorProfile::MAX_SOURCE_BYTES {
+        if source_len == 0 || source_len > max_bytes {
             return Err(RaptorRefusal::SourceTooLarge {
                 offered: self.source_len,
-                maximum: u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
-                    .unwrap_or(u64::MAX),
+                maximum: max_u64,
             });
         }
-        u16::try_from(source_len.div_ceil(usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES)))
-            .map_err(|_| RaptorRefusal::SourceTooLarge {
+        Ok(source_len)
+    }
+
+    /// Deterministic source-block count (`1..=tier.max_blocks()`).
+    pub fn source_blocks(&self) -> Result<u8, RaptorRefusal> {
+        let source_len = self.validated_source_len()?;
+        let blocks = source_len.div_ceil(self.tier.max_block_bytes());
+        if blocks == 0 || blocks > usize::from(self.tier.max_blocks()) {
+            return Err(RaptorRefusal::SourceTooLarge {
                 offered: self.source_len,
-                maximum: u64::try_from(MicrosegmentRaptorProfile::MAX_SOURCE_BYTES)
-                    .unwrap_or(u64::MAX),
-            })
+                maximum: u64::try_from(self.tier.max_source_bytes()).unwrap_or(u64::MAX),
+            });
+        }
+        u8::try_from(blocks).map_err(|_| RaptorRefusal::SourceBlockMismatch)
+    }
+
+    /// Source symbol count `K` for source block `sbn`.
+    fn block_source_symbols(&self, sbn: u8) -> Result<u16, RaptorRefusal> {
+        let source_len = self.validated_source_len()?;
+        let block_count = self.source_blocks()?;
+        if sbn >= block_count {
+            return Err(RaptorRefusal::SourceBlockMismatch);
+        }
+        let max_block = self.tier.max_block_bytes();
+        let offset = usize::from(sbn).saturating_mul(max_block);
+        let remaining = source_len.saturating_sub(offset);
+        let block_len = remaining.min(max_block);
+        let symbol_size = usize::from(self.tier.symbol_bytes());
+        u16::try_from(block_len.div_ceil(symbol_size)).map_err(|_| RaptorRefusal::SourceTooLarge {
+            offered: self.source_len,
+            maximum: u64::try_from(self.tier.max_source_bytes()).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// Maximum `K` across source blocks (always block 0), matching Asupersync's `ObjectParams`.
+    fn source_symbols(&self) -> Result<u16, RaptorRefusal> {
+        self.block_source_symbols(0)
+    }
+
+    /// Sum of systematic source symbols across all source blocks.
+    fn total_source_symbols(&self) -> Result<u32, RaptorRefusal> {
+        let blocks = self.source_blocks()?;
+        let mut total = 0_u32;
+        for sbn in 0..blocks {
+            total = total.saturating_add(u32::from(self.block_source_symbols(sbn)?));
+        }
+        Ok(total)
     }
 }
 
@@ -225,13 +500,13 @@ impl ProtectedMicrosegment {
         (self.scope, self.symbols)
     }
 
-    /// Canonical, bounded binary encoding for durable symbol-store persistence.
-    ///
-    /// Persisted symbols remain untrusted repair material until decoded through
-    /// [`reconstruct_microsegment`] or [`repair_microsegment`], which verify
-    /// every authentication tag, microsegment digest, Merkle root, and current
-    /// authority head.
+    /// Canonical, bounded binary encoding (`FGRQMS01`) for legacy `microsegment_v1`
+    /// symbol-store persistence. Multi-tier or key-epoch-bound callers should use
+    /// [`Self::encode_wire_v2`].
     pub fn encode_wire(&self) -> Result<Vec<u8>, RaptorRefusal> {
+        if self.scope.tier != RaptorSegmentTier::MicrosegmentV1 {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
         let ns_len = u16::try_from(self.scope.namespace.len())
             .map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
         let sym_count =
@@ -269,9 +544,83 @@ impl ProtectedMicrosegment {
         Ok(out)
     }
 
-    /// Decodes a persisted symbol set after checking profile and symbol bounds.
+    /// Canonical, bounded multi-tier binary encoding (`FGRQSG02`) binding
+    /// coding tier, repair count per block, and `fgit-crypto` key epoch/commitment.
+    pub fn encode_wire_v2(&self, key: ProtectedKeyMetadata) -> Result<Vec<u8>, RaptorRefusal> {
+        if key.key_epoch == 0 {
+            return Err(RaptorRefusal::AuthenticationRejected);
+        }
+        let tier = self.scope.tier;
+        let ns_len = u16::try_from(self.scope.namespace.len())
+            .map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
+        if self.symbols.len() > tier.max_decode_symbols() {
+            return Err(RaptorRefusal::DecodeBudgetExceeded {
+                offered: self.symbols.len(),
+                maximum: tier.max_decode_symbols(),
+            });
+        }
+        let sym_count =
+            u16::try_from(self.symbols.len()).map_err(|_| RaptorRefusal::DecodeBudgetExceeded {
+                offered: self.symbols.len(),
+                maximum: tier.max_decode_symbols(),
+            })?;
+        let expected_size = usize::from(tier.symbol_bytes());
+        let mut out = Vec::with_capacity(
+            128 + self.scope.namespace.len() + self.symbols.len() * (40 + expected_size),
+        );
+        out.extend_from_slice(b"FGRQSG02");
+        out.push(tier.wire_code());
+        out.extend_from_slice(&self.scope.repair_symbols_per_block.to_be_bytes());
+        out.extend_from_slice(&key.key_epoch.to_be_bytes());
+        out.extend_from_slice(&key.key_commitment);
+        out.extend_from_slice(&ns_len.to_be_bytes());
+        out.extend_from_slice(&self.scope.namespace);
+        out.extend_from_slice(&self.scope.source_len.to_be_bytes());
+        out.extend_from_slice(&self.scope.segment_digest);
+        out.extend_from_slice(&self.scope.merkle_root);
+        out.extend_from_slice(&self.scope.record_count.to_be_bytes());
+        out.extend_from_slice(&sym_count.to_be_bytes());
+        for scoped in &self.symbols {
+            let id = scoped.symbol.id();
+            out.push(id.sbn());
+            out.extend_from_slice(&id.esi().to_be_bytes());
+            out.push(match scoped.symbol.kind() {
+                SymbolKind::Source => 1,
+                SymbolKind::Repair => 2,
+            });
+            out.extend_from_slice(scoped.tag.as_bytes());
+            let data = scoped.symbol.data();
+            if data.len() != expected_size {
+                return Err(RaptorRefusal::SymbolSizeMismatch {
+                    offered: data.len(),
+                    expected: expected_size,
+                });
+            }
+            let data_len =
+                u16::try_from(data.len()).map_err(|_| RaptorRefusal::SymbolSizeMismatch {
+                    offered: data.len(),
+                    expected: expected_size,
+                })?;
+            out.extend_from_slice(&data_len.to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        Ok(out)
+    }
+
+    /// Decodes a persisted `FGRQMS01` symbol set after checking profile and symbol bounds.
     pub fn decode_wire(bytes: &[u8]) -> Result<Self, RaptorRefusal> {
         if bytes.len() < 8 || &bytes[..8] != b"FGRQMS01" {
+            return Err(RaptorRefusal::CandidateStructureMismatch);
+        }
+        Self::decode_wire_v2(bytes).map(|(protected, _)| protected)
+    }
+
+    /// Decodes either a multi-tier key-epoch-bound `FGRQSG02` frame or a legacy
+    /// `FGRQMS01` frame after enforcing strict tier, block, and symbol bounds.
+    pub fn decode_wire_v2(
+        bytes: &[u8],
+    ) -> Result<(Self, Option<ProtectedKeyMetadata>), RaptorRefusal> {
+        if bytes.len() < 8 {
             return Err(RaptorRefusal::CandidateStructureMismatch);
         }
         let mut pos = 8_usize;
@@ -286,6 +635,50 @@ impl ProtectedMicrosegment {
             *cursor = end;
             Ok(slice)
         };
+
+        let (tier, repair_symbols_per_block, key_meta) = match &bytes[..8] {
+            b"FGRQMS01" => (
+                RaptorSegmentTier::MicrosegmentV1,
+                MicrosegmentRaptorProfile::REPAIR_SYMBOLS as u16,
+                None,
+            ),
+            b"FGRQSG02" => {
+                let tier_code = read_slice(&mut pos, 1)?[0];
+                let tier = RaptorSegmentTier::from_wire_code(tier_code)
+                    .ok_or(RaptorRefusal::CandidateStructureMismatch)?;
+                let repair_per_block = u16::from_be_bytes(
+                    read_slice(&mut pos, 2)?
+                        .try_into()
+                        .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+                );
+                if repair_per_block < tier.min_repair_symbols_per_block()
+                    || repair_per_block > tier.max_repair_symbols_per_block()
+                {
+                    return Err(RaptorRefusal::CandidateStructureMismatch);
+                }
+                let key_epoch = u32::from_be_bytes(
+                    read_slice(&mut pos, 4)?
+                        .try_into()
+                        .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
+                );
+                if key_epoch == 0 {
+                    return Err(RaptorRefusal::AuthenticationRejected);
+                }
+                let key_commitment: [u8; 32] = read_slice(&mut pos, 32)?
+                    .try_into()
+                    .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
+                (
+                    tier,
+                    repair_per_block,
+                    Some(ProtectedKeyMetadata {
+                        key_epoch,
+                        key_commitment,
+                    }),
+                )
+            }
+            _ => return Err(RaptorRefusal::CandidateStructureMismatch),
+        };
+
         let ns_len = usize::from(u16::from_be_bytes(
             read_slice(&mut pos, 2)?
                 .try_into()
@@ -320,19 +713,23 @@ impl ProtectedMicrosegment {
             segment_digest,
             merkle_root,
             record_count,
+            tier,
+            repair_symbols_per_block,
         };
-        let source_symbols = scope.source_symbols()?;
+        let _ = scope.source_symbols()?;
         let sym_count = usize::from(u16::from_be_bytes(
             read_slice(&mut pos, 2)?
                 .try_into()
                 .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
         ));
-        if sym_count > MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS {
+        let max_decode = tier.max_decode_symbols();
+        if sym_count > max_decode {
             return Err(RaptorRefusal::DecodeBudgetExceeded {
                 offered: sym_count,
-                maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+                maximum: max_decode,
             });
         }
+        let expected_size = usize::from(tier.symbol_bytes());
         let mut symbols = Vec::with_capacity(sym_count);
         for _ in 0..sym_count {
             let sbn = read_slice(&mut pos, 1)?[0];
@@ -354,7 +751,6 @@ impl ProtectedMicrosegment {
                     .try_into()
                     .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?,
             ));
-            let expected_size = usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES);
             if data_len != expected_size {
                 return Err(RaptorRefusal::SymbolSizeMismatch {
                     offered: data_len,
@@ -372,13 +768,13 @@ impl ProtectedMicrosegment {
                 symbol,
                 tag: AuthenticationTag::from_bytes(tag_bytes),
             };
-            validate_symbol(&scope, &scoped, source_symbols)?;
+            validate_symbol(&scope, &scoped)?;
             symbols.push(scoped);
         }
         if pos != bytes.len() {
             return Err(RaptorRefusal::CandidateStructureMismatch);
         }
-        Ok(Self { scope, symbols })
+        Ok((Self { scope, symbols }, key_meta))
     }
 }
 
@@ -557,7 +953,7 @@ impl fmt::Display for RaptorRefusal {
 
 impl Error for RaptorRefusal {}
 
-/// Encodes a canonical microsegment with the registered `RaptorQ` profile.
+/// Encodes a canonical microsegment with the registered `DUR-016` (`microsegment_v1`) profile.
 ///
 /// The strict security context signs every emitted symbol.  The profile scope
 /// is then checked independently before a receiver allocates decoder state.
@@ -566,17 +962,58 @@ pub fn protect_microsegment(
     limits: &SegmentLimits,
     security: &SecurityContext,
 ) -> Result<ProtectedMicrosegment, RaptorRefusal> {
+    protect_segment(
+        bytes,
+        limits,
+        RaptorSegmentTier::MicrosegmentV1,
+        DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+        security,
+    )
+}
+
+/// Encodes a canonical object-fabric segment with an explicit registered
+/// [`RaptorSegmentTier`] (`DUR-016` microsegment or `DUR-002` medium/large
+/// striped segment) and bounded repair overhead ratio (`50..=500` per-mille).
+pub fn protect_segment(
+    bytes: &[u8],
+    limits: &SegmentLimits,
+    tier: RaptorSegmentTier,
+    repair_overhead_per_mille: u16,
+    security: &SecurityContext,
+) -> Result<ProtectedMicrosegment, RaptorRefusal> {
     let reader = MicrosegmentReader::open(bytes, &CryptoDigest, limits)
         .map_err(|_| RaptorRefusal::SourceSegmentInvalid)?;
-    let scope = MicrosegmentScope::from_verified_reader(&reader, bytes.len())?;
-    let source_symbols = scope.source_symbols()?;
-    let mut encoder = EncodingPipeline::new(encoding_config(), symbol_pool());
-    let mut symbols =
-        Vec::with_capacity(usize::from(source_symbols) + MicrosegmentRaptorProfile::REPAIR_SYMBOLS);
+    let max_bytes = tier.max_source_bytes();
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(RaptorRefusal::SourceTooLarge {
+            offered: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            maximum: u64::try_from(max_bytes).unwrap_or(u64::MAX),
+        });
+    }
+    let first_block_len = bytes.len().min(tier.max_block_bytes());
+    let first_block_k = u16::try_from(first_block_len.div_ceil(usize::from(tier.symbol_bytes())))
+        .map_err(|_| RaptorRefusal::SourceTooLarge {
+        offered: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        maximum: u64::try_from(max_bytes).unwrap_or(u64::MAX),
+    })?;
+    let repair_per_block = tier.repair_symbols_for_block(first_block_k, repair_overhead_per_mille);
+    let scope = MicrosegmentScope::from_verified_reader_for_tier(
+        &reader,
+        bytes.len(),
+        tier,
+        repair_per_block,
+    )?;
+    let num_blocks = scope.source_blocks()?;
+    let total_source = scope.total_source_symbols()?;
+    let mut encoder = EncodingPipeline::new(encoding_config_for(tier), symbol_pool_for(tier));
+    let expected_cap = usize::try_from(total_source)
+        .unwrap_or(0)
+        .saturating_add(usize::from(num_blocks).saturating_mul(usize::from(repair_per_block)));
+    let mut symbols = Vec::with_capacity(expected_cap);
     for encoded in encoder.encode_with_repair(
         scope.engine_object_id(),
         bytes,
-        MicrosegmentRaptorProfile::REPAIR_SYMBOLS,
+        usize::from(repair_per_block),
     ) {
         let symbol = encoded
             .map_err(|_| RaptorRefusal::DecodeFailed)?
@@ -587,43 +1024,55 @@ pub fn protect_microsegment(
             symbol,
         });
     }
-    if symbols.len() > MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS {
+    let max_decode = tier.max_decode_symbols();
+    if symbols.len() > max_decode {
         return Err(RaptorRefusal::DecodeBudgetExceeded {
             offered: symbols.len(),
-            maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+            maximum: max_decode,
         });
     }
     Ok(ProtectedMicrosegment { scope, symbols })
 }
 
-/// Reconstructs into quarantine and re-verifies every original microsegment commitment.
+/// Reconstructs into quarantine and re-verifies every original segment commitment
+/// across all registered single-block and multi-block `RaptorSegmentTier`s.
 pub fn reconstruct_microsegment(
     expected: &MicrosegmentScope,
     symbols: &[ScopedSymbol],
     limits: &SegmentLimits,
     security: &SecurityContext,
 ) -> Result<VerifiedMicrosegment, RaptorRefusal> {
-    let source_symbols = expected.source_symbols()?;
-    if symbols.len() > MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS {
+    let tier = expected.tier();
+    let num_blocks = expected.source_blocks()?;
+    let max_k = expected.source_symbols()?;
+    let max_decode = tier.max_decode_symbols();
+    if symbols.len() > max_decode {
         return Err(RaptorRefusal::DecodeBudgetExceeded {
             offered: symbols.len(),
-            maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+            maximum: max_decode,
         });
     }
-    let mut decoder = DecodingPipeline::with_auth(decoding_config(), security.clone());
+    let mut decoder = DecodingPipeline::with_auth(decoding_config_for(tier), security.clone());
     decoder
         .set_object_params(ObjectParams::new(
             expected.engine_object_id(),
             expected.source_len(),
-            MicrosegmentRaptorProfile::SYMBOL_BYTES,
-            1,
-            source_symbols,
+            tier.symbol_bytes(),
+            u16::from(num_blocks),
+            max_k,
         ))
         .map_err(|_| RaptorRefusal::DecodeFailed)?;
-    let mut symbols_available = 0_usize;
-    let mut repair_budget_consumed = 0_usize;
+    let mut completed = [false; 4];
+    let mut completed_blocks = 0_u8;
+    let mut per_block_available = [0_usize; 4];
+    let mut per_block_repair = [0_usize; 4];
     for scoped in symbols {
-        validate_symbol(expected, scoped, source_symbols)?;
+        validate_symbol(expected, scoped)?;
+        let sbn = scoped.symbol.id().sbn();
+        let sbn_idx = usize::from(sbn);
+        if completed[sbn_idx] {
+            continue;
+        }
         let result = decoder
             .feed(AuthenticatedSymbol::from_parts(
                 scoped.symbol.clone(),
@@ -636,34 +1085,44 @@ pub fn reconstruct_microsegment(
             }
             SymbolAcceptResult::Rejected(_) => return Err(RaptorRefusal::DecodeFailed),
             SymbolAcceptResult::Accepted { .. } | SymbolAcceptResult::DecodingStarted { .. } => {
-                symbols_available = symbols_available.saturating_add(1);
+                per_block_available[sbn_idx] = per_block_available[sbn_idx].saturating_add(1);
                 if !scoped.symbol().kind().is_source() {
-                    repair_budget_consumed = repair_budget_consumed.saturating_add(1);
+                    per_block_repair[sbn_idx] = per_block_repair[sbn_idx].saturating_add(1);
                 }
             }
             SymbolAcceptResult::Duplicate => {}
-            // `microsegment_v1` declares exactly one source block.  Once the
-            // decoder completes it, later repair symbols are redundant and
-            // feeding them would correctly yield `BlockAlreadyDecoded`; that
-            // terminal decoder state is not a refusal of the verified
-            // candidate.
-            SymbolAcceptResult::BlockComplete { .. } => break,
+            SymbolAcceptResult::BlockComplete { .. } => {
+                if !completed[sbn_idx] {
+                    completed[sbn_idx] = true;
+                    completed_blocks = completed_blocks.saturating_add(1);
+                }
+                if completed_blocks == num_blocks {
+                    break;
+                }
+            }
         }
     }
     let bytes = match decoder.into_data() {
         Ok(bytes) => bytes,
-        Err(_)
-            if repair_budget_consumed == MicrosegmentRaptorProfile::REPAIR_SYMBOLS
-                && symbols_available < usize::from(source_symbols) =>
-        {
-            return Err(RaptorRefusal::UnrecoverableRegion {
-                scope: expected.clone(),
-                symbols_available,
-                symbols_required: source_symbols,
-                repair_budget_consumed,
-            });
+        Err(_) => {
+            let declared_repair = usize::from(expected.repair_symbols_per_block());
+            for sbn in 0..num_blocks {
+                let idx = usize::from(sbn);
+                let required = expected.block_source_symbols(sbn)?;
+                if !completed[idx]
+                    && per_block_repair[idx] == declared_repair
+                    && per_block_available[idx] < usize::from(required)
+                {
+                    return Err(RaptorRefusal::UnrecoverableRegion {
+                        scope: expected.clone(),
+                        symbols_available: per_block_available[idx],
+                        symbols_required: required,
+                        repair_budget_consumed: per_block_repair[idx],
+                    });
+                }
+            }
+            return Err(RaptorRefusal::DecodeFailed);
         }
-        Err(_) => return Err(RaptorRefusal::DecodeFailed),
     };
     // DEFENSIVE, NOT INPUT-REACHABLE -- same argument as the checkpoint chain.
     // `ObjectParams` above carries `expected.source_len()`, which is exactly
@@ -674,7 +1133,12 @@ pub fn reconstruct_microsegment(
     }
     let reader = MicrosegmentReader::open(&bytes, &CryptoDigest, limits)
         .map_err(|_| RaptorRefusal::CandidateStructureMismatch)?;
-    let candidate_scope = MicrosegmentScope::from_verified_reader(&reader, bytes.len())?;
+    let candidate_scope = MicrosegmentScope::from_verified_reader_for_tier(
+        &reader,
+        bytes.len(),
+        tier,
+        expected.repair_symbols_per_block(),
+    )?;
     if candidate_scope != *expected {
         return Err(RaptorRefusal::CandidateCommitmentMismatch);
     }
@@ -761,7 +1225,7 @@ pub fn repair_microsegment(
         let _receipt = budget.release();
         return Err(RaptorRefusal::ManifestScopeMismatch);
     }
-    let source_symbols = match plan.expected.source_symbols() {
+    let source_symbols = match plan.expected.total_source_symbols() {
         Ok(count) => count,
         Err(refusal) => {
             let _receipt = budget.release();
@@ -774,7 +1238,7 @@ pub fn repair_microsegment(
             let _receipt = budget.release();
             return Err(RaptorRefusal::DecodeBudgetExceeded {
                 offered: symbols.len(),
-                maximum: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+                maximum: plan.expected.tier().max_decode_symbols(),
             });
         }
     };
@@ -797,7 +1261,7 @@ pub fn repair_microsegment(
             RepairRequest {
                 target: manifest_id,
                 decode_budget_symbols,
-                source_symbols: u32::from(source_symbols),
+                source_symbols,
             },
             budget,
         )
@@ -905,7 +1369,6 @@ fn settle_abort(
 fn validate_symbol(
     expected: &MicrosegmentScope,
     scoped: &ScopedSymbol,
-    source_symbols: u16,
 ) -> Result<(), RaptorRefusal> {
     if scoped.scope != *expected {
         return Err(RaptorRefusal::ScopeMismatch);
@@ -914,14 +1377,12 @@ fn validate_symbol(
     if id.object_id() != expected.engine_object_id() {
         return Err(RaptorRefusal::EngineObjectIdMismatch);
     }
-    if id.sbn() != 0 {
-        return Err(RaptorRefusal::SourceBlockMismatch);
-    }
-    let source = id.is_source(u32::from(source_symbols));
+    let block_source_symbols = expected.block_source_symbols(id.sbn())?;
+    let source = id.is_source(u32::from(block_source_symbols));
     if source != scoped.symbol.kind().is_source() {
         return Err(RaptorRefusal::EncodingSymbolKindMismatch);
     }
-    let expected_size = usize::from(MicrosegmentRaptorProfile::SYMBOL_BYTES);
+    let expected_size = usize::from(expected.tier().symbol_bytes());
     if scoped.symbol.len() != expected_size {
         return Err(RaptorRefusal::SymbolSizeMismatch {
             offered: scoped.symbol.len(),
@@ -932,36 +1393,43 @@ fn validate_symbol(
 }
 
 pub(crate) const fn encoding_config() -> EncodingConfig {
+    encoding_config_for(RaptorSegmentTier::MicrosegmentV1)
+}
+
+pub(crate) const fn encoding_config_for(tier: RaptorSegmentTier) -> EncodingConfig {
     EncodingConfig {
         repair_overhead: 1.0,
-        max_block_size: MicrosegmentRaptorProfile::MAX_SOURCE_BYTES,
-        symbol_size: MicrosegmentRaptorProfile::SYMBOL_BYTES,
+        max_block_size: tier.max_block_bytes(),
+        symbol_size: tier.symbol_bytes(),
         encoding_parallelism: 1,
         decoding_parallelism: 1,
     }
 }
 
 pub(crate) const fn decoding_config() -> DecodingConfig {
+    decoding_config_for(RaptorSegmentTier::MicrosegmentV1)
+}
+
+pub(crate) const fn decoding_config_for(tier: RaptorSegmentTier) -> DecodingConfig {
     DecodingConfig {
-        symbol_size: MicrosegmentRaptorProfile::SYMBOL_BYTES,
-        max_block_size: MicrosegmentRaptorProfile::MAX_SOURCE_BYTES,
+        symbol_size: tier.symbol_bytes(),
+        max_block_size: tier.max_block_bytes(),
         repair_overhead: 1.0,
         min_overhead: 0,
-        max_buffered_symbols: MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
+        max_buffered_symbols: tier.max_symbols_per_block(),
         block_timeout: Duration::from_secs(30),
         verify_auth: true,
     }
 }
 
 pub(crate) fn symbol_pool() -> SymbolPool {
+    symbol_pool_for(RaptorSegmentTier::MicrosegmentV1)
+}
+
+pub(crate) fn symbol_pool_for(tier: RaptorSegmentTier) -> SymbolPool {
+    let max_symbols = tier.max_decode_symbols();
     SymbolPool::new_with_pool_id(
-        PoolConfig::new(
-            MicrosegmentRaptorProfile::SYMBOL_BYTES,
-            MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
-            MicrosegmentRaptorProfile::MAX_DECODE_SYMBOLS,
-            false,
-            0,
-        ),
+        PoolConfig::new(tier.symbol_bytes(), max_symbols, max_symbols, false, 0),
         0,
     )
 }
@@ -994,7 +1462,10 @@ mod tests {
     }
 
     fn segment_with(payload: &[u8], oid_fill: u8) -> Vec<u8> {
-        let limits = SegmentLimits::default();
+        segment_with_limits(payload, oid_fill, SegmentLimits::default())
+    }
+
+    fn segment_with_limits(payload: &[u8], oid_fill: u8, limits: SegmentLimits) -> Vec<u8> {
         let digest = CryptoDigest;
         let envelope = ObjectEnvelope::new(
             b"tenant-a".to_vec(),
@@ -1856,6 +2327,123 @@ mod tests {
                 &SegmentLimits::default(),
                 &security,
             ),
+            Err(RaptorRefusal::AuthenticationRejected)
+        );
+    }
+
+    #[test]
+    fn medium_tier_64kib_segment_protects_reconstructs_with_erasures_and_low_amplification() {
+        let payload = vec![0xA5_u8; 64 * 1024];
+        let bytes = segment_with(&payload, 0x31);
+        let security = security();
+        let limits = SegmentLimits::default();
+        let protected = protect_segment(
+            &bytes,
+            &limits,
+            RaptorSegmentTier::MediumSegmentV1,
+            DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+            &security,
+        )
+        .expect("64 KiB segment admitted under MediumSegmentV1");
+        assert_eq!(protected.scope().tier(), RaptorSegmentTier::MediumSegmentV1);
+        assert_eq!(protected.scope().durable_class(), REPOSITORY_SEGMENT_CLASS);
+        assert_eq!(protected.scope().profile_id(), ADAPTIVE_SEGMENT_PROFILE_ID);
+        assert_eq!(protected.scope().source_blocks().unwrap(), 1);
+        let total_sym_bytes: usize = protected.symbols().iter().map(|s| s.symbol().len()).sum();
+        let amp_per_mille = (total_sym_bytes as u64) * 1_000 / (payload.len() as u64);
+        assert!(
+            amp_per_mille < 1_300,
+            "64 KiB medium segment amplification must stay well below 1.3x, saw {amp_per_mille}/1000"
+        );
+
+        let meta = ProtectedKeyMetadata {
+            key_epoch: 2,
+            key_commitment: [0x42; 32],
+        };
+        let wire = protected
+            .encode_wire_v2(meta)
+            .expect("FGRQSG02 wire encodes");
+        let (decoded, decoded_meta) =
+            ProtectedMicrosegment::decode_wire_v2(&wire).expect("FGRQSG02 decodes");
+        assert_eq!(decoded_meta, Some(meta));
+        assert_eq!(decoded.scope(), protected.scope());
+
+        // Drop 4 source symbols and prove repair symbols reconstruct exact bytes.
+        let lossy: Vec<ScopedSymbol> = decoded
+            .symbols()
+            .iter()
+            .filter(|s| !(s.symbol().kind().is_source() && s.symbol().id().esi() < 4))
+            .cloned()
+            .collect();
+        let verified = reconstruct_microsegment(decoded.scope(), &lossy, &limits, &security)
+            .expect("medium tier reconstructs after 4 source erasures");
+        assert_eq!(verified.bytes(), bytes);
+    }
+
+    #[test]
+    fn large_tier_multiblock_segment_reconstructs_across_block_erasures_and_refuses_forgery() {
+        // 1.5 MiB payload spans 2 source blocks under LargeSegmentV1 (block size 66 * 16 KiB).
+        let payload: Vec<u8> = (0..(1_536 * 1024_usize))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let limits = SegmentLimits {
+            max_segment_bytes: RaptorSegmentTier::LargeSegmentV1.max_source_bytes(),
+            max_record_bytes: RaptorSegmentTier::LargeSegmentV1.max_source_bytes(),
+            ..SegmentLimits::default()
+        };
+        let bytes = segment_with_limits(&payload, 0x55, limits.clone());
+        let security = security();
+        let attacker_security = SecurityContext::for_testing(99);
+        let protected = protect_segment(
+            &bytes,
+            &limits,
+            RaptorSegmentTier::LargeSegmentV1,
+            DEFAULT_REPAIR_OVERHEAD_PER_MILLE,
+            &security,
+        )
+        .expect("1.5 MiB segment admitted under LargeSegmentV1");
+        assert_eq!(protected.scope().tier(), RaptorSegmentTier::LargeSegmentV1);
+        assert_eq!(protected.scope().source_blocks().unwrap(), 2);
+
+        let total_sym_bytes: usize = protected.symbols().iter().map(|s| s.symbol().len()).sum();
+        let amp_per_mille = (total_sym_bytes as u64) * 1_000 / (payload.len() as u64);
+        assert!(
+            amp_per_mille < 1_300,
+            "1.5 MiB large multi-block amplification must stay <1.3x, saw {amp_per_mille}/1000"
+        );
+
+        let meta = ProtectedKeyMetadata {
+            key_epoch: 3,
+            key_commitment: [0x99; 32],
+        };
+        let wire = protected.encode_wire_v2(meta).expect("FGRQSG02 encodes");
+        let (decoded, decoded_meta) =
+            ProtectedMicrosegment::decode_wire_v2(&wire).expect("FGRQSG02 decodes");
+        assert_eq!(decoded_meta, Some(meta));
+
+        // Drop 3 source symbols from EACH source block (sbn 0 and sbn 1).
+        let lossy: Vec<ScopedSymbol> = decoded
+            .symbols()
+            .iter()
+            .filter(|s| !(s.symbol().kind().is_source() && s.symbol().id().esi() < 3))
+            .cloned()
+            .collect();
+        let verified = reconstruct_microsegment(decoded.scope(), &lossy, &limits, &security)
+            .expect("multi-block large segment reconstructs across per-block erasures");
+        assert_eq!(verified.bytes(), bytes);
+
+        // Forgery twin: symbols signed with wrong key fail authentication BEFORE decode.
+        assert_eq!(
+            reconstruct_microsegment(decoded.scope(), &lossy, &limits, &attacker_security),
+            Err(RaptorRefusal::AuthenticationRejected)
+        );
+
+        // Zero key epoch in FGRQSG02 wire header must fail closed.
+        assert_eq!(
+            protected.encode_wire_v2(ProtectedKeyMetadata {
+                key_epoch: 0,
+                key_commitment: [0x11; 32],
+            }),
             Err(RaptorRefusal::AuthenticationRejected)
         );
     }

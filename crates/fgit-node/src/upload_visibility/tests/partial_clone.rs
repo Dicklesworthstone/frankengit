@@ -866,9 +866,9 @@ impl PermittedClosureTraversalSource for NoReads {
     fn selection_checkpoint(&self) -> Result<(), PackWriteError> {
         Ok(())
     }
-    fn references(&self, _id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, _id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.references.set(self.references.get() + 1);
-        Err(PackWriteError::from(PackError::DeadlineExceeded))
+        Err::<Vec<GitOid>, _>(PackWriteError::from(PackError::DeadlineExceeded))
     }
 }
 

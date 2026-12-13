@@ -16,7 +16,29 @@
 
 extern crate self as fgit_node;
 
+pub mod account_export;
+pub use account_export::{
+    ACCOUNT_EXPORT_MANIFEST_SCHEMA, AccountExportBounds, AccountExportCredential,
+    AccountExportManifest, AccountExportOptions, AccountExportReceipt, AccountExportRefusal,
+    AccountExportVerificationReceipt, AccountExportVerifyRefusal, DISCUSSION_ARCHIVE_SCHEMA,
+    ExportBoundKind, ExportPartKind, ExportPartManifest, ExportRepositoryManifest,
+    ExportedFileEntry, ISSUE_ARCHIVE_SCHEMA_V2, PULL_ARCHIVE_SCHEMA, PartExportEvent,
+    VerifiedRepositoryReimport, export_account_from_storage, export_account_with_nodes_in,
+    verify_account_export_by_reimport, verify_manifest_files_offline,
+};
 pub mod account_records;
+pub mod capacity_quota;
+pub use capacity_quota::{
+    AccountCapacityCaps, AccountUsageView, CapWarningEvent, CapWarningState, CapWarningThreshold,
+    CapacityCapKind, CapacityCapRefusal, CapacityQuotaConfig, CapacityQuotaError,
+    CapacityQuotaStore, CapacityReconcileReport, CapacityReservationGuard, DailyUsageRecord,
+    RepositoryUsageView, StoredBytesBreakdown,
+};
+pub mod principal_deprovision;
+pub use principal_deprovision::{
+    DeprovisionPrincipalRequest, DeprovisionTargetRepository, ExternalSubjectLinkRefusal,
+    PrincipalDeprovisionReceipt, PrincipalDeprovisionRefusal, PrincipalReactivationReceipt,
+};
 mod admission_authentication;
 pub mod agent_credentials;
 pub mod agent_journal;
@@ -95,7 +117,16 @@ mod bounded_receive_intake;
 mod capsule_history;
 mod closure_selection;
 mod evidence_staging;
+mod joint_budget;
 mod object_publication;
+pub use fgit_resource::{
+    ClassBudgetPolicy, ClassDiagnostics, Grade, JointBudgetProfile, JointBudgetRefusal,
+    JointBudgetSnapshot, ServiceClass,
+};
+pub use joint_budget::{JointBudgetLedgerRecovery, ScopedJointPermit};
+pub use node_lanes::{
+    CatalogResidencyPolicy, CatalogResidencySnapshot, NodeLaneRefusal, RouteResidencyStats,
+};
 pub use object_publication::AuthorityShutdownBlocked;
 pub mod outcome_checkpoint;
 mod outcome_collection;
@@ -203,7 +234,7 @@ use fgit_pack::{
 };
 use fgit_reference::intent::TransactionRequest;
 use fgit_resource::{
-    CacheBinding, CacheGrant, CacheGrantRefusal, CachePermit, CacheScope, Grade, LeakDisposition,
+    CacheBinding, CacheGrant, CacheGrantRefusal, CachePermit, CacheScope, LeakDisposition,
     ObligationLedger, OpaqueHandle, RegionCloseOutcome, RegionId, ResourceError, ResourceVector,
 };
 use fgit_runtime::{
@@ -1370,6 +1401,14 @@ pub enum NodePackMaterializationRefusal {
         /// Stable operation name for machine- and human-readable evidence.
         operation: &'static str,
     },
+    /// A buffered object exceeded the read or parser bound. Only a selected
+    /// blob has a streaming path outside this bound.
+    BufferedObjectLimit {
+        /// Exact bytes reported by the bounded read or selection.
+        actual: usize,
+        /// Maximum bytes permitted for that operation.
+        limit: usize,
+    },
     /// The bounded deterministic pack planner or writer refused the closure.
     Pack(Box<PackWriteError>),
 }
@@ -1415,6 +1454,42 @@ impl Display for RefusalFor<'_> {
 }
 
 impl NodePackMaterializationRefusal {
+    /// Selection knows the kind before any body allocation. Preserve which
+    /// bound failed even when both limits have the same numeric value.
+    fn check_selected_size(
+        kind: ObjectType,
+        actual: usize,
+        blob_limit: usize,
+        buffered_limit: usize,
+    ) -> Result<(), Self> {
+        if kind == ObjectType::Blob {
+            if actual > blob_limit {
+                return Err(PackWriteError::from(PackError::ObjectSizeLimit {
+                    actual,
+                    limit: blob_limit,
+                })
+                .into());
+            }
+        } else if actual > buffered_limit {
+            return Err(Self::BufferedObjectLimit {
+                actual,
+                limit: buffered_limit,
+            });
+        }
+        Ok(())
+    }
+
+    // Disclosure may hit the bounded body reader before selection, including
+    // on an untyped ref root. Never infer an object kind from a byte count.
+    fn buffered_read_refusal(error: PackWriteError) -> Self {
+        match error {
+            PackWriteError::Pack(PackError::ObjectSizeLimit { actual, limit }) => {
+                Self::BufferedObjectLimit { actual, limit }
+            }
+            other => other.into(),
+        }
+    }
+
     /// The refusal text for `command`. It differs from [`Display`] only for a
     /// pack over its envelope, an object over the per-object limit, or a delta
     /// window over its bound: those name the command's own limit and flag, so
@@ -1453,6 +1528,13 @@ impl NodePackMaterializationRefusal {
                 formatter,
                 "{operation} exhausted {} runtime budget ({dimension})",
                 class.code()
+            ),
+            Self::BufferedObjectLimit { actual, limit } => write!(
+                formatter,
+                "an object of {} is over {} buffered object limit ({}); only blobs support streaming",
+                envelope_size(*actual),
+                command.owner(),
+                envelope_size(*limit)
             ),
             // The selected-pack envelope bounds both the planned object bytes and
             // the emitted pack, and an operator sets it. Since the disclosure
@@ -1507,7 +1589,8 @@ impl NodePackMaterializationRefusal {
                 error.as_ref(),
                 PackWriteError::Pack(PackError::DeadlineExceeded)
             ),
-            Self::UnsupportedFetch(_)
+            Self::BufferedObjectLimit { .. }
+            | Self::UnsupportedFetch(_)
             | Self::DisclosureGraph(_)
             | Self::Admission(_)
             | Self::RequestedWantOutsideClosure(_)
@@ -1546,7 +1629,8 @@ impl Error for NodePackMaterializationRefusal {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Admission(error) => Some(error.as_ref()),
-            Self::UnsupportedFetch(_)
+            Self::BufferedObjectLimit { .. }
+            | Self::UnsupportedFetch(_)
             | Self::DisclosureGraph(_)
             | Self::RequestedWantOutsideClosure(_)
             | Self::RequestedWantObjectFormatMismatch { .. }
@@ -2915,13 +2999,13 @@ impl AdmissionSnapshotProjection for DurableAdmissionMaterializer {
 ///
 /// This is request-scoped derived data, not a second authority store. It is
 /// replaced on every async snapshot. Single-commit materialization consumes
-/// it; batch siblings retain only the matching basis and layout while the
-/// admission driver advances their ref overlay. A CAS replan must refresh it.
+/// it. Batch siblings share this basis's immutable closure while the admission
+/// driver advances their ref overlay. A CAS replan must refresh the snapshot.
 #[derive(Clone, Debug)]
 struct AsyncMaterializedBasis {
     basis: PublicationBasis,
     ref_state: CanonicalRefState,
-    selected_closure: PermittedObjectClosure,
+    selected_closure: Arc<PermittedObjectClosure>,
     root_layout: RootLayoutVersion,
     /// What a receive validator built from this basis would commit to.
     validation_authority: fgit_admission::ReceiveValidationAuthority,
@@ -2942,9 +3026,13 @@ struct AsyncMaterializedBasis {
 #[derive(Debug)]
 pub struct DurableAsyncAdmissionProjection<'materializer> {
     materializer: &'materializer DurableAdmissionMaterializer,
+    /// Owning node used to wait cooperatively for shared publication custody
+    /// under the caller's request deadline when physical GC momentarily holds
+    /// the exclusive deletion lease (frankengit-i4ot).
+    custody_owner: Option<&'materializer OneNode>,
     /// Shared native publication custody survives preparation, every CAS/replan
     /// and outcome resolution. GC cannot unlink additions in this interval.
-    object_publication: Option<object_publication::PublicationCustody<'materializer>>,
+    object_publication: Mutex<Option<object_publication::PublicationCustody<'materializer>>>,
     outcome_checkpoint_fabric: Option<&'materializer LocalFilesystemFabric>,
     context: AdmissionContext,
     authentication: Option<AdmissionAuthentication>,
@@ -2976,7 +3064,8 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
     ) -> Self {
         Self {
             materializer,
-            object_publication: None,
+            custody_owner: None,
+            object_publication: Mutex::new(None),
             outcome_checkpoint_fabric: None,
             context,
             authentication: None,
@@ -3060,6 +3149,34 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         self.publication = publication;
         self
     }
+    async fn ensure_object_publication_custody(
+        &self,
+        cx: &FsqliteCx,
+    ) -> Result<(), AsyncProjectionFailure> {
+        {
+            let guard = self.object_publication.lock().map_err(|_| {
+                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+            })?;
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let Some(node) = self.custody_owner else {
+            return Ok(());
+        };
+        let custody = node
+            .wait_object_publication_custody_in(cx, || self.source_publication_checkpoint(cx))
+            .await
+            .map_err(AsyncProjectionFailure::Unavailable)?;
+        let mut guard = self.object_publication.lock().map_err(|_| {
+            AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+        })?;
+        if guard.is_none() {
+            *guard = Some(custody);
+        }
+        Ok(())
+    }
+
     /// Stages a ref-only decision against an authenticated head and its
     /// driver-owned ref overlay. Both single-command and microbatch entrypoints
     /// use this path, preserving protection, evidence and durable staging.
@@ -3076,6 +3193,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         closure: &ValidatedClosure,
         pending: Option<&mut evidence_staging::PendingRefEvidence>,
     ) -> Result<CommitMaterialization, AsyncProjectionFailure> {
+        self.ensure_object_publication_custody(cx).await?;
         self.source_publication_checkpoint(cx)
             .map_err(AsyncProjectionFailure::Unavailable)?;
         let bodies = if let Some(proof) = self.source_publication {
@@ -3182,12 +3300,17 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 .publish(publication.fabric, &mut || !is_cancelled())
                 .map_err(|error| AsyncProjectionFailure::Unavailable(publication_refusal(error)))?;
         }
-        if let Some(custody) = &self.object_publication {
-            custody
-                .verify_additions(&closure.objects, inherited_closure, &mut || !is_cancelled())
-                .map_err(|error| {
-                    AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                })?;
+        {
+            let custody_guard = self.object_publication.lock().map_err(|_| {
+                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+            })?;
+            if let Some(custody) = custody_guard.as_ref() {
+                custody
+                    .verify_additions(&closure.objects, inherited_closure, &mut || !is_cancelled())
+                    .map_err(|error| {
+                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                    })?;
+            }
         }
         // Stage the opaque preparation's exact evidence, ref state and closure
         // together where the existing immutable batch envelope permits. No
@@ -3212,6 +3335,29 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         }
         Ok(materialization)
     }
+
+    /// Pin this snapshot's closure without copying its object set under the
+    /// projection lock. A concurrent refresh cannot change a command's inputs.
+    fn ref_batch_inputs(
+        &self,
+        basis: &PublicationBasis,
+    ) -> Result<(RootLayoutVersion, Arc<PermittedObjectClosure>), AsyncProjectionFailure> {
+        let prepared = self.prepared.lock().map_err(|_| {
+            AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+        })?;
+        let prepared = prepared
+            .as_ref()
+            .ok_or(AsyncProjectionFailure::Unavailable(
+                RefusalCode::EvidenceMissing,
+            ))?;
+        if prepared.basis != *basis {
+            return Err(AsyncProjectionFailure::Unavailable(
+                RefusalCode::AuthorityReceiptStale,
+            ));
+        }
+        Ok((prepared.root_layout, Arc::clone(&prepared.selected_closure)))
+    }
+
     async fn prepare_ref_batch_commit<'a>(
         &'a self,
         authority: &'a FsqliteAuthorityStore,
@@ -3225,28 +3371,13 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         // Retain only the layout and basis-selected closure from the authenticated
         // snapshot. The opaque admission state owns accepted prior ref effects;
         // no staged intermediate root is passed off as an authenticated authority head.
-        let (root_layout, selected_closure) = {
-            let prepared = self.prepared.lock().map_err(|_| {
-                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
-            })?;
-            let prepared = prepared
-                .as_ref()
-                .ok_or(AsyncProjectionFailure::Unavailable(
-                    RefusalCode::EvidenceMissing,
-                ))?;
-            if prepared.basis != *state.basis() {
-                return Err(AsyncProjectionFailure::Unavailable(
-                    RefusalCode::AuthorityReceiptStale,
-                ));
-            }
-            (prepared.root_layout, prepared.selected_closure.clone())
-        };
+        let (root_layout, selected_closure) = self.ref_batch_inputs(state.basis())?;
         self.stage_ref_commit(
             authority,
             cx,
             state.basis(),
             state.refs().clone(),
-            Some(&selected_closure),
+            Some(selected_closure.as_ref()),
             root_layout,
             request,
             fold,
@@ -3307,12 +3438,12 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
             .root_layout
             .commits_authority_object_closure_merkle()
         {
-            let mut united = prepared.selected_closure.objects().clone();
-            united.extend(closure.objects.iter().copied());
-            fgit_admission::object_closure_root(
-                prepared.root_layout,
-                &PermittedObjectClosure::new(united),
-            )
+            let inherited = Arc::clone(&prepared.selected_closure);
+            drop(guard);
+            Ok(fgit_crypto::object_union_merkle_root(
+                inherited.objects(),
+                &closure.objects,
+            ))
         } else {
             Ok(closure.object_closure_root)
         }
@@ -3325,6 +3456,7 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
         basis: &'a PublicationBasis,
         authenticated: &'a AuthenticatedHead,
     ) -> Result<AdmissionSnapshot, AsyncProjectionFailure> {
+        self.ensure_object_publication_custody(cx).await?;
         let catch_up = cx.create_child();
         let is_cancelled = || catch_up.checkpoint().is_err();
         let materialized = self
@@ -3356,14 +3488,14 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
                 .map_err(AsyncProjectionFailure::Unavailable)?,
                 None => CanonicalRefState::new(materialized.snapshot().refs.clone()),
             },
-            selected_closure: materialized.selected_closure().closure().clone(),
             root_layout: materialized.root_layout(),
             validation_authority: quarantine_validator::receive_validation_authority(&materialized),
+            selected_closure: Arc::new(materialized.selected_closure.closure),
         };
         *self.prepared.lock().map_err(|_| {
             AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
         })? = Some(prepared);
-        Ok(materialized.snapshot().clone())
+        Ok(materialized.snapshot)
     }
 
     fn supports_ref_microbatching(&self) -> bool {
@@ -3418,7 +3550,7 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
             cx,
             basis,
             prepared_basis.ref_state,
-            Some(&prepared_basis.selected_closure),
+            Some(prepared_basis.selected_closure.as_ref()),
             prepared_basis.root_layout,
             request,
             fold,
@@ -3562,6 +3694,7 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
                 RefusalCode::EvidenceInvalid,
             ));
         }
+        self.ensure_object_publication_custody(cx).await?;
         let prepared_basis = self
             .prepared
             .lock()
@@ -3586,7 +3719,7 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
                 })?;
         let resolved = fgit_admission::merge::NativeMergeBasis {
             refs: prepared_basis.ref_state,
-            selected_closure: prepared_basis.selected_closure,
+            selected_closure: Arc::unwrap_or_clone(prepared_basis.selected_closure),
             root_layout: prepared_basis.root_layout,
             forge: delivery.forge,
             outbox: delivery.outbox,
@@ -3614,16 +3747,21 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
             &is_cancelled,
         )
         .await?;
-        if let Some(custody) = &self.object_publication {
-            custody
-                .verify_additions(
-                    prepared.closure.objects(),
-                    Some(&resolved.selected_closure),
-                    &mut || !is_cancelled(),
-                )
-                .map_err(|error| {
-                    AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
-                })?;
+        {
+            let custody_guard = self.object_publication.lock().map_err(|_| {
+                AsyncProjectionFailure::Unavailable(RefusalCode::InternalInvariantBreach)
+            })?;
+            if let Some(custody) = custody_guard.as_ref() {
+                custody
+                    .verify_additions(
+                        prepared.closure.objects(),
+                        Some(&resolved.selected_closure),
+                        &mut || !is_cancelled(),
+                    )
+                    .map_err(|error| {
+                        AsyncProjectionFailure::Unavailable(publication_refusal(error.into()))
+                    })?;
+            }
         }
         self.materializer
             .stage_evidence_bodies_in(authority, cx, &prepared.evidence, &is_cancelled)
@@ -4824,7 +4962,7 @@ impl PermittedClosureTraversalSource for CeiledFabricSource<'_, '_> {
         self.inner.session_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.inner.object_references_within(id, self.ceiling)
     }
 }
@@ -5097,7 +5235,9 @@ trait PermittedClosureTraversalSource {
     fn object_format(&self) -> GitHashAlgorithm;
 
     fn selection_checkpoint(&self) -> Result<(), PackWriteError>;
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError>;
+    /// Retain native order and multiplicity. Verified graph adapters can
+    /// borrow their edge slices, while fabric readers own the parsed IDs.
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError>;
 }
 
 impl PermittedClosureTraversalSource for VerifiedFabricPackSource<'_> {
@@ -5109,7 +5249,7 @@ impl PermittedClosureTraversalSource for VerifiedFabricPackSource<'_> {
         self.session_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.object_references(id)
     }
 }
@@ -5210,6 +5350,7 @@ fn reachable_within_permitted_closure_bounded(
         source
             .selection_checkpoint()
             .map_err(NodePackMaterializationRefusal::from)?;
+        let mut previous = None;
         for reference in source
             .references(&id)
             .map_err(NodePackMaterializationRefusal::from)?
@@ -5231,7 +5372,17 @@ fn reachable_within_permitted_closure_bounded(
                 )
                 .into());
             }
-            if !closure.objects().contains(&reference) || visited.contains(&reference) {
+            // Consecutive tree entries can name the same object. After the
+            // first edge it is either visited or outside the immutable
+            // closure. Only skip the set lookups, never the poll or charge.
+            if previous == Some(reference) {
+                continue;
+            }
+            previous = Some(reference);
+            // Only permitted IDs enter this walk's visited set. A shared
+            // child still pays the edge budget and checkpoint above, but
+            // needs no second lookup in the authenticated closure.
+            if visited.contains(&reference) || !closure.objects().contains(&reference) {
                 continue;
             }
             let next_nodes = visited.len().saturating_add(1);
@@ -5771,6 +5922,7 @@ pub struct AuthenticatedReceiveSession {
     authentication: AdmissionAuthentication,
     agent_deadline: Option<std::time::Instant>,
     ref_write_scope: Option<Arc<ref_write_scope::RefWriteScope>>,
+    capacity_storage_account: Option<PrincipalId>,
 }
 
 impl AuthenticatedReceiveSession {
@@ -5784,7 +5936,22 @@ impl AuthenticatedReceiveSession {
             authentication: AdmissionAuthentication::OperatorAssertion,
             agent_deadline: None,
             ref_write_scope: None,
+            capacity_storage_account: None,
         }
+    }
+
+    /// Attach the canonical repository owner resolved by the listener's
+    /// identity authority for capacity-quota accounting (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub const fn with_capacity_storage_account(mut self, account: Option<PrincipalId>) -> Self {
+        self.capacity_storage_account = account;
+        self
+    }
+
+    /// Canonical repository owner resolved at the transport boundary, if any.
+    #[must_use]
+    pub const fn capacity_storage_account(&self) -> Option<PrincipalId> {
+        self.capacity_storage_account
     }
 
     /// Attach a verifier's result at the node-owned transport boundary.
@@ -5965,6 +6132,20 @@ impl Default for PushQuota {
 }
 
 impl PushQuota {
+    /// Conservative read-side operator default: 1,200 read requests per
+    /// principal per minute (20 req/s), separate from the 120/min push quota
+    /// so bulk authenticated browsing remains bounded without tripping push
+    /// containment (`frankengit-sbmj`).
+    pub(crate) fn source_read_default() -> Self {
+        Self {
+            limit: fgit_resource::quota::abuse::RateLimit {
+                max_events: 1_200,
+                window: Duration::from_secs(60),
+            },
+            windows: Mutex::new(BTreeMap::new()),
+        }
+    }
+
     fn evaluate(&self, principal: &PrincipalId) -> Result<(), NodeReceiveTransportRefusal> {
         let now = std::time::Instant::now();
         let mut windows = self.windows.lock().expect("push quota mutex");
@@ -6034,6 +6215,11 @@ pub enum NodeReceiveTransportRefusal {
         /// The state observed when publication was attempted.
         state: CellState,
     },
+    /// Joint foreground/repair/checkpoint/outbox service-floor budget refused
+    /// or cancelled admission before canonical state or external delivery was touched.
+    JointBudget(fgit_resource::JointBudgetRefusal),
+    /// Per-account hard capacity cap refused admission (`frankengit-epic-zy8q.38`).
+    CapacityCapExceeded(Box<capacity_quota::CapacityCapRefusal>),
 }
 
 impl Display for NodeReceiveTransportRefusal {
@@ -6057,6 +6243,8 @@ impl Display for NodeReceiveTransportRefusal {
                 formatter,
                 "a cell in {state} staged the work and refused to publish it"
             ),
+            Self::JointBudget(refusal) => Display::fmt(refusal, formatter),
+            Self::CapacityCapExceeded(refusal) => Display::fmt(refusal, formatter),
         }
     }
 }
@@ -6075,6 +6263,8 @@ impl Error for NodeReceiveTransportRefusal {
             | Self::StagedWithoutPublication { .. } => None,
             Self::ReceiveProcessingDeadlineExceeded { source, .. } => Some(source.as_ref()),
             Self::Admission(error) => Some(error.as_ref()),
+            Self::JointBudget(refusal) => Some(refusal),
+            Self::CapacityCapExceeded(refusal) => Some(refusal.as_ref()),
         }
     }
 }
@@ -6857,12 +7047,25 @@ impl WriterGate {
     /// first: nothing of the request was admitted, so the caller answers with
     /// a definite retry-later status, never an unknown outcome.
     pub(crate) fn acquire(&self, deadline: &GitDaemonSessionDeadline) -> Option<WriterPermit<'_>> {
-        let started = Instant::now();
+        self.acquire_until(deadline, Some(Instant::now()))
+    }
+
+    /// Takes a slot only if one is free now, without waiting.
+    fn try_acquire(&self, deadline: &GitDaemonSessionDeadline) -> Option<WriterPermit<'_>> {
+        self.acquire_until(deadline, None)
+    }
+
+    fn acquire_until(
+        &self,
+        deadline: &GitDaemonSessionDeadline,
+        wait_started: Option<Instant>,
+    ) -> Option<WriterPermit<'_>> {
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *active >= self.limit {
+            wait_started?;
             let remaining = deadline.remaining().ok()?;
             active = self
                 .released
@@ -6870,26 +7073,19 @@ impl WriterGate {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
         }
+        // A release can race expiry while preparing, waiting for the lock,
+        // or waking from the condvar. Check at the grant itself. Pass on a
+        // wake-up that a stopped waiter would otherwise consume.
+        if deadline.expired() {
+            drop(active);
+            self.released.notify_one();
+            return None;
+        }
         *active += 1;
         if let Some(histogram) = self.wait_histogram.get() {
-            histogram.observe(started.elapsed());
+            histogram.observe(wait_started.map_or(Duration::ZERO, |started| started.elapsed()));
         }
         Some(WriterPermit(self))
-    }
-
-    /// Takes a slot only if one is free now, without waiting.
-    pub(crate) fn try_acquire(&self) -> Option<WriterPermit<'_>> {
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*active < self.limit).then(|| {
-            *active += 1;
-            if let Some(histogram) = self.wait_histogram.get() {
-                histogram.observe(Duration::ZERO);
-            }
-            WriterPermit(self)
-        })
     }
 }
 
@@ -6925,10 +7121,12 @@ pub(crate) fn admit_writer_prestaging<'gate>(
     let Some(gate) = writers else {
         return Ok(None);
     };
-    if let Some(permit) = gate.try_acquire() {
+    if let Some(permit) = gate.try_acquire(deadline) {
         return Ok(Some(permit));
     }
-    prestage();
+    if !deadline.expired() {
+        prestage();
+    }
     admit_writer(writers, deadline)
 }
 
@@ -8896,6 +9094,9 @@ pub struct NodeConfig {
     /// Optional shared canonical identity/account authority store used by
     /// single- or multi-repository HTTP/SSH listeners (`frankengit-epic-zy8q.26`).
     identity_authority: Option<IdentityAuthorityConfig>,
+    /// Optional operator-owned per-account capacity quota state directory
+    /// (`frankengit-epic-zy8q.38`).
+    capacity_quota: Option<capacity_quota::CapacityQuotaConfig>,
     /// Active per-asset and per-attachment payload byte ceiling in forge custody
     /// (`frankengit-epic-zy8q.32`). Defaults to 64 MiB; hard maximum 512 MiB.
     forge_custody_max_bytes: u64,
@@ -8927,6 +9128,9 @@ pub struct NodeConfig {
     /// Optional Prometheus `/metrics` listener and off-path sampler settings
     /// (`frankengit-epic-zy8q.66`).
     http_metrics: HttpMetricsConfig,
+    /// Shared joint foreground/repair/checkpoint/outbox resource-budget profile
+    /// (`frankengit-6cyf`, Plan A4/O2/O5).
+    joint_budget_profile: JointBudgetProfile,
     /// Which cell this process is, for answers it serves.
     ///
     /// `frankengit-1egm`. Unset by default and typed as such: a deployment that
@@ -9016,6 +9220,7 @@ impl NodeConfig {
             http_trusted_proxy: None,
             plane_channel: None,
             identity_authority: None,
+            capacity_quota: None,
             forge_custody_max_bytes: releases_attachments::DEFAULT_MAX_CUSTODY_BYTES,
             http_protection_admin: false,
             http_default_branch_admin: false,
@@ -9027,6 +9232,7 @@ impl NodeConfig {
             workflow_artifact_root: None,
             support_entitlement_file: None,
             http_metrics: HttpMetricsConfig::default(),
+            joint_budget_profile: JointBudgetProfile::default_node_profile(),
         }
     }
 
@@ -9081,6 +9287,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn runtime_budgets(&self) -> BudgetPolicy {
         self.runtime_budgets
+    }
+
+    /// Replaces the validated joint foreground/repair/checkpoint/outbox budget
+    /// profile enforced by this node (`frankengit-6cyf`).
+    #[must_use]
+    pub const fn with_joint_budget_profile(mut self, profile: JointBudgetProfile) -> Self {
+        self.joint_budget_profile = profile;
+        self
+    }
+
+    /// Returns the validated joint budget profile configured for this node.
+    #[must_use]
+    pub const fn joint_budget_profile(&self) -> JointBudgetProfile {
+        self.joint_budget_profile
     }
 
     /// Selects the native Git object identity domain.
@@ -9303,6 +9523,20 @@ impl NodeConfig {
     #[must_use]
     pub const fn identity_authority(&self) -> Option<&IdentityAuthorityConfig> {
         self.identity_authority.as_ref()
+    }
+
+    /// Configures the private operator capacity-quota state directory
+    /// (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn with_capacity_quota(mut self, config: capacity_quota::CapacityQuotaConfig) -> Self {
+        self.capacity_quota = Some(config);
+        self
+    }
+
+    /// Returns the configured capacity-quota state directory, if any.
+    #[must_use]
+    pub const fn capacity_quota(&self) -> Option<&capacity_quota::CapacityQuotaConfig> {
+        self.capacity_quota.as_ref()
     }
 
     /// Configures the per-asset and per-attachment byte ceiling for native release
@@ -9939,6 +10173,38 @@ impl NodeConfig {
     pub fn received_pack_cache_bytes(&self) -> usize {
         self.received_pack_cache.max_bytes()
     }
+
+    /// Replaces every disposable in-memory cache handle on this configuration
+    /// with a fresh empty cache preserving the exact configured byte ceilings.
+    ///
+    /// Never modifies canonical storage, authority state, identity/incarnation
+    /// expectations, or the shared authority-CAS retry controller. Used when a
+    /// dormant catalog route evicts its last resident node so old disposable
+    /// cache allocations drop to zero refcount immediately (`frankengit-t82l`).
+    pub(crate) fn reset_disposable_caches(&mut self) {
+        self.pack_computation_cache = Arc::new(PackComputationCache::new(
+            self.pack_computation_cache.max_bytes(),
+        ));
+        self.received_pack_cache = Arc::new(received_pack::ReceivedPackCache::new(
+            self.received_pack_cache.max_bytes(),
+        ));
+        self.ancestry_metadata_cache = Arc::new(ancestry_metadata::AncestryMetadataCache::new(
+            self.ancestry_metadata_cache.max_bytes(),
+        ));
+        self.event_history_index_cache = Arc::new(event_history::EventHistoryIndexCache::new(
+            self.event_history_index_cache.max_bytes(),
+        ));
+        self.aggregate_history_index_cache =
+            Arc::new(aggregate_history::AggregateHistoryIndexCache::new(
+                self.aggregate_history_index_cache.max_bytes(),
+            ));
+        self.admission_closure_cache =
+            Arc::new(closure_selection::AdmissionClosureCache::default());
+        self.lexical_read_cache = Arc::new(fgit_graph::lexical::LexicalReadCache::new(
+            self.lexical_read_cache.max_bytes(),
+        ));
+        self.upload_visibility_cache = Arc::default();
+    }
 }
 
 // A relative config can be opened under a different host working directory.
@@ -10049,6 +10315,7 @@ pub struct DoctorReport {
     repository_incarnation_id: RepositoryIncarnationId,
     object_format: GitHashAlgorithm,
     sampled_object: Option<GitOid>,
+    joint_budget: JointBudgetSnapshot,
 }
 
 /// Request-owned authority context for one node operation.
@@ -10117,6 +10384,13 @@ impl DoctorReport {
     pub const fn sampled_object(&self) -> Option<GitOid> {
         self.sampled_object
     }
+
+    /// Point-in-time O2 diagnostics snapshot of this node's shared joint
+    /// foreground/repair/checkpoint/outbox budget controller.
+    #[must_use]
+    pub const fn joint_budget(&self) -> &JointBudgetSnapshot {
+        &self.joint_budget
+    }
 }
 
 /// In-process authority/fabric bootstrap for the future one-node server assembly.
@@ -10170,8 +10444,15 @@ pub struct OneNode {
     /// it re-authenticates the repository through this same configuration and
     /// closes its own node before the parent service reports it drained.
     service_config: NodeConfig,
+    /// Local to this open owner. Cloning the configuration for a new node
+    /// must never carry a previous owner's workflow shutdown request.
+    #[cfg(target_os = "linux")]
+    workflow_control: workflow_watch::WorkflowWatchControl,
     /// Abuse-skeleton state (plan 36.6) for push intake.
     pub(crate) push_quota: PushQuota,
+    /// Shared joint foreground/repair/checkpoint/outbox budget controller
+    /// (`frankengit-6cyf`).
+    pub(crate) joint_budget: joint_budget::NodeJointBudget,
     runtime: NodeRuntime,
     workspaces: treefs_workspace::NodeWorkspaceSessions,
     atp_transfer_cache: atp_transfer::NodeAtpTransferCache,
@@ -10626,6 +10907,7 @@ impl OneNode {
             .map_err(authority_engine_refusal)?;
         let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
         let index_pins = storage_maintenance::ActiveIndexPins::new(&config.storage_root);
+        let joint_budget = joint_budget::NodeJointBudget::new(config.joint_budget_profile);
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),
@@ -10666,7 +10948,10 @@ impl OneNode {
             git_daemon_receive_principal: config.git_daemon_receive_principal,
             serving_cell: config.serving_cell,
             service_config,
+            #[cfg(target_os = "linux")]
+            workflow_control: workflow_watch::WorkflowWatchControl::default(),
             push_quota: PushQuota::default(),
+            joint_budget,
         })
     }
 
@@ -11599,7 +11884,22 @@ impl OneNode {
             DurableAsyncAdmissionProjection::new(&self.admission_materializer, context.clone())
                 .with_authentication(AdmissionAuthentication::OperatorAssertion)
                 .with_outcome_checkpoint_fabric(&self.outcome_checkpoint_fabric);
-        projection.object_publication = Some(self.object_publication_custody()?);
+        projection.custody_owner = Some(self);
+        match self.try_object_publication_custody() {
+            Ok(custody) => {
+                projection.object_publication = Mutex::new(Some(custody));
+            }
+            // If physical GC currently holds the exclusive deletion fence, defer
+            // acquisition into the async admission boundary so the writer waits
+            // cooperatively under its own request deadline instead of failing
+            // immediately with DurabilityProfileUnavailable (frankengit-i4ot).
+            Err(object_publication::ObjectPublicationFenceRefusal::Busy) => {}
+            Err(object_publication::ObjectPublicationFenceRefusal::Io(_)) => {
+                return Err(AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                ));
+            }
+        }
         Ok(projection)
     }
 
@@ -11764,7 +12064,20 @@ impl OneNode {
             .durable_admission_projection(&context)
             .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?
             .with_authentication(authenticated.authentication());
-        Box::pin(admit_validated_receive_async(
+        let joint_permit = if matches!(
+            checkpoint_pack_context(request.authority()),
+            PackContextCheckpoint::Live
+        ) {
+            let cost = joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
+            Some(
+                self.acquire_joint_budget_permit_in(request, ServiceClass::Foreground, cost)
+                    .await
+                    .map_err(NodeReceiveTransportRefusal::JointBudget)?,
+            )
+        } else {
+            None
+        };
+        let result = Box::pin(admit_validated_receive_async(
             &self.authority,
             request.authority(),
             &context,
@@ -11773,7 +12086,17 @@ impl OneNode {
             &projection,
         ))
         .await
-        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
+        if let Some(permit) = joint_permit {
+            match &result {
+                Ok(_) => permit.complete_full(),
+                Err(_) if !request.is_live() => {
+                    permit.cancel(fgit_resource::ResourceVector::ZERO);
+                }
+                Err(_) => permit.fail(fgit_resource::ResourceVector::ZERO),
+            }
+        }
+        result
     }
 
     /// Admits a basis-bound receive through the authenticated loopback
@@ -11822,7 +12145,20 @@ impl OneNode {
             idempotency_key: authenticated.client_idempotency_key().clone(),
             object_format: self.object_format,
         };
-        Box::pin(
+        let joint_permit = if matches!(
+            checkpoint_pack_context(request.authority()),
+            PackContextCheckpoint::Live
+        ) {
+            let cost = joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
+            Some(
+                self.acquire_joint_budget_permit_in(request, ServiceClass::Foreground, cost)
+                    .await
+                    .map_err(NodeReceiveTransportRefusal::JointBudget)?,
+            )
+        } else {
+            None
+        };
+        let result = Box::pin(
             self.admit_basis_bound_validated_receive_with_authentication_in(
                 request,
                 &context,
@@ -11833,7 +12169,17 @@ impl OneNode {
             ),
         )
         .await
-        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))
+        .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
+        if let Some(permit) = joint_permit {
+            match &result {
+                Ok(_) => permit.complete_full(),
+                Err(_) if !request.is_live() => {
+                    permit.cancel(fgit_resource::ResourceVector::ZERO);
+                }
+                Err(_) => permit.fail(fgit_resource::ResourceVector::ZERO),
+            }
+        }
+        result
     }
 
     /// Receives one contiguous raw receive-pack request and admits it through
@@ -11908,6 +12254,11 @@ impl OneNode {
                 ReceiveError::AuthoritativeRefusal(RefusalCode::HashAlgorithmDomainMismatch),
             ));
         }
+        let receive_envelope_bytes =
+            u64::try_from(receive_context.limits.pack.max_input_bytes).unwrap_or(u64::MAX);
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(request, authenticated, receive_envelope_bytes)
+            .await?;
         let pack_limits = receive_context.limits.pack.clone();
         // Validation stages and syncs the verified objects here; admission
         // publishes them only when it stages a commit. Every other exit drops
@@ -11937,6 +12288,16 @@ impl OneNode {
             .into_validated_receive()
             .map_err(NodeReceiveTransportRefusal::from)?;
 
+        // Phase 2 capacity refinement AFTER quarantine computes the exact
+        // physical stored-byte delta (`frankengit-epic-zy8q.38`). Refuses
+        // before any staged object is linked or published.
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes)
+                .map_err(Self::map_capacity_error)?;
+        }
+
         // PUBLICATION GATE. Quarantine and validation have both completed, so
         // the work is staged and intact; what a staging-only cell may not do is
         // make it canonical. Refusing HERE rather than at intake is the whole
@@ -11950,14 +12311,289 @@ impl OneNode {
             return Err(NodeReceiveTransportRefusal::StagedWithoutPublication { state });
         }
 
-        Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
+        let outcome = Box::pin(self.admit_basis_bound_loopback_receive_publishing_in(
             request,
             session,
             &validated,
             admission_limits,
             Some(&staging),
         ))
-        .await
+        .await?;
+        let any_committed = outcome.commands.iter().any(|c| {
+            matches!(
+                c.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        });
+        if any_committed {
+            if let Some(guard) = capacity_guard.take() {
+                let _ = guard.commit(capacity_quota::StoredBytesBreakdown {
+                    objects_bytes: staged_delta_bytes,
+                    ..Default::default()
+                });
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
+        Ok(outcome)
+    }
+
+    /// Open the operator's capacity-quota store if configured on this node
+    /// (`frankengit-epic-zy8q.38`).
+    pub fn open_capacity_quota_store(
+        &self,
+    ) -> Result<Option<capacity_quota::CapacityQuotaStore>, NodeReceiveTransportRefusal> {
+        let Some(cfg) = self.service_config.capacity_quota() else {
+            return Ok(None);
+        };
+        capacity_quota::CapacityQuotaStore::open(cfg.state_dir.clone())
+            .map(Some)
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })
+    }
+
+    pub(crate) fn map_capacity_error(
+        err: capacity_quota::CapacityQuotaError,
+    ) -> NodeReceiveTransportRefusal {
+        match err {
+            capacity_quota::CapacityQuotaError::Refused(refusal) => {
+                NodeReceiveTransportRefusal::CapacityCapExceeded(refusal)
+            }
+            capacity_quota::CapacityQuotaError::Io(_) => NodeReceiveTransportRefusal::Admission(
+                Box::new(AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                )),
+            ),
+        }
+    }
+
+    /// Resolve `(storage_account, write_account)` for an authenticated write on
+    /// this repository:
+    /// - `write_account`: sponsor principal for `AgentCredential`, else actor principal.
+    /// - `storage_account`: transport-resolved canonical owner -> local
+    ///   canonical `RepositoryOwnership` -> `capacity_quota.fallback_account` ->
+    ///   `write_account`.
+    pub(crate) async fn resolve_capacity_accounts_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: &AuthenticatedReceiveSession,
+    ) -> Result<(PrincipalId, PrincipalId), NodeReceiveTransportRefusal> {
+        let write_account = match authenticated.authentication() {
+            AdmissionAuthentication::AgentCredential(ev) => ev.sponsor(),
+            _ => authenticated.principal_id(),
+        };
+        if let Some(storage) = authenticated.capacity_storage_account() {
+            return Ok((storage, write_account));
+        }
+        if let Ok(Some(ownership)) = self
+            .read_repository_ownership_in(request, self.repository_id)
+            .await
+        {
+            return Ok((ownership.owner_principal, write_account));
+        }
+        if let Some(fallback) = self
+            .service_config
+            .capacity_quota()
+            .and_then(|cfg| cfg.fallback_account)
+        {
+            return Ok((fallback, write_account));
+        }
+        Ok((write_account, write_account))
+    }
+
+    /// Phase 1 capacity reservation before Git pack quarantine (`frankengit-epic-zy8q.38`).
+    pub(crate) async fn reserve_capacity_before_quarantine_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: &AuthenticatedReceiveSession,
+        receive_envelope_bytes: u64,
+    ) -> Result<Option<capacity_quota::CapacityReservationGuard>, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Ok(None);
+        };
+        let (storage_account, write_account) = self
+            .resolve_capacity_accounts_in(request, authenticated)
+            .await?;
+        let guard = store
+            .reserve_before_quarantine_for(
+                storage_account,
+                write_account,
+                self.repository_id,
+                receive_envelope_bytes,
+            )
+            .map_err(Self::map_capacity_error)?;
+        Ok(Some(guard))
+    }
+
+    /// Reserve an exact delta before canonical forge/custody admission
+    /// (`frankengit-epic-zy8q.38`).
+    pub(crate) async fn reserve_exact_capacity_write_in(
+        &self,
+        request: &NodeRequestContext,
+        authenticated: &AuthenticatedReceiveSession,
+        exact_delta_bytes: u64,
+    ) -> Result<Option<capacity_quota::CapacityReservationGuard>, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Ok(None);
+        };
+        let (storage_account, write_account) = self
+            .resolve_capacity_accounts_in(request, authenticated)
+            .await?;
+        let guard = store
+            .reserve_exact_write_for(
+                storage_account,
+                write_account,
+                self.repository_id,
+                exact_delta_bytes,
+            )
+            .map_err(Self::map_capacity_error)?;
+        Ok(Some(guard))
+    }
+
+    /// Measure exact counted stored bytes for this repository directly from
+    /// canonical and physical stores (`docs/CAPACITY_QUOTAS_AND_STORED_BYTES.md`):
+    /// - `objects_bytes`: committed files in `objects/`, `segments/`, `compacted/`.
+    /// - `forge_records_bytes`: exact canonical `ForgeEventBatch` bytes across all
+    ///   committed RCRs in authority history (immune to SQLite WAL/page slack).
+    /// - `release_attachments_bytes`: live canonical release assets + attachments
+    ///   in `forge-custody/`.
+    /// - `lfs_payloads_bytes`: committed LFS objects under configured LFS roots.
+    pub async fn measure_repository_stored_bytes_in(
+        &self,
+        request: &NodeRequestContext,
+    ) -> Result<capacity_quota::StoredBytesBreakdown, NodeReceiveTransportRefusal> {
+        let objects_bytes =
+            capacity_quota::measure_storage_root_objects_bytes(&self.service_config.storage_root)
+                .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })?;
+
+        let basis = self.select_head_basis_in(request, None).await?;
+        let is_cancelled = || false;
+        let mut cursor = basis.body().clone();
+        let mut walked = 0_usize;
+        let mut seen_batches = BTreeSet::new();
+        let mut forge_records_bytes = 0_u64;
+        loop {
+            let step = fgit_chronicle::read_history_step_async(
+                &self.authority,
+                request.authority(),
+                &cursor,
+                &mut walked,
+                65_536,
+                &is_cancelled,
+            )
+            .await
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceMissing),
+                ))
+            })?;
+            match step {
+                fgit_chronicle::HistoryStep::Genesis => break,
+                fgit_chronicle::HistoryStep::Checkpoint { predecessor, .. } => {
+                    cursor = predecessor.body().clone();
+                }
+                fgit_chronicle::HistoryStep::Decision { predecessor, batch } => {
+                    for record in &batch.committed_rcrs {
+                        if !seen_batches.insert(record.forge_event_batch_root) {
+                            continue;
+                        }
+                        if let Ok(events) = read_evidence_body_in::<_, CanonicalForgeEventBatch, _>(
+                            &self.authority,
+                            request.authority(),
+                            self.repository_id,
+                            ADMISSION_FORGE_EVENT_BATCH_KEY_PREFIX,
+                            record.forge_event_batch_root,
+                            &is_cancelled,
+                        )
+                        .await
+                            && !events.events.is_empty()
+                            && let Ok(encoded) = fgit_codec::encode_body(&events)
+                        {
+                            forge_records_bytes = forge_records_bytes
+                                .saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX));
+                        }
+                    }
+                    cursor = predecessor.body().clone();
+                }
+            }
+        }
+
+        let release_attachments_bytes = self
+            .custody_byte_totals_in(request)
+            .await
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })?
+            .total_bytes;
+
+        let mut lfs_roots = BTreeSet::new();
+        if let Some(root) = self.service_config.http_lfs_root() {
+            lfs_roots.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        }
+        if let Some(root) = self.service_config.receive_lfs_root() {
+            lfs_roots.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        }
+        let mut lfs_payloads_bytes = 0_u64;
+        for root in lfs_roots {
+            lfs_payloads_bytes = lfs_payloads_bytes.saturating_add(
+                capacity_quota::measure_lfs_root_bytes(&root).map_err(|_| {
+                    NodeReceiveTransportRefusal::Admission(Box::new(
+                        AdmissionError::AsyncProjectionUnavailable(
+                            RefusalCode::DurabilityProfileUnavailable,
+                        ),
+                    ))
+                })?,
+            );
+        }
+
+        Ok(capacity_quota::StoredBytesBreakdown {
+            objects_bytes,
+            forge_records_bytes,
+            release_attachments_bytes,
+            lfs_payloads_bytes,
+        })
+    }
+
+    /// Reconcile the capacity ledger for `(account, self.repository_id)` against
+    /// exact live store accounting (`frankengit-epic-zy8q.38`).
+    pub async fn reconcile_capacity_usage_in(
+        &self,
+        request: &NodeRequestContext,
+        account: PrincipalId,
+        apply: bool,
+    ) -> Result<capacity_quota::CapacityReconcileReport, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Err(NodeReceiveTransportRefusal::Admission(Box::new(
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                ),
+            )));
+        };
+        let measured = self.measure_repository_stored_bytes_in(request).await?;
+        store
+            .reconcile_repository(account, self.repository_id, measured, apply)
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })
     }
 
     /// Admits one verified source import through the same durable projection
@@ -12303,7 +12939,7 @@ impl OneNode {
         let (keys, held, expanded_bytes) = disclosure.prepare_selection(
             request,
             &limits,
-            maximum_object_bytes,
+            source.buffered_object_limit(),
             &mut load_pattern,
             live,
         )?;
@@ -12730,9 +13366,15 @@ impl OneNode {
             let object_type = match known {
                 Some(kind) => kind,
                 None => {
-                    let (kind, size) = source
-                        .read_object_header_within(id, limits.max_object_bytes)
-                        .map_err(NodePackMaterializationRefusal::from)?;
+                    // As in discovery, read only the bounded envelope. Apply
+                    // the payload bound with the declared kind still in hand.
+                    let (kind, size) = source.read_object_header_within(id, usize::MAX)?;
+                    NodePackMaterializationRefusal::check_selected_size(
+                        kind,
+                        size,
+                        limits.max_object_bytes,
+                        source.buffered_object_limit(),
+                    )?;
                     planned_object_bytes = planned_object_bytes.saturating_add(size);
                     kind
                 }
@@ -12741,7 +13383,7 @@ impl OneNode {
             if collect_export_path_hints && !over_envelope && object_type == ObjectType::Tree {
                 let (actual_type, body) = source
                     .read_object_within(id, ceiling.as_ref())
-                    .map_err(NodePackMaterializationRefusal::from)?;
+                    .map_err(NodePackMaterializationRefusal::buffered_read_refusal)?;
                 if actual_type == ObjectType::Tree {
                     let entries = parse_tree(
                         &body,
@@ -13804,6 +14446,7 @@ impl OneNode {
             repository_incarnation_id: self.repository_incarnation_id(),
             object_format: self.object_format(),
             sampled_object,
+            joint_budget: self.joint_budget_diagnostics(),
         })
     }
 
@@ -13849,7 +14492,12 @@ impl OneNode {
                 AuthorityShutdownBlocked::new(self, authority_engine_refusal(cause)),
             )));
         }
-        if self.runtime.join_root(SHUTDOWN_TIMEOUT) {
+        let budget_quiescent = self
+            .joint_budget
+            .close()
+            .is_ok_and(|outcome| outcome.is_quiescent());
+        let runtime_joined = self.runtime.join_root(SHUTDOWN_TIMEOUT);
+        if budget_quiescent && runtime_joined {
             Ok(())
         } else {
             Err(NodeRefusal::RuntimeContainment)
@@ -14093,30 +14741,34 @@ impl OneNode {
         let count = u64::try_from(objects.len()).map_err(|_| NodeRefusal::ObjectLengthOverflow)?;
         let resources =
             ResourceVector::from_grades(&[(Grade::Bytes, bytes), (Grade::Objects, count)]);
-        let ledger = ObligationLedger::root(
-            RegionId::new(1),
-            LeakDisposition::RecordAndContinue,
-            resources,
-        );
-        let grant = match ledger.grant(resources) {
-            Ok(grant) => grant,
-            Err(error) => {
-                return if ledger.close().is_quiescent() {
-                    Err(NodeRefusal::from(error))
-                } else {
-                    Err(NodeRefusal::ResourceContainment)
-                };
+        receive_staging::retry_while_staging_busy(live, |live| {
+            let ledger = ObligationLedger::root(
+                RegionId::new(1),
+                LeakDisposition::RecordAndContinue,
+                resources,
+            );
+            let grant = match ledger.grant(resources) {
+                Ok(grant) => grant,
+                Err(error) => {
+                    return if ledger.close().is_quiescent() {
+                        Err(NodeRefusal::from(error))
+                    } else {
+                        Err(NodeRefusal::ResourceContainment)
+                    };
+                }
+            };
+            let outcome = self.fabric.put_batch_if_absent(
+                objects,
+                PlacementAdmission::new(&ledger, grant),
+                live,
+            );
+            // As for a single placement: a leaked region outranks the fabric's own
+            // refusal.
+            if !ledger.close().is_quiescent() {
+                return Err(NodeRefusal::ResourceContainment);
             }
-        };
-        let outcome =
-            self.fabric
-                .put_batch_if_absent(objects, PlacementAdmission::new(&ledger, grant), live);
-        // As for a single placement: a leaked region outranks the fabric's own
-        // refusal.
-        if !ledger.close().is_quiescent() {
-            return Err(NodeRefusal::ResourceContainment);
-        }
-        outcome.map(|_| ()).map_err(NodeRefusal::from)
+            outcome.map(|_| ()).map_err(NodeRefusal::from)
+        })
     }
 
     /// Reads one exact immutable Git object under the node's buffered limit.
@@ -14624,6 +15276,7 @@ mod tests {
         edges: BTreeMap<GitOid, Vec<GitOid>>,
         checkpoints: Cell<usize>,
         reference_reads: Cell<usize>,
+        edges_yielded: Cell<usize>,
     }
 
     impl super::PermittedClosureTraversalSource for GraphTraversalSource {
@@ -14637,10 +15290,21 @@ mod tests {
             Ok(())
         }
 
-        fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, fgit_pack::PackWriteError> {
+        fn references(
+            &self,
+            id: &GitOid,
+        ) -> Result<impl IntoIterator<Item = GitOid>, fgit_pack::PackWriteError> {
             self.reference_reads
                 .set(self.reference_reads.get().saturating_add(1));
-            Ok(self.edges.get(id).cloned().unwrap_or_default())
+            Ok(self
+                .edges
+                .get(id)
+                .into_iter()
+                .flatten()
+                .copied()
+                .inspect(|_| {
+                    self.edges_yielded.set(self.edges_yielded.get() + 1);
+                }))
         }
     }
 
@@ -14914,6 +15578,60 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_edges_pay_every_checkpoint_even_for_denied_and_held_children() {
+        let [root, held, other, hidden] = [1, 2, 3, 4].map(graph_oid);
+        let closure = PermittedObjectClosure::new(BTreeSet::from([root, held, other]));
+        let source = GraphTraversalSource {
+            edges: BTreeMap::from([
+                (
+                    root,
+                    vec![held, held, hidden, hidden, other, other, held, held],
+                ),
+                (held, vec![held]),
+                (other, vec![root]),
+            ]),
+            checkpoints: Cell::new(0),
+            reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
+        };
+        let limits = fgit_pack::PackLimits {
+            max_entries: 3,
+            ..Default::default()
+        };
+        let select = |budget| {
+            super::selected_pack_ids_and_held_with_edge_limit(
+                &source,
+                &closure,
+                Some(&[root]),
+                &[hidden, held],
+                &limits,
+                budget,
+            )
+        };
+        // Cut in the middle of the denied pair. The first hidden edge
+        // cannot exempt its duplicate from the original traversal limit.
+        assert!(matches!(
+            select(3),
+            Err(super::NodePackMaterializationRefusal::Pack(error))
+                if matches!(error.as_ref(), fgit_pack::PackWriteError::Pack(
+                    fgit_pack::PackError::EntryCountLimit { actual: 4, limit: 3 }
+                ))
+        ));
+        assert_eq!(source.edges_yielded.get(), 4);
+        assert_eq!(source.checkpoints.get(), 6); // root, pop, four edges
+        source.edges_yielded.set(0);
+        source.reference_reads.set(0);
+        source.checkpoints.set(0);
+        let (selected, bases) = select(10).unwrap();
+        assert_eq!(selected, vec![root, other]);
+        assert_eq!(bases, BTreeSet::from([held]));
+        assert_eq!(source.reference_reads.get(), 4); // three wanted objects, one held
+        assert_eq!(source.edges_yielded.get(), 11);
+        // Three roots, four frontier pops, eleven edges, three subtractions.
+        assert_eq!(source.checkpoints.get(), 21);
+    }
+
+    #[test]
     fn authenticated_closure_walk_bounds_cycles_duplicates_and_session_precedence() {
         let a = graph_oid(0x01);
         let b = graph_oid(0x02);
@@ -14929,6 +15647,7 @@ mod tests {
             ]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         let limits = fgit_pack::PackLimits {
             max_entries: 4,
@@ -14954,6 +15673,7 @@ mod tests {
             source.checkpoints.get() > 0,
             "selection probes liveness even before reads"
         );
+        assert_eq!(source.edges_yielded.get(), 5);
 
         let absent = graph_oid(0x7f);
         assert!(matches!(
@@ -14976,6 +15696,7 @@ mod tests {
             edges: BTreeMap::from([(a, vec![b])]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert!(matches!(
             super::reachable_within_permitted_closure(
@@ -14999,6 +15720,7 @@ mod tests {
             edges: BTreeMap::from([(a, vec![b])]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert!(matches!(
             super::reachable_within_permitted_closure(
@@ -15025,6 +15747,7 @@ mod tests {
             edges: BTreeMap::from([(a, vec![b])]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert!(
             super::reachable_within_permitted_closure(
@@ -15051,6 +15774,7 @@ mod tests {
             edges: BTreeMap::from([(a, Vec::new())]),
             checkpoints: Cell::new(0),
             reference_reads: Cell::new(0),
+            edges_yielded: Cell::new(0),
         };
         assert_eq!(
             super::reachable_within_permitted_closure(
@@ -15111,6 +15835,20 @@ mod tests {
                 "{expected} refuses at N+1 rather than borrowing another traversal dimension"
             );
         }
+
+        // Stop on the duplicate edge that exceeds the budget, before
+        // consuming the rest of the current object's adjacency list.
+        source.edges_yielded.set(0);
+        assert!(matches!(
+            super::selected_pack_ids_and_held_with_edge_limit(
+                &source, &closure, Some(&[a]), &[], &limits, 1
+            ),
+            Err(super::NodePackMaterializationRefusal::Pack(error))
+                if matches!(error.as_ref(), fgit_pack::PackWriteError::Pack(
+                    fgit_pack::PackError::EntryCountLimit { actual: 2, limit: 1 }
+                ))
+        ));
+        assert_eq!(source.edges_yielded.get(), 2);
 
         let node_scratch = ScratchDirectory::new();
         let (node, _) = OneNode::init(test_config(node_scratch.path().to_path_buf()))

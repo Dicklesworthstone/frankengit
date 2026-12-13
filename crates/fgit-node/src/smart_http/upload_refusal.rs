@@ -8,7 +8,7 @@ use crate::NodeGitDaemonServeRefusal;
 use crate::upload_refusal::{is_configured_bound, pack_line, transport_line};
 
 /// The public cause of a refusal raised before any response by an
-/// operator-configured serving bound, without its `ERR ` framing
+/// operator-configured or fixed serving bound, without its `ERR ` framing
 /// (frankengit-ryqh). Retrying cannot clear such a bound, so it replaces
 /// the generic retry advice of a 503. Every other cause keeps that advice.
 pub(super) fn configured_bound_message(refusal: &NodeSmartHttpRefusal) -> Option<Vec<u8>> {

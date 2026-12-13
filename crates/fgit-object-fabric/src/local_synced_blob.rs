@@ -66,6 +66,17 @@ impl SyncedBlob {
         self.envelope.payload_commitment()
     }
 
+    /// Exact physical bytes on disk of this staged streamed blob, matching the
+    /// exact byte delta added to `objects/` upon publication
+    /// (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn staged_physical_bytes(&self) -> u64 {
+        self.custody
+            .as_ref()
+            .and_then(|custody| fs::symlink_metadata(custody.stage.path()).ok())
+            .map_or(0, |meta| meta.len())
+    }
+
     /// Read an owned candidate without publishing it, under an independent
     /// payload ceiling. None means only that this owner has another identity.
     /// Missing, changed, oversized or corrupt owned data always refuses, even

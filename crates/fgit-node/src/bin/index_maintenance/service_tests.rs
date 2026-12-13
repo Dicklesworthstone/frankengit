@@ -280,12 +280,15 @@ mod native {
             let root = Scratch::new();
             let node_config = root.initialize(GitHashAlgorithm::Sha1);
             let node = OneNode::open_existing(node_config.clone()).unwrap();
-            let binding = kind.bind(format!(
-                "{} {} {} sha1",
-                node.tenant_id(),
-                node.repository_id(),
-                node.repository_incarnation_id(),
-            ));
+            let binding = kind.bind(
+                format!(
+                    "{} {} {} sha1",
+                    node.tenant_id(),
+                    node.repository_id(),
+                    node.repository_incarnation_id(),
+                ),
+                None,
+            );
             node.shutdown().unwrap();
             let directory = root.progress();
             let reference = b"refs/heads/main";

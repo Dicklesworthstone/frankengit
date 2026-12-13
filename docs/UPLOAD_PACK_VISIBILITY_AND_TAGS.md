@@ -91,6 +91,38 @@ adapter replacement, and independent deadlines. A component test builds a
 membership allocation; it is an ownership check, not a transport throughput or
 process-RSS measurement.
 
+Deleting a merged branch can leave every object visible. For example, if
+`main` descends from `topic`, deleting `topic` removes the name from the next
+advertisement while its tip remains reachable. The incremental walk first
+checks current admission for the entire retained set and validates the
+new objects. When an earlier root is missing from the resulting frontier,
+the node can follow previously verified commit parents and annotated tag
+targets to prove that every old root is still reachable. It checks all
+parents of a merge as needed. It never expands a tree or follows a gitlink
+for this proof.
+
+This additional search starts only with at most 4,096 frontier objects and
+at most 4,096 missing roots. It inspects at most 4,096 cached edges in
+breadth-first order, counting duplicates and skipped tree edges. Cancellation
+or deadline exhaustion stops the request. An inconclusive search, including
+one that hits the work limit, takes the ordinary seeded walk under the
+original limits. That walk prunes unreachable objects after a real rewind.
+The new view always has its own basis and advertisement.
+
+Restoring an exact checkpoint and advancing a warm view both check the
+sorted retained IDs against the current admitted set. A dense match uses
+a linear merge. After skipping as many admitted IDs as there are bits in
+the admitted count, the merge seeks directly to the next required ID.
+The ID returned by that seek must still match exactly. The check polls
+before each seek and every 4,096 inspected entries, including entries
+that appear only in historical admission.
+
+When consecutive names refer to the same object with the same required
+kind, the walk shares their lookup in the pending and known object maps.
+It still charges and polls every edge. A change of kind forces a new
+check. The graph retains every name and edge in order. The pack-order
+hint uses the minimum across all names, including nonadjacent ones.
+
 ### Bounded reuse of the on-disk checkpoint
 
 With persistence enabled, the listener can leave an earlier `.fguv1` file in
@@ -138,7 +170,45 @@ tip, negotiated wants, fetched objects and names with stock Git. The full
 profile checks immediate replacement on its small history and reuse on
 the larger histories, including the 10,242,500-tree-edge case. The cold reader still decodes
 the base and the incremental walk still checks retained membership and
-copies object maps. Neither operation has constant total cost.
+copies object maps when new objects arrive. Neither operation has constant
+total cost.
+
+Use `VISIBILITY_PROFILE=merged` with the same command to add a branch at
+the previous main tip, remove it, restart, then rewind main. The first two
+edits must preserve the large checkpoint. Rewinding must replace it.
+The pinned client checks the advertised names, compares negotiation and
+pack bytes with the original fetches, and checks the resulting inventories
+and strict object integrity. `VISIBILITY_PROFILE=merged-top` repeats the
+sequence on the 10,242,500-tree-edge history. Both profiles accept
+`VISIBILITY_ADVANCE=1` or `8`.
+
+`VISIBILITY_PROFILE=second-parent` exercises the same operations on a real
+merge. A side commit forks one commit before the base. Its tree and marker
+blob occur only in the second parent's history. The extra branch names that
+parent. Deleting the branch must preserve all three objects even after a
+restart. A fresh fetch after rewinding main to the base must contain none
+of them. The advance counts first-parent commits.
+
+To isolate repeated object IDs during fetch, keep the profile, advance and
+binary fixed and change `VISIBILITY_LAYOUT`. The default `shared` keeps
+the original input bytes. The `grouped` and `alternating` histories use
+the same two blobs, each in half the fixed file entries. A 4,096-file tree
+has 4,094 adjacent equal pairs in the grouped case and zero when alternating.
+The `distinct` control uses a different blob at every fixed path. Every
+layout also has one changing marker.
+
+```sh
+for layout in shared grouped alternating distinct; do
+  VISIBILITY_PROFILE=smoke VISIBILITY_LAYOUT="$layout" \
+    scripts/e2e/suites/benchmark/visibility_scaling.sh || exit 1
+done
+```
+
+The pinned client checks the actual base tree before measuring. For each
+layout, fetch stage and hash format, persistence on, off and repeated runs
+must agree on negotiation, object count and exact pack bytes. The received
+pack must contain exactly the missing objects. Compare timings within a
+layout across builds. Smoke runs establish correctness on small histories.
 
 The benchmark requests the same diagnostics as the clone ladder. A writer
 that reaches temporary-file staging reports `upload_visibility_write` after

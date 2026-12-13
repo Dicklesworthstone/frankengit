@@ -9,13 +9,31 @@ See `INDEXED_SEARCH_HTTP.md` for operator setup and the native protocol.
 ## Query and navigate
 
 Connect a source-read token, a complete commit-valued ref and the repository's
-SHA-1 or SHA-256 format. Choose an indexed mode and enter one whole ASCII word
-per line (or its exact lowercase hex bytes). Words contain only letters, digits
-and underscore; A-Z folds to a-z. Terms are sorted and deduplicated and every
-term must occur in the selected channel. There is no implicit substring, phrase,
-regex, symbol or Unicode-word interpretation. The normalized conjunction is
-shown with the results. Optional path prefixes remain lossless byte inputs and
-match slash-component boundaries, not arbitrary string prefixes.
+SHA-1 or SHA-256 format. Choose an indexed mode and enter one whole word per
+line as UTF-8 text or lowercase hex bytes. Set **Indexed words** to the profile
+used to build the index, even when the query contains only ASCII.
+
+- **ASCII** is the default. It accepts letters, digits and underscore and folds
+  A–Z to a–z. Existing queries keep their original wire format.
+- **Unicode 17** selects [Unicode word postings](UNICODE_SOURCE_SEARCH.md).
+  Letters, numbers, combining marks and underscore stay together. Enter
+  `東京` on one line and `İSTANBUL` on the next to require both words.
+  Lowercasing applies to each character independently. Composed and decomposed
+  spellings remain distinct. Invalid UTF-8 bytes in source files or paths
+  separate words.
+
+The browser displays the sorted, deduplicated conjunction. Path prefixes
+match slash-component boundaries on the original bytes. Standalone searches
+support both **Current Git source** and **Exact index snapshot**. In
+**Combined indexed search**, the profile applies to content, paths, excerpts
+and progressive results. Combined search defaults to an exact snapshot and
+has a [separate option for reuse after metadata changes](BROWSER_SOURCE_CONTEXT.md#reuse-after-metadata-changes).
+The optional Rust declaration name remains case-sensitive ASCII.
+
+Before its first Unicode request, the browser checks its word characters and
+lowercase mappings against the pinned Unicode 17 table digest. A mismatch
+stops the request. Changing the profile clears results and keeps the snapshot
+and index checkpoints. Selecting a different profile never rebuilds the index.
 
 Each result is one indexed regular file with its absolute document ID, raw path,
 blob identity, file size and the first byte span of every normalized query term.
@@ -31,6 +49,12 @@ Zero hits in such a result are not evidence that omitted files lack the term.
 The client validates the versioned omission inventory, shared corpus/result
 bounds and unchanged coverage across continuation and Initial channels before
 rendering it. Omission paths are rendered as text and never treated as commands.
+
+In [progressive search](BROWSER_SOURCE_CONTEXT.md#progressive-results), the
+first page of omitted files appears with the initial matches. A declaration
+limit shows both the byte offset and the declaration ceiling. File navigation
+and local paging wait for the stream to finish. If refinement fails, you can
+still inspect the retained omissions without repeating the search.
 
 Open a result to fetch its complete file in snapshot-pinned bounded pages. Only
 regular/executable files are accepted; symlinks are not followed. Every page must
@@ -51,7 +75,7 @@ query changes, disconnect and page exit.
 
 The first successful query selects a canonical source snapshot and an immutable
 index identity/authority-position pair. **Next indexed page** sends the original
-normalized query, source head, source commit, index token, index number and last
+profile, one bounded input spelling per term, source head, source commit, index token, index number and last
 absolute document ID. It does not reread the form or substitute the newest index.
 Both document IDs and raw paths must advance. Corpus metadata must stay fixed.
 The server's extra-hit guarantee permits continuation only after a full limited
@@ -78,11 +102,25 @@ literal/regex scanning. Those other modes remain explicit user choices.
 
 ## Limits and authority
 
-The browser admits 1-32 terms of at most 128 bytes, up to 128 prefixes (4096 bytes
+The browser admits 1–32 terms of at most 128 input bytes each. Unicode
+lowercase keys can occupy up to 384 bytes. The browser checks the original
+source span (up to 1,152 bytes), so the nine source bytes of `İSTANBUL` still
+highlight correctly when its lowercase key occupies ten bytes.
+
+When opening a hit or checking a complete Initial context, the browser
+reproduces content matches on the same byte snapshot it hashed. Long
+Unicode scans let the browser handle cancellation at 64 KiB boundaries,
+finishing the current scalar first. A word crossing a boundary keeps its
+original position and length. Cancelling the read discards partial checks.
+
+Other limits include up to 128 prefixes (4096 bytes
 each, 32 KiB combined), at most 100 documents per page, 16,777,216 native query
 work units and 33,554,432 index payload bytes per request. Users can narrow work
-and payload budgets. Complete-file navigation is at most 8 MiB in 64 KiB pages
-and can be narrowed separately; an oversized indexed hit remains a result but
+and payload budgets. Complete-file navigation uses the indexed size to request
+1 MiB pages for files of at least 1 MiB and 64 KiB pages for smaller files.
+Each response must match the pinned file size and exact requested range up to
+EOF. The 8 MiB navigation limit can be narrowed separately. An oversized
+indexed hit remains a result but
 cannot initiate a file download above that limit. Each read operation has one
 end-to-end deadline across all HTTP pages and verification work, in addition to
 per-request transport limits. JSON responses are bounded to 8 MiB.
@@ -99,8 +137,29 @@ server, index coverage, authority signatures or other documents.
 ## Executable evidence and limits
 
 ```sh
-node --test tests/browser/search-index.test.mjs tests/browser/search-index-view.test.mjs
+node --test tests/browser/search-index.test.mjs tests/browser/search-index-view.test.mjs tests/browser/search-unicode.test.mjs
 ```
+
+The Unicode tests exercise the browser controller and mounted controls with
+protocol fixtures. They check native blob identities, original spans, coverage
+and continuation pins. They require the project's pinned Node runtime.
+
+With `FG_NATIVE_BIN` set to an absolute path to `fg`, run
+`node --test scripts/tests/source_package_native.test.mjs` to check the
+checkout controller against a native listener. Both object formats place
+the first byte of `İ東京` at offset 65,535. Cancellation must interrupt
+verification and a retry must reproduce the original eight bytes while
+preserving the index omission.
+
+The real Chrome suite in `scripts/e2e/suites/browser/pages.sh` uses a
+prebuilt `FG_BIN`. It indexes a SHA-1 repository before creating an issue
+and a pull request, then selects Unicode 17 through the served page. The
+page must revalidate the unchanged commit, retain the original index token
+and highlight `İSTANBUL` and `東京` at the byte ranges read from a stock
+Git clone. A second grant without repository read permission must receive
+HTTP 403 on both literal and indexed search without requesting any blob.
+
+### Historical ASCII implementation run
 
 The implementation run passed 82 focused tests: 64 client/protocol cases and 18
 mounted-interface/import-route cases. The combined selected-file browser suite

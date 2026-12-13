@@ -20,14 +20,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
-use fgit_admission::AdmissionLimits;
+use fgit_admission::{AdmissionError, AdmissionLimits};
 use fgit_authority::IdempotencyKey;
 use fgit_forge::aggregate::{ExpectedVersion, PrincipalTokenNumber};
 use fgit_forge::event::account::{
     ACCOUNT_SESSION_TOKEN_PREFIX, AccountAction, AccountCommand, AccountIdentityKey,
     AccountSnapshot,
 };
-use fgit_forge::event::principal_token::{KNOWN_TOKEN_SCOPES, PrincipalTokenState};
+use fgit_forge::event::principal_token::{
+    KNOWN_TOKEN_SCOPES, PrincipalTokenAction, PrincipalTokenState,
+};
 use fgit_types::{DecisionOutcome, RefusalCode};
 use fgit_wire::smart_http::{
     BodyDecoder, BodyFraming, HttpError, HttpLimits, HttpVersion, head::Envelope,
@@ -53,10 +55,11 @@ pub(super) fn is_route(target: &str, repository_route: &[u8]) -> bool {
     let Some(suffix) = path.as_bytes().strip_prefix(repository_route) else {
         return false;
     };
-    suffix == ROUTE_PREFIX || suffix.starts_with(b"/api/v1/account/")
+    (suffix == ROUTE_PREFIX || suffix.starts_with(b"/api/v1/account/"))
+        && suffix != b"/api/v1/account/usage"
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 enum Endpoint {
     ShowAccount,
     ListTokens,
@@ -78,44 +81,63 @@ fn parse_endpoint(method: &str, target: &str, repository_route: &[u8]) -> Result
     };
     let rest = suffix.strip_prefix(ROUTE_PREFIX).ok_or(Status::NotFound)?;
     let rest = std::str::from_utf8(rest).map_err(|_| Status::BadRequest)?;
-    match (method, rest) {
-        ("GET", "") => Ok(Endpoint::ShowAccount),
-        ("GET", "/tokens") => Ok(Endpoint::ListTokens),
-        ("POST", "/tokens") => Ok(Endpoint::CreateToken),
-        ("GET", "/ssh-keys") => Ok(Endpoint::ListSshKeys),
-        ("POST", "/ssh-keys") => Ok(Endpoint::AddSshKey),
-        ("POST", "/sessions/end") => Ok(Endpoint::EndCurrentSession),
-        ("POST", "/sessions/end-all") => Ok(Endpoint::EndAllSessions),
-        ("DELETE", path) if path.starts_with("/tokens/") => {
-            let num_str = &path["/tokens/".len()..];
-            let num = parse_u64_id(num_str)
+    if rest.is_empty() {
+        return match method {
+            "GET" => Ok(Endpoint::ShowAccount),
+            _ => Err(Status::Method),
+        };
+    }
+    let Some(trimmed) = rest.strip_prefix('/') else {
+        return Err(Status::NotFound);
+    };
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    match segments.as_slice() {
+        ["tokens"] => match method {
+            "GET" => Ok(Endpoint::ListTokens),
+            "POST" => Ok(Endpoint::CreateToken),
+            _ => Err(Status::Method),
+        },
+        ["tokens", id] if method == "DELETE" => {
+            let num = parse_u64_id(id)
                 .and_then(PrincipalTokenNumber::try_new)
                 .ok_or(Status::BadRequest)?;
             Ok(Endpoint::RevokeToken(num))
         }
-        ("POST", path) if path.starts_with("/tokens/") && path.ends_with("/revoke") => {
-            let num_str = &path["/tokens/".len()..path.len() - "/revoke".len()];
-            let num = parse_u64_id(num_str)
-                .and_then(PrincipalTokenNumber::try_new)
-                .ok_or(Status::BadRequest)?;
-            Ok(Endpoint::RevokeToken(num))
+        ["tokens", id] if parse_u64_id(id).is_some() => Err(Status::Method),
+        ["tokens", id, "revoke"] => match method {
+            "POST" => {
+                let num = parse_u64_id(id)
+                    .and_then(PrincipalTokenNumber::try_new)
+                    .ok_or(Status::BadRequest)?;
+                Ok(Endpoint::RevokeToken(num))
+            }
+            _ => Err(Status::Method),
+        },
+        ["ssh-keys"] => match method {
+            "GET" => Ok(Endpoint::ListSshKeys),
+            "POST" => Ok(Endpoint::AddSshKey),
+            _ => Err(Status::Method),
+        },
+        ["ssh-keys", id] if method == "DELETE" => {
+            let key_id = parse_u64_id(id).ok_or(Status::BadRequest)?;
+            Ok(Endpoint::RemoveSshKey(key_id))
         }
-        ("DELETE", path) if path.starts_with("/ssh-keys/") => {
-            let id_str = &path["/ssh-keys/".len()..];
-            let id = parse_u64_id(id_str).ok_or(Status::BadRequest)?;
-            Ok(Endpoint::RemoveSshKey(id))
-        }
-        ("POST", path) if path.starts_with("/ssh-keys/") && path.ends_with("/remove") => {
-            let id_str = &path["/ssh-keys/".len()..path.len() - "/remove".len()];
-            let id = parse_u64_id(id_str).ok_or(Status::BadRequest)?;
-            Ok(Endpoint::RemoveSshKey(id))
-        }
-        (_, "" | "/tokens" | "/ssh-keys" | "/sessions/end" | "/sessions/end-all") => {
-            Err(Status::Method)
-        }
-        (_, path) if path.starts_with("/tokens/") || path.starts_with("/ssh-keys/") => {
-            Err(Status::Method)
-        }
+        ["ssh-keys", id] if parse_u64_id(id).is_some() => Err(Status::Method),
+        ["ssh-keys", id, "remove"] => match method {
+            "POST" => {
+                let key_id = parse_u64_id(id).ok_or(Status::BadRequest)?;
+                Ok(Endpoint::RemoveSshKey(key_id))
+            }
+            _ => Err(Status::Method),
+        },
+        ["sessions", "end"] => match method {
+            "POST" => Ok(Endpoint::EndCurrentSession),
+            _ => Err(Status::Method),
+        },
+        ["sessions", "end-all"] => match method {
+            "POST" => Ok(Endpoint::EndAllSessions),
+            _ => Err(Status::Method),
+        },
         _ => Err(Status::NotFound),
     }
 }
@@ -209,7 +231,12 @@ pub(super) fn serve(
     let deadline =
         GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
     let lanes = profile.identity_lanes();
-    let node = lanes.lease().ok_or(Status::Unavailable)?;
+    let node = lanes
+        .lease_with_cancel(&|| !deadline.expired())
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+            _ => Status::Unavailable,
+        })?;
     let context = node.session_request_context(&deadline);
 
     let auth_result = drive_request_while(
@@ -345,7 +372,74 @@ impl EndpointError {
             AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. } => {
                 Self::bad_request(cause, message)
             }
-            AccountOperationRefusal::Transport(err) => Self::Unavailable(err.to_string()),
+            AccountOperationRefusal::CapacityCapExceeded(refusal) => match refusal.cap_kind {
+                crate::capacity_quota::CapacityCapKind::WriteCeiling => Self::Client {
+                    code: 429,
+                    line: "429 Too Many Requests",
+                    cause,
+                    message,
+                },
+                crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                | crate::capacity_quota::CapacityCapKind::RepositorySize => Self::Client {
+                    code: 413,
+                    line: "413 Content Too Large",
+                    cause,
+                    message,
+                },
+                crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                    Self::forbidden(cause, message)
+                }
+            },
+            AccountOperationRefusal::Transport(err) => Self::from_transport(*err),
+        }
+    }
+
+    fn from_transport(err: crate::NodeReceiveTransportRefusal) -> Self {
+        match &err {
+            crate::NodeReceiveTransportRefusal::Admission(adm) => match adm.as_ref() {
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::CanonicalFramingInvalid | RefusalCode::EvidenceInvalid,
+                )
+                | AdmissionError::Request(_)
+                | AdmissionError::Identity(_) => {
+                    Self::bad_request("invalid_input", err.to_string())
+                }
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceStale) => {
+                    Self::conflict("conflict", err.to_string())
+                }
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::ProtectedRefTransitionDenied
+                    | RefusalCode::CapabilityScopeViolation,
+                ) => Self::forbidden("scope_not_granted", err.to_string()),
+                _ => Self::Unavailable(err.to_string()),
+            },
+            crate::NodeReceiveTransportRefusal::Unauthenticated => Self::Client {
+                code: 401,
+                line: "401 Unauthorized",
+                cause: "unauthenticated",
+                message: err.to_string(),
+            },
+            crate::NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => {
+                let (code, line) = match refusal.cap_kind {
+                    crate::capacity_quota::CapacityCapKind::WriteCeiling => {
+                        (429, "429 Too Many Requests")
+                    }
+                    crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                    | crate::capacity_quota::CapacityCapKind::RepositorySize => {
+                        (413, "413 Content Too Large")
+                    }
+                    crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                        (403, "403 Forbidden")
+                    }
+                };
+                Self::Client {
+                    code,
+                    line,
+                    cause: refusal.refusal_cause(),
+                    message: refusal.to_string(),
+                }
+            }
+            _ => Self::Unavailable(err.to_string()),
         }
     }
 }
@@ -531,6 +625,21 @@ fn execute_endpoint(
                     ));
                 }
             };
+            let mut normalized_scopes = scopes.clone();
+            normalized_scopes.sort();
+            normalized_scopes.dedup();
+            PrincipalTokenAction::Create {
+                principal: session.principal,
+                token_sha256: [1_u8; 32],
+                scopes: normalized_scopes,
+                ref_scope_spec: ref_scope.clone(),
+                expires_at,
+                label: label.clone(),
+            }
+            .validate()
+            .map_err(|err| {
+                EndpointError::bad_request("invalid_input", format!("invalid token request: {err}"))
+            })?;
             let idem_key = resolve_idempotency_key(&fields, "acct-tok-create")?;
             let recv_session = session.receive_session(idem_key);
             let issued = drive_request_while(
@@ -583,6 +692,16 @@ fn execute_endpoint(
                 .and_then(JsonValue::as_str)
                 .unwrap_or("revoked by account session")
                 .to_owned();
+            PrincipalTokenAction::Revoke {
+                reason: reason.clone(),
+            }
+            .validate()
+            .map_err(|err| {
+                EndpointError::bad_request(
+                    "invalid_input",
+                    format!("invalid revoke request: {err}"),
+                )
+            })?;
             let idem_key = resolve_idempotency_key(&fields, "acct-tok-revoke")?;
             let recv_session = session.receive_session(idem_key);
             let (tx_id, terminal) = drive_request_while(
@@ -704,6 +823,12 @@ fn execute_endpoint(
                     label: label.clone(),
                 },
             };
+            command.action.validate().map_err(|err| {
+                EndpointError::bad_request(
+                    "invalid_input",
+                    format!("invalid SSH key request: {err}"),
+                )
+            })?;
             let (tx_id, terminal) = drive_request_while(
                 node,
                 context,
@@ -715,7 +840,7 @@ fn execute_endpoint(
                 ),
                 &mut keep_running,
             )
-            .map_err(|e| EndpointError::Unavailable(e.to_string()))?;
+            .map_err(EndpointError::from_transport)?;
             match terminal.outcome {
                 DecisionOutcome::Committed { .. } => {
                     let body = format!(
@@ -784,6 +909,12 @@ fn execute_endpoint(
                 expected_version: ExpectedVersion::Exactly(account.version),
                 action: AccountAction::RemoveSshKey { key_id, reason },
             };
+            command.action.validate().map_err(|err| {
+                EndpointError::bad_request(
+                    "invalid_input",
+                    format!("invalid remove SSH key request: {err}"),
+                )
+            })?;
             let (tx_id, terminal) = drive_request_while(
                 node,
                 context,
@@ -795,7 +926,7 @@ fn execute_endpoint(
                 ),
                 &mut keep_running,
             )
-            .map_err(|e| EndpointError::Unavailable(e.to_string()))?;
+            .map_err(EndpointError::from_transport)?;
             match terminal.outcome {
                 DecisionOutcome::Committed { .. } => {
                     let body = format!(
@@ -833,6 +964,12 @@ fn execute_endpoint(
                     reason,
                 },
             };
+            command.action.validate().map_err(|err| {
+                EndpointError::bad_request(
+                    "invalid_input",
+                    format!("invalid end session request: {err}"),
+                )
+            })?;
             let (tx_id, terminal) = drive_request_while(
                 node,
                 context,
@@ -844,7 +981,7 @@ fn execute_endpoint(
                 ),
                 &mut keep_running,
             )
-            .map_err(|e| EndpointError::Unavailable(e.to_string()))?;
+            .map_err(EndpointError::from_transport)?;
             match terminal.outcome {
                 DecisionOutcome::Committed { .. } => {
                     let body = format!(
@@ -879,6 +1016,12 @@ fn execute_endpoint(
                 expected_version: ExpectedVersion::Exactly(account.version),
                 action: AccountAction::EndAllSessions { reason },
             };
+            command.action.validate().map_err(|err| {
+                EndpointError::bad_request(
+                    "invalid_input",
+                    format!("invalid end-all sessions request: {err}"),
+                )
+            })?;
             let (tx_id, terminal) = drive_request_while(
                 node,
                 context,
@@ -890,7 +1033,7 @@ fn execute_endpoint(
                 ),
                 &mut keep_running,
             )
-            .map_err(|e| EndpointError::Unavailable(e.to_string()))?;
+            .map_err(EndpointError::from_transport)?;
             match terminal.outcome {
                 DecisionOutcome::Committed { .. } => {
                     let body = format!(
@@ -1016,6 +1159,16 @@ fn write_account_refusal(
         AccountOperationRefusal::DuplicateSshKey
         | AccountOperationRefusal::RepositoryAlreadyOwned(_) => (409, "409 Conflict"),
         AccountOperationRefusal::AgentCredentialLifetimeExceeded { .. } => (400, "400 Bad Request"),
+        AccountOperationRefusal::CapacityCapExceeded(refusal) => match refusal.cap_kind {
+            crate::capacity_quota::CapacityCapKind::WriteCeiling => (429, "429 Too Many Requests"),
+            crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+            | crate::capacity_quota::CapacityCapKind::RepositorySize => {
+                (413, "413 Content Too Large")
+            }
+            crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                (403, "403 Forbidden")
+            }
+        },
         AccountOperationRefusal::Transport(_) => return Err(Status::Unavailable),
     };
     write_refusal(
@@ -1500,5 +1653,96 @@ mod tests {
         }
         let line = format!("ssh-ed25519 {b64} alice@host");
         assert_eq!(parse_ed25519_key_input(&line).unwrap(), raw);
+    }
+
+    #[test]
+    fn parse_endpoint_never_panics_on_missing_or_empty_id_segments() {
+        let route = b"/acme/repo.git";
+        // Exact crash reproducers from batch_verify (must never slice backwards or panic).
+        assert_eq!(
+            parse_endpoint("POST", "/acme/repo.git/api/v1/account/tokens/revoke", route),
+            Err(Status::NotFound)
+        );
+        assert_eq!(
+            parse_endpoint(
+                "POST",
+                "/acme/repo.git/api/v1/account/tokens//revoke",
+                route
+            ),
+            Err(Status::BadRequest)
+        );
+        assert_eq!(
+            parse_endpoint(
+                "POST",
+                "/acme/repo.git/api/v1/account/ssh-keys/remove",
+                route
+            ),
+            Err(Status::NotFound)
+        );
+        assert_eq!(
+            parse_endpoint(
+                "POST",
+                "/acme/repo.git/api/v1/account/ssh-keys//remove",
+                route
+            ),
+            Err(Status::BadRequest)
+        );
+        assert_eq!(
+            parse_endpoint("DELETE", "/acme/repo.git/api/v1/account/tokens/", route),
+            Err(Status::BadRequest)
+        );
+        assert_eq!(
+            parse_endpoint("DELETE", "/acme/repo.git/api/v1/account/ssh-keys/", route),
+            Err(Status::BadRequest)
+        );
+        assert_eq!(
+            parse_endpoint(
+                "POST",
+                "/acme/repo.git/api/v1/account/tokens/0/revoke",
+                route
+            ),
+            Err(Status::BadRequest)
+        );
+        assert_eq!(
+            parse_endpoint(
+                "GET",
+                "/acme/repo.git/api/v1/account/tokens/1/revoke",
+                route
+            ),
+            Err(Status::Method)
+        );
+        assert_eq!(
+            parse_endpoint("GET", "/acme/repo.git/api/v1/account/tokens/1", route),
+            Err(Status::Method)
+        );
+        // Valid positive twins.
+        assert_eq!(
+            parse_endpoint(
+                "POST",
+                "/acme/repo.git/api/v1/account/tokens/1/revoke",
+                route
+            ),
+            Ok(Endpoint::RevokeToken(PrincipalTokenNumber::FIRST))
+        );
+        assert_eq!(
+            parse_endpoint("DELETE", "/acme/repo.git/api/v1/account/tokens/1", route),
+            Ok(Endpoint::RevokeToken(PrincipalTokenNumber::FIRST))
+        );
+        assert_eq!(
+            parse_endpoint(
+                "POST",
+                "/acme/repo.git/api/v1/account/ssh-keys/7/remove",
+                route
+            ),
+            Ok(Endpoint::RemoveSshKey(7))
+        );
+        assert_eq!(
+            parse_endpoint("DELETE", "/acme/repo.git/api/v1/account/ssh-keys/7", route),
+            Ok(Endpoint::RemoveSshKey(7))
+        );
+        assert_eq!(
+            parse_endpoint("GET", "/acme/repo.git/api/v1/account", route),
+            Ok(Endpoint::ShowAccount)
+        );
     }
 }

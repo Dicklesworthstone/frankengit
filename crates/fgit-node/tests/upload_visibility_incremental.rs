@@ -450,6 +450,24 @@ fn smart_http_persists_across_restart_and_maintains_incrementally_across_pushes_
         assert!(!body_del.contains("refs/heads/feat"));
         assert!(body_del.contains(&format!("{tip2} refs/heads/main")));
 
+        // In contrast to feat2, tip1 remains reachable through main.
+        let merged = "refs/heads/merged";
+        let before = obs2.upload_visibility_persistence_stats();
+        http_push(addr2, &route, format, zero_oid(format), tip1, merged, &[]);
+        let (head, both) = http_v2_ls_refs(addr2, &route);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(both.contains(&format!("{tip1} {merged}")));
+        assert!(both.contains(&format!("{tip2} refs/heads/main")));
+        http_push(addr2, &route, format, tip1, zero_oid(format), merged, &[]);
+        let (head, removed) = http_v2_ls_refs(addr2, &route);
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(removed, body_del);
+        let after = obs2.upload_visibility_persistence_stats();
+        assert_eq!(after.full_walks, before.full_walks);
+        assert_eq!(after.incremental_deltas, before.incremental_deltas + 2);
+        // Small graphs still save exact checkpoints on both advances.
+        assert_eq!(after.persisted_writes, before.persisted_writes + 2);
+
         stop2.store(true, Ordering::Release);
         server2.join().unwrap();
         obs2.shutdown().unwrap();

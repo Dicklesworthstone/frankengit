@@ -128,17 +128,24 @@ database row or credential file of record:
   (`/api/v1/account`, `/api/v1/account/tokens`, `/api/v1/account/ssh-keys`,
   `/api/v1/account/sessions/end`, `/api/v1/account/sessions/end-all`) verifies
   the session live via `fgit_identity::session::Session::establish` and
-  `Session::authorize` (maximum lifetime 7 days, no cache). `EndSession` and
-  atomic `EndAllSessions` take effect on the very next request across every
-  route of the account.
+  `Session::authorize` across the closed half-open window `[issued_at, expires_at)`
+  (maximum lifetime 7 days, no cache). Expired-but-unended sessions do not
+  count against the 128-session concurrent cap. `EndSession` and atomic
+  `EndAllSessions` take effect on the very next request across every route of
+  the account.
 - **Account personal access tokens, SSH keys, and sponsored agent credentials**:
   - Account PATs reuse canonical `AggregateId::PrincipalToken` (`fg_pat_<64hex>`)
     bound to the account's `PrincipalId` (`fg account token create|list|revoke`
-    and HTTP self-management).
+    and HTTP self-management). On both shared-authority and single-repository
+    nodes, account-bound PATs and account SSH keys require canonical repository
+    ownership (or explicit administrator status on the primary node for PATs)
+    and fail closed on unowned repositories.
   - Account SSH public keys commit to `AggregateId::Account` (validated Ed25519;
     duplicate keys across accounts are refused with `duplicate_ssh_key`;
-    removed keys immediately fail closed with `DeployKeyRefusal::Revoked` in
-    `CanonicalDeployKeyAuthorizer` without file fallback).
+    a key removed by the repository's owning account immediately fails closed
+    with `DeployKeyRefusal::Revoked` in `CanonicalDeployKeyAuthorizer` without
+    file fallback, while an unrelated account removing a key never shadows the
+    repository's own canonical deploy keys).
   - Account sponsored agent credentials reuse canonical
     `AggregateId::AgentCredential` (`fgagent_<64hex>`) with `sponsor = account.principal`,
     enforcing the 30-day maximum lifetime (`2_592_000` seconds).
@@ -146,10 +153,16 @@ database row or credential file of record:
     authority node (`--identity-storage-root`, `--identity-tenant`,
     `--identity-repository`) so one canonical revocation applies on the very
     next request across every repository route and transport.
-  - Derived `frankengit-http-credentials-v3` and `frankengit-ssh-deploy-keys-v2`
-    files can be deterministically regenerated atomically from canonical state
-    (`fg account render-credentials`), reproducing exact grants with zero
-    file-only credentials.
+  - Derived `frankengit-http-credentials-v4` (preserving every canonical token
+    scope including `source-*` and `milestones-*`, plus per-token `never` or
+    `expires:<unix_secs>` expiry enforced on read) and
+    `frankengit-ssh-deploy-keys-v2` files can be deterministically regenerated
+    atomically from canonical state (`fg account render-credentials`),
+    reproducing exact grants with zero file-only credentials.
+  - Non-claim: account, token, and deploy-key aggregate reads currently share
+    the repository-wide `event_history::HistoryReadLimits::DEFAULT` (`65,536`
+    events) replay envelope pending bounded-history checkpoint reads
+    (`frankengit-root-doctrine-x2mv.4.7`).
 - **Canonical repository ownership encoding choice and rationale
   (`AggregateId::RepositoryOwnership(RepositoryId)`, stream `repo-owner/<32hex>`, wire kind `42`)**:
   repository ownership is encoded as its own single-version immutable aggregate

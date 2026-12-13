@@ -97,7 +97,11 @@ object-visibility or policy authority.
 
 After the wait, the node materializes a fresh authenticated head and passes the
 quarantine once to the ordinary native validator. Cancellation during the wait
-is checked again before the handoff. Native object validation, staging, sealing
+is checked again before the handoff. The gate checks the work clock under the
+lock even when a slot is free, including after speculative placement. A stopped
+request leaves the slot available, wakes another waiter and returns the
+pre-admission `writer_capacity` refusal. Only granted permits contribute to
+the wait histogram. Native object validation, staging, sealing
 and publication still use the existing one-writer envelope. A malformed pack
 cannot spend that capacity, and a successful or ambiguous authority result is
 not rewritten because response delivery is cancelled. This preparation split
@@ -122,7 +126,12 @@ member, including its trailer, before releasing any reply. Cancellation,
 truncated framing, corrupt compression and resource limits still refuse.
 Receive probes create no quarantine handoff, terminal decision or session
 binding; consuming a probe through a probe-unaware handoff still refuses.
-Authentication, route and service permissions apply to every probe.
+Authentication, route and service permissions apply to every probe. A complete
+probe counts as an HTTP request and uses the ordinary connection, body and
+time limits. It leaves both the listener's shared mutation quota and the
+node's push quota available for the subsequent push. For chunked or four-byte
+bodies the decoder charges both quotas on the first non-probe payload before
+Git parsing. The listener still charges known pushes before `100 Continue`.
 
 The `frankengit-wh86.1` regressions extend the original `frankengit-wh86`
 scope: split transport reads, both native hash domains, upload protocols

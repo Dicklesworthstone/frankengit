@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile, readdir, unlink, lstat, link, symlink, mkdir, rename, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { directory } from '../../scripts/lib/branch-bootstrap-store.mjs';
+import { directory, journal, lifetime, loadBootstrap, reserve } from '../../scripts/lib/branch-bootstrap-store.mjs';
 import { prepareBootstrap, bootstrapStatus, runBootstrap } from '../../scripts/lib/branch-bootstrap.mjs';
 import { BOOTSTRAP_LIMITS as L, selection, createRequest, checkedRequest, canonical, encode, hash, parse, publication, operateBranch }
   from '../../scripts/lib/branch-bootstrap-protocol.mjs';
@@ -134,6 +135,45 @@ test('whole invocation cancellation retains prior confirmed operations',async t=
   await assert.rejects(runBootstrap({...f.run,signal:stop.signal}));const s=await status(f);assert.equal(s.committed,1);assert.equal(s.current.attempts,1);
   const done=await runBootstrap(f.run);assert.equal(done.complete,true);assert.equal(f.posts(),3);
 });
+for (const format of ['sha1','sha256']) for (const phase of ['before reservation','after mkdir','after start']) {
+  test(format+' cancellation '+phase+' preserves readable branch custody', async t => {
+    const f=await prepared(t,{format,branches:1}), original=await readFile(requestFile(f));
+    const start=attemptFile(f,1,'started.json'), stop=new AbortController();
+    const life=lifetime({signal:stop.signal});
+    try {
+      const loaded=await loadBootstrap(f.p.workdir,f.p.plan_sha256,life,true);
+      const state=await journal(loaded,life,true);
+      // Stop at the first cancellation checkpoint where the chosen filesystem
+      // effect is observable. No timer, mocked write or server delay.
+      const check=()=>{
+        if (phase==='before reservation' || existsSync(phase==='after mkdir' ? dirname(start) : start)) {
+          stop.abort(new Error('stop reservation'));
+        }
+        life.check();
+      };
+      await assert.rejects(reserve(loaded,state,0,'send',{check}),/stop reservation/);
+    } finally { life.close(); }
+    const saved=await status(f);
+    assert.equal(f.requests.length,0);
+    assert.deepEqual(await readFile(requestFile(f)),original);
+    if (phase==='before reservation') {
+      assert.equal(saved.state,'ready');
+      assert.equal(saved.attempts,0);
+      assert.equal((await runBootstrap(f.run)).complete,true);
+    } else {
+      assert.equal(saved.state,'unresolved');
+      assert.equal(saved.unsettled_attempts,1);
+      assert.equal(saved.current.key,canonical(original).key);
+      assert.deepEqual(await readdir(dirname(start)),['started.json']);
+      const recovered=await runBootstrap(f.run);
+      assert.equal(recovered.state,'unresolved');
+      assert.equal(f.posts(),0);
+      assert.equal((await runBootstrap({...f.run,retryKey:saved.current.key})).complete,true);
+    }
+    assert.equal(f.posts(),1);
+    assert.equal(f.requests.find(r=>r.path.endsWith('/create')).key,canonical(original).key);
+  });
+}
 test('missing result after process loss is recovered without resending',async t=>{
   const f=await prepared(t,{branches:1});await runBootstrap(f.run);await unlink(attemptFile(f,1,'result.json'));
   const s=await status(f);assert.equal(s.state,'unresolved');assert.equal(s.unsettled_attempts,1);

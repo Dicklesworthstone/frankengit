@@ -127,7 +127,7 @@ where
     .await
 }
 
-struct AccountValidation;
+pub(super) struct AccountValidation;
 
 impl<S, P> metadata::MetadataValidation<S, P> for AccountValidation
 where

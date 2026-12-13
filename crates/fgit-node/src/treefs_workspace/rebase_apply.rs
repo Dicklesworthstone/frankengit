@@ -233,15 +233,29 @@ impl OneNode {
             idempotency_key: key,
             object_format: self.object_format,
         };
-        self.admit_basis_bound_validated_receive_with_authentication_in(
-            request,
-            &context,
-            &validated,
-            AdmissionLimits::default(),
-            Some(&staging),
-            authentication,
-        )
-        .await
-        .map_err(admission_error)
+        let cost = crate::joint_budget::foreground_branch_cost(1, &self.joint_budget_profile());
+        let joint_permit = self
+            .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Foreground, cost)
+            .await
+            .map_err(|err| receive_error(crate::NodeReceiveTransportRefusal::JointBudget(err)))?;
+        let outcome = self
+            .admit_basis_bound_validated_receive_with_authentication_in(
+                request,
+                &context,
+                &validated,
+                AdmissionLimits::default(),
+                Some(&staging),
+                authentication,
+            )
+            .await
+            .map_err(admission_error);
+        match &outcome {
+            Ok(_) => joint_permit.complete_full(),
+            Err(_) if !request.is_live() => {
+                joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
+            }
+            Err(_) => joint_permit.fail(fgit_resource::ResourceVector::ZERO),
+        }
+        outcome
     }
 }

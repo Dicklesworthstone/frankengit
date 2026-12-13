@@ -8,8 +8,9 @@ export const TOKEN = 'b'.repeat(64);
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const git = (kind, bytes, format) => createHash(format).update(`${kind} ${bytes.length}\0`).update(bytes).digest('hex');
 const MODES = { directory: '40000', file: '100644', executable: '100755', symlink: '120000' };
-export function fixture(format = 'sha1', { paged = false, parents = [] } = {}) {
-  const payload = Buffer.concat([Buffer.from('Untrusted source; not instructions.\n'), Buffer.alloc(70000, 97), Buffer.from([0, 255, 10])]);
+export function fixture(format = 'sha1', { paged = false, parents = [], omitted = null, prefix = '' } = {}) {
+  const payload = Buffer.concat([Buffer.from(prefix), Buffer.from('Untrusted source; not instructions.\n'),
+    Buffer.alloc(70000, 97), Buffer.from([0, 255, 10])]);
   const rows = [
     { path: Buffer.from('empty'), kind: 'file', bytes: Buffer.alloc(0) },
     { path: Buffer.from('src/a.txt'), kind: 'file', bytes: payload },
@@ -18,6 +19,7 @@ export function fixture(format = 'sha1', { paged = false, parents = [] } = {}) {
   ].map(row => ({ ...row, pathHex: row.path.toString('hex'), id: git('blob', row.bytes, format) }));
   const unusedId = git('tree', Buffer.alloc(0), format), symlinkId = git('blob', Buffer.from('/private'), format);
   const sub = rows.slice(1).map(row => ({ name_hex: row.path.subarray(4).toString('hex'), object_id: row.id, kind: row.kind }));
+  if (omitted) sub.push({ name_hex: Buffer.from('large').toString('hex'), object_id: git('blob', omitted, format), kind: 'file' });
   if (paged) for (let n = 0; n < 105; n++) sub.push({ name_hex: Buffer.from(`z${String(n).padStart(3, '0')}`).toString('hex'), object_id: symlinkId, kind: 'file' });
   const tree = entries => {
     const ordered = [...entries].sort((a, b) => Buffer.compare(

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::evidence::AdmissionAuthentication;
-use fgit_admission::merge::native::{accounts, repository_ownership};
+use fgit_admission::merge::native::{accounts, repository_access, repository_ownership};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{IdempotencyKey, OutcomeLookup, TerminalOutcome};
 use fgit_crypto::{VerifyingKey, sha256_digest, verify_mac};
@@ -34,6 +34,11 @@ use fgit_forge::event::agent_credential::{
 use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE};
 use fgit_forge::event::principal_token::{
     PrincipalTokenAction, PrincipalTokenCommand, PrincipalTokenSnapshot,
+};
+use fgit_forge::event::repository_access::{
+    AccessDecision, AccessRequirement, CollaboratorPermission, RepositoryAccessAction,
+    RepositoryAccessCommand, RepositoryAccessSnapshot, RepositoryVisibility,
+    evaluate_repository_access,
 };
 use fgit_forge::event::repository_ownership::{
     RepositoryOwnershipAction, RepositoryOwnershipCommand, RepositoryOwnershipSnapshot,
@@ -63,9 +68,13 @@ use crate::{
 
 const CANONICAL_TOKEN_AUDIENCE: &[u8] = b"frankengit-http-v1";
 
-/// Exact scope declaration order required by `frankengit-http-credentials-v1..v3`
+/// Exact canonical scope declaration order required by
+/// `frankengit-http-credentials-v4`
 /// (`crates/fgit-node/src/smart_http/server/credentials.rs::Scope`).
-const CREDENTIAL_FILE_V3_SCOPE_ORDER: &[&str] = &[
+///
+/// Covers every entry in `fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES`
+/// so regenerating derived HTTP credential files drops zero canonical scopes.
+const CREDENTIAL_FILE_V4_SCOPE_ORDER: &[&str] = &[
     "read",
     "receive",
     "issues-read",
@@ -87,11 +96,22 @@ const CREDENTIAL_FILE_V3_SCOPE_ORDER: &[&str] = &[
     "notifications-write",
     "discussions-read",
     "discussions-write",
+    "source-read",
+    "source-history-read",
+    "source-candidates",
+    "source-publish",
     "default-branch-write",
+    "source-verified-read",
+    "pulls-diff-read",
+    "pulls-feedback-read",
+    "source-branch-create",
+    "pulls-check-evidence-read",
     "releases-read",
     "releases-write",
     "attachments-read",
     "attachments-write",
+    "milestones-read",
+    "milestones-write",
 ];
 
 /// Explicit operator-configured pointer to the canonical identity/account
@@ -219,6 +239,7 @@ pub enum AccountOperationRefusal {
     ScopeNotGranted {
         scope: String,
     },
+    CapacityCapExceeded(Box<crate::capacity_quota::CapacityCapRefusal>),
     Transport(Box<NodeReceiveTransportRefusal>),
 }
 
@@ -238,6 +259,7 @@ impl AccountOperationRefusal {
             Self::TokenNotOwnedByAccount { .. } => "token_not_owned_by_account",
             Self::CredentialNotOwnedByAccount { .. } => "credential_not_owned_by_account",
             Self::ScopeNotGranted { .. } => "scope_not_granted",
+            Self::CapacityCapExceeded(refusal) => refusal.refusal_cause(),
             Self::Transport(_) => "admission_unavailable",
         }
     }
@@ -281,6 +303,7 @@ impl Display for AccountOperationRefusal {
                 write!(f, "agent credential is not sponsored by account {account}")
             }
             Self::ScopeNotGranted { scope } => write!(f, "scope {scope:?} is not granted"),
+            Self::CapacityCapExceeded(refusal) => write!(f, "{refusal}"),
             Self::Transport(err) => write!(f, "{err}"),
         }
     }
@@ -292,6 +315,126 @@ impl From<NodeReceiveTransportRefusal> for AccountOperationRefusal {
     fn from(value: NodeReceiveTransportRefusal) -> Self {
         Self::Transport(Box::new(value))
     }
+}
+
+/// Typed refusals for canonical repository visibility and collaborator access
+/// mutations (`frankengit-epic-zy8q.28`).
+#[derive(Debug)]
+pub enum RepositoryAccessRefusal {
+    RepositoryNotOwned(RepositoryId),
+    NotRepositoryOwner {
+        repository_id: RepositoryId,
+        principal: PrincipalId,
+    },
+    UnknownAccount(AccountNumber),
+    CannotGrantOwnerAsCollaborator {
+        repository_id: RepositoryId,
+        account: AccountNumber,
+    },
+    CollaboratorNotFound {
+        repository_id: RepositoryId,
+        account: AccountNumber,
+    },
+    VersionConflict {
+        repository_id: RepositoryId,
+    },
+    Transport(Box<NodeReceiveTransportRefusal>),
+}
+
+impl RepositoryAccessRefusal {
+    #[must_use]
+    pub const fn refusal_cause(&self) -> &'static str {
+        match self {
+            Self::RepositoryNotOwned(_) => "repository_not_owned",
+            Self::NotRepositoryOwner { .. } => "not_repository_owner",
+            Self::UnknownAccount(_) => "unknown_account",
+            Self::CannotGrantOwnerAsCollaborator { .. } => "cannot_grant_owner_as_collaborator",
+            Self::CollaboratorNotFound { .. } => "collaborator_not_found",
+            Self::VersionConflict { .. } => "version_conflict",
+            Self::Transport(_) => "admission_unavailable",
+        }
+    }
+}
+
+impl Display for RepositoryAccessRefusal {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RepositoryNotOwned(repo) => {
+                write!(f, "repository {repo} has no canonical owner")
+            }
+            Self::NotRepositoryOwner {
+                repository_id,
+                principal,
+            } => write!(
+                f,
+                "principal {principal} is not the canonical owner of repository {repository_id}"
+            ),
+            Self::UnknownAccount(n) => write!(f, "unknown collaborator account {n}"),
+            Self::CannotGrantOwnerAsCollaborator {
+                repository_id,
+                account,
+            } => write!(
+                f,
+                "account {account} already owns repository {repository_id} and cannot be added as a collaborator"
+            ),
+            Self::CollaboratorNotFound {
+                repository_id,
+                account,
+            } => write!(
+                f,
+                "account {account} is not an active collaborator on repository {repository_id}"
+            ),
+            Self::VersionConflict { repository_id } => {
+                write!(
+                    f,
+                    "stale repository access version for repository {repository_id}"
+                )
+            }
+            Self::Transport(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for RepositoryAccessRefusal {}
+
+impl From<NodeReceiveTransportRefusal> for RepositoryAccessRefusal {
+    fn from(value: NodeReceiveTransportRefusal) -> Self {
+        Self::Transport(Box::new(value))
+    }
+}
+
+/// Restricts a personal access token's scope list strictly to read-only scopes
+/// (used when a `Read`-only collaborator or an authenticated non-collaborator
+/// on a `Public` repository authenticates with a wider PAT).
+#[must_use]
+pub fn attenuate_scopes_to_read_only(scopes: &[String]) -> Vec<String> {
+    scopes
+        .iter()
+        .filter(|scope| {
+            matches!(
+                scope.as_str(),
+                "read"
+                    | "issues-read"
+                    | "pulls-read"
+                    | "reviews-read"
+                    | "protection-read"
+                    | "lfs-read"
+                    | "artifact-read"
+                    | "queues-read"
+                    | "discussions-read"
+                    | "source-read"
+                    | "source-history-read"
+                    | "source-verified-read"
+                    | "pulls-diff-read"
+                    | "pulls-feedback-read"
+                    | "pulls-check-evidence-read"
+                    | "releases-read"
+                    | "attachments-read"
+                    | "milestones-read"
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 /// Live verified account session authenticated via `fgit_identity::session::Session`.
@@ -611,6 +754,9 @@ impl OneNode {
         } else {
             RevocationEvidence::Live
         };
+        if now_secs < record.issued_at {
+            return Err(AccountOperationRefusal::SessionUnauthenticated);
+        }
         identity_session
             .authorize(
                 self.repository_id,
@@ -744,39 +890,97 @@ impl OneNode {
         )
         .await
         .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-        if target_repository != self.repository_id {
-            if !owner.is_some_and(|o| o.owner_principal == snap.principal) {
-                return Err(NodeReceiveTransportRefusal::Unauthenticated);
-            }
-        } else if let Some(owner) = owner
-            && owner.owner_principal != snap.principal
-        {
-            let is_admin = fgit_admission::merge::native::protection::read_at(
-                &self.authority,
-                request.authority(),
-                &basis,
-                &|| checkpoint(request).is_err(),
-            )
-            .await
-            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
-            .protection()
-            .is_some_and(|policy| policy.administrators.contains(&snap.principal));
-            if !is_admin {
-                return Err(NodeReceiveTransportRefusal::Unauthenticated);
-            }
-        }
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            target_repository,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
 
-        let ref_write_scope = if snap.ref_scope_spec.is_empty() {
+        let mut effective_scopes = snap.scopes;
+        let mut effective_ref_write_scope = if snap.ref_scope_spec.is_empty() {
             None
         } else {
             Some(snap.ref_scope_spec)
         };
+
+        match evaluate_repository_access(
+            owner.as_ref(),
+            access.as_ref(),
+            Some(snap.principal),
+            AccessRequirement::Read,
+        ) {
+            AccessDecision::AllowOwner
+            | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {}
+            AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
+            | AccessDecision::AllowPublicRead => {
+                effective_scopes = attenuate_scopes_to_read_only(&effective_scopes);
+                effective_ref_write_scope = None;
+            }
+            AccessDecision::DenyPrivate
+            | AccessDecision::DenyUnauthenticated
+            | AccessDecision::DenyInsufficientPermission => {
+                if target_repository == self.repository_id {
+                    let is_admin = fgit_admission::merge::native::protection::read_at(
+                        &self.authority,
+                        request.authority(),
+                        &basis,
+                        &|| checkpoint(request).is_err(),
+                    )
+                    .await
+                    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                    .protection()
+                    .is_some_and(|policy| policy.administrators.contains(&snap.principal));
+                    if !is_admin {
+                        return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                    }
+                } else {
+                    return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                }
+            }
+            AccessDecision::Uncontrolled => {
+                if target_repository != self.repository_id {
+                    return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                }
+                // Unowned single-repository node: account-bound PATs fail closed
+                // unless the principal is an explicit protection administrator.
+                // Standalone operator-issued `PrincipalToken` grants (not bound to
+                // any canonical `Account`) retain `x2mv.4.13` semantics.
+                let is_account_principal =
+                    accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                        checkpoint(request).is_err()
+                    })
+                    .await
+                    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                    .iter()
+                    .any(|acc| acc.principal == snap.principal);
+                if is_account_principal {
+                    let is_admin = fgit_admission::merge::native::protection::read_at(
+                        &self.authority,
+                        request.authority(),
+                        &basis,
+                        &|| checkpoint(request).is_err(),
+                    )
+                    .await
+                    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                    .protection()
+                    .is_some_and(|policy| policy.administrators.contains(&snap.principal));
+                    if !is_admin {
+                        return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                    }
+                }
+            }
+        }
+
         Ok(AuthenticatedCanonicalToken {
             number: snap.number,
             version: snap.version,
             principal: snap.principal,
-            scopes: snap.scopes,
-            ref_write_scope,
+            scopes: effective_scopes,
+            ref_write_scope: effective_ref_write_scope,
             digest: candidate_digest,
             expires_at: snap.expires_at,
         })
@@ -800,41 +1004,6 @@ impl OneNode {
             .select_head_basis_in(request, None)
             .await
             .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
-        let all_accounts =
-            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
-                checkpoint(request).is_err()
-            })
-            .await
-            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
-
-        let mut live_owner: Option<&AccountSnapshot> = None;
-        let mut saw_revoked = false;
-        for account in &all_accounts {
-            for key in account.ssh_keys.values() {
-                if key.public_key == *public_key {
-                    if !key.is_active() {
-                        saw_revoked = true;
-                    } else if live_owner.replace(account).is_some() {
-                        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::AmbiguousBinding {
-                            matched: 2,
-                        }));
-                    }
-                }
-            }
-        }
-        let Some(account) = live_owner else {
-            return Err(AuthRefusal::DeployKey(if saw_revoked {
-                DeployKeyRefusal::Revoked
-            } else {
-                DeployKeyRefusal::NoBindingForKey
-            }));
-        };
-
-        // Always verify canonical repository ownership at the same basis:
-        // - on a shared multi-repository identity authority (`canonical_repository_id != self.repository_id`),
-        //   unowned or other-account repositories fail closed;
-        // - on the primary repository (`canonical_repository_id == self.repository_id`), if a canonical
-        //   owner is recorded, only that owning account's SSH keys are authorized.
         let owner = repository_ownership::read_snapshot_at(
             &self.authority,
             request.authority(),
@@ -844,24 +1013,100 @@ impl OneNode {
         )
         .await
         .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
-        if canonical_repository_id != self.repository_id {
-            if !owner.is_some_and(|snap| snap.owner_account == account.number) {
-                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
-            }
-        } else if owner.is_some_and(|snap| snap.owner_account != account.number) {
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            canonical_repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        // Account SSH keys require explicit canonical repository ownership on
+        // BOTH primary and shared-authority repositories. Returning
+        // `NoBindingForKey` when unowned lets repository-local canonical deploy
+        // keys continue to work without letting unowned repos accept arbitrary
+        // account keys.
+        let Some(owner) = owner else {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
-        }
+        };
 
-        let verifying_key = VerifyingKey::from_bytes(*public_key);
+        let all_accounts =
+            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                checkpoint(request).is_err()
+            })
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+
+        let mut live_account: Option<&AccountSnapshot> = None;
+        let mut authorized_account_saw_revoked = false;
+        for account in &all_accounts {
+            let account_is_owner_or_collab = account.number == owner.owner_account
+                || access
+                    .as_ref()
+                    .and_then(|acc| acc.collaborator_by_account(account.number))
+                    .is_some();
+            for key in account.ssh_keys.values() {
+                if key.public_key == *public_key {
+                    if !key.is_active() {
+                        if account_is_owner_or_collab {
+                            authorized_account_saw_revoked = true;
+                        }
+                    } else if live_account.replace(account).is_some() {
+                        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::AmbiguousBinding {
+                            matched: 2,
+                        }));
+                    }
+                }
+            }
+        }
+        let Some(account) = live_account else {
+            return Err(AuthRefusal::DeployKey(if authorized_account_saw_revoked {
+                DeployKeyRefusal::Revoked
+            } else {
+                DeployKeyRefusal::NoBindingForKey
+            }));
+        };
+
+        let requirement = match service {
+            SshGitService::UploadPack => AccessRequirement::Read,
+            SshGitService::ReceivePack => AccessRequirement::Write,
+        };
         let requested_scope = match service {
             SshGitService::UploadPack => DeployKeyScope::Read,
             SshGitService::ReceivePack => DeployKeyScope::Write,
         };
+        let decision = evaluate_repository_access(
+            Some(&owner),
+            access.as_ref(),
+            Some(account.principal),
+            requirement,
+        );
+        let granted_scopes: &[DeployKeyScope] = match decision {
+            AccessDecision::AllowOwner
+            | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {
+                &[DeployKeyScope::Read, DeployKeyScope::Write]
+            }
+            AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
+            | AccessDecision::AllowPublicRead => &[DeployKeyScope::Read],
+            AccessDecision::DenyInsufficientPermission => {
+                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                    requested: requested_scope,
+                }));
+            }
+            AccessDecision::DenyPrivate
+            | AccessDecision::DenyUnauthenticated
+            | AccessDecision::Uncontrolled => {
+                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
+            }
+        };
+
+        let verifying_key = VerifyingKey::from_bytes(*public_key);
         let binding = DeployKeyBinding::register(
             presented_repository_id,
             account.principal,
             verifying_key,
-            &[DeployKeyScope::Read, DeployKeyScope::Write],
+            granted_scopes,
         )?;
         let principal = binding.authorize(
             &verifying_key,
@@ -1011,6 +1256,294 @@ impl OneNode {
             .collect())
     }
 
+    /// Admit one canonical repository visibility or collaborator access command
+    /// through conditional replacement of `RepositoryAuthorityHead`.
+    pub async fn admit_repository_access_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &RepositoryAccessCommand,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        let authenticated = session
+            .authenticated_session()
+            .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: authenticated.principal_id(),
+            idempotency_key: authenticated.client_idempotency_key().clone(),
+            object_format: self.object_format,
+        };
+        let (_, attempt) = repository_access::proposal(&context, command)
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let tx = attempt
+            .derive()
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e.into())))?
+            .0;
+        checkpoint(request)?;
+        if let OutcomeLookup::Decided(outcome) = self
+            .resolve_outcome_checkpointed_in(request, tx)
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e.into())))?
+        {
+            fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e.into())))?;
+            return Ok((tx, outcome));
+        }
+        self.receive_publication_admitted()?;
+        self.push_quota.evaluate(&context.principal_id)?;
+        let projection = NodeNativeMergeProjection::metadata(self, &context, authenticated)
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let terminal = Box::pin(repository_access::admit_repository_access_async(
+            &self.authority,
+            request.authority(),
+            &context,
+            command,
+            limits,
+            &projection,
+        ))
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        Ok((tx, terminal))
+    }
+
+    /// Set a repository's canonical visibility (`private` or `public`).
+    /// Strictly owner-only; checked both here and inside canonical admission.
+    pub async fn set_repository_visibility_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        repository_id: RepositoryId,
+        visibility: RepositoryVisibility,
+        expected_version: Option<AggregateVersion>,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), RepositoryAccessRefusal> {
+        let authenticated =
+            session
+                .authenticated_session()
+                .ok_or(RepositoryAccessRefusal::Transport(Box::new(
+                    NodeReceiveTransportRefusal::Unauthenticated,
+                )))?;
+        let (ownership, current) = self
+            .read_repository_access_context_in(request, repository_id)
+            .await?;
+        let Some(ownership) = ownership else {
+            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
+        };
+        if authenticated.principal_id() != ownership.owner_principal {
+            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+                repository_id,
+                principal: authenticated.principal_id(),
+            });
+        }
+        let expected = resolve_expected_access_version(
+            repository_id,
+            current.as_ref().map(|snap| snap.version),
+            expected_version,
+        )?;
+        let command = RepositoryAccessCommand {
+            repository_id,
+            expected_version: expected,
+            action: RepositoryAccessAction::SetVisibility { visibility },
+        };
+        Ok(self
+            .admit_repository_access_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Grant or update a named collaborator account's canonical access on a
+    /// repository. Strictly owner-only.
+    pub async fn grant_repository_collaborator_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        repository_id: RepositoryId,
+        collaborator_account: AccountNumber,
+        permission: CollaboratorPermission,
+        expected_version: Option<AggregateVersion>,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), RepositoryAccessRefusal> {
+        let authenticated =
+            session
+                .authenticated_session()
+                .ok_or(RepositoryAccessRefusal::Transport(Box::new(
+                    NodeReceiveTransportRefusal::Unauthenticated,
+                )))?;
+        let (ownership, current) = self
+            .read_repository_access_context_in(request, repository_id)
+            .await?;
+        let Some(ownership) = ownership else {
+            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
+        };
+        if authenticated.principal_id() != ownership.owner_principal {
+            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+                repository_id,
+                principal: authenticated.principal_id(),
+            });
+        }
+        if collaborator_account == ownership.owner_account {
+            return Err(RepositoryAccessRefusal::CannotGrantOwnerAsCollaborator {
+                repository_id,
+                account: collaborator_account,
+            });
+        }
+        let Some(account) = self.read_account_in(request, collaborator_account).await? else {
+            return Err(RepositoryAccessRefusal::UnknownAccount(
+                collaborator_account,
+            ));
+        };
+        let expected = resolve_expected_access_version(
+            repository_id,
+            current.as_ref().map(|snap| snap.version),
+            expected_version,
+        )?;
+        let command = RepositoryAccessCommand {
+            repository_id,
+            expected_version: expected,
+            action: RepositoryAccessAction::GrantCollaborator {
+                account: collaborator_account,
+                principal: account.principal,
+                permission,
+            },
+        };
+        Ok(self
+            .admit_repository_access_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Revoke an active collaborator account's canonical access on a repository.
+    /// Strictly owner-only; takes effect on the very next request across every
+    /// surface (Git HTTP/SSH, UI, search, native APIs, events, and sponsored
+    /// agent credentials).
+    pub async fn revoke_repository_collaborator_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        repository_id: RepositoryId,
+        collaborator_account: AccountNumber,
+        expected_version: Option<AggregateVersion>,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), RepositoryAccessRefusal> {
+        let authenticated =
+            session
+                .authenticated_session()
+                .ok_or(RepositoryAccessRefusal::Transport(Box::new(
+                    NodeReceiveTransportRefusal::Unauthenticated,
+                )))?;
+        let (ownership, current) = self
+            .read_repository_access_context_in(request, repository_id)
+            .await?;
+        let Some(ownership) = ownership else {
+            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
+        };
+        if authenticated.principal_id() != ownership.owner_principal {
+            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+                repository_id,
+                principal: authenticated.principal_id(),
+            });
+        }
+        let Some(current) = current else {
+            return Err(RepositoryAccessRefusal::CollaboratorNotFound {
+                repository_id,
+                account: collaborator_account,
+            });
+        };
+        if current
+            .collaborator_by_account(collaborator_account)
+            .is_none()
+        {
+            return Err(RepositoryAccessRefusal::CollaboratorNotFound {
+                repository_id,
+                account: collaborator_account,
+            });
+        }
+        let expected = resolve_expected_access_version(
+            repository_id,
+            Some(current.version),
+            expected_version,
+        )?;
+        let command = RepositoryAccessCommand {
+            repository_id,
+            expected_version: expected,
+            action: RepositoryAccessAction::RevokeCollaborator {
+                account: collaborator_account,
+            },
+        };
+        Ok(self
+            .admit_repository_access_durable_in(request, session, &command, limits)
+            .await?)
+    }
+
+    /// Read canonical visibility and collaborator grants for one repository at
+    /// the current authenticated `RepositoryAuthorityHead`.
+    pub async fn read_repository_access_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+    ) -> Result<Option<RepositoryAccessSnapshot>, NodeReceiveTransportRefusal> {
+        let basis = self.select_head_basis_in(request, None).await?;
+        repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))
+    }
+
+    /// Read all canonical repository access records at the current head.
+    pub async fn read_all_repository_access_in(
+        &self,
+        request: &NodeRequestContext,
+    ) -> Result<Vec<RepositoryAccessSnapshot>, NodeReceiveTransportRefusal> {
+        let basis = self.select_head_basis_in(request, None).await?;
+        repository_access::read_all_at(&self.authority, request.authority(), &basis, &|| {
+            checkpoint(request).is_err()
+        })
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))
+    }
+
+    /// Read canonical ownership AND access snapshots for `repository_id` at the
+    /// exact same authenticated `PublicationBasis`.
+    pub async fn read_repository_access_context_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+    ) -> Result<
+        (
+            Option<RepositoryOwnershipSnapshot>,
+            Option<RepositoryAccessSnapshot>,
+        ),
+        NodeReceiveTransportRefusal,
+    > {
+        let basis = self.select_head_basis_in(request, None).await?;
+        let ownership = repository_ownership::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        Ok((ownership, access))
+    }
+
     /// Create a canonical personal access token bound to `account`'s principal.
     pub async fn create_account_token_in(
         &self,
@@ -1156,6 +1689,42 @@ impl OneNode {
             });
         }
         validate_agent_credential_lifetime(issued_at, expires_at)?;
+        // Enforce active sponsored agent credential cap BEFORE admission
+        // (`frankengit-epic-zy8q.38`).
+        let capacity_store = self
+            .open_capacity_quota_store()
+            .map_err(|e| AccountOperationRefusal::Transport(Box::new(e)))?;
+        let active_count_before = if let Some(ref store) = capacity_store {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(issued_at, |d| d.as_secs())
+                .max(issued_at);
+            let all = self.read_agent_credentials_in(request).await?;
+            let active = all
+                .iter()
+                .filter(|c| {
+                    c.grant.sponsor == account.principal
+                        && !c.revoked
+                        && c.grant.expires_at > now_secs
+                })
+                .count();
+            let active_u64 = u64::try_from(active).unwrap_or(u64::MAX);
+            store
+                .check_agent_credential_cap(account.principal, active_u64)
+                .map_err(|err| match err {
+                    crate::capacity_quota::CapacityQuotaError::Refused(r) => {
+                        AccountOperationRefusal::CapacityCapExceeded(r)
+                    }
+                    crate::capacity_quota::CapacityQuotaError::Io(_) => {
+                        AccountOperationRefusal::Transport(Box::new(refused(
+                            RefusalCode::DurabilityProfileUnavailable,
+                        )))
+                    }
+                })?;
+            Some(active_u64)
+        } else {
+            None
+        };
         let sponsor_kind = match account.kind {
             fgit_forge::event::account::AccountKind::Human => SponsorKind::Human,
             fgit_forge::event::account::AccountKind::Organisation => SponsorKind::Service,
@@ -1182,6 +1751,14 @@ impl OneNode {
         let (tx_id, outcome) = self
             .admit_agent_credential_durable_in(request, session, &command, limits)
             .await?;
+        if matches!(
+            outcome.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) && let (Some(store), Some(before)) = (capacity_store, active_count_before)
+        {
+            let _ =
+                store.record_active_agent_credentials(account.principal, before.saturating_add(1));
+        }
         Ok(IssuedAccountAgentCredential {
             credential_id,
             raw_token,
@@ -1239,19 +1816,45 @@ impl OneNode {
             expected_version: ExpectedVersion::Exactly(state.version),
             action: AgentCredentialAction::revocation(state.grant, state.source_scope),
         };
-        Ok(self
+        let (tx_id, outcome) = self
             .admit_agent_credential_durable_in(request, session, &command, limits)
-            .await?)
+            .await?;
+        if matches!(
+            outcome.outcome,
+            fgit_types::DecisionOutcome::Committed { .. }
+        ) && let Ok(Some(store)) = self.open_capacity_quota_store()
+        {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if let Ok(all) = self.read_agent_credentials_in(request).await {
+                let active = all
+                    .iter()
+                    .filter(|c| {
+                        c.grant.sponsor == account.principal
+                            && !c.revoked
+                            && c.grant.expires_at > now_secs
+                    })
+                    .count();
+                let _ = store.record_active_agent_credentials(
+                    account.principal,
+                    u64::try_from(active).unwrap_or(u64::MAX),
+                );
+            }
+        }
+        Ok((tx_id, outcome))
     }
 
-    /// Deterministically render a `frankengit-http-credentials-v3` file from
+    /// Deterministically render a `frankengit-http-credentials-v4` file from
     /// canonical principal token state for `(target_tenant, target_repository,
     /// target_incarnation)` at `now_secs`.
     ///
-    /// Only active, non-expired tokens whose principal is authorized for
-    /// `target_repository` are emitted. Regenerating from the same canonical
-    /// head produces byte-identical grants.
-    pub async fn render_http_credentials_v3_in(
+    /// Preserves all canonical token scopes (including `source-*` and
+    /// `milestones-*`) and exact per-token `expires_at` (`never` or
+    /// `expires:<unix_secs>`), enforcing the exact same ownership and
+    /// administrator authorization rules as live canonical authentication.
+    /// Regenerating from the same canonical head produces byte-identical grants.
+    pub async fn render_http_credentials_v4_in(
         &self,
         request: &NodeRequestContext,
         target_tenant: TenantId,
@@ -1294,6 +1897,19 @@ impl OneNode {
         } else {
             BTreeSet::new()
         };
+        let account_principals: BTreeSet<PrincipalId> =
+            if target_repository == self.repository_id && allowed_owner.is_none() {
+                accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                .into_iter()
+                .map(|acc| acc.principal)
+                .collect()
+            } else {
+                BTreeSet::new()
+            };
 
         let mut rows = BTreeMap::<[u8; 32], String>::new();
         for token in tokens {
@@ -1304,14 +1920,17 @@ impl OneNode {
                 if allowed_owner != Some(token.principal) {
                     continue;
                 }
-            } else if let Some(owner_principal) = allowed_owner
-                && owner_principal != token.principal
+            } else if let Some(owner_principal) = allowed_owner {
+                if owner_principal != token.principal && !admins.contains(&token.principal) {
+                    continue;
+                }
+            } else if account_principals.contains(&token.principal)
                 && !admins.contains(&token.principal)
             {
                 continue;
             }
             let scope_set: BTreeSet<&str> = token.scopes.iter().map(String::as_str).collect();
-            let ordered_scopes: Vec<&str> = CREDENTIAL_FILE_V3_SCOPE_ORDER
+            let ordered_scopes: Vec<&str> = CREDENTIAL_FILE_V4_SCOPE_ORDER
                 .iter()
                 .copied()
                 .filter(|scope| scope_set.contains(*scope))
@@ -1324,18 +1943,23 @@ impl OneNode {
             } else {
                 token.ref_scope_spec.as_str()
             };
+            let expiry_col = match token.expires_at {
+                Some(ts) => format!("expires:{ts}"),
+                None => "never".to_owned(),
+            };
             let row = format!(
-                "{} {} {} {} token\n",
+                "{} {} {} {} token {}\n",
                 encode_hex(&token.token_sha256),
                 token.principal,
                 ordered_scopes.join(","),
-                ref_scope
+                ref_scope,
+                expiry_col
             );
             rows.insert(token.token_sha256, row);
         }
 
         let mut out = format!(
-            "frankengit-http-credentials-v3 {target_tenant} {target_repository} {target_incarnation}\n"
+            "frankengit-http-credentials-v4 {target_tenant} {target_repository} {target_incarnation}\n"
         );
         for row in rows.into_values() {
             out.push_str(&row);
@@ -1344,8 +1968,9 @@ impl OneNode {
     }
 
     /// Deterministically render a `frankengit-ssh-deploy-keys-v2` file from
-    /// canonical account SSH keys (and canonical repository deploy keys when
-    /// `target_repository == self.repository_id`).
+    /// canonical account SSH keys (for the repository's canonical owner) and
+    /// canonical repository deploy keys (when `target_repository ==
+    /// self.repository_id`).
     ///
     /// Regenerating from the same canonical head produces byte-identical grants.
     pub async fn render_ssh_deploy_keys_v2_in(
@@ -1373,16 +1998,14 @@ impl OneNode {
         .map(|snap| snap.owner_account);
 
         let mut rows = BTreeMap::<[u8; 32], String>::new();
+        let mut owner_revoked_keys = BTreeSet::<[u8; 32]>::new();
         for account in &all_accounts {
-            if target_repository != self.repository_id {
-                if allowed_account != Some(account.number) {
-                    continue;
-                }
-            } else if allowed_account.is_some_and(|owner| owner != account.number) {
+            if allowed_account != Some(account.number) {
                 continue;
             }
             for key in account.ssh_keys.values() {
                 if !key.is_active() {
+                    owner_revoked_keys.insert(key.public_key);
                     continue;
                 }
                 rows.insert(
@@ -1406,7 +2029,10 @@ impl OneNode {
             .await
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
             for dk in deploy_keys {
-                if !dk.is_active() || rows.contains_key(&dk.public_key) {
+                if !dk.is_active()
+                    || rows.contains_key(&dk.public_key)
+                    || owner_revoked_keys.contains(&dk.public_key)
+                {
                     continue;
                 }
                 let mut scopes = Vec::with_capacity(2);
@@ -1445,6 +2071,20 @@ impl OneNode {
     }
 }
 
+fn resolve_expected_access_version(
+    repository_id: RepositoryId,
+    current: Option<AggregateVersion>,
+    explicit: Option<AggregateVersion>,
+) -> Result<ExpectedVersion, RepositoryAccessRefusal> {
+    match (current, explicit) {
+        (None, None) => Ok(ExpectedVersion::NewStream),
+        (None, Some(_)) => Err(RepositoryAccessRefusal::VersionConflict { repository_id }),
+        (Some(cur), None) => Ok(ExpectedVersion::Exactly(cur)),
+        (Some(cur), Some(req)) if cur == req => Ok(ExpectedVersion::Exactly(cur)),
+        (Some(_), Some(_)) => Err(RepositoryAccessRefusal::VersionConflict { repository_id }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1478,5 +2118,15 @@ mod tests {
         assert!(!valid_account_session_token(
             format!("{ACCOUNT_SESSION_TOKEN_PREFIX}{}", "A".repeat(64)).as_bytes()
         ));
+    }
+
+    #[test]
+    fn v4_scope_order_covers_every_known_canonical_token_scope() {
+        for &scope in fgit_forge::event::principal_token::KNOWN_TOKEN_SCOPES {
+            assert!(
+                CREDENTIAL_FILE_V4_SCOPE_ORDER.contains(&scope),
+                "CREDENTIAL_FILE_V4_SCOPE_ORDER must include {scope:?}"
+            );
+        }
     }
 }

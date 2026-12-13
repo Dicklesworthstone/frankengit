@@ -50,6 +50,7 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
+   [--index-token-profile ascii-word-postings-v1|unicode-word-postings-v1] (lexical or both, repeat on resume)
    [--index-symbol-state-dir <private-directory>]
    --index-ref <full-ref> [--index-ref <full-ref> ...]
    [--index-interval-secs <1..3600>] [--index-attempt-timeout-secs <1..3600>]]
@@ -560,6 +561,8 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--identity-tenant"
                     | "--identity-repository"
                     | "--identity-object-format"
+                    | "--capacity-state-dir"
+                    | "--capacity-account"
                     | "--max-asset-bytes"
                     | "--entitlement-file"
                     | "--metrics-address"
@@ -569,6 +572,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--index-symbol-state-dir"
                     | "--index-state"
                     | "--index-profile"
+                    | "--index-token-profile"
                     | "--index-format"
                     | "--index-ref"
                     | "--index-interval-secs"
@@ -842,7 +846,13 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             .map_err(|error| error.to_string())?;
             configs.push(config);
         }
-        Some(MaintenanceGroup::try_new(configs).map_err(|error| error.to_string())?)
+        Some(
+            MaintenanceGroup::try_new(configs)
+                .and_then(|group| {
+                    group.with_token_profile_option(flags.get("--index-token-profile").copied())
+                })
+                .map_err(|error| error.to_string())?,
+        )
     } else {
         None
     };
@@ -1019,6 +1029,17 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .into(),
             );
         }
+    }
+    if let Some(cap_dir) = flags.get("--capacity-state-dir") {
+        let mut cap_cfg = fgit_node::CapacityQuotaConfig::new(PathBuf::from(*cap_dir));
+        if let Some(raw_acct) = flags.get("--capacity-account") {
+            let acct = PrincipalId::from_hex(raw_acct)
+                .map_err(|_| "invalid --capacity-account".to_owned())?;
+            cap_cfg = cap_cfg.with_fallback_account(acct);
+        }
+        config = config.with_capacity_quota(cap_cfg);
+    } else if flags.contains_key("--capacity-account") {
+        return Err("--capacity-account requires --capacity-state-dir".into());
     }
     if let Some(raw_max) = flags.get("--max-asset-bytes") {
         let parsed = raw_max
@@ -1849,6 +1870,41 @@ mod tests {
             .map(str::to_owned),
         );
         args
+    }
+
+    #[test]
+    fn lexical_token_selection_requires_one_explicit_lexical_worker() {
+        let mut args = maintenance_arguments();
+        assert!(
+            parse(&args).unwrap().index_maintenance.unwrap().configs()[0]
+                .token_profile()
+                .is_none()
+        );
+        let position = args
+            .iter()
+            .position(|arg| arg == "--index-profile")
+            .unwrap()
+            + 1;
+        args.extend(["--index-token-profile", "unknown"].map(str::to_owned));
+        assert!(parse(&args).is_err());
+        *args.last_mut().unwrap() = "unicode-word-postings-v1".into();
+        let lexical = parse(&args).unwrap().index_maintenance.unwrap();
+        assert_eq!(
+            lexical.configs()[0].token_profile().unwrap().as_str(),
+            "unicode-word-postings-v1"
+        );
+        args[position] = "symbols".into();
+        assert!(parse(&args).is_err());
+        args[position] = "both".into();
+        args.extend(["--index-symbol-state-dir", "symbols"].map(str::to_owned));
+        let group = parse(&args).unwrap().index_maintenance.unwrap();
+        assert_eq!(
+            group.configs()[0].token_profile(),
+            lexical.configs()[0].token_profile()
+        );
+        assert_eq!(group.configs()[1].token_profile(), None);
+        args.extend(["--index-token-profile", "unicode-word-postings-v1"].map(str::to_owned));
+        assert!(parse(&args).is_err());
     }
 
     #[test]

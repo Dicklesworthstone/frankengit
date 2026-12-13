@@ -1,0 +1,1265 @@
+#![forbid(unsafe_code)]
+//! Integration tests for per-account hard capacity caps enforced at admission,
+//! cross-process two-phase reservations across two live HTTP listeners,
+//! exact store accounting with zero-drift reconciliation, warning hysteresis,
+//! HTTP usage views (JSON + strict-CSP HTML), operator-only daily logs, and
+//! `/metrics` non-disclosure (`frankengit-epic-zy8q.38`).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fgit_admission::AdmissionLimits;
+use fgit_authority::IdempotencyKey;
+use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
+use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
+use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE};
+use fgit_forge::event::attachment::AttachmentTarget;
+use fgit_forge::event::issue::{IssueAction, IssueCommand};
+use fgit_forge::event::release::ReleaseAssetMeta;
+use fgit_forge::event::repository_access::RepositoryVisibility;
+use fgit_forge::{
+    AccountNumber, AttachmentNumber, ExpectedVersion, IssueNumber, PrincipalTokenNumber,
+    ReleaseNumber,
+};
+use fgit_git_object::ParseLimits;
+use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
+use fgit_node::{
+    AccountCapacityCaps, AccountOperationRefusal, AttachReleaseAssetInput, CapacityCapKind,
+    CapacityQuotaConfig, CapacityQuotaStore, CreateAccountAgentCredentialRequest,
+    CreateAccountTokenRequest, CreateAttachmentInput, CreateReleaseInput, HttpMetricsConfig,
+    IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, NodeReceiveTransportRefusal,
+    OneNode,
+};
+use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RefName, RepositoryId, TenantId};
+use fgit_wire::receive::{ReceiveContext, ReceiveLimits, SignedPushProfile};
+use fgit_wire::{Capabilities, GitObjectFormat, Packet, WireLimits, encode_packets};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fgit-capacity-caps-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+const TENANT: TenantId = TenantId::from_bytes([0x31; 16]);
+const IDENTITY_REPO: RepositoryId = RepositoryId::from_bytes([0x30; 16]);
+const REPO_A: RepositoryId = RepositoryId::from_bytes([0x3A; 16]);
+const REPO_B: RepositoryId = RepositoryId::from_bytes([0x3B; 16]);
+const ADMIN: PrincipalId = PrincipalId::from_bytes([0x11; 16]);
+const ALICE: PrincipalId = PrincipalId::from_bytes([0xA1; 16]);
+const BOB: PrincipalId = PrincipalId::from_bytes([0xB2; 16]);
+const AGENT_1: PrincipalId = PrincipalId::from_bytes([0xE1; 16]);
+const AGENT_2: PrincipalId = PrincipalId::from_bytes([0xE2; 16]);
+const AGENT_3: PrincipalId = PrincipalId::from_bytes([0xE3; 16]);
+const AGENT_4: PrincipalId = PrincipalId::from_bytes([0xE4; 16]);
+const ROUTE_A: &str = "/acme/repo-a.git";
+const ROUTE_B: &str = "/acme/repo-b.git";
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn op_session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
+    LoopbackReceiveSession::authenticated(
+        principal,
+        IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
+    )
+}
+
+fn receive_context() -> ReceiveContext {
+    let limits = ReceiveLimits::default();
+    ReceiveContext::new(
+        GitObjectFormat::Sha1,
+        Capabilities::parse_v1(b"report-status delete-refs", &limits.wire).unwrap(),
+        limits,
+        SignedPushProfile::Refuse,
+    )
+    .unwrap()
+}
+
+fn object_header(kind: u8, declared_size: usize) -> Vec<u8> {
+    let mut remaining = declared_size;
+    let mut first = (kind << 4) | u8::try_from(remaining & 0x0f).unwrap();
+    remaining >>= 4;
+    if remaining == 0 {
+        return vec![first];
+    }
+    first |= 0x80;
+    let mut header = vec![first];
+    while remaining != 0 {
+        let mut next = u8::try_from(remaining & 0x7f).unwrap();
+        remaining >>= 7;
+        if remaining != 0 {
+            next |= 0x80;
+        }
+        header.push(next);
+    }
+    header
+}
+
+fn zlib_stored(bytes: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(bytes.len()).unwrap();
+    let mut output = vec![0x78, 0x01, 0x01];
+    output.extend_from_slice(&length.to_le_bytes());
+    output.extend_from_slice(&(!length).to_le_bytes());
+    output.extend_from_slice(bytes);
+    let (adler_a, adler_b) = bytes.iter().fold((1_u32, 0_u32), |(a, b), byte| {
+        let next_a = (a + u32::from(*byte)) % 65_521;
+        (next_a, (b + next_a) % 65_521)
+    });
+    output.extend_from_slice(&((adler_b << 16) | adler_a).to_be_bytes());
+    output
+}
+
+fn one_blob_pack(body: &[u8]) -> Vec<u8> {
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+    pack.extend_from_slice(&object_header(3, body.len()));
+    pack.extend_from_slice(&zlib_stored(body));
+    let trailer = sha1_digest(&pack);
+    pack.extend_from_slice(&trailer);
+    pack
+}
+
+fn push_blob_payload(ref_name: &str, body: &[u8]) -> Vec<u8> {
+    let oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, body);
+    let command = format!(
+        "0000000000000000000000000000000000000000 {oid} {ref_name}\0report-status delete-refs\n"
+    )
+    .into_bytes();
+    let mut input = encode_packets(
+        &[Packet::Data(command), Packet::Flush],
+        &WireLimits::default(),
+    )
+    .unwrap();
+    input.extend_from_slice(&one_blob_pack(body));
+    input
+}
+
+fn http_raw(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect HTTP listener");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_owned(), resp_body.to_owned())
+}
+
+fn init_serving_repo(
+    root: PathBuf,
+    repo_id: RepositoryId,
+    cap_dir: &Path,
+    owner: Option<PrincipalId>,
+    id_cfg: Option<&IdentityAuthorityConfig>,
+    metrics_cfg: Option<HttpMetricsConfig>,
+) -> OneNode {
+    let mut cap_cfg = CapacityQuotaConfig::new(cap_dir.to_path_buf());
+    if let Some(acct) = owner {
+        cap_cfg = cap_cfg.with_fallback_account(acct);
+    }
+    let mut cfg = NodeConfig::new(root, TENANT, repo_id)
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_capacity_quota(cap_cfg);
+    if let Some(id) = id_cfg {
+        cfg = cfg.with_identity_authority(id.clone());
+    }
+    if let Some(m) = metrics_cfg {
+        cfg = cfg.with_http_metrics(m);
+    }
+    let (mut node, _) = OneNode::init(cfg).expect("init repo node");
+    node.bring_into_service_at_current_head()
+        .expect("bring repo into service");
+    node
+}
+
+fn create_account_and_pat(
+    identity_node: &OneNode,
+    account_num: u64,
+    principal: PrincipalId,
+    login: &str,
+    token_num: u64,
+) -> String {
+    let req = identity_node.request_context();
+    let admin_sess = op_session(ADMIN, &format!("create-acct-{account_num}"));
+    let (_, outcome) = identity_node
+        .runtime()
+        .block_on(identity_node.admit_account_durable_in(
+            &req,
+            &admin_sess,
+            &AccountCommand {
+                number: AccountNumber::try_new(account_num).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    kind: AccountKind::Human,
+                    principal,
+                    identity: AccountIdentityKey::ExternalNumericId {
+                        provider: "github".to_owned(),
+                        external_id: 1000 + account_num,
+                        login: login.to_owned(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("create account");
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+
+    let user_sess = op_session(principal, &format!("create-pat-{account_num}-{token_num}"));
+    let issued = identity_node
+        .runtime()
+        .block_on(identity_node.create_account_token_in(
+            &req,
+            &user_sess,
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(account_num).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(token_num).unwrap()),
+                scopes: vec![
+                    "attachments-read".to_owned(),
+                    "attachments-write".to_owned(),
+                    "issues-read".to_owned(),
+                    "issues-write".to_owned(),
+                    "outcomes-read".to_owned(),
+                    "read".to_owned(),
+                    "receive".to_owned(),
+                    "releases-read".to_owned(),
+                    "releases-write".to_owned(),
+                    "source-read".to_owned(),
+                ],
+                label: format!("pat-{login}"),
+                ref_scope_spec: String::new(),
+                expires_at: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("issue PAT");
+    assert!(matches!(
+        issued.outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    issued.raw_token
+}
+
+fn assign_repo_owner_and_visibility(
+    identity_node: &OneNode,
+    repo_id: RepositoryId,
+    account_num: u64,
+    visibility: RepositoryVisibility,
+    tag: &str,
+) {
+    let req = identity_node.request_context();
+    let sess = op_session(ADMIN, &format!("own-{tag}"));
+    let (_, outcome) = identity_node
+        .runtime()
+        .block_on(identity_node.assign_repository_owner_in(
+            &req,
+            &sess,
+            repo_id,
+            AccountNumber::try_new(account_num).unwrap(),
+            format!("repo-{tag}"),
+            AdmissionLimits::default(),
+        ))
+        .expect("assign repo owner");
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+
+    let vis_sess = op_session(ALICE, &format!("vis-{tag}"));
+    let (_, vis_outcome) = identity_node
+        .runtime()
+        .block_on(identity_node.set_repository_visibility_in(
+            &req,
+            &vis_sess,
+            repo_id,
+            visibility,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .expect("set visibility");
+    assert!(matches!(
+        vis_outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+}
+
+fn push_blob_loopback(
+    node: &OneNode,
+    principal: PrincipalId,
+    key: &str,
+    ref_name: &str,
+    payload: &[u8],
+) -> Result<fgit_admission::AdmissionResult, NodeReceiveTransportRefusal> {
+    let req = node.request_context();
+    let materialized = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&req))
+        .expect("materialize admission");
+    let sess = op_session(principal, key);
+    let wire = push_blob_payload(ref_name, payload);
+    let mut live = || true;
+    node.runtime()
+        .block_on(node.receive_loopback_pack_durable_in(
+            &req,
+            &sess,
+            &materialized,
+            receive_context(),
+            &wire,
+            ParseLimits::default(),
+            AdmissionLimits::default(),
+            &mut live,
+        ))
+}
+
+#[test]
+fn stored_bytes_and_repo_size_caps_admit_exact_refuse_over_without_publishing_and_reconcile_zero_drift()
+ {
+    let work = TempDir::new("exact-caps");
+    let cap_dir = work.path().join("capacity-state");
+    let repo_a_dir = work.path().join("repo-a");
+    let repo_b_dir = work.path().join("repo-b");
+
+    let node_a = init_serving_repo(repo_a_dir, REPO_A, &cap_dir, Some(ALICE), None, None);
+    let node_b = init_serving_repo(repo_b_dir, REPO_B, &cap_dir, Some(ALICE), None, None);
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+
+    // First push measures exact physical FGOB envelope size of one blob push.
+    let blob1 = b"alpha-payload-0001-frankengit-capacity-quota-check";
+    let res1 = push_blob_loopback(&node_a, ALICE, "push-a-1", "refs/tags/v1", blob1)
+        .expect("uncapped push 1 succeeds");
+    assert!(matches!(
+        res1.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let view1 = store.read_account_usage(ALICE).unwrap();
+    let unit_bytes = view1.total_breakdown.objects_bytes;
+    assert!(
+        unit_bytes > 0,
+        "first push must record positive object bytes"
+    );
+
+    // Set exact caps:
+    // - repo_stored_bytes_cap = 2 * unit_bytes (Repo A can fit exactly ONE more same-size blob!)
+    // - account_stored_bytes_cap = 3 * unit_bytes (Account can fit Repo A (2) + Repo B (1) = 3!)
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(unit_bytes * 3),
+                repo_stored_bytes_cap: Some(unit_bytes * 2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Push 2 to Repo A: exact same byte length -> hits repo cap EXACTLY (2*unit == 2*unit) -> ADMITTED!
+    let blob2 = b"bravo-payload-0002-frankengit-capacity-quota-check";
+    assert_eq!(blob2.len(), blob1.len());
+    let res2 = push_blob_loopback(&node_a, ALICE, "push-a-2", "refs/tags/v2", blob2)
+        .expect("exact-on-repo-cap push must be admitted");
+    assert!(matches!(
+        res2.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Push 3 to Repo A: exceeds repo_stored_bytes_cap -> REFUSED, and ZERO objects/refs published!
+    let blob3 = b"charl-payload-0003-frankengit-capacity-quota-check";
+    let err_repo = push_blob_loopback(&node_a, ALICE, "push-a-3", "refs/tags/v3", blob3)
+        .expect_err("push exceeding repo cap must be refused");
+    let NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) = err_repo else {
+        panic!("expected CapacityCapExceeded, got {err_repo:?}");
+    };
+    assert_eq!(refusal.cap_kind, CapacityCapKind::RepositorySize);
+    assert_eq!(refusal.refusal_cause(), "repository_size_cap_exceeded");
+    assert_eq!(refusal.cap_value, unit_bytes * 2);
+    assert_eq!(refusal.current_usage, unit_bytes * 2);
+    assert_eq!(refusal.request_size, unit_bytes);
+
+    // Verify refused push published NOTHING on Repo A (refs/tags/v3 absent, objects unchanged).
+    let req_a = node_a.request_context();
+    let mat_a = node_a
+        .runtime()
+        .block_on(node_a.materialize_admission_in(&req_a))
+        .unwrap();
+    assert!(
+        !mat_a
+            .snapshot()
+            .refs
+            .contains_key(&RefName::try_new(b"refs/tags/v3").unwrap()),
+        "refused push must not publish refs/tags/v3"
+    );
+
+    // Paired twin: Repo B under same account still has headroom -> hits account cap EXACTLY (3*unit == 3*unit)!
+    let blob4 = b"delta-payload-0004-frankengit-capacity-quota-check";
+    let res4 = push_blob_loopback(&node_b, ALICE, "push-b-1", "refs/tags/b1", blob4)
+        .expect("exact-on-account-cap push on sibling repo must be admitted");
+    assert!(matches!(
+        res4.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Next push on Repo B exceeds account_stored_bytes_cap -> REFUSED!
+    let blob5 = b"echos-payload-0005-frankengit-capacity-quota-check";
+    let err_acct = push_blob_loopback(&node_b, ALICE, "push-b-2", "refs/tags/b2", blob5)
+        .expect_err("push exceeding account cap must be refused");
+    let NodeReceiveTransportRefusal::CapacityCapExceeded(refusal_acct) = err_acct else {
+        panic!("expected AccountStoredBytes refusal, got {err_acct:?}");
+    };
+    assert_eq!(refusal_acct.cap_kind, CapacityCapKind::AccountStoredBytes);
+    assert_eq!(
+        refusal_acct.refusal_cause(),
+        "account_stored_bytes_exceeded"
+    );
+    assert_eq!(refusal_acct.cap_value, unit_bytes * 3);
+    assert_eq!(refusal_acct.current_usage, unit_bytes * 3);
+    assert_eq!(refusal_acct.request_size, unit_bytes);
+
+    let req_b = node_b.request_context();
+    let mat_b = node_b
+        .runtime()
+        .block_on(node_b.materialize_admission_in(&req_b))
+        .unwrap();
+    assert!(
+        !mat_b
+            .snapshot()
+            .refs
+            .contains_key(&RefName::try_new(b"refs/tags/b2").unwrap()),
+        "refused push must not publish refs/tags/b2"
+    );
+
+    // Exact zero-drift reconciliation against live stores on BOTH repositories!
+    let rec_a = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("reconcile repo A");
+    assert!(
+        rec_a.is_zero_drift(),
+        "repo A expected zero drift, got {rec_a:?}"
+    );
+    let rec_b = node_b
+        .runtime()
+        .block_on(node_b.reconcile_capacity_usage_in(&req_b, ALICE, false))
+        .expect("reconcile repo B");
+    assert!(
+        rec_b.is_zero_drift(),
+        "repo B expected zero drift, got {rec_b:?}"
+    );
+
+    // Refused pushes left zero dangling reservations.
+    let final_view = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(final_view.active_reserved_bytes, 0);
+    assert_eq!(final_view.active_reservation_count, 0);
+
+    node_a.shutdown().unwrap();
+    node_b.shutdown().unwrap();
+}
+
+#[test]
+fn write_ceiling_shared_across_account_and_sponsored_agent_and_agent_credential_cap() {
+    let work = TempDir::new("writes-and-agents");
+    let cap_dir = work.path().join("capacity-state");
+    let repo_dir = work.path().join("repo");
+
+    let node = init_serving_repo(repo_dir, REPO_A, &cap_dir, Some(ALICE), None, None);
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+    let _alice_pat = create_account_and_pat(&node, 1, ALICE, "alice", 1);
+
+    // Configure write ceiling = 2 per 60s window and active sponsored agent cap = 2.
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                writes_per_window_cap: Some(2),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let req = node.request_context();
+    let now = now_secs();
+    let issue_agent = |agent_principal: PrincipalId, key: &str| {
+        node.runtime()
+            .block_on(node.create_account_agent_credential_in(
+                &req,
+                &op_session(ALICE, key),
+                CreateAccountAgentCredentialRequest {
+                    account_number: AccountNumber::try_new(1).unwrap(),
+                    agent_principal,
+                    issued_at: now,
+                    expires_at: now + 3600,
+                    operations: ISSUES_READ | ISSUES_WRITE,
+                    source_scope: None,
+                },
+                AdmissionLimits::default(),
+            ))
+    };
+
+    // Active agent credentials cap: 1st admitted, 2nd admitted (exact cap!), 3rd refused!
+    let cred1 = issue_agent(AGENT_1, "agent-1").expect("1st agent credential admitted");
+    let cred2 = issue_agent(AGENT_2, "agent-2").expect("2nd agent credential admitted (exact cap)");
+    let Err(err3) = issue_agent(AGENT_3, "agent-3") else {
+        panic!("3rd agent credential must be refused");
+    };
+    let AccountOperationRefusal::CapacityCapExceeded(cap_refusal) = err3 else {
+        panic!("expected ActiveAgentCredentials refusal, got {err3:?}");
+    };
+    assert_eq!(
+        cap_refusal.cap_kind,
+        CapacityCapKind::ActiveAgentCredentials
+    );
+    assert_eq!(cap_refusal.refusal_cause(), "agent_credential_cap_exceeded");
+    assert_eq!(cap_refusal.cap_value, 2);
+    assert_eq!(cap_refusal.current_usage, 2);
+    assert_eq!(cap_refusal.request_size, 1);
+
+    // Revoking cred2 frees a slot -> 4th agent credential is admitted!
+    let (_, rev_out) = node
+        .runtime()
+        .block_on(node.revoke_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "revoke-agent-2"),
+            AccountNumber::try_new(1).unwrap(),
+            cred2.credential_id,
+            AdmissionLimits::default(),
+        ))
+        .expect("revoke cred2");
+    assert!(matches!(rev_out.outcome, DecisionOutcome::Committed { .. }));
+    let _cred4 = issue_agent(AGENT_4, "agent-4").expect("after revocation, new credential fits");
+
+    // Start live HTTP listener so sponsored agent credential exercises the real
+    // HTTP agent authentication path (`fgagent_...`)!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let mut srv_node = OneNode::open_existing(
+        NodeConfig::new(work.path().join("repo"), TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            ),
+    )
+    .unwrap();
+    srv_node.bring_into_service_at_current_head().unwrap();
+    let route = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_node, services)
+        .unwrap()
+        .with_capacity_quota(
+            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+        );
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let _ = srv_node.serve_http_repositories_until_stopped(&listener, 4, vec![route], &|| {
+            Ok(stop_srv.load(Ordering::Acquire))
+        });
+        let _ = srv_node.shutdown();
+    });
+
+    // Write #1: direct issue write as ALICE (1/2) -> admitted!
+    let (_, out1) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &req,
+            &op_session(ALICE, "issue-1"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Human issue".to_owned(),
+                    body: "Created by account owner".to_owned(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("write 1 as owner succeeds");
+    assert!(matches!(out1.outcome, DecisionOutcome::Committed { .. }));
+
+    // Write #2: sponsored agent credential (`cred1.raw_token`) creates issue #2 over HTTP (2/2, exact cap!) -> 200!
+    let form_body = b"expected_version=0&title=Agent+issue&body=Sponsored+by+Alice";
+    let (st2, _, body2) = http_raw(
+        addr,
+        "POST",
+        &format!("{ROUTE_A}/api/v1/issues/2/open"),
+        &[
+            ("Authorization", &format!("Bearer {}", cred1.raw_token)),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Idempotency-Key", "agent-issue-2"),
+        ],
+        form_body,
+    );
+    assert_eq!(
+        st2, 200,
+        "sponsored agent write #2 (2/2) must succeed: {body2}"
+    );
+
+    // Write #3: sponsored agent credential attempts issue #3 -> 429 Too Many Requests (`account_write_ceiling_exceeded`)!
+    let form_body3 = b"expected_version=0&title=Over+cap&body=Should+be+refused";
+    let (st3, _, body3) = http_raw(
+        addr,
+        "POST",
+        &format!("{ROUTE_A}/api/v1/issues/3/open"),
+        &[
+            ("Authorization", &format!("Bearer {}", cred1.raw_token)),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Idempotency-Key", "agent-issue-3"),
+        ],
+        form_body3,
+    );
+    assert_eq!(
+        st3, 429,
+        "sponsored agent write #3 must hit 429 write ceiling: {body3}"
+    );
+    assert!(
+        body3.contains("account_write_ceiling_exceeded"),
+        "expected typed write ceiling refusal cause, got: {body3}"
+    );
+
+    // Direct owner write #4 ALSO hits the exact same shared write ceiling!
+    let err_owner = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &req,
+            &op_session(ALICE, "issue-4"),
+            &IssueCommand {
+                number: IssueNumber::try_new(4).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Owner over cap".to_owned(),
+                    body: "Blocked by shared ceiling".to_owned(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect_err("owner write over shared ceiling must be refused");
+    let NodeReceiveTransportRefusal::CapacityCapExceeded(write_refusal) = err_owner else {
+        panic!("expected WriteCeiling refusal, got {err_owner:?}");
+    };
+    assert_eq!(write_refusal.cap_kind, CapacityCapKind::WriteCeiling);
+    assert_eq!(write_refusal.cap_value, 2);
+    assert_eq!(write_refusal.current_usage, 2);
+    assert_eq!(write_refusal.request_size, 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
+
+    // Note: create_account_and_pat + agent credential commits wrote non-empty
+    // canonical forge events in this single-repo node BEFORE caps were set, so
+    // verify reconcile detects exact store total and applies cleanly.
+    let view = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(view.writes_in_window, 2);
+    assert_eq!(view.active_agent_credentials, 2);
+    assert_eq!(view.active_reserved_bytes, 0);
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn mixed_workload_usage_views_warning_hysteresis_daily_log_and_metrics_privacy() {
+    let work = TempDir::new("mixed-usage");
+    let cap_dir = work.path().join("capacity-state");
+    let id_dir = work.path().join("identity");
+    let repo_dir = work.path().join("repo-a");
+
+    let id_cfg = IdentityAuthorityConfig::new(
+        id_dir.clone(),
+        TENANT,
+        IDENTITY_REPO,
+        GitHashAlgorithm::Sha1,
+    );
+    let identity_node = init_serving_repo(id_dir, IDENTITY_REPO, &cap_dir, None, None, None);
+    let alice_pat = create_account_and_pat(&identity_node, 1, ALICE, "alice", 1);
+    let bob_pat = create_account_and_pat(&identity_node, 2, BOB, "bob", 2);
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_A,
+        1,
+        RepositoryVisibility::Private,
+        "repo-a",
+    );
+
+    let bound_metrics = Arc::new(Mutex::new(None));
+    let node_a = init_serving_repo(repo_dir, REPO_A, &cap_dir, Some(ALICE), Some(&id_cfg), None);
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+
+    // Mixed workload:
+    // 1. Git push (creates refs/tags/v1.0.0 and Git blob object)
+    let blob = b"mixed-workload-git-blob-payload-0123456789abcdef";
+    let push_res = push_blob_loopback(&node_a, ALICE, "mix-push", "refs/tags/v1.0.0", blob)
+        .expect("git push succeeds");
+    assert!(matches!(
+        push_res.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // 2. Forge issue
+    let req = node_a.request_context();
+    let (_, issue_out) = node_a
+        .runtime()
+        .block_on(node_a.admit_issue_durable_in(
+            &req,
+            &op_session(ALICE, "mix-issue-1"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Mixed workload issue".to_owned(),
+                    body: "Counts exact canonical forge bytes".to_owned(),
+                    labels: vec!["capacity".to_owned()],
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("issue commit");
+    assert!(matches!(
+        issue_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // 3. Release + release asset + attachment
+    let (_, rel_snap) = node_a
+        .runtime()
+        .block_on(node_a.create_release_in(
+            &req,
+            &op_session(ALICE, "mix-rel-1"),
+            CreateReleaseInput {
+                number: ReleaseNumber::try_new(1).unwrap(),
+                tag_name: RefName::try_new(b"refs/tags/v1.0.0").unwrap(),
+                name: "v1.0.0".to_owned(),
+                body: "First release".to_owned(),
+                draft: false,
+                prerelease: false,
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("create release");
+    let asset_bytes = vec![0x5Au8; 1024];
+    let _ = node_a
+        .runtime()
+        .block_on(node_a.attach_release_asset_bytes_in(
+            &req,
+            &op_session(ALICE, "mix-asset-1"),
+            AttachReleaseAssetInput {
+                number: ReleaseNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::Exactly(rel_snap.version),
+                asset: ReleaseAssetMeta {
+                    name: "bundle.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    byte_length: asset_bytes.len() as u64,
+                    sha256: sha256_digest(&asset_bytes),
+                },
+            },
+            &asset_bytes,
+            AdmissionLimits::default(),
+        ))
+        .expect("attach release asset");
+
+    let att_bytes = vec![0xA5u8; 512];
+    let _ = node_a
+        .runtime()
+        .block_on(node_a.create_attachment_bytes_in(
+            &req,
+            &op_session(ALICE, "mix-att-1"),
+            CreateAttachmentInput {
+                number: AttachmentNumber::try_new(1).unwrap(),
+                target: AttachmentTarget::Issue(IssueNumber::try_new(1).unwrap()),
+                filename: "note.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                byte_length: att_bytes.len() as u64,
+                sha256: sha256_digest(&att_bytes),
+            },
+            &att_bytes,
+            AdmissionLimits::default(),
+        ))
+        .expect("create attachment");
+
+    // Verify ZERO-DRIFT reconciliation across ALL counted categories!
+    let rec = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req, ALICE, false))
+        .expect("reconcile mixed workload");
+    assert!(
+        rec.is_zero_drift(),
+        "mixed workload reconcile must have zero drift, got {rec:?}"
+    );
+    assert!(rec.store_breakdown.objects_bytes > 0);
+    assert!(rec.store_breakdown.forge_records_bytes > 0);
+    assert_eq!(rec.store_breakdown.release_attachments_bytes, 1024 + 512);
+
+    // Set account cap = current stored total so 80% AND 100% warnings fire!
+    let current_total = rec.store_breakdown.total();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(current_total),
+                repo_stored_bytes_cap: Some(current_total),
+                writes_per_window_cap: Some(20),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(5),
+            },
+        )
+        .unwrap();
+
+    // Start live HTTP server with metrics listener enabled!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let mut srv_node = OneNode::open_existing(
+        NodeConfig::new(work.path().join("repo-a"), TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg.clone())
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            )
+            .with_http_metrics(HttpMetricsConfig {
+                listen_address: Some("127.0.0.1:0".parse().unwrap()),
+                import_receipts_dir: None,
+                backup_receipt_path: None,
+                sample_interval: Duration::from_secs(60),
+                bound_address: Some(Arc::clone(&bound_metrics)),
+            }),
+    )
+    .unwrap();
+    srv_node.bring_into_service_at_current_head().unwrap();
+    let route = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_node, services)
+        .unwrap()
+        .with_identity_authority(id_cfg)
+        .with_capacity_quota(
+            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+        );
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let _ = srv_node.serve_http_repositories_until_stopped(&listener, 4, vec![route], &|| {
+            Ok(stop_srv.load(Ordering::Acquire))
+        });
+        let _ = srv_node.shutdown();
+    });
+
+    // Wait briefly for listener + metrics socket.
+    let mut metrics_addr = None;
+    for _ in 0..50 {
+        if let Some(a) = *bound_metrics.lock().unwrap() {
+            metrics_addr = Some(a);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 1. Account usage JSON as owner ALICE -> 200 with exact total, breakdown, and 80/100 warnings!
+    let (st_acct, _, body_acct) = http_raw(
+        addr,
+        "GET",
+        &format!("{ROUTE_A}/api/v1/account/usage"),
+        &[("Authorization", &format!("Bearer {alice_pat}"))],
+        &[],
+    );
+    assert_eq!(
+        st_acct, 200,
+        "owner account usage must succeed: {body_acct}"
+    );
+    assert!(body_acct.contains(&format!("\"stored_bytes\":{current_total}")));
+    assert!(body_acct.contains("\"release_attachments_bytes\":1536"));
+    assert!(body_acct.contains("\"threshold_percent\":80"));
+    assert!(body_acct.contains("\"threshold_percent\":100"));
+
+    // 2. Repository usage JSON as owner ALICE -> 200 with exact repo breakdown!
+    let (st_repo, _, body_repo) = http_raw(
+        addr,
+        "GET",
+        &format!("{ROUTE_A}/api/v1/usage"),
+        &[("Authorization", &format!("Bearer {alice_pat}"))],
+        &[],
+    );
+    assert_eq!(st_repo, 200, "owner repo usage must succeed: {body_repo}");
+    assert!(body_repo.contains(&format!("\"repository_id\":\"{REPO_A}\"")));
+    assert!(body_repo.contains(&format!("\"stored_bytes\":{current_total}")));
+
+    // 3. Strict-CSP HTML usage page as owner ALICE -> 200 HTML!
+    let (st_ui, head_ui, body_ui) = http_raw(
+        addr,
+        "GET",
+        &format!("{ROUTE_A}/ui/usage"),
+        &[("Authorization", &format!("Bearer {alice_pat}"))],
+        &[],
+    );
+    assert_eq!(st_ui, 200, "owner UI usage page must succeed");
+    assert!(
+        head_ui.contains("Content-Security-Policy: default-src 'none'"),
+        "UI usage page must send strict CSP, got:\n{head_ui}"
+    );
+    assert!(body_ui.contains("Account Capacity Usage"));
+    assert!(body_ui.contains(&current_total.to_string()));
+    assert!(!body_ui.contains("<script"));
+
+    // 4. Privacy non-disclosure: BOB (unauthorized stranger) & anonymous on private Repo A -> 401!
+    let (st_bob, _, _) = http_raw(
+        addr,
+        "GET",
+        &format!("{ROUTE_A}/api/v1/account/usage"),
+        &[("Authorization", &format!("Bearer {bob_pat}"))],
+        &[],
+    );
+    assert_eq!(
+        st_bob, 401,
+        "stranger must receive 401 on private repo usage"
+    );
+    let (st_anon, _, _) = http_raw(addr, "GET", &format!("{ROUTE_A}/ui/usage"), &[], &[]);
+    assert_eq!(
+        st_anon, 401,
+        "anonymous must receive 401 on private repo usage"
+    );
+
+    // 5. Daily operator-only usage file exists, is private (0600 on Unix), and has exact record!
+    let daily_path = store.daily_usage_file_path(None);
+    assert!(daily_path.is_file(), "daily usage NDJSON must exist");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&daily_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "daily usage file must be 0600");
+    }
+    let daily_raw = store.read_daily_records_raw(None).unwrap();
+    assert!(daily_raw.contains(&format!("\"account_id\":\"{ALICE}\"")));
+    assert!(daily_raw.contains(&format!("\"stored_bytes\":{current_total}")));
+
+    // 6. `/metrics` MUST NOT leak account IDs, principal IDs, or repository names/IDs!
+    if let Some(m_addr) = metrics_addr {
+        let (st_m, _, metrics_body) = http_raw(m_addr, "GET", "/metrics", &[], &[]);
+        assert_eq!(st_m, 200, "/metrics endpoint must serve 200");
+        assert!(
+            !metrics_body.contains(&ALICE.to_string()),
+            "/metrics must not contain account principal ID"
+        );
+        assert!(
+            !metrics_body.contains(&BOB.to_string()),
+            "/metrics must not contain other principal IDs"
+        );
+        assert!(
+            !metrics_body.contains(&REPO_A.to_string()),
+            "/metrics must not contain repository ID"
+        );
+        assert!(
+            !metrics_body.contains("repo-a"),
+            "/metrics must not contain repository name"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
+    node_a.shutdown().unwrap();
+    identity_node.shutdown().unwrap();
+}
+
+#[test]
+fn two_live_http_listeners_concurrent_pushes_never_overshoot_account_cap() {
+    let work = TempDir::new("two-listeners-race");
+    let cap_dir = work.path().join("capacity-state");
+    let id_dir = work.path().join("identity");
+    let repo_a_dir = work.path().join("repo-a");
+    let repo_b_dir = work.path().join("repo-b");
+
+    let id_cfg = IdentityAuthorityConfig::new(
+        id_dir.clone(),
+        TENANT,
+        IDENTITY_REPO,
+        GitHashAlgorithm::Sha1,
+    );
+    let identity_node = init_serving_repo(id_dir, IDENTITY_REPO, &cap_dir, None, None, None);
+    let alice_pat = create_account_and_pat(&identity_node, 1, ALICE, "alice", 1);
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_A,
+        1,
+        RepositoryVisibility::Private,
+        "race-a",
+    );
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_B,
+        1,
+        RepositoryVisibility::Private,
+        "race-b",
+    );
+
+    let node_a = init_serving_repo(
+        repo_a_dir.clone(),
+        REPO_A,
+        &cap_dir,
+        Some(ALICE),
+        Some(&id_cfg),
+        None,
+    );
+    let node_b = init_serving_repo(
+        repo_b_dir.clone(),
+        REPO_B,
+        &cap_dir,
+        Some(ALICE),
+        Some(&id_cfg),
+        None,
+    );
+
+    // Measure one 4 KiB blob push's exact stored size on a scratch check, or
+    // use a known 4 KiB blob and set cap = 6000 bytes (1 push ~4200 bytes fits,
+    // 2 pushes ~8400 bytes CANNOT both fit!).
+    let payload_a = vec![b'A'; 4096];
+    let payload_b = vec![b'B'; 4096];
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+    let cap_bytes = 6_000_u64;
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(cap_bytes),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Launch TWO SEPARATE live HTTP listeners sharing ONE `cap_dir`!
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let mut srv_a = OneNode::open_existing(
+        NodeConfig::new(repo_a_dir, TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg.clone())
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            ),
+    )
+    .unwrap();
+    srv_a.bring_into_service_at_current_head().unwrap();
+    let mut srv_b = OneNode::open_existing(
+        NodeConfig::new(repo_b_dir, TENANT, REPO_B)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg.clone())
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            ),
+    )
+    .unwrap();
+    srv_b.bring_into_service_at_current_head().unwrap();
+    let route_a = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_a, services)
+        .unwrap()
+        .with_identity_authority(id_cfg.clone())
+        .with_capacity_quota(
+            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+        );
+    let route_b = HttpRepositoryRoute::try_new_canonical(ROUTE_B.to_owned(), &srv_b, services)
+        .unwrap()
+        .with_identity_authority(id_cfg)
+        .with_capacity_quota(
+            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+        );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop1 = Arc::clone(&stop);
+    let stop2 = Arc::clone(&stop);
+    let h1 = std::thread::spawn(move || {
+        let _ = srv_a.serve_http_repositories_until_stopped(&listener1, 4, vec![route_a], &|| {
+            Ok(stop1.load(Ordering::Acquire))
+        });
+        let _ = srv_a.shutdown();
+    });
+    let h2 = std::thread::spawn(move || {
+        let _ = srv_b.serve_http_repositories_until_stopped(&listener2, 4, vec![route_b], &|| {
+            Ok(stop2.load(Ordering::Acquire))
+        });
+        let _ = srv_b.shutdown();
+    });
+
+    // Fire BOTH pushes simultaneously across the two separate listeners!
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let pat1 = alice_pat.clone();
+    let pat2 = alice_pat;
+    let body_a = push_blob_payload("refs/tags/race-a", &payload_a);
+    let body_b = push_blob_payload("refs/tags/race-b", &payload_b);
+
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        http_raw(
+            addr1,
+            "POST",
+            &format!("{ROUTE_A}/git-receive-pack"),
+            &[
+                ("Authorization", &format!("Bearer {pat1}")),
+                ("Content-Type", "application/x-git-receive-pack-request"),
+                ("Idempotency-Key", "race-push-a"),
+            ],
+            &body_a,
+        )
+    });
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        http_raw(
+            addr2,
+            "POST",
+            &format!("{ROUTE_B}/git-receive-pack"),
+            &[
+                ("Authorization", &format!("Bearer {pat2}")),
+                ("Content-Type", "application/x-git-receive-pack-request"),
+                ("Idempotency-Key", "race-push-b"),
+            ],
+            &body_b,
+        )
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr1);
+    let _ = TcpStream::connect(addr2);
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    // Check canonical stores AND ledger: total stored bytes MUST NEVER overshoot `cap_bytes`!
+    let req_a = node_a.request_context();
+    let req_b = node_b.request_context();
+    let mat_a = node_a
+        .runtime()
+        .block_on(node_a.materialize_admission_in(&req_a))
+        .unwrap();
+    let mat_b = node_b
+        .runtime()
+        .block_on(node_b.materialize_admission_in(&req_b))
+        .unwrap();
+    let committed_a = mat_a
+        .snapshot()
+        .refs
+        .contains_key(&RefName::try_new(b"refs/tags/race-a").unwrap());
+    let committed_b = mat_b
+        .snapshot()
+        .refs
+        .contains_key(&RefName::try_new(b"refs/tags/race-b").unwrap());
+    assert!(
+        committed_a ^ committed_b,
+        "exactly one concurrent push must commit without overshooting cap (a={committed_a}, b={committed_b}, r1={r1:?}, r2={r2:?})"
+    );
+
+    // The losing push MUST have received a typed capacity cap refusal!
+    let loser_resp = if committed_a { &r2.2 } else { &r1.2 };
+    assert!(
+        loser_resp.contains("account_stored_bytes_exceeded"),
+        "losing push must receive typed account_stored_bytes_exceeded refusal, got: {loser_resp:?}"
+    );
+
+    let measured_a = node_a
+        .runtime()
+        .block_on(node_a.measure_repository_stored_bytes_in(&req_a))
+        .unwrap();
+    let measured_b = node_b
+        .runtime()
+        .block_on(node_b.measure_repository_stored_bytes_in(&req_b))
+        .unwrap();
+    let live_total = measured_a.total().saturating_add(measured_b.total());
+    assert!(
+        live_total > 0 && live_total <= cap_bytes,
+        "live total {live_total} must be in (0, {cap_bytes}]"
+    );
+
+    let view = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(view.total_breakdown.total(), live_total);
+    assert_eq!(view.active_reserved_bytes, 0);
+    assert_eq!(view.active_reservation_count, 0);
+
+    // Zero drift on BOTH repositories!
+    let rec_a = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .unwrap();
+    let rec_b = node_b
+        .runtime()
+        .block_on(node_b.reconcile_capacity_usage_in(&req_b, ALICE, false))
+        .unwrap();
+    assert!(rec_a.is_zero_drift(), "repo A drift: {rec_a:?}");
+    assert!(rec_b.is_zero_drift(), "repo B drift: {rec_b:?}");
+
+    node_a.shutdown().unwrap();
+    node_b.shutdown().unwrap();
+    identity_node.shutdown().unwrap();
+}

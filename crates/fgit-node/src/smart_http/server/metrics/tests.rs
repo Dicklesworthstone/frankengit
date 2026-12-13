@@ -318,6 +318,115 @@ fn off_path_sampler_collects_storage_volume_imports_and_backup_age() {
     assert_eq!(sample.backup_latest_age_secs, 97_200);
 }
 
+/// A large stock push first sends a standalone flush RPC. Give the listener
+/// one mutation slot so that charging either probe breaks the next push.
+/// Exercise the real listener and the shared quota, not just node intake.
+#[test]
+fn stock_receive_probes_preserve_the_mutation_slot_and_push_counter() {
+    use fgit_types::{GitHashAlgorithm, HeadGeneration};
+    use fgit_wire::{Packet, WireLimits, encode_packets};
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let config = NodeConfig::new(
+            scratch.0.join("repository"),
+            TenantId::from_bytes([0x11; 16]),
+            RepositoryId::from_bytes([0x22; 16]),
+        )
+        .with_object_format(format)
+        .with_worker_threads(1);
+        let (mut node, _) = crate::OneNode::init(config).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let token = "a".repeat(64);
+        let mut profile = node
+            .smart_http_profile(
+                CredentialSource::Static {
+                    digest: sha256_digest(token.as_bytes()),
+                    principal: PrincipalId::from_bytes([0x44; 16]),
+                },
+                RepositoryHttpServices::NONE.with(RepositoryHttpService::Receive, true),
+                1,
+            )
+            .unwrap();
+        Arc::get_mut(&mut profile.quota).unwrap().limit.max_events = 1;
+        let metrics = Arc::new(MetricsRegistry::new());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let route = std::str::from_utf8(&profile.route).unwrap();
+        let post = |framing: &str, body: &[u8]| {
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let timeout = Some(Duration::from_secs(30));
+            client.set_read_timeout(timeout).unwrap();
+            client.set_write_timeout(timeout).unwrap();
+            write!(
+                client,
+                "POST {route}/git-receive-pack HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-git-receive-pack-request\r\n{framing}\r\n\r\n"
+            )
+            .unwrap();
+            client.write_all(body).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
+            let deadline = GitDaemonSessionDeadline::new(
+                GitDaemonSessionTimeout::DEFAULT,
+                GitDaemonSessionWorkScaling::FLAT,
+            );
+            super::super::serve_connection_with_routes_and_metrics(
+                stream,
+                deadline,
+                &profile,
+                None,
+                Some(&metrics),
+            );
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        let chunked = "Transfer-Encoding: chunked";
+        for response in [
+            post("Content-Length: 4", b"0000"),
+            post(chunked, b"1\r\n0\r\n3\r\n000\r\n0\r\n\r\n"),
+        ] {
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(response.ends_with("\r\n\r\n"), "{response}");
+        }
+        assert_eq!(metrics.pushes_accepted.load(Ordering::Relaxed), 0);
+
+        // A delete of an absent tag is a real command with a report-status
+        // outcome. Chunked framing must still charge it exactly once.
+        let zero = "00".repeat(format.digest_len());
+        let command = format!(
+            "{zero} {zero} refs/tags/absent\0report-status delete-refs object-format={}",
+            format.as_str()
+        );
+        let bytes = encode_packets(
+            &[Packet::Data(command.into_bytes()), Packet::Flush],
+            &WireLimits::default(),
+        )
+        .unwrap();
+        let mut wire = format!("{:x}\r\n", bytes.len()).into_bytes();
+        wire.extend_from_slice(&bytes);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        let response = post(chunked, &wire);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.contains("ok refs/tags/absent"), "{response}");
+        assert_eq!(metrics.pushes_accepted.load(Ordering::Relaxed), 1);
+
+        // A chunked non-probe is checked before its Git parser, even with a
+        // matching flush prefix. A known push is refused before 100 Continue.
+        for response in [
+            post(chunked, b"4\r\n0000\r\n1\r\nx\r\n0\r\n\r\n"),
+            post(
+                &format!("Content-Length: {}\r\nExpect: 100-continue", bytes.len()),
+                &bytes,
+            ),
+        ] {
+            assert!(response.starts_with("HTTP/1.1 429 "), "{response}");
+        }
+        assert_eq!(metrics.pushes_accepted.load(Ordering::Relaxed), 1);
+        profile.nodes.close().unwrap();
+        node.shutdown().unwrap();
+    }
+}
+
 #[test]
 fn blocked_storage_sampler_adds_no_latency_or_blocking_to_http_requests() {
     // Acceptance Criterion 4: serve real HTTP requests while storage/disk

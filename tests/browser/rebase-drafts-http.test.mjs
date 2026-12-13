@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { RebaseClient } from '../../crates/fgit-node/src/smart_http/server/browser/rebase.mjs';
 import { fixture, token, crypto } from './rebase-session-fixtures.mjs';
 for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: real HTTP draft resume and lost-reply recovery preserve exact bodies`, async t => {
@@ -21,7 +22,7 @@ for (const algorithm of ['sha1', 'sha256']) test(`${algorithm}: real HTTP draft 
       else { res.writeHead(500); res.end(error.message); }
     }
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   const href = `http://127.0.0.1:${server.address().port}/repo.git/ui/rebase/`, clients = [];
   t.after(async () => { clients.forEach(c => c.disconnect()); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   async function client() {

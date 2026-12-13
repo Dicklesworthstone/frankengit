@@ -6,6 +6,7 @@ use super::{
     RepositoryAuthorityHeadId, SearchError, SearchLimits, Sha1, Sha256, SourceQuery,
     SourceSearchReport, SymbolQuery, TreeCapability, admits_read, workspace_request_live,
 };
+use crate::source_retrieval::IndexCoverage;
 use fgit_authority::{AsyncAuthorityStore, HeadKey, ImmutableKey, ImmutableRead, PutOutcome};
 use fgit_forge::source_search::SearchCase;
 use fgit_forge::source_symbols::index as data;
@@ -129,6 +130,31 @@ impl OneNode {
         limits: SearchLimits,
         barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(data::Source, GenerationActivation), Failure> {
+        self.build_source_symbol_index_with_coverage_local_in(
+            request,
+            reference,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            barrier,
+        )
+        .await
+        .map(|(source, activation, _)| (source, activation))
+    }
+
+    /// Same guarded publication as [`Self::build_source_symbol_index_guarded_local_in`],
+    /// with omission totals from the exact generation that was activated.
+    pub async fn build_source_symbol_index_with_coverage_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: Option<GraphGenerationId>,
+        limits: SearchLimits,
+        barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+    ) -> Result<(data::Source, GenerationActivation, IndexCoverage), Failure> {
         live(request)?;
         admits_staging_intake(self.cell_state())
             .map_err(|e| Failure::Source(NodeWorkspaceRefusal::Cell(e)))?;
@@ -184,7 +210,7 @@ impl OneNode {
         selected: (RepositoryAuthorityHeadId, Digest, data::Corpus),
         predecessor: Option<GraphGenerationId>,
         barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
-    ) -> Result<(data::Source, GenerationActivation), Failure> {
+    ) -> Result<(data::Source, GenerationActivation, IndexCoverage), Failure> {
         live(request)?;
         let (head, forge, corpus) = selected;
         let selected = corpus.source();
@@ -204,7 +230,8 @@ impl OneNode {
         let (manifest, tables, directory) = corpus
             .finish_with_directory(source.clone(), &cancelled)
             .map_err(Failure::Index)?;
-        let omissions = !manifest.omissions().is_empty();
+        let coverage =
+            IndexCoverage::from_sizes(manifest.omissions().iter().map(|row| row.source_bytes));
         let manifest = manifest.encode(&cancelled).map_err(Failure::Index)?;
         // The additional lookup is optional only at build time. A smaller host
         // ceiling retains an explicitly identified legacy generation layout.
@@ -221,7 +248,7 @@ impl OneNode {
             manifest.root,
             directory.as_ref().map(|p| p.root),
             predecessor,
-            omissions,
+            coverage.omitted_files != 0,
         )?;
         let candidate = body.generation_id().map_err(Failure::Generation)?;
         let head_key = self.symbol_head_key(reference)?;
@@ -263,7 +290,7 @@ impl OneNode {
             cause: Box::new(cause),
         })?;
         // Confirmed publication wins; no cancellation probe/await follows it.
-        Ok((source, activated))
+        Ok((source, activated, coverage))
     }
     /// Persisted read only. Current source and hidden-ref policy precede index
     /// metadata. Staleness, missing backing and failed checkpoints never scan

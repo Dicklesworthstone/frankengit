@@ -12,8 +12,12 @@ import { createServer, request } from 'node:http';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { captureSourcePackage, inspectSourcePackage } from '../operator/source_package.mjs';
+import { captureContextProof, inspectContextProof } from '../operator/source_context_proof.mjs';
+import { validate } from '../operator/source_context.mjs';
+import { createSession, inspectSession, runSessionStep } from '../operator/source_context_session.mjs';
 import { runNativeProcess } from '../lib/native-process-owner.mjs';
 import { fixture, peer, TOKEN, sha256 } from './source_package_fixture.mjs';
+import { listenForFetch } from '../../tests/fetch-peer.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const FG = process.env.FG_NATIVE_BIN;
@@ -72,10 +76,16 @@ async function run(dir, label, executable, args, expected = 0) {
   await writeFile(join(dir, `${label}.stderr`), r.stderr, { flag: 'wx', mode: 0o600 });
   assert.equal(r.signal, null); assert.equal(r.code, expected, r.stderr.toString()); return r;
 }
-async function native(t, format, rawRef = false) {
+async function native(t, format, { rawRef = false, indexed = false, boundary = 65536, moveHead = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
-  const f = fixture(format), source = join(dir, 'source'), storage = join(dir, 'node');
+  const omitted = indexed ? Buffer.alloc(8 * 1024 * 1024 + 1, 120) : null;
+  // Keep the original terms at their exact offsets. Start a separate word
+  // one byte before the chosen page boundary, splitting the first scalar.
+  const first = 'İSTANBUL\nΟΣ 東京 ' + 'İ'.repeat(64) + '\n';
+  const prefix = indexed ? first + ' '.repeat(boundary - 1 - Buffer.byteLength(first)) + 'İ東京\n' : '';
+  const f = fixture(format, { omitted, prefix });
+  const source = join(dir, 'source'), storage = join(dir, 'node');
   await mkdir(join(source, 'refs/heads'), { recursive: true, mode: 0o700 });
   await writeFile(join(source, 'HEAD'), 'ref: refs/heads/main\n');
   await writeFile(join(source, 'config'), `[core]\nbare = true\nrepositoryformatversion = ${format === 'sha1' ? '0\n' : '1\n[extensions]\nobjectformat = sha256\n'}`);
@@ -86,6 +96,7 @@ async function native(t, format, rawRef = false) {
     await writeFile(join(parent, id.slice(2)), deflateSync(framed)); return id;
   }
   for (const row of f.rows) assert.equal(await loose('blob', row.bytes), row.id);
+  const large = omitted && await loose('blob', omitted);
   await loose('blob', Buffer.from('/private')); await loose('tree', Buffer.alloc(0));
   for (const tree of f.trees.values()) assert.equal(await loose('tree', tree.bytes), tree.id);
   assert.equal(await loose('commit', f.commit), f.commitId);
@@ -95,8 +106,49 @@ async function native(t, format, rawRef = false) {
   const ids = [f.envelope.tenant_id, f.envelope.repository_id], principal = '4'.repeat(32);
   await run(dir, 'init', FG, ['init', storage, ...ids, format, '--root-layout', 'ref-merkle-v2']);
   await run(dir, 'import', FG, ['import', storage, ...ids, principal, 'source-package-fixture', source]);
-  const show = JSON.parse((await run(dir, 'pin', FG, ['show', storage, ...ids, '--trusted-local',
+  const observe = async label => JSON.parse((await run(dir, label, FG, ['show', storage, ...ids, '--trusted-local',
     '--ref', 'refs/heads/main', '--object-format', format, '--path', 'empty', '--max-bytes', '1'])).stdout);
+  let show = await observe('pin');
+  const contexts = [];
+  if (indexed) {
+    const profile = 'unicode-word-postings-v1';
+    const build = JSON.parse((await run(dir, 'build', FG, ['index', storage, ...ids, format,
+      'refs/heads/main', 'build', 'genesis', '--token-profile', profile])).stdout);
+    for (const current of [false, true]) {
+      // The index omits src/large, so the CLI must report a partial answer (3)
+      // even though both matching files fit in this context.
+      const { stdout } = await run(dir, current ? 'current' : 'strict', FG, ['search', '--context', storage, ...ids,
+        '--trusted-local', '--object-format', format, 'ref=refs/heads/main', 'token_profile=' + profile,
+        'term_hex=' + Buffer.from('İSTANBUL').toString('hex'), ...(current ? ['index_source=current-native-v1'] : [])], 3);
+      const saved = JSON.parse(stdout);
+      assert.equal(saved.complete, false);
+      assert.equal(saved.retrieval.complete, false);
+      assert.equal(saved.returned_files, 2);
+      assert.equal(saved.schema_version, 2);
+      assert.equal(saved.token_profile, profile);
+      assert.equal(saved.retrieval.snapshot_token, show.snapshot_token);
+      assert.equal(saved.retrieval.index_source, current ? 'current-native-v1' : undefined);
+      for (const row of [saved.retrieval.content, saved.retrieval.path]) {
+        assert.equal(row.index_token, build.index_token);
+        assert.equal(row.schema_version, 4);
+        assert.equal(row.coverage_complete, false);
+        assert.deepEqual(row.omissions, [{ path_hex: Buffer.from('src/large').toString('hex'),
+          blob: large, source_bytes: omitted.length, reason: 'file_bytes', limit: omitted.length - 1 }]);
+      }
+      assert.equal(saved.retrieval.content.hits.length, 2);
+      for (const hit of saved.retrieval.content.hits) assert.deepEqual(hit.spans,
+        [{ query_index: 0, byte_offset: 0, byte_length: 9 }]);
+      contexts.push(stdout);
+    }
+  }
+  if (moveHead) {
+    const original = show.snapshot_token;
+    await run(dir, 'issue', FG, ['issue', 'open', storage, ...ids, '1', '--trusted-local', '--principal', principal,
+      '--idempotency-key', 'combined-metadata', '--object-format', format, '--expected-version', '0',
+      '--title', 'Metadata only', '--body', '']);
+    show = await observe('after-issue');
+    assert.notEqual(show.snapshot_token, original);
+  }
   for (const name of Object.keys(f.envelope)) if (Object.hasOwn(show, name)) f.envelope[name] = show[name];
   if (rawRef) Object.assign(f.envelope, { ref: null, ref_hex: rawReference.toString('hex') });
   f.context.retrieval = { ...f.context.retrieval, ...f.envelope, type: 'source_search_initial', profile: 'source-initial-retrieval-v1' };
@@ -137,7 +189,7 @@ async function native(t, format, rawRef = false) {
     ref: rawRef ? `hex:${rawReference.toString('hex')}` : f.envelope.ref,
     expected_commit: f.commitId, expected_head: show.snapshot_token };
   const context = Buffer.from(JSON.stringify(f.context));
-  return { dir, f, context, selected, contextHash: sha256(context), tokenFile, storage, ids };
+  return { dir, f, context, contexts, selected, contextHash: sha256(context), tokenFile, storage, ids };
 }
 async function proxy(t, endpoint, mode) {
   const sockets = new Set(), seen = []; let resolveHeld;
@@ -158,7 +210,7 @@ async function proxy(t, endpoint, mode) {
     upstream.on('error', () => res.destroy()); res.on('close', () => upstream.destroy()); req.pipe(upstream);
   });
   server.on('connection', s => { sockets.add(s); s.once('close', () => sockets.delete(s)); });
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  await listenForFetch(server);
   t.after(async () => { for (const socket of sockets) socket.destroy(); await new Promise(r => server.close(r)); });
   return { endpoint: `http://127.0.0.1:${server.address().port}${new URL(endpoint).pathname}`, seen, held };
 }
@@ -219,7 +271,7 @@ for (const format of ['sha1', 'sha256']) test(`${format}: real native proofs gat
 
 for (const format of ['sha1', 'sha256']) test(format + ': real native proofs capture non-UTF-8 branch bytes',
   { skip: !FG, timeout: 180000 }, async t => {
-    const p = await native(t, format, true);
+    const p = await native(t, format, { rawRef: true });
     assert.equal(p.f.context.retrieval.ref, null);
     assert.equal(p.selected.ref, 'hex:' + p.f.context.retrieval.ref_hex);
     const acquired = await captureSourcePackage(p.context, p.contextHash, p.selected, p.f.expected, TOKEN,
@@ -233,4 +285,230 @@ for (const format of ['sha1', 'sha256']) test(format + ': real native proofs cap
     assert.equal(replay.context_excerpt_bytes_verified, true);
     assert.equal(replay.native_read, undefined);
     assert.equal(replay.verified.authorityVerified, false);
+  });
+
+async function remoteUnicode(p, current, expected) {
+  const { endpoint, ref, expected_commit, expected_head, ...scope } = p.selected;
+  const cli = join(ROOT, 'scripts/fg_source_context.mjs');
+  const label = current ? 'remote-current' : 'remote-ranked';
+  const queryFile = join(p.dir, label + '.json'), bundle = join(p.dir, label);
+  const token = ['--token-file', p.tokenFile], profile = 'unicode-word-postings-v1';
+  const request = { schema: 'frankengit-source-context-query-v1', scope, reference: ref, expected_commit, expected_head,
+    token_profile: profile, terms: ['i\u0307stanbul'], limits: { context_radius_bytes: 0 },
+    ...(current ? { index_source: 'current-native-v1' } : { selection: 'context-weighted-rrf-q16-v1' }) };
+  await writeFile(queryFile, JSON.stringify(request), { flag: 'wx', mode: 0o600 });
+  const call = async (step, args) => JSON.parse((await run(p.dir, label + step, process.execPath, [cli, ...args], 3)).stdout);
+  const capture = ['capture', '--endpoint', endpoint, '--query-file', queryFile, ...token];
+  const receipt = await call('-capture', [...capture, '--output', bundle]);
+  assert.equal(receipt.token_profile, profile);
+  assert.equal(receipt.complete, false);
+  const pin = ['--bundle', bundle, '--expected-sha256', receipt.manifest_sha256];
+  assert.equal(receipt.type, 'source_context_export');
+  assert.deepEqual(await call('-inspect', ['inspect', ...pin]), { ...receipt, type: 'source_context_inspection',
+    read_only: true, acquisition_retried: false, wire_response_hash_rechecked: false });
+  const saved = await readFile(join(bundle, 'capture.json'));
+  assert.equal(sha256(saved), receipt.capture_sha256);
+  const { native_response: reply } = JSON.parse(saved);
+  assert.equal(reply.retrieval.content.omitted_files, 1);
+  assert.deepEqual(reply.files.map(file => file.path_hex), expected.files.map(file => file.pathHex));
+  for (const file of reply.files) {
+    assert.equal(file.anchors[0].byte_length, 9);
+    assert.equal(file.excerpts[0].untrusted_bytes_hex, Buffer.from('İSTANBUL').toString('hex'));
+  }
+  const refused = join(p.dir, label + '-incomplete');
+  assert.equal((await call('-require', [...capture, '--output', refused, '--require-complete'])).exported, false);
+  await assert.rejects(lstat(refused), { code: 'ENOENT' });
+  const follow = join(p.dir, label + '-follow.json'), next = join(p.dir, label + '-next');
+  await writeFile(follow, JSON.stringify({ terms: ['東京', 'ΟΣ', 'İ'.repeat(64)] }), { flag: 'wx', mode: 0o600 });
+  const continued = await call('-continue', ['continue', ...pin, '--followup-file', follow, ...token, '--output', next]);
+  assert.equal(continued.token_profile, profile);
+  assert.deepEqual(continued.source, receipt.source);
+  const child = JSON.parse(await readFile(join(next, 'capture.json')));
+  assert.equal(child.summary.query.expected_head, expected_head);
+  assert.deepEqual(child.summary.query.minimum_lexical, receipt.lexical_checkpoint);
+  assert.deepEqual(child.native_response.retrieval.content.terms_hex,
+    ['i\u0307'.repeat(64), 'οσ', '東京'].map(s => Buffer.from(s).toString('hex')));
+  assert.equal(child.native_response.files.length, 2);
+  assert.deepEqual(child.native_response.files[0].anchors.map(a => a.byte_length), [4, 6, 128]);
+  // Two files, one origin, three original witnesses and three windows
+  // each, plus the 192-byte normalized word's 64-byte excess per file.
+  assert.equal(child.summary.lineage_metadata_bytes, 2 * (1024 + 256 + 3 * 256 + 3 * 192 + 64));
+  const short = structuredClone(child.native_response);
+  short.lineage_metadata_bytes -= 2 * 64;
+  assert.throws(() => validate(short, child.summary.query), /context_lineage_accounting_changed/);
+  const session = join(p.dir, label + '-session');
+  const base = await createSession(session, bundle, receipt.manifest_sha256, { queries: 1, work: 16777216,
+    payload_bytes: 33554432, source_bytes: 67108864, excerpt_bytes: 262144 });
+  const step = delta => runSessionStep(session, base.session_sha256, base.tip_sha256, delta, TOKEN);
+  await assert.rejects(step({ terms: ['東京'], token_profile: 'ascii-word-postings-v1' }), /invalid_context_followup_fields/);
+  const advanced = await step({ terms: ['東京'] });
+  const replay = await inspectSession(session, base.session_sha256, advanced.tip_sha256);
+  assert.equal(replay.reserved.queries, 1);
+  assert.equal(replay.history[0].state, 'captured');
+  assert.equal(replay.aggregate_coverage_claimed, false);
+  assert.deepEqual(replay.history, advanced.history);
+  return saved;
+}
+
+// The checkout controller talks directly to the native fixture over HTTP.
+// This tests the source modules independently of the ones embedded in FG.
+async function checkPagedUnicode(p, boundary = 65536) {
+  const { CodeSearch } = await import('../../crates/fgit-node/src/smart_http/server/browser/search.mjs');
+  const { bytes, id } = p.f.rows[1];
+  const frame = Buffer.concat([Buffer.from('blob ' + bytes.length + '\0'), bytes]);
+  let cancelAfterHash = false;
+  const client = new CodeSearch({
+    href: p.selected.endpoint + '/ui/search/',
+    fetchImpl: (url, options) => {
+      const headers = new Headers(options.headers);
+      headers.set('user-agent', 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)');
+      return fetch(url, { ...options, headers });
+    },
+    cryptoImpl: { subtle: { digest: async (algorithm, data) => {
+      const result = await crypto.subtle.digest(algorithm, data);
+      if (cancelAfterHash && Buffer.from(data).equals(frame)) {
+        cancelAfterHash = false;
+        setTimeout(() => client.cancel(), 0);
+      }
+      return result;
+    } } },
+  });
+  await client.connect(TOKEN, p.selected.ref, p.f.format);
+  try {
+    const result = await client.search({ mode: 'initial', tokenProfile: 'unicode-word-postings-v1',
+      termsHex: [Buffer.from('i\u0307東京').toString('hex')], context: {} });
+    assert.equal(result.pin.commit, p.f.commitId);
+    assert.equal(result.content.coverageComplete, false);
+    assert.equal(result.content.hits.length, 2);
+    for (const hit of result.content.hits) {
+      assert.equal(hit.blob, id);
+      assert.deepEqual(hit.spans, [{ queryIndex: 0, offset: boundary - 1, length: 8 }]);
+    }
+    for (const read of [() => client.openInitial('content', 0), () => client.verifyContext()]) {
+      cancelAfterHash = true;
+      await assert.rejects(read(), /superseded/);
+      assert.equal(cancelAfterHash, false);
+      assert.deepEqual(client.state.result, result);
+    }
+    const opened = await client.openInitial('content', 0);
+    assert.equal(opened.wordSpansVerified, true);
+    assert.deepEqual(Buffer.from(opened.bytes), bytes);
+    const verified = await client.verifyContext();
+    assert.equal(verified.sourceBytesRead, 2 * bytes.length);
+    assert.equal(verified.requests, 2 * Math.ceil(bytes.length / boundary));
+    assert.equal(verified.searchCoverageVerified, false);
+    const query = { mode: 'initial', tokenProfile: 'unicode-word-postings-v1', indexSource: 'current-native-v1',
+      termsHex: [Buffer.from('i\u0307東京').toString('hex')] };
+    const current = await client.search({ ...query, context: {} });
+    const original = JSON.parse(p.contexts[1]).retrieval;
+    assert.deepEqual(current.initialSources, { current: original.current_source, ...original.index_sources });
+    assert.deepEqual(current.pin, result.pin);
+    assert.deepEqual(current.vector, result.vector);
+    assert.equal(current.content.coverageComplete, false);
+    assert.equal(current.context.profile, 'source-initial-context-revalidated-v1');
+    const openedCurrent = await client.openInitial('content', 0);
+    assert.deepEqual(openedCurrent.initialSources, current.initialSources);
+    assert.ok(bytes.equals(openedCurrent.bytes));
+    const exact = { maxSourceBytes: 2 * bytes.length, maxRequests: verified.requests };
+    const checked = await client.verifyContext(exact);
+    assert.deepEqual(checked.initialSources, current.initialSources);
+    assert.equal(checked.requests, verified.requests);
+    const indexOnly = await client.search(query);
+    assert.deepEqual(indexOnly.initialSources, current.initialSources);
+    assert.equal(indexOnly.context, undefined);
+  } finally { client.disconnect(); }
+}
+
+for (const format of ['sha1', 'sha256']) test(format + ': a real issue write allows explicit Initial reuse and keeps navigation current',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, { indexed: true, moveHead: true });
+    const original = JSON.parse(p.contexts[1]).retrieval;
+    const { CodeSearch } = await import('../../crates/fgit-node/src/smart_http/server/browser/search.mjs');
+    const calls = [];
+    const client = new CodeSearch({ href: p.selected.endpoint + '/ui/search/',
+      fetchImpl: (url, options) => {
+        calls.push({ path: url.pathname.split('/').pop(), form: new URLSearchParams(options.body) });
+        const headers = new Headers(options.headers);
+        headers.set('user-agent', 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)');
+        return fetch(url, { ...options, headers });
+      } });
+    await client.connect(TOKEN, p.selected.ref, format);
+    try {
+      const query = { mode: 'initial', tokenProfile: 'unicode-word-postings-v1',
+        termsHex: [Buffer.from('İSTANBUL').toString('hex')], context: { selection: 'context-weighted-rrf-q16-v1' } };
+      await assert.rejects(client.search(query), { status: 409 });
+      assert.equal(calls.length, 1); assert.equal(calls[0].form.has('index_source'), false);
+      assert.equal(client.state.pin, null); assert.equal(client.state.indexMinimum, null);
+      const early = [];
+      const result = await client.search({ ...query, indexSource: 'current-native-v1' },
+        { progressive: true, onInitial: value => early.push(value) });
+      assert.equal(early.length, 1); assert.equal(result.progressive.phase, 'Refined');
+      assert.deepEqual(result.initialSources, early[0].initialSources);
+      assert.deepEqual(result.initialSources.lexical, original.index_sources.lexical);
+      assert.equal(result.pin.head, p.selected.expected_head); assert.equal(result.pin.commit, p.f.commitId);
+      assert.notEqual(result.pin.head, result.content.pin.head);
+      assert.equal(result.vector.lexical.token, original.generation_vector.lexical.index_token);
+      assert.equal(result.content.coverageComplete, false);
+      const opened = await client.openInitial('content', 0);
+      assert.ok(p.f.rows[1].bytes.equals(opened.bytes)); assert.deepEqual(opened.pin, result.pin);
+      const verified = await client.verifyContext();
+      assert.equal(verified.completeSelectedContext, true); assert.equal(verified.searchCoverageVerified, false);
+      assert.equal(calls[1].path, 'search-progressive');
+      assert.equal(calls[1].form.get('index_source'), 'current-native-v1');
+      assert.equal(calls.length, 2 + 3 * Math.ceil(p.f.rows[1].bytes.length / 65536));
+      for (const call of calls.slice(2)) {
+        assert.equal(call.path, 'blob'); assert.equal(call.form.get('expected_head'), p.selected.expected_head);
+        assert.equal(call.form.get('expected_commit'), p.f.commitId);
+      }
+    } finally { client.disconnect(); }
+  });
+
+for (const format of ['sha1', 'sha256']) test(format + ': native Unicode verification and package capture cross the maximum blob page',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const boundary = 1024 * 1024, p = await native(t, format, { indexed: true, boundary });
+    await checkPagedUnicode(p, boundary);
+    const context = p.contexts[0], hash = sha256(context);
+    const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
+    const capture = maxBlobRequests => captureSourcePackage(context, hash, p.selected, expected, TOKEN,
+      { nativeFg: FG, limits: { timeoutMs: 60000, package: { maxBlobRequests } } });
+    // Two pinned pages and a separate native proof for each selected path.
+    await assert.rejects(capture(5), /proof request budget/);
+    const acquired = await capture(6);
+    assert.equal(acquired.metrics.blobRequests, 4);
+    assert.equal(acquired.metrics.nativeProofRequests, 2);
+    assert.equal(acquired.receipt.native_read.verified_at_capture, true);
+    const replay = await inspectSourcePackage(acquired.bytes, sha256(acquired.bytes), context, hash, p.selected, expected);
+    assert.equal(replay.context_excerpt_bytes_verified, true);
+    assert.equal(replay.verified.logicalSourceBytes, 2 * p.f.rows[1].bytes.length);
+    assert.equal(replay.verified.uniqueSourceBytes, p.f.rows[1].bytes.length);
+  });
+
+for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode context binds package and byte proof',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const p = await native(t, format, { indexed: true });
+    // Both selected paths come from the independent Git fixture, including
+    // their shared blob. Never take the expected files from the search hits.
+    const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
+    assert.equal(p.contexts.length, 2);
+    await checkPagedUnicode(p);
+    const captures = [await remoteUnicode(p, false, expected), await remoteUnicode(p, true, expected)];
+    const packages = [];
+    for (const context of [...p.contexts, ...captures]) {
+      const hash = sha256(context);
+      const acquired = await captureSourcePackage(context, hash, p.selected, expected, TOKEN,
+        { nativeFg: FG, limits: { timeoutMs: 60000 } });
+      assert.equal(acquired.receipt.native_read.verified_at_capture, true);
+      assert.equal(acquired.receipt.native_read.files, 2);
+      const replay = await inspectSourcePackage(acquired.bytes, sha256(acquired.bytes), context, hash, p.selected, expected);
+      assert.equal(replay.context_excerpt_bytes_verified, true);
+      assert.equal(replay.search_evidence_verified, false);
+      assert.equal(replay.verified.authorityVerified, false);
+      const proof = await captureContextProof(context, hash, p.selected, TOKEN);
+      const verified = inspectContextProof(proof.bytes, sha256(proof.bytes), context, hash, p.selected);
+      assert.equal(verified.excerpt_bytes_verified, true);
+      assert.equal(verified.search_evidence_verified, false);
+      assert.equal(verified.source_commit, p.f.commitId);
+      packages.push(acquired.bytes);
+    }
+    for (const bytes of packages.slice(1)) assert.deepEqual(bytes, packages[0]);
   });

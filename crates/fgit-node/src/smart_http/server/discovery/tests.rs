@@ -137,6 +137,8 @@ fn routed(profiles: Vec<Profile>) -> Profiles {
             .map(|profile| (String::from_utf8(profile.route.clone()).unwrap(), profile))
             .collect(),
         ingress: HttpLimits::default(),
+        residency: None,
+        open_limiter: Arc::new(crate::node_lanes::OpenConcurrencyLimiter::new(4)),
     }
 }
 
@@ -423,6 +425,8 @@ fn catalog_boundary_deadline_and_response_bounds_fail_before_disclosure() {
     let empty = Profiles::Routed {
         routes: BTreeMap::new(),
         ingress: HttpLimits::default(),
+        residency: None,
+        open_limiter: Arc::new(crate::node_lanes::OpenConcurrencyLimiter::new(4)),
     };
     assert_eq!(
         collect(

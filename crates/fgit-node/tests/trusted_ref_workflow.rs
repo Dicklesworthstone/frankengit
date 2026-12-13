@@ -52,6 +52,13 @@ fn loose(root: &Path, fmt: GitHashAlgorithm, kind: GitObjectKind, body: &[u8]) -
 }
 impl Fixture {
     fn new(fmt: GitHashAlgorithm, event: &str, tail: &str) -> Self {
+        Self::with_command(fmt, event, |_| tail.to_owned())
+    }
+    fn with_command(
+        fmt: GitHashAlgorithm,
+        event: &str,
+        command: impl FnOnce(&Path) -> String,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fg-ref-watch-{}-{}",
             std::process::id(),
@@ -64,6 +71,7 @@ impl Fixture {
         fs::create_dir_all(source.join("refs/heads")).unwrap();
         fs::write(source.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(source.join("config"),match fmt { GitHashAlgorithm::Sha1=>"[core]\nrepositoryformatversion=0\nbare=true\n",GitHashAlgorithm::Sha256=>"[core]\nrepositoryformatversion=1\nbare=true\n[extensions]\nobjectformat=sha256\n" }).unwrap();
+        let tail = command(&root);
         let workflow = format!(
             "name: native-watch\non: {event}\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: printf x >> '{}'; {tail}\n",
             root.join("effects").display()

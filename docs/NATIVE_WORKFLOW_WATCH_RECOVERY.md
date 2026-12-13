@@ -96,6 +96,26 @@ listener readiness.
 
 ## Cooperative cancellation after proved closure
 
+An embedding owner can call `WorkflowWatchControl::request_drain()` on the
+control supplied to the service. For direct polls, take the control from
+`node.workflow_watch_control()` and stop submitting polls when draining. The
+control covers trusted workflows on that open node. A new owner gets a fresh
+control on reopen.
+
+A drain ends polling and lets a step that has crossed its admission check
+finish under its existing request, run, job and step limits. At the step
+boundary the executor cancels the request before another process can start.
+The completed step keeps its own observation. An interrupted job cannot
+publish success. An already completed job keeps its original conclusion.
+Wait for the service receipt or the direct poll result to establish closure.
+
+Use `request_stop()` to interrupt a running step immediately, including after
+requesting a drain. Neither a later drain nor a successful group kill can
+undo that interruption. Direct request cancellation and existing signal
+handlers retain their immediate behavior. [Forced process cleanup](TRUSTED_WORKFLOW_PROCESS_GROUPS.md)
+retains the workspace and requires reconciliation. A drain never overrides a
+deadline, an output limit or the runner's containment decision.
+
 A cooperative stop can now settle an interrupted dispatch after the native
 owners have proved that its processes, workspaces and shared input cache are
 closed. The completed execution keeps its original non-green observations.

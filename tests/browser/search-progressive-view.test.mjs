@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { mount } from '../../crates/fgit-node/src/smart_http/server/browser/search-view.mjs';
 import { dom, tick } from './search-dom-fixture.mjs';
 import { fixture, streamReply, webcrypto, TOKEN, PROFILE, initial, refined, turn } from './search-progressive-fixtures.mjs';
+import { partialInitial, omission as lexicalOmission } from './search-index-omission-fixtures.mjs';
+import { partialReply, omission as symbolOmission } from './search-symbol-omission-fixtures.mjs';
 
 async function viewFixture(t) {
   const elements = dom(), data = fixture(), stream = streamReply(), calls = [];
@@ -84,6 +86,37 @@ test('view displays Initial early, then enables ranked reports only after valida
   f.get('query').value = 'different'; f.get('query').emit('input');
   assert.equal(f.urls.size, 0); assert.equal(f.get('results').textContent, '');
   assert.equal(download.disabled, true); download.click(); assert.equal(f.document.downloads.length, 1);
+});
+test('Initial displays omitted paths, declaration offset and limit while navigation waits for the stream', async t => {
+  const f = await viewFixture(t); chooseRanked(f);
+  const record = initial(f.wire), reply = record.answer;
+  const skipped = Array.from({ length: 51 }, (_, i) => lexicalOmission('sha1', Buffer.from(`vendor/large-${100 + i}.txt`)));
+  partialInitial(reply, skipped);
+  const limited = { ...symbolOmission('sha1', Buffer.from('src/many.rs')),
+    source_bytes: 420021, reason: 'declaration_limit', byte_offset: 420007, limit: 20000 };
+  partialReply(reply.symbols.result, [limited]);
+  reply.retained_result_bytes += limited.path_hex.length / 2 + 96;
+  const pending = f.view.search();
+  f.stream.record(record); await waitInitial(f);
+  const region = f.get('results');
+  const next = () => f.buttons('results').filter(b => b.textContent === 'Next omitted files');
+  const checkRows = () => {
+    assert.equal(region.textContent.split('vendor/large-100.txt').length - 1, 2);
+    assert.doesNotMatch(region.textContent, /large-150/);
+    assert.match(region.textContent, /src\/many\.rs · declaration limit · 420021 bytes · byte 420007 · limit 20000 declarations/);
+    assert.equal(next().length, 2);
+  };
+  checkRows();
+  assert.ok(f.buttons('results').every(b => b.disabled));
+  const stale = next()[0], oldSection = stale.parent.parent;
+  stale.emit('click'); checkRows();
+  f.stream.record({ phase: 'RefinementFailed', code: 'source_context_budget_exceeded' });
+  f.stream.close(); await pending;
+  checkRows(); stale.emit('click');
+  assert.doesNotMatch(oldSection.textContent, /large-150/);
+  next()[0].click();
+  assert.equal(region.textContent.split('vendor/large-150.txt').length - 1, 1);
+  assert.equal(f.calls.length, 1);
 });
 test('terminal refinement refusal keeps Initial matches and clearly labels absent context', async t => {
   const f = await viewFixture(t); chooseRanked(f);

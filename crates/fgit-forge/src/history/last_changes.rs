@@ -6,7 +6,7 @@
 //! directories records the newest commit that touched it.
 
 use super::{HistoryError, check_oid};
-use crate::preparation::MergeObjectSource;
+use crate::preparation::{CommitInput, MergeObjectSource};
 use crate::source_browse::cmp_path_components;
 use fgit_diff::{
     RenameProfile, TreeChange, TreeDiffLimits, TreeDiffOptions, TreeEntry, TreeMode, diff_trees,
@@ -146,6 +146,8 @@ pub fn last_changes_window<S: MergeObjectSource>(
     let mut commits_scanned = 0_usize;
     let mut current = Some(start_commit);
     let mut root_reached = false;
+    let mut prefetched_commit: Option<(GitOid, CommitInput)> = None;
+    let mut prev_old_trees: BTreeMap<GitOid, Vec<TreeEntry<GitOid>>> = BTreeMap::new();
 
     while let Some(commit_id) = current {
         if commits_scanned >= options.max_commits {
@@ -155,32 +157,68 @@ pub fn last_changes_window<S: MergeObjectSource>(
         if !visited_commits.insert(commit_id) {
             return Err(HistoryError::CyclicHistory);
         }
-        let commit = source.commit(commit_id)?;
+        let commit = match prefetched_commit.take() {
+            Some((id, cached)) if id == commit_id => cached,
+            _ => source.commit(commit_id)?,
+        };
         check_oid(format, commit.tree)?;
         let first_parent = commit.parents.first().copied();
         if let Some(parent) = first_parent {
             check_oid(format, parent)?;
         }
         let is_merge = commit.parents.len() > 1;
+        let mut next_prefetched = None;
         if !(options.skip_merges && is_merge) {
             let parent_tree = match first_parent {
                 Some(parent) => {
                     let parent_commit = source.commit(parent)?;
                     check_oid(format, parent_commit.tree)?;
-                    Some(parent_commit.tree)
+                    let tree_id = parent_commit.tree;
+                    next_prefetched = Some((parent, parent_commit));
+                    Some(tree_id)
                 }
                 None => None,
             };
-            let mut diff_walker = DiffWalker {
-                source,
-                format,
-                commit_id,
-                options,
-                resolved: &mut resolved,
-                tree_entries_visited: &mut tree_entries_visited,
-            };
-            diff_walker.directory(parent_tree, Some(commit.tree), &[], 0)?;
+            if parent_tree != Some(commit.tree) {
+                let mut staged_resolved = BTreeMap::new();
+                let mut tentative_tree_entries = tree_entries_visited;
+                let mut next_old_trees = BTreeMap::new();
+                let mut diff_walker = DiffWalker {
+                    source,
+                    format,
+                    commit_id,
+                    options,
+                    resolved: &resolved,
+                    staged_resolved: &mut staged_resolved,
+                    tree_entries_visited: &mut tentative_tree_entries,
+                    curr_new_trees: &prev_old_trees,
+                    next_old_trees: &mut next_old_trees,
+                };
+                match diff_walker.directory(parent_tree, Some(commit.tree), &[], 0) {
+                    Ok(()) => {
+                        resolved.extend(staged_resolved);
+                        tree_entries_visited = tentative_tree_entries;
+                        prev_old_trees = next_old_trees;
+                    }
+                    Err(
+                        err @ (HistoryError::Budget("tree entries")
+                        | HistoryError::Budget("last-changes entries")),
+                    ) => {
+                        if commits_scanned > 0 {
+                            // Stop cleanly at this commit boundary so the caller
+                            // receives all completed commits and continues at
+                            // `next_commit = Some(commit_id)` deterministically.
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        } else {
+            prev_old_trees.clear();
         }
+        prefetched_commit = next_prefetched;
         commits_scanned += 1;
         match first_parent {
             Some(parent) => current = Some(parent),
@@ -238,8 +276,11 @@ struct DiffWalker<'a, S> {
     format: GitHashAlgorithm,
     commit_id: GitOid,
     options: &'a LastChangesOptions,
-    resolved: &'a mut BTreeMap<Vec<u8>, GitOid>,
+    resolved: &'a BTreeMap<Vec<u8>, GitOid>,
+    staged_resolved: &'a mut BTreeMap<Vec<u8>, GitOid>,
     tree_entries_visited: &'a mut usize,
+    curr_new_trees: &'a BTreeMap<GitOid, Vec<TreeEntry<GitOid>>>,
+    next_old_trees: &'a mut BTreeMap<GitOid, Vec<TreeEntry<GitOid>>>,
 }
 
 impl<S: MergeObjectSource> DiffWalker<'_, S> {
@@ -257,12 +298,20 @@ impl<S: MergeObjectSource> DiffWalker<'_, S> {
             .is_none_or(|prefix| is_prefix_of(prefix, path) || is_prefix_of(path, prefix))
     }
 
+    fn already_resolved(&self, path: &[u8]) -> bool {
+        self.resolved.contains_key(path) || self.staged_resolved.contains_key(path)
+    }
+
+    fn total_resolved(&self) -> usize {
+        self.resolved.len() + self.staged_resolved.len()
+    }
+
     fn record_path_and_ancestors(&mut self, path: &[u8]) -> Result<(), HistoryError> {
-        if self.selected(path) && !self.resolved.contains_key(path) {
-            if self.resolved.len() >= self.options.max_resolved_entries {
+        if self.selected(path) && !self.already_resolved(path) {
+            if self.total_resolved() >= self.options.max_resolved_entries {
                 return Err(HistoryError::Budget("last-changes entries"));
             }
-            self.resolved.insert(path.to_vec(), self.commit_id);
+            self.staged_resolved.insert(path.to_vec(), self.commit_id);
         }
         let mut cursor = path;
         while let Some(slash) = cursor.iter().rposition(|&b| b == b'/') {
@@ -270,22 +319,29 @@ impl<S: MergeObjectSource> DiffWalker<'_, S> {
             if !self.selected(cursor) {
                 break;
             }
-            if self.resolved.contains_key(cursor) {
+            if self.already_resolved(cursor) {
                 break;
             }
-            if self.resolved.len() >= self.options.max_resolved_entries {
+            if self.total_resolved() >= self.options.max_resolved_entries {
                 return Err(HistoryError::Budget("last-changes entries"));
             }
-            self.resolved.insert(cursor.to_vec(), self.commit_id);
+            self.staged_resolved.insert(cursor.to_vec(), self.commit_id);
         }
         Ok(())
     }
 
-    fn read_tree(&mut self, id: Option<GitOid>) -> Result<Vec<TreeEntry<GitOid>>, HistoryError> {
+    fn read_tree(
+        &mut self,
+        id: Option<GitOid>,
+        is_old: bool,
+    ) -> Result<Vec<TreeEntry<GitOid>>, HistoryError> {
         let Some(id) = id else {
             return Ok(Vec::new());
         };
         self.source.checkpoint()?;
+        if !is_old && let Some(cached) = self.curr_new_trees.get(&id) {
+            return Ok(cached.clone());
+        }
         let entries = self.source.tree(id)?;
         *self.tree_entries_visited = self
             .tree_entries_visited
@@ -307,14 +363,18 @@ impl<S: MergeObjectSource> DiffWalker<'_, S> {
                 return Err(HistoryError::InvalidTree);
             }
         }
-        Ok(entries
+        let parsed: Vec<TreeEntry<GitOid>> = entries
             .into_iter()
             .map(|entry| TreeEntry {
                 path: entry.name,
                 mode: TreeMode(entry.mode),
                 object: entry.oid,
             })
-            .collect())
+            .collect();
+        if is_old {
+            self.next_old_trees.insert(id, parsed.clone());
+        }
+        Ok(parsed)
     }
 
     fn directory(
@@ -331,8 +391,8 @@ impl<S: MergeObjectSource> DiffWalker<'_, S> {
         if depth > 128 {
             return Err(HistoryError::Budget("tree depth"));
         }
-        let old_entries = self.read_tree(old)?;
-        let new_entries = self.read_tree(new)?;
+        let old_entries = self.read_tree(old, true)?;
+        let new_entries = self.read_tree(new, false)?;
         let max_len = old_entries.len().max(new_entries.len()).max(1);
         let differences = diff_trees(
             old_entries,
@@ -607,5 +667,146 @@ mod tests {
             .map(|e| (e.path, e.commit_id))
             .collect();
         assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn budget_boundary_stops_at_commit_and_avoids_duplicate_linear_tree_reads() {
+        use std::cell::Cell;
+
+        struct CountingSource {
+            inner: MemorySource,
+            tree_reads: Cell<usize>,
+            commit_reads: Cell<usize>,
+        }
+
+        impl MergeObjectSource for CountingSource {
+            fn commit(&self, id: GitOid) -> Result<CommitInput, MergeSourceError> {
+                self.commit_reads.set(self.commit_reads.get() + 1);
+                self.inner.commit(id)
+            }
+            fn tree(&self, id: GitOid) -> Result<Vec<MergeEntry>, MergeSourceError> {
+                self.tree_reads.set(self.tree_reads.get() + 1);
+                self.inner.tree(id)
+            }
+            fn blob(&self, id: GitOid) -> Result<Vec<u8>, MergeSourceError> {
+                self.inner.blob(id)
+            }
+            fn checkpoint(&self) -> Result<(), MergeSourceError> {
+                Ok(())
+            }
+        }
+
+        fn oid_u16(n: u16) -> GitOid {
+            GitOid::from_hex(GitHashAlgorithm::Sha1, &format!("{n:040x}")).expect("oid")
+        }
+
+        // 12 commits over a 25-file root tree where each commit modifies one file.
+        let mut inner = MemorySource::default();
+        let mut prev_commit = None;
+        let mut blobs: Vec<GitOid> = (0..25).map(|i| oid_u16(1000 + i)).collect();
+        for step in 0_u16..12 {
+            if step > 0 {
+                blobs[usize::from(step)] = oid_u16(2000 + step);
+            }
+            let tree_id = oid_u16(100 + step);
+            let entries: Vec<MergeEntry> = blobs
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| MergeEntry {
+                    mode: 0o100644,
+                    name: format!("file_{i:02}.rs").into_bytes(),
+                    oid: b,
+                })
+                .collect();
+            inner.trees.insert(tree_id, entries);
+            let cid = oid_u16(1 + step);
+            inner.commits.insert(
+                cid,
+                CommitInput {
+                    tree: tree_id,
+                    parents: prev_commit.into_iter().collect(),
+                },
+            );
+            prev_commit = Some(cid);
+        }
+        let tip = prev_commit.expect("tip");
+        let src = CountingSource {
+            inner,
+            tree_reads: Cell::new(0),
+            commit_reads: Cell::new(0),
+        };
+
+        // Full walk reads each of the 12 trees and 12 commits exactly once!
+        let full = last_changes_window(
+            &src,
+            GitHashAlgorithm::Sha1,
+            tip,
+            &LastChangesOptions::default(),
+        )
+        .expect("full walk");
+        assert!(full.root_reached);
+        assert_eq!(full.commits_scanned, 12);
+        assert_eq!(src.tree_reads.get(), 12);
+        assert_eq!(src.commit_reads.get(), 12);
+        assert_eq!(full.tree_entries_visited, 12 * 25);
+
+        // Tight tree budget (75 entries: commit 1 needs 50 entries, commit 2 needs 25 via cache,
+        // commit 3 would hit 100 > 75) with max_commits=2048 and intra-window limit=1 must
+        // stop cleanly at commit boundaries and match the full walk identically.
+        let mut merged = BTreeMap::new();
+        let mut start = Some(tip);
+        let mut windows = 0_usize;
+        while let Some(commit) = start {
+            windows += 1;
+            let mut after = None;
+            loop {
+                let page = last_changes_window(
+                    &src,
+                    GitHashAlgorithm::Sha1,
+                    commit,
+                    &LastChangesOptions {
+                        max_commits: 2048,
+                        max_tree_entries: 75,
+                        limit: 1,
+                        after_path: after.clone(),
+                        ..LastChangesOptions::default()
+                    },
+                )
+                .expect("budget-bounded window page");
+                assert!(page.commits_scanned >= 1);
+                assert!(page.tree_entries_visited <= 75);
+                for e in page.entries {
+                    merged.entry(e.path).or_insert(e.commit_id);
+                }
+                if let Some(next_after) = page.next_after_path {
+                    after = Some(next_after);
+                } else {
+                    start = page.next_commit;
+                    break;
+                }
+            }
+        }
+        assert!(windows > 1, "must span multiple budget-bounded windows");
+        let expected: BTreeMap<Vec<u8>, GitOid> = full
+            .entries
+            .into_iter()
+            .map(|e| (e.path, e.commit_id))
+            .collect();
+        assert_eq!(merged, expected);
+
+        // When even the first commit exceeds max_tree_entries (50 > 40), fail closed with Budget.
+        assert!(matches!(
+            last_changes_window(
+                &src,
+                GitHashAlgorithm::Sha1,
+                tip,
+                &LastChangesOptions {
+                    max_commits: 2048,
+                    max_tree_entries: 40,
+                    ..LastChangesOptions::default()
+                },
+            ),
+            Err(HistoryError::Budget("tree entries"))
+        ));
     }
 }

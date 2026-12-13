@@ -561,9 +561,11 @@ pub struct AccountSessionRecord {
 }
 
 impl AccountSessionRecord {
+    /// Returns true iff this session is unrevoked and `now_secs` lies inside
+    /// its half-open validity window `[issued_at, expires_at)`.
     #[must_use]
     pub const fn is_active_at(&self, now_secs: u64) -> bool {
-        !self.revoked && now_secs < self.expires_at
+        !self.revoked && now_secs >= self.issued_at && now_secs < self.expires_at
     }
 }
 
@@ -625,6 +627,19 @@ impl AccountSnapshot {
     #[must_use]
     pub fn unrevoked_session_count(&self) -> usize {
         self.sessions.values().filter(|s| !s.revoked).count()
+    }
+
+    /// Count of non-revoked sessions that have not yet expired at `at_secs`.
+    ///
+    /// Expired-but-unended sessions (`expires_at <= at_secs`) do not count
+    /// against `MAX_ACCOUNT_SESSIONS`, while unexpired future-dated sessions
+    /// still count so backdated `issued_at` cannot bypass the cap.
+    #[must_use]
+    pub fn unexpired_session_count_at(&self, at_secs: u64) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| !s.revoked && at_secs < s.expires_at)
+            .count()
     }
 
     /// Count of currently active (non-revoked) SSH keys.
@@ -710,7 +725,7 @@ pub fn apply_event(
             {
                 return Err(RefusalCode::EvidenceStale);
             }
-            if prev.unrevoked_session_count() >= MAX_ACCOUNT_SESSIONS {
+            if prev.unexpired_session_count_at(*issued_at) >= MAX_ACCOUNT_SESSIONS {
                 return Err(RefusalCode::ResourceBudgetExceeded);
             }
             let mut next = prev.clone();
@@ -1177,5 +1192,92 @@ mod tests {
         .unwrap();
         let snap = apply_event(Some(&snap), &end_all).unwrap();
         assert!(snap.sessions[&1].revoked);
+    }
+
+    #[test]
+    fn expired_sessions_do_not_exhaust_cap_while_live_sessions_do() {
+        let admin = PrincipalId::from_bytes([1; 16]);
+        let alice = PrincipalId::from_bytes([2; 16]);
+        let create = AccountCommand {
+            number: AccountNumber::FIRST,
+            expected_version: ExpectedVersion::NewStream,
+            action: AccountAction::Create {
+                principal: alice,
+                kind: AccountKind::Human,
+                identity: AccountIdentityKey::OperatorHandle {
+                    handle: "alice".into(),
+                },
+            },
+        }
+        .proposed_event(admin)
+        .unwrap();
+        let mut snap = apply_event(None, &create).unwrap();
+
+        // Fill all 128 session slots with sessions expiring at t = 1_000_600.
+        for idx in 1..=MAX_ACCOUNT_SESSIONS {
+            let mut sha = [0_u8; 32];
+            sha[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            let ev = AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::Exactly(snap.version),
+                action: AccountAction::StartSession {
+                    session_id: idx as u64,
+                    token_sha256: sha,
+                    strength_tag: 2,
+                    issued_at: 1_000_000,
+                    expires_at: 1_000_600,
+                    label: format!("s-{idx}"),
+                },
+            }
+            .proposed_event(admin)
+            .unwrap();
+            snap = apply_event(Some(&snap), &ev).unwrap();
+        }
+        assert_eq!(
+            snap.unexpired_session_count_at(1_000_100),
+            MAX_ACCOUNT_SESSIONS
+        );
+        assert!(!snap.sessions[&1].is_active_at(999_999));
+        assert!(snap.sessions[&1].is_active_at(1_000_000));
+        assert!(!snap.sessions[&1].is_active_at(1_000_600));
+
+        // While all 128 are still unexpired (t = 1_000_100), #129 MUST be refused.
+        let overflow_live = AccountCommand {
+            number: AccountNumber::FIRST,
+            expected_version: ExpectedVersion::Exactly(snap.version),
+            action: AccountAction::StartSession {
+                session_id: (MAX_ACCOUNT_SESSIONS + 1) as u64,
+                token_sha256: [0xee; 32],
+                strength_tag: 2,
+                issued_at: 1_000_100,
+                expires_at: 1_000_700,
+                label: "overflow-live".into(),
+            },
+        }
+        .proposed_event(admin)
+        .unwrap();
+        assert_eq!(
+            apply_event(Some(&snap), &overflow_live),
+            Err(RefusalCode::ResourceBudgetExceeded)
+        );
+
+        // Once the previous 128 sessions have expired (t = 1_000_600), #129 succeeds
+        // even without explicit EndSession events.
+        let after_expiry = AccountCommand {
+            number: AccountNumber::FIRST,
+            expected_version: ExpectedVersion::Exactly(snap.version),
+            action: AccountAction::StartSession {
+                session_id: (MAX_ACCOUNT_SESSIONS + 1) as u64,
+                token_sha256: [0xff; 32],
+                strength_tag: 2,
+                issued_at: 1_000_600,
+                expires_at: 1_001_200,
+                label: "after-expiry".into(),
+            },
+        }
+        .proposed_event(admin)
+        .unwrap();
+        snap = apply_event(Some(&snap), &after_expiry).unwrap();
+        assert_eq!(snap.unexpired_session_count_at(1_000_600), 1);
     }
 }

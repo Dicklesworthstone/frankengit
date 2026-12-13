@@ -87,15 +87,16 @@ fn adapt_with_nonce(
             "git-receive-pack" => RPC,
             _ => return Ok(Some(bytes)),
         };
-        // Match ordinary endpoint/framing error ordering, then authenticate
-        // before key conflicts or synthesized-header limits can reveal that
-        // this repository owns the alias. Normalized requests still undergo
-        // the full route and service authorization below this adapter.
-        let request = parse_head(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
+        // Authenticate BEFORE endpoint/route validation so unauthenticated
+        // probes to `/.fgit-receive/<nonce>/*` return 401 (matching an absent
+        // repository) rather than disclosing route existence via 404
+        // (`frankengit-g8fo`, `frankengit-epic-zy8q.28`). Normalized requests
+        // still undergo full route and service authorization below this adapter.
         profile
             .credentials
-            .authenticate_head(request.authorization(), &bytes[..request.consumed])
+            .authenticate_head(envelope.authorization(), &bytes[..envelope.consumed])
             .map_err(Status::from)?;
+        let _request = parse_head(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
         let key = format!("{KEY_PREFIX}{identifier}");
         let normalized = rewrite(&bytes, route, tail, &key, profile.http)?;
         return Ok(Some(normalized));

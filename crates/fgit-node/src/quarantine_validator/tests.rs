@@ -227,6 +227,12 @@ fn every_receive_refusal_arm_maps_losslessly_to_the_async_transport_surface() {
                     timeout.duration()
                 )
             }
+            NodeReceiveTransportRefusal::JointBudget(refusal) => panic!(
+                "a receive-core refusal must not be reported as a joint-budget refusal, got {refusal:?}"
+            ),
+            NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => panic!(
+                "a receive-core refusal must not be reported as a capacity-cap refusal, got {refusal:?}"
+            ),
         }
     }
 }

@@ -7,7 +7,8 @@ use fgit_forge::source_symbols::index::{AccessError, MAX_INDEX_BYTES};
 use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};
 use fgit_graph::{GenerationAuthorityError, GenerationRecovery, GraphGenerationId};
 use fgit_node::source_retrieval::command_budget::{
-    OperatorDeadline, index_node_config, split_index_blob_limit, symbol_writer_diagnostic,
+    OperatorDeadline, index_coverage_fields, index_node_config, split_index_blob_limit,
+    symbol_writer_diagnostic,
 };
 use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_runtime::BudgetClass;
@@ -160,18 +161,20 @@ fn execute(
     // or acknowledge any outbox event and does not renew an existing request.
     match &options.action {
         Action::Build(predecessor) => {
-            let (source, activation) =
+            let (source, activation, coverage) =
                 node.runtime()
-                    .block_on(node.build_source_symbol_index_local_in(
+                    .block_on(node.build_source_symbol_index_with_coverage_local_in(
                         request,
                         &options.reference,
                         None,
                         None,
                         *predecessor,
                         Default::default(),
+                        &mut |_| Ok(()),
                     ))?;
+            let coverage = index_coverage_fields(coverage);
             Ok(format!(
-                "{{\"type\":\"symbol_index_activation\",\"index_token\":\"{}\",\"index_number\":{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"repository_transaction_created\":false}}",
+                "{{\"type\":\"symbol_index_activation\",\"index_token\":\"{}\",\"index_number\":{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"repository_transaction_created\":false{coverage}}}",
                 token(activation.generation_id.as_internal_object_id()),
                 activation.authority_generation.get(),
                 token(source.head.as_internal_object_id()),
@@ -180,18 +183,20 @@ fn execute(
             ))
         }
         Action::Refresh(predecessor) => {
-            let (source, activation, stats) =
-                node.runtime()
-                    .block_on(node.refresh_source_symbol_index_local_in(
-                        request,
-                        &options.reference,
-                        None,
-                        None,
-                        *predecessor,
-                        Default::default(),
-                    ))?;
+            let (source, activation, stats, coverage) = node.runtime().block_on(
+                node.refresh_source_symbol_index_with_coverage_local_in(
+                    request,
+                    &options.reference,
+                    None,
+                    None,
+                    *predecessor,
+                    Default::default(),
+                    &mut |_| Ok(()),
+                ),
+            )?;
+            let coverage = index_coverage_fields(coverage);
             Ok(format!(
-                "{{\"type\":\"symbol_index_refresh\",\"index_token\":\"{}\",\"index_number\":{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"reused_files\":{},\"source_blobs_read\":{},\"source_bytes_read\":{},\"predecessor_tables_read\":{},\"predecessor_payload_bytes\":{},\"repository_transaction_created\":false}}",
+                "{{\"type\":\"symbol_index_refresh\",\"index_token\":\"{}\",\"index_number\":{},\"snapshot_token\":\"{}\",\"source_commit\":\"{}\",\"root_tree\":\"{}\",\"reused_files\":{},\"source_blobs_read\":{},\"source_bytes_read\":{},\"predecessor_tables_read\":{},\"predecessor_payload_bytes\":{},\"repository_transaction_created\":false{coverage}}}",
                 token(activation.generation_id.as_internal_object_id()),
                 activation.authority_generation.get(),
                 token(source.head.as_internal_object_id()),

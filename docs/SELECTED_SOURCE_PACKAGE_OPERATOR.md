@@ -86,6 +86,17 @@ missing head/publication field. Legacy saved contexts with the complete outer
 envelope remain supported. A partial outer envelope refuses rather than borrowing
 fields from another response.
 
+Saved ASCII and [Unicode](UNICODE_SOURCE_SEARCH.md) contexts can supply
+selected files even when a different file was too large to index. ASCII
+uses context and retrieval schema 1 with lexical schema 1 or 2. Unicode
+uses context and retrieval schema 2 with lexical schema 3 or 4 and an
+explicit `unicode-word-postings-v1` token profile at all four levels.
+Content and path must agree on the lexical generation and any omission
+inventory. Symbols keep their own version and coverage. Keep the original
+context bytes and hash, including those omissions. A successful capture
+proves only the selected files. It cannot turn partial coverage into a
+complete search result.
+
 Declared native excerpt lineage is accepted only with a bounded file-label
 inventory, the `source-blob-bytes` position domain and an exact matching file/
 excerpt commitment. Unknown excerpt fields, missing labels and changed domains
@@ -171,6 +182,11 @@ publication authority; the existing stage/apply/recover steps remain separate.
 ## Native authority-head verification at capture
 
 The same capture command accepts an explicit `--native-fg /absolute/path/to/fg`.
+The [verified blob endpoint](VERIFIED_BLOB_READS.md#create-a-repository-with-the-required-ref-layout)
+requires a Merkle ref layout. For a new repository choose
+`fg init ... --root-layout ref-merkle-v2`. A legacy repository can supply
+ordinary source bytes but refuses the additional authority proof. Capture
+with `--native-fg` then fails without publishing a package.
 This optional mode accepts an ordinary repository-read credential or a canonical
 sponsored credential with both `source-read` and `source-verified-read`. Source
 acquisition and the separate `verified-blob` authority-proof route each check
@@ -244,9 +260,11 @@ byte/request ceilings. Only the deadline may increase, up to 300000 milliseconds
 }
 ```
 
-At most 32 files and 32768 total raw path bytes are supported. Complete selected
-source and page counts are checked before I/O; each selected path pays its logical
-byte/read budget even when two paths share a blob. Only serialized bodies are
+At most 32 files and 32768 total raw path bytes are supported. Capture checks
+the full selection before I/O. Count 1 MiB pages for files of at least 1 MiB
+and 64 KiB pages for smaller files. Round up separately for each path, including
+one read for an empty file. Paths sharing a blob each consume their full
+byte and request budgets. Only serialized bodies are
 deduplicated. Saved context is limited to 12 MiB, packages to 32 MiB, and original
 excerpts to 128 ranges / 1 MiB total. The read/verification deadline spans all
 requests and hashing, not a fresh timeout for each page. HTTPS is mandatory outside
@@ -299,11 +317,14 @@ pagination, empty/raw-path/shared bodies, corruption, exact/one-under bounds,
 revocation, cancellation, competing publishers and output failure. The actual
 preexisting offline verifier consumes captured output in a fresh process.
 
-Without `FG_NATIVE_BIN`, the package lane explicitly skips the two native
+Without `FG_NATIVE_BIN`, the package lane explicitly skips the six native
 scenarios. The discovered E2E suite requires a supplied binary and pinned Node,
 refuses skipped cases, and runs both hash domains through real `fg serve-http`
-and `fg verify-read` processes. Its generated saved context selects imported
-native objects; it is not an independent Initial-search oracle. It covers
+and `fg verify-read` processes. Four cases use generated saved contexts,
+including raw byte references. Two build a Unicode index with one oversized
+file and capture both strict and revalidated `fg search --context` output.
+They require exit 3, verify the original byte spans and omission, and replay
+both the package and byte proof for the two matching paths. The suite covers
 CLI create-only publication, offline interchange, proof tampering, native-read
 cancellation, stale pins and grant denial. Peer/provider controls are labeled;
 their results are not native engine evidence. Evidence must name the actual

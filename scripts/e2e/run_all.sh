@@ -38,11 +38,8 @@
 # This is the failure mode worth knowing about, because it is silent: a script
 # at the `scripts/e2e/` root is never found by this runner, and unless some
 # other file invokes it by name it simply never executes. Its assertions still
-# read as coverage on a bead record. One such script currently exists in the
-# tree with 30 assertions, zero invokers, and a bead that has already closed.
-# `build_reuse_campaign.sh` is intentionally the one explicit entry point: its
-# FG-040b contract names that root path, and the addition below makes its
-# invocation reviewable instead of silently treating it as discovered coverage.
+# read as coverage on a bead record. RA_ROOT_CAMPAIGNS lists the stable paths
+# required by their contracts, including FG-040b and FG-032b.
 #
 # Note that wiring this runner into `scripts/verify.sh` (FG-091) does NOT
 # rescue such a script: that wires the RUNNER into the lane, and the runner
@@ -137,8 +134,7 @@ fge__detect_digest_tool || {
 
 RA_REPO_ROOT=$(fge__repo_root "$RA_DIR")
 RA_SUITE_DIR="$RA_DIR/suites"
-RA_BUILD_REUSE_CAMPAIGN="$RA_DIR/build_reuse_campaign.sh"
-RA_SECURITY_PROGRAM="$RA_DIR/security_program.sh"
+RA_ROOT_CAMPAIGNS=(build_reuse_campaign.sh security_program.sh search_generation_campaign.sh)
 RA_OUT=''
 RA_TIMEOUT=900
 RA_ATTEMPTS=1
@@ -363,27 +359,25 @@ else
     RA_ALL_DISCOVERED+=("$(ra_script_id "$f")")
     RA_ALL_DISCOVERED_AREAS+=("$(ra_suite_area "$f")")
   done < <(ra_discover "$RA_SUITE_DIR")
-  # The root campaign supplements a real suite corpus; it must not turn an
+  # Root campaigns supplement a real suite corpus. They must not turn an
   # empty discovery root into a vacuous successful run.
   if [ "${#RA_ALL_DISCOVERED[@]}" -eq 0 ]; then
     printf 'run_all: discovery found zero suite scripts under %s\n' "$RA_SUITE_DIR" >&2
     exit 1
   fi
-  # The named root campaign is part of the default corpus only. A caller's
+  # Named root campaigns are part of the default corpus only. A caller's
   # --dir is an isolated discovery probe and must not acquire unrelated work.
   if [ "$RA_DIR_EXPLICIT" -eq 0 ]; then
-    if [ ! -f "$RA_BUILD_REUSE_CAMPAIGN" ] || [ ! -x "$RA_BUILD_REUSE_CAMPAIGN" ]; then
-      printf 'run_all: required explicit campaign is missing or not executable: %s\n' \
-        "$RA_BUILD_REUSE_CAMPAIGN" >&2
-      exit 2
-    fi
-    RA_SCRIPTS+=("$RA_BUILD_REUSE_CAMPAIGN")
-    if [ ! -f "$RA_SECURITY_PROGRAM" ] || [ ! -x "$RA_SECURITY_PROGRAM" ]; then
-      printf 'run_all: required security program is missing or not executable: %s\n' \
-        "$RA_SECURITY_PROGRAM" >&2
-      exit 2
-    fi
-    RA_SCRIPTS+=("$RA_SECURITY_PROGRAM")
+    for campaign in "${RA_ROOT_CAMPAIGNS[@]}"; do
+      f="$RA_DIR/$campaign"
+      if [ ! -f "$f" ] || [ ! -x "$f" ]; then
+        printf 'run_all: required explicit campaign is missing or not executable: %s\n' "$f" >&2
+        exit 2
+      fi
+      RA_SCRIPTS+=("$f")
+      RA_ALL_DISCOVERED+=("$(ra_script_id "$f")")
+      RA_ALL_DISCOVERED_AREAS+=("$(ra_suite_area "$f")")
+    done
   fi
 fi
 

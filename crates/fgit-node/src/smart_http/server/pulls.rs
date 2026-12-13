@@ -74,6 +74,81 @@ pub(super) fn resolution_upload<'a>(
     Ok((upload.command, upload.files))
 }
 
+/// Pure read-only archive JSON encoders shared with `crate::account_export`.
+pub(crate) fn encode_pull_list_page_for_archive(
+    node: &OneNode,
+    after: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::pull_request::PullRequestPage,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    output::list(
+        node,
+        super::issues::Page {
+            after,
+            limit,
+            expected_head,
+            render: None,
+        },
+        &[],
+        result,
+        maximum,
+    )
+}
+
+pub(crate) fn encode_pull_show_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::PullRequestNumber,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: &fgit_admission::merge::native::pull_request::PullRequestPage,
+    maximum: usize,
+) -> Result<(bool, String), ApiError> {
+    output::show(node, number, expected_head, None, result, maximum)
+}
+
+pub(crate) fn encode_pull_reviews_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::PullRequestNumber,
+    after: Option<fgit_types::PrincipalId>,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: Option<&fgit_admission::merge::native::pull_request::reviews::ReviewPage>,
+    maximum: usize,
+) -> Result<String, ApiError> {
+    collaboration::encode_review_page_for_archive(
+        node,
+        number,
+        after,
+        limit,
+        expected_head,
+        result,
+        maximum,
+    )
+}
+
+pub(crate) fn encode_pull_comments_page_for_archive(
+    node: &OneNode,
+    number: fgit_forge::PullRequestNumber,
+    after: u64,
+    limit: u16,
+    expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
+    result: Option<&crate::PullRequestCommentsPage>,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    conversation::encode_comments_page_for_archive(
+        node,
+        number,
+        after,
+        limit,
+        expected_head,
+        result,
+        maximum,
+        live,
+    )
+}
+
 use std::io::{self, Read, Write};
 
 use fgit_authority::IdempotencyKey;

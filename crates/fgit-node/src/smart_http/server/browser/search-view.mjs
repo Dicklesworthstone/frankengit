@@ -1,9 +1,9 @@
 // DOM-only read interface. Repository bytes never become markup or navigation URLs.
 import { CodeSearch } from './search.mjs';
 import { byteInput } from './search-data.mjs';
-import { sourceMode } from './search-current.mjs';
+import { CURRENT_INDEX_SOURCE, sourceMode } from './search-current.mjs';
 import { CONTEXT_RANKED_PROFILE, mountContextControls, readContextQuery, renderSourceContext } from './search-context.mjs';
-import { mountContextVerification } from './search-context-verify.mjs';
+import { mountContextVerification, UNICODE_WORDS } from './search-context-verify.mjs';
 import { mountContextMembership } from './search-context-membership.mjs';
 import { mountContextPackage } from './search-context-package-view.mjs';
 import { decimal, fail, unhex } from './pulls-core.mjs';
@@ -42,8 +42,11 @@ export function readQuery(document) {
   const value = id => document.getElementById(id).value;
   const mode = value('mode'), encoding = value('encoding');
   const raw = value('query'), prefixes = value('prefixes');
+  const profile = document.getElementById('index-token-profile')?.value ?? 'ascii-word-postings-v1';
+  const lexical = profile === 'ascii-word-postings-v1' ? {} : { tokenProfile: profile };
   if (mode === 'initial') return {
-    ...readContextQuery(document), mode, termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
+    ...(document.getElementById('initial-revalidate')?.checked ? { indexSource: CURRENT_INDEX_SOURCE } : {}),
+    ...readContextQuery(document), ...lexical, mode, termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
     prefixesHex: prefixes === '' ? [] : lines(prefixes, 128).map(line => byteInput(line, value('prefix-encoding'), 4096)),
     symbol: value('initial-symbol-name') === '' ? null : {
       nameHex: byteInput(value('initial-symbol-name'), encoding, 128), match: value('symbol-match'),
@@ -68,7 +71,7 @@ export function readQuery(document) {
   };
   if (indexedMode(mode)) return {
     ...(indexMode === 'revalidated' ? { sourceMode: indexMode } : {}),
-    mode: 'indexed', channel: mode === 'indexed-path' ? 'path' : 'content',
+    ...lexical, mode: 'indexed', channel: mode === 'indexed-path' ? 'path' : 'content',
     termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
     prefixesHex: prefixes === '' ? [] : lines(prefixes, 128).map(line => byteInput(line, value('prefix-encoding'), 4096)),
     maxMatches: decimal(value('max-matches'), 'indexed page size', 1),
@@ -122,14 +125,21 @@ export function mount(document, location, options = {}) {
     get('symbol-match').disabled = !symbolEnabled; get('symbol-kind').disabled = !symbolEnabled;
     get('index-payload').disabled = !(indexed || combined);
     get('initial-controls').hidden = !combined; get('initial-help').hidden = !combined;
+    const revalidate = get('initial-revalidate');
+    if (revalidate) { revalidate.disabled = !combined; if (!combined) revalidate.checked = false; }
     get('initial-symbol-name').disabled = !combined; get('initial-symbol-policy').disabled = !(combined && symbolEnabled);
     get('initial-result-bytes').disabled = !combined;
     if (get('index-source-mode')) get('index-source-mode').disabled = !(indexed || symbols);
+    const profile = get('index-token-profile');
+    if (profile) profile.disabled = !(indexed || combined);
     get('index-source-help').hidden = !(indexed || symbols);
     get('index-help').hidden = !indexed; get('max-matches').max = indexed || symbols || combined ? '100' : '4096';
     get('max-steps').disabled = !regex;
     get('regex-help').hidden = !regex;
-    get('query-help').textContent = combined
+    get('query-help').textContent = (indexed || combined) && profile?.value === UNICODE_WORDS
+      ? 'Enter one whole Unicode word per line, up to 32 words of 128 UTF-8 bytes each. Letters, numbers, marks and underscores stay together. Case is lowered one character at a time without normalization. Choose this only for a Unicode index.' +
+        (combined ? ' Content and paths are searched separately. Declaration names remain case-sensitive ASCII.' : '')
+      : combined
       ? 'One whole ASCII word per line (AND), searched separately in content and paths by one native request. Add a separate case-sensitive declaration name below. Query encoding applies to both inputs; up to 100 results per channel.'
       : symbols
       ? 'One case-sensitive ASCII declaration name, up to 128 bytes. Query type to find r#type. Exact or prefix matching and an optional declaration-kind filter; not regex or references/call sites.'
@@ -151,6 +161,7 @@ export function mount(document, location, options = {}) {
   function disconnect(message = 'Disconnected. Token, queries, results and source bytes discarded.') {
     work++; busy = false; client.disconnect(); clearResults(); contextControls.reset();
     if (get('progressive-enabled')) get('progressive-enabled').checked = false;
+    if (get('initial-revalidate')) get('initial-revalidate').checked = false;
     get('token').value = ''; get('query').value = ''; get('prefixes').value = ''; get('initial-symbol-name').value = ''; showPin(); sync(); status(message);
   }
   function invalidate() {
@@ -181,7 +192,9 @@ export function mount(document, location, options = {}) {
         ? get('index-source-mode')?.value === 'revalidated'
           ? 'The revalidated declaration index does not match current native source or has conflicting provenance. Ask the operator to reconcile it. No fallback or automatic retry was attempted.'
           : 'The Rust declaration index does not match this exact source snapshot. Choose Current Git source for metadata-only changes, or ask the operator to refresh it. No fallback was attempted.'
-        : 'Combined retrieval requires an exact source snapshot for symbols. Ask the operator to refresh the index; standalone revalidation is not a combined fallback.',
+        : get('initial-revalidate')?.checked
+          ? 'The declaration index could not be revalidated against the current Git source. No fallback was attempted.'
+          : 'Combined retrieval requires an exact source snapshot for symbols. Ask the operator to refresh the index or explicitly enable reuse after metadata changes.',
       source_index_uninitialized: 'No persisted source index is initialized. Ask the trusted local operator to build it. No scan or build was attempted by this page.',
       source_index_stale: 'The persisted index does not match the source selection. Release the snapshot explicitly, or ask the trusted local operator to reconcile the index. No scan fallback was attempted.',
       index_checkpoint_unavailable: 'The selected index checkpoint cannot be resolved. The operator must recover it; this page will not fall back to an older index.',
@@ -258,6 +271,13 @@ export function mount(document, location, options = {}) {
       : 'Progressive search complete with limited coverage. Initial matches and ranked excerpts retain their original omissions and limits.';
   }
   function renderInitial(value, region, version) {
+    if (value.initialSources) {
+      const { current, lexical, symbols } = value.initialSources;
+      const position = (name, source) => element('pre', `${name} snapshot ${safe(source.snapshot_token)}\nRCR ${safe(source.source_rcr)}\nForge root ${safe(source.forge_position_root)}`);
+      region.append(element('p', 'The server revalidated the same Git commit and tree. File reads use the current snapshot. Original index positions follow.'),
+        position('Current source', current), position('Original lexical index', lexical));
+      if (symbols) region.append(position('Original declaration index', symbols));
+    }
     if (value.progressive) {
       const progress = element('p', progressiveStatus(value)); progress.setAttribute('aria-label', 'Progressive search status'); region.append(progress);
     }
@@ -351,18 +371,28 @@ export function mount(document, location, options = {}) {
       element('p', lexical
         ? 'No matching indexed documents does not establish absence in omitted files. The recorded limits describe the index build, independently of this query’s file-navigation limit. Valid indexed results remain usable.'
         : 'No matching declarations does not establish absence in omitted files. A bounded index refresh rescans them; valid results remain usable.'), rows, paging);
+    function pageButton(label, at) {
+      const control = button(label, () => {
+        if (version === resultVersion && !busy) page(at);
+      });
+      resultButtons.add(control);
+      paging.append(control);
+    }
     function page(at) {
-      if (version !== resultVersion || busy) return;
+      // Initial already owns the validated inventory. Only navigation waits for refinement.
+      for (const control of paging.children) resultButtons.delete(control);
       rows.replaceChildren(); paging.replaceChildren();
       const end = Math.min(omissions.length, at + PAGE_MATCHES);
       for (let i = at; i < end; i++) {
-        const entry = omissions[i], diagnostic = entry.offset !== null ? `byte ${entry.offset}`
+        const entry = omissions[i], diagnostic = entry.reason === 'declaration_limit'
+          ? `byte ${entry.offset} · limit ${entry.limit} declarations`
+          : entry.offset !== null ? `byte ${entry.offset}`
           : entry.reason === 'segment_terms' ? `limit ${entry.limit} distinct words in one index segment`
           : entry.reason === 'segment_bytes' ? `limit ${entry.limit} bytes in one index segment` : `limit ${entry.limit} bytes`;
         rows.append(element('li', `${display(unhex(entry.pathHex))} · ${entry.reason.replaceAll('_', ' ')} · ${entry.sourceBytes} bytes · ${diagnostic} · native blob ${entry.blob}`));
       }
-      if (at > 0) paging.append(button('Previous omitted files', () => page(Math.max(0, at - PAGE_MATCHES))));
-      if (end < omissions.length) paging.append(button('Next omitted files', () => page(end)));
+      if (at > 0) pageButton('Previous omitted files', Math.max(0, at - PAGE_MATCHES));
+      if (end < omissions.length) pageButton('Next omitted files', end);
       paging.append(element('span', ` ${at + 1}–${end} of ${omissions.length} · local display pages; no new server request`));
     }
     region.append(section); page(0);
@@ -370,7 +400,7 @@ export function mount(document, location, options = {}) {
   function renderIndexed(value, region, version, openHit = openIndexed, allowNext = true) {
     const stats = value.stats;
     region.append(element('h2', `${value.hits.length} indexed documents in this page`),
-      element('p', `AND in ${value.query.channel}: ${value.query.termsHex.map(t => display(unhex(t))).join(' AND ')}`),
+      element('p', `${value.query.tokenProfile === UNICODE_WORDS ? 'Unicode 17 · ' : ''}AND in ${value.query.channel}: ${value.query.termsHex.map(t => display(unhex(t))).join(' AND ')}`),
       element('pre', `Queried index ${value.index.number}: ${value.index.token}\nObserved index head ${value.selectedIndex.number}: ${value.selectedIndex.token}`),
       element('p', `${stats.documents} indexed regular files · ${stats.sourceBytes} indexed source bytes · ${stats.nonRegular} non-regular entries excluded.`),
       element('p', `This page read ${stats.segments} segments / ${stats.payloadBytes} payload bytes / ${stats.generationBytes} generation bytes and used ${stats.work} native work units. This is not a live source scan.`),
@@ -557,6 +587,8 @@ export function mount(document, location, options = {}) {
   }
   for (const event of ['input', 'change']) {
     get('index-source-mode')?.addEventListener(event, invalidate);
+    get('index-token-profile')?.addEventListener(event, invalidate);
+    get('initial-revalidate')?.addEventListener(event, invalidate);
     get('progressive-enabled')?.addEventListener(event, invalidate);
   }
   const connectionChanged = () => {

@@ -314,8 +314,14 @@ scripts/one_node_bringup.sh "$(mktemp -d)" \
 
 The script records the exact `fg init` → `fg doctor` → one explicitly bounded
 `fg serve` session → `fg export` commands and their observed output in
-`bring-up.transcript` below the supplied storage directory. Set `FG_BIN` to a
-prebuilt `fg` binary to avoid its default `cargo run -p fgit-cli --` launcher.
+`bring-up.transcript` below the supplied storage directory. Set `FG_BIN` to
+the path of a prebuilt `fg` binary to avoid its default `cargo run -p fgit-cli --` launcher.
+
+**Running `fg` in a shell.** Bash and Zsh also use `fg` for job control.
+When following the CLI examples, use the executable path or, if the binary
+is on PATH, run `env fg` followed by the arguments. For example,
+`env fg branch list` selects the FrankenGit branch command. A message like
+`fg: no job control` comes from the shell before FrankenGit starts.
 It intentionally exercises an empty repository and does not claim the full Git
 compatibility matrix. The non-empty clone campaign is pinned by
 `first_clone.sh`; the raw receive campaign is pinned separately by

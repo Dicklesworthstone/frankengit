@@ -3,9 +3,9 @@
 // not FrankenGit product, compatibility or live-fg evidence.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, copyFile, writeFile, readFile, rename, rm, open } from 'node:fs/promises';
+import { mkdtemp, mkdir, copyFile, writeFile, readFile, rename, rm, open, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 
 const source = new URL('../verify_js.mjs', import.meta.url);
@@ -143,6 +143,14 @@ test('actual profile verifies its selected source and completes a real one-test 
   assert.match(r.stdout, /# pass 1\b/, r.stderr);assert.match(r.stderr, /dirty=false/);
   assert.equal(await readFile(join(f.root, 'executed'), 'utf8'), 'selected browser corpus executed');
   assert.match(r.stderr, /owned process group is quiescent/);
+  const temporary = / temporary=([^\n]+)/.exec(r.stderr)?.[1];
+  assert.ok(temporary);
+  assert.equal(dirname(temporary), await realpath(f.root));
+  await assert.rejects(realpath(temporary), { code: 'ENOENT' });
+  // Chrome appends its own directory and socket below TMPDIR. Reproduce the
+  // observed 42-byte parent even when this fixture runs under a short /tmp.
+  const socket = join('/' + 'x'.repeat(41), basename(temporary), 'com.google.Chrome.XXXXXX', 'SingletonSocket');
+  assert.ok(Buffer.byteLength(socket) < 104, 'leave space for the terminating NUL on both hosts');
   f.complete();
 });
 

@@ -363,15 +363,20 @@ fn recent_native_history_above_4096_commits_succeeds_without_raising_the_dag_lim
             idempotency_key: IdempotencyKey::new(b"long-first-parent".to_vec()).unwrap(),
             object_format: format,
         };
+        // This admission publishes the entire 4,097-commit fixture. Use
+        // the native import reservation once. All history reads below keep
+        // their original Database requests and independent traversal limits.
+        let import = node.import_request_context(None);
         let result = node
             .runtime()
             .block_on(node.admit_validated_source_import_durable_in(
-                &node.request_context(),
+                &import,
                 &context,
                 &imported,
                 AdmissionLimits::default(),
             ))
             .unwrap();
+        assert_eq!(result.commands.len(), 1);
         assert!(
             result.commands.iter().all(|command| matches!(
                 command.terminal.outcome,

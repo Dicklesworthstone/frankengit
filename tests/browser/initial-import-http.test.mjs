@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { InitialSourceClient } from '../../crates/fgit-node/src/smart_http/server/browser/initial.mjs';
 import { importInitialFiles, initialImportDescriptors } from '../../crates/fgit-node/src/smart_http/server/browser/initial-plan.mjs';
 import { fixture, metadata, token, crypto } from './initial-fixtures.mjs';
@@ -43,7 +43,7 @@ for(const algorithm of ['sha1','sha256'])test(`${algorithm}: imported binary pro
    res.writeHead(reply.status,Object.fromEntries(reply.headers));res.end(Buffer.from(await reply.arrayBuffer()));
   }catch(error){assertion=error;res.destroy();}
  });
- server.listen(0,'127.0.0.1');await once(server,'listening');
+ await listenForFetch(server);
  const href=`http://127.0.0.1:${server.address().port}/repo.git/ui/initial/`;
  try{
   const client=new InitialSourceClient({href,cryptoImpl:crypto,timeoutMs:2000});await client.connect(token);

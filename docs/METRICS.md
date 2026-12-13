@@ -60,7 +60,7 @@ request handling.
 | `frankengit_http_refusals_total` | counter | `cause` (`bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `precondition`, `too_large`, `header_too_large`, `media_type`, `range_not_satisfiable`, `method_not_allowed`, `expectation_failed`, `timeout`, `rate_limited`, `unavailable`, `cross_site`) | Typed HTTP refusals mapped exhaustively from `Status`. |
 | `frankengit_http_in_flight_requests` | gauge | *(none)* | Current number of in-flight HTTP requests on the main listener. |
 | `frankengit_writer_gate_wait_seconds` | histogram | `le` (`0.001`, `0.005`, `0.01`, `0.025`, `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `+Inf`) | Time spent waiting to acquire a repository `WriterGate` admission slot (`_bucket`, `_sum`, `_count`). |
-| `frankengit_git_pushes_accepted_total` | counter | *(none)* | Git Smart HTTP `git-receive-pack` RPC requests that completed cleanly. |
+| `frankengit_git_pushes_accepted_total` | counter | *(none)* | Git Smart HTTP `git-receive-pack` RPCs that completed with ref commands. Flush-only probes count as HTTP requests only. |
 | `frankengit_http_bytes_in_total` | counter | *(none)* | Total HTTP request bytes read by the gateway. |
 | `frankengit_http_bytes_out_total` | counter | *(none)* | Total HTTP response bytes written by the gateway. |
 | `frankengit_pack_cache_hits_total` | counter | *(none)* | Aggregate disposable pack-computation cache hits across served routes. |

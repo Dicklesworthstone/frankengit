@@ -139,6 +139,7 @@ pub enum ReleaseAttachmentRefusal {
     },
     Cancelled,
     DeadlineExceeded,
+    CapacityCapExceeded(Box<crate::capacity_quota::CapacityCapRefusal>),
     Authority(String),
 }
 
@@ -162,6 +163,7 @@ impl ReleaseAttachmentRefusal {
             Self::CustodyIo { .. } => "custody_io_error",
             Self::Cancelled => "cancelled",
             Self::DeadlineExceeded => "deadline_exceeded",
+            Self::CapacityCapExceeded(refusal) => refusal.refusal_cause(),
             Self::Authority(_) => "authority_unavailable",
         }
     }
@@ -178,6 +180,12 @@ impl ReleaseAttachmentRefusal {
             }
             Self::AdmissionRefused(_) => 409,
             Self::DeadlineExceeded => 408,
+            Self::CapacityCapExceeded(refusal) => match refusal.cap_kind {
+                crate::capacity_quota::CapacityCapKind::WriteCeiling => 429,
+                crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                | crate::capacity_quota::CapacityCapKind::RepositorySize => 413,
+                crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => 403,
+            },
             Self::Cell(_)
             | Self::CustodyIntegrityMismatch
             | Self::UnsafeCustodyPath(_)
@@ -192,6 +200,9 @@ impl ReleaseAttachmentRefusal {
         match err {
             NodeReceiveTransportRefusal::Unauthenticated => Self::Unauthenticated,
             NodeReceiveTransportRefusal::CellState(cell) => Self::Cell(cell),
+            NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => {
+                Self::CapacityCapExceeded(refusal)
+            }
             NodeReceiveTransportRefusal::Admission(ad) => match *ad {
                 AdmissionError::AsyncProjectionUnavailable(RefusalCode::CancellationInProgress) => {
                     Self::Cancelled
@@ -239,6 +250,7 @@ impl fmt::Display for ReleaseAttachmentRefusal {
             }
             Self::Cancelled => f.write_str("release/attachment operation cancelled"),
             Self::DeadlineExceeded => f.write_str("release/attachment operation timed out"),
+            Self::CapacityCapExceeded(refusal) => write!(f, "{refusal}"),
             Self::Authority(detail) => write!(f, "authority operation unavailable: {detail}"),
         }
     }
@@ -298,7 +310,7 @@ impl OneNode {
             object_format: self.object_format,
         };
         let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
-        let (_, attempt) = releases::proposal(&context, command).map_err(error)?;
+        let (proposed_event, attempt) = releases::proposal(&context, command).map_err(error)?;
         let tx = attempt
             .derive()
             .map_err(|_| {
@@ -319,6 +331,27 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes =
+            fgit_codec::encode_body(&fgit_forge::event::ForgeEventBatch::of_one(proposed_event))
+                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let estimated_custody_delta = match &command.action {
+            ReleaseAction::AttachAsset { asset } => asset.byte_length,
+            _ => 0,
+        };
+        let before_custody = if self.service_config.capacity_quota().is_some() {
+            self.custody_byte_totals_in(request)
+                .await
+                .map_or(0, |totals| totals.total_bytes)
+        } else {
+            0
+        };
+        let mut capacity_guard = self
+            .reserve_exact_capacity_write_in(
+                request,
+                authenticated,
+                exact_forge_bytes.saturating_add(estimated_custody_delta),
+            )
+            .await?;
         let projection =
             NodeNativeMergeProjection::metadata(self, &context, authenticated).map_err(error)?;
         let terminal = Box::pin(releases::admit_release_async(
@@ -331,6 +364,36 @@ impl OneNode {
         ))
         .await
         .map_err(error)?;
+        if matches!(terminal.outcome, DecisionOutcome::Committed { .. }) {
+            if let Some(guard) = capacity_guard.take() {
+                let storage_account = guard.account();
+                let after_custody = self
+                    .custody_byte_totals_in(request)
+                    .await
+                    .map_or(before_custody, |totals| totals.total_bytes);
+                if after_custody >= before_custody {
+                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                        forge_records_bytes: exact_forge_bytes,
+                        release_attachments_bytes: after_custody - before_custody,
+                        ..Default::default()
+                    });
+                } else {
+                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                        forge_records_bytes: exact_forge_bytes,
+                        ..Default::default()
+                    });
+                    if let Ok(Some(store)) = self.open_capacity_quota_store() {
+                        let _ = store.set_repository_release_attachments_bytes(
+                            storage_account,
+                            self.repository_id,
+                            after_custody,
+                        );
+                    }
+                }
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
         Ok((tx, terminal))
     }
 
@@ -355,7 +418,7 @@ impl OneNode {
             object_format: self.object_format,
         };
         let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
-        let (_, attempt) = attachments::proposal(&context, command).map_err(error)?;
+        let (proposed_event, attempt) = attachments::proposal(&context, command).map_err(error)?;
         let tx = attempt
             .derive()
             .map_err(|_| {
@@ -376,6 +439,27 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes =
+            fgit_codec::encode_body(&fgit_forge::event::ForgeEventBatch::of_one(proposed_event))
+                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let estimated_custody_delta = match &command.action {
+            AttachmentAction::Create { byte_length, .. } => *byte_length,
+            AttachmentAction::Delete => 0,
+        };
+        let before_custody = if self.service_config.capacity_quota().is_some() {
+            self.custody_byte_totals_in(request)
+                .await
+                .map_or(0, |totals| totals.total_bytes)
+        } else {
+            0
+        };
+        let mut capacity_guard = self
+            .reserve_exact_capacity_write_in(
+                request,
+                authenticated,
+                exact_forge_bytes.saturating_add(estimated_custody_delta),
+            )
+            .await?;
         let projection =
             NodeNativeMergeProjection::metadata(self, &context, authenticated).map_err(error)?;
         let terminal = Box::pin(attachments::admit_attachment_async(
@@ -388,6 +472,36 @@ impl OneNode {
         ))
         .await
         .map_err(error)?;
+        if matches!(terminal.outcome, DecisionOutcome::Committed { .. }) {
+            if let Some(guard) = capacity_guard.take() {
+                let storage_account = guard.account();
+                let after_custody = self
+                    .custody_byte_totals_in(request)
+                    .await
+                    .map_or(before_custody, |totals| totals.total_bytes);
+                if after_custody >= before_custody {
+                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                        forge_records_bytes: exact_forge_bytes,
+                        release_attachments_bytes: after_custody - before_custody,
+                        ..Default::default()
+                    });
+                } else {
+                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                        forge_records_bytes: exact_forge_bytes,
+                        ..Default::default()
+                    });
+                    if let Ok(Some(store)) = self.open_capacity_quota_store() {
+                        let _ = store.set_repository_release_attachments_bytes(
+                            storage_account,
+                            self.repository_id,
+                            after_custody,
+                        );
+                    }
+                }
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
         Ok((tx, terminal))
     }
 

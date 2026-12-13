@@ -263,7 +263,7 @@ class Fixture:
             "--body", "Actual retained workflow evidence", "--object-format", self.format,
         ])
 
-    def check(self):
+    def check(self, conclusion="success"):
         raw = self.campaign.invoke("native-checks", [
             "pr", "checks", *self.scope, self.current + 1, "--trusted-local",
             "--object-format", self.format,
@@ -273,7 +273,7 @@ class Fixture:
         assert page["source_tip"] == self.tips[self.current], page
         assert len(page["checks"]) == 1, page
         check = page["checks"][0]
-        assert check["conclusion"] == "success" and check["job"] == "a", check
+        assert check["conclusion"] == conclusion and check["job"] == "a", check
         assert check["publisher"] == PRINCIPAL and len(check["evidence_sha256"]) == 64, check
         return check
 
@@ -357,19 +357,89 @@ def service_lifecycle(campaign, fmt):
     campaign.record(fmt, "bounded-mode-retains-original-whole-command-deadline")
 
 
-def interrupted_execution(campaign, fmt, *, operator_stop):
-    label = "active-stop" if operator_stop else "attempt-expiry"
+def cooperative_stop(campaign, fmt):
+    root = campaign.root / f"{fmt}-drain"
+    effects, finished, release, late = (
+        shlex.quote(str(root / name)) for name in ("effects", "finished", "release", "late-effects")
+    )
+    workflow = (
+        "name: cooperative-stop\non: push\njobs:\n  a:\n    runs-on: fgit-trusted-local\n    steps:\n"
+        f"      - run: printf 'start\\n' >> {effects}; while test ! -f {release}; do sleep 0.01; done; "
+        f"printf done > {finished}\n      - run: printf later > {late}\n"
+    )
+    fixture = Fixture(campaign, fmt, "drain", workflow_source=workflow)
+    fixture.open_pull()
+    before = fixture.authority()
+    with Watcher(fixture, "drain", attempt=30, publish=True,
+                 extra=("--drain-current-step",)) as watcher:
+        watcher.ready(attempt=30)
+        watcher.wait(lambda _: fixture.effects_count() == 1)
+        watcher.stop_file.touch()
+        # Hold the process across multiple stop-file inspections. Success
+        # requires evidence on both sides of the process boundary below.
+        time.sleep(0.5)
+        assert watcher.child.poll() is None and not (root / "finished").exists()
+        (root / "release").touch()
+        observed = watcher.finish(1)
+        summary = observed[-1]
+        assert summary["operator_stopped"] and summary["request_stopped"] and summary["non_green"]
+        assert summary["dispatched"] == 1 and not summary["requires_reconciliation"]
+        assert summary["committed_check_decisions"] == summary["refused_check_decisions"] == 0
+        poll, = [row["poll"] for row in observed if row["type"] == "workflow_watch_poll"]
+        assert poll["execution_settled"] and poll["state"] == "dispatched"
+        run, = poll["dispatch"]["runs"]
+        assert run["workspaces_closed"] and run["request_interrupted"] and not run["succeeded"]
+        job, = run["execution"]["jobs"]
+        step, = job["steps"]
+        assert job["outcome"] == "cancelled" and step["outcome"] == "succeeded"
+        assert step["exit_code"] == 0 and not step["workspace_retained"]
+        assert (root / "finished").read_bytes() == b"done" and not fixture.late.exists()
+    assert fixture.authority() == before
+    # A fresh owner publishes the original cancelled job once. Changing
+    # the local shutdown choice must not change its reporting identity.
+    with Watcher(fixture, "recover", publish=True) as watcher:
+        watcher.ready()
+        watcher.idle()
+        resumed = watcher.stop()
+        decision, = [row for row in resumed if row["type"] == "workflow_check_set_decision"]
+        assert decision["command_committed"] and decision["conclusion"] == "cancelled"
+        assert resumed[-1]["dispatched"] == 0 and resumed[-1]["committed_check_decisions"] == 1
+        assert not resumed[-1]["requires_reconciliation"]
+    check = fixture.check("cancelled")
+    after = fixture.authority()
+    assert before != after
+    with Watcher(fixture, "repeat", publish=True) as watcher:
+        watcher.ready()
+        watcher.idle()
+        repeated = watcher.stop()
+        assert repeated[-1]["dispatched"] == repeated[-1]["committed_check_decisions"] == 0
+    assert fixture.authority() == after and fixture.check("cancelled") == check
+    assert fixture.effects_count() == 1 and not fixture.late.exists()
+    campaign.record(fmt, "drain-current-step-and-publish-cancelled-once",
+                    executions=1, checks=1, evidence=check["evidence_sha256"])
+
+
+def interrupted_execution(campaign, fmt, *, operator_stop, escalate=False):
+    label = "signal-during-drain" if escalate else "active-stop" if operator_stop else "attempt-expiry"
     fixture = Fixture(campaign, fmt, label, active=True)
     before = fixture.authority()
     pids = []
     try:
         attempt = 30 if operator_stop else 2
-        with Watcher(fixture, label, attempt=attempt) as watcher:
+        extra = ("--drain-current-step",) if escalate else ()
+        with Watcher(fixture, label, attempt=attempt, extra=extra) as watcher:
             watcher.ready(attempt=attempt)
             watcher.wait(lambda _: fixture.pids.exists() and len(fixture.pids.read_text().splitlines()) == 2)
             pids = [int(value) for value in fixture.pids.read_text().splitlines()]
             assert len(set(pids)) == 2 and all(live(pid) for pid in pids)
-            observed = watcher.stop(1) if operator_stop else watcher.finish(1)
+            if escalate:
+                watcher.stop_file.touch()
+                time.sleep(0.5)
+                assert all(live(pid) for pid in pids)
+                watcher.child.send_signal(signal.SIGTERM)
+                observed = watcher.finish(1)
+            else:
+                observed = watcher.stop(1) if operator_stop else watcher.finish(1)
             assert all(not live(pid) for pid in pids), "native service returned before process drain"
             summary = observed[-1]
             assert summary["operator_stopped"] == operator_stop
@@ -414,6 +484,9 @@ def invalid_controls(campaign, fmt):
     existing.write_text("preexisting operator stop\n")
     for name, extra in [
         ("missing-stop", ["--continuous"]),
+        ("finite-drain", ["--drain-current-step"]),
+        ("duplicate-drain", ["--continuous", "--stop-file", fixture.root / "unused",
+                             "--drain-current-step", "--drain-current-step"]),
         ("stop-without-continuous", ["--stop-file", fixture.root / "unused"]),
         ("polls-with-continuous", ["--continuous", "--stop-file", fixture.root / "unused", "--polls", 1]),
         ("preexisting-stop", ["--continuous", "--stop-file", existing]),
@@ -424,7 +497,7 @@ def invalid_controls(campaign, fmt):
         assert fixture.effects_count() == 0
     assert fixture.authority() == before
     assert list(fixture.runs.iterdir()) == []
-    campaign.record(fmt, "invalid-controls-refuse-before-event-custody-or-execution", cases=6)
+    campaign.record(fmt, "invalid-controls-refuse-before-event-custody-or-execution", cases=8)
 
 
 def main():
@@ -441,6 +514,8 @@ def main():
         service_lifecycle(campaign, fmt)
         interrupted_execution(campaign, fmt, operator_stop=True)
         interrupted_execution(campaign, fmt, operator_stop=False)
+        cooperative_stop(campaign, fmt)
+        interrupted_execution(campaign, fmt, operator_stop=True, escalate=True)
     print(json.dumps({"binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                       "results": len(campaign.results), "output": str(output)}), flush=True)
 

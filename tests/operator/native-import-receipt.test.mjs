@@ -1,5 +1,6 @@
 // Literal native receipt contracts, independent of the fake process adapter.
-// Source: bundle.rs::finish_import / transaction_outcome.rs::render at 6f20ee29.
+// Source: bundle.rs::finish_import and transaction_outcome.rs (including
+// append_principal_provenance and append_policy_provenance).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readNativeImportReceipt, readNativeOutcomeReceipt } from '../../scripts/lib/native-import-receipt.mjs';
@@ -40,6 +41,65 @@ test('native recovery accepts canonical refusal without pretending the key is pe
     decision: { kind: 'refused', decision_sequence: 8, code: 'TargetRefMoved', code_point: 1, refusal_record_id: 'refusal:original' } };
   assert.equal(readNativeOutcomeReceipt(processResult(v, 3), intent).outcome, 'refused');
   assert.throws(() => readNativeOutcomeReceipt(processResult(v, 0), intent));
+});
+const snapshot = 'frankengit/policy-snapshot/v1/v1.0/alg:2/' + 'b'.repeat(64);
+const policyCommit = { ...outcome(), state: 'committed', terminal: true, transaction,
+  decision: { kind: 'committed', decision_sequence: 7, repository_commit_id: 'rcr:original' } };
+const recorded = { state: 'recorded', profile: 'evaluated_ref_v1_1', policy_decision_root: { ...digest, algorithm: 2 },
+  snapshot_id: null, reference_snapshot_ids: [snapshot], evaluated_at_unix_seconds: null,
+  decision: null, replay_verified: null };
+function withPolicy(receipt, policy_provenance, policy_provenance_error = null) {
+  const principal_provenance = receipt.terminal
+    ? { state: 'recorded', principal_id: intent.principal_id, authentication: 'operator_assertion', agent_provenance: null }
+    : { state: 'not_terminal' };
+  return { ...receipt, principal_provenance, provenance_error: null, policy_provenance,
+    policy_provenance_error, policy_replay_error: null };
+}
+test('current fg outcome preserves absent, pending and refused observations without a committed RCR', () => {
+  const refused = { ...outcome(), state: 'refused', terminal: true, transaction,
+    decision: { kind: 'refused', decision_sequence: 8, code: 'TargetRefMoved', code_point: 1, refusal_record_id: 'refusal:original' } };
+  for (const v of [outcome(), outcome('seal_not_observed'), outcome('undecided'), refused]) {
+    const read = value => readNativeOutcomeReceipt(processResult(value, v.terminal ? 3 : 4), intent);
+    assert.deepEqual(read(withPolicy(v, { state: 'not_committed' })), read(v));
+    assert.throws(() => read(withPolicy(v, recorded)));
+  }
+});
+test('original policy metadata preserves the committed decision even when its separate lookup failed', () => {
+  const read = value => readNativeOutcomeReceipt(processResult(value, 0), intent);
+  const expected = read(policyCommit);
+  for (const view of [recorded, { ...recorded, profile: 'legacy_v1_0', reference_snapshot_ids: [] },
+    { ...recorded, profile: 'reference_facts_v1', snapshot_id: snapshot, decision: 'allow' },
+    { ...recorded, profile: 'reference_time_window_v1', snapshot_id: snapshot, decision: 'allow', evaluated_at_unix_seconds: 0 }]) {
+    assert.deepEqual(read(withPolicy(policyCommit, view)), expected);
+  }
+  const unavailable = withPolicy(policyCommit, { state: 'unavailable' }, 'original_policy_evidence_unavailable');
+  assert.deepEqual(read(unavailable), expected);
+  const cleanup = { ...unavailable, node_closed: false, cleanup_error: 'close interrupted' };
+  assert.equal(readNativeOutcomeReceipt(processResult(cleanup, 2), intent).outcome, 'committed');
+  assert.throws(() => read(cleanup), { code: 'native_import_receipt_cleanup' });
+  assert.throws(() => readNativeOutcomeReceipt(processResult(unavailable, 3), intent), { code: 'native_import_receipt_exit' });
+});
+test('a native lookup without a policy frame rejects partial or contradictory provenance and replay claims', () => {
+  const v = withPolicy(policyCommit, recorded);
+  const read = value => readNativeOutcomeReceipt(processResult(value, 0), intent);
+  for (const key of ['policy_provenance', 'policy_provenance_error', 'policy_replay_error', 'principal_provenance', 'provenance_error']) {
+    assert.throws(() => read({ ...v, [key]: undefined }), { code: 'native_import_receipt_binding' });
+  }
+  for (const patch of [{ state: 'not_committed' }, { state: 'unavailable' }, { ...recorded, extra: 1 },
+    { ...recorded, replay_verified: true }, { ...recorded, replay_verified: false }, { ...recorded, profile: 'unknown' },
+    { ...recorded, policy_decision_root: digest }, { ...recorded, policy_decision_root: { algorithm: 2, hex: 'ab' } },
+    { ...recorded, profile: 'reference_actor_id_v1', snapshot_id: snapshot, decision: 'deny' },
+    { ...recorded, snapshot_id: snapshot },
+    { ...recorded, decision: 'allow' }, { ...recorded, reference_snapshot_ids: ['bad'] },
+    { ...recorded, profile: 'legacy_v1_0' }, { ...recorded, evaluated_at_unix_seconds: 1 },
+    { ...recorded, profile: 'reference_time_window_v1', snapshot_id: snapshot, decision: 'allow' }]) {
+    assert.throws(() => read({ ...v, policy_provenance: patch }), { code: 'native_import_receipt_policy' });
+  }
+  for (const patch of [{ policy_replay_error: 'policy_snapshot_mismatch' }, { policy_provenance_error: 'error' },
+    { principal_provenance: { ...v.principal_provenance, principal_id: '9'.repeat(32) } },
+    { key_digest: { ...digest, hex: 'f'.repeat(64) } }, { repository_id: '3'.repeat(32) }, { request_reexecuted: true }]) {
+    assert.throws(() => read({ ...v, ...patch }));
+  }
 });
 test('native CLI principal evidence preserves the existing import observation schema', () => {
   const committed = { ...outcome(), state: 'committed', terminal: true, transaction,

@@ -10,6 +10,7 @@ use super::{
     SearchLimits, Sha1, Sha256, SourceQuery, admits_read, index_error, live, search_error,
     segments, workspace_request_live,
 };
+use crate::source_retrieval::IndexCoverage;
 use fgit_graph::lexical::scoped::{
     LexicalScope, PreparedScopedLexicalIndex, ScopedLexicalIndexStore, ScopedLexicalReport,
 };
@@ -116,6 +117,35 @@ impl OneNode {
         before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
         token_profile: LexicalTokenProfile,
     ) -> Result<(LexicalSource, GenerationActivation), NodeWorkspaceRefusal> {
+        self.build_scoped_source_index_with_coverage_local_in(
+            request,
+            reference,
+            scope,
+            expected_head,
+            expected_commit,
+            predecessor,
+            limits,
+            before_publish,
+            token_profile,
+        )
+        .await
+        .map(|(source, activation, _)| (source, activation))
+    }
+
+    /// Same guarded publication as [`Self::build_scoped_source_index_guarded_with_profile_local_in`],
+    /// with omission totals from the exact generation that was activated.
+    pub async fn build_scoped_source_index_with_coverage_local_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        scope: &LexicalScope,
+        expected_head: Option<RepositoryAuthorityHeadId>,
+        expected_commit: Option<GitOid>,
+        predecessor: Option<GraphGenerationId>,
+        limits: SearchLimits,
+        before_publish: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
+        token_profile: LexicalTokenProfile,
+    ) -> Result<(LexicalSource, GenerationActivation, IndexCoverage), NodeWorkspaceRefusal> {
         live(request)?;
         fgit_types::cell::admits_staging_intake(self.cell_state())
             .map_err(NodeWorkspaceRefusal::Cell)?;
@@ -196,6 +226,8 @@ impl OneNode {
             std::sync::Arc::clone(&self.service_config.lexical_read_cache),
             self.lexical_read_cache_scope.as_os_str().as_encoded_bytes(),
         );
+        let coverage =
+            IndexCoverage::from_sizes(prepared.omissions().iter().map(|row| row.source_bytes));
         let candidate = store
             .candidate_id(&prepared, predecessor)
             .map_err(index_error)?;
@@ -217,7 +249,7 @@ impl OneNode {
                 error: Box::new(error),
             })?;
         // No await or cancellation probe after confirmed generation publication.
-        Ok((source, activation))
+        Ok((source, activation, coverage))
     }
 
     /// Query only the explicit persisted coverage after selecting current source

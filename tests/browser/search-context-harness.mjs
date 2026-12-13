@@ -27,13 +27,13 @@ export class Transport {
   request(path, options) { return this.dispatch(path, options); }
 }`;
 const data = `
-export const PAGE_BYTES = 65536;
+export { filePageCount } from '${new URL('search-data.mjs', root).href}';
 export const byteInput = (value, encoding) => encoding === 'hex' ? value : Array.from(new TextEncoder().encode(value), b => b.toString(16).padStart(2, '0')).join('');
 export const selection = (reference, format) => ({ reference, format });
 export const fields = (selection, pin) => ({ ref: selection.reference, object_format: selection.format,
   ...(pin ? { expected_head: pin.head, expected_commit: pin.commit } : {}) });
 const unused = () => { throw new Error('This isolated test must not enter other search modes or full-file navigation.'); };
-export { unused as filePage, unused as query, unused as searchCommand, unused as searchReply, unused as verifyFile };
+export { unused as filePageRequest, unused as filePage, unused as query, unused as searchCommand, unused as searchReply, unused as verifyFile };
 `;
 const index = `
 import { form } from './pulls-core.mjs';
@@ -58,9 +58,9 @@ export { unused as indexCommand, unused as indexQuery, unused as indexReply, unu
 export async function setup(t, dispatch, timeoutMs = 30000) {
   const dir = await mkdtemp(join(tmpdir(), 'fgit-context-controller-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const name of ['source-reference.mjs', 'search.mjs', 'search-context.mjs', 'search-context-verify.mjs', 'search-context-membership.mjs',
+  for (const name of ['source-reference.mjs', 'search-current.mjs', 'search.mjs', 'search-context.mjs', 'search-context-verify.mjs', 'search-context-membership.mjs',
     'search-context-package.mjs', 'search-context-package-view.mjs', 'search-view.mjs']) await copyFile(new URL(name, root), join(dir, name));
-  for (const [name, bytes] of [['pulls-core.mjs', core], ['search-data.mjs', data], ['search-index.mjs', index], ['search-current.mjs', `export const sourceMode = value => value ?? 'exact';`]]) await writeFile(join(dir, name), bytes);
+  for (const [name, bytes] of [['pulls-core.mjs', core], ['search-data.mjs', data], ['search-index.mjs', index]]) await writeFile(join(dir, name), bytes);
   const { CodeSearch } = await import(pathToFileURL(join(dir, 'search.mjs')).href);
   const calls = [];
   const options = { href: 'http://localhost/repo.git/ui/search/', timeoutMs,

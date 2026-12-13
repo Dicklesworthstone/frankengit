@@ -46,6 +46,30 @@ file membership and ranked-selection receipts use the same identity rule.
 The wire receipt is not rewritten, and this comparison is not a substitute
 for full-file hash verification.
 
+## Reuse after metadata changes
+
+Combined search requires an exact index snapshot by default. For example,
+opening an issue can advance the repository head while leaving every source
+file unchanged. Select **Reuse indexes after metadata changes** to let the
+server check whether the current reference still names the indexed commit
+and tree. This choice is separate from the standalone **Current Git source**
+selector. It resets on disconnect or when leaving combined search.
+
+The controller accepts `indexSource: 'current-native-v1'` for combined search
+with or without excerpts, including ranked and progressive reads. It sends
+[`index_source=current-native-v1`](SOURCE_CONTEXT.md#reuse-after-metadata-only-changes)
+only on request. The response must identify the current source and each
+original index position. Content and paths share a lexical position.
+Declarations may come from another position on the same Git commit and tree.
+The page displays the snapshots separately and retains them in
+`initialSources` in the source report and verification summary.
+
+File opens, byte verification and package reads use the current snapshot.
+Revalidation preserves the existing snapshot pin and generation floors.
+Release the snapshot explicitly before selecting a newer head. The browser
+does not refresh indexes, retry a refused query or replace the original
+index positions with the current one. These are server-reported positions.
+
 ## Progressive results
 
 With combined search, source excerpts and **Corroborated documents** selected,
@@ -54,11 +78,6 @@ opt-in to one `source/search-progressive` POST. The browser validates and displa
 the Initial content/path/declaration matches as soon as the first complete NDJSON
 record arrives. The same request then hydrates ranked excerpts from the same
 native snapshot; the browser does not issue a second search.
-
-Combined search, including this progressive option, retains its **exact index
-snapshot** contract. The standalone lexical/declaration **Current Git source**
-selector does not apply to combined search. No index revalidation, refresh, scan
-or retry is selected implicitly.
 
 The stream must contain exactly two newline-terminated records. The first is
 `Initial`; the second is either `Refined` or `RefinementFailed`. A refined

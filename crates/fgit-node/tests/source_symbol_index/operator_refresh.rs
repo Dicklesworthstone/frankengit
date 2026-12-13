@@ -47,6 +47,7 @@ fn operator_refreshes_only_new_blobs_and_keeps_original_candidate_recovery() {
         // Staleness is never converted into an implicit refresh by a query.
         assert!(!run(&["query", "prefix", "Thing"]).status.success());
         let refreshed = success(&["refresh", &first]);
+        assert!(!built.contains("omitted_files") && !refreshed.contains("omitted_files"));
         assert_eq!(text(&refreshed, "type"), "symbol_index_refresh");
         assert_eq!(text(&refreshed, "source_commit"), next.to_string());
         assert_eq!(number(&refreshed, "reused_files"), 3);
@@ -82,6 +83,35 @@ fn operator_refreshes_only_new_blobs_and_keeps_original_candidate_recovery() {
         assert_eq!(report.source.commit, next);
         assert_eq!(report.matches.len(), 6);
         assert_eq!(generation(&node), canonical);
+        // The new snapshot has two scanner omissions. Totals must describe
+        // this publication, independent of reused tables and match filters.
+        let broken = b"fn Broken() {\n";
+        add_files(
+            &node,
+            next,
+            &[(b"broken.rs", broken), (b"other.rs", broken)],
+            b"symbol-operator-omissions",
+        );
+        let before = generation(&node);
+        node.shutdown().unwrap();
+        let mut predecessor = text(&unchanged, "index_token").to_owned();
+        for action in ["refresh", "build"] {
+            let output = success(&[action, &predecessor]);
+            predecessor = text(&output, "index_token").to_owned();
+            let page = success(&["query", "prefix", "Thing"]);
+            assert_eq!(text(&page, "index_token"), predecessor);
+            assert_eq!(text(&page, "reason"), "unbalanced_delimiter");
+            for result in [&output, &page] {
+                assert!(result.contains("\"coverage_complete\":false"));
+                assert_eq!(number(result, "omitted_files"), 2);
+                assert_eq!(
+                    number(result, "omitted_source_bytes"),
+                    2 * broken.len() as u64
+                );
+            }
+        }
+        let node = reopen(&config);
+        assert_eq!(generation(&node), before);
         node.shutdown().unwrap();
     }
 }

@@ -22,12 +22,33 @@ fn selected_ids(keys: &[PackOrderKey]) -> BTreeSet<GitOid> {
 
 #[test]
 fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_bytes() {
-    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+    for (format, keep_private) in [
+        (GitHashAlgorithm::Sha1, true),
+        (GitHashAlgorithm::Sha1, false),
+        (GitHashAlgorithm::Sha256, true),
+        (GitHashAlgorithm::Sha256, false),
+    ] {
+        let public_body = vec![b'x'; 4096];
+        let mut expected_blobs = BTreeSet::from([
+            git_object_id(format, GitObjectKind::Blob, b"common ancestor body"),
+            git_object_id(format, GitObjectKind::Blob, &public_body),
+        ]);
         let Fixture {
             scratch: _scratch,
             node,
+            private,
+            private_blob,
             ..
-        } = fixture_with_public_body(format, vec![b'x'; 4096]);
+        } = fixture_with_public_body(format, public_body);
+        // The fixture publishes both branches. Their common ancestor counts
+        // once. After deletion the remaining gitlink must not retain a blob.
+        let expected_headers = if keep_private {
+            assert!(expected_blobs.insert(private_blob));
+            3
+        } else {
+            delete_private(&node, private);
+            2
+        };
         let deadline = GitDaemonSessionDeadline::new(
             GitDaemonSessionTimeout::DEFAULT,
             GitDaemonSessionWorkScaling::DEFAULT,
@@ -40,6 +61,14 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
         let first = node
             .prepare_visible_upload_pack(&context, &materialized, &WireLimits::default(), &deadline)
             .unwrap();
+        assert_eq!(
+            first
+                .objects
+                .iter()
+                .filter_map(|(id, object)| (object.kind == ObjectType::Blob).then_some(*id))
+                .collect::<BTreeSet<_>>(),
+            expected_blobs
+        );
         let structured: usize = first
             .objects
             .values()
@@ -55,11 +84,11 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
         assert!(structured > 0 && blobs >= 4096);
         assert_eq!(
             deadline.shared.disclosure_headers.load(Ordering::Relaxed),
-            2
+            expected_headers
         );
         assert_eq!(
             deadline.fabric_extension(),
-            Duration::from_nanos(953 * (structured as u64 + 2 * 1024))
+            Duration::from_nanos(953 * (structured as u64 + expected_headers * 1024))
         );
         assert_eq!(
             deadline
@@ -74,7 +103,7 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
         assert!(Arc::ptr_eq(&first.objects, &resumed.objects));
         assert_eq!(
             deadline.shared.disclosure_headers.load(Ordering::Relaxed),
-            2
+            expected_headers
         );
         assert_eq!(
             deadline
@@ -99,6 +128,7 @@ fn disclosure_credits_actual_verified_bodies_once_and_no_header_or_projection_by
             .unwrap();
         assert!(Arc::ptr_eq(&first.objects, &cached.objects));
         assert_eq!(other.fabric_extension(), Duration::ZERO);
+        assert_eq!(other.shared.disclosure_headers.load(Ordering::Relaxed), 0);
         assert_eq!(
             other.shared.verified_fabric_bytes.load(Ordering::Relaxed),
             0
@@ -616,6 +646,65 @@ fn selected_work_follows_have_subtraction_filters_shallow_and_explicit_lazy_want
 }
 
 #[test]
+fn disclosure_and_authority_export_keep_the_buffered_limit_separate_from_blobs() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch: _scratch,
+            mut node,
+            ..
+        } = fixture_with_configuration(format, b"small blob".to_vec(), |config| {
+            config.with_selected_pack_blob_limit(128 * 1024 * 1024)
+        });
+        // Keep the real stored files and stream allowance. Reduce only the
+        // in-process reader bound so the first metadata body exceeds it.
+        let original = node.max_object_bytes;
+        node.max_object_bytes = 1;
+        let context = node.request_context();
+        let materialized = node
+            .runtime()
+            .block_on(node.materialize_admission_in(&context))
+            .unwrap();
+        let discover = |node: &OneNode| {
+            let deadline = GitDaemonSessionDeadline::new(
+                GitDaemonSessionTimeout::DEFAULT,
+                GitDaemonSessionWorkScaling::FLAT,
+            );
+            node.prepare_visible_upload_pack(
+                &context,
+                &materialized,
+                &WireLimits::default(),
+                &deadline,
+            )
+            .map(|_| ())
+        };
+        let Err(crate::NodeGitDaemonServeRefusal::Pack(served)) = discover(&node) else {
+            panic!("discovery must refuse the buffered commit")
+        };
+        let Err(exported) = node
+            .runtime()
+            .block_on(node.authority_selected_pack_payload())
+        else {
+            panic!("export must refuse oversized metadata before emitting a pack")
+        };
+        for refusal in [served.as_ref(), &exported] {
+            let NodePackMaterializationRefusal::BufferedObjectLimit { actual, limit } = refusal
+            else {
+                panic!("unexpected metadata refusal {refusal:?}");
+            };
+            assert_eq!(*limit, 1);
+            assert!(*actual > *limit);
+            assert!(!refusal.to_string().contains("--pack-max-blob-mib"));
+        }
+        node.max_object_bytes = original;
+        discover(&node).unwrap();
+        node.runtime()
+            .block_on(node.authority_selected_pack_payload())
+            .unwrap();
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn preflight_allows_streamed_blob_metadata_above_the_buffered_body_cap() {
     let Fixture {
         scratch: _scratch,
@@ -673,9 +762,8 @@ fn preflight_allows_streamed_blob_metadata_above_the_buffered_body_cap() {
         .size = large;
     assert!(
         matches!(scope.prepare_selection(&fetch(public), &limits, 32 * 1024 * 1024, &mut |_, _| panic!("ordinary filters never read a pattern blob"), &mut || true),
-            Err(NodePackMaterializationRefusal::Pack(error)) if matches!(error.as_ref(),
-                PackWriteError::Pack(PackError::ObjectSizeLimit { actual, limit })
-                    if *actual == large && *limit == 32 * 1024 * 1024)
+            Err(NodePackMaterializationRefusal::BufferedObjectLimit { actual, limit })
+                if actual == large && limit == 32 * 1024 * 1024
         )
     );
     node.shutdown().unwrap();
@@ -820,6 +908,47 @@ fn selection_honors_configured_graph_edge_budget_above_pack_entry_cap_with_refus
             .into_bytes()
             .unwrap();
         assert_eq!(actual, prior);
+
+        // Both want and have walks visit the same eight tree entries. A
+        // repeated child consumes an edge and a poll but only one held ID.
+        // The foreign have must not widen that set.
+        let mut incremental = fetch(commit);
+        incremental.haves = vec![git_object_id(format, GitObjectKind::Blob, b"foreign"), tree];
+        let select = |mut live: &mut dyn FnMut() -> bool| {
+            scope.prepare_selection(
+                &incremental,
+                &node.selected_pack_limits,
+                usize::MAX,
+                &mut |_, _| panic!("unfiltered fetch"),
+                &mut live,
+            )
+        };
+        let mut polls = 0;
+        let (keys, held, expanded) = select(&mut || {
+            polls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(selected_ids(&keys), BTreeSet::from([commit]));
+        assert_eq!(held, BTreeSet::from([tree, blob]));
+        assert_eq!(expanded, scope.objects[&commit].size);
+        assert!(polls >= 9 + 8);
+        for stop in 1..=polls {
+            let mut seen = 0;
+            let result = select(&mut || {
+                seen += 1;
+                seen < stop
+            });
+            assert!(
+                matches!(result, Err(NodePackMaterializationRefusal::Pack(error))
+                if matches!(error.as_ref(), PackWriteError::Pack(PackError::DeadlineExceeded)))
+            );
+            assert_eq!(seen, stop);
+        }
+        let (retry, retry_held, retry_bytes) = select(&mut || true).unwrap();
+        assert_eq!(retry, keys);
+        assert_eq!(retry_held, held);
+        assert_eq!(retry_bytes, expanded);
 
         // Paired refusal twin at exact - 1 edges: both selection paths refuse
         // with the true configured edge ceiling rather than max_entries.

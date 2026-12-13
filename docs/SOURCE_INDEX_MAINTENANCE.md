@@ -20,6 +20,15 @@ A stale index uses the existing complete native refresh and exact posting reuse.
 Only an uninitialized index without an unresolved checkpoint can build genesis.
 Corrupt or missing required backing is never treated as an uninitialized index.
 
+The guarded `reconcile_source_index_with_metadata_local_in` variant accepts
+an optional lexical token profile. A pin selects the genesis tokenizer and
+must match the authenticated predecessor on both no-op and refresh. Mismatch
+refuses before candidate recording. An absent pin preserves ASCII genesis
+and follows the existing generation on subsequent attempts. The result carries
+the source, activation, coverage and actual profile together so the
+[worker](SOURCE_INDEX_WORKER.md#maintain-a-unicode-index) can report them
+without selecting a second head. The existing entry points remain unpinned.
+
 Callers may supply an exact canonical `expected_head` and a retained minimum
 index activation. A higher/conflicting/unresolvable checkpoint blocks every
 path, including genesis and no-op. Current canonical hidden-ref policy precedes

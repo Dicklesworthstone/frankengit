@@ -400,6 +400,18 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(24);
             write_slug(out, "ForgeEntityId", ownership.label())?;
         }
+        ForgeEventKind::RepositoryAccessChanged { access } => {
+            out.write_raw_byte(25);
+            write_slug(out, "ForgeEntityId", access.label())?;
+        }
+        ForgeEventKind::ExternalSubjectLinkChanged { link } => {
+            out.write_raw_byte(26);
+            write_slug(out, "ForgeEntityId", link.label())?;
+        }
+        ForgeEventKind::PrincipalLifecycleChanged { lifecycle } => {
+            out.write_raw_byte(27);
+            write_slug(out, "ForgeEntityId", lifecycle.label())?;
+        }
         ForgeEventKind::PullRequestReviewed { review, target } => {
             out.write_raw_byte(5);
             write_slug(out, "ForgeEntityId", review.label())?;
@@ -505,6 +517,15 @@ fn read_forge_event(input: &mut Decoder<'_>) -> Result<ForgeEventKind, CodecRefu
         }),
         24 => Ok(ForgeEventKind::RepositoryOwnershipChanged {
             ownership: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        25 => Ok(ForgeEventKind::RepositoryAccessChanged {
+            access: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        26 => Ok(ForgeEventKind::ExternalSubjectLinkChanged {
+            link: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        27 => Ok(ForgeEventKind::PrincipalLifecycleChanged {
+            lifecycle: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
         }),
         8 => Ok(ForgeEventKind::WorkflowCheckObserved {
             check: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),

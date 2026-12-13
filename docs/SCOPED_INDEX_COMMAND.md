@@ -41,6 +41,34 @@ Host limits, corruption and exhausted aggregate limits refuse the build.
 Build limits can be reduced with `--max-file-bytes`,
 `--max-source-bytes`, `--max-files`, `--max-entries` and `--max-depth`.
 
+When the selected union has omissions, build and refresh return schema 2 for
+ASCII or schema 4 for Unicode
+with `coverage_complete: false`, `omitted_files` and `omitted_source_bytes`.
+Both counts are decimal strings. Search the same scope and check the
+`index_token` to inspect the paths and reasons for that generation.
+Complete publications use schema 1 for ASCII or 3 for Unicode. Candidate
+records and recovery keep schema 1 for both profiles.
+
+### Search Unicode words in a large repository
+
+Choose the [Unicode word profile](UNICODE_SOURCE_SEARCH.md) explicitly on
+build and every search page. This example uses a fresh scope.
+
+```bash
+base=("$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 refs/heads/main --trusted-local --prefix src)
+profile=(--token-profile unicode-word-postings-v1)
+env fg index scope build "${base[@]}" "${profile[@]}" --candidate-file "$CANDIDATE_DIR/src-unicode.json"
+env fg index scope search "${base[@]}" "${profile[@]}" --term 'İSTANBUL'
+```
+
+Unicode results name `token_profile`. The match above spans nine original
+bytes for the spelling `İSTANBUL` even though its lowercase form needs ten.
+Repeat the original query bytes on continuation. A query under a different
+profile fails even for an ASCII term. To change profiles, rebuild the same
+scope with its exact `--predecessor-token` and a fresh candidate file.
+Refresh inherits the authenticated predecessor's profile. Refresh and
+recovery both reject `--token-profile`.
+
 ### When the snapshot exceeds whole-tree limits
 
 For a file-count or total-source refusal, choose a smaller explicit scope.
@@ -126,6 +154,10 @@ root again at a new source selection so newly added entries are visible.
 
 ### When one selected blob exceeds the local storage allowance
 
+For a new repository, [choose an import path that admits the blob](LOCAL_SOURCE_IMPORT_PROFILES.md#reachable-object-byte-profiles)
+before building the index. A file-backed bundle import can use
+`--max-blob-mib 64`. That allowance applies only during import.
+
 If the serving node admitted large blobs, the standalone writer must also
 open storage with a sufficient allowance. For example, append
 `--pack-max-blob-mib 64` to **build and refresh** for a 45 MiB blob.
@@ -148,7 +180,8 @@ fg-index-scope search "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 \
   --term needle --channel content --limit 100
 ```
 
-Terms are whole ASCII words, folded and ANDed within `content` or `path`.
+Terms are whole words under the selected profile, folded and ANDed within
+`content` or `path`. The default is `ascii-word-postings-v1`.
 Repeat `--term` or use `--term-hex`. Optional `--filter-prefix` and
 `--filter-prefix-hex` further restrict the query INSIDE the indexed union; they
 do not select a different index. Work and payload reads can be narrowed with
@@ -157,14 +190,14 @@ do not select a different index. Work and payload reads can be narrowed with
 Output explicitly states `coverage: "explicit-path-union"`,
 `whole_repository: false`, the canonical `scope_prefixes_hex`, and scope SHA-256.
 `complete_within_scope` is not a negative answer about the rest of the repository.
-For omission-bearing generations, schema 2 reports `coverage_complete: false`,
+For omission-bearing generations, schemas 2 and 4 report `coverage_complete: false`,
 the omission inventory and a separate `page_complete` flag;
 `complete_within_scope` stays false even after the final matching page.
 All counters, including document IDs, generation numbers, offsets and cursors,
 are decimal JSON strings. Preserve their exact values rather than round them.
 Paths and terms are hex, so raw name bytes never become terminal control text.
 
-To continue a page, repeat the identical scope, terms, channel and query
+To continue a page, repeat the identical scope, token profile, terms, channel and query
 filters, then pass the returned `next_after` as `--after`, `snapshot_token` as
 `--expected-head`, `source_commit` as `--expected-commit`, and `index_token` /
 `index_number` as `--index-token` / `--index-number`. Both parts of a checkpoint

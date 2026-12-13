@@ -321,20 +321,21 @@ export function isBinary(data: Uint8Array) {
   return false;
 }
 
-export function blob(r: Repo, entry: TreeEntry, data: Uint8Array): Fragment {
+export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragment {
   const path = entry.path;
   const name = path.slice(path.lastIndexOf("/") + 1);
   const raw = r.raw.has(entry.oid) ? rawUrl(r, entry.oid, path) : undefined;
   const actions = raw ? `<a class="btn small" href="${raw}">Raw</a><a class="btn small" href="${raw}" download="${escape(name)}">Download</a>` : "";
-  let meta = bytes(data.length);
+  const size = data ? data.length : Math.max(0, entry.size);
+  let meta = bytes(size);
   let body: string;
   let toggle = "";
   if (IMAGE.test(name) && raw) {
     body = `<div class="raw-img"><img src="${raw}" alt="${escape(name)}" decoding="async"></div>`;
-  } else if (isBinary(data)) {
-    body = `<p class="note">Binary file, ${bytes(data.length)}. ${raw ? `<a href="${raw}" download="${escape(name)}">Download it</a>.` : "It is not shown."}</p>`;
-  } else if (data.length > MAX_INLINE_TEXT) {
-    body = `<p class="note">This file is ${bytes(data.length)}, too large to show here. ${raw ? `<a href="${raw}">View it raw</a>.` : ""}</p>`;
+  } else if (data !== null && isBinary(data)) {
+    body = `<p class="note">Binary file, ${bytes(size)}. ${raw ? `<a href="${raw}" download="${escape(name)}">Download it</a>.` : "It is not shown."}</p>`;
+  } else if (data === null || data.length > MAX_INLINE_TEXT) {
+    body = `<p class="note">This file is ${bytes(size)}, too large to show here. ${raw ? `<a href="${raw}">View it raw</a>.` : ""}</p>`;
   } else {
     const text = new TextDecoder("utf-8", { fatal: false }).decode(data);
     const lines = codeLines(text, path);

@@ -211,6 +211,12 @@ pub enum AggregateId {
     Account(AccountNumber),
     /// Immutable repository-to-account ownership binding.
     RepositoryOwnership(fgit_types::RepositoryId),
+    /// Mutable owner-controlled repository visibility and collaborator access policy.
+    RepositoryAccess(fgit_types::RepositoryId),
+    /// Canonical 1:1 external identity-provider `(issuer, subject)` link for one principal.
+    ExternalSubjectLink(fgit_types::PrincipalId),
+    /// Canonical principal deprovisioning receipt and membership-only reactivation stream.
+    PrincipalLifecycle(fgit_types::PrincipalId),
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -273,6 +279,12 @@ pub(crate) const AGGREGATE_KIND_DEPLOY_KEY: u32 = 20;
 pub(crate) const AGGREGATE_KIND_ACCOUNT: u32 = 21;
 /// Canonical immutable repository-ownership aggregate; established encodings unchanged.
 pub(crate) const AGGREGATE_KIND_REPOSITORY_OWNERSHIP: u32 = 22;
+/// Canonical repository visibility and collaborator access aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_REPOSITORY_ACCESS: u32 = 23;
+/// Canonical external-subject link aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_EXTERNAL_SUBJECT_LINK: u32 = 24;
+/// Canonical principal lifecycle (deprovision/reactivation) aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_PRINCIPAL_LIFECYCLE: u32 = 25;
 impl From<AccountNumber> for AggregateId {
     fn from(number: AccountNumber) -> Self {
         Self::Account(number)
@@ -363,6 +375,11 @@ impl fmt::Display for AggregateId {
             Self::DeployKey(number) => write!(formatter, "deploy-key/{number}"),
             Self::Account(number) => write!(formatter, "account/{number}"),
             Self::RepositoryOwnership(repo_id) => write!(formatter, "repo-owner/{repo_id}"),
+            Self::RepositoryAccess(repo_id) => write!(formatter, "repo-access/{repo_id}"),
+            Self::ExternalSubjectLink(principal) => write!(formatter, "ext-subject/{principal}"),
+            Self::PrincipalLifecycle(principal) => {
+                write!(formatter, "principal-lifecycle/{principal}")
+            }
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")

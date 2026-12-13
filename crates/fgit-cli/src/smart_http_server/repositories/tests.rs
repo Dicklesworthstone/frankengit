@@ -811,3 +811,45 @@ fn prepare_reload_catalog_reuses_full_validator_and_classifies_failures_without_
         CatalogReloadFailure::InvalidTableSyntax
     );
 }
+
+#[test]
+fn residency_flags_parse_and_validate_bounds() {
+    let args: Vec<String> = vec![
+        "127.0.0.1:0".into(),
+        "--trusted-local".into(),
+        "--repositories-file".into(),
+        "/tmp/catalog".into(),
+        "--route-idle-timeout-secs".into(),
+        "45".into(),
+        "--max-resident-routes".into(),
+        "2".into(),
+        "--max-concurrent-opens".into(),
+        "3".into(),
+    ];
+    let opts = parse(&args).expect("valid residency flags");
+    let policy = opts.residency.expect("residency policy enabled");
+    assert_eq!(policy.max_resident_routes, 2);
+    assert_eq!(policy.route_idle_timeout, Duration::from_secs(45));
+    assert_eq!(policy.max_concurrent_opens, 3);
+
+    // Out-of-range zero values are refused before startup.
+    let bad: Vec<String> = vec![
+        "127.0.0.1:0".into(),
+        "--trusted-local".into(),
+        "--repositories-file".into(),
+        "/tmp/catalog".into(),
+        "--max-resident-routes".into(),
+        "0".into(),
+    ];
+    assert!(parse(&bad).is_err());
+
+    let bad_opens: Vec<String> = vec![
+        "127.0.0.1:0".into(),
+        "--trusted-local".into(),
+        "--repositories-file".into(),
+        "/tmp/catalog".into(),
+        "--max-concurrent-opens".into(),
+        "17".into(),
+    ];
+    assert!(parse(&bad_opens).is_err());
+}

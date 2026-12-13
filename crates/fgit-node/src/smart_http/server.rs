@@ -9,6 +9,7 @@
 //! headers never authenticate. Git RPCs stream to native machines; metadata
 //! forms have a separate small envelope. Outcome queries never mutate state.
 
+mod access;
 mod accounts;
 mod agent;
 #[cfg(unix)]
@@ -40,13 +41,31 @@ mod workflow;
 pub use source::{source_agent_context_json, source_index_json, source_retrieval_json};
 mod routing;
 pub use routing::{
-    CatalogReloadDiff, CatalogReloadFailure, CatalogReloadRequest, HttpRepositoryRoute,
-    HttpRepositoryServices, MAX_HTTP_REPOSITORY_ROUTES, diff_catalog_routes,
-    idle_retention_per_route,
+    CatalogReloadDiff, CatalogReloadFailure, CatalogReloadRequest, CatalogResidencyControls,
+    CatalogResidencyPolicy, CatalogResidencySnapshot, HttpRepositoryRoute, HttpRepositoryServices,
+    MAX_HTTP_REPOSITORY_ROUTES, NodeLaneRefusal, RouteResidencyStats, diff_catalog_routes,
+    idle_retention_per_route, serve_http_catalog_bounded_with_reload,
+    serve_http_catalog_bounded_with_residency, serve_http_catalog_until_stopped_with_reload,
+    serve_http_catalog_until_stopped_with_residency,
 };
+pub(crate) mod archive_encoders {
+    pub(crate) use super::discussions::{
+        encode_discussion_history_page_for_archive, encode_discussion_list_page_for_archive,
+    };
+    pub(crate) use super::issues::{
+        ApiError, encode_issue_history_page_for_archive, encode_issue_list_page_for_archive,
+        encode_milestone_history_page_for_archive, encode_milestone_list_page_for_archive,
+    };
+    pub(crate) use super::pulls::{
+        encode_pull_comments_page_for_archive, encode_pull_list_page_for_archive,
+        encode_pull_reviews_page_for_archive, encode_pull_show_page_for_archive,
+    };
+}
+
 mod stock_receive;
 pub mod trusted_proxy;
 mod upload_liveness;
+mod usage;
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -73,6 +92,7 @@ use crate::{
     MAX_CONCURRENT_WRITERS, NodeConfig, NodeReceiveTransportRefusal, NodeRefusal, OneNode,
     PushQuota, WriterGate,
 };
+pub use credentials::LoadedHttpCredentialGrant;
 use credentials::{Binding, CredentialFailure, CredentialSource};
 
 // Offer Basic first so ordinary Git credential helpers can negotiate a token
@@ -108,6 +128,8 @@ struct Controllers<'a> {
     maintenance: Option<crate::index_maintenance::MaintenanceGroup>,
     on_ready: Option<&'a dyn Fn() -> io::Result<()>>,
     reload: Option<&'a dyn Fn() -> routing::CatalogReloadRequest>,
+    residency: Option<routing::CatalogResidencyPolicy>,
+    on_residency_drained: Option<&'a dyn Fn(&routing::CatalogResidencySnapshot)>,
     #[cfg(target_os = "linux")]
     workflow: Option<crate::workflow_watch::WorkflowWatchConfig>,
     #[cfg(target_os = "linux")]
@@ -310,6 +332,32 @@ impl OneNode {
     ) -> Result<(), NodeSmartHttpRefusal> {
         self.smart_http_credentials_source(path)
             .validate()
+            .map_err(credential_error)
+    }
+
+    /// Parse an operator credential table through the production
+    /// `CredentialSource::File` loader and return every non-secret grant bound
+    /// to this exact node (principal, scopes, ref-write ceiling, expiry).
+    pub fn load_smart_http_credentials_file_grants(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<LoadedHttpCredentialGrant>, NodeSmartHttpRefusal> {
+        self.smart_http_credentials_source(path)
+            .load_file_grants()
+            .map_err(credential_error)
+    }
+
+    /// Authenticate one HTTP `Authorization` header strictly against the
+    /// operator credential table via `CredentialSource::File` at `now` seconds
+    /// (without consulting live canonical token records).
+    pub fn authenticate_smart_http_credentials_file_at(
+        &self,
+        path: &Path,
+        authorization: Option<&str>,
+        now: u64,
+    ) -> Result<LoadedHttpCredentialGrant, NodeSmartHttpRefusal> {
+        self.smart_http_credentials_source(path)
+            .authenticate_file_token_at(authorization, now)
             .map_err(credential_error)
     }
 
@@ -711,8 +759,12 @@ impl OneNode {
             .clone()
             .with_expected_repository_incarnation(self.repository_incarnation_id());
         let identity_nodes = config.identity_authority().map(|identity_cfg| {
+            let mut id_node_cfg = identity_cfg.to_node_config();
+            if let Some(cap_cfg) = config.capacity_quota() {
+                id_node_cfg = id_node_cfg.with_capacity_quota(cap_cfg.clone());
+            }
             Arc::new(NodeLanes::new(
-                identity_cfg.to_node_config(),
+                id_node_cfg,
                 idle_capacity,
                 "Smart HTTP Identity",
             ))
@@ -731,7 +783,7 @@ impl OneNode {
             timeout: self.git_daemon_session_timeout,
             quota: Arc::new(PushQuota::default()),
             outcome_quota: Arc::new(PushQuota::default()),
-            source_quota: Arc::new(PushQuota::default()),
+            source_quota: Arc::new(PushQuota::source_read_default()),
             writers: Arc::new(WriterGate::new(MAX_CONCURRENT_WRITERS)),
         })
     }
@@ -744,498 +796,592 @@ impl OneNode {
         acceptance: lifetime::Acceptance<'_>,
         controllers: Controllers<'_>,
     ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
-        let address = listener
-            .local_addr()
-            .map_err(|source| io_error("inspect HTTP listener", source))?;
-        let trusted_proxy = profiles.first().config.http_trusted_proxy().cloned();
-        if let Some(tp) = &trusted_proxy {
-            tp.check_bound_address(address).map_err(|error| {
-                io_error(
-                    "configure Smart HTTP service",
-                    io::Error::new(io::ErrorKind::InvalidInput, error),
-                )
-            })?;
-            tp.emit_startup_log(address);
-        } else if !address.ip().is_loopback() {
-            return Err(invalid_configuration(
-                "Smart HTTP requires a loopback listener",
-            ));
-        }
-        if let Some(plane_cfg) = self.service_config.plane_channel() {
-            if !address.ip().is_loopback() {
-                return Err(invalid_configuration(
-                    "signed plane channel requires a loopback listener",
-                ));
-            }
-            crate::plane_channel::PlaneKeyRing::load_file(
-                &plane_cfg.keys_file,
-                self.tenant_id,
-                self.repository_id,
+        serve_smart_http_profiles_on_runtime(
+            &self.runtime,
+            Some(self),
+            listener,
+            max_in_flight,
+            profiles,
+            acceptance,
+            controllers,
+        )
+    }
+}
+
+fn serve_smart_http_profiles_on_runtime(
+    runtime: &fgit_runtime::NodeRuntime,
+    anchor: Option<&OneNode>,
+    listener: &TcpListener,
+    max_in_flight: usize,
+    profiles: routing::Profiles,
+    acceptance: lifetime::Acceptance<'_>,
+    controllers: Controllers<'_>,
+) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
+    let address = listener
+        .local_addr()
+        .map_err(|source| io_error("inspect HTTP listener", source))?;
+    let trusted_proxy = profiles.first().config.http_trusted_proxy().cloned();
+    if let Some(tp) = &trusted_proxy {
+        tp.check_bound_address(address).map_err(|error| {
+            io_error(
+                "configure Smart HTTP service",
+                io::Error::new(io::ErrorKind::InvalidInput, error),
             )
-            .map_err(|detail| {
-                io_error(
-                    "configure Smart HTTP plane channel",
-                    io::Error::new(io::ErrorKind::InvalidInput, detail),
-                )
-            })?;
-        }
-        if self.cell_state() != CellState::Serving {
-            return Err(invalid_configuration(
-                "bring the HTTP node into service before listening",
-            ));
-        }
-        if !(1..=MAX_IN_FLIGHT).contains(&max_in_flight) || !acceptance.valid() {
-            return Err(invalid_configuration(
-                "invalid bounded Smart HTTP service limits",
-            ));
-        }
-        let controller_count = controllers
-            .maintenance
-            .as_ref()
-            .map_or(0, |group| group.configs().len());
-        #[cfg(target_os = "linux")]
-        let controller_count = controller_count + usize::from(controllers.workflow.is_some());
-        validate_controller_capacity(
-            self.runtime().identity().blocking_max_threads,
-            controller_count,
-        )?;
-        #[cfg(target_os = "linux")]
-        if controllers.workflow.is_some() && controllers.on_workflow_drained.is_none() {
-            return Err(invalid_configuration(
-                "workflow service requires a terminal observation callback",
-            ));
-        }
-        let mut profiles = Arc::new(profiles);
-        let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
-        profiles.attach_wait_histogram(metrics_registry.writer_wait_histogram());
-        let shared_profiles = Arc::new(RwLock::new(Arc::clone(&profiles)));
-        let shared_roots = Arc::new(RwLock::new(profiles.storage_roots()));
-        let mut retired_profiles: Vec<Arc<routing::Profiles>> = Vec::new();
-        let mut reload_generation: u64 = 0;
-        let metrics_config = profiles.first().config.http_metrics().clone();
-        let mut metrics_listener = if let Some(listen_addr) = metrics_config.listen_address {
-            let started = metrics::MetricsListener::start(
-                listen_addr,
-                Arc::clone(&shared_profiles),
-                Arc::clone(&metrics_registry),
+        })?;
+        tp.emit_startup_log(address);
+    } else if !address.ip().is_loopback() {
+        return Err(invalid_configuration(
+            "Smart HTTP requires a loopback listener",
+        ));
+    }
+    let plane_check = anchor.map_or_else(
+        || {
+            let first_cfg = &profiles.first().config;
+            (
+                first_cfg.plane_channel(),
+                first_cfg.tenant_id,
+                first_cfg.repository_id,
             )
-            .map_err(|source| io_error("bind Smart HTTP metrics listener", source))?;
-            let bound = started.local_addr();
-            if let Some(slot) = &metrics_config.bound_address {
-                *slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound);
-            }
-            eprintln!(
-                "{{\"type\":\"smart_http_metrics_listening\",\"schema_version\":1,\"address\":\"{bound}\",\"url\":\"http://{bound}/metrics\"}}"
-            );
-            Some(started)
-        } else {
-            None
-        };
-        let mut metrics_sampler = metrics::MetricsSampler::start(
+        },
+        |node| {
+            (
+                node.service_config.plane_channel(),
+                node.tenant_id,
+                node.repository_id,
+            )
+        },
+    );
+    if let (Some(plane_cfg), tenant_id, repository_id) = plane_check {
+        if !address.ip().is_loopback() {
+            return Err(invalid_configuration(
+                "signed plane channel requires a loopback listener",
+            ));
+        }
+        crate::plane_channel::PlaneKeyRing::load_file(
+            &plane_cfg.keys_file,
+            tenant_id,
+            repository_id,
+        )
+        .map_err(|detail| {
+            io_error(
+                "configure Smart HTTP plane channel",
+                io::Error::new(io::ErrorKind::InvalidInput, detail),
+            )
+        })?;
+    }
+    if let Some(node) = anchor
+        && node.cell_state() != CellState::Serving
+    {
+        return Err(invalid_configuration(
+            "bring the HTTP node into service before listening",
+        ));
+    }
+    if !(1..=MAX_IN_FLIGHT).contains(&max_in_flight) || !acceptance.valid() {
+        return Err(invalid_configuration(
+            "invalid bounded Smart HTTP service limits",
+        ));
+    }
+    let controller_count = controllers
+        .maintenance
+        .as_ref()
+        .map_or(0, |group| group.configs().len());
+    #[cfg(target_os = "linux")]
+    let controller_count = controller_count + usize::from(controllers.workflow.is_some());
+    if anchor.is_none() && controller_count > 0 {
+        return Err(invalid_configuration(
+            "catalog-only HTTP listener cannot host single-node background controllers",
+        ));
+    }
+    validate_controller_capacity(runtime.identity().blocking_max_threads, controller_count)?;
+    #[cfg(target_os = "linux")]
+    if controllers.workflow.is_some() && controllers.on_workflow_drained.is_none() {
+        return Err(invalid_configuration(
+            "workflow service requires a terminal observation callback",
+        ));
+    }
+    let mut profiles = Arc::new(profiles);
+    let metrics_registry = Arc::new(metrics::MetricsRegistry::new());
+    profiles.attach_wait_histogram(metrics_registry.writer_wait_histogram());
+    let shared_profiles = Arc::new(RwLock::new(Arc::clone(&profiles)));
+    let shared_roots = Arc::new(RwLock::new(profiles.storage_roots()));
+    let mut retired_profiles: Vec<Arc<routing::Profiles>> = Vec::new();
+    let mut reload_generation: u64 = 0;
+    let metrics_config = profiles.first().config.http_metrics().clone();
+    let mut metrics_listener = if let Some(listen_addr) = metrics_config.listen_address {
+        let started = metrics::MetricsListener::start(
+            listen_addr,
+            Arc::clone(&shared_profiles),
             Arc::clone(&metrics_registry),
-            Arc::clone(&shared_roots),
-            metrics_config,
+        )
+        .map_err(|source| io_error("bind Smart HTTP metrics listener", source))?;
+        let bound = started.local_addr();
+        if let Some(slot) = &metrics_config.bound_address {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bound);
+        }
+        eprintln!(
+            "{{\"type\":\"smart_http_metrics_listening\",\"schema_version\":1,\"address\":\"{bound}\",\"url\":\"http://{bound}/metrics\"}}"
         );
-        listener
-            .set_nonblocking(true)
-            .map_err(|source| io_error("configure HTTP listener", source))?;
-        let mut failure = None;
-        let should_stop = match &acceptance {
-            lifetime::Acceptance::UntilStopped(stop) => Some(*stop),
-            lifetime::Acceptance::Bounded { .. } => None,
-        };
-        let (mut maintenance, maintenance_stopped) = match controllers.maintenance {
-            Some(config) => match maintenance::Worker::start(self, config, should_stop) {
-                Ok(worker) => {
-                    let stopped = worker.is_none();
-                    (worker, stopped)
-                }
-                Err(error) => {
-                    failure = Some(error);
-                    (None, false)
-                }
-            },
-            None => (None, false),
-        };
-        #[cfg(target_os = "linux")]
-        let on_workflow_drained = controllers.on_workflow_drained;
-        #[cfg(target_os = "linux")]
-        let (mut workflow, mut startup_stopped) = if failure.is_none() && !maintenance_stopped {
-            match (controllers.workflow, on_workflow_drained) {
-                (Some(config), Some(observe)) => {
-                    match workflow::Worker::start(self, config, observe, should_stop) {
-                        Ok(worker) => {
-                            let stopped = worker.is_none();
-                            (worker, stopped)
-                        }
-                        Err(error) => {
-                            failure = Some(error);
-                            (None, false)
-                        }
+        Some(started)
+    } else {
+        None
+    };
+    let mut metrics_sampler = metrics::MetricsSampler::start(
+        Arc::clone(&metrics_registry),
+        Arc::clone(&shared_roots),
+        metrics_config,
+    );
+    listener
+        .set_nonblocking(true)
+        .map_err(|source| io_error("configure HTTP listener", source))?;
+    let mut failure = None;
+    let should_stop = match &acceptance {
+        lifetime::Acceptance::UntilStopped(stop) => Some(*stop),
+        lifetime::Acceptance::Bounded { .. } => None,
+    };
+    let (mut maintenance, maintenance_stopped) = match (anchor, controllers.maintenance) {
+        (Some(node), Some(config)) => match maintenance::Worker::start(node, config, should_stop) {
+            Ok(worker) => {
+                let stopped = worker.is_none();
+                (worker, stopped)
+            }
+            Err(error) => {
+                failure = Some(error);
+                (None, false)
+            }
+        },
+        _ => (None, false),
+    };
+    #[cfg(target_os = "linux")]
+    let on_workflow_drained = controllers.on_workflow_drained;
+    #[cfg(target_os = "linux")]
+    let (mut workflow, mut startup_stopped) = if failure.is_none() && !maintenance_stopped {
+        match (anchor, controllers.workflow, on_workflow_drained) {
+            (Some(node), Some(config), Some(observe)) => {
+                match workflow::Worker::start(node, config, observe, should_stop) {
+                    Ok(worker) => {
+                        let stopped = worker.is_none();
+                        (worker, stopped)
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        (None, false)
                     }
                 }
-                _ => (None, false),
             }
-        } else {
-            (None, maintenance_stopped)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mut startup_stopped = maintenance_stopped;
-        let completed = Arc::new(AtomicUsize::new(0));
-        let refused = Arc::new(AtomicUsize::new(0));
-        let mut pending: Vec<PendingSession> = Vec::new();
-        let mut accepted = 0;
-        let mut last_activity = Instant::now();
-        if failure.is_none() && !startup_stopped {
-            match maintenance::startup_stop(should_stop) {
-                Ok(stopped) => startup_stopped = stopped,
-                Err(error) => failure = Some(io_error("poll HTTP stop before readiness", error)),
+            _ => (None, false),
+        }
+    } else {
+        (None, maintenance_stopped)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut startup_stopped = maintenance_stopped;
+    let completed = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let mut pending: Vec<PendingSession> = Vec::new();
+    let mut pending_evictions: Vec<PendingSession> = Vec::new();
+    let mut accepted = 0;
+    let mut last_activity = Instant::now();
+    if failure.is_none() && !startup_stopped {
+        match maintenance::startup_stop(should_stop) {
+            Ok(stopped) => startup_stopped = stopped,
+            Err(error) => failure = Some(io_error("poll HTTP stop before readiness", error)),
+        }
+    }
+    if failure.is_none() && !startup_stopped {
+        failure = controllers.on_ready.and_then(|ready| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(ready))
+                .unwrap_or_else(|_| Err(io::Error::other("HTTP readiness callback panicked")))
+                .err()
+                .map(|error| io_error("report Smart HTTP readiness", error))
+        });
+    }
+    if failure.is_none() && !startup_stopped {
+        match maintenance::startup_stop(should_stop) {
+            Ok(stopped) => startup_stopped = stopped,
+            Err(error) => failure = Some(io_error("poll HTTP stop before activation", error)),
+        }
+    }
+    if failure.is_none()
+        && !startup_stopped
+        && let Some(worker) = &mut maintenance
+    {
+        failure = worker.activate().err();
+    }
+    let mut warmup = crate::upload_visibility::warmup::ProjectionWarmupController::new(
+        profiles.warmup_targets(),
+    );
+    #[cfg(target_os = "linux")]
+    if failure.is_none()
+        && !startup_stopped
+        && let Some(worker) = &mut workflow
+    {
+        failure = worker.activate().err();
+    }
+    if failure.is_none() && !startup_stopped {
+        warmup.activate(runtime);
+    }
+    let mut last_eviction_sweep = Instant::now();
+    while failure.is_none() && !startup_stopped {
+        warmup.poll(runtime);
+        let mut ev_idx = 0;
+        while ev_idx < pending_evictions.len() {
+            if pending_evictions[ev_idx].finished.load(Ordering::Acquire) {
+                (pending_evictions.swap_remove(ev_idx).join)();
+            } else {
+                ev_idx += 1;
             }
         }
-        if failure.is_none() && !startup_stopped {
-            failure = controllers.on_ready.and_then(|ready| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(ready))
-                    .unwrap_or_else(|_| Err(io::Error::other("HTTP readiness callback panicked")))
-                    .err()
-                    .map(|error| io_error("report Smart HTTP readiness", error))
-            });
-        }
-        if failure.is_none() && !startup_stopped {
-            match maintenance::startup_stop(should_stop) {
-                Ok(stopped) => startup_stopped = stopped,
-                Err(error) => failure = Some(io_error("poll HTTP stop before activation", error)),
-            }
-        }
-        if failure.is_none()
-            && !startup_stopped
-            && let Some(worker) = &mut maintenance
+        if controllers.residency.is_some()
+            && last_eviction_sweep.elapsed() >= Duration::from_millis(25)
         {
-            failure = worker.activate().err();
-        }
-        let mut warmup = crate::upload_visibility::warmup::ProjectionWarmupController::new(
-            profiles.warmup_targets(),
-        );
-        #[cfg(target_os = "linux")]
-        if failure.is_none()
-            && !startup_stopped
-            && let Some(worker) = &mut workflow
-        {
-            failure = worker.activate().err();
-        }
-        if failure.is_none() && !startup_stopped {
-            warmup.activate(&self.runtime);
-        }
-        while failure.is_none() && !startup_stopped {
-            warmup.poll(&self.runtime);
-            let mut index = 0;
-            while index < pending.len() {
-                if pending[index].finished.load(Ordering::Acquire) {
-                    (pending.swap_remove(index).join)();
-                    last_activity = Instant::now();
-                } else {
-                    index += 1;
+            let batches = profiles.begin_evict_idle_routes();
+            if !batches.is_empty() {
+                let ev_finished = Arc::new(AtomicBool::new(false));
+                let ev_done = Arc::clone(&ev_finished);
+                match runtime.submit_blocking(move || {
+                    for batch in batches {
+                        let _ = batch.finish();
+                    }
+                    ev_done.store(true, Ordering::Release);
+                }) {
+                    Ok(task) => pending_evictions.push(PendingSession {
+                        finished: ev_finished,
+                        join: Box::new(move || {
+                            task.wait();
+                        }),
+                    }),
+                    Err(_) => {
+                        // Runtime blocking queue saturated: the closure owns
+                        // `batches`, whose Drop finishes eviction cleanly.
+                    }
                 }
             }
-            sweep_retired_profiles(&mut retired_profiles);
-            // Check lifetime control even while all connection slots are full.
-            if maintenance
-                .as_ref()
-                .is_some_and(maintenance::Worker::finished)
-            {
-                failure = Some(io_error(
-                    "supervise source index maintenance",
-                    io::Error::other("index maintenance stopped while HTTP acceptance was active"),
-                ));
+            last_eviction_sweep = Instant::now();
+        }
+        let mut index = 0;
+        while index < pending.len() {
+            if pending[index].finished.load(Ordering::Acquire) {
+                (pending.swap_remove(index).join)();
+                last_activity = Instant::now();
+            } else {
+                index += 1;
+            }
+        }
+        sweep_retired_profiles(&mut retired_profiles);
+        // Check lifetime control even while all connection slots are full.
+        if maintenance
+            .as_ref()
+            .is_some_and(maintenance::Worker::finished)
+        {
+            failure = Some(io_error(
+                "supervise source index maintenance",
+                io::Error::other("index maintenance stopped while HTTP acceptance was active"),
+            ));
+            break;
+        }
+        #[cfg(target_os = "linux")]
+        if workflow.as_ref().is_some_and(workflow::Worker::finished) {
+            failure = Some(io_error(
+                "supervise workflow service",
+                io::Error::other("workflow service stopped while HTTP acceptance was active"),
+            ));
+            break;
+        }
+        // A stop retires acceptance without abandoning any accepted child.
+        // Stop/error retires acceptance, not the responsibility for any
+        // accepted request. The common epilogue joins every child.
+        match acceptance.keep_accepting(accepted, pending.len(), last_activity.elapsed()) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(poll_reload) = controllers.reload {
+                    let started = Instant::now();
+                    if !matches!(poll_reload(), routing::CatalogReloadRequest::None) {
+                        emit_catalog_reload_refused(
+                            reload_generation,
+                            profiles.route_count(),
+                            pending.len(),
+                            routing::CatalogReloadFailure::ShuttingDown,
+                            started.elapsed(),
+                        );
+                    }
+                }
                 break;
             }
-            #[cfg(target_os = "linux")]
-            if workflow.as_ref().is_some_and(workflow::Worker::finished) {
-                failure = Some(io_error(
-                    "supervise workflow service",
-                    io::Error::other("workflow service stopped while HTTP acceptance was active"),
-                ));
+            Err(error) => {
+                failure = Some(io_error("poll HTTP service stop", error));
                 break;
             }
-            // A stop retires acceptance without abandoning any accepted child.
-            // Stop/error retires acceptance, not the responsibility for any
-            // accepted request. The common epilogue joins every child.
-            match acceptance.keep_accepting(accepted, pending.len(), last_activity.elapsed()) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if let Some(poll_reload) = controllers.reload {
-                        let started = Instant::now();
-                        if !matches!(poll_reload(), routing::CatalogReloadRequest::None) {
+        }
+        // Reloads run strictly serialized on the single accept-loop thread.
+        if let Some(poll_reload) = controllers.reload {
+            let reload_started = Instant::now();
+            match poll_reload() {
+                routing::CatalogReloadRequest::None => {}
+                routing::CatalogReloadRequest::Requested(Ok(new_routes)) => {
+                    match acceptance.keep_accepting(
+                        accepted,
+                        pending.len(),
+                        last_activity.elapsed(),
+                    ) {
+                        Ok(false) => {
                             emit_catalog_reload_refused(
                                 reload_generation,
                                 profiles.route_count(),
                                 pending.len(),
                                 routing::CatalogReloadFailure::ShuttingDown,
-                                started.elapsed(),
+                                reload_started.elapsed(),
+                            );
+                            break;
+                        }
+                        Err(error) => {
+                            emit_catalog_reload_refused(
+                                reload_generation,
+                                profiles.route_count(),
+                                pending.len(),
+                                routing::CatalogReloadFailure::ShuttingDown,
+                                reload_started.elapsed(),
+                            );
+                            failure = Some(io_error("poll HTTP service stop", error));
+                            break;
+                        }
+                        Ok(true) => {}
+                    }
+                    let carried_watermarks = profiles.extract_watermarks();
+                    match routing::Profiles::routed_with_residency_and_watermarks(
+                        new_routes,
+                        max_in_flight,
+                        controllers.residency,
+                        &carried_watermarks,
+                    ) {
+                        Ok(new_profiles_val) => {
+                            new_profiles_val
+                                .attach_wait_histogram(metrics_registry.writer_wait_histogram());
+                            let new_roots = new_profiles_val.storage_roots();
+                            let diff = profiles.diff_against(&new_profiles_val);
+                            let new_arc = Arc::new(new_profiles_val);
+                            let old_arc = std::mem::replace(&mut profiles, Arc::clone(&new_arc));
+                            *shared_profiles
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_arc;
+                            *shared_roots
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_roots;
+                            retired_profiles.push(old_arc);
+                            sweep_retired_profiles(&mut retired_profiles);
+                            reload_generation = reload_generation.saturating_add(1);
+                            warmup.update_targets(profiles.warmup_targets(), runtime);
+                            emit_catalog_reloaded(
+                                reload_generation,
+                                diff,
+                                pending.len(),
+                                reload_started.elapsed(),
+                            );
+                        }
+                        Err(_) => {
+                            emit_catalog_reload_refused(
+                                reload_generation,
+                                profiles.route_count(),
+                                pending.len(),
+                                routing::CatalogReloadFailure::CatalogValidationFailed,
+                                reload_started.elapsed(),
                             );
                         }
                     }
-                    break;
                 }
-                Err(error) => {
-                    failure = Some(io_error("poll HTTP service stop", error));
-                    break;
-                }
-            }
-            // Reloads run strictly serialized on the single accept-loop thread.
-            if let Some(poll_reload) = controllers.reload {
-                let reload_started = Instant::now();
-                match poll_reload() {
-                    routing::CatalogReloadRequest::None => {}
-                    routing::CatalogReloadRequest::Requested(Ok(new_routes)) => {
-                        match acceptance.keep_accepting(
-                            accepted,
-                            pending.len(),
-                            last_activity.elapsed(),
-                        ) {
-                            Ok(false) => {
-                                emit_catalog_reload_refused(
-                                    reload_generation,
-                                    profiles.route_count(),
-                                    pending.len(),
-                                    routing::CatalogReloadFailure::ShuttingDown,
-                                    reload_started.elapsed(),
-                                );
-                                break;
-                            }
-                            Err(error) => {
-                                emit_catalog_reload_refused(
-                                    reload_generation,
-                                    profiles.route_count(),
-                                    pending.len(),
-                                    routing::CatalogReloadFailure::ShuttingDown,
-                                    reload_started.elapsed(),
-                                );
-                                failure = Some(io_error("poll HTTP service stop", error));
-                                break;
-                            }
-                            Ok(true) => {}
-                        }
-                        match routing::Profiles::routed(new_routes, max_in_flight) {
-                            Ok(new_profiles_val) => {
-                                new_profiles_val.attach_wait_histogram(
-                                    metrics_registry.writer_wait_histogram(),
-                                );
-                                let new_roots = new_profiles_val.storage_roots();
-                                let diff = profiles.diff_against(&new_profiles_val);
-                                let new_arc = Arc::new(new_profiles_val);
-                                let old_arc =
-                                    std::mem::replace(&mut profiles, Arc::clone(&new_arc));
-                                *shared_profiles
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = new_arc;
-                                *shared_roots
-                                    .write()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = new_roots;
-                                retired_profiles.push(old_arc);
-                                sweep_retired_profiles(&mut retired_profiles);
-                                reload_generation = reload_generation.saturating_add(1);
-                                warmup.update_targets(profiles.warmup_targets(), &self.runtime);
-                                emit_catalog_reloaded(
-                                    reload_generation,
-                                    diff,
-                                    pending.len(),
-                                    reload_started.elapsed(),
-                                );
-                            }
-                            Err(_) => {
-                                emit_catalog_reload_refused(
-                                    reload_generation,
-                                    profiles.route_count(),
-                                    pending.len(),
-                                    routing::CatalogReloadFailure::CatalogValidationFailed,
-                                    reload_started.elapsed(),
-                                );
-                            }
-                        }
-                    }
-                    routing::CatalogReloadRequest::Requested(Err(cause)) => {
-                        emit_catalog_reload_refused(
-                            reload_generation,
-                            profiles.route_count(),
-                            pending.len(),
-                            cause,
-                            reload_started.elapsed(),
-                        );
-                    }
+                routing::CatalogReloadRequest::Requested(Err(cause)) => {
+                    emit_catalog_reload_refused(
+                        reload_generation,
+                        profiles.route_count(),
+                        pending.len(),
+                        cause,
+                        reload_started.elapsed(),
+                    );
                 }
             }
-            if pending.len() >= max_in_flight {
-                self.runtime.wait_for(Duration::from_millis(1));
+        }
+        if pending.len() >= max_in_flight {
+            runtime.wait_for(Duration::from_millis(1));
+            continue;
+        }
+        let (stream, peer) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                runtime.wait_for(Duration::from_millis(1));
                 continue;
             }
-            let (stream, peer) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.runtime.wait_for(Duration::from_millis(1));
-                    continue;
-                }
-                Err(source) => {
-                    failure = Some(io_error("accept Smart HTTP connection", source));
-                    break;
-                }
-            };
-            accepted += 1;
-            last_activity = Instant::now();
-            // Stage 1 (accept): check trusted-proxy source CIDR before reading
-            // a single request byte or scheduling a request worker.
-            if let Some(tp) = &trusted_proxy
-                && !tp.allows_peer(peer.ip())
-            {
-                let _ = stream.shutdown(Shutdown::Both);
-                drop(stream);
-                refused.fetch_add(1, Ordering::Relaxed);
-                metrics_registry.record_request(
-                    metrics::ServiceClass::Unknown,
-                    metrics::RequestOutcome::Refused,
-                );
-                metrics_registry.record_refusal_cause(metrics::RefusalCause::ProxyRefused);
-                trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
-                    listener: Some(address),
-                    peer_class: "out_of_range",
-                    stage: "accept",
-                    credential_check: "skipped",
-                    outcome: "refused",
-                    refusal_cause: Some("peer_not_in_allowed_cidr"),
-                    forwarded: None,
-                    elapsed_ms: 0,
-                });
-                continue;
+            Err(source) => {
+                failure = Some(io_error("accept Smart HTTP connection", source));
+                break;
             }
-            // Queue time counts against ingress: a queued peer does not acquire
-            // a new wall-clock allowance when a blocking worker becomes free.
-            let deadline = GitDaemonSessionDeadline::new(
-                profiles.first().timeout,
-                GitDaemonSessionWorkScaling::FLAT,
+        };
+        accepted += 1;
+        last_activity = Instant::now();
+        // Stage 1 (accept): check trusted-proxy source CIDR before reading
+        // a single request byte or scheduling a request worker.
+        if let Some(tp) = &trusted_proxy
+            && !tp.allows_peer(peer.ip())
+        {
+            let _ = stream.shutdown(Shutdown::Both);
+            drop(stream);
+            refused.fetch_add(1, Ordering::Relaxed);
+            metrics_registry.record_request(
+                metrics::ServiceClass::Unknown,
+                metrics::RequestOutcome::Refused,
             );
-            let finished = Arc::new(AtomicBool::new(false));
-            let completion = Completion {
-                finished: Arc::clone(&finished),
-                completed: Arc::clone(&completed),
-                refused: Arc::clone(&refused),
-                success: false,
-            };
-            let child_profiles = Arc::clone(&profiles);
-            let child_metrics = Arc::clone(&metrics_registry);
-            match self.runtime.submit_blocking(move || {
-                let mut completion = completion;
-                completion.success = serve_connection_with_routes_and_metrics(
-                    stream,
-                    deadline,
-                    child_profiles.first(),
-                    Some(&child_profiles),
-                    Some(&child_metrics),
-                );
-            }) {
-                Ok(task) => pending.push(PendingSession {
-                    finished,
-                    join: Box::new(move || {
-                        task.wait();
-                    }),
+            metrics_registry.record_refusal_cause(metrics::RefusalCause::ProxyRefused);
+            trusted_proxy::emit_decision_log(&trusted_proxy::DecisionLog {
+                listener: Some(address),
+                peer_class: "out_of_range",
+                stage: "accept",
+                credential_check: "skipped",
+                outcome: "refused",
+                refusal_cause: Some("peer_not_in_allowed_cidr"),
+                forwarded: None,
+                elapsed_ms: 0,
+            });
+            continue;
+        }
+        // Queue time counts against ingress: a queued peer does not acquire
+        // a new wall-clock allowance when a blocking worker becomes free.
+        let deadline = GitDaemonSessionDeadline::new(
+            profiles.first().timeout,
+            GitDaemonSessionWorkScaling::FLAT,
+        );
+        let finished = Arc::new(AtomicBool::new(false));
+        let completion = Completion {
+            finished: Arc::clone(&finished),
+            completed: Arc::clone(&completed),
+            refused: Arc::clone(&refused),
+            success: false,
+        };
+        let child_profiles = Arc::clone(&profiles);
+        let child_metrics = Arc::clone(&metrics_registry);
+        match runtime.submit_blocking(move || {
+            let mut completion = completion;
+            completion.success = serve_connection_with_routes_and_metrics(
+                stream,
+                deadline,
+                child_profiles.first(),
+                Some(&child_profiles),
+                Some(&child_metrics),
+            );
+        }) {
+            Ok(task) => pending.push(PendingSession {
+                finished,
+                join: Box::new(move || {
+                    task.wait();
                 }),
-                Err(error) => {
-                    failure = Some(io_error(
-                        "schedule Smart HTTP connection",
-                        io::Error::other(error.to_string()),
-                    ));
-                    break;
-                }
+            }),
+            Err(error) => {
+                failure = Some(io_error(
+                    "schedule Smart HTTP connection",
+                    io::Error::other(error.to_string()),
+                ));
+                break;
             }
         }
-        warmup.request_stop();
-        if let Some(worker) = &mut maintenance {
-            worker.request_stop();
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(worker) = &mut workflow {
-            worker.request_stop();
-        }
-        for child in pending {
-            (child.join)();
-        }
-        warmup.finish();
-        if let Some(listener) = &mut metrics_listener {
-            listener.stop_and_join();
-        }
-        metrics_sampler.stop_and_join();
-        drop(shared_profiles);
-        drop(shared_roots);
-        #[cfg(target_os = "linux")]
-        if let (Some(worker), Some(observe)) = (workflow, on_workflow_drained)
-            && let Err(error) = worker.finish(observe)
-        {
-            failure = Some(match failure {
-                Some(service) => io_error(
-                    "drain workflow service after HTTP service failure",
-                    io::Error::other(format!("{service}; {error}")),
-                ),
-                None => error,
-            });
-        }
-        if let Some(worker) = maintenance
-            && let Err(error) = worker.finish()
-        {
-            failure = Some(match failure {
-                Some(service) => io_error(
-                    "drain source index maintenance after HTTP service failure",
-                    io::Error::other(format!("{service}; {error}")),
-                ),
-                None => error,
-            });
-        }
-        for retired in retired_profiles.drain(..) {
-            if let Err(error) = retired.close() {
-                log_cleanup(&error);
-                failure.get_or_insert_with(|| {
-                    io_error(
-                        "close retired Smart HTTP repository nodes",
-                        io::Error::other(error.to_string()),
-                    )
-                });
-            }
-        }
-        if let Err(error) = profiles.close() {
+    }
+    warmup.request_stop();
+    if let Some(worker) = &mut maintenance {
+        worker.request_stop();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(worker) = &mut workflow {
+        worker.request_stop();
+    }
+    for child in pending {
+        (child.join)();
+    }
+    for eviction in pending_evictions {
+        (eviction.join)();
+    }
+    warmup.finish();
+    if let Some(listener) = &mut metrics_listener {
+        listener.stop_and_join();
+    }
+    metrics_sampler.stop_and_join();
+    drop(shared_profiles);
+    drop(shared_roots);
+    #[cfg(target_os = "linux")]
+    if let (Some(worker), Some(observe)) = (workflow, on_workflow_drained)
+        && let Err(error) = worker.finish(observe)
+    {
+        failure = Some(match failure {
+            Some(service) => io_error(
+                "drain workflow service after HTTP service failure",
+                io::Error::other(format!("{service}; {error}")),
+            ),
+            None => error,
+        });
+    }
+    if let Some(worker) = maintenance
+        && let Err(error) = worker.finish()
+    {
+        failure = Some(match failure {
+            Some(service) => io_error(
+                "drain source index maintenance after HTTP service failure",
+                io::Error::other(format!("{service}; {error}")),
+            ),
+            None => error,
+        });
+    }
+    for retired in retired_profiles.drain(..) {
+        if let Err(error) = retired.close() {
             log_cleanup(&error);
             failure.get_or_insert_with(|| {
                 io_error(
-                    "close pooled Smart HTTP repository nodes",
+                    "close retired Smart HTTP repository nodes",
                     io::Error::other(error.to_string()),
                 )
             });
         }
-        let restored = listener
-            .set_nonblocking(false)
-            .map_err(|source| io_error("restore HTTP listener", source));
-        if let Some(error) = failure {
-            if let Err(cleanup) = restored {
-                return Err(io_error(
-                    "HTTP listener cleanup after service failure",
-                    io::Error::other(format!("{error}; {cleanup}")),
-                ));
-            }
-            return Err(error);
+    }
+    if controllers.residency.is_some() || controllers.on_residency_drained.is_some() {
+        let residency_snapshot = profiles.residency_snapshot();
+        if let Some(observer) = controllers.on_residency_drained {
+            observer(&residency_snapshot);
         }
-        restored?;
-        let completed_sessions = completed.load(Ordering::Acquire);
-        let refused_sessions = refused.load(Ordering::Acquire);
-        if completed_sessions.checked_add(refused_sessions) != Some(accepted) {
-            return Err(invalid_configuration(
-                "HTTP service did not settle every accepted child",
+        if controllers.residency.is_some() {
+            emit_smart_http_residency(&residency_snapshot);
+        }
+    }
+    if let Err(error) = profiles.close() {
+        log_cleanup(&error);
+        failure.get_or_insert_with(|| {
+            io_error(
+                "close pooled Smart HTTP repository nodes",
+                io::Error::other(error.to_string()),
+            )
+        });
+    }
+    let restored = listener
+        .set_nonblocking(false)
+        .map_err(|source| io_error("restore HTTP listener", source));
+    if let Some(error) = failure {
+        if let Err(cleanup) = restored {
+            return Err(io_error(
+                "HTTP listener cleanup after service failure",
+                io::Error::other(format!("{error}; {cleanup}")),
             ));
         }
-        Ok(GitDaemonServerReceipt {
-            accepted_sessions: accepted,
-            completed_sessions,
-            refused_sessions,
-        })
+        return Err(error);
     }
+    restored?;
+    let completed_sessions = completed.load(Ordering::Acquire);
+    let refused_sessions = refused.load(Ordering::Acquire);
+    if completed_sessions.checked_add(refused_sessions) != Some(accepted) {
+        return Err(invalid_configuration(
+            "HTTP service did not settle every accepted child",
+        ));
+    }
+    Ok(GitDaemonServerReceipt {
+        accepted_sessions: accepted,
+        completed_sessions,
+        refused_sessions,
+    })
 }
 
 fn sweep_retired_profiles(retired: &mut Vec<Arc<routing::Profiles>>) {
@@ -1262,6 +1408,27 @@ fn emit_catalog_reloaded(
     eprintln!(
         "{{\"type\":\"catalog_reloaded\",\"schema_version\":1,\"reload_generation\":{reload_generation},\"routes_before\":{},\"routes_after\":{},\"routes\":{},\"added\":{},\"removed\":{},\"in_flight\":{in_flight},\"elapsed_ms\":{elapsed_ms}}}",
         diff.routes_before, diff.routes_after, diff.routes_after, diff.added, diff.removed,
+    );
+}
+
+fn emit_smart_http_residency(snap: &routing::CatalogResidencySnapshot) {
+    eprintln!(
+        "{{\"type\":\"smart_http_residency\",\"schema_version\":1,\"routes\":{},\"resident_routes\":{},\"dormant_routes\":{},\"peak_in_flight_opens\":{},\"cold_wakes\":{},\"warm_reuses\":{},\"coalesced_waiters\":{},\"total_opens\":{},\"evictions\":{},\"evicted_routes\":{},\"disposable_cache_resets\":{},\"cancelled_opens\":{},\"stale_routing_refusals\":{},\"unavailable_root_refusals\":{},\"racing_close_reclaims\":{}}}",
+        snap.route_count,
+        snap.resident_routes,
+        snap.dormant_routes,
+        snap.peak_in_flight_opens,
+        snap.total_cold_wakes,
+        snap.total_warm_reuses,
+        snap.total_coalesced_waiters,
+        snap.total_opens,
+        snap.total_evictions,
+        snap.evicted_routes,
+        snap.total_disposable_cache_resets,
+        snap.total_cancelled_opens,
+        snap.total_stale_routing_refusals,
+        snap.total_unavailable_root_refusals,
+        snap.total_racing_close_reclaims,
     );
 }
 
@@ -1394,6 +1561,27 @@ impl From<NodeSmartHttpRefusal> for Status {
                 if matches!(*error, NodeReceiveTransportRefusal::QuotaContained { .. }) =>
             {
                 Self::RateLimited
+            }
+            NodeSmartHttpRefusal::ReceiveTransport(error)
+                if matches!(*error, NodeReceiveTransportRefusal::CapacityCapExceeded(_)) =>
+            {
+                match *error {
+                    NodeReceiveTransportRefusal::CapacityCapExceeded(refusal) => {
+                        match refusal.cap_kind {
+                            crate::capacity_quota::CapacityCapKind::WriteCeiling => {
+                                Self::RateLimited
+                            }
+                            crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+                            | crate::capacity_quota::CapacityCapKind::RepositorySize => {
+                                Self::TooLarge
+                            }
+                            crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => {
+                                Self::Forbidden
+                            }
+                        }
+                    }
+                    _ => Self::Unavailable,
+                }
             }
             NodeSmartHttpRefusal::Rpc(error) => match *error {
                 RpcError::Http(error) => Self::from(error),
@@ -2066,6 +2254,8 @@ fn serve_connection_with_routes_and_metrics(
             } else if path.contains("/api/v1/releases")
                 || path.contains("/api/v1/attachments")
                 || path.contains("/api/v1/account")
+                || path.contains("/api/v1/visibility")
+                || path.contains("/api/v1/collaborators")
             {
                 service_class = metrics::ServiceClass::NativeApi;
             } else if path.ends_with("/ui") || path.contains("/ui/") {
@@ -2094,18 +2284,56 @@ fn serve_connection_with_routes_and_metrics(
         // (and revoked/malformed `fg_pat_` tokens refuse immediately with 401
         // before minting any receive nonce).
         let is_account_route = accounts::is_route(pre_envelope.target, &profile.route);
-        let canonical_profile =
-            if !plane_channel::is_route(pre_envelope.target, &profile.route) && !is_account_route {
-                canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
-            } else {
-                None
-            };
+        let is_plane_route = plane_channel::is_route(pre_envelope.target, &profile.route);
+        let canonical_profile = if !is_plane_route && !is_account_route {
+            canonical_tokens::authenticate(profile, &pre_envelope, &admission_deadline)?
+        } else {
+            None
+        };
         let profile = canonical_profile.as_ref().unwrap_or(profile);
+        // Unified canonical repository visibility & collaborator chokepoint
+        // (`frankengit-epic-zy8q.28`). Runs BEFORE `stock_receive::adapt`,
+        // `browser`, `events`, `outcomes`, `releases_attachments`, `artifacts`,
+        // `lfs`, `agent`, and all native/Git handlers so unauthorized requests
+        // to a private repository return `Err(Status::Unauthorized)` at the
+        // exact same point as an absent repository route.
+        let access_profile = if !is_plane_route && !is_account_route {
+            access::enforce_route_access(
+                profile,
+                canonical_profile.is_some(),
+                &pre_envelope,
+                &bytes[..pre_envelope.consumed],
+                &admission_deadline,
+            )?
+        } else {
+            None
+        };
+        let profile = access_profile.as_ref().unwrap_or(profile);
         let Some(bytes) = stock_receive::adapt(bytes, profile, &mut version, &mut writer)? else {
             return Ok(());
         };
         let envelope = head::parse(&bytes, profile.http)?.ok_or(Status::BadRequest)?;
         version = envelope.version;
+        if access::is_route(envelope.target, &profile.route) {
+            return access::serve(
+                profile,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &bytes[envelope.consumed..],
+                &mut reader,
+                &mut writer,
+                &admission_deadline,
+            );
+        }
+        if usage::is_route(envelope.target, &profile.route) {
+            return usage::serve(
+                profile,
+                &envelope,
+                &bytes[..envelope.consumed],
+                &mut writer,
+                &admission_deadline,
+            );
+        }
         if accounts::is_route(envelope.target, &profile.route) {
             return accounts::serve(
                 profile,
@@ -2126,6 +2354,7 @@ fn serve_connection_with_routes_and_metrics(
                 local,
             );
         }
+        let prior_capacity_owner = profile.credentials.capacity_storage_account();
         let agent_profile = if canonical_profile.is_none() {
             agent::authenticate(
                 profile,
@@ -2133,7 +2362,10 @@ fn serve_connection_with_routes_and_metrics(
                 &bytes[..envelope.consumed],
                 &admission_deadline,
             )?
-            .map(|(profile, request)| {
+            .map(|(mut profile, request)| {
+                if let Some(owner) = prior_capacity_owner {
+                    profile.credentials = profile.credentials.with_capacity_storage_account(owner);
+                }
                 reader.cap_deadline(request.deadline());
                 writer.inner.cap_deadline(request.deadline());
                 writer.agent = Some(request);
@@ -2398,10 +2630,16 @@ fn serve_connection_with_routes_and_metrics(
                 profile,
             )?
         };
-        let mutation = native_mutation
-            || git_request
-                .as_ref()
-                .is_some_and(|request| request.operation == Operation::Rpc(Service::ReceivePack));
+        let receive = git_request
+            .as_ref()
+            .filter(|request| request.operation == Operation::Rpc(Service::ReceivePack));
+        let mutation = native_mutation || receive.is_some();
+        // Stock Git sends a separate flush-only RPC before a large push.
+        // Retain all authentication, framing and deadline checks for that
+        // request, but spend a mutation slot only on a non-probe payload.
+        let deferred_quota = receive
+            .filter(|request| super::may_be_receive_probe(request.body))
+            .map(|_| profile.quota.as_ref());
         if (default_branch_request.is_some()
             || protection_request.is_some()
             || queue_request.is_some()
@@ -2423,7 +2661,7 @@ fn serve_connection_with_routes_and_metrics(
                 .source_quota
                 .evaluate(&principal)
                 .map_err(|_| Status::RateLimited)?;
-        } else if mutation
+        } else if (mutation && deferred_quota.is_none())
             || pull_request
                 .as_ref()
                 .is_some_and(|request| request.accepts_body())
@@ -2488,7 +2726,16 @@ fn serve_connection_with_routes_and_metrics(
         if body_not_allowed && !initial.is_empty() {
             return Err(Status::BadRequest);
         }
-        let node = profile.nodes.lease().ok_or(Status::Unavailable)?;
+        let node = profile
+            .nodes
+            .lease_with_cancel(&|| !admission_deadline.expired())
+            .map_err(|error| match error {
+                crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+                other => {
+                    eprintln!("Smart HTTP refused repository lease: {other}");
+                    Status::Unavailable
+                }
+            })?;
         let result = (|| -> Result<(), Status> {
             if envelope.expect_continue {
                 // No interim success before credentials, scopes, incarnation,
@@ -2686,17 +2933,22 @@ fn serve_connection_with_routes_and_metrics(
                         }
                         Operation::Rpc(Service::ReceivePack) => {
                             let mut live = || true;
-                            let _outcome = node.smart_http_receive_stream_gated_in(
+                            let outcome = node.smart_http_receive_body_in(
                                 request,
                                 &session,
-                                &mut body,
+                                super::ingress::BodyInput::Reader(&mut body),
                                 profile.http,
                                 fgit_admission::AdmissionLimits::default(),
-                                Some(&profile.writers),
+                                super::ReceiveIntake {
+                                    writers: Some(&profile.writers),
+                                    deferred_quota,
+                                },
                                 &mut live,
                                 &mut writer,
                             )?;
-                            if let Some(active_metrics) = metrics_ref {
+                            if !outcome.commands.is_empty()
+                                && let Some(active_metrics) = metrics_ref
+                            {
                                 active_metrics.record_push_accepted();
                             }
                         }
@@ -2951,7 +3203,7 @@ mod tests {
             timeout: GitDaemonSessionTimeout::DEFAULT,
             quota: Arc::new(PushQuota::default()),
             outcome_quota: Arc::new(PushQuota::default()),
-            source_quota: Arc::new(PushQuota::default()),
+            source_quota: Arc::new(PushQuota::source_read_default()),
             writers: Arc::new(WriterGate::new(MAX_CONCURRENT_WRITERS)),
             nodes: Arc::new(NodeLanes::new(
                 NodeConfig::new(

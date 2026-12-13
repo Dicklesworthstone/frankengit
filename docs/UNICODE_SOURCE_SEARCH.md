@@ -9,8 +9,15 @@ when the query text itself happens to be ASCII.
 This profile is available to native whole-repository and scoped builders,
 incremental refresh, exact and current-source reads, ranked queries, Initial
 retrieval, excerpt hydration, and authenticated Agent Protocol context packets.
-CLI, HTTP and MCP selectors are described below. The existing browser and
-JavaScript operator index clients still support the ASCII schemas only.
+CLI, HTTP and MCP selectors are described below. The JavaScript
+[source package](SELECTED_SOURCE_PACKAGE_OPERATOR.md) and
+[byte proof](SPARSE_SOURCE_PROOFS.md) commands can consume a saved native
+Unicode context, including one with file omissions. Their verification
+covers selected source bytes. The [remote source context operator](REMOTE_SOURCE_CONTEXT.md#query-and-source-constraints)
+can also query these indexes directly, inspect captures offline and continue
+from the pinned profile in a session. In the [code browser](BROWSER_INDEXED_SEARCH.md),
+select **Unicode 17** under **Indexed words** for content, paths or combined
+search. The browser checks its local tokenizer tables before sending the query.
 
 ## Word semantics and byte spans
 
@@ -66,6 +73,18 @@ create a Git commit or advance a repository reference.
 Incremental `refresh` inherits its predecessor's token profile. It does not
 silently switch an ASCII generation to Unicode or rewrite the original source
 provenance. An explicit rebuild performs a profile migration.
+
+To create Unicode indexes automatically, use
+`fg index maintain --token-profile unicode-word-postings-v1` or add
+`--index-token-profile unicode-word-postings-v1` to HTTP or MCP lexical
+maintenance. Repeat the selector on resume. An unpinned worker inherits an
+existing Unicode generation. See [worker setup and migration](SOURCE_INDEX_WORKER.md#maintain-a-unicode-index).
+
+For [explicit path unions](SCOPED_INDEX_COMMAND.md#search-unicode-words-in-a-large-repository),
+`fg index scope build` and `fg index scope search` take the same selector.
+Scoped refresh reports the profile of the activated generation, including
+when oversized files have been omitted. Scope tokens and candidate records
+belong to that path union alone.
 
 ## Query from the CLI
 

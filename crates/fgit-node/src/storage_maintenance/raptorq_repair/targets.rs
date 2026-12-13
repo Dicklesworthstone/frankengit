@@ -1,9 +1,11 @@
 //! Complete preflight with compact custody witnesses, followed by bounded reloads.
 
 use std::mem::size_of;
+use std::path::Path;
 
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 use fgit_object_fabric::fabric::ManifestEntry;
+use fgit_raptorq::ProtectedKeyMetadata;
 
 use super::custody::BundleStamp;
 use super::*;
@@ -11,7 +13,7 @@ use super::*;
 pub(super) const MAX_PAGE_TARGETS: usize = 512;
 pub(super) const MAX_PAGE_TARGET_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SELECTION_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
 /// No manifest, symbol, or source body survives preflight in this descriptor.
 #[derive(Debug)]
@@ -21,6 +23,17 @@ pub(super) struct SelectedTarget {
     bundle_digest: [u8; 32],
     bundle_bytes: usize,
     target_bytes: usize,
+    key_metadata: Option<ProtectedKeyMetadata>,
+}
+
+impl SelectedTarget {
+    pub(super) const fn inventory_index(&self) -> usize {
+        self.inventory_index
+    }
+
+    pub(super) const fn key_metadata(&self) -> Option<ProtectedKeyMetadata> {
+        self.key_metadata
+    }
 }
 
 pub(super) fn selection_bytes(targets: &Vec<SelectedTarget>) -> usize {
@@ -92,22 +105,121 @@ pub(super) fn read_manifest(
     node: &OneNode,
     identity: SegmentManifestId,
 ) -> Result<SegmentManifest, StorageMaintenanceRefusal> {
-    // Even a malicious manifest cannot allocate according to the node's much
-    // larger general object limit. Every real microsegment has fewer records
-    // than source bytes, and its protection writer admits at most 256 placements.
+    read_manifest_with_mirror(node, identity, None)
+}
+
+pub(super) fn read_manifest_with_mirror(
+    node: &OneNode,
+    identity: SegmentManifestId,
+    mirror_root: Option<&Path>,
+) -> Result<SegmentManifest, StorageMaintenanceRefusal> {
     let limits = ManifestLimits {
         max_namespace_bytes: 256,
-        max_entries: MicrosegmentRaptorProfile::MAX_SOURCE_BYTES as u32,
+        max_entries: 65_536,
         max_placements: 256,
     };
-    Ok(node
+    match node
         .fabric
-        .read_manifest_bounded(identity, MAX_MANIFEST_BYTES, &limits)?)
+        .read_manifest_bounded(identity, MAX_MANIFEST_BYTES, &limits)
+    {
+        Ok(manifest) => Ok(manifest),
+        Err(StoreRefusal::ObjectAbsent) if mirror_root.is_some() => {
+            let root = mirror_root.expect("checked is_some");
+            read_mirrored_manifest(root, identity, &limits)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(unix)]
+fn read_mirrored_manifest(
+    mirror_root: &Path,
+    identity: SegmentManifestId,
+    limits: &ManifestLimits,
+) -> Result<SegmentManifest, StorageMaintenanceRefusal> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let manifests_dir = mirror_root.join("manifests");
+    let Some(dir) =
+        super::super::local_io::open_directory(mirror_root, &manifests_dir, false, &mut || true)
+            .map_err(|error| StorageMaintenanceRefusal::Io {
+                operation: "open_raptorq_manifest_mirror",
+                detail: error.to_string(),
+            })?
+    else {
+        return Err(StoreRefusal::ObjectAbsent.into());
+    };
+    let name = format!(
+        "{}.manifest",
+        hex_encode(identity.as_internal_object_id().digest().as_bytes())
+    );
+    let mut file = std::fs::File::from(
+        rustix::fs::openat(
+            &dir,
+            &name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|error| {
+            if error == rustix::io::Errno::NOENT {
+                StorageMaintenanceRefusal::from(StoreRefusal::ObjectAbsent)
+            } else {
+                StorageMaintenanceRefusal::Io {
+                    operation: "read_raptorq_manifest_mirror",
+                    detail: std::io::Error::from(error).to_string(),
+                }
+            }
+        })?,
+    );
+    let meta = file
+        .metadata()
+        .map_err(|error| StorageMaintenanceRefusal::Io {
+            operation: "inspect_raptorq_manifest_mirror",
+            detail: error.to_string(),
+        })?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_MANIFEST_BYTES {
+        return Err(StorageMaintenanceRefusal::Io {
+            operation: "inspect_raptorq_manifest_mirror",
+            detail: "mirrored manifest must be a bounded regular file".to_owned(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    (&mut file)
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| StorageMaintenanceRefusal::Io {
+            operation: "read_raptorq_manifest_mirror",
+            detail: error.to_string(),
+        })?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(StoreRefusal::StoredObjectTooLarge {
+            offered: bytes.len() as u64,
+            maximum: MAX_MANIFEST_BYTES,
+        }
+        .into());
+    }
+    let manifest = SegmentManifest::decode(&bytes, limits)?;
+    if manifest.identity()? != identity {
+        return Err(RaptorRefusal::ManifestScopeMismatch.into());
+    }
+    Ok(manifest)
+}
+
+#[cfg(not(unix))]
+fn read_mirrored_manifest(
+    _mirror_root: &Path,
+    _identity: SegmentManifestId,
+    _limits: &ManifestLimits,
+) -> Result<SegmentManifest, StorageMaintenanceRefusal> {
+    Err(StoreRefusal::ObjectAbsent.into())
 }
 
 pub(super) fn preflight(
     node: &OneNode,
     inventory: &ProtectedInventory,
+    mirror_root: Option<&Path>,
     retained: &BTreeSet<GitOid>,
     basis: RepositoryAuthorityHeadId,
     drop_source_symbols: usize,
@@ -132,7 +244,7 @@ pub(super) fn preflight(
         check_live(live)?;
         // A missing or malformed later manifest must fail before any earlier
         // target is repaired. An authenticated unretained manifest is excluded.
-        let manifest = read_manifest(node, *identity)?;
+        let manifest = read_manifest_with_mirror(node, *identity, mirror_root)?;
         if manifest
             .entries()
             .iter()
@@ -169,7 +281,7 @@ fn read_target(
     check_live(live)?;
     let (bytes, stamp) = inventory.read_bundle_stamped(name, live)?;
     let bundle_digest = sha256_digest(&bytes);
-    let protected = unwrap_protected_bundle(&bytes)?;
+    let (protected, key_metadata) = unwrap_protected_bundle(&bytes)?;
     let scope = protected.scope();
     if manifest.entries().len() != scope.record_count() as usize
         || manifest.entries().iter().any(|entry| {
@@ -207,13 +319,18 @@ fn read_target(
         bundle_digest,
         bundle_bytes: bytes.len(),
         target_bytes,
+        key_metadata,
     };
     let (scope, mut symbols) = protected.into_parts();
     if drop_source_symbols != 0 {
-        let mut dropped = 0;
+        let mut dropped_per_block = [0_usize; 4];
         symbols.retain(|symbol| {
-            if symbol.symbol().kind().is_source() && dropped < drop_source_symbols {
-                dropped += 1;
+            let sbn = usize::from(symbol.symbol().id().sbn());
+            if symbol.symbol().kind().is_source()
+                && sbn < dropped_per_block.len()
+                && dropped_per_block[sbn] < drop_source_symbols
+            {
+                dropped_per_block[sbn] += 1;
                 false
             } else {
                 true
@@ -295,7 +412,11 @@ impl<F: FnMut()> NodeScrubSource<'_, F> {
             check_live(&mut live)?;
             let (identity, name) = &inventory.entries()[expected.inventory_index];
             inventory.verify_bundle_unchanged(name, &expected.stamp, &mut live)?;
-            let manifest = read_manifest(self.node, *identity)?;
+            let manifest = read_manifest_with_mirror(
+                self.node,
+                *identity,
+                self.manifest_mirror_root.as_deref(),
+            )?;
             let (target, observed) = read_target(
                 inventory,
                 expected.inventory_index,
@@ -309,6 +430,7 @@ impl<F: FnMut()> NodeScrubSource<'_, F> {
                 || observed.bundle_digest != expected.bundle_digest
                 || observed.bundle_bytes != expected.bundle_bytes
                 || observed.target_bytes != expected.target_bytes
+                || observed.key_metadata != expected.key_metadata
             {
                 return Err(StorageMaintenanceRefusal::Io {
                     operation: "reload_raptorq_bundle",

@@ -8,21 +8,26 @@
 use std::io::{self, Write};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use fgit_forge::event::repository_access::{
+    AccessRequirement, RepositoryVisibility, effective_visibility, evaluate_repository_access,
+};
 use fgit_identity::entitlement::{
     MAX_ENTITLEMENT_FILE_BYTES, SupportEntitlementReport, SupportEntitlementVerifier,
 };
 use fgit_types::PrincipalId;
 use fgit_wire::smart_http::{BodyFraming, HttpVersion, head::Envelope};
 
-use super::credentials::{CredentialFailure, CredentialSource};
+use super::super::drive_request_while;
+use super::credentials::{CredentialFailure, CredentialSource, Grant};
 use super::routing::{MAX_HTTP_REPOSITORY_ROUTES, Profiles};
 use super::{Profile, Status, bearer_only, issues};
-use crate::GitDaemonSessionDeadline;
+use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling};
 
 #[cfg(test)]
 mod tests;
 
 const API: &str = "/api/v1/repositories";
+const PUBLIC_API: &str = "/api/v1/repositories/public";
 const ENTITLEMENT_API: &str = "/api/v1/installation/entitlement";
 const HOME: &str = "/ui/";
 const SCRIPT_PATH: &str = "/ui/repositories.mjs";
@@ -50,7 +55,7 @@ const SECURITY: &str = concat!(
 pub(super) fn is_route(target: &str) -> bool {
     matches!(
         target.split('?').next(),
-        Some(API | ENTITLEMENT_API | HOME | SCRIPT_PATH | STYLE_PATH)
+        Some(API | PUBLIC_API | ENTITLEMENT_API | HOME | SCRIPT_PATH | STYLE_PATH)
     )
 }
 
@@ -127,6 +132,13 @@ pub(super) fn serve_head_with_entitlement_check(
         validate_request(request, input.trailing)?;
         if deadline.expired() {
             return Err(Status::Timeout);
+        }
+        if request.target == PUBLIC_API {
+            let body = collect_public_head(ingress, routes, maximum, deadline)?;
+            return Ok((
+                "application/json; charset=utf-8",
+                std::borrow::Cow::Owned(body),
+            ));
         }
         if request.target == API {
             let body = collect_head(
@@ -244,11 +256,12 @@ pub(super) fn authenticate_routes<'a>(
     // credential. Never downgrade one to a static token or probe other issuers.
     let authorization = bearer_only(authorization).ok_or(Status::Unauthorized)?;
     let (_, token) = authorization.split_once(' ').ok_or(Status::Unauthorized)?;
-    if token.len() != 64
-        || !token
+    let is_canonical_pat = crate::identity_records::valid_principal_token(token.as_bytes());
+    let is_hex64 = token.len() == 64
+        && token
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !is_canonical_pat && !is_hex64 {
         return Err(Status::Unauthorized);
     }
     let mut profiles = Vec::new();
@@ -275,6 +288,7 @@ pub(super) fn authenticate_routes<'a>(
     visible
         .try_reserve_exact(profiles.len())
         .map_err(|_| Status::Unavailable)?;
+    let now_secs = current_unix_seconds();
     for profile in profiles {
         if !live() {
             return Err(Status::Timeout);
@@ -284,13 +298,80 @@ pub(super) fn authenticate_routes<'a>(
         if matches!(profile.credentials, CredentialSource::AgentRequest { .. }) {
             return Err(Status::Unavailable);
         }
-        let grant = match profile
-            .credentials
-            .authenticate_head(Some(authorization), raw_head)
-        {
-            Ok(grant) => grant,
-            Err(CredentialFailure::UnknownCredential) => continue,
-            Err(error) => return Err(Status::from(error)),
+        let grant = if is_canonical_pat {
+            if !super::access::identity_authority_exists(profile) {
+                continue;
+            }
+            let deadline =
+                GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+            let lanes = profile.identity_lanes();
+            let node =
+                lanes
+                    .lease_with_cancel(&|| !deadline.expired())
+                    .map_err(|error| match error {
+                        crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+                        _ => Status::Unavailable,
+                    })?;
+            let context = node.session_request_context(&deadline);
+            let auth_res = drive_request_while(
+                &node,
+                &context,
+                node.authenticate_principal_token_for_target_in(
+                    &context,
+                    token.as_bytes(),
+                    now_secs,
+                    profile.config.repository_id,
+                ),
+                &mut || !deadline.expired() && live(),
+            );
+            drop(context);
+            let cleanup = if auth_res.is_ok()
+                || matches!(
+                    auth_res,
+                    Err(crate::NodeReceiveTransportRefusal::Unauthenticated)
+                ) {
+                lanes.restore(node)
+            } else {
+                node.shutdown()
+            };
+            if let Err(error) = cleanup {
+                super::log_cleanup(&error);
+                return Err(Status::Unavailable);
+            }
+            let authenticated = match auth_res {
+                Ok(auth) => auth,
+                Err(crate::NodeReceiveTransportRefusal::Unauthenticated) => continue,
+                Err(_) => return Err(Status::Unavailable),
+            };
+            Grant::canonical_token(&authenticated).map_err(Status::from)?
+        } else {
+            let grant = match profile
+                .credentials
+                .authenticate_head(Some(authorization), raw_head)
+            {
+                Ok(grant) => grant,
+                Err(CredentialFailure::UnknownCredential) => continue,
+                Err(error) => return Err(Status::from(error)),
+            };
+            if super::access::identity_authority_exists(profile) {
+                let deadline = GitDaemonSessionDeadline::new(
+                    profile.timeout,
+                    GitDaemonSessionWorkScaling::FLAT,
+                );
+                let (ownership, access) =
+                    super::access::read_live_access_context(profile, &deadline)?;
+                if !evaluate_repository_access(
+                    ownership.as_ref(),
+                    access.as_ref(),
+                    Some(grant.principal),
+                    AccessRequirement::Read,
+                )
+                .is_allowed()
+                {
+                    continue;
+                }
+            }
+            grant
         };
         if !live() {
             return Err(Status::Timeout);
@@ -316,6 +397,82 @@ pub(super) fn authenticate_routes<'a>(
     }
     visible.sort_unstable_by(|left, right| left.0.cmp(right.0));
     Ok(visible)
+}
+
+fn collect_public_head(
+    ingress: &Profile,
+    routes: Option<&Profiles>,
+    maximum: usize,
+    deadline: &GitDaemonSessionDeadline,
+) -> Result<String, Status> {
+    let mut profiles = Vec::new();
+    profiles
+        .try_reserve_exact(MAX_HTTP_REPOSITORY_ROUTES)
+        .map_err(|_| Status::Unavailable)?;
+    match routes {
+        Some(Profiles::Routed { routes, .. }) => {
+            if routes.is_empty() || routes.len() > MAX_HTTP_REPOSITORY_ROUTES {
+                return Err(Status::Unavailable);
+            }
+            for (path, profile) in routes {
+                if path.as_bytes() != profile.route {
+                    return Err(Status::Unavailable);
+                }
+                profiles.push(profile);
+            }
+        }
+        Some(Profiles::Single(profile)) => profiles.push(profile),
+        None => profiles.push(ingress),
+    }
+    let mut public_routes = Vec::new();
+    for profile in profiles {
+        if deadline.expired() {
+            return Err(Status::Timeout);
+        }
+        let (ownership, access) = super::access::read_live_access_context(profile, deadline)?;
+        if effective_visibility(ownership.as_ref(), access.as_ref())
+            != Some(RepositoryVisibility::Public)
+        {
+            continue;
+        }
+        let path = std::str::from_utf8(&profile.route).map_err(|_| Status::Unavailable)?;
+        if !safe_path(path) {
+            return Err(Status::Unavailable);
+        }
+        let version = access.as_ref().map_or(0, |s| s.version.get());
+        public_routes.push((path, profile, version));
+    }
+    public_routes.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let mut body = String::new();
+    append(
+        &mut body,
+        "{\"type\":\"public_repository_catalog\",\"schema_version\":1,\"complete\":true,\"repositories\":[",
+        maximum,
+    )?;
+    for (index, (path, profile, version)) in public_routes.iter().enumerate() {
+        if deadline.expired() {
+            return Err(Status::Timeout);
+        }
+        if index != 0 {
+            append(&mut body, ",", maximum)?;
+        }
+        let source_url = if profile.allow_source() {
+            issues::quote(&format!("{path}/ui/"))
+        } else {
+            "null".to_owned()
+        };
+        append(
+            &mut body,
+            &format!(
+                "{{\"path\":{},\"repository_id\":{},\"visibility\":\"public\",\"version\":{version},\"source_url\":{source_url}}}",
+                issues::quote(path),
+                issues::quote(&profile.config.repository_id.to_string()),
+            ),
+            maximum,
+        )?;
+    }
+    append(&mut body, "]}", maximum)?;
+    Ok(body)
 }
 
 fn collect_head(

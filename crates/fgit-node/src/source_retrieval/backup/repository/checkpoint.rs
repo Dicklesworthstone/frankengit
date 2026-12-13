@@ -96,6 +96,7 @@ impl CheckpointEvidence {
             out.push(&[match whole.placement.backend() {
                 PlacementBackend::LocalFilesystem => 1,
                 PlacementBackend::MemoryReference => 2,
+                PlacementBackend::ExternalFailureDomain => 3,
             }])?;
             for handle in [
                 whole.placement.locator(),
@@ -165,6 +166,7 @@ impl CheckpointEvidence {
             let backend = match input.array::<1>()?[0] {
                 1 => PlacementBackend::LocalFilesystem,
                 2 => PlacementBackend::MemoryReference,
+                3 => PlacementBackend::ExternalFailureDomain,
                 _ => return Err(error("unknown historical placement backend")),
             };
             let placement =

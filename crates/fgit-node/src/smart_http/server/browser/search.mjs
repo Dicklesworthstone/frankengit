@@ -1,12 +1,12 @@
 // Same-snapshot search and independently hash-checked source navigation. Tokens,
 // queries and source bytes are ephemeral; there is no mutation/recovery surface.
-import { Transport, copy, fail, form, integer, keys } from './pulls-core.mjs';
-import { PAGE_BYTES, fields, filePage, query, searchCommand, searchReply, selection, verifyFile } from './search-data.mjs';
+import { Transport, copy, fail, hex, integer, keys } from './pulls-core.mjs';
+import { filePageRequest, filePage, query, searchCommand, searchReply, selection, verifyFile } from './search-data.mjs';
 
 import { indexCommand, indexQuery, indexReply, verifyIndexedFile, symbolCommand, symbolQuery, symbolReply, initialCommand, initialQuery, initialReply } from './search-index.mjs';
 
 import { CONTEXT_RANKED_PROFILE, splitContextQuery, contextCommand, joinInitialContext } from './search-context.mjs';
-import { verifyContextFiles } from './search-context-verify.mjs';
+import { UNICODE_WORDS, unicodeTableDigest, verifyContextFiles } from './search-context-verify.mjs';
 import { acquireContextMembership } from './search-context-membership.mjs';
 import { acquireContextPackage } from './search-context-package.mjs';
 
@@ -36,6 +36,7 @@ function sameInitial(left, right, check) {
 }
 
 export class CodeSearch {
+  #unicodeChecked = false;
   #transport; #selection = null; #scope = null; #pin = null; #result = null; #generation = 0; #timeout; #indexMinimum = null; #symbolMinimum = null;
   constructor(options) {
     this.#timeout = integer(options.timeoutMs ?? 30_000, 'operation timeout', 1, 300_000);
@@ -91,6 +92,16 @@ export class CodeSearch {
       fail('Progressive search requires combined search with explicitly ranked source excerpts.');
     }
     return this.#run(async check => {
+      // Browsers expose no Unicode version. Compare their actual word and
+      // lowercase tables once per client, before transmitting a Unicode query.
+      if (q.tokenProfile === UNICODE_WORDS && !this.#unicodeChecked) {
+        const digest = await unicodeTableDigest(this.#transport.crypto, check);
+        check();
+        if (hex(digest) !== '549b0c905f996abd1b247e7b74eb05d2ffc1eb625f82c696a47cde18f8dd2efd') {
+          fail('This browser does not match the Unicode 17 index tables.');
+        }
+        this.#unicodeChecked = true;
+      }
       if (progressive) return this.#progressive(q, check, hydration.limits, onInitial);
       if (q.mode === 'indexed') return this.#indexed(q, null, check);
       if (q.mode === 'symbols') return this.#symbols(q, check);
@@ -227,7 +238,7 @@ export class CodeSearch {
     if (!child) fail('The selected combined channel is unavailable.');
     integer(hitIndex, 'combined result hit', 0, child.hits.length - 1);
     const hit = child.hits[hitIndex], lexical = channel !== 'symbols';
-    const result = { ...child, query: { ...child.query, maxFileBytes: combined.query.maxFileBytes } };
+    const result = { ...child, pin: combined.pin, query: { ...child.query, maxFileBytes: combined.query.maxFileBytes } };
     if (lexical && hit.contentBytes > result.query.maxFileBytes) fail('Indexed file exceeds the selected navigation byte limit.');
     return this.#run(async check => {
       const selected = this.#selection;
@@ -237,6 +248,7 @@ export class CodeSearch {
         : await verifyFile(file.bytes, hit, result.query, 0, selected.format, this.#transport.crypto, check);
       check();
       return { hit: copy(hit), query: copy(result.query), scope: copy(result.scope), pin: copy(result.pin),
+        ...(combined.initialSources ? { initialSources: copy(combined.initialSources) } : {}),
         initialChannel: channel, generationVector: copy(combined.vector), ...file, ...verified };
     });
   }
@@ -279,11 +291,10 @@ export class CodeSearch {
     do {
       check();
       charge();
-      const response = await this.#transport.request('source/blob', { method: 'POST', body: form({
-        ...fields(selected, result.pin), path_hex: hit.pathHex, offset, limit: PAGE_BYTES,
-      }) });
+      const size = bytes?.length ?? total;
+      const response = await this.#transport.request('source/blob', filePageRequest(selected, result.pin, hit, offset, size));
       check();
-      const page = filePage(response.value, selected, result, hit, offset, bytes?.length ?? total);
+      const page = filePage(response.value, selected, result, hit, offset, size);
       if (bytes === null) { bytes = new Uint8Array(page.total); kind = page.kind; }
       if (page.kind !== kind) fail('File mode changed between pages.');
       bytes.set(page.bytes, offset); offset = page.next;

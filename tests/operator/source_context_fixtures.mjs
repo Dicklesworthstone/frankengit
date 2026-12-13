@@ -2,6 +2,7 @@
 // Framing follows source/retrieval/{context.rs} and source_retrieval/context.rs.
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
+import { listenForFetch } from '../fetch-peer.mjs';
 export const TOKEN = '9'.repeat(64), hex = value => Buffer.from(value).toString('hex');
 const hash = (kind, bytes, alg) => createHash(alg).update(`${kind} ${bytes.length}\0`).update(bytes).digest('hex');
 export function input(format = 'sha1', patch = {}) {
@@ -75,7 +76,7 @@ export async function peer(t, handler) {
     try { await handler(req, res, calls.at(-1)); } catch (error) { res.destroy(error); }
   });
   server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   t.after(async () => { for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); });
   return { endpoint: `http://127.0.0.1:${server.address().port}/team/repo.git`, calls, server, sockets };
 }

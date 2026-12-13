@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { gzipSync, deflateSync, brotliCompressSync } from 'node:zlib';
 import { readBytes, Transport } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
 import { boundedJson } from '../../crates/fgit-node/src/smart_http/server/browser/browser.mjs';
@@ -23,7 +24,7 @@ async function fixture(t, handler) {
     handler(request, response);
   });
   server.on('clientError', (_error, socket) => socket.destroy());
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await listenForFetch(server);
   t.after(async () => {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

@@ -15,6 +15,43 @@ async function currentFixture(t, format = 'sha1') {
 const capture = (f, input, selected = f.selection, options = {}) =>
   captureContextProof(input, sha256(input), selected, token, options);
 
+function unicodeContext(context) {
+  const r = context.retrieval, profile = 'unicode-word-postings-v1';
+  for (const row of [context, r]) Object.assign(row, { schema_version: 2, token_profile: profile });
+  for (const row of [r.content, r.path]) Object.assign(row, { schema_version: 3, profile, token_profile: profile });
+}
+
+for (const format of ['sha1', 'sha256']) test(`${format}: Unicode byte proofs bind the current source and preserve the independent symbol profile`, async t => {
+  const f = await currentFixture(t, format);
+  unicodeContext(f.context);
+  for (const mutate of [
+    c => delete c.retrieval.token_profile,
+    c => c.retrieval.content.token_profile = 'other',
+    c => c.retrieval.path.schema_version = 1,
+    c => c.retrieval.path.snapshot_token = c.retrieval.current_source.snapshot_token,
+    c => c.retrieval.symbols.result.schema_version = 3,
+    c => c.retrieval.symbols.result.token_profile = c.token_profile,
+    c => c.retrieval.index_sources.lexical.source_commit = 'e'.repeat(f.repo.commit.length),
+  ]) {
+    const changed = structuredClone(f.context); mutate(changed);
+    await assert.rejects(capture(f, bytes(changed)));
+  }
+  const input = bytes(f.context);
+  await assert.rejects(capture(f, input, { ...f.selection, expected_head: f.context.retrieval.index_sources.lexical.snapshot_token }));
+  assert.equal(f.calls.length, 0);
+  const result = await capture(f, input);
+  const replay = inspectContextProof(result.bytes, sha256(result.bytes), input, sha256(input), f.selection);
+  assert.deepEqual(replay, result.receipt);
+  assert.equal(replay.excerpt_bytes_verified, true);
+  assert.equal(replay.search_evidence_verified, false);
+  assert.equal(replay.authority_verified, false);
+  assert.equal(JSON.parse(result.bytes).capture.snapshot_token, f.repo.snapshot);
+  const forged = structuredClone(f.context);
+  forged.retrieval.path.profile = 'ascii-word-postings-v1';
+  const altered = bytes(forged);
+  assert.throws(() => inspectContextProof(result.bytes, sha256(result.bytes), altered, sha256(altered), f.selection));
+});
+
 for (const format of ['sha1', 'sha256']) for (const wrapped of [false, true]) {
   test(`${format}: ${wrapped ? 'saved capture' : 'raw current context'} proves current bytes with older independent indexes`, async t => {
     const f = await currentFixture(t, format);

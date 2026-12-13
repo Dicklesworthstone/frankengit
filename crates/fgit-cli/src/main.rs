@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod account_commands;
+mod account_export_commands;
 mod agent_credentials;
 mod artifact_command;
 mod bisect_command;
@@ -23,10 +24,12 @@ mod mfa_proof;
 mod milestones;
 mod notification_commands;
 mod patch_command;
+mod principal_commands;
 mod protection;
 mod publication_support;
 mod pull_request;
 mod queue;
+mod quota_commands;
 mod rebase;
 mod rebase_apply;
 mod releases_attachments_command;
@@ -155,6 +158,36 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             Err(error) => {
                 eprintln!(
                     "{{\"type\":\"account_command_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "principal")
+    {
+        return match principal_commands::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"principal_command_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "quota")
+    {
+        return match quota_commands::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"quota_command_error\",\"schema_version\":1,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
                 ExitCode::from(2)
@@ -1019,6 +1052,97 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     .map_or_else(String::new, |identity| format!(
                         "; verified object sample {identity}"
                     ),)
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(fgit_cli::CliOutcome::DoctorWithJointBudget(report)) => {
+            println!(
+                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}",
+                report.authority_head().receipt().generation().get(),
+                report.repository_incarnation_id(),
+                report.object_format().as_str(),
+                report
+                    .sampled_object()
+                    .map_or_else(String::new, |identity| format!(
+                        "; verified object sample {identity}"
+                    ),)
+            );
+            let jb = report.joint_budget();
+            let total_refused: u64 = fgit_node::ServiceClass::ALL
+                .into_iter()
+                .map(|c| jb.class(c).total_refused)
+                .sum();
+            println!(
+                "joint_budget: pool_conserved={}; slots={}/{}; outstanding={}; queued={}; fg_completed={}; repair_completed={}; checkpoint_completed={}; outbox_completed={}; refused={}; oldest_wait_ticks={}; peak_wait_ticks={}",
+                jb.pool_conserved,
+                jb.available_capacity
+                    .get(fgit_node::Grade::FailureDomainSlots),
+                jb.total_capacity.get(fgit_node::Grade::FailureDomainSlots),
+                jb.total_outstanding_permits,
+                jb.total_queued_waiters,
+                jb.class(fgit_node::ServiceClass::Foreground)
+                    .total_completed,
+                jb.class(fgit_node::ServiceClass::Repair).total_completed,
+                jb.class(fgit_node::ServiceClass::Checkpoint)
+                    .total_completed,
+                jb.class(fgit_node::ServiceClass::Outbox).total_completed,
+                total_refused,
+                jb.max_oldest_waiter_age_ticks(),
+                jb.max_observed_wait_ticks(),
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(fgit_cli::CliOutcome::DoctorWithJointBudgetRecovery { report, recovery }) => {
+            println!(
+                "authenticated authority head at generation {}; repository_incarnation={}; object_format={}{}",
+                report.authority_head().receipt().generation().get(),
+                report.repository_incarnation_id(),
+                report.object_format().as_str(),
+                report
+                    .sampled_object()
+                    .map_or_else(String::new, |identity| format!(
+                        "; verified object sample {identity}"
+                    ),)
+            );
+            match &recovery {
+                fgit_node::JointBudgetLedgerRecovery::Healthy { .. } => {
+                    println!("joint_budget_recovery: status=healthy");
+                }
+                fgit_node::JointBudgetLedgerRecovery::Initialized { .. } => {
+                    println!("joint_budget_recovery: status=initialized");
+                }
+                fgit_node::JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
+                    quarantine_path,
+                    ..
+                } => {
+                    println!(
+                        "joint_budget_recovery: status=quarantined_and_rebuilt; quarantine_path={}",
+                        quarantine_path.display()
+                    );
+                }
+            }
+            let jb = report.joint_budget();
+            let total_refused: u64 = fgit_node::ServiceClass::ALL
+                .into_iter()
+                .map(|c| jb.class(c).total_refused)
+                .sum();
+            println!(
+                "joint_budget: pool_conserved={}; slots={}/{}; outstanding={}; queued={}; fg_completed={}; repair_completed={}; checkpoint_completed={}; outbox_completed={}; refused={}; oldest_wait_ticks={}; peak_wait_ticks={}",
+                jb.pool_conserved,
+                jb.available_capacity
+                    .get(fgit_node::Grade::FailureDomainSlots),
+                jb.total_capacity.get(fgit_node::Grade::FailureDomainSlots),
+                jb.total_outstanding_permits,
+                jb.total_queued_waiters,
+                jb.class(fgit_node::ServiceClass::Foreground)
+                    .total_completed,
+                jb.class(fgit_node::ServiceClass::Repair).total_completed,
+                jb.class(fgit_node::ServiceClass::Checkpoint)
+                    .total_completed,
+                jb.class(fgit_node::ServiceClass::Outbox).total_completed,
+                total_refused,
+                jb.max_oldest_waiter_age_ticks(),
+                jb.max_observed_wait_ticks(),
             );
             ExitCode::SUCCESS
         }

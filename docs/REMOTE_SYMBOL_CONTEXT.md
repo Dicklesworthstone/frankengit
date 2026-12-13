@@ -22,7 +22,8 @@ Add this object to the private query file described in
 This is a fragment, not a complete query: retain the independently supplied
 `schema`, complete `scope`, full `reference`, lexical `terms`, and any original
 source pins. Symbol names are case-sensitive ASCII identifiers (without `r#`).
-Lexical terms remain ASCII-folded whole tokens. `match` defaults to `exact`;
+Lexical terms use the selected ASCII or Unicode index. This selection leaves
+symbol matching unchanged. `match` defaults to `exact`;
 `policy` defaults to `optional`; omitted `kinds` means all eight native declaration
 kinds. Kinds are deduplicated and sorted, and all channels use the same byte-path
 prefixes. Unknown options, additional path grants, and invalid names fail before

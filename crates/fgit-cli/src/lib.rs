@@ -32,9 +32,9 @@ use std::time::Duration;
 use fgit_forge::snapshot::{PositionTarget, SnapshotRefusal};
 use fgit_node::{
     DoctorReport, GitDaemonServerLimits, GitDaemonServerReceipt, GitDaemonSessionTimeout,
-    GitDaemonSessionWorkScaling, NodeConfig, NodeGitDaemonServeRefusal, NodeGitDaemonServerRefusal,
-    NodeInitialization, NodeRequestContext, NodeSourceImportRefusal, OneNode,
-    RepositoryResolutionInput,
+    GitDaemonSessionWorkScaling, JointBudgetLedgerRecovery, JointBudgetRefusal, NodeConfig,
+    NodeGitDaemonServeRefusal, NodeGitDaemonServerRefusal, NodeInitialization, NodeRequestContext,
+    NodeSourceImportRefusal, OneNode, RepositoryResolutionInput,
 };
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use fgit_types::numeric::{CodecVersion, DecisionSequence, RepositorySequence};
@@ -305,13 +305,22 @@ pub enum CliRefusal {
     },
     /// Recording canonical repository ownership during `init` or `import` failed.
     OwnerAssignment(String),
+    /// Explicit `--repair-joint-budget` recovery on the cross-process ledger failed.
+    JointBudgetRecovery(JointBudgetRefusal),
+    /// Joint-budget recovery failed and mandatory node shutdown also failed.
+    JointBudgetRecoveryCleanup {
+        /// The failed ledger recovery refusal.
+        recovery: JointBudgetRefusal,
+        /// The failed explicit node shutdown.
+        cleanup: Box<fgit_node::NodeRefusal>,
+    },
 }
 
 impl Display for CliRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg queue --help; fg inbox --help; fg agent context --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|comments <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
+                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg queue --help; fg inbox --help; fg agent context --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>] [--joint-budget] [--repair-joint-budget]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|comments <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
             ),
             Self::UnsupportedObjectFormat(token) => write!(
                 formatter,
@@ -446,6 +455,13 @@ impl Display for CliRefusal {
             Self::OwnerAssignment(reason) => {
                 write!(formatter, "canonical repository owner assignment failed: {reason}")
             }
+            Self::JointBudgetRecovery(error) => {
+                write!(formatter, "joint-budget ledger recovery refused: {error}")
+            }
+            Self::JointBudgetRecoveryCleanup { recovery, cleanup } => write!(
+                formatter,
+                "joint-budget ledger recovery failed ({recovery}) and node shutdown also failed ({cleanup})"
+            ),
         }
     }
 }
@@ -476,6 +492,8 @@ impl Error for CliRefusal {
             Self::ExportCleanup { export, .. } => Some(export.as_ref()),
             Self::Snapshot(error) => Some(error),
             Self::AtCleanup { inspection, .. } => Some(inspection.as_ref()),
+            Self::JointBudgetRecovery(error) => Some(error),
+            Self::JointBudgetRecoveryCleanup { recovery, .. } => Some(recovery),
             Self::Usage
             | Self::OwnerAssignment(_)
             | Self::UnsupportedObjectFormat(_)
@@ -598,6 +616,19 @@ pub enum CliOutcome {
     /// scan. It opens an already initialized node, authenticates its current
     /// head receipt, and then shuts the node down cleanly.
     Doctor(DoctorReport),
+    /// `fg doctor --joint-budget` authenticated the current authority receipt
+    /// and explicitly requested O2 joint foreground/repair/checkpoint/outbox
+    /// budget diagnostics in CLI output.
+    DoctorWithJointBudget(DoctorReport),
+    /// `fg doctor --repair-joint-budget` inspected and (only if undecodable)
+    /// quarantined/rebuilt the cross-process joint-budget ledger before
+    /// authenticating the current authority receipt.
+    DoctorWithJointBudgetRecovery {
+        /// Authenticated repository health report observed after recovery.
+        report: DoctorReport,
+        /// Exact recovery outcome (healthy, initialized, or quarantined+rebuilt).
+        recovery: JointBudgetLedgerRecovery,
+    },
     /// `fg serve` completed one bounded, fully drained git-daemon service run.
     Served {
         /// Socket address actually bound for this bounded service run.
@@ -743,46 +774,57 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, CliRefusal> {
                 owner_assignment: owner_assignment.as_ref(),
             })
         }
-        [command, storage_root, tenant, repository] if command == "doctor" => {
-            run_doctor(storage_root, tenant, repository, None, None)
-        }
-        [command, storage_root, tenant, repository, sample] if command == "doctor" => {
-            let sample = parse_doctor_sample(sample)?;
-            run_doctor(storage_root, tenant, repository, Some(sample), None)
-        }
-        [command, storage_root, tenant, repository, flag, incarnation]
-            if command == "doctor" && flag == "--expected-incarnation" =>
-        {
+        [command, storage_root, tenant, repository, rest @ ..] if command == "doctor" => {
+            let mut sample: Option<GitOid> = None;
+            let mut resolution_input: Option<RepositoryResolutionInput> = None;
+            let mut show_joint_budget = false;
+            let mut repair_joint_budget = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let token = rest[i].as_str();
+                match token {
+                    "--joint-budget" => {
+                        if show_joint_budget {
+                            return Err(CliRefusal::Usage);
+                        }
+                        show_joint_budget = true;
+                        i += 1;
+                    }
+                    "--repair-joint-budget" => {
+                        if repair_joint_budget {
+                            return Err(CliRefusal::Usage);
+                        }
+                        repair_joint_budget = true;
+                        i += 1;
+                    }
+                    "--expected-incarnation" => {
+                        if resolution_input.is_some() || i + 1 >= rest.len() {
+                            return Err(CliRefusal::Usage);
+                        }
+                        resolution_input = Some(parse_resolution_input(
+                            &rest[i + 1],
+                            RepositoryResolutionInput::CacheEntry,
+                        )?);
+                        i += 2;
+                    }
+                    other if other.starts_with("--") => return Err(CliRefusal::Usage),
+                    other => {
+                        if sample.is_some() {
+                            return Err(CliRefusal::Usage);
+                        }
+                        sample = Some(parse_doctor_sample(other)?);
+                        i += 1;
+                    }
+                }
+            }
             run_doctor(
                 storage_root,
                 tenant,
                 repository,
-                None,
-                Some(parse_resolution_input(
-                    incarnation,
-                    RepositoryResolutionInput::CacheEntry,
-                )?),
-            )
-        }
-        [
-            command,
-            storage_root,
-            tenant,
-            repository,
-            sample,
-            flag,
-            incarnation,
-        ] if command == "doctor" && flag == "--expected-incarnation" => {
-            let sample = parse_doctor_sample(sample)?;
-            run_doctor(
-                storage_root,
-                tenant,
-                repository,
-                Some(sample),
-                Some(parse_resolution_input(
-                    incarnation,
-                    RepositoryResolutionInput::CacheEntry,
-                )?),
+                sample,
+                resolution_input,
+                show_joint_budget,
+                repair_joint_budget,
             )
         }
         [command, storage_root, tenant, repository, destination] if command == "export" => {
@@ -1977,6 +2019,8 @@ fn run_doctor(
     repository: &str,
     sampled_object: Option<GitOid>,
     resolution_input: Option<RepositoryResolutionInput>,
+    show_joint_budget: bool,
+    repair_joint_budget: bool,
 ) -> Result<CliOutcome, CliRefusal> {
     let node = OneNode::open_existing(node_config(
         storage_root,
@@ -1996,10 +2040,34 @@ fn run_doctor(
         node.shutdown().map_err(CliRefusal::Node)?;
         return Err(refusal);
     }
+    let recovery = if repair_joint_budget {
+        match node.repair_corrupt_joint_budget_ledger() {
+            Ok(outcome) => Some(outcome),
+            Err(recovery) => {
+                return match node.shutdown() {
+                    Ok(()) => Err(CliRefusal::JointBudgetRecovery(recovery)),
+                    Err(cleanup) => Err(CliRefusal::JointBudgetRecoveryCleanup {
+                        recovery,
+                        cleanup: Box::new(cleanup),
+                    }),
+                };
+            }
+        }
+    } else {
+        None
+    };
     let inspection = node.runtime().block_on(node.doctor(sampled_object));
     let cleanup = node.shutdown();
     match (inspection, cleanup) {
-        (Ok(report), Ok(())) => Ok(CliOutcome::Doctor(report)),
+        (Ok(report), Ok(())) => {
+            if let Some(recovery) = recovery {
+                Ok(CliOutcome::DoctorWithJointBudgetRecovery { report, recovery })
+            } else if show_joint_budget {
+                Ok(CliOutcome::DoctorWithJointBudget(report))
+            } else {
+                Ok(CliOutcome::Doctor(report))
+            }
+        }
         (Err(inspection), Ok(())) => Err(CliRefusal::Node(inspection)),
         (Ok(_), Err(cleanup)) => Err(CliRefusal::Node(cleanup)),
         (Err(inspection), Err(cleanup)) => Err(CliRefusal::DoctorCleanup {
@@ -3296,6 +3364,114 @@ mod tests {
             "not-an-object".to_owned(),
         ];
         assert!(matches!(run(&command), Err(CliRefusal::Object(_))));
+    }
+
+    #[test]
+    fn doctor_joint_budget_flag_reports_conserved_snapshot_and_rejects_duplicate_flag() {
+        let scratch = ScratchDirectory::new();
+        let storage_root = scratch.0.join("node").to_string_lossy().into_owned();
+        let tenant = "11111111111111111111111111111111".to_owned();
+        let repository = "22222222222222222222222222222222".to_owned();
+        let init = vec![
+            "init".to_owned(),
+            storage_root.clone(),
+            tenant.clone(),
+            repository.clone(),
+        ];
+        assert!(matches!(run(&init), Ok(CliOutcome::Initialized(_))));
+
+        let doctor = vec![
+            "doctor".to_owned(),
+            storage_root.clone(),
+            tenant.clone(),
+            repository.clone(),
+            "--joint-budget".to_owned(),
+        ];
+        match run(&doctor).expect("doctor --joint-budget succeeds") {
+            CliOutcome::DoctorWithJointBudget(report) => {
+                let jb = report.joint_budget();
+                assert!(jb.pool_conserved);
+                assert_eq!(jb.total_outstanding_permits, 0);
+                assert_eq!(jb.total_queued_waiters, 0);
+                assert!(jb.total_capacity.get(fgit_node::Grade::FailureDomainSlots) > 0);
+            }
+            other => panic!("expected DoctorWithJointBudget, got {other:?}"),
+        }
+
+        let dup = vec![
+            "doctor".to_owned(),
+            storage_root.clone(),
+            tenant.clone(),
+            repository.clone(),
+            "--joint-budget".to_owned(),
+            "--joint-budget".to_owned(),
+        ];
+        assert!(matches!(run(&dup), Err(CliRefusal::Usage)));
+
+        let dup_repair = vec![
+            "doctor".to_owned(),
+            storage_root.clone(),
+            tenant.clone(),
+            repository.clone(),
+            "--repair-joint-budget".to_owned(),
+            "--repair-joint-budget".to_owned(),
+        ];
+        assert!(matches!(run(&dup_repair), Err(CliRefusal::Usage)));
+
+        // Corrupt/truncate the cross-process ledger (simulating power-loss empty file),
+        // confirm doctor reports fail-closed (pool_conserved=false), then repair via
+        // `--repair-joint-budget` and confirm quarantined backup + healthy conserved pool!
+        let maint = scratch.0.join("node").join("maintenance");
+        fs::create_dir_all(&maint).expect("maintenance dir");
+        let ledger = maint.join("joint-budget.v1");
+        fs::write(&ledger, b"").expect("write empty corrupt ledger");
+
+        match run(&doctor).expect("doctor observes corrupt ledger") {
+            CliOutcome::DoctorWithJointBudget(report) => {
+                assert!(!report.joint_budget().pool_conserved);
+                assert!(report.joint_budget().closed);
+            }
+            other => panic!("expected DoctorWithJointBudget, got {other:?}"),
+        }
+
+        let repair = vec![
+            "doctor".to_owned(),
+            storage_root,
+            tenant,
+            repository,
+            "--joint-budget".to_owned(),
+            "--repair-joint-budget".to_owned(),
+        ];
+        match run(&repair).expect("doctor --repair-joint-budget rebuilds corrupt ledger") {
+            CliOutcome::DoctorWithJointBudgetRecovery { report, recovery } => {
+                assert!(recovery.was_rebuilt());
+                if let fgit_node::JointBudgetLedgerRecovery::QuarantinedAndRebuilt {
+                    quarantine_path,
+                    ..
+                } = &recovery
+                {
+                    assert!(quarantine_path.is_file());
+                } else {
+                    panic!("expected QuarantinedAndRebuilt");
+                }
+                assert!(report.joint_budget().pool_conserved);
+                assert!(!report.joint_budget().closed);
+            }
+            other => panic!("expected DoctorWithJointBudgetRecovery, got {other:?}"),
+        }
+
+        // Running --repair-joint-budget on a healthy ledger is an idempotent no-op!
+        match run(&repair).expect("doctor --repair-joint-budget on healthy ledger") {
+            CliOutcome::DoctorWithJointBudgetRecovery { report, recovery } => {
+                assert!(matches!(
+                    recovery,
+                    fgit_node::JointBudgetLedgerRecovery::Healthy { .. }
+                ));
+                assert!(!recovery.was_rebuilt());
+                assert!(report.joint_budget().pool_conserved);
+            }
+            other => panic!("expected DoctorWithJointBudgetRecovery, got {other:?}"),
+        }
     }
 
     #[test]

@@ -939,6 +939,8 @@ fn run_inputs<A: GitHashAlgorithm>(
         .map_err(|error| journal_error(format!("shared input preparation before jobs: {error}")))?;
     let mut worker = Executor {
         plan: host_plan,
+        request,
+        control: &node.workflow_control,
         source_bytes: inputs.payload_bytes(),
         capability,
         parent: root,
@@ -1018,6 +1020,8 @@ fn hex(bytes: &[u8]) -> String {
 
 struct Executor<'a, A: GitHashAlgorithm> {
     plan: SparseWorkspacePlan<A>,
+    request: &'a NodeRequestContext,
+    control: &'a workflow_watch::WorkflowWatchControl,
     source_bytes: usize,
     capability: &'a TreeCapability,
     parent: File,
@@ -1182,7 +1186,13 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
         let output = capture
             .map(|capture| open("outputs").map(|(path, file)| (path, file, capture.max_bytes)))
             .transpose()?;
-        run_trusted_step_with_output_values(
+        // This is the step admission boundary. After admission a drain leaves
+        // the runner's own liveness, deadlines and containment checks intact.
+        let step = self.control.enter_step();
+        if self.control.is_stopped() {
+            self.request.cancel();
+        }
+        let executed = run_trusted_step_with_output_values(
             &workspace.tool_directory(),
             script,
             context,
@@ -1196,8 +1206,16 @@ impl<A: GitHashAlgorithm> WorkflowExecutor for Executor<'_, A> {
                     file,
                     max_bytes: *max_bytes,
                 }),
-            live,
-        )
+            &|| !self.control.interrupt_requested() && live(),
+        );
+        drop(step);
+        // Keep the actual step observation, including any retention duty.
+        // The scheduler observes cancellation before another step or a green
+        // job result, and still owns workspace close and the terminal journal.
+        if self.control.is_stopped() {
+            self.request.cancel();
+        }
+        executed
     }
     fn has_job_outputs(&self, job: &WorkflowJob) -> bool {
         self.plan.has_opaque_inputs()

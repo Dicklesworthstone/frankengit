@@ -72,6 +72,11 @@ impl UploadKeepalive {
 /// nor spend that phase on them, or a long preparation would leave too little
 /// of it for the pack. The session therefore states both boundaries.
 pub trait UploadResponseWriter: Write + Send {
+    /// Let timing tests distinguish pack preparation from the earlier
+    /// admission and negotiation budget, even with keepalives disabled.
+    #[cfg(test)]
+    fn observe_pack_preparation(&mut self) {}
+
     /// Called before each write of the prefix or a keepalive while the pack is
     /// still being prepared. Such a write must finish by `until`, the end of
     /// the preparation's current work allowance. The default does nothing.
@@ -92,6 +97,11 @@ impl UploadResponseWriter for Vec<u8> {}
 impl UploadResponseWriter for TcpStream {}
 
 impl<W: UploadResponseWriter + ?Sized> UploadResponseWriter for &mut W {
+    #[cfg(test)]
+    fn observe_pack_preparation(&mut self) {
+        (**self).observe_pack_preparation();
+    }
+
     fn bound_preparation_write(&mut self, until: Instant) {
         (**self).bound_preparation_write(until);
     }

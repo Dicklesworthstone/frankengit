@@ -158,6 +158,24 @@ fn assert_distinct_projection(left: &VisibleUploadPack, right: &VisibleUploadPac
     assert!(!Arc::ptr_eq(&left.facts, &right.facts));
 }
 
+// A newly proved projection may share indexes. Only the freshly bound
+// session can authorize a pack against the new materialization.
+fn assert_rebound_projection(node: &OneNode, old: &VisibleUploadPack, next: &VisibleUploadPack) {
+    assert_shared_projection(old, next);
+    let request = node.request_context();
+    let current = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&request))
+        .unwrap();
+    assert!(matches!(
+        old.closure_for(&current),
+        Err(NodePackMaterializationRefusal::DisclosureGraph(
+            RefusalCode::AuthorityReceiptStale
+        ))
+    ));
+    assert_eq!(next.closure_for(&current).unwrap(), next.closure.as_ref());
+}
+
 #[test]
 fn a_session_at_an_unchanged_basis_reuses_the_projection_without_reading_objects() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
@@ -322,8 +340,11 @@ fn an_equal_ref_view_at_a_later_generation_is_recomputed_not_reused() {
             (reused, computed + 1),
             "two decisions later the refs are equal, but the basis is not"
         );
-        assert_same_projection(&first, &later);
-        assert_distinct_projection(&first, &later);
+        assert_rebound_projection(&node, &first, &later);
+        assert_eq!(
+            first.repository().advertised_refs(),
+            later.repository().advertised_refs()
+        );
         node.shutdown().unwrap();
         drop(scratch);
     }
@@ -353,8 +374,11 @@ fn a_new_basis_reads_only_objects_the_previous_projection_never_read() {
         let hidden = Hidden::object(&scratch.0, ancestor);
         let seeded = prepare(&node).unwrap();
         assert_eq!(node.upload_visibility_cache_stats(), (0, 2));
-        assert_same_projection(&first, &seeded);
-        assert_distinct_projection(&first, &seeded);
+        assert_rebound_projection(&node, &first, &seeded);
+        assert_ne!(
+            first.repository().advertised_refs(),
+            seeded.repository().advertised_refs()
+        );
         assert!(seeded.repository().contains_want(public));
         node.shutdown().unwrap();
 

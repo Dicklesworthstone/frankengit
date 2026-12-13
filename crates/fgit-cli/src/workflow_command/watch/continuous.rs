@@ -2,6 +2,7 @@
 
 use super::{Summary, WatchOptions, poll_once, validate_refresh_custody, wait_interval};
 use crate::service_stop::StopFile;
+use fgit_node::workflow_watch::WorkflowWatchControl;
 use fgit_node::{
     GitDaemonSessionTimeout, OneNode, TerminationSignals, TrustedWorkflowArtifactConfig,
 };
@@ -43,6 +44,26 @@ impl Control {
     fn requested(&self) -> bool {
         // A poisoned control cannot grant another execution attempt.
         self.0.lock().map_or(true, |mut state| state.requested())
+    }
+
+    fn interrupt_attempt(&self, drain: Option<&WorkflowWatchControl>) -> bool {
+        let Some(watch) = drain else {
+            return self.requested();
+        };
+        let Ok(mut state) = self.0.lock() else {
+            return true;
+        };
+        if !state.requested() {
+            return false;
+        }
+        // Only a regular stop file may defer interruption. Keep polling
+        // signals after the file latches so an operator can still escalate.
+        if state.expired || state.error.is_some() || state.signals.requested() {
+            watch.request_stop();
+        } else {
+            watch.request_drain();
+        }
+        watch.should_interrupt_attempt()
     }
 
     fn observe(&self, summary: &mut Summary) -> Result<bool, String> {
@@ -157,10 +178,13 @@ pub(super) fn run(
         };
         let parent = node.command_request_context(Some(timeout));
         let probe = control.clone();
+        let drain = options
+            .drain_current_step
+            .then(|| node.workflow_watch_control());
         let (result, cleanup) = parent
             .run_until_stopped(
                 node.runtime(),
-                move || probe.requested(),
+                move || probe.interrupt_attempt(drain.as_ref()),
                 |request| poll_once(node, request, options, artifacts, summary, output),
             )
             .map_err(|error| error.to_string())?;

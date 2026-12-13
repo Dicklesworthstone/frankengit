@@ -23,6 +23,7 @@ mod grace;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use asupersync::Outcome;
 use fgit_object_fabric::fabric::{
@@ -31,8 +32,8 @@ use fgit_object_fabric::fabric::{
 };
 use fgit_repair::gc::{
     AuthenticatedGcAuthority, GcCandidate, GcCandidateBatch, GcCandidateDisposition,
-    GcCandidateRevalidation, GcEpoch, GcPhysicalStore, GcProfile, GcRefusal, GcReport, GcRootClass,
-    GcTombstone, GcWorker,
+    GcCandidateRevalidation, GcCreationReceipt, GcEpoch, GcGraceHorizons, GcPhysicalStore,
+    GcProfile, GcRefusal, GcReport, GcRootClass, GcTombstone, GcWorker,
 };
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{GitOid, RepositoryAuthorityHeadId};
@@ -218,6 +219,27 @@ impl NodeGcAuthority<'_> {
             !self.initial_retained.contains(&id) && !self.held_objects.contains(&id)
         })
     }
+
+    fn page_has_unretained_candidates_after_revalidation(
+        &self,
+        after: Option<GitOid>,
+        limit: u16,
+    ) -> bool {
+        let start = after.map_or(0, |cursor| {
+            self.candidates
+                .partition_point(|candidate| candidate.identity() <= cursor)
+        });
+        let end = start
+            .saturating_add(usize::from(limit))
+            .min(self.candidates.len());
+        let revalidated = self.revalidated_retained.borrow();
+        self.candidates[start..end].iter().any(|candidate| {
+            let id = candidate.identity();
+            !self.initial_retained.contains(&id)
+                && !revalidated.contains(&id)
+                && !self.held_objects.contains(&id)
+        })
+    }
 }
 
 impl AuthenticatedRetentionRegistry for NodeGcAuthority<'_> {
@@ -389,77 +411,219 @@ impl OneNode {
             ));
         }
         let profile = GcProfile::new(options.max_candidates)?;
-        let materialized = self
-            .materialize_admission_in(request)
-            .await
-            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
-        let authority_head = materialized.basis().id();
-        let generation = materialized.basis().generation().get();
-
-        let canonical_closure = materialized.selected_closure().closure().objects();
-        let mut initial_retained = canonical_closure.clone();
-        for &held in &options.held_objects {
-            initial_retained.insert(held);
-        }
-
-        // Compute deterministic canonical retention root digest over the
-        // immutable authority closure for `authority_head` (so repeated GC runs
-        // or extra transient `--hold` pins at the same authority head publish
-        // the exact same idempotent retention root; holds only tighten deletion).
-        let mut root_preimage = Vec::new();
-        root_preimage.extend_from_slice(b"fgit.gc.retention_root.v1\0");
-        root_preimage.extend_from_slice(authority_head.as_internal_object_id().digest().as_bytes());
-        root_preimage.extend_from_slice(&generation.to_be_bytes());
-        for oid in canonical_closure {
-            root_preimage.extend_from_slice(oid.as_bytes());
-        }
-        let retention_root = sha256_type_digest(&root_preimage);
-        let proposal = RetentionRootProposal::new(authority_head, retention_root, Vec::new())?;
-        let epoch = GcEpoch::new(proposal.clone(), generation, GcRootClass::ALL.to_vec())?;
-
-        // Discover untrusted physical object candidates + explicit candidates.
-        let physical = self
-            .fabric
-            .list_untrusted_physical_object_candidates(self.object_format, MAX_GC_PHYSICAL_SCAN)?;
-        let mut size_by_oid: BTreeMap<GitOid, u64> = physical.into_iter().collect();
-        for oid in &options.extra_candidates {
+        // Concurrent writers can advance the authority head between initial
+        // head selection and `GraceState::load`'s ancestry check. Because no
+        // on-disk GC mutation happens before `GraceState::load` succeeds,
+        // re-select the current head up to a bounded retry count within the
+        // caller's live/cancellation budget before surfacing `StaleAuthorityBasis`.
+        const MAX_GC_BASIS_REFRESH_ATTEMPTS: usize = 4;
+        let mut basis_attempt = 0usize;
+        let (
+            authority_head,
+            generation,
+            initial_retained,
+            proposal,
+            epoch,
+            size_by_oid,
+            batch_seg_candidates,
+            initial_compacted_oids,
+            batch_seg_all_oids,
+            segment_only_paths,
+            mut grace,
+        ) = loop {
+            basis_attempt += 1;
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            if oid.algorithm() == self.object_format {
-                size_by_oid.entry(*oid).or_insert(0);
-                if size_by_oid.len() > MAX_GC_PHYSICAL_SCAN {
-                    return Err(StorageMaintenanceRefusal::InvalidQuery(
-                        "GC candidate bound exceeded",
-                    ));
+            let materialized = self
+                .materialize_admission_in(request)
+                .await
+                .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+            let authority_head = materialized.basis().id();
+            let generation = materialized.basis().generation().get();
+
+            let canonical_closure = materialized.selected_closure().closure().objects();
+            let mut initial_retained = canonical_closure.clone();
+            for &held in &options.held_objects {
+                initial_retained.insert(held);
+            }
+
+            // Compute deterministic canonical retention root digest over the
+            // immutable authority closure for `authority_head` (so repeated GC runs
+            // or extra transient `--hold` pins at the same authority head publish
+            // the exact same idempotent retention root; holds only tighten deletion).
+            let mut root_preimage = Vec::new();
+            root_preimage.extend_from_slice(b"fgit.gc.retention_root.v1\0");
+            root_preimage
+                .extend_from_slice(authority_head.as_internal_object_id().digest().as_bytes());
+            root_preimage.extend_from_slice(&generation.to_be_bytes());
+            for oid in canonical_closure {
+                root_preimage.extend_from_slice(oid.as_bytes());
+            }
+            let retention_root = sha256_type_digest(&root_preimage);
+            let proposal = RetentionRootProposal::new(authority_head, retention_root, Vec::new())?;
+            let epoch = GcEpoch::new(proposal.clone(), generation, GcRootClass::ALL.to_vec())?;
+
+            // Discover untrusted physical object candidates + batch-segment-only
+            // candidates + explicit candidates. Unreferenced objects stored only in
+            // batch `.seg` files must pass through the exact same grace-horizon,
+            // tombstone-log, and live-revalidation pipeline as loose objects before
+            // their `.seg` file may be unlinked (frankengit-pc9g).
+            let physical = self.fabric.list_untrusted_physical_object_candidates(
+                self.object_format,
+                MAX_GC_PHYSICAL_SCAN,
+            )?;
+            let mut size_by_oid: BTreeMap<GitOid, u64> = physical.into_iter().collect();
+            let batch_seg_candidates = self
+                .fabric
+                .list_batch_segment_candidates(MAX_GC_PHYSICAL_SCAN)?;
+            let initial_compacted_oids = self.fabric.active_compacted_object_ids()?;
+            let mut batch_seg_all_oids: BTreeSet<GitOid> = BTreeSet::new();
+            let mut segment_only_paths: BTreeMap<GitOid, PathBuf> = BTreeMap::new();
+            for (_name, path, _len, oids) in &batch_seg_candidates {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                for &oid in oids {
+                    if oid.algorithm() != self.object_format {
+                        continue;
+                    }
+                    batch_seg_all_oids.insert(oid);
+                    if size_by_oid.contains_key(&oid) || initial_compacted_oids.contains(&oid) {
+                        continue;
+                    }
+                    segment_only_paths
+                        .entry(oid)
+                        .or_insert_with(|| path.clone());
+                    size_by_oid.entry(oid).or_insert(0);
+                    if size_by_oid.len() > MAX_GC_PHYSICAL_SCAN {
+                        return Err(StorageMaintenanceRefusal::InvalidQuery(
+                            "GC candidate bound exceeded",
+                        ));
+                    }
                 }
             }
-        }
+            for oid in &options.extra_candidates {
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                if oid.algorithm() == self.object_format {
+                    size_by_oid.entry(*oid).or_insert(0);
+                    if size_by_oid.len() > MAX_GC_PHYSICAL_SCAN {
+                        return Err(StorageMaintenanceRefusal::InvalidQuery(
+                            "GC candidate bound exceeded",
+                        ));
+                    }
+                }
+            }
 
-        let mut grace = grace::GraceState::load(
-            self,
-            request,
-            authority_head,
-            generation,
-            options.apply,
-            &mut || live(),
-        )
-        .await?;
+            match grace::GraceState::load(
+                self,
+                request,
+                authority_head,
+                generation,
+                options.apply,
+                &mut || live(),
+            )
+            .await
+            {
+                Ok(grace) => {
+                    break (
+                        authority_head,
+                        generation,
+                        initial_retained,
+                        proposal,
+                        epoch,
+                        size_by_oid,
+                        batch_seg_candidates,
+                        initial_compacted_oids,
+                        batch_seg_all_oids,
+                        segment_only_paths,
+                        grace,
+                    );
+                }
+                Err(StorageMaintenanceRefusal::StaleAuthorityBasis { .. })
+                    if basis_attempt < MAX_GC_BASIS_REFRESH_ATTEMPTS =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let present = size_by_oid.keys().copied().collect();
         grace.retain_candidates(&present);
         let mut candidates = Vec::with_capacity(size_by_oid.len());
+        let mut horizon_by_oid: BTreeMap<GitOid, u64> = BTreeMap::new();
         for &oid in size_by_oid.keys() {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            candidates.push(grace.observe(
-                self,
-                oid,
-                initial_retained.contains(&oid),
-                options.grace_generations,
-            )?);
+            let candidate = if let Some(seg_path) = segment_only_paths.get(&oid) {
+                grace.observe_at_path(
+                    self,
+                    oid,
+                    seg_path,
+                    initial_retained.contains(&oid),
+                    options.grace_generations,
+                )?
+            } else {
+                grace.observe(
+                    self,
+                    oid,
+                    initial_retained.contains(&oid),
+                    options.grace_generations,
+                )?
+            };
+            horizon_by_oid.insert(oid, candidate.horizons().latest());
+            candidates.push(candidate);
         }
-        grace.prepare_sweep(&mut || live())?;
+
+        // A batch `.seg` file can only be unlinked as a whole unit when every
+        // contained OID is either compacted or unreachable-and-matured. Keep
+        // mature grace observations for segment-only OIDs whose `.seg` still
+        // carries a retained or in-grace sibling so siblings never livelock.
+        let mut unit_eligible_batch_oids: BTreeSet<GitOid> = BTreeSet::new();
+        for (_name, _path, _len, oids) in &batch_seg_candidates {
+            if oids.is_empty() {
+                continue;
+            }
+            let unit_ready = oids.iter().all(|oid| {
+                initial_compacted_oids.contains(oid)
+                    || (!initial_retained.contains(oid)
+                        && horizon_by_oid.get(oid).is_some_and(|&h| h <= generation))
+            });
+            if unit_ready {
+                unit_eligible_batch_oids.extend(oids.iter().copied());
+            }
+        }
+        let mut deferred_segment_oids: BTreeSet<GitOid> = BTreeSet::new();
+        for &oid in segment_only_paths.keys() {
+            if !initial_retained.contains(&oid)
+                && horizon_by_oid.get(&oid).is_some_and(|&h| h <= generation)
+                && !unit_eligible_batch_oids.contains(&oid)
+            {
+                deferred_segment_oids.insert(oid);
+            }
+        }
+        grace.prepare_sweep_retaining(&deferred_segment_oids, &mut || live())?;
+        if !deferred_segment_oids.is_empty() {
+            let deferred_horizon = generation.saturating_add(1);
+            for candidate in &mut candidates {
+                if deferred_segment_oids.contains(&candidate.identity()) {
+                    *candidate = GcCandidate::new(
+                        candidate.identity(),
+                        GcCreationReceipt::new(authority_head, generation),
+                        GcGraceHorizons::new(
+                            deferred_horizon,
+                            deferred_horizon,
+                            deferred_horizon,
+                            deferred_horizon,
+                            deferred_horizon,
+                        ),
+                    );
+                }
+            }
+        }
         let total_candidates = candidates.len();
 
         let authority = NodeGcAuthority {
@@ -511,6 +675,7 @@ impl OneNode {
         let mut physically_deleted_objects = 0_usize;
         let mut reclaimable_object_bytes = 0_u64;
         let mut freed_object_bytes = 0_u64;
+        let mut matured_segment_oids: BTreeSet<GitOid> = BTreeSet::new();
 
         loop {
             if !live() {
@@ -527,11 +692,35 @@ impl OneNode {
             // Acquire the exclusive publication fence ONLY on pages that
             // actually contain unretained physical object candidates so normal
             // GC runs (e.g. derived-index GC with zero orphan Git objects)
-            // never contend with concurrent durable writers (frankengit-i4ot),
-            // while still fencing async revalidation + unlink with zero nested
-            // `block_on` calls whenever physical deletion is possible.
-            let page_needs_delete_fence = options.apply
+            // never contend with concurrent durable writers (frankengit-i4ot).
+            // Before acquiring the exclusive lease, pre-warm the authority
+            // projection without holding LOCK_EX so the locked final
+            // revalidation does an O(1) head check instead of a full catch-up
+            // replay while blocking writers; if catch-up shows every candidate
+            // on the page is already retained, skip the exclusive lease.
+            let mut page_needs_delete_fence = options.apply
                 && authority.page_has_unretained_candidates(after, options.max_candidates);
+            let mut prewarmed = false;
+            if page_needs_delete_fence {
+                let prewarm = self.materialize_admission_in(request).await.map_err(|_| {
+                    StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
+                })?;
+                if !live() {
+                    return Err(StorageMaintenanceRefusal::Cancelled);
+                }
+                let mut prewarm_retained = prewarm.selected_closure().closure().objects().clone();
+                for &held in &options.held_objects {
+                    prewarm_retained.insert(held);
+                }
+                *authority.revalidated_head.borrow_mut() = prewarm.basis().id();
+                *authority.revalidated_retained.borrow_mut() = prewarm_retained;
+                prewarmed = true;
+                page_needs_delete_fence = authority
+                    .page_has_unretained_candidates_after_revalidation(
+                        after,
+                        options.max_candidates,
+                    );
+            }
             let (_lease_guard, lease_failure) = if page_needs_delete_fence {
                 match self.try_object_gc_lease() {
                     Ok(lease) => (Some(lease), None),
@@ -547,7 +736,7 @@ impl OneNode {
                 // unlink is permitted on this page.
                 (None, Some(LeaseFailure::Busy))
             };
-            if page_needs_delete_fence || hook_ran {
+            if _lease_guard.is_some() || (hook_ran && !prewarmed) {
                 let fresh = self.materialize_admission_in(request).await.map_err(|_| {
                     StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
                 })?;
@@ -595,16 +784,29 @@ impl OneNode {
                     GcCandidateDisposition::Tombstoned { .. } => {
                         tombstoned_in_grace = tombstoned_in_grace.saturating_add(1);
                     }
-                    GcCandidateDisposition::PhysicalDeletionUnsupported { .. } => {
+                    GcCandidateDisposition::PhysicalDeletionUnsupported { identity } => {
                         // Dry-run mode: passed exact mark, grace, AND live revalidation!
                         reclaimable_object_bytes = reclaimable_object_bytes.saturating_add(sz);
+                        if batch_seg_all_oids.contains(identity) {
+                            matured_segment_oids.insert(*identity);
+                        }
                     }
-                    GcCandidateDisposition::PhysicallyDeleted { .. } => {
+                    GcCandidateDisposition::PhysicallyDeleted { identity } => {
                         physically_deleted_objects = physically_deleted_objects.saturating_add(1);
                         reclaimable_object_bytes = reclaimable_object_bytes.saturating_add(sz);
                         freed_object_bytes = freed_object_bytes.saturating_add(sz);
+                        if batch_seg_all_oids.contains(identity) {
+                            matured_segment_oids.insert(*identity);
+                        }
                     }
-                    GcCandidateDisposition::AlreadyPhysicallyAbsent { .. } => {}
+                    GcCandidateDisposition::AlreadyPhysicallyAbsent { identity } => {
+                        // Segment-only unreachable object passed exact mark,
+                        // tombstone, grace, exclusive-fence live revalidation,
+                        // and `permits_placement_deletion` (`placement_unchanged`).
+                        if segment_only_paths.contains_key(identity) {
+                            matured_segment_oids.insert(*identity);
+                        }
+                    }
                 }
             }
             let remaining = report.remaining_candidates;
@@ -640,6 +842,7 @@ impl OneNode {
             .sweep_superseded_microsegment_artifacts_in(
                 request,
                 &options.held_objects,
+                &matured_segment_oids,
                 options.apply,
                 &mut || live(),
             )
@@ -789,8 +992,7 @@ impl OneNode {
                 }
                 if self.fabric.verify_compacted_object_readback(oid).is_ok() {
                     summary.reclaimable_objects = summary.reclaimable_objects.saturating_add(1);
-                    summary.reclaimable_bytes =
-                        summary.reclaimable_bytes.saturating_add(loose_len);
+                    summary.reclaimable_bytes = summary.reclaimable_bytes.saturating_add(loose_len);
                 }
             }
             return Ok(summary);
@@ -861,11 +1063,11 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
         held_objects: &BTreeSet<GitOid>,
+        matured_segment_oids: &BTreeSet<GitOid>,
         apply: bool,
         live: &mut impl FnMut() -> bool,
     ) -> Result<MicrosegmentArtifactGcSummary, StorageMaintenanceRefusal> {
         use std::fs;
-        use std::path::PathBuf;
 
         use super::raptorq_repair::{parse_manifest_id_hex, read_manifest_bounded_for_gc};
 
@@ -1022,7 +1224,8 @@ impl OneNode {
                 continue;
             }
             let all_superseded = oids.iter().all(|oid| {
-                !initial_retained.contains(oid) || initial_compacted_oids.contains(oid)
+                initial_compacted_oids.contains(oid)
+                    || (!initial_retained.contains(oid) && matured_segment_oids.contains(oid))
             });
             if all_superseded {
                 superseded_batch_segs.push((name, len, oids));
@@ -1147,10 +1350,11 @@ impl OneNode {
                 if !live() {
                     return Err(StorageMaintenanceRefusal::Cancelled);
                 }
-                if fresh_retained.contains(oid)
-                    && (!fresh_compacted_oids.contains(oid)
-                        || self.fabric.verify_compacted_object_readback(*oid).is_err())
-                {
+                let covered_by_compaction = fresh_compacted_oids.contains(oid)
+                    && self.fabric.verify_compacted_object_readback(*oid).is_ok();
+                let matured_unreferenced =
+                    !fresh_retained.contains(oid) && matured_segment_oids.contains(oid);
+                if !covered_by_compaction && !matured_unreferenced {
                     safe_to_remove = false;
                     break;
                 }
@@ -1195,20 +1399,18 @@ impl OneNode {
             use std::time::Duration;
 
             use crate::releases_attachments::custody::{
-                CustodyDomain, ForgeCustodyStore, HARD_MAX_CUSTODY_BYTES,
-                custody_root_if_present,
+                CustodyDomain, ForgeCustodyStore, HARD_MAX_CUSTODY_BYTES, custody_root_if_present,
             };
 
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
-            let Some(_root) =
-                custody_root_if_present(self.storage_root()).map_err(|err| {
-                    StorageMaintenanceRefusal::Io {
-                        operation: "inspect_forge_custody_root",
-                        detail: err.to_string(),
-                    }
-                })?
+            let Some(_root) = custody_root_if_present(self.storage_root()).map_err(|err| {
+                StorageMaintenanceRefusal::Io {
+                    operation: "inspect_forge_custody_root",
+                    detail: err.to_string(),
+                }
+            })?
             else {
                 return Ok(ForgeCustodyGcSummary::default());
             };
@@ -1570,6 +1772,7 @@ mod microsegment_gc_tests {
                 .runtime()
                 .block_on(node.sweep_superseded_microsegment_artifacts_in(
                     &node.request_context(),
+                    &BTreeSet::new(),
                     &BTreeSet::new(),
                     true,
                     &mut || true,

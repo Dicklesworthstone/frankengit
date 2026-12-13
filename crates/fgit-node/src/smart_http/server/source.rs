@@ -182,10 +182,14 @@ impl<'a> Request<'a> {
             RequestKind::Refs(request) if request.is_create() => Some(SOURCE_BRANCH_CREATE),
             RequestKind::Refs(request) => (!request.is_mutation()).then_some(SOURCE_READ),
             RequestKind::Tags(request) => (!request.is_mutation()).then_some(SOURCE_READ),
-            RequestKind::History(_)
-            | RequestKind::Historical(_)
-            | RequestKind::BrowseApi(_)
-            | RequestKind::Review(_) => Some(SOURCE_HISTORY_READ),
+            RequestKind::BrowseApi(request) => Some(if request.requires_history_read() {
+                SOURCE_HISTORY_READ
+            } else {
+                SOURCE_READ
+            }),
+            RequestKind::History(_) | RequestKind::Historical(_) | RequestKind::Review(_) => {
+                Some(SOURCE_HISTORY_READ)
+            }
             RequestKind::Change(request) => Some(if request.is_mutation() {
                 SOURCE_PUBLISH
             } else {
@@ -212,13 +216,11 @@ impl<'a> Request<'a> {
         matches!(&self.0, RequestKind::Refs(request) if request.is_create())
     }
     fn requires_history_read(&self) -> bool {
-        matches!(
-            &self.0,
-            RequestKind::History(_)
-                | RequestKind::Historical(_)
-                | RequestKind::BrowseApi(_)
-                | RequestKind::Review(_)
-        )
+        match &self.0 {
+            RequestKind::History(_) | RequestKind::Historical(_) | RequestKind::Review(_) => true,
+            RequestKind::BrowseApi(request) => request.requires_history_read(),
+            _ => false,
+        }
     }
     /// Only exact-patch preparation and supplied-bundle inspection belong to
     /// the candidate scope; other nonpublishing source routes stay excluded.

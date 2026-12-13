@@ -178,9 +178,20 @@ export async function reserve(loaded, state, index, operation, life) {
   const started={schema:'frankengit-branch-bootstrap-attempt-v1',plan_sha256:loaded.confirm,
     sequence:state.attempts+1,previous_sha256:state.tip,step:index,key:loaded.requests[index].key,operation};
   const bytes=encode(started);if(bytes.length>1024||state.bytes+bytes.length+L.result>L.journalBytes)fail('journal_bytes');
-  life.check();await guard(loaded);const root=join(loaded.root,'journal',attemptName(state.attempts));
-  await mkdir(root,{mode:0o700});const identity=await directory(root);await syncDirectory(dirname(root));
-  await saveOperatorRecord(join(root,'started.json'),bytes,life.check);await guard(loaded);await directory(root,identity);life.check();
+  life.check();
+  await guard(loaded);
+  const root=join(loaded.root,'journal',attemptName(state.attempts));
+  life.check();
+  await mkdir(root,{mode:0o700});
+  // Creating the exclusive slot commits us to finishing its bounded start
+  // record. A cancellation between mkdir and the write would leave a gap
+  // indistinguishable from torn custody. Still stop before any dispatch.
+  const identity=await directory(root);
+  await syncDirectory(dirname(root));
+  await saveOperatorRecord(join(root,'started.json'),bytes);
+  await guard(loaded);
+  await directory(root,identity);
+  life.check();
   return {root,identity,sha256:hash(bytes),started};
 }
 export async function finishAttempt(loaded, reservation, result, error=null) {

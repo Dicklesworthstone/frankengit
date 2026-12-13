@@ -268,8 +268,10 @@ impl LocalFilesystemFabric {
     /// generation under strict monotonic anti-rollback protection (`INV-012`).
     ///
     /// Fails closed if existing compaction state is corrupt, if `authority_generation`
-    /// moved backwards, or if any referenced manifest or `.seg` file fails full
-    /// cryptographic verification.
+    /// moved backwards, or if any referenced manifest or `.seg` file fails O(index)
+    /// structural, Merkle-root, and manifest-digest verification (individual object
+    /// reads additionally re-verify each record's Merkle leaf, `ObjectEnvelope`,
+    /// native `GitOid`, and SHA-256 payload commitment on every read).
     pub fn activate_compaction_generation(
         &self,
         request: &CompactionActivationRequest,
@@ -543,6 +545,12 @@ impl LocalFilesystemFabric {
         cache.active_info = Some(info);
         cache.locations = locations;
         Ok(())
+    }
+
+    pub(super) fn evict_compacted_object(&self, identity: GitOid) {
+        if let Ok(mut cache) = self.compacted_cache.write() {
+            cache.locations.remove(&identity);
+        }
     }
 
     pub(super) fn lookup_compacted_location(

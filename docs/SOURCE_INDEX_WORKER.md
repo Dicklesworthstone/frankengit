@@ -43,6 +43,41 @@ Namespace binding includes tenant, repository, incarnation and object format.
 Missing, malformed, foreign, reordered or truncated progress refuses; `init`
 refuses an existing checkpoint. No repository is created or reset.
 
+### Maintain a Unicode index
+
+Without a token selector the worker creates an ASCII index on an uninitialized
+ref and preserves the authenticated profile of every existing index. To require
+Unicode on every selected ref, put the selector before the node root.
+
+```bash
+env fg index maintain --token-profile unicode-word-postings-v1 \
+  "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 \
+  "$PROGRESS_DIR" init 1 0 refs/heads/main
+env fg index maintain --token-profile unicode-word-postings-v1 \
+  "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" sha1 \
+  "$PROGRESS_DIR" resume 1 0 refs/heads/main
+```
+
+For `fg serve-http` and `fg mcp`, add
+`--index-token-profile unicode-word-postings-v1` to the existing
+`--index-profile lexical` or `--index-profile both` options. The other
+supported value is `ascii-word-postings-v1`. Only the lexical controller
+gets this requirement. Symbol-only workers refuse a token selector. A read
+still needs its own authorization and matching [query profile](UNICODE_SOURCE_SEARCH.md).
+
+An explicit selector also applies when the index is already current. If the
+active generation uses another profile, the attempt refuses before staging.
+For a migration, stop the owner, resolve any pending publication and
+[rebuild against the exact predecessor](UNICODE_SOURCE_SEARCH.md#build-or-rebuild-explicitly).
+An existing unpinned worker can resume unchanged and inherit the new profile.
+
+Repeat the original selector (or its absence) on every resume. Pinned workers
+append a space and `ascii1` or `unicode1` to the lexical progress binding.
+Unpinned and symbol checkpoint bytes keep their original format. A different
+binding refuses without changing the checkpoint. Never discard progress to
+switch profiles. These options leave whole-tree limits, scoped heads and the
+generation authority unchanged.
+
 Create `$PROGRESS_DIR/stop` for cooperative stop. Neither its contents nor any
 symlink target is read. The controller checks between attempts, during runtime
 waits, and while a native future is pending. It cancels the original context,
@@ -57,11 +92,12 @@ The HTTP server can own lexical and Rust-symbol controllers throughout its
 serving lifetime. Enable one profile or both, with a fixed set of refs. Each
 controller opens a separate node-owned database/request lane against the same
 existing repository, using the listener's exact repository incarnation and
-inherited runtime policy.
+inherited runtime policy. The examples use `env fg` to run the executable
+on PATH even in shells where `fg` controls background jobs.
 
 ```bash
 mkdir -m 700 "$PROGRESS_DIR"
-fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
+env fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
   --trusted-local --credentials-file "$CREDENTIALS_FILE" \
   --allow-source --allow-receive --continuous --stop-file "$HTTP_STOP_FILE" \
   --index-state-dir "$PROGRESS_DIR" --index-state init \
@@ -84,7 +120,7 @@ service. Supply a separate existing private directory for each profile:
 
 ```bash
 mkdir -m 700 "$LEXICAL_PROGRESS_DIR" "$SYMBOL_PROGRESS_DIR"
-fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
+env fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
   --trusted-local --credentials-file "$CREDENTIALS_FILE" \
   --allow-source --allow-receive --continuous --stop-file "$HTTP_STOP_FILE" \
   --index-profile both --index-format sha1 --index-state init \
@@ -92,6 +128,16 @@ fg serve-http "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" 127.0.0.1:8080 \
   --index-symbol-state-dir "$SYMBOL_PROGRESS_DIR" \
   --index-ref refs/heads/main --index-interval-secs 5
 ```
+
+To accept a push with a 45 MiB blob, add `--receive-max-blob-mib 64` to the
+HTTP command on both initial startup and restart. The workers inherit that
+node's stored-object allowance. The per-file indexing limit still applies.
+In a combined search, check each channel's `coverage_complete` and
+`omissions` even when both indexes name the requested commit. A large Rust
+file can be omitted from both channels while another file with too many
+declarations remains searchable by content.
+The [native search campaign](../scripts/e2e/suites/search/initial_retrieval_cli.sh)
+checks these cases after two pushes and a restart in both object formats.
 
 `--index-state-dir` owns lexical progress in this mode, and
 `--index-symbol-state-dir` owns symbol progress. The extra symbol directory is
@@ -212,7 +258,7 @@ terminal result, preserving pending candidates and checkpoint floors.
 
 ## Candidate recording BEFORE publication
 
-Maintenance now calls `reconcile_source_index_guarded_local_in`, which carries
+Lexical maintenance calls `reconcile_source_index_with_metadata_local_in`, which carries
 one write-ahead barrier through both native build and refresh. After complete
 verified preparation, and BEFORE any successor index put or root write, the
 barrier durably records the ORIGINAL candidate. A failed barrier prevents those
@@ -285,6 +331,14 @@ catches up. Default revalidated search may continue across forge-only authority
 changes after it proves the indexed commit is still current; explicit exact
 queries retain their stricter source-head pin. `observed_current` describes the
 selected observation, not guaranteed freshness when the observation is emitted.
+
+For a Unicode index, `observed_current` names the actual `token_profile`
+and returns schema 3 with complete coverage or schema 4 with omissions.
+This also applies to inherited profiles and no-op observations after restart.
+ASCII and symbol observations keep their original fields for complete coverage
+and use schema 2 for omissions. Partial observations include
+`coverage_complete: false`, `omitted_files` and `omitted_source_bytes`.
+Read the corresponding generation for individual omission reasons.
 
 Output is bounded JSON per result, with raw reference hex and available source/
 index identities. `preparation_recovered` is not itself an index-freshness claim.

@@ -27,6 +27,26 @@ pub const PROFILE: &str = "source-initial-retrieval-v1";
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Whole-file omissions in one prepared index, returned only after its
+/// activation is confirmed. The counts cover the selected corpus, including
+/// repeated blobs at different paths. They do not describe query pagination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexCoverage {
+    pub omitted_files: usize,
+    pub omitted_source_bytes: usize,
+}
+
+impl IndexCoverage {
+    /// Called on the final, validated manifest. Its aggregate source budget
+    /// already bounds the sum. Never re-read a possibly newer index head.
+    pub(crate) fn from_sizes(sizes: impl ExactSizeIterator<Item = usize>) -> Self {
+        Self {
+            omitted_files: sizes.len(),
+            omitted_source_bytes: sizes.sum(),
+        }
+    }
+}
+
 /// Optional means ONLY uninitialized/stale symbol indexes may be omitted.
 /// Corruption, cancellation, source movement and checkpoint failures are errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

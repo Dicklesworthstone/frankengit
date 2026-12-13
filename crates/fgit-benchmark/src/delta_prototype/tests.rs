@@ -304,3 +304,102 @@ fn integration_large_rewritten_file_and_binary_heavy_histories() {
         assert!(r.bytes_exact_across_passes);
     }
 }
+
+#[test]
+fn fg_root_corpus_reads_pc9g_batch_microsegments_read_only() {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use fgit_object_fabric::local::compacted_segment_limits;
+    use fgit_object_fabric::{
+        CryptoDigest, DigestAlgorithm, MicrosegmentBuilder, ObjectEnvelope, ObjectKind,
+        SegmentLimits, SegmentRecordInput,
+    };
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let root = std::env::temp_dir().join(format!(
+        "frankengit-delta-proto-seg-root-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+
+    let namespace = b"proto-seg-ns".to_vec();
+    let ns_hex: String = namespace.iter().map(|b| format!("{b:02x}")).collect();
+    let seg_dir = root.join("segments").join(&ns_hex);
+    fs::create_dir_all(&seg_dir).expect("create segments dir");
+
+    let seg_limits = compacted_segment_limits(&SegmentLimits::default());
+    let mut records = Vec::new();
+    let mut base_lines = String::new();
+    for i in 0..16usize {
+        base_lines.push_str(&format!(
+            "line-{i:04}: delta prototype segment test payload\n"
+        ));
+        let payload = base_lines.as_bytes().to_vec();
+        let oid =
+            super::codec::compute_native_oid(GitHashAlgorithm::Sha1, ObjectType::Blob, &payload);
+        let commitment = CryptoDigest
+            .payload_commitment(ObjectKind::Blob, &payload)
+            .expect("commitment");
+        let envelope = ObjectEnvelope::new(
+            namespace.clone(),
+            oid,
+            ObjectKind::Blob,
+            u64::try_from(payload.len()).expect("len"),
+            commitment,
+            b"raw".to_vec(),
+            commitment,
+            None,
+            &seg_limits,
+        )
+        .expect("envelope");
+        records.push((oid, SegmentRecordInput { envelope, payload }));
+    }
+    records.sort_by_key(|(oid, _)| *oid);
+    let mut builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits);
+    for (_, rec) in records {
+        builder.push(rec).expect("push record");
+    }
+    let segment = builder.build().expect("build microsegment");
+    let seg_hex: String = segment
+        .segment_digest()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let seg_path = seg_dir.join(format!("{seg_hex}.seg"));
+    let seg_len = segment.as_bytes().len() as u64;
+    fs::write(&seg_path, segment.as_bytes()).expect("write segment");
+
+    // Deliberately NO objects/ directory: proves open_fg_root reads pc9g segments via LocalFilesystemFabric.
+    assert!(!root.join("objects").exists());
+    let corpus = ObjectCorpus::open_fg_root(&root, Some(512)).expect("open pc9g segment fg root");
+    assert_eq!(corpus.algorithm, GitHashAlgorithm::Sha1);
+    assert_eq!(corpus.objects.len(), 16);
+    let total_baseline: u64 = corpus.objects.iter().map(|m| m.baseline_fgob_bytes).sum();
+    assert_eq!(
+        total_baseline, seg_len,
+        "sum of amortized baseline bytes must equal exact .seg file length"
+    );
+    assert!(
+        !root.join("objects").exists(),
+        "open_fg_root must remain strictly read-only"
+    );
+
+    let cfg = PrototypeRunConfig {
+        sha: "seg-test-sha".to_owned(),
+        repo: "pc9g-segment-fixture".to_owned(),
+        corpus_class: "many_small_repositories".to_owned(),
+        commit: "0000000000000000000000000000000000000000".to_owned(),
+        threads: 2,
+        aa_passes: 2,
+    };
+    let results = run_all_candidates(&corpus, &cfg).expect("run candidates on pc9g root");
+    assert_eq!(results.len(), 9);
+    for r in &results {
+        assert_eq!(r.primary.oid_mismatches, 0);
+        assert!(r.bytes_exact_across_passes);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

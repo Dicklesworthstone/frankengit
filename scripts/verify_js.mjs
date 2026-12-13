@@ -100,7 +100,9 @@ async function initialize() {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(revision)) throw new Error('JS verification cannot bind a source revision');
   const dirty = await metadata(['status', '--porcelain', '--untracked-files=normal']) !== '';
   initialization.signal.throwIfAborted();
-  temporary = await mkdtemp(join(await realpath(tmpdir()), 'fg-js-verification-'));
+  // Chromium creates its own directory and SingletonSocket below TMPDIR.
+  // Keep the private directory short without redirecting the caller's scratch space.
+  temporary = await mkdtemp(join(await realpath(tmpdir()), 'fgjs-'));
   await chmod(temporary, 0o700);
   initialization.signal.throwIfAborted();
   const runtimeFlags = scope === 'scripts' ? ['--experimental-vm-modules'] : [];

@@ -325,10 +325,10 @@ impl LocalFilesystemFabric {
         let prepared = (|| {
             let id = Self::object_envelope_id(object)?;
             let placement = self.placement_for(id)?;
-            match self.load_object(object.identity()) {
-                Ok(existing) if existing == *object => return Ok((placement, None)),
-                Ok(_) => return Err(StoreRefusal::StoredObjectIdentityCollision),
-                Err(StoreRefusal::ObjectAbsent) => {}
+            match self.load_existing_for_loose_placement(object.identity()) {
+                Ok(Some(existing)) if existing == *object => return Ok((placement, None)),
+                Ok(Some(_)) => return Err(StoreRefusal::StoredObjectIdentityCollision),
+                Ok(None) => {}
                 Err(error) => return Err(error),
             }
             let reservation = ObjectAdmission {
@@ -582,6 +582,22 @@ impl SyncedBatch {
             return Err(StoreRefusal::StoredObjectIdentityCollision);
         }
         Ok(Some(object))
+    }
+
+    /// Exact physical bytes on disk of newly written staged objects in this
+    /// batch (excluding already-present objects). Matches the exact byte delta
+    /// added to `objects/` upon publication (`frankengit-epic-zy8q.38`).
+    #[must_use]
+    pub fn staged_physical_bytes(&self) -> u64 {
+        let mut total = 0_u64;
+        for entry in &self.pending.entries {
+            if let PendingPlacement::Written { stage, .. } = entry
+                && let Ok(meta) = std::fs::symlink_metadata(stage.path())
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+        total
     }
 
     /// Aborts every reservation and removes every staged file. Links nothing.

@@ -248,6 +248,135 @@ fn assert_interruptible_checkpoint_read(node: &OneNode, root: &Path, format: Git
 }
 
 #[test]
+fn current_admission_is_exact_and_interruptible_across_sparse_history() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let oid = |n: u32| {
+            let width = format.digest_len() * 2;
+            GitOid::from_hex(format, &format!("{n:0width$x}")).unwrap()
+        };
+        let admitted = PermittedObjectClosure::new((1..=16_384).map(|n| oid(2 * n)).collect());
+        let source = MemorySource::new(format);
+        let check = |ids: &[GitOid]| {
+            persistence::sorted_oids_subset_of(ids.iter(), &admitted, &|| source.checkpoint())
+        };
+        let last = oid(32_768);
+        // The first two IDs have a long historical gap between them. A
+        // checkpoint only on every 4096th requested ID cannot interrupt it.
+        let sparse = [oid(2), last];
+        source.stop_at.set(2);
+        assert!(matches!(check(&sparse), Err(error) if error.ended_at_deadline()));
+        source.stop_at.set(usize::MAX);
+        assert!(check(&sparse).unwrap());
+        let sha1 = GitOid::from_hex(GitHashAlgorithm::Sha1, &"01".repeat(20)).unwrap();
+        let sha256 = GitOid::from_hex(GitHashAlgorithm::Sha256, &"01".repeat(32)).unwrap();
+        let (native, foreign) = match format {
+            GitHashAlgorithm::Sha1 => (sha1, sha256),
+            GitHashAlgorithm::Sha256 => (sha256, sha1),
+        };
+        let single = PermittedObjectClosure::new(BTreeSet::from([native]));
+        for id in [native, foreign] {
+            assert_eq!(
+                persistence::sorted_oids_subset_of([id].iter(), &single, &|| Ok(())).unwrap(),
+                id == native
+            );
+        }
+        for ids in [
+            vec![],
+            vec![oid(1)],
+            vec![oid(2), oid(32_767), last],
+            vec![oid(2), oid(32_770)],
+            vec![oid(16_384), last],
+            vec![foreign],
+            admitted.objects().iter().copied().collect(),
+            (1..=16_385).map(|n| oid(n * 2)).collect(),
+        ] {
+            let expected = ids.iter().all(|id| admitted.objects().contains(id));
+            assert_eq!(check(&ids).unwrap(), expected);
+            let set: BTreeSet<_> = ids.iter().copied().collect();
+            assert_eq!(
+                persistence::sorted_oids_subset_of(set.iter(), &admitted, &|| source.checkpoint())
+                    .unwrap(),
+                expected
+            );
+        }
+
+        // The retained side fits in one poll interval, but the merge
+        // visits twice as many admitted entries, with no long gap.
+        let alternating: Vec<_> = (1..=4096).map(|n| oid(n * 4)).collect();
+        source.polls.set(0);
+        source.stop_at.set(2);
+        assert!(matches!(check(&alternating), Err(error) if error.ended_at_deadline()));
+        source.stop_at.set(usize::MAX);
+        assert!(check(&alternating).unwrap());
+    }
+}
+
+#[test]
+fn cached_ancestry_follows_merge_parents_and_tags_with_a_hard_stop() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut source = MemorySource::new(format);
+        let tree = source.tree(&[]);
+        let base = source.commit(tree, &[]);
+        let side = source.commit(tree, &[base]);
+        let other = source.commit(tree, &[side]);
+        let merge = source.commit(tree, &[base, side]);
+        let tag = source.put(ObjectType::Tag, tag_bytes(merge, "commit"));
+        let graph = project_visible_graph(
+            &source,
+            &source.admitted(),
+            [tag, other],
+            &PackLimits::default(),
+        )
+        .unwrap();
+        source.reads.borrow_mut().clear();
+        let prove = |roots: &[GitOid], boundary: &[GitOid]| {
+            previous_roots_reachable(
+                &source,
+                &graph.objects,
+                roots,
+                boundary.iter().copied().collect(),
+            )
+        };
+        let roots = [tag, base, side, side];
+        source.polls.set(0);
+        assert!(prove(&roots, &[tag]).unwrap());
+        let polls = source.polls.get();
+        assert!(polls > 1);
+        for stop in 1..=polls {
+            source.polls.set(0);
+            source.stop_at.set(stop);
+            assert!(matches!(prove(&roots, &[tag]), Err(e) if e.ended_at_deadline()));
+            assert_eq!(source.polls.get(), stop);
+        }
+        source.stop_at.set(usize::MAX);
+        // A sibling with the very same tree and a tag's target provide
+        // no path to the sibling or to the tag itself.
+        assert!(!prove(&[side, other], &[tag]).unwrap());
+        assert!(!prove(&[tag], &[merge]).unwrap());
+        assert!(!prove(&[side], &[]).unwrap());
+        assert!(source.reads.borrow().is_empty());
+        assert!(source.header_reads.borrow().is_empty());
+
+        // Each non-root commit contributes its tree and one parent.
+        let mut chain = vec![base];
+        for _ in 0..=MAX_RETAINED_ANCESTRY_EDGES / 2 {
+            chain.push(source.commit(tree, &[*chain.last().unwrap()]));
+        }
+        let tip = *chain.last().unwrap();
+        let history =
+            project_visible_graph(&source, &source.admitted(), [tip], &PackLimits::default())
+                .unwrap();
+        let retained = |old| {
+            previous_roots_reachable(&source, &history.objects, &[old], BTreeSet::from([tip]))
+                .unwrap()
+        };
+        assert!(retained(chain[1]));
+        assert!(!retained(base));
+        assert!(history.closure.objects().contains(&base));
+    }
+}
+
+#[test]
 fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let Fixture {
@@ -334,6 +463,21 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
             1
         );
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // Rediscovering an old root through two parents after removing
+        // its branch must preserve the saved checkpoint and all indexes.
+        let alias = b"refs/heads/merged";
+        push_ref_with_objects(&node, zero_oid(format), base, alias, &[], b"add-merged");
+        let with_alias = prepare(&node).unwrap();
+        assert_rebound_projection(&node, &warm, &with_alias);
+        delete_named_ref(&node, base, alias, b"remove-merged");
+        let removed = prepare(&node).unwrap();
+        assert_rebound_projection(&node, &with_alias, &removed);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &removed, "merged branch removed");
+        let stats = node.upload_visibility_persistence_stats();
+        assert_eq!(stats.incremental_deltas, 4);
+        assert_eq!(stats.full_walks, 1);
+        assert_eq!(stats.persisted_writes, 1);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         node.shutdown().unwrap();
 
         let mut restarted = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
@@ -408,6 +552,57 @@ fn large_checkpoint_survives_small_advances_and_restart_but_never_a_reversal() {
             1
         );
         check.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn adding_an_existing_ancestor_as_a_root_shares_indexes_and_saves_the_new_binding() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let Fixture {
+            scratch,
+            node,
+            ancestor,
+            ..
+        } = super::super::fixture_with_configuration(format, b"old".to_vec(), |cfg| {
+            cfg.with_persistent_upload_visibility(true)
+        });
+        let first = prepare(&node).unwrap();
+        let cache = &node.service_config.upload_visibility_cache;
+        let before = cache.entry.read().unwrap().as_ref().unwrap().clone();
+        push_ref_with_objects(
+            &node,
+            zero_oid(format),
+            ancestor,
+            b"refs/tags/baseline",
+            &[],
+            b"visibility-existing-ancestor",
+        );
+        let next = prepare(&node).unwrap();
+        let after = cache.entry.read().unwrap().as_ref().unwrap().clone();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(&before.tag_targets, &after.tag_targets));
+        assert_ne!(
+            before.key.as_ref().unwrap().roots,
+            after.key.as_ref().unwrap().roots
+        );
+        assert_rebound_projection(&node, &first, &next);
+        assert_bit_identical_to_fresh_oracle(&scratch.0, format, &next, "existing ancestor");
+        assert_eq!(
+            node.upload_visibility_persistence_stats()
+                .incremental_deltas,
+            1
+        );
+        node.shutdown().unwrap();
+
+        let cold = OneNode::open_existing(persistent_config(&scratch.0, format)).unwrap();
+        let restored = prepare(&cold).unwrap();
+        assert_eq!(cold.upload_visibility_persistence_stats().persisted_hits, 1);
+        assert_same_projection(&next, &restored);
+        assert_eq!(
+            next.repository().advertised_refs(),
+            restored.repository().advertised_refs()
+        );
+        cold.shutdown().unwrap();
     }
 }
 
@@ -541,6 +736,9 @@ fn differential_push_sequence_including_force_push_and_ref_deletions() {
             3
         );
         assert_eq!(step4.tags.peels.get(&tag_id), Some(&commit3_id));
+        assert!(!step3.objects.contains_key(&tag_id));
+        assert!(!Arc::ptr_eq(&step3.objects, &step4.objects));
+        assert!(Arc::ptr_eq(&step3.path_hashes, &step4.path_hashes));
         drop(hidden);
         assert_bit_identical_to_fresh_oracle(&scratch.0, format, &step4, "4-annotated-tag");
 

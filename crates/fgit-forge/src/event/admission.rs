@@ -125,6 +125,15 @@ pub const fn classify_event(
             ForgeEventPayload::RepositoryOwnershipChangedNative(_) => {
                 ForgeOperation::RepositoryOwnershipChange
             }
+            ForgeEventPayload::RepositoryAccessChangedNative(_) => {
+                ForgeOperation::RepositoryAccessChange
+            }
+            ForgeEventPayload::ExternalSubjectLinkChangedNative(_) => {
+                ForgeOperation::ExternalSubjectLinkChange
+            }
+            ForgeEventPayload::PrincipalLifecycleChangedNative(_) => {
+                ForgeOperation::PrincipalLifecycleChange
+            }
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 ForgeOperation::NotificationPreferenceChange

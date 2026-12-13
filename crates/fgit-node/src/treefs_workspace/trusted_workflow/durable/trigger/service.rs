@@ -24,7 +24,7 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const STOP_POLL: Duration = Duration::from_millis(10);
@@ -438,15 +438,68 @@ impl WorkflowWatchConfig {
 /// Irreversible cooperative stop. The executable owns signals and stop files;
 /// this library only observes its listener or embedding owner's explicit token.
 #[derive(Clone, Debug, Default)]
-pub struct WorkflowWatchControl(Arc<AtomicBool>);
+pub struct WorkflowWatchControl(Arc<AtomicUsize>);
+
+/// The stop flags and live step count share one atomic ordering. A drain
+/// racing entry either prevents admission or sees the running step. Count
+/// overlapping callers on the same node instead of clearing a shared bool.
+pub(crate) struct ActiveStep<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveStep<'_> {
+    fn drop(&mut self) {
+        self.0
+            .fetch_sub(WorkflowWatchControl::STEP, Ordering::AcqRel);
+    }
+}
 
 impl WorkflowWatchControl {
+    const DRAIN: usize = 1;
+    const STOP: usize = 2;
+    // Each guard belongs to a synchronous executor call on a live stack.
+    const STEP: usize = 4;
+
+    pub(crate) fn enter_step(&self) -> ActiveStep<'_> {
+        self.0.fetch_add(Self::STEP, Ordering::AcqRel);
+        ActiveStep(&self.0)
+    }
+
+    /// End polling and let the current trusted step return under its original
+    /// limits. Cancel its job at the step boundary before admitting another
+    /// step. This does not establish closure or extend any deadline.
+    pub fn request_drain(&self) {
+        self.0.fetch_or(Self::DRAIN, Ordering::Release);
+    }
+
+    /// Interrupt even an active step. Escalation is irreversible and can
+    /// require operator reconciliation if descendant closure is unproved.
     pub fn request_stop(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.fetch_or(Self::STOP, Ordering::Release);
     }
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) & (Self::DRAIN | Self::STOP) != 0
+    }
+
+    pub(crate) fn interrupt_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire) & Self::STOP != 0
+    }
+
+    /// For the stop observer of a dedicated foreground watch. Interrupt
+    /// selection and publication immediately, but let an admitted step drain
+    /// under its original limits. This is not evidence of process closure.
+    #[must_use]
+    pub fn should_interrupt_attempt(&self) -> bool {
+        let state = self.0.load(Ordering::Acquire);
+        state & Self::STOP != 0 || state == Self::DRAIN
+    }
+}
+
+impl OneNode {
+    /// Control trusted workflow steps on this open node. Stop submitting new
+    /// polls when requesting shutdown. Reopening creates a fresh control.
+    #[must_use]
+    pub fn workflow_watch_control(&self) -> WorkflowWatchControl {
+        self.workflow_control.clone()
     }
 }
 
@@ -632,6 +685,7 @@ pub fn run_service_with_ready(
         .map_err(|error| WorkflowWatchError::Configuration(error.to_string()))?;
     let mut node = OneNode::open_existing(node_config.with_object_format(config.format))
         .map_err(|error| WorkflowWatchError::Open(error.to_string()))?;
+    node.workflow_control = control.clone();
     let mut custody = None;
     let mut receipt = WorkflowWatchReceipt {
         source_policy: config.check_source_policy(),
@@ -738,7 +792,9 @@ fn controlled_operation<T>(
     let (result, cleanup) = parent
         .run_until_stopped(
             node.runtime(),
-            move || stopping.is_stopped(),
+            // Draining stops selection immediately. Only an immediate stop
+            // interrupts a step while the runner still owns live processes.
+            move || stopping.interrupt_requested(),
             |request| {
                 let result = work(request);
                 // Idle source/custody observation and completed publication

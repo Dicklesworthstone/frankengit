@@ -88,8 +88,8 @@ pub struct VisibleProjectionPersistenceStats {
     pub persisted_seeds: u64,
     /// Verified projections written atomically to the derived-index file.
     pub persisted_writes: u64,
-    /// Head advances completed via the O(|delta|) fast incremental update
-    /// without re-walking unchanged history edges.
+    /// Advances proved by the delta walk, optionally following a bounded
+    /// number of cached ancestry edges instead of rebuilding the graph.
     pub incremental_deltas: u64,
     /// Projections computed via a full (unseeded or seeded) graph walk.
     pub full_walks: u64,
@@ -490,7 +490,7 @@ struct VisibleProjection {
     /// used by its own session and never published.
     key: Option<StoredKey>,
     closure: Arc<PermittedObjectClosure>,
-    tag_targets: BTreeMap<GitOid, GitOid>,
+    tag_targets: Arc<BTreeMap<GitOid, GitOid>>,
     path_hashes: Arc<BTreeMap<GitOid, u64>>,
     objects: Arc<BTreeMap<GitOid, partial_clone::FilterObject>>,
     facts: Arc<BTreeMap<GitOid, WalkFacts>>,
@@ -547,7 +547,7 @@ impl VisibleProjection {
         Self {
             key: key.map(StoredKey::from_projection_key),
             closure: Arc::new(closure),
-            tag_targets,
+            tag_targets: Arc::new(tag_targets),
             path_hashes: Arc::new(path_hashes),
             objects: Arc::new(objects),
             facts: Arc::new(facts),
@@ -655,18 +655,12 @@ impl VisibleUploadPack {
                 .objects
                 .get(&id)
                 .ok_or(PackWriteError::MissingCanonicalObject(id))?;
-            let maximum_object_bytes = if object.kind == ObjectType::Blob {
-                limits.max_object_bytes
-            } else {
-                buffered_object_bytes
-            };
-            if object.size > maximum_object_bytes {
-                return Err(PackWriteError::from(PackError::ObjectSizeLimit {
-                    actual: object.size,
-                    limit: maximum_object_bytes,
-                })
-                .into());
-            }
+            NodePackMaterializationRefusal::check_selected_size(
+                object.kind,
+                object.size,
+                limits.max_object_bytes,
+                buffered_object_bytes,
+            )?;
             expanded_bytes = expanded_bytes.checked_add(object.size).ok_or_else(|| {
                 PackWriteError::from(PackError::IntegerOverflow {
                     context: "selected upload expanded bytes",
@@ -798,14 +792,22 @@ impl<F: FnMut() -> bool> PermittedClosureTraversalSource for PreparedGraphSelect
         }
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.selection_checkpoint()?;
-        let object = self
-            .objects
-            .get(id)
-            .ok_or(PackWriteError::MissingCanonicalObject(*id))?;
-        Ok(object.edges.iter().map(|(child, _)| *child).collect())
+        graph_references(self.objects, id)
     }
+}
+
+/// Read each edge only as the bounded selection walk advances. In
+/// particular, a refusal partway through a wide tree leaves its tail alone.
+fn graph_references<'a>(
+    objects: &'a BTreeMap<GitOid, partial_clone::FilterObject>,
+    id: &GitOid,
+) -> Result<impl Iterator<Item = GitOid> + 'a, PackWriteError> {
+    let object = objects
+        .get(id)
+        .ok_or(PackWriteError::MissingCanonicalObject(*id))?;
+    Ok(object.edges.iter().map(|(child, _)| *child))
 }
 
 #[cfg(test)]
@@ -1107,15 +1109,8 @@ impl OneNode {
                         }
                         walk_started = Some(Instant::now());
                         let walked = if let Some(prev) = seed.as_deref() {
-                            match try_incremental_delta_walk(
-                                &source,
-                                admitted,
-                                &roots,
-                                &self.selected_pack_limits,
-                                self.service_config.upload_visible_graph_edges,
-                                prev,
-                            ) {
-                                Ok(Some(graph)) => {
+                            match try_incremental_delta_walk(&source, admitted, key, prev) {
+                                Ok(Some(projection)) => {
                                     cache.record_incremental_delta();
                                     // Only a proven monotone delta may inherit a disk
                                     // checkpoint. A seeded full walk always replaces it.
@@ -1125,7 +1120,7 @@ impl OneNode {
                                     {
                                         prior_checkpoint = prev.checkpoint.get().copied();
                                     }
-                                    Ok(Arc::new(VisibleProjection::new(Some(key), graph)))
+                                    Ok(Arc::new(projection))
                                 }
                                 Ok(None) => {
                                     cache.record_full_walk();
@@ -1326,7 +1321,7 @@ impl VisibilitySource for VerifiedFabricPackSource<'_> {
     }
     fn load(&self, id: GitOid) -> Result<(ObjectType, Vec<u8>), NodePackMaterializationRefusal> {
         self.read_object(&id)
-            .map_err(NodePackMaterializationRefusal::from)
+            .map_err(NodePackMaterializationRefusal::buffered_read_refusal)
     }
     fn load_header(
         &self,
@@ -1407,7 +1402,10 @@ impl VisibilitySource for CeiledFabricSource<'_, '_> {
     }
 
     fn load(&self, id: GitOid) -> Result<(ObjectType, Vec<u8>), NodePackMaterializationRefusal> {
-        let object = self.inner.read_object_within(&id, self.ceiling)?;
+        let object = self
+            .inner
+            .read_object_within(&id, self.ceiling)
+            .map_err(NodePackMaterializationRefusal::buffered_read_refusal)?;
         if let Some(ceiling) = self.ceiling {
             let bodies = &ceiling.visibility.bodies;
             bodies.set(bodies.get().saturating_add(1));
@@ -1450,13 +1448,9 @@ impl<S: PermittedClosureTraversalSource> PermittedClosureTraversalSource
         self.source.selection_checkpoint()
     }
 
-    fn references(&self, id: &GitOid) -> Result<Vec<GitOid>, PackWriteError> {
+    fn references(&self, id: &GitOid) -> Result<impl IntoIterator<Item = GitOid>, PackWriteError> {
         self.source.selection_checkpoint()?;
-        let object = self
-            .objects
-            .get(id)
-            .ok_or(PackWriteError::MissingCanonicalObject(*id))?;
-        Ok(object.edges.iter().map(|(child, _)| *child).collect())
+        graph_references(self.objects, id)
     }
 }
 
@@ -1539,40 +1533,109 @@ fn is_deadline_or_budget_class_stop(err: &NodePackMaterializationRefusal) -> boo
     }
 }
 
-/// Fast-path O(|delta|) incremental visible-graph update from a verified
-/// previous projection (`prev`) computed under identical format and limit terms
-/// (frankengit-ij46).
+// Cap speculative work independently of repository size. Exhaustion just
+// sends the request to the ordinary seeded walk under its original limits.
+const MAX_RETAINED_ANCESTRY_EDGES: usize = 4096;
+
+/// Every boundary object is reachable from a current advertised root.
+/// A deleted branch may still be an ancestor of one of those objects. Prove
+/// this using only the same verified edges available to the seeded walk.
+/// Never infer reachability from membership in the admitted or cached set.
+fn previous_roots_reachable(
+    source: &impl VisibilitySource,
+    objects: &BTreeMap<GitOid, partial_clone::FilterObject>,
+    previous_roots: &[GitOid],
+    mut reached: BTreeSet<GitOid>,
+) -> Result<bool, NodePackMaterializationRefusal> {
+    let mut missing = BTreeSet::new();
+    for (index, &root) in previous_roots.iter().enumerate() {
+        if index.is_multiple_of(4096) {
+            source.checkpoint()?;
+        }
+        if !reached.contains(&root) {
+            if reached.len() > MAX_RETAINED_ANCESTRY_EDGES
+                || !matches!(
+                    objects.get(&root).map(|object| object.kind),
+                    Some(ObjectType::Commit | ObjectType::Tag)
+                )
+            {
+                return Ok(false);
+            }
+            missing.insert(root);
+            if missing.len() > MAX_RETAINED_ANCESTRY_EDGES {
+                return Ok(false);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(true);
+    }
+
+    // Breadth first from the sorted boundary. Charge even repeated parents
+    // and non-ancestry edges. Never expand a tree or follow a gitlink.
+    let mut pending: std::collections::VecDeque<_> = reached.iter().copied().collect();
+    let mut remaining = MAX_RETAINED_ANCESTRY_EDGES;
+    while let Some(id) = pending.pop_front() {
+        source.checkpoint()?;
+        let Some(object) = objects.get(&id) else {
+            return Ok(false);
+        };
+        if !matches!(object.kind, ObjectType::Commit | ObjectType::Tag) {
+            continue;
+        }
+        for &(child, kind) in &object.edges {
+            if remaining == 0 {
+                return Ok(false);
+            }
+            remaining -= 1;
+            source.checkpoint()?;
+            if matches!(kind, ObjectType::Commit | ObjectType::Tag) && reached.insert(child) {
+                if missing.remove(&child) && missing.is_empty() {
+                    return Ok(true);
+                }
+                pending.push_back(child);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Incremental visible-graph update from a verified previous projection
+/// (`prev`) under identical format and limit terms (frankengit-ij46).
+/// The admission subset proof still visits the retained membership. Only
+/// indexes changed by the delta need a history-sized copy (frankengit-cr3p).
 ///
 /// Walks ONLY newly introduced objects outside `prev.objects` from `new_roots`,
 /// stopping at boundary edges into `prev.objects` while verifying expected
 /// object kinds and current `admitted` membership. Succeeds and merges with
 /// `prev` ONLY when:
 /// 1. `prev` has no untyped blob root and `prev.closure ⊆ admitted`;
-/// 2. every root of `prev` is still reachable from `new_roots` (either still a
-///    root or reached as a boundary target of the new delta frontier), proving
+/// 2. every root of `prev` is still reachable from `new_roots` (on the delta
+///    boundary or reached through its cached commit or tag ancestry), proving
 ///    `Reach(new_roots) == prev.objects ⊔ delta`; and
 /// 3. combined object count, non-blob byte budget, and edge budget stay within
 ///    exact limits.
 ///
-/// Returns `Ok(None)` for force-pushes, ref deletions, budget boundary cases,
+/// Returns `Ok(None)` for unproven prior roots, budget boundary cases,
 /// untyped blob roots, or any refusal so the caller runs the canonical seeded
 /// walk and preserves bit-for-bit identical output and refusal precedence.
 /// Propagates deadline/cancellation and root-validation refusals immediately.
 fn try_incremental_delta_walk(
     source: &impl VisibilitySource,
     admitted: &PermittedObjectClosure,
-    new_roots: &[GitOid],
-    limits: &PackLimits,
-    max_edges: usize,
+    key: &ProjectionKey<'_>,
     prev: &VisibleProjection,
-) -> Result<Option<VisibleGraph>, NodePackMaterializationRefusal> {
+) -> Result<Option<VisibleProjection>, NodePackMaterializationRefusal> {
     source.checkpoint()?;
-    if prev.totals.has_untyped_blob_root {
-        return Ok(None);
-    }
     let Some(prev_key) = prev.key.as_ref() else {
         return Ok(None);
     };
+    if prev.totals.has_untyped_blob_root || !prev_key.same_terms(key) {
+        return Ok(None);
+    }
+    let new_roots = key.roots;
+    let limits = key.limits;
+    let max_edges = key.max_edges;
     let format = source.format();
     let maximum = usize::try_from(limits.max_entries).unwrap_or(usize::MAX);
 
@@ -1596,7 +1659,7 @@ fn try_incremental_delta_walk(
 
     // Dynamically prove every object retained from `prev` is still admitted at
     // this authenticated authority head (never assume GC did not run).
-    if !persistence::btreeset_subset_of_admitted(prev.closure.objects(), admitted, &|| {
+    if !persistence::sorted_oids_subset_of(prev.closure.objects().iter(), admitted, &|| {
         source.checkpoint()
     })? {
         return Ok(None);
@@ -1765,8 +1828,8 @@ fn try_incremental_delta_walk(
         }
         delta_known.insert(id, kind);
 
-        for &(child, expected) in &edges {
-            source.checkpoint()?;
+        for edge in checked_edge_runs(source, &edges) {
+            let (child, expected) = edge?;
             if child.is_zero() || child.algorithm() != format {
                 return Ok(None);
             }
@@ -1812,7 +1875,7 @@ fn try_incremental_delta_walk(
         } else {
             (Arc::clone(&empty_hints), Arc::clone(&empty_names))
         };
-        merge_path_hints(&edges, &hints, &mut delta_path_hashes);
+        merge_path_hints(source, &edges, &hints, &mut delta_path_hashes)?;
         delta_objects.insert(
             id,
             partial_clone::FilterObject {
@@ -1832,48 +1895,54 @@ fn try_incremental_delta_walk(
         );
     }
 
-    // Prove EVERY previous root is still reachable from `new_roots` (either
-    // still a root or directly reached from `delta`). If any old root was
-    // dropped (force-push, ref deletion, or rewind), fall back to the canonical
-    // seeded walk so dead objects are pruned exactly.
-    if !prev_key
-        .roots
-        .iter()
-        .all(|old_root| boundary_hits.contains(old_root))
-    {
+    if !previous_roots_reachable(source, &prev.objects, &prev_key.roots, boundary_hits)? {
         return Ok(None);
     }
 
     source.checkpoint()?;
-    let mut merged_objects = (*prev.objects).clone();
-    let mut merged_facts = (*prev.facts).clone();
-    let mut merged_tag_targets = prev.tag_targets.clone();
-    let mut merged_path_hashes = (*prev.path_hashes).clone();
-
-    merged_objects.extend(delta_objects);
-    merged_facts.extend(delta_facts);
-    merged_tag_targets.extend(delta_tag_targets);
-    for (child, hint) in delta_path_hashes {
-        merged_path_hashes
-            .entry(child)
-            .and_modify(|previous| *previous = (*previous).min(hint))
-            .or_insert(hint);
-    }
-    let closure = PermittedObjectClosure::new(merged_objects.keys().copied().collect());
-    let totals = WalkTotals {
-        total_bytes: prev.totals.total_bytes + delta_bytes,
-        total_edges: prev.totals.total_edges + delta_edges,
-        has_untyped_blob_root: false,
+    // A ref-only change can have a different root list but introduce no
+    // objects. All roots and the complete retained set have passed this
+    // head's checks. Share only the immutable data, never the old binding
+    // or checkpoint state. The caller derives tag peels from the new refs.
+    let mut next = VisibleProjection {
+        key: Some(StoredKey::from_projection_key(key)),
+        closure: Arc::clone(&prev.closure),
+        tag_targets: Arc::clone(&prev.tag_targets),
+        objects: Arc::clone(&prev.objects),
+        path_hashes: Arc::clone(&prev.path_hashes),
+        facts: Arc::clone(&prev.facts),
+        totals: WalkTotals {
+            total_bytes: prev.totals.total_bytes + delta_bytes,
+            total_edges: prev.totals.total_edges + delta_edges,
+            has_untyped_blob_root: false,
+        },
+        checkpoint: std::sync::OnceLock::new(),
     };
+    if !delta_objects.is_empty() {
+        Arc::make_mut(&mut next.objects).extend(delta_objects);
+        source.checkpoint()?;
+        next.closure = Arc::new(PermittedObjectClosure::new(
+            next.objects.keys().copied().collect(),
+        ));
+    }
+    if !delta_facts.is_empty() {
+        source.checkpoint()?;
+        Arc::make_mut(&mut next.facts).extend(delta_facts);
+    }
+    if !delta_tag_targets.is_empty() {
+        source.checkpoint()?;
+        Arc::make_mut(&mut next.tag_targets).extend(delta_tag_targets);
+    }
+    for (index, (child, hint)) in delta_path_hashes.into_iter().enumerate() {
+        if index.is_multiple_of(HINT_CHECKPOINT_STRIDE) {
+            source.checkpoint()?;
+        }
+        if next.path_hashes.get(&child).is_none_or(|old| hint < *old) {
+            Arc::make_mut(&mut next.path_hashes).insert(child, hint);
+        }
+    }
     source.checkpoint()?;
-    Ok(Some(VisibleGraph {
-        closure,
-        tag_targets: merged_tag_targets,
-        objects: merged_objects,
-        path_hashes: merged_path_hashes,
-        facts: merged_facts,
-        totals,
-    }))
+    Ok(Some(next))
 }
 
 #[cfg(test)]
@@ -2058,7 +2127,7 @@ fn walk_within_edge_budget_and_root_blobs(
                 &mut required,
                 &mut pending,
             )?;
-            merge_path_hints(&object.edges, &stored.hints, &mut path_hashes);
+            merge_path_hints(source, &object.edges, &stored.hints, &mut path_hashes)?;
             objects.insert(id, object.clone());
             facts.insert(id, stored.clone());
             continue;
@@ -2148,7 +2217,7 @@ fn walk_within_edge_budget_and_root_blobs(
         } else {
             (Arc::clone(&empty_hints), Arc::clone(&empty_names))
         };
-        merge_path_hints(&edges, &hints, &mut path_hashes);
+        merge_path_hints(source, &edges, &hints, &mut path_hashes)?;
         objects.insert(
             id,
             partial_clone::FilterObject {
@@ -2182,6 +2251,23 @@ fn walk_within_edge_budget_and_root_blobs(
     })
 }
 
+/// Each edge has already been charged. Poll every occurrence, including
+/// duplicates. Between consecutive identical edges neither the selected
+/// closure nor the child's required kind can change. Only the map lookup
+/// is shared. Keep the original edges for sparse paths and pack selection.
+fn checked_edge_runs<'a>(
+    source: &'a impl VisibilitySource,
+    edges: &'a [(GitOid, ObjectType)],
+) -> impl Iterator<Item = Result<(GitOid, ObjectType), NodePackMaterializationRefusal>> + 'a {
+    let mut previous = None;
+    edges.iter().filter_map(move |edge| {
+        if let Err(error) = source.checkpoint() {
+            return Some(Err(error));
+        }
+        (previous.replace(edge) != Some(edge)).then_some(Ok(*edge))
+    })
+}
+
 /// Records a loaded object's kind and tag target, and admits its edges.
 fn visit_edges(
     source: &impl VisibilitySource,
@@ -2202,9 +2288,8 @@ fn visit_edges(
         tag_targets.insert(id, *target);
     }
     known.insert(id, kind);
-    for &(child, expected) in edges {
-        source.checkpoint()?;
-        // Every edge is checked, including one into an already loaded root.
+    for edge in checked_edge_runs(source, edges) {
+        let (child, expected) = edge?;
         if let Some(actual) = known.get(&child) {
             require_kind(*actual, expected)?;
         }
@@ -2221,18 +2306,36 @@ fn visit_edges(
     Ok(())
 }
 
-/// Keeps the minimum hint per object across every tree that names it.
+const HINT_CHECKPOINT_STRIDE: usize = 4096;
+
+/// Reduce adjacent names locally before merging into the global minimum.
+/// Commit and tag edges carry no name hints.
 fn merge_path_hints(
+    source: &impl VisibilitySource,
     edges: &[(GitOid, ObjectType)],
     hints: &[u64],
     path_hashes: &mut BTreeMap<GitOid, u64>,
-) {
-    for (&(child, _), &hint) in edges.iter().zip(hints) {
+) -> Result<(), NodePackMaterializationRefusal> {
+    let mut minimum = u64::MAX;
+    let mut names = edges.iter().zip(hints).enumerate().peekable();
+    while let Some((index, ((child, _), &hint))) = names.next() {
+        if index != 0 && index.is_multiple_of(HINT_CHECKPOINT_STRIDE) {
+            source.checkpoint()?;
+        }
+        minimum = minimum.min(hint);
+        if names
+            .peek()
+            .is_some_and(|(_, ((next, _), _))| next == child)
+        {
+            continue;
+        }
         path_hashes
-            .entry(child)
-            .and_modify(|previous| *previous = (*previous).min(hint))
-            .or_insert(hint);
+            .entry(*child)
+            .and_modify(|previous| *previous = (*previous).min(minimum))
+            .or_insert(minimum);
+        minimum = u64::MAX;
     }
+    Ok(())
 }
 
 #[cfg(test)]

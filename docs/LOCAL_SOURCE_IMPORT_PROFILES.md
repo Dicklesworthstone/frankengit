@@ -175,7 +175,29 @@ A smaller limit can refuse before publication and leaves canonical refs unchange
 An interruption during publication remains ambiguous; recover using `fg outcome`
 or the original source and key, rather than assuming rollback.
 
-The profile reserves one finite deadline/poll/cost allowance before source I/O,
+`--max-expanded-mib` bounds the sum of the reachable bodies. The directory
+importer still buffers each object under a separate **32 MiB** ceiling.
+If the refusal says `object exceeds 33554432-byte limit`, increasing the
+total allowance alone cannot admit that object.
+
+For an oversized **blob** in a self-contained full bundle, use
+[file-backed bundle import](NATIVE_GIT_BUNDLE_FILE_IMPORT.md). For example,
+with an initialized SHA-1 destination and absent destination refs, this
+allows individual blobs up to 64 MiB while retaining the metadata limit.
+
+```bash
+env fg bundle import "$NODE_ROOT" "$TENANT_HEX" "$REPOSITORY_HEX" source.bundle \
+  --file-backed --trusted-local --object-format sha1 --principal "$PRINCIPAL_HEX" \
+  --idempotency-key "$BUNDLE_KEY" --max-blob-mib 64
+```
+
+Use the destination's actual object format and a key for this bundle operation.
+Check the advertised ref set first. For existing destinations use the mapped
+fetch procedure in the bundle guide. The blob allowance cannot admit oversized
+trees, tags or commits. A later [scoped index build](SCOPED_INDEX_COMMAND.md#when-one-selected-blob-exceeds-the-local-storage-allowance)
+has its own storage allowance.
+
+Directory import reserves one finite deadline/poll/cost allowance before source I/O,
 using the existing receive work-scaling policy. `--timeout-secs` is a strict
 wall-clock ceiling, not a base that the larger profile extends. No phase mints a
 replacement context. The library exposes `import_request_context_with_byte_limit`

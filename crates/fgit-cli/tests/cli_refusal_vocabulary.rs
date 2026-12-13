@@ -648,6 +648,11 @@ fn every_cli_refusal_variant() -> Vec<(&'static str, CliRefusal, Cause)> {
             },
             Cause::CarriesSource,
         ),
+        (
+            "OwnerAssignment",
+            CliRefusal::OwnerAssignment("missing --owner-actor".to_string()),
+            Cause::Causeless,
+        ),
     ]
 }
 

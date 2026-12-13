@@ -44,6 +44,14 @@ reports the whole-snapshot limit alongside the cause. Increasing the blob
 allowance cannot help. You can [select explicit paths](SCOPED_INDEX_COMMAND.md#when-the-snapshot-exceeds-whole-tree-limits)
 and search each published scope separately.
 
+A successful `fg index` build or refresh can publish a partial index.
+In that case the activation JSON adds `schema_version: 2`,
+`coverage_complete: false`, `omitted_files` and `omitted_source_bytes`.
+The counts come from the prepared generation, including files skipped for
+segment capacity. A complete build keeps its existing output. For individual
+paths and reasons, run a query and compare its `index_token` with the writer's
+token before using the inventory. Another writer may have advanced the index.
+
 When planning a long refresh, set the [foreground index deadline](OPERATOR_INDEX_DEADLINES.md)
 explicitly. Without an override these commands keep their runtime class's
 finite budget. Put the time option before `index` and the storage option last.

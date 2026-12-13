@@ -9,6 +9,7 @@ import { mount, readQuery, display } from '../../crates/fgit-node/src/smart_http
 import { indexQuery } from '../../crates/fgit-node/src/smart_http/server/browser/search-index.mjs';
 import { token, href, document as indexedDocument, page, input, blobPage, response, hex, utf8, webcrypto, indexToken, source } from './indexed_search_fixture.mjs';
 import { omission, partialReply } from '../../tests/browser/search-index-omission-fixtures.mjs';
+import { selectDefaults } from '../../tests/browser/search-dom-fixture.mjs';
 
 const html = await readFile(new URL('../../crates/fgit-node/src/smart_http/server/browser/search.html', import.meta.url), 'utf8');
 class Element {
@@ -46,6 +47,7 @@ function dom() {
       set(value) { this.mountedId = value; assert.ok(!controls.has(value), `duplicate HTML ID ${value}`); mounted.set(value, this); } });
     return element;
   };
+  selectDefaults(html, get);
   for (const [id, value] of Object.entries({ mode: 'indexed-content', encoding: 'utf8', case: 'exact',
     'prefix-encoding': 'utf8', 'index-source-mode': 'exact', format: 'sha1', token, query: 'Alpha\nBETA' })) get(id).value = value;
   const events = new Element();
@@ -81,8 +83,12 @@ for (const [mode, channel] of [['indexed-content', 'content'], ['indexed-path', 
   // Disabled scalar controls cannot influence the indexed request.
   for (const id of ['case', 'max-bytes', 'max-steps']) d.get(id).value = 'not-applicable';
   const q = indexQuery(readQuery(d.document));
+  assert.equal(d.get('index-token-profile').value, 'ascii-word-postings-v1');
+  assert.equal(q.tokenProfile, undefined);
   assert.equal(q.channel, channel); assert.deepEqual(q.termsHex, [hex(utf8.encode('alpha')), hex(utf8.encode('beta'))]);
   assert.equal(q.maxWork, 16 * 1024 * 1024); assert.equal(q.maxPayloadBytes, 32 * 1024 * 1024);
+  d.get('index-token-profile').value = '';
+  assert.throws(() => indexQuery(readQuery(d.document)), /profile/);
 });
 for (const [value, encoding] of [['a b', 'utf8'], ['a\n\nB', 'utf8'], ['α', 'utf8'], ['0g', 'hex'], ['00', 'hex'], ['61\n'.repeat(33), 'hex']]) {
   test(`indexed form refuses ${JSON.stringify(value.slice(0, 20))} (${encoding})`, () => {

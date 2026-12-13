@@ -523,6 +523,22 @@ fn real_node_http_reads_exact_frames_and_closes_failed_output_before_retry() {
                 .contains("Exact event body")
         );
         profile.maximum_response_bytes = 2 * 1024 * 1024;
+        // frankengit-t82l: a deadline that expires before the node lease is a
+        // timeout, not an unavailable repository (twin of the artifacts route).
+        let timeout = profile.timeout;
+        profile.timeout =
+            GitDaemonSessionTimeout::try_new(std::time::Duration::from_nanos(1)).unwrap();
+        let mut expired = Vec::new();
+        assert_eq!(
+            serve(&profile, &envelope, &[], &mut expired),
+            Err(Status::Timeout)
+        );
+        assert!(
+            !String::from_utf8(expired)
+                .unwrap()
+                .contains("Exact event body")
+        );
+        profile.timeout = timeout;
         let mut twin = Vec::new();
         assert_eq!(serve(&profile, &envelope, &[], &mut twin), Ok(()));
         assert_eq!(String::from_utf8(twin).unwrap(), response);

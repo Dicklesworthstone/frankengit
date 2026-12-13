@@ -572,25 +572,91 @@ fn reannotation_of_the_same_commit_is_a_distinct_event_but_unrelated_heads_are_n
 
 #[test]
 fn interrupted_tag_execution_fences_later_annotations_after_reopen() {
-    let mut fixture = Fixture::new(GitHashAlgorithm::Sha256, "push", "sleep 30");
+    let fixture = Fixture::new(GitHashAlgorithm::Sha256, "push", "sleep 30");
     let name = b"refs/tags/v1";
     let first = fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 1);
     let interrupted = fixture
         .poll(
             name,
             WorkflowLimits {
+                // The outer run includes source discovery, journal sync and
+                // workspace creation. Use the ordinary bounded run budget
+                // and require the actual child to hit the short step limit.
                 step_timeout: Duration::from_millis(100),
-                run_timeout: Duration::from_secs(3),
                 ..limits()
             },
         )
         .unwrap();
-    assert!(interrupted.requires_reconciliation());
+    assert_interrupted_tag(fixture, name, first, interrupted, StepOutcome::TimedOut);
+}
+
+#[test]
+fn cancelling_a_running_tag_step_also_fences_the_next_annotation() {
+    let fixture = Fixture::new(GitHashAlgorithm::Sha1, "push", "sleep 30 & wait");
+    let name = b"refs/tags/v1";
+    let first = fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 1);
+    let node = fixture.node();
+    let request = node.command_request_context(None);
+    let marker = fixture.temp.0.join("effects");
+    let interrupted = std::thread::scope(|scope| {
+        let observer = scope.spawn(|| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                if fs::read(&marker).is_ok_and(|bytes| bytes == b"x") {
+                    request.cancel();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            request.cancel();
+            panic!("the tag step never wrote its effect");
+        });
+        let result = node.runtime().block_on(node.poll_trusted_ref_workflows_in(
+            &request,
+            &reference(name),
+            b"ci",
+            &fixture.parent(),
+            &[b"ci".to_vec()],
+            limits(),
+            None,
+        ));
+        observer.join().unwrap();
+        result.unwrap()
+    });
+    assert_interrupted_tag(fixture, name, first, interrupted, StepOutcome::Cancelled);
+}
+
+fn assert_interrupted_tag(
+    mut fixture: Fixture,
+    name: &[u8],
+    first: GitOid,
+    interrupted: TrustedRefWorkflowPoll,
+    expected: StepOutcome,
+) {
+    assert!(
+        interrupted.requires_reconciliation(),
+        "{}",
+        interrupted.to_json()
+    );
     assert!(!interrupted.execution_settled());
     assert!(!interrupted.stopped_before_reservation());
+    let dispatch = interrupted.dispatch().unwrap();
+    let [run] = dispatch.runs() else {
+        panic!("expected one tag run")
+    };
+    assert_eq!(run.source_tag_tip, Some(first));
+    assert_eq!(run.source_commit, fixture.commit);
+    assert!(!run.workspaces_closed);
+    let step = &run.execution.jobs[0].steps[0].observation;
+    assert_eq!(step.outcome, expected);
+    assert!(step.retain_workspace);
+    let event = dispatch.run_directory.parent().unwrap();
+    assert!(!event.join("settled").exists());
+    assert!(!event.join("check-sources").exists());
     assert_eq!(fixture.effects(), "x");
     fixture.delete(name, first);
-    fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 2);
+    let next = fixture.annotated(name, fixture.commit, GitObjectKind::Commit, 2);
+    assert_ne!(next, first);
     fixture.reopen();
     let blocked = fixture.poll(name, limits()).unwrap();
     assert_eq!(blocked.state(), "blocked_unresolved");
@@ -598,6 +664,8 @@ fn interrupted_tag_execution_fences_later_annotations_after_reopen() {
     assert!(!blocked.execution_settled());
     assert!(blocked.dispatch().is_none());
     assert_eq!(fixture.effects(), "x");
+    assert!(!event.join("settled").exists());
+    assert!(!event.join("check-sources").exists());
 }
 
 #[test]

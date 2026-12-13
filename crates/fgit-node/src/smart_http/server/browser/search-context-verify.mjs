@@ -1,13 +1,140 @@
 // Verify an already-validated Initial context using complete source files.
 // The host owns authorization, pinned page reads, cancellation and deadlines.
 // This is NOT a parser for untrusted exported reports or a repository authority.
+import { filePageCount } from './search-data.mjs';
 export const CONTEXT_VERIFY_PROFILE = 'source-context-full-blob-verification-v1';
 export const CONTEXT_VERIFY_LIMITS = Object.freeze({ maxSourceBytes: 64 * 1024 * 1024, maxRequests: 1056 });
-const FILE_BYTES = 8 * 1024 * 1024, PAGE_BYTES = 64 * 1024;
+const FILE_BYTES = 8 * 1024 * 1024, SCAN_INTERVAL = 64 * 1024;
 const reject = message => { throw new Error(`Context verification: ${message}`); };
 const encoder = new TextEncoder();
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
 const fold = b => b >= 65 && b <= 90 ? b + 32 : b;
+export const UNICODE_WORDS = 'unicode-word-postings-v1';
+export const MAX_SOURCE_WORD_BYTES = 1152;
+const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+const unicodeWord = /^[\p{Alphabetic}\p{Number}\p{Mark}_]+$/u;
+// Unicode 17 in fgit-graph/src/lexical/tokenizer.rs and unicode_marks.rs:
+// for each word scalar in code point order, hash its UTF-8, its scalar
+// lowercase UTF-8 and a NUL. The 150,270 entries occupy 1,246,512 bytes.
+// Yield between planes so a superseding read can cancel this local check.
+export async function unicodeTableDigest(crypto, check) {
+  const data = new Uint8Array(1246512);
+  let at = 0;
+  for (let base = 0; base < 0x110000; base += 0x10000) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check();
+    let chunk = '';
+    for (let code = base; code < base + 0x10000; code++) {
+      const scalar = String.fromCodePoint(code);
+      if (unicodeWord.test(scalar)) chunk += scalar + scalar.toLowerCase() + '\0';
+    }
+    const { read, written } = encoder.encodeInto(chunk, data.subarray(at));
+    if (read !== chunk.length) reject('browser word tables differ from Unicode 17.');
+    at += written;
+  }
+  if (at !== data.length) reject('browser word tables differ from Unicode 17.');
+  check();
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+}
+// The native tokenizer lowercases individual scalars. Lowercasing a whole
+// string would, for example, turn a final Greek sigma into a different word.
+// The decoder replaces malformed input with U+FFFD, which is never a word.
+export function normalizedWord(raw) {
+  const text = decoder.decode(raw);
+  if (!unicodeWord.test(text)) reject('invalid Unicode word.');
+  return Array.from(text, scalar => scalar.toLowerCase()).join('');
+}
+export function verifyUnicodeExcerpt(actual, expected, before, after) {
+  if (normalizedWord(actual) !== decoder.decode(expected)) reject('content word bytes changed.');
+  // Check only complete adjacent scalars in the visible excerpt. Slicing
+  // four bytes can leave an incomplete scalar on the far side.
+  if (unicodeWord.test(Array.from(decoder.decode(before)).at(-1) ?? '') ||
+      unicodeWord.test(Array.from(decoder.decode(after))[0] ?? '')) reject('visible word boundary changed.');
+}
+
+// The caller has a C2..F4 lead. Decode at most one scalar without allocating
+// a new byte view and running TextDecoder for every character of a large file.
+// As in the native tokenizer, reject overlong forms, surrogates and values
+// above U+10FFFF. The empty string is a delimiter, never a word character.
+function multibyteScalar(bytes, at, width) {
+  if (at + width > bytes.length) return '';
+  let code = bytes[at] & (0x7f >> width);
+  for (let i = 1; i < width; i++) {
+    const next = bytes[at + i];
+    if ((next & 0xc0) !== 0x80) return '';
+    code = (code << 6) | (next & 0x3f);
+  }
+  if ((width === 3 && code < 0x800) || (width === 4 && code < 0x10000) ||
+      (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return '';
+  return String.fromCodePoint(code);
+}
+
+// Scan original bytes once. Non-ASCII scalars consume their original width.
+// A malformed sequence consumes just its leading byte so a valid following
+// word is never swallowed. Never materialize an over-limit source word.
+function* unicodeSpanScan(actual, terms, spans, check) {
+  if (!Array.isArray(terms) || !terms.length || terms.length > 32 ||
+      !Array.isArray(spans) || spans.length !== terms.length) reject('invalid lexical witness.');
+  const wanted = new Map();
+  for (const [i, term] of terms.entries()) {
+    const raw = bytes(term, 384), text = normalizedWord(raw);
+    if (text !== decoder.decode(raw) || wanted.has(text)) reject('invalid normalized Unicode term.');
+    wanted.set(text, i);
+  }
+  let start = -1, nextCheck = 0, nextYield = SCAN_INTERVAL, text = '';
+  for (let at = 0; at <= actual.length;) {
+    // Pause only between scalars. Keep the partial word and its original
+    // byte offset across yields, independent of network page size.
+    if (at >= nextYield && at < actual.length) {
+      nextYield += SCAN_INTERVAL;
+      yield;
+    }
+    if (at >= nextCheck) { check(); nextCheck = at + 4096; }
+    const lead = actual[at];
+    let width = 1, member = word(lead), scalar;
+    if (lead >= 0xc2 && lead <= 0xf4) {
+      const size = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+      scalar = multibyteScalar(actual, at, size);
+      member = unicodeWord.test(scalar);
+      if (member) width = size;
+    }
+    if (member) {
+      if (start < 0) start = at;
+      if (at + width - start <= MAX_SOURCE_WORD_BYTES) {
+        text += scalar === undefined ? String.fromCharCode(fold(lead)) : scalar.toLowerCase();
+      }
+    } else if (start >= 0) {
+      if (at - start <= MAX_SOURCE_WORD_BYTES) {
+        const i = wanted.get(text);
+        if (i !== undefined) {
+          const span = spans[i];
+          if (span.queryIndex !== i || span.offset !== start || span.length !== at - start) {
+            reject('lexical span is not the first complete word in the verified bytes.');
+          }
+          wanted.delete(text);
+          if (!wanted.size) break;
+        }
+      }
+      start = -1; text = '';
+    }
+    at += width;
+  }
+  check();
+  if (wanted.size) reject('missing Unicode word in the verified bytes.');
+}
+// Raw paths are bounded to 4096 bytes and checked during reply validation.
+export function verifyUnicodeSpans(actual, terms, spans, check) {
+  const scan = unicodeSpanScan(actual, terms, spans, check);
+  while (!scan.next().done) check();
+}
+export async function verifyUnicodeFileSpans(actual, terms, spans, check) {
+  const scan = unicodeSpanScan(actual, terms, spans, check);
+  while (!scan.next().done) {
+    // A checkpoint alone cannot deliver queued cancel or navigation events.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check();
+  }
+}
 function count(n, min, max) { if (!Number.isSafeInteger(n) || n < min || n > max) reject('invalid resource or coordinate bound.'); return n; }
 function bytes(value, max) {
   if (typeof value !== 'string' || value.length % 2 || value.length > 2 * max || /[^0-9a-f]/u.test(value)) reject('invalid exact bytes.');
@@ -27,6 +154,7 @@ function equalRange(actual, offset, expected, check) {
   }
 }
 function firstWords(actual, query, spans, check) {
+  if (query.tokenProfile === UNICODE_WORDS) return verifyUnicodeSpans(actual, query.termsHex, spans, check);
   if (!Array.isArray(query.termsHex) || !query.termsHex.length || query.termsHex.length > 32 ||
       !Array.isArray(spans) || spans.length !== query.termsHex.length) reject('invalid lexical witness.');
   const wanted = new Map();
@@ -98,7 +226,7 @@ function prepare(result, input, check) {
       start = at + 1;
     }
     previous = file.pathHex; blob(file.blob, format); count(file.sourceBytes, 0, maximum);
-    sourceBytes += file.sourceBytes; requests += Math.max(1, Math.ceil(file.sourceBytes / PAGE_BYTES));
+    sourceBytes += file.sourceBytes; requests += filePageCount(file.sourceBytes);
     if (sourceBytes > limits.maxSourceBytes || requests > limits.maxRequests) reject('complete selection exceeds the verification budget; nothing was read.');
     if (!Array.isArray(file.excerpts) || !Array.isArray(file.anchors) || file.anchors.length > 4096) reject('missing context evidence.');
     let end = -1;
@@ -113,6 +241,7 @@ function prepare(result, input, check) {
     for (const channel of ['content', 'path']) {
       const child = result[channel];
       if (!child || !Array.isArray(child.hits) || child.hits.length > 100) reject('invalid Initial channel.');
+      if (child.query?.tokenProfile !== result.query.tokenProfile) reject('Initial word profile changed.');
       const hits = child.hits.filter(hit => hit.pathHex === file.pathHex);
       if (hits.length > 1) reject('duplicate lexical document.');
       for (const hit of hits) {
@@ -143,17 +272,17 @@ function prepare(result, input, check) {
 // No partial success escapes. One full file is held at a time; its hash is
 // computed once even when many channels or declarations reference that file.
 // readFile(file, chargeRequest) must return the pinned full regular file and
-// charge BEFORE each 64-KiB page request, including the single empty-file read.
+// charge BEFORE each pinned page request, including the single empty-file read.
 export async function verifyContextFiles(result, readFile, crypto, check = () => {}, input = {}) {
   if (typeof readFile !== 'function' || typeof check !== 'function' || !crypto?.subtle) reject('missing verification host.');
   const plan = prepare(result, input, check);
   // The production caller owns immutable result state. Copy the bounded plan
   // now so an asynchronous host cannot alter witnesses after preflight.
-  const saved = structuredClone({ plan, scope: result.scope, pin: result.pin, vector: result.vector });
+  const saved = structuredClone({ plan, scope: result.scope, pin: result.pin, vector: result.vector, initialSources: result.initialSources });
   let requests = 0; const verified = [];
   for (const entry of saved.plan.files) {
     check(); let fileRequests = 0;
-    const expectedRequests = Math.max(1, Math.ceil(entry.file.sourceBytes / PAGE_BYTES));
+    const expectedRequests = filePageCount(entry.file.sourceBytes);
     const charge = () => {
       check();
       if (++fileRequests > expectedRequests || ++requests > saved.plan.limits.maxRequests) reject('page-request budget exceeded.');
@@ -171,7 +300,10 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     if (id !== entry.file.blob) reject('complete native blob hash mismatch.');
     const actual = framed.subarray(header.length);
     for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, 1024 * 1024), check);
-    for (const { hit, query } of entry.content) firstWords(actual, query, hit.spans, check);
+    for (const { hit, query } of entry.content) {
+      if (query.tokenProfile === UNICODE_WORDS) await verifyUnicodeFileSpans(actual, query.termsHex, hit.spans, check);
+      else firstWords(actual, query, hit.spans, check);
+    }
     for (const { hit, query } of entry.pathHits) firstWords(entry.path, query, hit.spans, check);
     declarations(actual, entry.symbols, check); check();
     verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length,
@@ -181,6 +313,7 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
   check();
   if (requests !== saved.plan.requests) reject('request accounting changed.');
   return { profile: CONTEXT_VERIFY_PROFILE, scope: saved.scope, pin: saved.pin, generationVector: saved.vector,
+    ...(saved.initialSources ? { initialSources: saved.initialSources } : {}),
     completeSelectedContext: true, sourceMaterialUntrusted: true, repositoryMembershipVerified: false,
     searchCoverageVerified: false, declarationSemanticsVerified: false,
     sourceBytesRead: saved.plan.sourceBytes, requests, excerptBytesVerified: saved.plan.excerptBytes,
@@ -197,6 +330,7 @@ export function contextVerificationSummary(result, receipt) {
       receipt.sourceBytesRead !== plan.sourceBytes || receipt.requests !== plan.requests || receipt.excerptBytesVerified !== plan.excerptBytes ||
       !Array.isArray(receipt.files) || receipt.files.length !== plan.files.length ||
       JSON.stringify(receipt.scope) !== JSON.stringify(result.scope) || JSON.stringify(receipt.pin) !== JSON.stringify(result.pin) ||
+      JSON.stringify(receipt.initialSources) !== JSON.stringify(result.initialSources) ||
       JSON.stringify(receipt.generationVector) !== JSON.stringify(result.vector)) reject('verification does not belong to this context.');
   const files = receipt.files.map((row, index) => {
     const expected = plan.files[index];
@@ -209,6 +343,7 @@ export function contextVerificationSummary(result, receipt) {
   });
   return { schema: 'frankengit-context-verification-summary-v1', localObservationOnly: true, independentlyReplayableProof: false,
     profile: CONTEXT_VERIFY_PROFILE, scope: structuredClone(result.scope), pin: structuredClone(result.pin),
+    ...(result.initialSources ? { initialSources: structuredClone(result.initialSources) } : {}),
     generationVector: structuredClone(result.vector), sourceMaterialUntrusted: true, repositoryMembershipVerified: false,
     searchCoverageVerified: false, declarationSemanticsVerified: false, completeSelectedContext: true,
     sourceBytesRead: plan.sourceBytes, requests: plan.requests, excerptBytesVerified: plan.excerptBytes, limits: plan.limits, files };
@@ -218,7 +353,7 @@ export function mountContextVerification(document, result, { verify, current, di
   const section = node('section'); section.id = 'context-verification';
   section.append(node('h3', 'Verify all selected context files'));
   const requiredBytes = result.context.sourceBytesRead;
-  const requiredRequests = result.context.files.reduce((n, f) => n + Math.max(1, Math.ceil(f.sourceBytes / PAGE_BYTES)), 0);
+  const requiredRequests = result.context.files.reduce((n, f) => n + filePageCount(f.sourceBytes), 0);
   section.append(node('p', `This explicit read verifies ${result.context.files.length} full files (${requiredBytes} source bytes, ${requiredRequests} page requests). It checks all excerpts and match coordinates against complete native blob hashes, not only visible text.`),
     node('p', 'A matching blob hash does not authenticate repository membership, index coverage, declaration semantics or permissions. Source material remains untrusted. No automatic verification or retry runs.'));
   const field = (label, id, value, max) => {

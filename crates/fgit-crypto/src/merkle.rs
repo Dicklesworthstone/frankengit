@@ -36,6 +36,7 @@
 //! and conflating the two is how a stale-but-valid proof gets accepted.
 
 use core::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::body_identity::internal_digest_over_parts;
 use crate::registry::IdentityDomain;
@@ -47,9 +48,9 @@ use fgit_types::refs::RefName;
 
 mod ref_state_v2;
 pub use ref_state_v2::{
-    ref_state_head_leaf_v2, ref_state_head_membership_proof_v2, ref_state_leaf_v2,
-    ref_state_membership_proof_v2, ref_state_merkle_root_v2, ref_state_non_membership_proof_v2,
-    ref_state_schema_v2, verify_ref_state_head_membership_under,
+    ref_map_merkle_root_v2, ref_state_head_leaf_v2, ref_state_head_membership_proof_v2,
+    ref_state_leaf_v2, ref_state_membership_proof_v2, ref_state_merkle_root_v2,
+    ref_state_non_membership_proof_v2, ref_state_schema_v2, verify_ref_state_head_membership_under,
 };
 
 /// Why a Merkle operation could not be completed.
@@ -244,6 +245,32 @@ pub fn merkle_root(schema: SchemaId, leaves: &[DigestBytes]) -> DigestBytes {
     root
 }
 
+/// Root-only path for already ordered, unique maps and sets. Slot k holds
+/// the unmatched left subtree of width 2^k. A new right sibling carries
+/// upward until it finds an empty slot. Finishing from low to high promotes
+/// odd tails unchanged, exactly like the level-by-level proof construction.
+/// At most one digest per level survives, even for a large object closure.
+fn ordered_root(schema: SchemaId, leaves: impl Iterator<Item = DigestBytes>) -> Digest {
+    let mut pending: Vec<Option<DigestBytes>> = Vec::new();
+    'leaf: for mut right in leaves {
+        for slot in &mut pending {
+            if let Some(left) = slot.take() {
+                right = node(schema, &left, &right);
+            } else {
+                *slot = Some(right);
+                continue 'leaf;
+            }
+        }
+        pending.push(Some(right));
+    }
+    let apex = pending
+        .into_iter()
+        .flatten()
+        .reduce(|right, left| node(schema, &left, &right))
+        .unwrap_or_else(|| empty_merkle_root(schema));
+    Digest::new(IdentityDomain::MerkleNode.algorithm().id(), apex)
+}
+
 /// The sibling path proving the leaf at `index`.
 ///
 /// # Errors
@@ -413,6 +440,15 @@ pub fn ref_state_merkle_root(entries: &[(RefName, GitOid)]) -> Result<Digest, Me
         IdentityDomain::MerkleNode.algorithm().id(),
         merkle_root(ref_state_schema(), &leaves),
     ))
+}
+
+/// Historical v1 root from a map with unique keys in raw byte order.
+#[must_use]
+pub fn ref_map_merkle_root(refs: &BTreeMap<RefName, GitOid>) -> Digest {
+    ordered_root(
+        ref_state_schema(),
+        refs.iter().map(|(name, oid)| ref_state_leaf(name, oid)),
+    )
 }
 
 /// A membership proof for one ref, with the identity it is bound to.
@@ -821,6 +857,28 @@ pub fn object_closure_merkle_root(objects: &[GitOid]) -> Result<Digest, MerkleRe
         IdentityDomain::MerkleNode.algorithm().id(),
         merkle_root(object_closure_schema(), &leaves),
     ))
+}
+
+/// Root of a unique set in the same native identity order as `git_oid_order`.
+#[must_use]
+pub fn object_set_merkle_root(objects: &BTreeSet<GitOid>) -> Digest {
+    ordered_root(
+        object_closure_schema(),
+        objects.iter().map(object_closure_leaf),
+    )
+}
+
+/// Commit to the exact union used by an authority-bound receive without
+/// materializing another copy of either input. Shared IDs occur once.
+#[must_use]
+pub fn object_union_merkle_root(
+    inherited: &BTreeSet<GitOid>,
+    incoming: &BTreeSet<GitOid>,
+) -> Digest {
+    ordered_root(
+        object_closure_schema(),
+        inherited.union(incoming).map(object_closure_leaf),
+    )
 }
 
 /// Computes a membership proof for one object identity in an object closure.

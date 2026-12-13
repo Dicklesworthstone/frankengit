@@ -23,9 +23,12 @@ pub(super) fn require_subscription(
             ForgeEventPayload::PrincipalTokenChangedNative(_)
             | ForgeEventPayload::DeployKeyChangedNative(_)
             | ForgeEventPayload::AccountChangedNative(_)
-            | ForgeEventPayload::RepositoryOwnershipChangedNative(_) => {
+            | ForgeEventPayload::RepositoryOwnershipChangedNative(_)
+            | ForgeEventPayload::RepositoryAccessChangedNative(_)
+            | ForgeEventPayload::ExternalSubjectLinkChangedNative(_)
+            | ForgeEventPayload::PrincipalLifecycleChangedNative(_) => {
                 return Err(
-                    "private principal credentials, deploy keys, accounts, and repository ownership cannot be delivered by repository webhooks"
+                    "private principal credentials, deploy keys, accounts, repository ownership, and repository access records cannot be delivered by repository webhooks"
                         .into(),
                 );
             }

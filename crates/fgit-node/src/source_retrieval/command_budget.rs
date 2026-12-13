@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use fgit_forge::source_search::{SearchError, SearchLimits};
 use fgit_forge::source_symbols::index as symbols;
 use fgit_graph::GenerationAuthorityError;
+use fgit_graph::lexical::LexicalTokenProfile;
 use fgit_runtime::{BudgetClass, boot::NodeRuntime};
 use fgit_types::{GitHashAlgorithm, RepositoryId, TenantId};
 use fsqlite_types::cx::Cx;
@@ -15,6 +16,53 @@ use fsqlite_types::cx::Cx;
 use crate::{
     GitDaemonSessionTimeout, NodeConfig, NodeRequestContext, NodeWorkspaceRefusal, OneNode,
 };
+
+/// Fixed-size summary for whole-index build and refresh. Preserve the original
+/// complete response and keep the per-path inventory on the bounded query path.
+pub fn index_coverage_fields(coverage: super::IndexCoverage) -> String {
+    if coverage.omitted_files == 0 {
+        return String::new();
+    }
+    format!(",\"schema_version\":2{}", omission_fields(coverage))
+}
+
+fn omission_fields(coverage: super::IndexCoverage) -> String {
+    format!(
+        ",\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{}",
+        coverage.omitted_files, coverage.omitted_source_bytes
+    )
+}
+
+/// Keep scoped and whole-index operator reads and writes on the same
+/// version for a given lexical generation. Legacy complete whole-index
+/// output omits the explicit v1 field.
+pub const fn lexical_schema_version(profile: LexicalTokenProfile, complete: bool) -> u8 {
+    match (profile, complete) {
+        (LexicalTokenProfile::AsciiWordV1, true) => 1,
+        (LexicalTokenProfile::AsciiWordV1, false) => 2,
+        (LexicalTokenProfile::UnicodeWordV1, true) => 3,
+        (LexicalTokenProfile::UnicodeWordV1, false) => 4,
+    }
+}
+
+pub fn lexical_coverage_fields(
+    coverage: super::IndexCoverage,
+    profile: LexicalTokenProfile,
+) -> String {
+    if profile == LexicalTokenProfile::AsciiWordV1 {
+        return index_coverage_fields(coverage);
+    }
+    let complete = coverage.omitted_files == 0;
+    let mut fields = format!(
+        ",\"schema_version\":{},\"token_profile\":\"{}\"",
+        lexical_schema_version(profile, complete),
+        profile.as_str()
+    );
+    if !complete {
+        fields.push_str(&omission_fields(coverage));
+    }
+    fields
+}
 
 // Whole-tree writers share the default search limits. An explicit scope has
 // its own head and possibly stricter limits, so this advice is only for the
@@ -167,6 +215,34 @@ impl OperatorDeadline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lexical_publications_preserve_ascii_bytes_and_name_unicode_even_on_refresh() {
+        use crate::source_retrieval::IndexCoverage;
+        let complete = IndexCoverage {
+            omitted_files: 0,
+            omitted_source_bytes: 0,
+        };
+        let partial = IndexCoverage {
+            omitted_files: 2,
+            omitted_source_bytes: 91,
+        };
+        let ascii = LexicalTokenProfile::AsciiWordV1;
+        let unicode = LexicalTokenProfile::UnicodeWordV1;
+        assert_eq!(lexical_coverage_fields(complete, ascii), "");
+        assert_eq!(
+            lexical_coverage_fields(partial, ascii),
+            r#","schema_version":2,"coverage_complete":false,"omitted_files":2,"omitted_source_bytes":91"#
+        );
+        assert_eq!(
+            lexical_coverage_fields(complete, unicode),
+            r#","schema_version":3,"token_profile":"unicode-word-postings-v1""#
+        );
+        assert_eq!(
+            lexical_coverage_fields(partial, unicode),
+            r#","schema_version":4,"token_profile":"unicode-word-postings-v1","coverage_complete":false,"omitted_files":2,"omitted_source_bytes":91"#
+        );
+    }
+
     #[test]
     fn absent_override_keeps_class_defaults_and_invalid_values_refuse() {
         assert_eq!(OperatorDeadline::default().remaining().unwrap(), None);

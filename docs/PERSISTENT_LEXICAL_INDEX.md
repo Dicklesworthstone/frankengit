@@ -97,9 +97,13 @@ it does not extend the HTTP/MCP search grammar.
 
 Native builders enumerate every selected regular file and verify its native
 blob before deciding whether its body fits the configured per-file indexing
-limit. Oversized files can be recorded as `LexicalOmission` rows instead of
-aborting the entire build. Each row binds the exact raw path, native blob ID,
-verified source-byte count, `FileBytes` reason and applied limit. Paths are
+limit. Each `LexicalOmission` binds the exact raw path, native blob ID,
+verified source-byte count, reason and applied limit. `FileBytes` records a
+file above the selected byte limit. If a file fits that limit but cannot fit
+in a segment **by itself**, the [native packer](NATIVE_SOURCE_INDEX.md)
+records `SegmentTerms` (32,768 dictionary entries) or `SegmentBytes` (1 MiB
+encoded). Its document ID stays unused. A refresh must read and check the
+file again even when its blob ID is unchanged. Paths are
 strictly ordered, unique and disjoint from indexed documents. Binary bytes
 retain the existing tokenization behavior; no new binary-file exclusion applies.
 
@@ -120,8 +124,7 @@ The combined indexed-plus-omitted corpus remains bounded to 20,000 files and
 Preparation and manifest decoding reject an omission inventory that cannot
 fit that allowance on its own, so it cannot publish an unqueryable generation.
 Source corruption, missing objects, host limits, exhausted aggregate budgets
-and cancellation remain errors, never omission reasons. This profile only
-permits the explicit per-file-size omission. Oversized query tokens refuse;
+and cancellation remain errors, never omission reasons. Oversized query tokens refuse;
 oversized source words are skipped whole, without indexing a truncated match.
 
 ## Persistence and generation lifecycle
@@ -176,10 +179,10 @@ alone does not prevent GC or grant access.
 A segment has at most 2048 documents, 32768 dictionary entries, 65536 postings
 and 1 MiB of encoded data. A complete generation has at most 256 segments,
 20000 documents, 256 MiB of source data and 128 MiB of encoded payloads. A file is
-at most 8 MiB for indexing, a path 4096 bytes and a word 128 bytes. Only the
-explicit omission constructors permit per-file-size exclusions, with their
-verified bytes still charged to the aggregate budget. Other limits are hard
-refusals. Empty indexes contain no segment but still have
+at most 8 MiB for indexing, a path 4096 bytes and a word 128 bytes. The
+verified bytes of all omitted files still count against the aggregate
+budget. Exceeding a shared work, output or segment-count limit is a hard
+refusal. Empty indexes contain no segment but still have
 all metadata catalogs and a generation root.
 
 Queries retain at most 4096 hits and 2 MiB of result metadata. Their shared work
@@ -221,3 +224,11 @@ Focused checks in the pinned build lane:
 cargo check --locked -p fgit-graph --all-targets
 cargo test --locked -p fgit-graph lexical
 ```
+
+With a prebuilt `FG_BIN`, its full revision in `FG_SOURCE` and the verified
+Git 2.54.0 oracle, run `scripts/e2e/suites/search/scattered_omissions.sh`.
+It compares a cold build with a refresh from a complete 400-file tree after
+adding 300 interleaved files that each exceed the dictionary limit. Each
+hash format and token profile must preserve all 400 hits in Git tree order,
+report the same omissions even on a miss, and write one identical new
+segment. The suite gives each index operation a 300-second deadline.

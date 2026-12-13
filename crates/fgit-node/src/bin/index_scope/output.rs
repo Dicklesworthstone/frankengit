@@ -1,8 +1,12 @@
 //! Bounded lossless operator JSON; raw repository paths never become JSON text.
 use super::options::{Options, invalid};
 use fgit_graph::lexical::scoped::ScopedLexicalReport;
-use fgit_graph::lexical::{LexicalChannel, LexicalRefreshStats, LexicalSource, OMISSION_PROFILE};
+use fgit_graph::lexical::{
+    LexicalChannel, LexicalRefreshStats, LexicalSource, LexicalTokenProfile,
+};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
+use fgit_node::source_retrieval::IndexCoverage;
+use fgit_node::source_retrieval::command_budget::lexical_schema_version;
 use fgit_types::{InternalObjectId, RepositoryIncarnationId};
 use std::fmt::Write as _;
 use std::io;
@@ -151,33 +155,50 @@ pub fn candidate(
     }
     out.finish()
 }
-pub fn built(
+// Match the native indexed-search schemas. Candidate records and recovery
+// describe identity only and keep their existing version.
+fn start_lexical(
+    kind: &str,
     options: &Options,
     incarnation: RepositoryIncarnationId,
-    source: &LexicalSource,
-    activation: &GenerationActivation,
-) -> io::Result<String> {
-    let mut out = start("scoped_index_build", options, incarnation)?;
-    out.source(source)?;
-    out.activation("index", activation)?;
-    out.flag("index_published", true)?;
-    out.flag("freshness_at_delivery_claimed", false)?;
-    out.finish()
+    profile: LexicalTokenProfile,
+    partial: bool,
+) -> io::Result<Output> {
+    let version = lexical_schema_version(profile, !partial);
+    let mut out = start_version(kind, options, incarnation, version)?;
+    if profile == LexicalTokenProfile::UnicodeWordV1 {
+        out.pair("token_profile", profile.as_str())?;
+    }
+    Ok(out)
 }
-/// Completed native preparation counters, not a speedup or source freshness claim.
-pub fn refreshed(
+pub fn published(
     options: &Options,
     incarnation: RepositoryIncarnationId,
     source: &LexicalSource,
     activation: &GenerationActivation,
-    stats: &LexicalRefreshStats,
+    stats: Option<&LexicalRefreshStats>,
+    coverage: IndexCoverage,
+    profile: LexicalTokenProfile,
 ) -> io::Result<String> {
-    let mut out = start("scoped_index_refresh", options, incarnation)?;
+    let kind = if stats.is_some() {
+        "scoped_index_refresh"
+    } else {
+        "scoped_index_build"
+    };
+    let partial = coverage.omitted_files != 0;
+    let mut out = start_lexical(kind, options, incarnation, profile, partial)?;
     out.source(source)?;
     out.activation("index", activation)?;
     out.flag("index_published", true)?;
     out.flag("freshness_at_delivery_claimed", false)?;
-    refresh_counts(&mut out, stats)?;
+    if partial {
+        out.flag("coverage_complete", false)?;
+        out.number("omitted_files", coverage.omitted_files as u64)?;
+        out.number("omitted_source_bytes", coverage.omitted_source_bytes as u64)?;
+    }
+    if let Some(stats) = stats {
+        refresh_counts(&mut out, stats)?;
+    }
     out.finish()
 }
 fn refresh_counts(out: &mut Output, stats: &LexicalRefreshStats) -> io::Result<()> {
@@ -217,11 +238,13 @@ pub fn searched(
     let omitted_bytes = report
         .validate_coverage()
         .map_err(|_| invalid("Invalid source coverage."))?;
-    let mut out = start_version(
+    let profile = report.query.token_profile();
+    let mut out = start_lexical(
         "scoped_index_search",
         options,
         incarnation,
-        if report.coverage_complete { 1 } else { 2 },
+        profile,
+        !report.coverage_complete,
     )?;
     out.flag("read_only", true)?;
     out.source(&report.source)?;
@@ -284,7 +307,7 @@ pub fn searched(
     }
     out.push("]")?;
     if !report.coverage_complete {
-        out.pair("index_profile", OMISSION_PROFILE)?;
+        out.pair("index_profile", profile.omission_profile())?;
         out.flag("page_complete", report.results.complete)?;
         out.flag("coverage_complete", false)?;
         out.number("omitted_files", report.omissions.len() as u64)?;

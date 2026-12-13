@@ -9,7 +9,9 @@ mod command_limit;
 mod ingress;
 mod receive_session;
 pub mod server;
-pub use server::{source_agent_context_json, source_index_json, source_retrieval_json};
+pub use server::{
+    LoadedHttpCredentialGrant, source_agent_context_json, source_index_json, source_retrieval_json,
+};
 mod upload_refusal;
 mod verdict;
 
@@ -554,6 +556,19 @@ fn prestage_receive(
     let _advisory = quarantine.speculate(&mut handoff, live);
 }
 
+/// The listener shares a mutation quota across all its node lanes. A known
+/// push is charged before 100 Continue. When the body might be Git's flush
+/// probe, defer that charge to the same decoder checkpoint as the node's.
+#[derive(Default)]
+struct ReceiveIntake<'a> {
+    writers: Option<&'a crate::WriterGate>,
+    deferred_quota: Option<&'a crate::PushQuota>,
+}
+
+const fn may_be_receive_probe(body: BodyFraming) -> bool {
+    matches!(body, BodyFraming::ContentLength(4) | BodyFraming::Chunked)
+}
+
 impl OneNode {
     fn smart_http_route_matches(&self, request: &RequestHead<'_>) -> bool {
         request.repository_route.as_bytes() == self.git_daemon_repository_path.as_bytes()
@@ -856,6 +871,10 @@ impl OneNode {
         // the keepalive interval elapses first. The current pack writer has its
         // own explicit memory envelope; this HTTP adapter does not introduce
         // another pack-sized buffer.
+        #[cfg(test)]
+        if pack_requested {
+            writer.observe_pack_preparation();
+        }
         let mut early = EarlyUploadResponse {
             writer: &mut *writer,
             pending: &mut pending,
@@ -1114,7 +1133,7 @@ impl OneNode {
             ingress::BodyInput::Slice(body_wire),
             http_limits,
             admission_limits,
-            None,
+            ReceiveIntake::default(),
             cancellation,
             writer,
         )
@@ -1122,7 +1141,9 @@ impl OneNode {
 
     /// Pull an authenticated push directly into native transaction quarantine.
     ///
-    /// Authentication, quota and cell-intake gates precede the first body read.
+    /// Authentication and cell-intake gates precede the first body read.
+    /// The push quota is checked before that read for known pushes and before
+    /// parsing the first non-probe bytes for ambiguous framing.
     /// The reader starts at the HTTP body and retains chunk framing when used.
     /// Only a fixed 16 KiB ingress scratch buffer is added to the native bounded
     /// quarantine; no whole-request gateway copy or decoded-body copy is made.
@@ -1188,7 +1209,10 @@ impl OneNode {
             ingress::BodyInput::Reader(reader),
             http_limits,
             admission_limits,
-            writers,
+            ReceiveIntake {
+                writers,
+                deferred_quota: None,
+            },
             cancellation,
             writer,
         )
@@ -1201,7 +1225,7 @@ impl OneNode {
         body: ingress::BodyInput<'_>,
         http_limits: HttpLimits,
         admission_limits: AdmissionLimits,
-        writers: Option<&crate::WriterGate>,
+        intake: ReceiveIntake<'_>,
         cancellation: &mut C,
         writer: &mut W,
     ) -> Result<AdmissionResult, NodeSmartHttpRefusal>
@@ -1215,7 +1239,7 @@ impl OneNode {
             body,
             http_limits,
             admission_limits,
-            writers,
+            intake,
             cancellation,
             writer,
         );
@@ -1253,7 +1277,7 @@ impl OneNode {
         body: ingress::BodyInput<'_>,
         http_limits: HttpLimits,
         admission_limits: AdmissionLimits,
-        writers: Option<&crate::WriterGate>,
+        intake: ReceiveIntake<'_>,
         cancellation: &mut C,
         writer: &mut W,
     ) -> Result<AdmissionResult, NodeSmartHttpRefusal>
@@ -1279,10 +1303,11 @@ impl OneNode {
         // Known-length pushes can be rate-limited before reading the socket.
         // For an ambiguous body the wire decoder holds only the flush prefix
         // and charges the principal before releasing real bytes to quarantine.
-        let charge_on_payload = matches!(
-            request.body,
-            BodyFraming::ContentLength(4) | BodyFraming::Chunked
-        );
+        let ReceiveIntake {
+            writers,
+            deferred_quota,
+        } = intake;
+        let charge_on_payload = may_be_receive_probe(request.body);
         if !charge_on_payload {
             self.push_quota.evaluate(&authenticated.principal_id())?;
         }
@@ -1295,6 +1320,9 @@ impl OneNode {
             .with_pack_retention(self.received_pack_cache().capture_limit());
         let decoded_body_bytes = match body.consume(cancellation, |bytes, live| {
             rpc.push_with_intake(bytes, live, || -> Result<(), NodeSmartHttpRefusal> {
+                if let Some(quota) = deferred_quota {
+                    quota.evaluate(&authenticated.principal_id())?;
+                }
                 if charge_on_payload {
                     self.push_quota.evaluate(&authenticated.principal_id())?;
                 }
@@ -1335,6 +1363,25 @@ impl OneNode {
         );
         let deadline = processing.deadline();
         let mut live = || cancellation.checkpoint() && !processing.expired();
+        // Phase 1 per-account capacity reservation BEFORE pack quarantine
+        // (`frankengit-epic-zy8q.38`): enforces write ceiling immediately and
+        // reserves `min(receive_envelope, remaining_quota)` across processes.
+        let capacity_request = super::NodeRequestContext {
+            authority: self.receive_admission_authority_context(decoded_body_bytes, deadline),
+        };
+        let receive_envelope_bytes =
+            u64::try_from(receive_limits.pack.max_input_bytes).unwrap_or(u64::MAX);
+        let mut capacity_guard = drive_request_while(
+            self,
+            &capacity_request,
+            self.reserve_capacity_before_quarantine_in(
+                &capacity_request,
+                authenticated,
+                receive_envelope_bytes,
+            ),
+            &mut live,
+        )
+        .map_err(|err| NodeSmartHttpRefusal::ReceiveTransport(Box::new(err)))?;
         // Inflating and checking the complete untrusted pack needs no writer
         // capacity. Keep its exclusive quarantine owner while waiting, then
         // select authority after admission so another push cannot stale the
@@ -1424,6 +1471,18 @@ impl OneNode {
         if !live() {
             return Err(RpcError::Cancelled.into());
         }
+        // Phase 2 capacity refinement AFTER quarantine computes exact physical
+        // staged-byte delta (`frankengit-epic-zy8q.38`). Refuses before linking
+        // or publishing any staged object.
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            if let Err(err) = guard.refine_after_quarantine(staged_delta_bytes) {
+                drop(writer_permit);
+                return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+                    Self::map_capacity_error(err),
+                )));
+            }
+        }
         let outcome = match drive_request_while(
             self,
             &node_request,
@@ -1443,6 +1502,22 @@ impl OneNode {
                 return Err(error);
             }
         };
+        let any_committed = outcome.commands.iter().any(|c| {
+            matches!(
+                c.terminal.outcome,
+                fgit_types::DecisionOutcome::Committed { .. }
+            )
+        });
+        if any_committed {
+            if let Some(guard) = capacity_guard.take() {
+                let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                    objects_bytes: staged_delta_bytes,
+                    ..Default::default()
+                });
+            }
+        } else if let Some(guard) = capacity_guard.take() {
+            guard.release();
+        }
         // The canonical result is fixed. Release write admission before any
         // response encoding or client I/O, including a failed delivery.
         drop(writer_permit);

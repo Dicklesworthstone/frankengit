@@ -343,6 +343,9 @@ fn codec_refusal(error: CodecRefusal) -> StoreRefusal {
 pub enum PlacementBackend {
     LocalFilesystem = 1,
     MemoryReference = 2,
+    /// Secondary failure-domain custody root outside the node's primary
+    /// `<storage_root>` (for example, external volume / mount / object domain).
+    ExternalFailureDomain = 3,
 }
 
 impl PlacementBackend {
@@ -354,6 +357,7 @@ impl PlacementBackend {
         match value {
             1 => Ok(Self::LocalFilesystem),
             2 => Ok(Self::MemoryReference),
+            3 => Ok(Self::ExternalFailureDomain),
             _ => Err(StoreRefusal::InvalidPlacementKind(value)),
         }
     }

@@ -610,13 +610,81 @@ fn a_prestaged_receive_whose_wait_expires_is_contained_and_its_retry_publishes_o
 #[test]
 fn try_acquire_takes_only_a_free_slot_and_its_drop_frees_it() {
     let gate = WriterGate::new(1);
-    let first = gate.try_acquire().expect("a free slot is taken");
-    assert!(gate.try_acquire().is_none(), "a busy gate is not waited on");
+    let live = deadline(Duration::from_secs(30));
+    let first = gate.try_acquire(&live).expect("a free slot is taken");
+    assert!(
+        gate.try_acquire(&live).is_none(),
+        "a busy gate is not waited on"
+    );
     drop(first);
     let second = gate
-        .try_acquire()
+        .try_acquire(&live)
         .expect("the dropped permit freed its slot");
     drop(second);
+}
+
+#[test]
+fn expired_receives_never_take_a_free_writer_or_start_speculation() {
+    let histogram = std::sync::Arc::new(crate::WriterWaitHistogram::new());
+    let gate = WriterGate::with_wait_histogram(1, histogram.clone());
+    let expired = GitDaemonSessionDeadline::ending_at(std::time::Instant::now());
+    let live = deadline(Duration::from_secs(30));
+    for occupied in [false, true] {
+        let held = occupied.then(|| gate.acquire(&live).unwrap());
+        assert!(gate.acquire(&expired).is_none());
+        assert!(matches!(
+            crate::admit_writer_prestaging(Some(&gate), &expired, || panic!("expired prestage")),
+            Err(NodeReceiveTransportRefusal::QuotaContained {
+                code: "writer_capacity",
+                expires_secs: 1,
+            })
+        ));
+        drop(held);
+    }
+    assert_eq!(histogram.snapshot().1, 1);
+    let retry = crate::admit_writer_prestaging(Some(&gate), &live, || panic!("free slot"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(histogram.snapshot().1, 2);
+    drop(retry);
+}
+
+#[test]
+fn a_writer_released_during_prestaging_only_admits_a_live_request() {
+    for abandoned in [true, false] {
+        let histogram = std::sync::Arc::new(crate::WriterWaitHistogram::new());
+        let gate = WriterGate::with_wait_histogram(1, histogram.clone());
+        let clock = deadline(Duration::from_secs(30));
+        let held = gate.acquire(&clock).unwrap();
+        let mut prepared = false;
+        let admission = crate::admit_writer_prestaging(Some(&gate), &clock, || {
+            prepared = true;
+            if abandoned {
+                clock.abandon();
+            }
+            // The previous writer finishes before the waiter enters acquire.
+            // No timeout or scheduler race is necessary to exercise this cut.
+            drop(held);
+        });
+        assert!(prepared);
+        if abandoned {
+            assert!(matches!(
+                admission,
+                Err(NodeReceiveTransportRefusal::QuotaContained {
+                    code: "writer_capacity",
+                    expires_secs: 1,
+                })
+            ));
+            assert_eq!(histogram.snapshot().1, 1);
+            let retry = deadline(Duration::from_secs(30));
+            assert!(gate.try_acquire(&retry).is_some());
+        } else {
+            let admitted = admission.unwrap().unwrap();
+            assert!(gate.try_acquire(&clock).is_none());
+            drop(admitted);
+        }
+        assert_eq!(histogram.snapshot().1, 2);
+    }
 }
 
 fn distinct_blob_push(format: GitHashAlgorithm, name: &str, body: Vec<u8>) -> (ObjectId, Vec<u8>) {

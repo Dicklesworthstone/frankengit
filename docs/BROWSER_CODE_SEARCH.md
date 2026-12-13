@@ -99,8 +99,11 @@ The UI defaults to 100 matches per query.
 
 Source work can be narrowed from 64 MiB read bytes, 8 MiB per file and 67,108,864
 regex VM steps. JSON responses are limited to 8 MiB with declared and actual
-length checks. File reads use 64 KiB pages, an 8 MiB maximum retained file, and a
-30-second whole-operation deadline including paging and verification. Runtime
+length checks. With no known file size, navigation starts with a 64 KiB read.
+Once the pinned total is validated, files of at least 1 MiB use 1 MiB pages.
+Smaller files keep 64 KiB pages. A reply cannot enlarge its own requested range.
+The 8 MiB retained file limit and 30-second deadline cover the entire read
+and verification. Runtime
 hash operations are not forcibly interrupted; their results are ignored after
 cancellation or expiry. Native tree/object/capability/CPU limits still apply.
 

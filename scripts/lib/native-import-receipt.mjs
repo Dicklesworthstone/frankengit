@@ -1,5 +1,5 @@
-// Native CLI contracts read at upstream 6f20ee29:
-// crates/fgit-cli/src/bundle.rs::finish_import and transaction_outcome.rs::render.
+// Native CLI contracts in bundle.rs::finish_import and transaction_outcome.rs
+// (render, append_principal_provenance and append_policy_provenance).
 // Receipt interpretation is not a second authority or a synthetic transaction ID.
 import { importError, importJson } from './native-import-process.mjs';
 import { validateOutcomePrincipalProvenance } from '../operator/transaction_outcome.mjs';
@@ -25,13 +25,41 @@ function cleanup(v, exit, expected) {
     // Retain that knowledge without claiming that cleanup completed.
   } else throw importError('native_import_receipt_cleanup');
 }
+const policyFields = ['policy_provenance', 'policy_provenance_error', 'policy_replay_error'];
+const activatedProfiles = new Set(['reference_facts_v1', 'reference_actor_id_v1', 'reference_authentication_v1',
+  'reference_agent_authentication_v1', 'reference_principal_kind_v1', 'reference_time_window_v1', 'reference_team_membership_v1']);
+const snapshotId = id => typeof id === 'string' && /^frankengit\/policy-snapshot\/v1\/v1\.0\/alg:2\/[0-9a-f]{64}$/.test(id);
+
+// Import never supplies --verify-policy-frame. Only the original outcome
+// decides recovery. The auxiliary policy lookup cannot confer replay credit.
+function validPolicyObservation(v) {
+  const p = v.policy_provenance;
+  if (v.policy_replay_error !== null) return false;
+  if (p?.state === 'unavailable') {
+    return exact(p, ['state']) && v.policy_provenance_error === 'original_policy_evidence_unavailable';
+  }
+  if (v.policy_provenance_error !== null) return false;
+  if (v.state !== 'committed') return exact(p, ['state']) && p.state === 'not_committed';
+  if (!exact(p, ['state', 'policy_decision_root', 'profile', 'snapshot_id', 'reference_snapshot_ids',
+    'evaluated_at_unix_seconds', 'decision', 'replay_verified']) || p.state !== 'recorded' || p.replay_verified !== null
+    || !nativeKeyDigest(p.policy_decision_root) || p.policy_decision_root.algorithm !== 2
+    || p.policy_decision_root.hex.length !== 64 || !Array.isArray(p.reference_snapshot_ids)
+    || !p.reference_snapshot_ids.every(snapshotId)) return false;
+  const at = p.evaluated_at_unix_seconds;
+  if (p.profile === 'reference_time_window_v1' ? !(at === 0 || sequence(at)) : at !== null) return false;
+  // RefPolicyEvaluation rejects a denial before it can enter a committed RCR.
+  if (activatedProfiles.has(p.profile)) return snapshotId(p.snapshot_id) && p.decision === 'allow';
+  return p.snapshot_id === null && p.decision === null
+    && (p.profile === 'evaluated_ref_v1_1' || (p.profile === 'legacy_v1_0' && p.reference_snapshot_ids.length === 0));
+}
 export function readNativeOutcomeReceipt(result, intent) {
   const v = importJson(result.stdout);
-  const provenance = ['principal_provenance', 'provenance_error'].some(key => Object.hasOwn(v, key));
+  const policy = policyFields.some(key => Object.hasOwn(v, key));
+  const provenance = policy || ['principal_provenance', 'provenance_error'].some(key => Object.hasOwn(v, key));
   if (!exact(v, ['type', 'schema_version', 'tenant_id', 'repository_id', 'principal_id', 'object_format',
     'key_digest', 'selector', 'command_index', 'state', 'terminal', 'transaction', 'decision', 'read_only',
     'request_reexecuted', 'absence_proves_non_commit', 'session_completeness_established', 'node_closed', 'cleanup_error',
-    ...(provenance ? ['principal_provenance', 'provenance_error'] : [])])
+    ...(provenance ? ['principal_provenance', 'provenance_error'] : []), ...(policy ? policyFields : [])])
     || v.type !== 'transaction_outcome' || v.selector !== 'transaction' || v.command_index !== null
     || v.read_only !== true || v.request_reexecuted !== false || v.absence_proves_non_commit !== false
     || v.session_completeness_established !== false || !nativeKeyDigest(v.key_digest)) throw importError('native_import_receipt_binding');
@@ -64,8 +92,7 @@ export function readNativeOutcomeReceipt(result, intent) {
     try { validateOutcomePrincipalProvenance(v.principal_provenance, intent.principal_id, v.terminal, v.provenance_error); }
     catch { throw importError('native_import_receipt_provenance'); }
   }
-  // The native receipt retains original authentication evidence. Import's local
-  // observation schema and authority/cleanup checks do not change with it.
+  if (policy && !validPolicyObservation(v)) throw importError('native_import_receipt_policy');
   return { outcome, terminal, transaction_id: v.transaction?.tx_id ?? null, key_digest: v.key_digest,
     node_closed: v.node_closed, cleanup_error: v.cleanup_error };
 }

@@ -3,19 +3,26 @@
 // bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
+  advertisedRefs,
   commitDiff,
+  commitDiffs,
   commitRange,
   detectObjectFormat,
   type Forge,
+  ForgeHttpError,
   forgeLastChanges,
+  isRetryableTransportError,
   type NativeReviewEntry,
   observations,
   parseCommitBody,
   type PullComment,
+  pullDiff,
   type PullHistory,
+  readBlobs,
   reviewEntriesToFileDiffs,
   strToHex,
   wholeTree,
@@ -519,7 +526,214 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
-  test("generate.ts uses the native Forge Source API and never imports ./git or invokes stock git", () => {
+  test("forgeLastChanges adapts window size on 413, ramps back when sparse, and stops once all tip paths resolve", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const requestedMaxCommits: number[] = [];
+    const requestedMaxTreeEntries: number[] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      const mc = Number(body.get("max_commits"));
+      const mte = Number(body.get("max_tree_entries"));
+      const cursor = body.get("cursor");
+      requestedMaxCommits.push(mc);
+      requestedMaxTreeEntries.push(mte);
+      // Simulate asupersync-style dense tip: >32 commits exceeds tree-entry budget -> 413.
+      if (!cursor && mc > 32) {
+        return new Response(JSON.stringify({ error: "tree_entries_limit_exceeded" }), { status: 413 });
+      }
+      if (!cursor) {
+        return new Response(
+          JSON.stringify({
+            entries: [{ path_hex: strToHex("src/lib.rs"), commit_id: C }],
+            next_after_path_hex: null,
+            next_commit: B,
+            next_cursor: "v1:w2",
+            root_reached: false,
+            commits_scanned: mc,
+            tree_entries_visited: 40_000,
+          }),
+          { status: 200 },
+        );
+      }
+      if (cursor === "v1:w2") {
+        // Sparse older window: triggers ramp-up (32 -> 64) and resolves remaining tip path README.md.
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { path_hex: strToHex("src/lib.rs"), commit_id: B },
+              { path_hex: strToHex("README.md"), commit_id: B },
+            ],
+            next_after_path_hex: null,
+            next_commit: A,
+            next_cursor: "v1:w3",
+            root_reached: false,
+            commits_scanned: mc,
+            tree_entries_visited: 10_000,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error("should have stopped early once all tip paths resolved");
+    }) as typeof fetch;
+    try {
+      const tipPaths = new Set(["src/lib.rs", "README.md"]);
+      const resolved = await forgeLastChanges(forge, {
+        ref: "refs/heads/main",
+        format: "sha1",
+        expectedHead: "alg:1:" + "0".repeat(64),
+        expectedRefTip: C,
+        maxCommits: 128,
+        stopWhenResolved: tipPaths,
+      });
+      // Halved 128 -> 64 -> 32 on 413, ramped 32 -> 64 on sparse window 1, stopped after window 2!
+      expect(requestedMaxCommits).toEqual([128, 64, 32, 64]);
+      expect(requestedMaxTreeEntries).toEqual([500_000, 500_000, 500_000, 500_000]);
+      expect(resolved.get("src/lib.rs")).toBe(C);
+      expect(resolved.get("README.md")).toBe(B);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("forgeLastChanges fails closed with ForgeHttpError when even max_commits=1 at max_tree_entries=500000 returns 413", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const seen: [number, number][] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      seen.push([Number(body.get("max_commits")), Number(body.get("max_tree_entries"))]);
+      return new Response(JSON.stringify({ type: "source_error", schema_version: 1, code: "tree_entries_limit_exceeded" }), { status: 413 });
+    }) as typeof fetch;
+    try {
+      let caught: unknown;
+      try {
+        await forgeLastChanges(forge, {
+          ref: "refs/heads/main",
+          format: "sha1",
+          expectedHead: "alg:1:" + "0".repeat(64),
+          expectedRefTip: C,
+          maxCommits: 4,
+          maxTreeEntries: 200_000,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(ForgeHttpError);
+      expect((caught as ForgeHttpError).status).toBe(413);
+      expect((caught as ForgeHttpError).code).toBe("tree_entries_limit_exceeded");
+      expect(seen).toEqual([
+        [4, 200_000],
+        [2, 200_000],
+        [1, 200_000],
+        [1, 500_000],
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("forgeLastChanges at asupersync-style scale: adapts 413 windows, resolves 4,500 tip paths, stops early, and refuses zero-progress", async () => {
+    const forge: Forge = { url: "http://forge.test/repo.git", token: "tok" };
+    const origFetch = globalThis.fetch;
+    const tipPaths = new Set<string>();
+    const expectedCommit = new Map<string, string>();
+    const windowBuckets: { path: string; commit: string }[][] = [[], [], [], []];
+    for (let i = 0; i < 4500; i++) {
+      const path = `src/mod_${String(i % 16).padStart(2, "0")}/f_${String(i).padStart(4, "0")}.rs`;
+      const bucket = i % 4;
+      const cid = (bucket + 1).toString(16).repeat(40);
+      tipPaths.add(path);
+      expectedCommit.set(path, cid);
+      windowBuckets[bucket]!.push({ path, commit: cid });
+    }
+    // Also inject older duplicate & historical deleted paths in later buckets.
+    windowBuckets[1]!.push({ path: "src/mod_00/f_0000.rs", commit: "9".repeat(40) });
+    windowBuckets[2]!.push({ path: "deleted/old_file.rs", commit: "8".repeat(40) });
+
+    let sawLimit5000 = false;
+    let saw413 = false;
+    const progressEvents: number[] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = new URLSearchParams(String(init?.body ?? ""));
+      const mc = Number(body.get("max_commits"));
+      const limit = Number(body.get("limit"));
+      if (limit === 5000) sawLimit5000 = true;
+      const cursor = body.get("cursor");
+      if (mc > 64) {
+        saw413 = true;
+        return new Response(JSON.stringify({ error: "tree_entries_limit_exceeded" }), { status: 413 });
+      }
+      const idx = cursor ? Number(cursor.replace("v1:scale:", "")) : 0;
+      if (idx >= windowBuckets.length) {
+        throw new Error("should have stopped early as soon as all 4,500 tip paths resolved");
+      }
+      const rows = windowBuckets[idx]!.map((r) => ({ path_hex: strToHex(r.path), commit_id: r.commit }));
+      return new Response(
+        JSON.stringify({
+          entries: rows,
+          next_after_path_hex: null,
+          next_commit: (idx + 2).toString(16).repeat(40),
+          next_cursor: `v1:scale:${idx + 1}`,
+          root_reached: false,
+          commits_scanned: mc,
+          tree_entries_visited: 180_000,
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    try {
+      const resolved = await forgeLastChanges(forge, {
+        ref: "refs/heads/main",
+        format: "sha1",
+        expectedHead: "alg:1:" + "0".repeat(64),
+        expectedRefTip: C,
+        maxCommits: 128,
+        stopWhenResolved: tipPaths,
+        onProgress: ({ remainingTipPaths }) => progressEvents.push(remainingTipPaths ?? -1),
+      });
+      expect(saw413).toBe(true);
+      expect(sawLimit5000).toBe(true);
+      expect(progressEvents).toEqual([3375, 2250, 1125, 0]);
+      for (const [p, cid] of expectedCommit) {
+        expect(resolved.get(p)).toBe(cid);
+      }
+
+      // Defensive zero-progress refusal: repeating the same cursor must fail closed instead of looping.
+      globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            entries: [],
+            next_after_path_hex: null,
+            next_commit: B,
+            next_cursor: "v1:stuck",
+            root_reached: false,
+            commits_scanned: 1,
+            tree_entries_visited: 10,
+          }),
+          { status: 200 },
+        )) as typeof fetch;
+      let stuckErr: unknown;
+      try {
+        await forgeLastChanges(forge, {
+          ref: "refs/heads/main",
+          format: "sha1",
+          expectedHead: "alg:1:" + "0".repeat(64),
+          expectedRefTip: C,
+          maxCommits: 64,
+        });
+      } catch (err) {
+        stuckErr = err;
+      }
+      expect(stuckErr).toBeInstanceOf(Error);
+      expect((stuckErr as Error).message).toContain("made no progress");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("generate.ts uses the native Forge Source API primarily and gates legacy 404 compatibility explicitly", () => {
     const genSource = readFileSync(resolve(import.meta.dir, "./generate.ts"), "utf8");
     expect(genSource).not.toContain('from "./git"');
     expect(genSource).not.toContain("new Git(");
@@ -527,6 +741,507 @@ describe("native Forge Source API viewer client", () => {
     expect(genSource).toContain("wholeTree(");
     expect(genSource).toContain("forgeLastChanges(");
     expect(genSource).toContain("commitRange(");
-    expect(genSource).toContain("commitDiff(");
+    expect(genSource).toContain("commitDiffs(");
+    expect(genSource).toContain("readBlobs(");
+    expect(genSource).toContain("--no-mirror-fallback");
+    expect(genSource).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
+    expect(genSource).toContain('await import("./legacy-mirror")');
+  });
+
+  test("generate.ts end-to-end: native API with 413 adaptation, 404 refusal with --no-mirror-fallback, and explicit 404 compatibility fallback", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
+    const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
+    let mode: "native" | "legacy404" = "native";
+    let sawAdaptiveHalving = false;
+
+    // Create a tiny real bare git repository ONLY to exercise the explicit 404 compatibility path.
+    const workRepo = join(dir, "work");
+    const bareMirror = join(dir, "mirror.git");
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Ada",
+      GIT_AUTHOR_EMAIL: "ada@example.com",
+      GIT_COMMITTER_NAME: "Ada",
+      GIT_COMMITTER_EMAIL: "ada@example.com",
+      GIT_AUTHOR_DATE: "1700000000 +0000",
+      GIT_COMMITTER_DATE: "1700000000 +0000",
+    };
+    const runGit = (cwd: string, argv: string[]) => {
+      const res = Bun.spawnSync(["git", ...argv], { cwd, env: gitEnv });
+      if (res.exitCode !== 0) throw new Error(`git ${argv.join(" ")}: ${res.stderr.toString()}`);
+      return res.stdout.toString().trim();
+    };
+    runGit(dir, ["init", "-b", "main", workRepo]);
+    writeFileSync(join(workRepo, "README.md"), "# Demo\n");
+    runGit(workRepo, ["add", "README.md"]);
+    runGit(workRepo, ["commit", "-m", "Initial commit"]);
+    const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
+    const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
+    const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
+    runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
+
+    const snap = "alg:1:" + "0".repeat(64);
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const p = u.pathname.replace(/^\/repo\.git/, "");
+        if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
+          const adBody =
+            pkt("# service=git-upload-pack\n") +
+            "0000" +
+            pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) +
+            pkt(`${tipOid} refs/heads/main\n`) +
+            "0000";
+          return new Response(adBody, {
+            status: 200,
+            headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+          });
+        }
+        if (p === "/api/v1/issues") {
+          return Response.json({ snapshot_token: snap, next_after: null, issues: [] });
+        }
+        if (p === "/api/v1/pulls") {
+          return Response.json({ snapshot_token: snap, next_after: null, pull_requests: [] });
+        }
+        if (mode === "legacy404" && p.startsWith("/api/v1/source/")) {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
+        const form = new URLSearchParams(await req.text());
+        if (p === "/api/v1/source/whole-tree") {
+          return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
+            entries: [
+              { path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: blobOid, size: 7 },
+              // Simulate asupersync's 48.6 MiB .beads/issues.jsonl (> RAW_MAX & > 16 MiB source/blob cap).
+              { path_hex: strToHex("huge.jsonl"), mode: "100644", kind: "file", object_id: "f".repeat(40), size: 48_666_137 },
+            ],
+            next_after_path_hex: null,
+          });
+        }
+        if (p === "/api/v1/source/commit-range") {
+          return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
+            commits: [{ object_id: tipOid, body_hex: strToHex(commitRaw) }],
+            next_cursor: null,
+            root_reached: true,
+            stop_reached: false,
+          });
+        }
+        if (p === "/api/v1/source/last-changes") {
+          const mc = Number(form.get("max_commits"));
+          if (mc > 32) {
+            sawAdaptiveHalving = true;
+            return Response.json({ error: "tree_entries_limit_exceeded" }, { status: 413 });
+          }
+          return Response.json({
+            entries: [{ path_hex: strToHex("README.md"), commit_id: tipOid }],
+            next_after_path_hex: null,
+            next_commit: null,
+            next_cursor: null,
+            root_reached: true,
+            commits_scanned: 1,
+            tree_entries_visited: 1,
+          });
+        }
+        if (p === "/api/v1/source/blob") {
+          if (form.get("path_hex") === strToHex("huge.jsonl")) {
+            return Response.json({ type: "source_error", schema_version: 1, code: "repository_unavailable" }, { status: 503 });
+          }
+          return Response.json({ content_hex: strToHex("# Demo\n"), next_offset: null });
+        }
+        if (p === "/api/v1/source/blobs") {
+          const reqPaths = form.getAll("path_hex");
+          if (reqPaths.includes(strToHex("huge.jsonl"))) {
+            return Response.json({ type: "source_error", schema_version: 1, code: "repository_unavailable" }, { status: 503 });
+          }
+          return Response.json({
+            next_index: null,
+            blobs: reqPaths.map((path_hex) => ({
+              path_hex,
+              status: "ok",
+              object_id: blobOid,
+              mode: "100644",
+              size: 7,
+              content_base64: Buffer.from("# Demo\n").toString("base64"),
+            })),
+          });
+        }
+        if (p === "/api/v1/source/commit-diff" || p === "/api/v1/source/commit-diffs") {
+          const demoEntries = [
+            {
+              path_hex: strToHex("README.md"),
+              kind: "added",
+              before: null,
+              after: { object_id: blobOid, mode: "100644" },
+              content: {
+                kind: "text",
+                additions: 1,
+                deletions: 0,
+                before_bytes: 0,
+                after_bytes: 7,
+                hunks: [
+                  {
+                    old: { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 },
+                    new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 1 },
+                    before_hex: "",
+                    after_hex: strToHex("# Demo\n"),
+                  },
+                ],
+              },
+            },
+          ];
+          if (p === "/api/v1/source/commit-diffs") {
+            return Response.json({
+              next_index: null,
+              commits: form.getAll("commit").map((c) => ({
+                commit: c,
+                listed_only: false,
+                too_many_paths: false,
+                entries: demoEntries,
+              })),
+            });
+          }
+          return Response.json({ entries: demoEntries });
+        }
+        return new Response("unexpected " + p, { status: 500 });
+      },
+    });
+
+    try {
+      const tokenFile = join(dir, "token");
+      writeFileSync(tokenFile, "test-read-token\n");
+      const genScript = resolve(import.meta.dir, "./generate.ts");
+      const webRoot = resolve(import.meta.dir, "../..");
+
+      const runGen = async (extraArgs: string[]) => {
+        const p = Bun.spawn(["bun", genScript, ...extraArgs], {
+          cwd: webRoot,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(p.stdout).text(),
+          new Response(p.stderr).text(),
+          p.exited,
+        ]);
+        return { stdout, stderr, exitCode };
+      };
+
+      // 1. Modern forge: succeeds 100% natively (even with mirror configured!) and adapts on 413.
+      const nativeCfg = join(dir, "native.json");
+      const nativeOut = join(dir, "out-native");
+      writeFileSync(
+        nativeCfg,
+        JSON.stringify({
+          slug: "demo",
+          owner: "o",
+          name: "demo",
+          description: "demo",
+          forge: `http://127.0.0.1:${server.port}/repo.git`,
+          tokenFile,
+          mirror: "/nonexistent/must-not-be-read.git",
+          state: join(dir, "state-native"),
+          namespaceId: "unused-local",
+        }),
+      );
+      const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
+      expect(r1.exitCode).toBe(0);
+      expect(sawAdaptiveHalving).toBe(true);
+      expect(r1.stdout).toContain("/api/v1/source/blobs=");
+      expect(r1.stdout).toContain("/api/v1/source/commit-diffs=");
+      expect(r1.stderr).not.toContain("COMPATIBILITY FALLBACK");
+      expect(existsSync(nativeOut)).toBe(true);
+
+      // 2. Legacy forge (404) with --no-mirror-fallback: refuses closed.
+      mode = "legacy404";
+      const legacyCfg = join(dir, "legacy.json");
+      writeFileSync(
+        legacyCfg,
+        JSON.stringify({
+          slug: "demo",
+          owner: "o",
+          name: "demo",
+          description: "demo",
+          forge: `http://127.0.0.1:${server.port}/repo.git`,
+          tokenFile,
+          mirror: bareMirror,
+          state: join(dir, "state-legacy-refused"),
+          namespaceId: "unused-local",
+        }),
+      );
+      const r2 = await runGen(["--config", legacyCfg, "--local", join(dir, "out-refused"), "--no-mirror-fallback"]);
+      expect(r2.exitCode).not.toBe(0);
+      expect(r2.stderr).toContain("--no-mirror-fallback");
+
+      // 3. Legacy forge (404) with explicit mirror configured (without --no-mirror-fallback):
+      // emits loud COMPATIBILITY FALLBACK notice and generates pages cleanly.
+      const legacyOut = join(dir, "out-legacy");
+      const r3 = await runGen(["--config", legacyCfg, "--local", legacyOut]);
+      expect(r3.exitCode).toBe(0);
+      expect(r3.stderr).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
+      expect(existsSync(legacyOut)).toBe(true);
+    } finally {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("idempotent GET and POST reads retry transient transport resets with bounded backoff and fail closed after ceiling", async () => {
+    expect(isRetryableTransportError({ code: "ECONNRESET", message: "read ECONNRESET" })).toBe(true);
+    expect(isRetryableTransportError(new Error("The socket connection was closed unexpectedly."))).toBe(true);
+    expect(isRetryableTransportError(new TypeError("Invalid URL"))).toBe(false);
+
+    // Real loopback TCP server that abruptly closes the socket on attempts 1 & 2,
+    // then replies HTTP 200 on attempt 3 for BOTH GET (/info/refs) and POST (/api/v1/source/blobs).
+    let getAttempts = 0;
+    let postAttempts = 0;
+    const pkt = (s: string) => (s.length + 4).toString(16).padStart(4, "0") + s;
+    const tipOid = "b".repeat(40);
+    const adBody = pkt("# service=git-upload-pack\n") + "0000" + pkt(`${tipOid} refs/heads/main\n`) + "0000";
+    const blobsJson = JSON.stringify({
+      next_index: null,
+      blobs: [
+        {
+          path_hex: strToHex("a.txt"),
+          status: "ok",
+          content_base64: Buffer.from("hello-after-reset").toString("base64"),
+        },
+      ],
+    });
+
+    const listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket, data) {
+          const text = Buffer.from(data).toString("utf8");
+          if (text.startsWith("GET ")) {
+            getAttempts++;
+            if (getAttempts <= 2) {
+              socket.terminate();
+              return;
+            }
+            socket.write(
+              `HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\nContent-Length: ${Buffer.byteLength(adBody)}\r\nConnection: close\r\n\r\n${adBody}`,
+            );
+            socket.end();
+          } else if (text.startsWith("POST ")) {
+            postAttempts++;
+            if (postAttempts <= 2) {
+              socket.terminate();
+              return;
+            }
+            socket.write(
+              `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(blobsJson)}\r\nConnection: close\r\n\r\n${blobsJson}`,
+            );
+            socket.end();
+          }
+        },
+      },
+    });
+
+    // Always-reset listener to verify bounded failure after MAX_READ_RETRIES (6).
+    let alwaysResetAttempts = 0;
+    const broken = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket) {
+          alwaysResetAttempts++;
+          socket.terminate();
+        },
+      },
+    });
+
+    try {
+      const outcomes: (number | "reset")[] = [];
+      const forge: Forge = {
+        url: `http://127.0.0.1:${listener.port}/repo.git`,
+        token: "tok",
+        transportRetryBaseMs: 5,
+        onRequest(_path, outcome) {
+          outcomes.push(outcome);
+        },
+      };
+
+      const ad = await advertisedRefs(forge);
+      expect(ad.refs.get("refs/heads/main")).toBe(tipOid);
+      expect(getAttempts).toBe(3);
+
+      const blobs = await readBlobs(forge, {
+        ref: "refs/heads/main",
+        paths: ["a.txt"],
+        format: "sha1",
+        expectedHead: "alg:2:00",
+        expectedCommit: tipOid,
+      });
+      expect(new TextDecoder().decode(blobs.get("a.txt")!)).toBe("hello-after-reset");
+      expect(postAttempts).toBe(3);
+      expect(outcomes.filter((o) => o === "reset").length).toBe(4);
+
+      const brokenForge: Forge = {
+        url: `http://127.0.0.1:${broken.port}/repo.git`,
+        token: "tok",
+        transportRetryBaseMs: 2,
+      };
+      await expect(advertisedRefs(brokenForge)).rejects.toThrow();
+      expect(alwaysResetAttempts).toBe(7); // initial + 6 bounded retries
+    } finally {
+      listener.stop(true);
+      broken.stop(true);
+    }
+  });
+
+  test("readBlobs and commitDiffs paginate across >256 paths, budget next_index boundaries, and oversized commits", async () => {
+    let blobCalls = 0;
+    let diffCalls = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const p = u.pathname.replace(/^\/repo\.git/, "");
+        const form = new URLSearchParams(await req.text());
+        if (p === "/api/v1/source/blobs") {
+          blobCalls++;
+          const paths = form.getAll("path_hex");
+          expect(paths.length).toBeLessThanOrEqual(256);
+          // Simulate a server byte-budget split after 100 blobs when >100 requested.
+          const take = paths.length > 100 ? 100 : paths.length;
+          const next_index = take < paths.length ? take : null;
+          return Response.json({
+            next_index,
+            blobs: paths.slice(0, take).map((path_hex, idx) =>
+              path_hex === strToHex("oversized.bin")
+                ? { path_hex, status: "too_large", size: 20_000_000 }
+                : {
+                    path_hex,
+                    status: "ok",
+                    content_base64: Buffer.from(`content-${idx}-${path_hex}`).toString("base64"),
+                  },
+            ),
+          });
+        }
+        if (p === "/api/v1/source/commit-diffs") {
+          diffCalls++;
+          const commits = form.getAll("commit");
+          expect(commits.length).toBeLessThanOrEqual(128);
+          const take = commits.length > 2 ? 2 : commits.length;
+          const next_index = take < commits.length ? take : null;
+          return Response.json({
+            next_index,
+            commits: commits.slice(0, take).map((c) => {
+              if (c === "2".repeat(40)) {
+                return {
+                  commit: c,
+                  listed_only: true,
+                  too_many_paths: false,
+                  entries: [
+                    {
+                      path_hex: strToHex("big.txt"),
+                      kind: "modified",
+                      before: { object_id: "a".repeat(40), mode: "100644" },
+                      after: { object_id: "b".repeat(40), mode: "100644" },
+                      content: { kind: "object_only" },
+                    },
+                  ],
+                };
+              }
+              if (c === "3".repeat(40)) {
+                return { commit: c, listed_only: true, too_many_paths: true, entries: [] };
+              }
+              return { commit: c, listed_only: false, too_many_paths: false, entries: [] };
+            }),
+          });
+        }
+        return new Response("unexpected " + p, { status: 500 });
+      },
+    });
+
+    try {
+      const forge: Forge = { url: `http://127.0.0.1:${server.port}/repo.git`, token: "tok" };
+      // 300 paths -> slice 1 (256 -> split 100+100+56 = 3 calls) + slice 2 (44 = 1 call) = 4 calls!
+      const paths = Array.from({ length: 299 }, (_, i) => `dir/file-${i}.rs`);
+      paths.push("oversized.bin");
+      const map = await readBlobs(forge, {
+        ref: "refs/heads/main",
+        paths,
+        format: "sha1",
+        expectedHead: "alg:2:00",
+        expectedCommit: "1".repeat(40),
+      });
+      expect(map.size).toBe(300);
+      expect(map.get("oversized.bin")).toBeNull();
+      expect(new TextDecoder().decode(map.get("dir/file-0.rs")!)).toContain("content-0-");
+      expect(blobCalls).toBe(4);
+
+      const diffs = await commitDiffs(forge, {
+        ref: "refs/heads/main",
+        commits: ["1".repeat(40), "2".repeat(40), "3".repeat(40)],
+        format: "sha1",
+        expectedHead: "alg:2:00",
+        expectedRefTip: "1".repeat(40),
+      });
+      expect(diffCalls).toBe(2);
+      expect(diffs.length).toBe(3);
+      expect(diffs[0]!.listedOnly).toBe(false);
+      expect(diffs[1]!.listedOnly).toBe(true);
+      expect(diffs[1]!.files[0]!.oldPath).toBe("big.txt");
+      expect(diffs[1]!.files[0]!.notDrawn).toContain("bounded line or byte limit");
+      expect(diffs[2]!.listedOnly).toBe(true);
+      expect(diffs[2]!.files[0]!.oldPath).toBe("(too many changed paths to list)");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("pullDiff treats 503 repository_unavailable for orphan/fork PR tips as undefined without retrying, while failing on other 503s", async () => {
+    let pr3Calls = 0;
+    let pr4Calls = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const p = new URL(req.url).pathname;
+        if (p.endsWith("/pulls/3/diff")) {
+          pr3Calls++;
+          return Response.json(
+            { type: "pull_request_error", schema_version: 1, code: "repository_unavailable", outcome_unknown: false },
+            { status: 503 },
+          );
+        }
+        if (p.endsWith("/pulls/4/diff")) {
+          pr4Calls++;
+          return Response.json(
+            { type: "pull_request_error", schema_version: 1, code: "internal_fault", outcome_unknown: false },
+            { status: 503 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    try {
+      const observed: [string, number | "reset", boolean | undefined][] = [];
+      const forge: Forge = {
+        url: `http://127.0.0.1:${server.port}/repo.git`,
+        token: "tok",
+        onRequest(path, outcome, retried) {
+          observed.push([path, outcome, retried]);
+        },
+      };
+      const absent = await pullDiff(forge, { number: 3, format: "sha1", expectedHead: "alg:2:00" });
+      expect(absent).toBeUndefined();
+      expect(pr3Calls).toBe(1);
+      expect(observed[0]).toEqual(["/api/v1/pulls/3/diff", 503, false]);
+      await expect(pullDiff(forge, { number: 4, format: "sha1", expectedHead: "alg:2:00" })).rejects.toThrow("503");
+      expect(pr4Calls).toBe(1);
+      expect(observed[1]).toEqual(["/api/v1/pulls/4/diff", 503, false]);
+    } finally {
+      server.stop(true);
+    }
   });
 });

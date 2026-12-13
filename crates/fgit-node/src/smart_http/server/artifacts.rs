@@ -137,7 +137,15 @@ fn prepare(
         .source_quota
         .evaluate(&principal)
         .map_err(|_| ApiError::new(Status::RateLimited, "rate_limited"))?;
-    let node = profile.nodes.lease().ok_or_else(ApiError::unavailable)?;
+    let node = profile
+        .nodes
+        .lease_with_cancel(&|| !deadline.expired())
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => {
+                ApiError::new(Status::Timeout, "artifact_request_expired")
+            }
+            _ => ApiError::unavailable(),
+        })?;
     let result = execute(&node, &query, deadline, profile.maximum_response_bytes);
     match result {
         Ok(reply) => Ok((node, reply)),

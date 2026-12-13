@@ -3,6 +3,7 @@
 // Run: CHROME=/path/to/chromium node tests/browser/pulls-fast-forward-chromium.mjs
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { listenForFetch } from '../fetch-peer.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,7 +54,7 @@ const server = createServer(async (req, res) => {
   } catch (error) { errors.push(error.message); res.writeHead(500); res.end('fixture failure'); }
 });
 try {
-  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  await listenForFetch(server);
   chrome = spawn(chromePath, ['--headless', '--no-sandbox', '--no-proxy-server', '--disable-gpu', '--no-first-run', '--disable-background-networking',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   const endpoint = await new Promise((resolve, reject) => {

@@ -49,6 +49,9 @@
 //!               sha256         = [u8; 32]
 //! ```
 
+#[cfg(test)]
+mod account_tests;
+mod accounts;
 pub mod keyring;
 pub mod staging;
 #[cfg(test)]
@@ -76,6 +79,7 @@ use fgit_types::{PrincipalId, RefusalCode, RepositoryId, TenantId, TxId};
 use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
 use crate::{LoopbackReceiveSession, NodeRequestContext, OneNode};
 
+pub use accounts::AccountPlaneIntent;
 pub use keyring::{PinnedPlaneKey, PlaneKeyRing};
 pub use staging::{MAX_STAGED_PATH_BYTES, VerifiedStagedFile, verify_staged_file};
 
@@ -101,6 +105,13 @@ const MAGIC: &[u8; 8] = b"FGPLN001";
 /// Closed set of typed intent kinds admitted by the plane channel.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PlaneIntentKind {
+    CreateAccount,
+    UpdateAccountAttribution,
+    EndAccountSession,
+    EndAllAccountSessions,
+    AddAccountSshKey,
+    RemoveAccountSshKey,
+
     /// Revoke an active canonical sponsored agent credential through the exact
     /// same admission path as `fg agent-credential revoke`.
     RevokeAgentCredential,
@@ -110,6 +121,12 @@ impl PlaneIntentKind {
     #[must_use]
     pub const fn wire_name(self) -> &'static str {
         match self {
+            Self::CreateAccount => "create_account",
+            Self::UpdateAccountAttribution => "update_account_attribution",
+            Self::EndAccountSession => "end_account_session",
+            Self::EndAllAccountSessions => "end_all_account_sessions",
+            Self::AddAccountSshKey => "add_account_ssh_key",
+            Self::RemoveAccountSshKey => "remove_account_ssh_key",
             Self::RevokeAgentCredential => "revoke_agent_credential",
         }
     }
@@ -117,6 +134,12 @@ impl PlaneIntentKind {
     #[must_use]
     pub fn from_wire_name(name: &str) -> Option<Self> {
         match name {
+            "create_account" => Some(Self::CreateAccount),
+            "update_account_attribution" => Some(Self::UpdateAccountAttribution),
+            "end_account_session" => Some(Self::EndAccountSession),
+            "end_all_account_sessions" => Some(Self::EndAllAccountSessions),
+            "add_account_ssh_key" => Some(Self::AddAccountSshKey),
+            "remove_account_ssh_key" => Some(Self::RemoveAccountSshKey),
             "revoke_agent_credential" => Some(Self::RevokeAgentCredential),
             _ => None,
         }
@@ -206,6 +229,7 @@ impl RevokeAgentCredentialIntent {
 /// for atomic canonical authority admission.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VerifiedPlaneIntent {
+    Account(AccountPlaneIntent),
     RevokeAgentCredential(RevokeAgentCredentialIntent),
 }
 
@@ -865,6 +889,11 @@ pub fn verify_signed_frame(
         });
     }
 
+    if intent_kind != PlaneIntentKind::RevokeAgentCredential && message.staged_file.is_some() {
+        return Err(accounts::malformed(
+            "account intents do not consume staged files",
+        ));
+    }
     // Verify staged file length and SHA-256 BEFORE any bytes enter quarantine.
     let staged_file = match &message.staged_file {
         Some(sf) => Some(verify_staged_file(staging_root, sf)?),
@@ -875,6 +904,14 @@ pub fn verify_signed_frame(
     let intent = match intent_kind {
         PlaneIntentKind::RevokeAgentCredential => VerifiedPlaneIntent::RevokeAgentCredential(
             RevokeAgentCredentialIntent::decode(&message.intent_body)?,
+        ),
+        PlaneIntentKind::CreateAccount
+        | PlaneIntentKind::UpdateAccountAttribution
+        | PlaneIntentKind::EndAccountSession
+        | PlaneIntentKind::EndAllAccountSessions
+        | PlaneIntentKind::AddAccountSshKey
+        | PlaneIntentKind::RemoveAccountSshKey => VerifiedPlaneIntent::Account(
+            AccountPlaneIntent::decode(intent_kind, &message.intent_body)?,
         ),
     };
 
@@ -1018,8 +1055,14 @@ impl OneNode {
     where
         F: Fn() -> Result<(), ()> + Sync,
     {
-        // Check current high-water mark first so a replayed/reordered message always
-        // reports `replayed` / `reordered` rather than stale-intent refusal.
+        if verified.message.tenant_id != self.tenant_id
+            || verified.message.repository_id != self.repository_id
+        {
+            return Err(PlaneChannelRefusal::WrongKey {
+                claimed_key_id: verified.message.key_id,
+            });
+        }
+        // A replay reports its canonical sequence status before stale intent checks.
         if let Some(hw) = self
             .read_plane_high_water_in(request, &verified.message.key_id)
             .await?
@@ -1037,7 +1080,6 @@ impl OneNode {
                 });
             }
         }
-
         let record = NativePlaneChannelEvent {
             key_id: verified.message.key_id.clone(),
             sequence: verified.message.sequence,
@@ -1046,8 +1088,11 @@ impl OneNode {
             staged_file_sha256: verified.staged_file.as_ref().map(|s| s.sha256),
             staged_file_bytes: verified.staged_file.as_ref().map(|s| s.byte_length),
         };
-
-        match verified.intent {
+        let (actor, command) = match verified.intent {
+            VerifiedPlaneIntent::Account(intent) => (
+                intent.actor,
+                admission_plane::PlaneCommand::Account(intent.command),
+            ),
             VerifiedPlaneIntent::RevokeAgentCredential(revoke) => {
                 let current_state = self
                     .read_agent_credential_in(request, revoke.credential_id)
@@ -1058,70 +1103,70 @@ impl OneNode {
                     .ok_or(PlaneChannelRefusal::IntentRefused {
                         code: RefusalCode::EvidenceStale,
                     })?;
-
-                let command = AgentCredentialCommand {
-                    id: revoke.credential_id,
-                    expected_version: ExpectedVersion::Exactly(revoke.expected_version),
-                    action: AgentCredentialAction::revocation(
-                        current_state.grant,
-                        current_state.source_scope,
-                    ),
-                };
-
-                self.receive_publication_admitted().map_err(|e| {
-                    PlaneChannelRefusal::Unavailable {
-                        detail: e.to_string(),
-                    }
-                })?;
-
-                let session = LoopbackReceiveSession::authenticated(
+                (
                     revoke.actor,
-                    verified.idempotency_key.clone(),
-                );
-                let authenticated = session.authenticated_session().ok_or_else(|| {
-                    PlaneChannelRefusal::Unavailable {
-                        detail: "cannot construct operator session for plane admission".to_owned(),
-                    }
-                })?;
-                let context = AdmissionContext {
-                    head_key: self.head_key.clone(),
-                    tenant_id: self.tenant_id,
-                    repository_id: self.repository_id,
-                    principal_id: revoke.actor,
-                    idempotency_key: verified.idempotency_key.clone(),
-                    object_format: self.object_format,
-                };
-                let projection = NodeNativeMergeProjection::metadata(self, &context, authenticated)
-                    .map_err(|e| PlaneChannelRefusal::Unavailable {
-                        detail: e.to_string(),
-                    })?;
-
-                let (tx_id, outcome) =
-                    Box::pin(admission_plane::admit_plane_revoke_agent_credential_async(
-                        &self.authority,
-                        request.authority(),
-                        &context,
-                        &record,
-                        &command,
-                        limits,
-                        &projection,
-                        before_publish,
-                    ))
-                    .await
-                    .map_err(map_admission_refusal)?;
-
-                Ok(PlaneAdmissionReceipt {
-                    key_id: verified.message.key_id,
-                    sequence: verified.message.sequence,
-                    intent_kind: verified.intent_kind,
-                    message_sha256: verified.message_sha256,
-                    staged_bytes: verified.staged_file.map_or(0, |s| s.byte_length),
-                    tx_id,
-                    idempotency_key: verified.idempotency_key,
-                    outcome,
-                })
+                    admission_plane::PlaneCommand::AgentCredential(AgentCredentialCommand {
+                        id: revoke.credential_id,
+                        expected_version: ExpectedVersion::Exactly(revoke.expected_version),
+                        action: AgentCredentialAction::revocation(
+                            current_state.grant,
+                            current_state.source_scope,
+                        ),
+                    }),
+                )
             }
-        }
+        };
+        self.receive_publication_admitted()
+            .map_err(|e| PlaneChannelRefusal::Unavailable {
+                detail: e.to_string(),
+            })?;
+        self.push_quota
+            .evaluate(&actor)
+            .map_err(|_| PlaneChannelRefusal::IntentRefused {
+                code: RefusalCode::QuotaExceeded,
+            })?;
+        let session =
+            LoopbackReceiveSession::authenticated(actor, verified.idempotency_key.clone());
+        let authenticated =
+            session
+                .authenticated_session()
+                .ok_or_else(|| PlaneChannelRefusal::Unavailable {
+                    detail: "cannot construct operator session for plane admission".to_owned(),
+                })?;
+        let context = AdmissionContext {
+            head_key: self.head_key.clone(),
+            tenant_id: self.tenant_id,
+            repository_id: self.repository_id,
+            principal_id: actor,
+            idempotency_key: verified.idempotency_key.clone(),
+            object_format: self.object_format,
+        };
+        let projection = NodeNativeMergeProjection::metadata(self, &context, authenticated)
+            .map_err(|e| PlaneChannelRefusal::Unavailable {
+                detail: e.to_string(),
+            })?;
+        let (tx_id, outcome) = Box::pin(admission_plane::admit_plane_command_async(
+            &self.authority,
+            request.authority(),
+            &context,
+            &record,
+            &command,
+            limits,
+            &projection,
+            before_publish,
+        ))
+        .await
+        .map_err(map_admission_refusal)?;
+        Ok(PlaneAdmissionReceipt {
+            key_id: verified.message.key_id,
+            sequence: verified.message.sequence,
+            intent_kind: verified.intent_kind,
+            message_sha256: verified.message_sha256,
+            staged_bytes: verified.staged_file.map_or(0, |s| s.byte_length),
+            tx_id,
+            idempotency_key: verified.idempotency_key,
+            outcome,
+        })
     }
 }
 
