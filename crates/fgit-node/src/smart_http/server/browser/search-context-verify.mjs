@@ -54,7 +54,7 @@ export function verifyUnicodeExcerpt(actual, expected, before, after) {
 // Scan original bytes once. Non-ASCII scalars consume their original width.
 // A malformed sequence consumes just its leading byte so a valid following
 // word is never swallowed. Never materialize an over-limit source word.
-export function verifyUnicodeSpans(actual, terms, spans, check) {
+function* unicodeSpanScan(actual, terms, spans, check) {
   if (!Array.isArray(terms) || !terms.length || terms.length > 32 ||
       !Array.isArray(spans) || spans.length !== terms.length) reject('invalid lexical witness.');
   const wanted = new Map();
@@ -63,8 +63,14 @@ export function verifyUnicodeSpans(actual, terms, spans, check) {
     if (text !== decoder.decode(raw) || wanted.has(text)) reject('invalid normalized Unicode term.');
     wanted.set(text, i);
   }
-  let start = -1, nextCheck = 0, text = '';
+  let start = -1, nextCheck = 0, nextPage = PAGE_BYTES, text = '';
   for (let at = 0; at <= actual.length;) {
+    // Pause only between scalars. Keep the partial word and its original
+    // byte offset even if a multibyte scalar straddles the page boundary.
+    if (at >= nextPage && at < actual.length) {
+      nextPage += PAGE_BYTES;
+      yield;
+    }
     if (at >= nextCheck) { check(); nextCheck = at + 4096; }
     const lead = actual[at];
     let width = 1, member = word(lead), scalar;
@@ -97,6 +103,19 @@ export function verifyUnicodeSpans(actual, terms, spans, check) {
   }
   check();
   if (wanted.size) reject('missing Unicode word in the verified bytes.');
+}
+// Raw paths are bounded to 4096 bytes and checked during reply validation.
+export function verifyUnicodeSpans(actual, terms, spans, check) {
+  const scan = unicodeSpanScan(actual, terms, spans, check);
+  while (!scan.next().done) check();
+}
+export async function verifyUnicodeFileSpans(actual, terms, spans, check) {
+  const scan = unicodeSpanScan(actual, terms, spans, check);
+  while (!scan.next().done) {
+    // A checkpoint alone cannot deliver queued cancel or navigation events.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check();
+  }
 }
 function count(n, min, max) { if (!Number.isSafeInteger(n) || n < min || n > max) reject('invalid resource or coordinate bound.'); return n; }
 function bytes(value, max) {
@@ -263,7 +282,10 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     if (id !== entry.file.blob) reject('complete native blob hash mismatch.');
     const actual = framed.subarray(header.length);
     for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, 1024 * 1024), check);
-    for (const { hit, query } of entry.content) firstWords(actual, query, hit.spans, check);
+    for (const { hit, query } of entry.content) {
+      if (query.tokenProfile === UNICODE_WORDS) await verifyUnicodeFileSpans(actual, query.termsHex, hit.spans, check);
+      else firstWords(actual, query, hit.spans, check);
+    }
     for (const { hit, query } of entry.pathHits) firstWords(entry.path, query, hit.spans, check);
     declarations(actual, entry.symbols, check); check();
     verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length,

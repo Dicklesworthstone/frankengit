@@ -106,6 +106,12 @@ lowercase keys can occupy up to 384 bytes. The browser checks the original
 source span (up to 1,152 bytes), so the nine source bytes of `İSTANBUL` still
 highlight correctly when its lowercase key occupies ten bytes.
 
+When opening a hit or checking a complete Initial context, the browser
+reproduces content matches on the same byte snapshot it hashed. Long
+Unicode scans let the browser handle cancellation at 64 KiB boundaries,
+finishing the current scalar first. A word crossing a boundary keeps its
+original position and length. Cancelling the read discards partial checks.
+
 Other limits include up to 128 prefixes (4096 bytes
 each, 32 KiB combined), at most 100 documents per page, 16,777,216 native query
 work units and 33,554,432 index payload bytes per request. Users can narrow work

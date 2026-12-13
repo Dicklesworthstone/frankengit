@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CodeSearch } from '../../crates/fgit-node/src/smart_http/server/browser/search.mjs';
-import { indexCommand, indexQuery, initialCommand, initialQuery, initialReply, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-index.mjs';
+import { indexCommand, indexQuery, initialCommand, initialQuery, initialReply, verifyIndexedFile, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-index.mjs';
 import { crypto, token, href, hex, fixture, json, nativeHash } from './search-index-fixtures.mjs';
 import { partialReply, revalidatedReply } from './search-index-omission-fixtures.mjs';
 import { fixture as combinedFixture } from './search-initial-fixtures.mjs';
@@ -76,6 +76,18 @@ test('Unicode positions count the original bytes and only the first complete mat
   assert.throws(() => verifyWordSpans(large, indexQuery(input('K')), [span(24001, 1)], () => {
     if (++calls === 3) throw new Error('stop scanning');
   }), /stop scanning/);
+});
+
+test('a long Unicode word never turns into a suffix hit on a later page', async () => {
+  const term = Buffer.from('𐐀Kİ'), q = indexQuery(input('𐐨ki\u0307'));
+  const body = Buffer.concat([Buffer.alloc(65536, 97), term, Buffer.of(0xc2), term, Buffer.of(255), term]);
+  const offset = 65536 + term.length + 1;
+  const verify = at => verifyIndexedFile(body, {
+    blob: nativeHash(body, 'sha256'), contentBytes: body.length, spans: [span(at, term.length)],
+  }, q, 'sha256', crypto, () => {});
+  assert.equal((await verify(offset)).wordSpansVerified, true);
+  await assert.rejects(verify(65536), /first complete word/);
+  await assert.rejects(verify(offset + term.length + 1), /first complete word/);
 });
 
 async function connected(f) {
@@ -208,21 +220,22 @@ test('the mounted selector opts into Unicode, releases old results and leaves sc
   ui.disconnect();
 });
 
-function hydrated(format) {
+function hydrated(format, offset = 1) {
   const text = 'İ'.repeat(64), canonical = 'i\u0307'.repeat(64);
-  const path = Buffer.from('src/' + text + '.rs'), body = Buffer.concat([Buffer.of(255), Buffer.from(text), Buffer.of(254)]);
+  const path = Buffer.from('src/' + text + '.rs'), body = Buffer.concat([Buffer.alloc(offset, 255), Buffer.from(text), Buffer.of(254)]);
   const blob = format + ':' + nativeHash(body, format);
   // Keep the envelope and byte accounting of an equal-width ASCII source.
   const word = 'a'.repeat(128);
   const wire = withReadLabels(report(seed(format, { terms: [word] }),
-    [{ path: 'src/' + word + '.rs', bytes: '!' + word + '!' }]));
+    [{ path: 'src/' + word + '.rs', bytes: '!'.repeat(offset) + word + '!' }]));
   for (const part of [wire, wire.retrieval]) Object.assign(part, { schema_version: 2, token_profile: profile });
   for (const channel of [wire.retrieval.content, wire.retrieval.path]) {
     Object.assign(channel, { schema_version: 3, profile, token_profile: profile, terms_hex: [hex(canonical)] });
     Object.assign(channel.hits[0], { blob, path_hex: hex(path) });
   }
   Object.assign(wire.files[0], { blob, path_hex: hex(path) });
-  wire.files[0].excerpts[0].untrusted_bytes_hex = hex(body);
+  const excerpt = wire.files[0].excerpts[0];
+  excerpt.untrusted_bytes_hex = hex(body.subarray(excerpt.byte_offset));
   wire.lineage_metadata_bytes += 2 * (192 - 128);
   const f = fixture(format, [{ path, bytes: body }]), original = f.fetchImpl;
   f.fetchImpl = async (url, options) => {
@@ -240,6 +253,44 @@ function hydrated(format) {
 }
 
 for (const format of ['sha1', 'sha256']) {
+  for (const action of ['openInitial', 'verifyContext']) {
+    test(format + ' ' + action + ' honors queued cancellation inside a word straddling a page', async () => {
+      const { f, query } = hydrated(format, 65535);
+      // Queue a real task after hashing. A synchronous loop can call its
+      // checkpoint repeatedly without ever letting that task run.
+      let armed = false;
+      const cryptoImpl = { subtle: { digest: async (...args) => {
+        const hash = await crypto.subtle.digest(...args);
+        if (armed) { armed = false; setTimeout(() => client.cancel(), 0); }
+        return hash;
+      } } };
+      const client = new CodeSearch({ href, fetchImpl: f.fetchImpl, cryptoImpl });
+      await client.connect(token, f.common.ref, format);
+      const result = await client.search(query);
+      const read = () => action === 'openInitial' ? client.openInitial('content', 0) : client.verifyContext();
+      armed = true;
+      await assert.rejects(read(), /superseded/);
+      assert.deepEqual(client.state.result, result);
+      const retry = await read();
+      if (action === 'openInitial') {
+        assert.equal(retry.wordSpansVerified, true);
+        assert.deepEqual(Buffer.from(retry.bytes), f.docs[0].bytes);
+      } else {
+        assert.equal(retry.completeSelectedContext, true);
+        assert.equal(retry.requests, 2);
+        assert.equal(retry.sourceBytesRead, f.docs[0].bytes.length);
+      }
+    });
+  }
+
+  test(format + ' indexed witnesses refer to the bytes hashed before yielding', async () => {
+    const body = Buffer.from('東京 東京'), q = indexQuery(input('東京'));
+    const hit = { blob: nativeHash(body, format), contentBytes: body.length, spans: [span(7, 6)] };
+    const pending = verifyIndexedFile(body, hit, q, format, crypto, () => {});
+    body.fill(32, 0, 6);
+    await assert.rejects(pending, /first complete word/);
+  });
+
   test(format + ' selected bytes, original anchors, lineage and full-blob checks agree', async () => {
     const { f, query, wire } = hydrated(format), c = await connected(f), value = await c.search(query);
     assert.equal(JSON.parse(contextReport(value)).query.tokenProfile, profile);

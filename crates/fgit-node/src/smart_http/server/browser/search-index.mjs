@@ -3,7 +3,7 @@
 import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
 import { coordinates, fields, FILE_LIMIT, pathHex, same } from './search-data.mjs';
 import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter } from './search-current.mjs';
-import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyUnicodeSpans } from './search-context-verify.mjs';
+import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyUnicodeFileSpans, verifyUnicodeSpans } from './search-context-verify.mjs';
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
 export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
 export const SYMBOL_INDEX_PAYLOAD = 64 * 1024 * 1024;
@@ -223,7 +223,11 @@ export async function verifyIndexedFile(bytes, hit, q, algorithm, crypto, checkp
   framed.set(prefix); framed.set(bytes, prefix.length);
   const actual = hex(new Uint8Array(await crypto.subtle.digest(algorithm === 'sha1' ? 'SHA-1' : 'SHA-256', framed)));
   checkpoint(); if (actual !== hit.blob) fail('Indexed file native blob identity mismatch.');
-  verifyWordSpans(q.channel === 'path' ? unhex(hit.pathHex, 4096) : bytes, q, hit.spans, checkpoint);
+  // Reproduce content witnesses on the owned snapshot passed to WebCrypto.
+  const source = q.channel === 'path' ? unhex(hit.pathHex, 4096) : framed.subarray(prefix.length);
+  if (q.channel === 'content' && q.tokenProfile === UNICODE_WORDS) {
+    await verifyUnicodeFileSpans(source, q.termsHex, hit.spans, checkpoint);
+  } else verifyWordSpans(source, q, hit.spans, checkpoint);
   return { blobVerified: true, wordSpansVerified: true, coverageVerified: false, channel: q.channel };
 }
 
