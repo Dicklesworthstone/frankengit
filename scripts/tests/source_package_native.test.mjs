@@ -75,14 +75,14 @@ async function run(dir, label, executable, args, expected = 0) {
   await writeFile(join(dir, `${label}.stderr`), r.stderr, { flag: 'wx', mode: 0o600 });
   assert.equal(r.signal, null); assert.equal(r.code, expected, r.stderr.toString()); return r;
 }
-async function native(t, format, { rawRef = false, indexed = false } = {}) {
+async function native(t, format, { rawRef = false, indexed = false, boundary = 65536 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
   const omitted = indexed ? Buffer.alloc(8 * 1024 * 1024 + 1, 120) : null;
   // Keep the original terms at their exact offsets. Start a separate word
-  // one byte before the 64 KiB page boundary, splitting the first scalar.
+  // one byte before the chosen page boundary, splitting the first scalar.
   const first = 'İSTANBUL\nΟΣ 東京 ' + 'İ'.repeat(64) + '\n';
-  const prefix = indexed ? first + ' '.repeat(65535 - Buffer.byteLength(first)) + 'İ東京\n' : '';
+  const prefix = indexed ? first + ' '.repeat(boundary - 1 - Buffer.byteLength(first)) + 'İ東京\n' : '';
   const f = fixture(format, { omitted, prefix });
   const source = join(dir, 'source'), storage = join(dir, 'node');
   await mkdir(join(source, 'refs/heads'), { recursive: true, mode: 0o700 });
@@ -342,7 +342,7 @@ async function remoteUnicode(p, current, expected) {
 
 // The checkout controller talks directly to the native fixture over HTTP.
 // This tests the source modules independently of the ones embedded in FG.
-async function checkPagedUnicode(p) {
+async function checkPagedUnicode(p, boundary = 65536) {
   const { CodeSearch } = await import('../../crates/fgit-node/src/smart_http/server/browser/search.mjs');
   const { bytes, id } = p.f.rows[1];
   const frame = Buffer.concat([Buffer.from('blob ' + bytes.length + '\0'), bytes]);
@@ -372,7 +372,7 @@ async function checkPagedUnicode(p) {
     assert.equal(result.content.hits.length, 2);
     for (const hit of result.content.hits) {
       assert.equal(hit.blob, id);
-      assert.deepEqual(hit.spans, [{ queryIndex: 0, offset: 65535, length: 8 }]);
+      assert.deepEqual(hit.spans, [{ queryIndex: 0, offset: boundary - 1, length: 8 }]);
     }
     for (const read of [() => client.openInitial('content', 0), () => client.verifyContext()]) {
       cancelAfterHash = true;
@@ -385,10 +385,30 @@ async function checkPagedUnicode(p) {
     assert.deepEqual(Buffer.from(opened.bytes), bytes);
     const verified = await client.verifyContext();
     assert.equal(verified.sourceBytesRead, 2 * bytes.length);
-    assert.equal(verified.requests, 2 * Math.ceil(bytes.length / 65536));
+    assert.equal(verified.requests, 2 * Math.ceil(bytes.length / boundary));
     assert.equal(verified.searchCoverageVerified, false);
   } finally { client.disconnect(); }
 }
+
+for (const format of ['sha1', 'sha256']) test(format + ': native Unicode verification and package capture cross the maximum blob page',
+  { skip: !FG, timeout: 180000 }, async t => {
+    const boundary = 1024 * 1024, p = await native(t, format, { indexed: true, boundary });
+    await checkPagedUnicode(p, boundary);
+    const context = p.contexts[0], hash = sha256(context);
+    const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
+    const capture = maxBlobRequests => captureSourcePackage(context, hash, p.selected, expected, TOKEN,
+      { nativeFg: FG, limits: { timeoutMs: 60000, package: { maxBlobRequests } } });
+    // Two pinned pages and a separate native proof for each selected path.
+    await assert.rejects(capture(5), /proof request budget/);
+    const acquired = await capture(6);
+    assert.equal(acquired.metrics.blobRequests, 4);
+    assert.equal(acquired.metrics.nativeProofRequests, 2);
+    assert.equal(acquired.receipt.native_read.verified_at_capture, true);
+    const replay = await inspectSourcePackage(acquired.bytes, sha256(acquired.bytes), context, hash, p.selected, expected);
+    assert.equal(replay.context_excerpt_bytes_verified, true);
+    assert.equal(replay.verified.logicalSourceBytes, 2 * p.f.rows[1].bytes.length);
+    assert.equal(replay.verified.uniqueSourceBytes, p.f.rows[1].bytes.length);
+  });
 
 for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode context binds package and byte proof',
   { skip: !FG, timeout: 180000 }, async t => {

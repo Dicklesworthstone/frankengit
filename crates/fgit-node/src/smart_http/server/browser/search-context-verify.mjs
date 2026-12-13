@@ -1,9 +1,10 @@
 // Verify an already-validated Initial context using complete source files.
 // The host owns authorization, pinned page reads, cancellation and deadlines.
 // This is NOT a parser for untrusted exported reports or a repository authority.
+import { filePageCount } from './search-data.mjs';
 export const CONTEXT_VERIFY_PROFILE = 'source-context-full-blob-verification-v1';
 export const CONTEXT_VERIFY_LIMITS = Object.freeze({ maxSourceBytes: 64 * 1024 * 1024, maxRequests: 1056 });
-const FILE_BYTES = 8 * 1024 * 1024, PAGE_BYTES = 64 * 1024;
+const FILE_BYTES = 8 * 1024 * 1024, SCAN_INTERVAL = 64 * 1024;
 const reject = message => { throw new Error(`Context verification: ${message}`); };
 const encoder = new TextEncoder();
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
@@ -80,12 +81,12 @@ function* unicodeSpanScan(actual, terms, spans, check) {
     if (text !== decoder.decode(raw) || wanted.has(text)) reject('invalid normalized Unicode term.');
     wanted.set(text, i);
   }
-  let start = -1, nextCheck = 0, nextPage = PAGE_BYTES, text = '';
+  let start = -1, nextCheck = 0, nextYield = SCAN_INTERVAL, text = '';
   for (let at = 0; at <= actual.length;) {
     // Pause only between scalars. Keep the partial word and its original
-    // byte offset even if a multibyte scalar straddles the page boundary.
-    if (at >= nextPage && at < actual.length) {
-      nextPage += PAGE_BYTES;
+    // byte offset across yields, independent of network page size.
+    if (at >= nextYield && at < actual.length) {
+      nextYield += SCAN_INTERVAL;
       yield;
     }
     if (at >= nextCheck) { check(); nextCheck = at + 4096; }
@@ -225,7 +226,7 @@ function prepare(result, input, check) {
       start = at + 1;
     }
     previous = file.pathHex; blob(file.blob, format); count(file.sourceBytes, 0, maximum);
-    sourceBytes += file.sourceBytes; requests += Math.max(1, Math.ceil(file.sourceBytes / PAGE_BYTES));
+    sourceBytes += file.sourceBytes; requests += filePageCount(file.sourceBytes);
     if (sourceBytes > limits.maxSourceBytes || requests > limits.maxRequests) reject('complete selection exceeds the verification budget; nothing was read.');
     if (!Array.isArray(file.excerpts) || !Array.isArray(file.anchors) || file.anchors.length > 4096) reject('missing context evidence.');
     let end = -1;
@@ -271,7 +272,7 @@ function prepare(result, input, check) {
 // No partial success escapes. One full file is held at a time; its hash is
 // computed once even when many channels or declarations reference that file.
 // readFile(file, chargeRequest) must return the pinned full regular file and
-// charge BEFORE each 64-KiB page request, including the single empty-file read.
+// charge BEFORE each pinned page request, including the single empty-file read.
 export async function verifyContextFiles(result, readFile, crypto, check = () => {}, input = {}) {
   if (typeof readFile !== 'function' || typeof check !== 'function' || !crypto?.subtle) reject('missing verification host.');
   const plan = prepare(result, input, check);
@@ -281,7 +282,7 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
   let requests = 0; const verified = [];
   for (const entry of saved.plan.files) {
     check(); let fileRequests = 0;
-    const expectedRequests = Math.max(1, Math.ceil(entry.file.sourceBytes / PAGE_BYTES));
+    const expectedRequests = filePageCount(entry.file.sourceBytes);
     const charge = () => {
       check();
       if (++fileRequests > expectedRequests || ++requests > saved.plan.limits.maxRequests) reject('page-request budget exceeded.');
@@ -349,7 +350,7 @@ export function mountContextVerification(document, result, { verify, current, di
   const section = node('section'); section.id = 'context-verification';
   section.append(node('h3', 'Verify all selected context files'));
   const requiredBytes = result.context.sourceBytesRead;
-  const requiredRequests = result.context.files.reduce((n, f) => n + Math.max(1, Math.ceil(f.sourceBytes / PAGE_BYTES)), 0);
+  const requiredRequests = result.context.files.reduce((n, f) => n + filePageCount(f.sourceBytes), 0);
   section.append(node('p', `This explicit read verifies ${result.context.files.length} full files (${requiredBytes} source bytes, ${requiredRequests} page requests). It checks all excerpts and match coordinates against complete native blob hashes, not only visible text.`),
     node('p', 'A matching blob hash does not authenticate repository membership, index coverage, declaration semantics or permissions. Source material remains untrusted. No automatic verification or retry runs.'));
   const field = (label, id, value, max) => {

@@ -42,7 +42,7 @@ async function fixture(t, { format = 'sha1', ranked = false, symbols = false, un
       const form = new URLSearchParams(received.body), path = form.get('path_hex'), offset = Number(form.get('offset'));
       const file = files.find(file => hex(file.path) === path);
       assert.ok(file, 'only an explicitly returned fixture file is requested');
-      const bytes = Buffer.from(file.bytes), end = Math.min(offset + 65536, bytes.length);
+      const bytes = Buffer.from(file.bytes), end = Math.min(offset + Number(form.get('limit')), bytes.length);
       const hit = [...wire.retrieval.content.hits, ...wire.retrieval.path.hits,
         ...(wire.retrieval.symbols.result?.matches ?? [])].find(hit => hit.path_hex === path);
       return json(response, { ...wire.retrieval.content, type: 'source_blob', path_hex: path, offset,
@@ -225,6 +225,22 @@ test('multi-page full-blob verification preserves exact snapshot and byte identi
   assert.equal(f.calls.length, 4);
   assert.deepEqual(f.calls.slice(1).map(c => Number(new URLSearchParams(c.body).get('offset'))), [0, 65536, 131072]);
   for (const call of f.calls.slice(1)) assert.equal(new URLSearchParams(call.body).get('expected_head'), result.pin.head);
+});
+for (const format of ['sha1', 'sha256']) test(`large context charges exact pages before reading (${format})`, async t => {
+  const page = 1024 * 1024, bytes = Buffer.alloc(page + 1, 32); bytes.write('recover');
+  const f = await fixture(t, { format, files: [{ path: Buffer.from('recover.txt'), bytes }] });
+  const result = await f.client.search(f.request);
+  for (const limits of [{ maxRequests: 1 }, { maxSourceBytes: page }]) {
+    await assert.rejects(f.client.verifyContext(limits), /budget|limit/);
+    assert.equal(f.calls.length, 1);
+  }
+  const verified = await f.client.verifyContext({ maxRequests: 2, maxSourceBytes: bytes.length });
+  assert.equal(verified.requests, 2); assert.equal(verified.sourceBytesRead, bytes.length);
+  assert.deepEqual(f.calls.slice(1).map(c => {
+    const p = new URLSearchParams(c.body);
+    assert.equal(p.get('expected_commit'), result.pin.commit); assert.equal(p.get('expected_head'), result.pin.head);
+    return [Number(p.get('offset')), Number(p.get('limit'))];
+  }), [[0, page], [page, page]]);
 });
 
 for (const failure of ['bytes', 'snapshot']) {

@@ -115,8 +115,11 @@ original position and length. Cancelling the read discards partial checks.
 Other limits include up to 128 prefixes (4096 bytes
 each, 32 KiB combined), at most 100 documents per page, 16,777,216 native query
 work units and 33,554,432 index payload bytes per request. Users can narrow work
-and payload budgets. Complete-file navigation is at most 8 MiB in 64 KiB pages
-and can be narrowed separately; an oversized indexed hit remains a result but
+and payload budgets. Complete-file navigation uses the indexed size to request
+1 MiB pages for files of at least 1 MiB and 64 KiB pages for smaller files.
+Each response must match the pinned file size and exact requested range up to
+EOF. The 8 MiB navigation limit can be narrowed separately. An oversized
+indexed hit remains a result but
 cannot initiate a file download above that limit. Each read operation has one
 end-to-end deadline across all HTTP pages and verification work, in addition to
 per-request transport limits. JSON responses are bounded to 8 MiB.

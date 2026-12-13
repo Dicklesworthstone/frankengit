@@ -10,6 +10,38 @@ import { crypto, token, href, hex, fixture, json, deferred } from './search-inde
 const input = (channel = 'content') => ({ mode: 'indexed', channel, termsHex: [hex('BETA'), hex('alpha'), hex('beta')], maxMatches: 1 });
 async function connect(f, options = {}) { const c = new CodeSearch({ href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, ...options }); await c.connect(token, f.common.ref, f.algorithm); return c; }
 for (const algorithm of ['sha1', 'sha256']) {
+  test(`${algorithm}: indexed navigation uses the native page ceiling only for large files`, async () => {
+    const page = 1024 * 1024;
+    for (const [size, limit, count] of [[page - 1, 65536, 16], [page, page, 1], [8 * page, page, 8]]) {
+      const bytes = Buffer.alloc(size, 32); bytes.write('alpha beta', size - 10);
+      const f = fixture(algorithm, [{ path: Buffer.from('large'), bytes }]), c = await connect(f);
+      await c.search(input());
+      const opened = await c.openIndexed(0);
+      assert.ok(opened.blobVerified && opened.wordSpansVerified);
+      assert.ok(bytes.equals(opened.bytes));
+      assert.deepEqual(f.calls.slice(1).map(({ params }) => [Number(params.get('offset')), Number(params.get('limit'))]),
+        Array.from({ length: count }, (_, i) => [i * limit, limit]));
+      c.disconnect();
+    }
+  });
+  test(`${algorithm}: a bad large page cannot change the pinned result or hide a continuation`, async () => {
+    const page = 1024 * 1024, bytes = Buffer.alloc(page + 1, 32); bytes.write('alpha beta');
+    const f = fixture(algorithm, [{ path: Buffer.from('large'), bytes }]), c = await connect(f);
+    const result = await c.search(input());
+    for (const [offset, corrupt, message] of [
+      [0, r => { r.content_hex = r.content_hex.slice(0, -2); r.returned_bytes--; r.next_offset--; }, /page/],
+      [page, r => { r.kind = 'executable'; }, /mode changed/],
+      [page, r => { r.total_bytes--; }, /size changed/],
+      [page, r => { r.snapshot_token = 'alg:2:' + 'f'.repeat(64); }, /snapshot changed/],
+    ]) {
+      f.config.blob = r => { if (r.offset === offset) corrupt(r); };
+      await assert.rejects(c.openIndexed(0), message);
+      assert.deepEqual(c.state.result, result);
+    }
+    f.config.blob = null;
+    assert.ok(bytes.equals((await c.openIndexed(0)).bytes));
+    c.disconnect();
+  });
   test(`${algorithm}: query normalizes all terms and freezes source/index pagination`, async () => {
     const f = fixture(algorithm), c = await connect(f), q = input(), first = await c.search(q);
     q.termsHex[0] = hex('else'); first.query.termsHex[0] = hex('else'); first.index.token = 'bad';

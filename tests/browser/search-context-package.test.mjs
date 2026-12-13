@@ -8,6 +8,21 @@ import { repository, definitions, basis, expectedFor, packageFor, online, hex, w
 const clone = value => structuredClone(value);
 const decoded = text => new TextEncoder().encode(text);
 for (const format of ['sha1', 'sha256']) {
+  test(`large package charges both aliases and the empty file before metadata (${format})`, async t => {
+    const page = 1024 * 1024, data = Buffer.alloc(page + 1, 255);
+    const defs = [{ path: 'a', data }, { path: 'b', data }, { path: 'c', data: Buffer.alloc(0) }];
+    const f = await online(t, { format, definitions: defs, paths: defs.map(d => hex(d.path)) });
+    const capture = maxBlobRequests => acquireContextPackage(f.result, f.selection.ref, f.repo.commit,
+      f.request, webcrypto, () => {}, { maxBlobRequests, maxSourceBytes: 2 * data.length });
+    await assert.rejects(capture(4), /budget/); assert.equal(f.calls.length, 0);
+    const answer = await capture(5);
+    assert.equal(answer.metrics.blobRequests, 5); assert.equal(answer.metrics.sourceBytesRead, 2 * data.length);
+    assert.equal(answer.verified.uniqueSourceBytes, data.length);
+    assert.deepEqual(f.calls.filter(c => c.operation === 'blob').map(({ form }) =>
+      [form.get('path_hex'), Number(form.get('offset')), Number(form.get('limit'))]),
+    [[hex('a'), 0, page], [hex('a'), page, page], [hex('b'), 0, page], [hex('b'), page, page], [hex('c'), 0, 65536]]);
+    assert.deepEqual((await readSourcePackage(decoded(answer.serialized), f.expected, webcrypto)).verified, answer.verified);
+  });
   test(`portable source verifies all bytes and membership offline (${format})`, async () => {
     const repo = repository(format, definitions), value = packageFor(repo), expected = expectedFor(repo);
     const result = await verifySourcePackage(value, expected, webcrypto);

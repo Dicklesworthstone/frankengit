@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { verifyContextFiles, mountContextVerification, contextVerificationSummary } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 import { fixture, check, copy, hex } from './search-context-fixtures.mjs';
+import { mountContextPackage } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-package-view.mjs';
 class Element {
   children = []; handlers = new Map(); textContent = ''; disabled = false; checked = false; value = '';
   constructor(tag) { this.tag = tag; }
@@ -35,6 +36,18 @@ function make() {
   return { f, result, host, panel, get, consent, calls, downloads, revoked };
 }
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+test('both panels show the exact read count for a mixed selection before consent', () => {
+  const { result } = make(), page = 1024 * 1024;
+  const sizes = [0, 65537, page, page + 1];
+  result.context.files = sizes.map((sourceBytes, i) => ({ ...result.context.files[0], pathHex: hex(String(i)), sourceBytes }));
+  result.context.sourceBytesRead = sizes.reduce((n, size) => n + size, 0);
+  const doc = { createElement: tag => new Element(tag) }, host = { current: () => true, idle: () => true };
+  const verify = mountContextVerification(doc, result, host), capture = mountContextPackage(doc, result, host);
+  assert.equal(verify.element.find('verify-context-requests').value, '6');
+  assert.equal(capture.element.find('context-package-maxBlobRequests').value, '6');
+  assert.match(capture.element.find('context-package-cost').text(), /6 blob-page requests/);
+  assert.ok(verify.submit.disabled && capture.submit.disabled);
+});
 test('rendering and export attempts cannot trigger source reads without consent', async () => {
   const s = make(); assert.equal(s.panel.submit.disabled, true); assert.equal(s.panel.download.disabled, true);
   await s.panel.submit.click(); await s.panel.download.click(); assert.equal(s.calls.length, 0); assert.equal(s.downloads.length, 0);

@@ -27,13 +27,13 @@ export class Transport {
   request(path, options) { return this.dispatch(path, options); }
 }`;
 const data = `
-export const PAGE_BYTES = 65536;
+export { filePageCount } from '${new URL('search-data.mjs', root).href}';
 export const byteInput = (value, encoding) => encoding === 'hex' ? value : Array.from(new TextEncoder().encode(value), b => b.toString(16).padStart(2, '0')).join('');
 export const selection = (reference, format) => ({ reference, format });
 export const fields = (selection, pin) => ({ ref: selection.reference, object_format: selection.format,
   ...(pin ? { expected_head: pin.head, expected_commit: pin.commit } : {}) });
 const unused = () => { throw new Error('This isolated test must not enter other search modes or full-file navigation.'); };
-export { unused as filePage, unused as query, unused as searchCommand, unused as searchReply, unused as verifyFile };
+export { unused as filePageRequest, unused as filePage, unused as query, unused as searchCommand, unused as searchReply, unused as verifyFile };
 `;
 const index = `
 import { form } from './pulls-core.mjs';

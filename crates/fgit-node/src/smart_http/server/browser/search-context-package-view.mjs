@@ -1,6 +1,7 @@
 // Explicit selected-source acquisition and local replay. No package supplies its
 // own trust anchor, query, authority, credentials, or executable presentation.
 import { copy, hex, integer, unhex, utf8 } from './pulls-core.mjs';
+import { filePageCount } from './search-data.mjs';
 import { MEMBERSHIP_LIMITS } from './search-context-membership.mjs';
 import { SOURCE_PACKAGE_BYTES, SOURCE_PACKAGE_LIMITS, sourcePackageLimits,
   contextPackageCost, readSourcePackage, encodeSourcePackage } from './search-context-package.mjs';
@@ -24,7 +25,7 @@ export function mountContextPackage(document, result, { acquire, run, current, i
   };
   const commit = field('commit', 'Independently obtained commit ID — never filled by this page or a package', ''); commit.maxLength = 71;
   const sourceBytes = basis.context.files.reduce((n, file) => n + file.sourceBytes, 0);
-  const requests = basis.context.files.reduce((n, file) => n + Math.max(1, Math.ceil(file.sourceBytes / 65536)), 0);
+  const requests = basis.context.files.reduce((n, file) => n + filePageCount(file.sourceBytes), 0);
   const cost = node('p', `Selected complete source: ${basis.context.files.length} files, ${sourceBytes} logical bytes, ${requests} blob-page requests, plus parent-tree metadata reads. Repeated blob identities still spend a read and logical-byte allowance for each selected path.`);
   cost.id = 'context-package-cost'; section.append(cost);
   const labels = { maxSourceBytes: 'Maximum complete source bytes', maxBlobRequests: 'Maximum blob-page requests',

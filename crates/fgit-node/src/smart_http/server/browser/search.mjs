@@ -1,7 +1,7 @@
 // Same-snapshot search and independently hash-checked source navigation. Tokens,
 // queries and source bytes are ephemeral; there is no mutation/recovery surface.
-import { Transport, copy, fail, form, hex, integer, keys } from './pulls-core.mjs';
-import { PAGE_BYTES, fields, filePage, query, searchCommand, searchReply, selection, verifyFile } from './search-data.mjs';
+import { Transport, copy, fail, hex, integer, keys } from './pulls-core.mjs';
+import { filePageRequest, filePage, query, searchCommand, searchReply, selection, verifyFile } from './search-data.mjs';
 
 import { indexCommand, indexQuery, indexReply, verifyIndexedFile, symbolCommand, symbolQuery, symbolReply, initialCommand, initialQuery, initialReply } from './search-index.mjs';
 
@@ -290,11 +290,10 @@ export class CodeSearch {
     do {
       check();
       charge();
-      const response = await this.#transport.request('source/blob', { method: 'POST', body: form({
-        ...fields(selected, result.pin), path_hex: hit.pathHex, offset, limit: PAGE_BYTES,
-      }) });
+      const size = bytes?.length ?? total;
+      const response = await this.#transport.request('source/blob', filePageRequest(selected, result.pin, hit, offset, size));
       check();
-      const page = filePage(response.value, selected, result, hit, offset, bytes?.length ?? total);
+      const page = filePage(response.value, selected, result, hit, offset, size);
       if (bytes === null) { bytes = new Uint8Array(page.total); kind = page.kind; }
       if (page.kind !== kind) fail('File mode changed between pages.');
       bytes.set(page.bytes, offset); offset = page.next;

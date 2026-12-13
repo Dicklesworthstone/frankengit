@@ -12,6 +12,24 @@ async function connected(f = fixture(), extra = {}) {
   return { client, f };
 }
 for (const algorithm of ['sha1', 'sha256']) {
+  test(`${algorithm}: literal navigation admits the total before enlarging a continuation`, async () => {
+    const page = 1024 * 1024, body = Buffer.alloc(page + 65537, 32); body.write('needle');
+    const { client, f } = await connected(fixture(algorithm, [['large', body]]));
+    await client.search(literal());
+    f.setIntercept(r => {
+      const over = body.subarray(0, 65537);
+      return response({ ...r, content_hex: hex(over), returned_bytes: over.length, next_offset: over.length });
+    });
+    await assert.rejects(client.openMatch(0, 0), /hex bytes|page/);
+    assert.equal(f.calls.length, 2);
+    f.setIntercept(null);
+    assert.ok(body.equals((await client.openMatch(0, 0)).bytes));
+    assert.deepEqual(f.calls.slice(2).map(c => {
+      const p = new URLSearchParams(c.body);
+      return [Number(p.get('offset')), Number(p.get('limit'))];
+    }), [[0, 65536], [65536, page], [65536 + page, page]]);
+    client.disconnect();
+  });
   test(`${algorithm}: literal, batch and regex navigate only exact pinned and hash-verified source`, async () => {
     for (const input of [literal(), batch(), regex()]) {
       const { client, f } = await connected(fixture(algorithm));

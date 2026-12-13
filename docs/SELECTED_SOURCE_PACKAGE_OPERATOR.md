@@ -260,9 +260,11 @@ byte/request ceilings. Only the deadline may increase, up to 300000 milliseconds
 }
 ```
 
-At most 32 files and 32768 total raw path bytes are supported. Complete selected
-source and page counts are checked before I/O; each selected path pays its logical
-byte/read budget even when two paths share a blob. Only serialized bodies are
+At most 32 files and 32768 total raw path bytes are supported. Capture checks
+the full selection before I/O. Count 1 MiB pages for files of at least 1 MiB
+and 64 KiB pages for smaller files. Round up separately for each path, including
+one read for an empty file. Paths sharing a blob each consume their full
+byte and request budgets. Only serialized bodies are
 deduplicated. Saved context is limited to 12 MiB, packages to 32 MiB, and original
 excerpts to 128 ranges / 1 MiB total. The read/verification deadline spans all
 requests and hashing, not a fresh timeout for each page. HTTPS is mandatory outside
