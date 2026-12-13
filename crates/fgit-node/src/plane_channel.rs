@@ -1123,7 +1123,7 @@ impl OneNode {
         self.push_quota
             .evaluate(&actor)
             .map_err(|_| PlaneChannelRefusal::IntentRefused {
-                code: RefusalCode::QuotaContained,
+                code: RefusalCode::QuotaExceeded,
             })?;
         let session =
             LoopbackReceiveSession::authenticated(actor, verified.idempotency_key.clone());

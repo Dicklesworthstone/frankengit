@@ -616,6 +616,39 @@ fn signed_account_lifecycle_matches_direct_admission_in_both_git_formats() {
 }
 
 #[test]
+fn account_quota_refusal_preserves_the_signed_retry_and_sender_sequence() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new("quota");
+        let mut node = init(&scratch.0, format);
+        node.push_quota.limit.max_events = 1;
+        node.push_quota.limit.window = std::time::Duration::MAX;
+        let signing = DsseEd25519SigningKey::from_seed([0x75; 32]);
+        let ring = keyring(&signing, account_kinds());
+        let first = message(PlaneIntentKind::CreateAccount, 1, &create(1, ALICE, 42))
+            .sign_frame(&signing)
+            .unwrap();
+        let second = message(PlaneIntentKind::CreateAccount, 2, &create(2, BOB, 43))
+            .sign_frame(&signing)
+            .unwrap();
+        admit(&node, &ring, &first).unwrap();
+        assert_eq!(high_water(&node), Some(1));
+        let before = head(&node);
+        assert_refused_with_code_without_effect(&node, &ring, &second, RefusalCode::QuotaExceeded);
+
+        // Grant one more slot in the same window without sleeping or re-signing.
+        node.push_quota.limit.max_events = 2;
+        let receipt = admit(&node, &ring, &second).unwrap();
+        assert!(matches!(
+            receipt.outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(accounts(&node).len(), 2);
+        assert_eq!(high_water(&node), Some(2));
+        assert_eq!(head(&node).2, before.2 + 1);
+    }
+}
+
+#[test]
 fn account_validation_refusals_leave_the_sequence_available_for_a_permitted_twin() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new("refusals");
