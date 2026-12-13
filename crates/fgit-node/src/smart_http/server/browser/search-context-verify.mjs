@@ -1,10 +1,11 @@
 // Verify an already-validated Initial context using complete source files.
 // The host owns authorization, pinned page reads, cancellation and deadlines.
 // This is NOT a parser for untrusted exported reports or a repository authority.
+import { unhex as bytes } from './pulls-core.mjs';
 import { filePageCount } from './search-data.mjs';
 export const CONTEXT_VERIFY_PROFILE = 'source-context-full-blob-verification-v1';
 export const CONTEXT_VERIFY_LIMITS = Object.freeze({ maxSourceBytes: 64 * 1024 * 1024, maxRequests: 1056 });
-const FILE_BYTES = 8 * 1024 * 1024, SCAN_INTERVAL = 64 * 1024;
+const FILE_BYTES = 8 * 1024 * 1024, EXCERPT_BYTES = 1024 * 1024, SCAN_INTERVAL = 64 * 1024;
 const reject = message => { throw new Error(`Context verification: ${message}`); };
 const encoder = new TextEncoder();
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
@@ -145,9 +146,13 @@ export async function verifyFileWordSpans(actual, query, spans, check) {
   }
 }
 function count(n, min, max) { if (!Number.isSafeInteger(n) || n < min || n > max) reject('invalid resource or coordinate bound.'); return n; }
-function bytes(value, max) {
-  if (typeof value !== 'string' || value.length % 2 || value.length > 2 * max || /[^0-9a-f]/u.test(value)) reject('invalid exact bytes.');
-  return Uint8Array.from({ length: value.length / 2 }, (_, i) => parseInt(value.slice(2 * i, 2 * i + 2), 16));
+// Preflight and summary export need exact lengths, not decoded arrays.
+// Only decode a window for comparison after its whole blob has been hashed.
+function excerptLength(value, remaining) {
+  if (typeof value !== 'string' || value.length % 2) reject('invalid exact bytes.');
+  if (value.length > remaining * 2) reject('excerpt budget exceeded.');
+  if (/[^0-9a-f]/u.test(value)) reject('invalid exact bytes.');
+  return value.length / 2;
 }
 function blob(value, format) {
   if (!['sha1', 'sha256'].includes(format) || typeof value !== 'string' ||
@@ -210,10 +215,12 @@ function prepare(result, input, check) {
     if (!Array.isArray(file.excerpts) || !Array.isArray(file.anchors) || file.anchors.length > 4096) reject('missing context evidence.');
     let end = -1;
     for (const excerpt of file.excerpts) {
-      check(); const value = bytes(excerpt.bytesHex, 1024 * 1024); count(excerpt.offset, 0, file.sourceBytes);
-      if (++windows > 128 || excerpt.offset <= end || excerpt.offset + value.length > file.sourceBytes) reject('invalid excerpt windows.');
-      end = excerpt.offset + value.length; excerptBytes += value.length;
-      if (excerptBytes > 1024 * 1024) reject('excerpt budget exceeded.');
+      check(); count(excerpt.offset, 0, file.sourceBytes);
+      if (++windows > 128 || excerpt.offset <= end) reject('invalid excerpt windows.');
+      const length = excerptLength(excerpt.bytesHex, EXCERPT_BYTES - excerptBytes);
+      end = excerpt.offset + length;
+      if (end > file.sourceBytes) reject('invalid excerpt windows.');
+      excerptBytes += length;
     }
     const selected = { file, path, content: [], pathHits: [], symbols: [] };
     const expected = [];
@@ -278,7 +285,7 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     const id = Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
     if (id !== entry.file.blob) reject('complete native blob hash mismatch.');
     const actual = framed.subarray(header.length);
-    for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, 1024 * 1024), check);
+    for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, EXCERPT_BYTES), check);
     for (const { hit, query } of entry.content) await verifyFileWordSpans(actual, query, hit.spans, check);
     for (const { hit, query } of entry.pathHits) verifyWordSpans(entry.path, query, hit.spans, check);
     declarations(actual, entry.symbols, check); check();

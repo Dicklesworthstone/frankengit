@@ -3,8 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, webcrypto } from 'node:crypto';
-import { verifyContextFiles, CONTEXT_VERIFY_PROFILE } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
-import { fixture, check as context, copy, hex, oid } from './search-context-fixtures.mjs';
+import { contextVerificationSummary, verifyContextFiles, CONTEXT_VERIFY_PROFILE } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
+import { fixture, check as context, copy, hex, limitsFor, oid } from './search-context-fixtures.mjs';
 function sample(format = 'sha1') {
   const f = fixture(format);
   Object.assign(f.retrieval.query, { maxFileBytes: 8 * 1024 * 1024 });
@@ -19,7 +19,64 @@ function sample(format = 'sha1') {
   return { f, result, calls, read };
 }
 const run = (s, options = {}, check = () => {}, crypto = webcrypto, read = s.read) => verifyContextFiles(s.result, read, crypto, check, options);
+
+// Four disjoint radius-4095 windows, with a single space between windows.
+// The same blob at 32 paths fills both the 128-window and 1 MiB ceilings.
+function fullSelection(format) {
+  const s = sample(format), { f, result } = s, terms = ['a0', 'a1', 'a2', 'a3'];
+  f.bytes = Buffer.alloc(32773, 32); // two trailing spaces leave room for invalid excess windows
+  const spans = terms.map((term, queryIndex) => {
+    const offset = 8193 * queryIndex + 4095;
+    f.bytes.write(term, offset);
+    return { queryIndex, offset, length: term.length };
+  });
+  const blob = oid(f.bytes, format), termsHex = terms.map(hex);
+  const hits = Array.from({ length: 32 }, (_, i) => ({
+    pathHex: hex('src/' + String(i).padStart(2, '0') + '.txt'), blob, contentBytes: f.bytes.length, spans
+  }));
+  Object.assign(f.retrieval, { content: { query: { termsHex, channel: 'content' }, hits },
+    path: { query: { termsHex, channel: 'path' }, hits: [] }, symbols: { state: 'not_requested' } });
+  const files = hits.map(hit => ({ path_hex: hit.pathHex, blob, source_bytes: f.bytes.length,
+    anchors: spans.map(span => ({ channel: 'content', byte_offset: span.offset, byte_length: span.length })),
+    excerpts: spans.map(({ offset }) => ({ byte_offset: offset - 4095,
+      untrusted_bytes_hex: hex(f.bytes.subarray(offset - 4095, offset + 4097)) })) }));
+  Object.assign(f.reply, { files, candidate_files: 32, returned_files: 32, source_blobs_read: 32,
+    source_bytes_read: 32 * f.bytes.length, excerpt_bytes: 1048576 });
+  const limits = limitsFor(f, { maxFiles: 32, radiusBytes: 4095, maxExcerptBytes: 1048576 });
+  Object.assign(result, f.retrieval, { context: context(f, limits) });
+  return s;
+}
+test('malformed or over-budget final windows fail before any read and during summary validation', async () => {
+  const s = fullSelection('sha1'), excerpts = s.result.context.files.at(-1).excerpts;
+  const last = excerpts.at(-1), original = last.bytesHex, receipt = await run(s);
+  s.calls.length = 0;
+  for (const tail of ['A0', '0g', '0', '0\n', '2020']) {
+    last.bytesHex = original.slice(0, -2) + tail;
+    const reason = tail === '2020' ? /excerpt budget/ : /invalid exact bytes/;
+    await assert.rejects(run(s), reason);
+    assert.throws(() => contextVerificationSummary(s.result, receipt), reason);
+  }
+  last.bytesHex = original.slice(0, -2);
+  excerpts.push({ offset: 32772, bytesHex: '20' });
+  await assert.rejects(run(s), /invalid excerpt windows/);
+  assert.throws(() => contextVerificationSummary(s.result, receipt), /invalid excerpt windows/);
+  assert.equal(s.calls.length, 0);
+});
 for (const format of ['sha1', 'sha256']) {
+  test(`${format}: full excerpt budget verifies every path and detects a final-byte mismatch`, async () => {
+    const s = fullSelection(format), limits = { maxRequests: 32, maxSourceBytes: 1048736 };
+    const receipt = await run(s, limits), summary = contextVerificationSummary(s.result, receipt);
+    assert.equal(summary.excerptBytesVerified, 1048576);
+    assert.equal(summary.sourceBytesRead, limits.maxSourceBytes);
+    assert.equal(summary.requests, limits.maxRequests);
+    assert.equal(summary.independentlyReplayableProof, false);
+    assert.deepEqual(s.calls, s.result.context.files.map(file => file.pathHex));
+    assert.deepEqual(summary.files.map(file => file.excerptBytes), Array(32).fill(32768));
+    const last = s.result.context.files.at(-1).excerpts.at(-1);
+    last.bytesHex = last.bytesHex.slice(0, -2) + 'ff';
+    await assert.rejects(run(s, limits), /differs from the verified bytes/);
+    assert.equal(s.calls.length, 64);
+  });
   test(`${format}: whole context hash, all channels and exact accounting`, async () => {
     const s = sample(format), before = copy(s.result), result = await run(s);
     assert.equal(result.profile, CONTEXT_VERIFY_PROFILE); assert.equal(result.completeSelectedContext, true);

@@ -18,10 +18,16 @@ response validator still checks repository/incarnation, native identity, regular
 file kind, page size and continuation. It does not refresh source or generation
 pins and does not rerun the search.
 
-The verifier preflights the full selection before I/O, charges each page before
-dispatch, then hashes each complete file once with native Git blob framing in its
-SHA-1 or SHA-256 domain. All retained excerpts must equal those verified bytes.
-Every content/path hit must reproduce its first whole ASCII-word spans. Every
+Before any read, the verifier checks the entire selection, including canonical
+lowercase hex, disjoint ranges and the aggregate limits of 128 windows and
+1 MiB of excerpts. It charges each page before dispatch and hashes each complete
+file once with native Git blob framing in its SHA-1 or SHA-256 domain. Only
+after the hash matches does it decode each excerpt and compare every byte.
+Summary export checks the same lengths and encoding without decoding the
+excerpts again.
+
+Every content or path hit must reproduce the first complete word spans under
+the query's ASCII or Unicode profile, at the original byte offsets. Every
 selected declaration must reproduce its complete name, raw-identifier boundary,
 excerpt, line and byte column. A source shared by several channels or declarations
 is fetched and hashed once per selected path, not once per hit. Path coordinates
@@ -39,7 +45,7 @@ The source-byte ceiling is at most 64 MiB; the page-request ceiling is at most
 1,056. Existing context limits admit at most 32 files, and the original search's
 navigation limit (at most 8 MiB per file) still applies. The browser counts
 1 MiB pages for each file of at least 1 MiB and 64 KiB pages for smaller files,
-rounding up separately for each path. Unicode scanning still yields at 64 KiB
+rounding up separately for each path. Both word scanners yield at 64 KiB
 intervals regardless of the transport page size. An empty file requires
 one page request and verification of its empty native blob. An empty selection
 does not enable the verification button or establish absence elsewhere.
@@ -77,7 +83,8 @@ verification module with real WebCrypto and explicit read-host adapters, plus it
 actual view with a fake DOM. Tests cover both Git hash domains, byte corruption
 outside excerpts, first-word and declaration witnesses, per-file hash deduplication,
 empty and multi-page files, cancellation, caller mutation, exact/one-under ceilings,
-consent, stale-result rejection and export cleanup. The legacy context suite
+32 files at the full excerpt budget, malformed final windows, last-byte
+mismatches, consent, stale-result rejection and export cleanup. The legacy context suite
 remains unchanged except for copying this additional production module into its
 explicitly isolated harness.
 
