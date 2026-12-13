@@ -208,20 +208,32 @@ export function filePage(reply, selected, result, hit, offset, total = null) {
   if (bytes.length !== expected || reply.returned_bytes !== bytes.length || reply.next_offset !== (end < count ? end : null)) fail('Incomplete or inconsistent file page.');
   return { bytes, total: count, next: reply.next_offset, kind: reply.kind };
 }
-export async function verifyFile(bytes, hit, q, groupIndex, algorithm, cryptoImpl, checkpoint) {
+// LF advances a line. Columns always count original bytes, including CR and
+// multi-byte scalars. Resume at the prior hit so a declaration list visits
+// each byte once and short gaps cannot reset the cancellation interval.
+export async function advanceLinePosition(bytes, offset, checkpoint, { at = 0, line = 1, start = 0 } = {}) {
+  integer(offset, 'line scan offset', at, bytes.length);
+  while (at < offset) {
+    if (at && at % 65536 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    checkpoint();
+    const end = Math.min(offset, at + 4096 - at % 4096);
+    while (at < end) {
+      if (bytes[at++] === 10) { line++; start = at; }
+    }
+  }
+  return { at, line, start };
+}
+export async function verifyFile(input, hit, q, groupIndex, algorithm, cryptoImpl, checkpoint) {
   checkpoint();
-  const header = utf8.encode(`blob ${bytes.length}\0`), framed = new Uint8Array(header.length + bytes.length);
-  framed.set(header); framed.set(bytes, header.length);
+  const header = utf8.encode(`blob ${input.length}\0`), framed = new Uint8Array(header.length + input.length);
+  framed.set(header); framed.set(input, header.length);
   const digest = hex(new Uint8Array(await cryptoImpl.subtle.digest(algorithm === 'sha1' ? 'SHA-1' : 'SHA-256', framed)));
   checkpoint();
   if (digest !== hit.blob) fail('Native blob identity verification failed.');
-  const end = hit.offset + hit.length;
+  // Check the same owned bytes that were hashed, even after yielding.
+  const bytes = framed.subarray(header.length), end = hit.offset + hit.length;
   if (end > bytes.length || !same(bytes.subarray(hit.excerptOffset, hit.excerptOffset + hit.excerptHex.length / 2), unhex(hit.excerptHex, 416))) fail('Search excerpt differs from the verified file.');
-  let line = 1, start = 0;
-  for (let i = 0; i < hit.offset; i += 1) {
-    if (i % 4096 === 0) checkpoint();
-    if (bytes[i] === 10) { line += 1; start = i + 1; }
-  }
+  const { line, start } = await advanceLinePosition(bytes, hit.offset, checkpoint);
   if (line !== hit.line || hit.offset - start + 1 !== hit.column || bytes.subarray(hit.offset, end).includes(10) ||
       (hit.offset === bytes.length && (!bytes.length || bytes.at(-1) === 10))) fail('Match line or byte coordinates differ from the verified file.');
   if (q.mode === 'symbols') {

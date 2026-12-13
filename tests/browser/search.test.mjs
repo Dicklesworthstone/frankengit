@@ -12,6 +12,30 @@ async function connected(f = fixture(), extra = {}) {
   return { client, f };
 }
 for (const algorithm of ['sha1', 'sha256']) {
+  for (const input of [literal(), batch(), regex()]) {
+    test(`${algorithm} ${input.mode} honors queued line cancellation and retries at the original byte column`, async () => {
+      const body = Buffer.concat([Buffer.alloc(65535, 32), Buffer.from('\r\néfn needle() {}\n')]);
+      let armed = false;
+      const cryptoImpl = { subtle: { digest: async (...args) => {
+        const hash = await webcrypto.subtle.digest(...args);
+        if (armed) { armed = false; setTimeout(() => client.cancel(), 0); }
+        return hash;
+      } } };
+      const { client, f } = await connected(fixture(algorithm, [['src/code.rs', body]]), { cryptoImpl });
+      await client.search(input);
+      const before = client.state;
+      armed = true;
+      await assert.rejects(client.openMatch(0, 0), /superseded/);
+      assert.deepEqual(client.state, before);
+      assert.equal(f.calls.length, 3);
+      const retry = await client.openMatch(0, 0);
+      assert.ok(body.equals(retry.bytes));
+      assert.deepEqual([retry.hit.line, retry.hit.column], [2, input.mode === 'regex' ? 3 : 6]);
+      assert.equal(retry.coordinatesVerified, true);
+      assert.equal(f.calls.length, 5);
+      client.disconnect();
+    });
+  }
   test(`${algorithm}: literal navigation admits the total before enlarging a continuation`, async () => {
     const page = 1024 * 1024, body = Buffer.alloc(page + 65537, 32); body.write('needle');
     const { client, f } = await connected(fixture(algorithm, [['large', body]]));

@@ -299,6 +299,54 @@ test('failed hydration cannot poison previously validated pins or generation flo
 });
 
 for (const format of ['sha1', 'sha256']) {
+  for (const route of ['openSymbol', 'openInitial', 'verifyContext']) {
+    test(`${format} ${route} honors queued line cancellation on declaration-only results`, async t => {
+      // Neither lexical channel has a hit. A word scan cannot deliver the
+      // queued event on behalf of the line scanner. Each gap between hits is
+      // shorter than 64 KiB, and CR and LF land on different source pages.
+      const path = Buffer.from('src/lib.rs'), bytes = Buffer.concat([
+        Buffer.from('        pub fn RecoverFirst() {}\n'), Buffer.alloc(65502, 32),
+        Buffer.from('\r\npub fn r#Recover() {}\n')
+      ]);
+      assert.equal(bytes[65536], 10);
+      const declarations = [{ path, name: 'RecoverFirst', at: 15 },
+        { path, name: 'Recover', at: 65546, raw: true }];
+      let armed = false;
+      const cryptoImpl = { subtle: { digest: async (...args) => {
+        const hash = await webcrypto.subtle.digest(...args);
+        if (armed) { armed = false; setTimeout(() => f.client.cancel(), 0); }
+        return hash;
+      } } };
+      const f = await fixture(t, { format, cryptoImpl, symbols: true, files: [{ path, bytes }],
+        declarations, override: { terms: ['absent'] } });
+      if (route === 'openSymbol') f.intercept = (req, res) => {
+        if (!req.url.endsWith('/source/search-symbols-index')) return false;
+        json(res, f.wire.retrieval.symbols.result);
+        return true;
+      };
+      const result = await f.client.search(route === 'openSymbol'
+        ? { mode: 'symbols', nameHex: hex('Recover'), match: 'prefix' } : f.request);
+      if (route !== 'openSymbol') assert.equal(result.content.hits.length + result.path.hits.length, 0);
+      const before = f.client.state;
+      const open = () => route === 'openSymbol' ? f.client.openSymbol(1)
+        : route === 'openInitial' ? f.client.openInitial('symbols', 1) : f.client.verifyContext();
+      armed = true;
+      await assert.rejects(open(), /superseded/);
+      assert.deepEqual(f.client.state, before);
+      assert.equal(f.calls.length, 3);
+      const retry = await open();
+      assert.equal(f.calls.length, 5);
+      if (route === 'verifyContext') {
+        assert.equal(retry.files[0].declarations, 2);
+        assert.equal(retry.requests, 2);
+      } else {
+        assert.equal(retry.symbolNameVerified, true);
+        assert.deepEqual([retry.hit.line, retry.hit.column, retry.hit.rawIdentifier], [3, 10, true]);
+        assert.ok(bytes.equals(retry.bytes));
+      }
+      assert.deepEqual(f.client.state, before);
+    });
+  }
   for (const route of ['openIndexed', 'openInitial', 'verifyContext']) {
     test(`${format} ${route} honors queued cancellation during an ASCII word and retries on the same pin`, async t => {
       // Make the first complete term start on one page and finish on the next.

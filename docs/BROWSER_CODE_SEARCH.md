@@ -103,9 +103,16 @@ length checks. With no known file size, navigation starts with a 64 KiB read.
 Once the pinned total is validated, files of at least 1 MiB use 1 MiB pages.
 Smaller files keep 64 KiB pages. A reply cannot enlarge its own requested range.
 The 8 MiB retained file limit and 30-second deadline cover the entire read
-and verification. Runtime
-hash operations are not forcibly interrupted; their results are ignored after
-cancellation or expiry. Native tree/object/capability/CPU limits still apply.
+and verification. After hashing, the browser checks the excerpt, match and
+coordinates on the same bytes it supplied to WebCrypto. Line numbers count
+LF bytes. Columns count original bytes, including CR and each byte of a
+multibyte character.
+
+Line scans check the deadline every 4 KiB and yield to queued cancellation
+every 64 KiB. For a file with several selected declarations, context
+verification continues from each previous offset, keeping the same yield
+interval across hits. The browser discards hash results after cancellation
+or expiry. Native tree, object, capability and CPU limits still apply.
 
 Malformed or mismatched responses never adopt a new search snapshot. A file
 verification failure exposes no provisional source/download. Authentication

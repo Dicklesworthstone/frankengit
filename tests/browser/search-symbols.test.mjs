@@ -27,6 +27,20 @@ test('unsupported grammar, privilege fields and wrong limit boundaries refuse be
   assert.doesNotThrow(() => parsed(f, { maxMatches: 100, maxWork: 1, maxFileBytes: 1, maxBytes: 1 }));
 });
 for (const format of ['sha1', 'sha256']) {
+  for (const altered of [false, true]) {
+    test(`${format} owned digest snapshot decides a declaration excerpt (altered=${altered})`, async () => {
+      const f = fixture(format), q = parsed(f), hit = validated(f, q).hits[0];
+      const crypto = { subtle: { digest: async (...args) => {
+        const digest = await webcrypto.subtle.digest(...args);
+        f.body[hit.excerptOffset] = 0;
+        return digest;
+      } } };
+      if (altered) hit.excerptHex = '00' + hit.excerptHex.slice(2);
+      const verified = verifyFile(f.body, hit, q, 0, format, crypto, () => {});
+      if (altered) await assert.rejects(verified, /excerpt differs/);
+      else assert.equal((await verified).symbolNameVerified, true);
+    });
+  }
   test(`${format}: a prefix query verifies the full raw identifier and exact binary-path file`, async () => {
     const f = fixture(format, { name: 'type', raw: true, path: Buffer.from('src/ff\xff.rs', 'latin1') });
     f.reply.name_hex = hex('ty'); f.reply.match = 'prefix';

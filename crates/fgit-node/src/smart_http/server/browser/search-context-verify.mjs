@@ -2,7 +2,7 @@
 // The host owns authorization, pinned page reads, cancellation and deadlines.
 // This is NOT a parser for untrusted exported reports or a repository authority.
 import { unhex as bytes } from './pulls-core.mjs';
-import { filePageCount } from './search-data.mjs';
+import { advanceLinePosition, filePageCount } from './search-data.mjs';
 export const CONTEXT_VERIFY_PROFILE = 'source-context-full-blob-verification-v1';
 export const CONTEXT_VERIFY_LIMITS = Object.freeze({ maxSourceBytes: 64 * 1024 * 1024, maxRequests: 1056 });
 const FILE_BYTES = 8 * 1024 * 1024, EXCERPT_BYTES = 1024 * 1024, SCAN_INTERVAL = 64 * 1024;
@@ -167,16 +167,13 @@ function equalRange(actual, offset, expected, check) {
     if (actual[offset + i] !== expected[i]) reject('excerpt or declaration differs from the verified bytes.');
   }
 }
-function declarations(actual, hits, check) {
-  let at = 0, line = 1, start = 0, previous = -1;
+async function declarations(actual, hits, check) {
+  let position;
   for (const hit of hits) {
     check(); count(hit.offset, 0, actual.length); count(hit.length, 1, 128);
-    if (hit.offset <= previous || hit.offset + hit.length > actual.length) reject('invalid declaration ordering.');
-    previous = hit.offset;
-    while (at < hit.offset) {
-      if ((at & 4095) === 0) check();
-      if (actual[at++] === 10) { line++; start = at; }
-    }
+    if (hit.offset <= (position?.at ?? -1) || hit.offset + hit.length > actual.length) reject('invalid declaration ordering.');
+    position = await advanceLinePosition(actual, hit.offset, check, position);
+    const { line, start } = position;
     const name = bytes(hit.nameHex, 128), raw = hit.offset >= 2 && actual[hit.offset - 2] === 114 && actual[hit.offset - 1] === 35;
     const begin = hit.offset - (raw ? 2 : 0);
     if (name.length !== hit.length || !name.every(word) || !name.length ||
@@ -288,7 +285,8 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, EXCERPT_BYTES), check);
     for (const { hit, query } of entry.content) await verifyFileWordSpans(actual, query, hit.spans, check);
     for (const { hit, query } of entry.pathHits) verifyWordSpans(entry.path, query, hit.spans, check);
-    declarations(actual, entry.symbols, check); check();
+    if (entry.symbols.length) await declarations(actual, entry.symbols, check);
+    check();
     verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length,
       excerptBytes: entry.file.excerpts.reduce((n, e) => n + e.bytesHex.length / 2, 0),
       lexicalDocuments: entry.content.length + entry.pathHits.length, declarations: entry.symbols.length });

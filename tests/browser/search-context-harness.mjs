@@ -27,7 +27,7 @@ export class Transport {
   request(path, options) { return this.dispatch(path, options); }
 }`;
 const data = `
-export { filePageCount } from '${new URL('search-data.mjs', root).href}';
+export { advanceLinePosition, filePageCount } from '${new URL('search-data.mjs', root).href}';
 export const byteInput = (value, encoding) => encoding === 'hex' ? value : Array.from(new TextEncoder().encode(value), b => b.toString(16).padStart(2, '0')).join('');
 export const selection = (reference, format) => ({ reference, format });
 export const fields = (selection, pin) => ({ ref: selection.reference, object_format: selection.format,
