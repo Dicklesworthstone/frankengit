@@ -9,9 +9,10 @@ publish forge events, follow symlinks, or create an Agent Protocol ContextPacket
 The client calls the existing authenticated `POST /api/v1/source/context-initial`
 operation once. Native joined retrieval, source selection, and TreeFS hydration
 remain in Rust. The client validates the returned coordinates, query, coverage,
-budgets, and excerpt layout; it never approximates the join with separate
-content/path requests. It accepts the unranked `raw-path-prefix` selection only.
-Newer ranked context APIs do not change this profile implicitly.
+budgets, and excerpt layout in that one response. The default selection is
+`raw-path-prefix`. Strict queries can opt into ranking with
+`"selection": "context-weighted-rrf-q16-v1"`. Current-source queries require
+the default selection.
 
 The saved `capture.json` and its retained `capture_sha256` can feed the existing
 [source package command](SELECTED_SOURCE_PACKAGE_OPERATOR.md) directly. It
@@ -149,12 +150,34 @@ verification receipt.
 
 ## Query and source constraints
 
-Terms are 1–32 whole ASCII alphanumeric/underscore words, at most 128 bytes each.
-They are folded to lowercase, deduplicated and sorted. Each native lexical channel
-requires its matching documents to contain all selected terms. This profile is
-not regex, substring, semantic, symbol or language-server retrieval. Unsupported
-query fields are rejected. Prefixes are optional raw path-component prefixes
-in lowercase hex, not globs; at most 128 prefixes and 32 KiB decoded in aggregate.
+Supply 1–32 whole words of at most 128 UTF-8 bytes each. The default
+`ascii-word-postings-v1` accepts ASCII letters, digits and underscores. Its
+wire spelling remains lowercase. Each lexical channel requires all the terms.
+
+For a [Unicode index](UNICODE_SOURCE_SEARCH.md), replace the terms in the
+query above and include the matching profile, even for ASCII input.
+
+```json
+{
+  "token_profile": "unicode-word-postings-v1",
+  "terms": ["東京", "İSTANBUL"]
+}
+```
+
+Use the Node version in `tests/node-version` for Unicode queries. The client
+requires Unicode 17.0 data and lowercases each scalar independently. It sorts
+and deduplicates by lowercase UTF-8 bytes and sends the bytewise first input
+spelling for each word. This preserves the input limit when lowercase expands.
+The client checks the normalized terms against the response. Anchors and
+windows still count original bytes. A window ending at a word edge cannot
+prove what lies just outside it.
+
+Captures and receipts retain the explicit profile. Continuations and session
+steps inherit it from the pinned capture. Omit `token_profile` from follow-up
+files. A mismatched index or response fails without retry.
+
+Prefixes are optional raw path-component prefixes in lowercase hex.
+The limit is 128 prefixes and 32 KiB decoded in aggregate.
 Names retain native byte identity and are never used as local output paths.
 
 Both SHA-1 and SHA-256 repositories are supported. Optional query fields add

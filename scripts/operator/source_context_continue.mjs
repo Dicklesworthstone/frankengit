@@ -1,6 +1,6 @@
 // Explicit same-source follow-up, not an automatic retry, moving workspace,
 // server cursor, authorization grant, or cross-query completeness claim.
-import { acquire, query, endpoint, fail } from './source_context.mjs';
+import { acquire, query, endpoint, fail, validContextTerm } from './source_context.mjs';
 import { loadBundle } from './source_context_export.mjs';
 import { isCredentialToken } from './credential_token.mjs';
 
@@ -15,7 +15,9 @@ function fields(value, allowed) {
 export function normalizeFollowup(value) {
   fields(value, ['terms', 'prefixes_hex', 'symbols', 'selection', 'limits']);
   if (!Array.isArray(value.terms) || !value.terms.length || value.terms.length > 32) fail('invalid_context_followup_terms');
-  for (const term of value.terms) if (typeof term !== 'string' || !/^[A-Za-z0-9_]{1,128}$/.test(term)) fail('invalid_context_followup_terms');
+  // The pinned parent selects the profile in nextQuery. This preliminary
+  // bound accepts either grammar without allowing a follow-up to select one.
+  for (const term of value.terms) if (!validContextTerm(term, true)) fail('invalid_context_followup_terms');
   if (Object.hasOwn(value, 'prefixes_hex')) {
     if (!Array.isArray(value.prefixes_hex) || value.prefixes_hex.length > 128) fail('invalid_context_followup_scope');
     let bytes = 0;

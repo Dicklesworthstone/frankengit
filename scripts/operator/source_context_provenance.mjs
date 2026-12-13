@@ -3,7 +3,7 @@
 // Original index coordinates never become a replacement current-source receipt.
 import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 export const CURRENT_INDEX_SOURCE = 'current-native-v1';
-const UNICODE = 'unicode-word-postings-v1';
+export const UNICODE = 'unicode-word-postings-v1';
 const COVERAGE = ['index_profile', 'coverage_complete', 'omitted_files', 'omitted_source_bytes', 'omissions'];
 const OMISSION_FIELDS = ['path_hex', 'blob', 'source_bytes', 'reason', 'limit'];
 const SOURCE_FIELDS = ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format',

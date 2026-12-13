@@ -13,6 +13,8 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { captureSourcePackage, inspectSourcePackage } from '../operator/source_package.mjs';
 import { captureContextProof, inspectContextProof } from '../operator/source_context_proof.mjs';
+import { validate } from '../operator/source_context.mjs';
+import { createSession, inspectSession, runSessionStep } from '../operator/source_context_session.mjs';
 import { runNativeProcess } from '../lib/native-process-owner.mjs';
 import { fixture, peer, TOKEN, sha256 } from './source_package_fixture.mjs';
 
@@ -77,7 +79,7 @@ async function native(t, format, { rawRef = false, indexed = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-native-package-test-')); await chmod(dir, 0o700);
   t.diagnostic(`retained native artifacts: ${dir}`);
   const omitted = indexed ? Buffer.alloc(8 * 1024 * 1024 + 1, 120) : null;
-  const f = fixture(format, { omitted, prefix: indexed ? 'İSTANBUL\n' : '' });
+  const f = fixture(format, { omitted, prefix: indexed ? 'İSTANBUL\nΟΣ 東京 ' + 'İ'.repeat(64) + '\n' : '' });
   const source = join(dir, 'source'), storage = join(dir, 'node');
   await mkdir(join(source, 'refs/heads'), { recursive: true, mode: 0o700 });
   await writeFile(join(source, 'HEAD'), 'ref: refs/heads/main\n');
@@ -271,6 +273,69 @@ for (const format of ['sha1', 'sha256']) test(format + ': real native proofs cap
     assert.equal(replay.verified.authorityVerified, false);
   });
 
+async function remoteUnicode(p, current, expected) {
+  const { endpoint, ref, expected_commit, expected_head, ...scope } = p.selected;
+  const cli = join(ROOT, 'scripts/fg_source_context.mjs');
+  const label = current ? 'remote-current' : 'remote-ranked';
+  const queryFile = join(p.dir, label + '.json'), bundle = join(p.dir, label);
+  const token = ['--token-file', p.tokenFile], profile = 'unicode-word-postings-v1';
+  const request = { schema: 'frankengit-source-context-query-v1', scope, reference: ref, expected_commit, expected_head,
+    token_profile: profile, terms: ['i\u0307stanbul'], limits: { context_radius_bytes: 0 },
+    ...(current ? { index_source: 'current-native-v1' } : { selection: 'context-weighted-rrf-q16-v1' }) };
+  await writeFile(queryFile, JSON.stringify(request), { flag: 'wx', mode: 0o600 });
+  const call = async (step, args) => JSON.parse((await run(p.dir, label + step, process.execPath, [cli, ...args], 3)).stdout);
+  const capture = ['capture', '--endpoint', endpoint, '--query-file', queryFile, ...token];
+  const receipt = await call('-capture', [...capture, '--output', bundle]);
+  assert.equal(receipt.token_profile, profile);
+  assert.equal(receipt.complete, false);
+  const pin = ['--bundle', bundle, '--expected-sha256', receipt.manifest_sha256];
+  assert.equal(receipt.type, 'source_context_export');
+  assert.deepEqual(await call('-inspect', ['inspect', ...pin]), { ...receipt, type: 'source_context_inspection',
+    read_only: true, acquisition_retried: false, wire_response_hash_rechecked: false });
+  const saved = await readFile(join(bundle, 'capture.json'));
+  assert.equal(sha256(saved), receipt.capture_sha256);
+  const { native_response: reply } = JSON.parse(saved);
+  assert.equal(reply.retrieval.content.omitted_files, 1);
+  assert.deepEqual(reply.files.map(file => file.path_hex), expected.files.map(file => file.pathHex));
+  for (const file of reply.files) {
+    assert.equal(file.anchors[0].byte_length, 9);
+    assert.equal(file.excerpts[0].untrusted_bytes_hex, Buffer.from('İSTANBUL').toString('hex'));
+  }
+  const refused = join(p.dir, label + '-incomplete');
+  assert.equal((await call('-require', [...capture, '--output', refused, '--require-complete'])).exported, false);
+  await assert.rejects(lstat(refused), { code: 'ENOENT' });
+  const follow = join(p.dir, label + '-follow.json'), next = join(p.dir, label + '-next');
+  await writeFile(follow, JSON.stringify({ terms: ['東京', 'ΟΣ', 'İ'.repeat(64)] }), { flag: 'wx', mode: 0o600 });
+  const continued = await call('-continue', ['continue', ...pin, '--followup-file', follow, ...token, '--output', next]);
+  assert.equal(continued.token_profile, profile);
+  assert.deepEqual(continued.source, receipt.source);
+  const child = JSON.parse(await readFile(join(next, 'capture.json')));
+  assert.equal(child.summary.query.expected_head, expected_head);
+  assert.deepEqual(child.summary.query.minimum_lexical, receipt.lexical_checkpoint);
+  assert.deepEqual(child.native_response.retrieval.content.terms_hex,
+    ['i\u0307'.repeat(64), 'οσ', '東京'].map(s => Buffer.from(s).toString('hex')));
+  assert.equal(child.native_response.files.length, 2);
+  assert.deepEqual(child.native_response.files[0].anchors.map(a => a.byte_length), [4, 6, 128]);
+  // Two files, one origin, three original witnesses and three windows
+  // each, plus the 192-byte normalized word's 64-byte excess per file.
+  assert.equal(child.summary.lineage_metadata_bytes, 2 * (1024 + 256 + 3 * 256 + 3 * 192 + 64));
+  const short = structuredClone(child.native_response);
+  short.lineage_metadata_bytes -= 2 * 64;
+  assert.throws(() => validate(short, child.summary.query), /context_lineage_accounting_changed/);
+  const session = join(p.dir, label + '-session');
+  const base = await createSession(session, bundle, receipt.manifest_sha256, { queries: 1, work: 16777216,
+    payload_bytes: 33554432, source_bytes: 67108864, excerpt_bytes: 262144 });
+  const step = delta => runSessionStep(session, base.session_sha256, base.tip_sha256, delta, TOKEN);
+  await assert.rejects(step({ terms: ['東京'], token_profile: 'ascii-word-postings-v1' }), /invalid_context_followup_fields/);
+  const advanced = await step({ terms: ['東京'] });
+  const replay = await inspectSession(session, base.session_sha256, advanced.tip_sha256);
+  assert.equal(replay.reserved.queries, 1);
+  assert.equal(replay.history[0].state, 'captured');
+  assert.equal(replay.aggregate_coverage_claimed, false);
+  assert.deepEqual(replay.history, advanced.history);
+  return saved;
+}
+
 for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode context binds package and byte proof',
   { skip: !FG, timeout: 180000 }, async t => {
     const p = await native(t, format, { indexed: true });
@@ -278,8 +343,9 @@ for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode c
     // their shared blob. Never take the expected files from the search hits.
     const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
     assert.equal(p.contexts.length, 2);
+    const captures = [await remoteUnicode(p, false, expected), await remoteUnicode(p, true, expected)];
     const packages = [];
-    for (const context of p.contexts) {
+    for (const context of [...p.contexts, ...captures]) {
       const hash = sha256(context);
       const acquired = await captureSourcePackage(context, hash, p.selected, expected, TOKEN,
         { nativeFg: FG, limits: { timeoutMs: 60000 } });
@@ -296,5 +362,5 @@ for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode c
       assert.equal(verified.source_commit, p.f.commitId);
       packages.push(acquired.bytes);
     }
-    assert.deepEqual(packages[0], packages[1]);
+    for (const bytes of packages.slice(1)) assert.deepEqual(bytes, packages[0]);
   });

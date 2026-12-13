@@ -22,7 +22,8 @@ result truncation and unavailable optional symbols remain in the original
 retrieval, not replaced by successful empty channels.
 
 Every selected blob is decoded and commitment-checked once per path. Lexical
-spans must equal complete ASCII-folded tokens; symbol names and raw-identifier
+spans must match complete words under the index's ASCII or
+[Unicode](UNICODE_SOURCE_SEARCH.md) profile. Symbol names and raw-identifier
 markers must agree with original source bytes. Path spans address path bytes,
 never content offsets. Source spans get bounded byte-radius windows; overlapping
 and adjacent windows are merged. Path-only hits get a bounded preamble, including

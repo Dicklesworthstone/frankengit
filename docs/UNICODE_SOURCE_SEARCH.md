@@ -13,8 +13,9 @@ CLI, HTTP and MCP selectors are described below. The JavaScript
 [source package](SELECTED_SOURCE_PACKAGE_OPERATOR.md) and
 [byte proof](SPARSE_SOURCE_PROOFS.md) commands can consume a saved native
 Unicode context, including one with file omissions. Their verification
-covers selected source bytes. The browser and JavaScript operator query
-clients still require ASCII indexes.
+covers selected source bytes. The [remote source context operator](REMOTE_SOURCE_CONTEXT.md#query-and-source-constraints)
+can also query these indexes directly, inspect captures offline and continue
+from the pinned profile in a session. Browser queries still require ASCII indexes.
 
 ## Word semantics and byte spans
 
