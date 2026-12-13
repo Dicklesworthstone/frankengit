@@ -292,9 +292,10 @@ where
         return Ok(None);
     }
     let principal = principal.ok_or(ProjectionFailure::Refuse(RefusalCode::EvidenceMissing))?;
-    let teams = super::teams::policy_labels_for_principal_at(store, cx, basis, principal, cancelled)
-        .await
-        .map_err(infrastructure)?;
+    let teams =
+        super::teams::policy_labels_for_principal_at(store, cx, basis, principal, cancelled)
+            .await
+            .map_err(infrastructure)?;
     Ok(Some(teams))
 }
 
@@ -878,38 +879,38 @@ where
     }
     let attempt_instant =
         crate::evidence::current_policy_instant().map_err(ProjectionFailure::Unavailable)?;
-    let (selected, mut actor_teams) = if publication == crate::evidence::RefPolicyPublication::Direct
-    {
-        enforce_direct_selected_at(
-            store,
-            cx,
-            basis,
-            resolved.refs.refs(),
-            &prepared.fold,
-            Some(context.principal_id),
-            authentication,
-            Some(attempt_instant),
-            false,
-            cancelled,
-        )
-        .await?
-        .ok_or(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid))?
-    } else {
-        if !matches!(
-            prepared.event.events.as_slice(),
-            [ForgeEvent {
-                payload: ForgeEventPayload::MergeCommittedNative(_),
-                ..
-            }]
-        ) {
-            super::queue::validate_publication_shape(&prepared.event)
-                .map_err(ProjectionFailure::Unavailable)?;
-        }
-        let selected = read_at(store, cx, basis, cancelled)
-            .await
-            .map_err(infrastructure)?;
-        (selected, None)
-    };
+    let (selected, mut actor_teams) =
+        if publication == crate::evidence::RefPolicyPublication::Direct {
+            enforce_direct_selected_at(
+                store,
+                cx,
+                basis,
+                resolved.refs.refs(),
+                &prepared.fold,
+                Some(context.principal_id),
+                authentication,
+                Some(attempt_instant),
+                false,
+                cancelled,
+            )
+            .await?
+            .ok_or(ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid))?
+        } else {
+            if !matches!(
+                prepared.event.events.as_slice(),
+                [ForgeEvent {
+                    payload: ForgeEventPayload::MergeCommittedNative(_),
+                    ..
+                }]
+            ) {
+                super::queue::validate_publication_shape(&prepared.event)
+                    .map_err(ProjectionFailure::Unavailable)?;
+            }
+            let selected = read_at(store, cx, basis, cancelled)
+                .await
+                .map_err(infrastructure)?;
+            (selected, None)
+        };
     if let Some(policy) = selected.protection() {
         let effects = prepared
             .fold
@@ -1790,6 +1791,16 @@ where
         &ForgeEventBatch { events: Vec::new() },
     )
     .await?;
+    let empty_outbox = crate::evidence::OutboxEffectBatch::empty()
+        .map_err(|_| unavailable(RefusalCode::CanonicalFramingInvalid))?;
+    let empty_outbox_root = storage::stage_body(
+        store,
+        cx,
+        prior.repository_id,
+        super::history::OUTBOX_EFFECT_NAMESPACE,
+        &empty_outbox,
+    )
+    .await?;
     let next_epoch = prior
         .policy_epoch
         .next()
@@ -1885,7 +1896,7 @@ where
         policy_epoch: prior.policy_epoch,
         policy_decision_root: configuration_root,
         invariant_evidence_root: empty_event_root,
-        outbox_effect_root: empty_event_root,
+        outbox_effect_root: empty_outbox_root,
         retention_delta_root: empty_event_root,
     });
     let roots = fgit_chronicle::ResultingRoots {

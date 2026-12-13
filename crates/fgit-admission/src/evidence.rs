@@ -193,6 +193,17 @@ pub struct OutboxEffectBatch {
     effect_bytes: Vec<u8>,
 }
 
+impl OutboxEffectBatch {
+    /// The canonical empty outbox partition used by non-outbox transactions.
+    pub(crate) fn empty() -> Result<Self, CodecRefusal> {
+        Ok(Self {
+            effect_bytes: canonical_outbox_effect_bytes(
+                &fgit_reference::effect::NetEffects::default(),
+            )?,
+        })
+    }
+}
+
 /// Retention evidence for the retention partition of the target-disjoint normal form.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RetentionDelta {
