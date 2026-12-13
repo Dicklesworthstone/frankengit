@@ -14,9 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use fgit_authority::{
-    AsyncAuthorityStore, AuthorityLimits, HeadKey, HeadRead, IdempotencyKey, StoreInstanceId,
-};
+use fgit_authority::{AuthorityLimits, HeadKey, HeadRead, IdempotencyKey, StoreInstanceId};
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_codec::{HiddenRefPolicyBody, RepositoryAuthorityHeadBody};
 use fgit_crypto::{GitObjectKind, git_object_id, hmac_sha256, lowercase_hex};
@@ -439,7 +437,7 @@ fn publish_hidden_ref_policy(node_dir: &Path, rules: &[&[u8]]) {
     {
         let cx = FsqliteCx::new();
         cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
-        let store = runtime
+        let mut store = runtime
             .block_on(FsqliteAuthorityStore::open(
                 &cx,
                 node_dir
