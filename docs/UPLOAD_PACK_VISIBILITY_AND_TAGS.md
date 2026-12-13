@@ -60,6 +60,13 @@ The clone ladder enables this for its listeners and keeps the counters in
 `visibility_reads` for each advertisement attempt and clone. An empty list
 means no such event was observed, including when running older binaries.
 
+With the same setting, a successful selection emits
+`upload_visibility_selection` with elapsed microseconds, selected and
+held object counts and expanded bytes. The state distinguishes ordinary
+traversal (`walk`), shallow selection (`shallow`), full tip reuse (`tip`)
+and a proved difference (`change`). The timer ends before body reads by
+the pack writer. No object or client identifiers are logged.
+
 ## Shared immutable upload indexes
 
 Sessions opened from the same service configuration reuse a complete visible
@@ -199,7 +206,7 @@ set `FG_BIN` and `FG_SOURCE` to the executable and its full source revision.
 Run the following from the checkout.
 
 ```sh
-VISIBILITY_PROFILE=checkpoint VISIBILITY_ADVANCE=8 \
+VISIBILITY_REQUIRE_SELECTION=1 VISIBILITY_PROFILE=checkpoint VISIBILITY_ADVANCE=8 \
   scripts/e2e/suites/benchmark/visibility_scaling.sh
 ```
 
@@ -213,6 +220,15 @@ sixteenth commit and after a rewind, while still comparing the advertised
 tip, negotiated wants, fetched objects and names with stock Git. The full
 profile checks immediate replacement on its small history and reuse on
 the larger histories, including the 10,242,500-tree-edge case.
+
+The checkpoint profile also fetches the same tip into two empty clients
+after restart and compares negotiation and pack bytes. For every fetch,
+the driver independently counts missing objects and sums their expanded
+sizes using Git. It checks selection records against those totals and
+the remaining held count. Require selection traces for candidate runs as
+shown above. Older controls can omit the setting and report zero traced
+fetches. Partial traces always fail. The recorded drain duration covers
+the stop request through process exit, including shutdown overhead.
 
 On restart, the node decodes the base, checks current membership and proves
 that all earlier roots remain reachable before applying a delta. It can

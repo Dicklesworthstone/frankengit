@@ -814,7 +814,9 @@ impl VisibleUploadPack {
         load_pattern: &mut partial_clone::PatternLoader<'_>,
         live: &mut impl FnMut() -> bool,
     ) -> Result<(Vec<PackOrderKey>, BTreeSet<GitOid>, usize), NodePackMaterializationRefusal> {
+        let trace_start = trace_visibility().then(Instant::now);
         let shallow = shallow::requested(request);
+        let mut reused = false;
         let (mut ids, held) = if shallow {
             (Vec::new(), BTreeSet::new())
         } else {
@@ -824,7 +826,10 @@ impl VisibleUploadPack {
                 live: RefCell::new(&mut *live),
             };
             match self.select_single_tip(request, limits, &source)? {
-                Some(selection) => selection,
+                Some(selection) => {
+                    reused = true;
+                    selection
+                }
                 None => selected_pack_ids_and_held_with_edge_limit(
                     &source,
                     &self.closure,
@@ -903,6 +908,20 @@ impl VisibleUploadPack {
             && proof.tip == *want
         {
             let _ = self.single_tip.set(proof);
+        }
+        if let Some(start) = trace_start {
+            let state = match (shallow, reused, request.haves.is_empty()) {
+                (true, _, _) => "shallow",
+                (_, false, _) => "walk",
+                (_, true, true) => "tip",
+                (_, true, false) => "change",
+            };
+            eprintln!(
+                "{{\"type\":\"upload_visibility_selection\",\"state\":\"{state}\",\"elapsed_us\":{},\"selected\":{},\"held\":{},\"expanded_bytes\":{expanded_bytes}}}",
+                start.elapsed().as_micros(),
+                keys.len(),
+                held.len()
+            );
         }
         Ok((keys, held, expanded_bytes))
     }

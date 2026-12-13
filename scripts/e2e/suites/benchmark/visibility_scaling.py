@@ -34,6 +34,31 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_selection(entry, label, persist, selected, held, expanded):
+    for key in ("elapsed_us", "selected", "held", "expanded_bytes"):
+        require(type(entry.get(key)) is int and entry[key] >= 0, f"invalid selection {key}")
+    require((entry["selected"], entry["held"], entry["expanded_bytes"]) == (selected, held, expanded),
+            "selection disagrees with Git object inventory")
+    # The first post-restart client must walk a disk seed. A second
+    # independent clone can then use the same proof as a live projection.
+    expected = {
+        "base-fetch": "tip",
+        "fresh-fetch": "walk" if persist else "tip",
+        "repeat-fetch": "tip",
+        "incremental-fetch": "change",
+        "prior-incremental": "change",
+        "rollover-incremental": "change",
+    }
+    require(entry["state"] in ("tip", "change", "walk"), "unexpected selection method")
+    if label in expected:
+        require(entry["state"] == expected[label], f"unexpected selection path at {label}")
+
+
+def verify_selection_coverage(fetches, traced, required):
+    require(fetches > 0 and (traced == fetches or (not required and traced == 0)),
+            "incomplete selection traces")
+
+
 def executable_digest(path):
     # A whole-file allocation for a debug build can set the inherited
     # child RSS high-water mark before the first Git request.
@@ -64,11 +89,16 @@ class Campaign:
             "GIT_EXEC_PATH": str(self.git.parents[1] / "libexec/git-core"),
         }
         require(advance in ("1", "8"), "unsupported advance")
+        strict = os.environ.get("VISIBILITY_REQUIRE_SELECTION", "0")
+        require(strict in ("0", "1"), "expected VISIBILITY_REQUIRE_SELECTION=0 or 1")
         self.info = dict(profile=profile, advance=int(advance), layout=layout, fg_source=revision,
+                         require_selection=strict == "1",
                          fg_sha256=executable_digest(self.fg), git_sha256=executable_digest(self.git))
         self.out = (self.work / "observations.ndjson").open("x", encoding="utf-8")
         self.step = "client"
         self.checkpoint_mismatches = 0
+        self.fetches = 0
+        self.selections = 0
         require(self.run(self.git, "--version") == b"git version 2.54.0\n", "unexpected Git version")
 
     def record(self, event, **fields):
@@ -187,6 +217,7 @@ class Campaign:
     def collect_timings(self, stage):
         # One request at a time and no warmup. Each read consumes the new
         # lines only. Always replay server diagnostics, even for old binaries.
+        selection = None
         for line in self.diagnostics:
             sys.stderr.buffer.write(line)
             if not line.startswith(b'{"type":"upload_visibility_'):
@@ -201,6 +232,12 @@ class Campaign:
             elif entry["type"] == "upload_visibility_write":
                 keys = ("index_us", "encode_us", "encoded_bytes", "file_sync_us", "total_us")
                 states = ("replaced", "stopped", "failed")
+            elif entry["type"] == "upload_visibility_selection":
+                require(selection is None and (stage.endswith("-fetch") or stage.endswith("-incremental")),
+                        "duplicate or misplaced pack selection")
+                selection = entry
+                keys = ("elapsed_us", "selected", "held", "expanded_bytes")
+                states = ("walk", "tip", "change")
             else:
                 continue
             require(entry["state"] in states, "unexpected visibility event")
@@ -213,6 +250,7 @@ class Campaign:
                 require(fields["index_us"] + fields["encode_us"] + fields["file_sync_us"]
                         <= fields["total_us"], "write phases exceed total time")
             self.record(entry["type"], stage=stage, state=entry["state"], **fields)
+        return selection
 
     @contextmanager
     def server_log(self, path):
@@ -247,6 +285,7 @@ class Campaign:
                 self.record("listening", phase=phase, elapsed_ns=time.monotonic_ns()-start)
                 yield "git://" + ready["address"] + "/" + REPO + ".git"
             finally:
+                drain_start = time.monotonic_ns()
                 stop.touch(exist_ok=False)
                 try:
                     output = proc.communicate(timeout=90)[0]
@@ -261,7 +300,8 @@ class Campaign:
                 require(receipt["type"] == "git_daemon_drained", "missing terminal receipt")
                 require(f"accepted={receipt['accepted']}, completed={receipt['completed_transports']}, "
                         f"refused={receipt['refused_transports']}," in summary, "inconsistent drain summary")
-                self.record("drain", phase=phase, accepted=receipt["accepted"],
+                self.record("drain", phase=phase, elapsed_ns=time.monotonic_ns()-drain_start,
+                            accepted=receipt["accepted"],
                             completed=receipt["completed_transports"], refused=receipt["refused_transports"])
                 require(receipt["accepted"] == receipt["completed_transports"] > 0 and
                         receipt["refused_transports"] == 0, "incomplete drain")
@@ -312,7 +352,10 @@ class Campaign:
             if changed != replace:
                 self.checkpoint_mismatches += 1
 
+        selection = None
+
         def measured(label, repo, *args, trace=None):
+            nonlocal selection
             self.step = label
             before = projection(storage)
             start = time.monotonic_ns()
@@ -320,7 +363,7 @@ class Campaign:
                 result = self.client(repo, *args, trace=trace)
             finally:
                 elapsed = time.monotonic_ns() - start
-                self.collect_timings(label)
+                selection = self.collect_timings(label)
             after = projection(storage)
             self.record("request", stage=label, elapsed_ns=elapsed,
                         projection_bytes=after.get("bytes", 0), file_replaced=after != before,
@@ -370,10 +413,14 @@ class Campaign:
                 stream.seek(0)
                 pack_digest = hashlib.file_digest(stream, "sha256").hexdigest()
             excluded = ["^" + held] if held is not None else []
-            needed = len(self.client(source, "rev-list", "--objects", expected, *excluded).splitlines())
+            missing = self.client(source, "rev-list", "--objects", "--no-object-names", expected, *excluded)
+            needed = len(missing.splitlines())
+            sizes = self.client(source, "cat-file", "--batch-check=%(objectsize)", data=missing).splitlines()
+            require(len(sizes) == needed and all(size.isdigit() for size in sizes), "bad Git object sizes")
+            expanded = sum(map(int, sizes))
             require(sent >= needed, "fewer pack entries than missing objects")
             order = digest(b"\n".join(negotiation))
-            self.record("wire", stage=label, pack_bytes=pack.stat().st_size, sent=sent,
+            self.record("wire", stage=label, pack_bytes=pack.stat().st_size, sent=sent, expanded_bytes=expanded,
                         pack_sha256=pack_digest, needed=needed, redundant=sent-needed, negotiation_sha256=order,
                         negotiation_packets=len(negotiation), held_tip=held, requested_tip=expected)
             require(sent == needed, "redundant pack entries for this exact history")
@@ -382,6 +429,10 @@ class Campaign:
                     "negotiation, pack count or pack bytes changed across controls")
             inventory = self.inventory(client, REF)
             require(inventory == self.inventory(source, expected), "object/name inventory mismatch")
+            self.fetches += 1
+            if selection is not None:
+                verify_selection(selection, label, persist, needed, inventory[1]-needed, expanded)
+                self.selections += 1
             # Do not accept an identical reachable set with extra unreachable objects.
             count = len(self.client(client, "cat-file", "--batch-all-objects",
                                     "--batch-check=%(objectname)").splitlines())
@@ -430,6 +481,10 @@ class Campaign:
                 require(fetch("merged-fetch", target, client, tip) == tip_wire,
                         "dropping a merged branch changed negotiation or pack bytes")
             if checkpoint:
+                second = folder / "second"
+                self.init(second, fmt)
+                require(fetch("repeat-fetch", target, second, tip) == tip_wire,
+                        "repeated fresh fetch changed negotiation or pack bytes")
                 # 256 trees of width 257 and 511 commit edges give 66,303
                 # edges. Each new tree + commit adds 259. Fifteen commits
                 # fit the 4,143 edge allowance, sixteen exceed it by one.
@@ -496,6 +551,11 @@ class Campaign:
             self.step = "checkpoint"
             self.record("checkpoint-summary", mismatches=self.checkpoint_mismatches)
             require(self.checkpoint_mismatches == 0, "checkpoint replacement policy differs")
+            self.step = "selection"
+            self.record("selection-summary", fetches=self.fetches, traced=self.selections)
+            # Older control binaries have no selection diagnostics. Never
+            # mistake intermittent or missing evidence for a traced run.
+            verify_selection_coverage(self.fetches, self.selections, self.info["require_selection"])
         except Exception as error:
             self.record("failed", stage=self.step, cause=type(error).__name__)
             raise
