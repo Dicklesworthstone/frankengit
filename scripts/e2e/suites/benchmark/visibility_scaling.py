@@ -331,7 +331,10 @@ class Campaign:
             if persist:
                 require(projection(storage).get("bytes", 0) > 0, "projection absent")
 
-        def fetch(label, target, client, expected):
+        def fetch(label, target, client, expected, *, held=None):
+            if held is not None:
+                require(self.client(client, "rev-parse", REF).strip().decode() == held,
+                        "client did not retain the expected previous tip")
             pack = folder / (label + ".pack")
             packets = folder / (label + ".packets")
             trace = {"GIT_TRACE_PACKET": str(packets), "GIT_TRACE_PACKFILE": str(pack)}
@@ -348,20 +351,24 @@ class Campaign:
                 packets.read_bytes())
             wants = [row.split()[2] for row in negotiation if row.startswith(b"> want ")]
             require(wants == [expected.encode()], "missing or unexpected fetch wants")
+            haves = [row.split()[2] for row in negotiation if row.startswith(b"> have ")]
+            if held is not None:
+                require(held.encode() in haves, "previous client tip missing from negotiation")
+            else:
+                require(not haves, "fresh client advertised unexpected history")
             with pack.open("rb") as stream:
                 header = stream.read(12)
                 require(len(header) == 12 and header[:4] == b"PACK", "missing raw pack")
                 sent = int.from_bytes(header[8:], "big")
                 stream.seek(0)
                 pack_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            have = label == "incremental-fetch"
-            excluded = ["^" + base] if have else []
+            excluded = ["^" + held] if held is not None else []
             needed = len(self.client(source, "rev-list", "--objects", expected, *excluded).splitlines())
             require(sent >= needed, "fewer pack entries than missing objects")
             order = digest(b"\n".join(negotiation))
             self.record("wire", stage=label, pack_bytes=pack.stat().st_size, sent=sent,
                         pack_sha256=pack_digest, needed=needed, redundant=sent-needed, negotiation_sha256=order,
-                        negotiation_packets=len(negotiation))
+                        negotiation_packets=len(negotiation), held_tip=held, requested_tip=expected)
             require(sent == needed, "redundant pack entries for this exact history")
             wire = (order, sent, pack_digest)
             require(controls.setdefault(label, wire) == wire,
@@ -383,7 +390,7 @@ class Campaign:
             base_wire = fetch("base-fetch", target, mirror, base)
             measured("push", source, "push", "--quiet", target, f"{tip}:{REF}")
             refs("after-push", target, tip)
-            fetch("incremental-fetch", target, mirror, tip)
+            fetch("incremental-fetch", target, mirror, tip, held=base)
             # For the fixed corpus the two larger full rungs and the
             # checkpoint rung qualify for either advance. Small histories
             # still replace immediately. Check both sides on disk.
@@ -431,6 +438,11 @@ class Campaign:
                     client = folder / stage
                     self.init(client, fmt)
                     fetch(stage + "-fetch", target, client, expected)
+                    # Continue the original client's negotiation across the
+                    # restart and both sides of the checkpoint boundary.
+                    # A rewind has no missing objects for this client.
+                    if stage != "rewind":
+                        fetch(stage + "-incremental", target, mirror, expected, held=tip)
                     expect_file(stage, previous, replace)
                     tip, previous = expected, projection(storage)
         if self.info["profile"] in MERGED_PROFILES:

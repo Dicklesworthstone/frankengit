@@ -164,8 +164,11 @@ VISIBILITY_PROFILE=checkpoint VISIBILITY_ADVANCE=8 \
 
 This profile compares both Git hash formats with persistence on, off and
 on again. Its 66,303-edge history admits another 4,143 edges. The sixteenth
-commit brings the cumulative change to 4,144 edges. The check requires
-replacement there and after a rewind, while still comparing the advertised
+commit brings the cumulative change to 4,144 edges. On both sides of that
+boundary the original client must advertise its previous tip and receive
+exactly the objects missing from that tip. A separate fresh client fetches
+the complete history. The check requires checkpoint replacement at the
+sixteenth commit and after a rewind, while still comparing the advertised
 tip, negotiated wants, fetched objects and names with stock Git. The full
 profile checks immediate replacement on its small history and reuse on
 the larger histories, including the 10,242,500-tree-edge case.

@@ -3,6 +3,7 @@
 # Full uses >10M tree edges. Smoke is a harness and correctness check only.
 # VISIBILITY_PROFILE=checkpoint tests both sides of bounded checkpoint reuse
 # across restart, cumulative advances and a rewind on generated repositories.
+# Compare fresh and populated clients before and at checkpoint rollover.
 # merged and merged-top delete a still-reachable branch before a real rewind.
 # second-parent repeats the deletion on the side of a two-parent merge.
 set -euo pipefail
