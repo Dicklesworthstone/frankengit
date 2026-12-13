@@ -3416,12 +3416,12 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
             .root_layout
             .commits_authority_object_closure_merkle()
         {
-            let mut united = prepared.selected_closure.objects().clone();
-            united.extend(closure.objects.iter().copied());
-            fgit_admission::object_closure_root(
-                prepared.root_layout,
-                &PermittedObjectClosure::new(united),
-            )
+            let inherited = Arc::clone(&prepared.selected_closure);
+            drop(guard);
+            Ok(fgit_crypto::object_union_merkle_root(
+                inherited.objects(),
+                &closure.objects,
+            ))
         } else {
             Ok(closure.object_closure_root)
         }

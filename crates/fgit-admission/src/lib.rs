@@ -39,7 +39,7 @@ use fgit_codec::{
     CanonicalBody, CodecRefusal, CryptoBodyIdentity, Decoder, Encoder, RefusalRecordBody,
     RepositoryAuthorityHeadBody, RepositoryCommitRecord, body_id, encode_body,
 };
-use fgit_crypto::{IdentityDomain, ref_state_merkle_root};
+use fgit_crypto::IdentityDomain;
 use fgit_git_object::{
     AcceptanceProfile, ObjectError, ObjectType, ParseLimits, TagTargetType, parse_annotated_tag,
 };
@@ -2095,9 +2095,7 @@ pub fn canonical_ref_state_root(state: &CanonicalRefState) -> Result<Digest, Ref
 /// decoded HEAD target is NOT authenticated. V2 commits to an explicit HEAD
 /// leaf (including its absence) followed by the sorted direct refs. Historical
 /// roots retain their original meaning; live node materialization refuses V1.
-/// `CanonicalRefState` holds refs in a
-/// `BTreeMap`, so the duplicate-name refusal of the Merkle constructor is an
-/// internal-invariant breach rather than a client-selectable outcome.
+/// The canonical map already enforces uniqueness and raw name ordering.
 pub fn ref_state_root(
     layout: RootLayoutVersion,
     state: &CanonicalRefState,
@@ -2106,22 +2104,12 @@ pub fn ref_state_root(
         RootLayoutVersion::LegacyWholeBody => canonical_ref_state_root(state),
         RootLayoutVersion::RefStateMerkleV1
         | RootLayoutVersion::RefStateAndObjectClosureMerkleV1 => {
-            let entries = state
-                .refs()
-                .iter()
-                .map(|(name, oid)| (name.clone(), *oid))
-                .collect::<Vec<_>>();
-            ref_state_merkle_root(&entries).map_err(|_| RefusalCode::InternalInvariantBreach)
+            Ok(fgit_crypto::ref_map_merkle_root(state.refs()))
         }
         RootLayoutVersion::RefStateMerkleV2
         | RootLayoutVersion::RefStateAndObjectClosureMerkleV2
         | RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2 => {
-            let entries = state
-                .refs()
-                .iter()
-                .map(|(name, oid)| (name.clone(), *oid))
-                .collect::<Vec<_>>();
-            fgit_crypto::ref_state_merkle_root_v2(&entries, state.head_target())
+            fgit_crypto::ref_map_merkle_root_v2(state.refs(), state.head_target())
                 .map_err(|_| RefusalCode::InternalInvariantBreach)
         }
     }
@@ -2138,9 +2126,7 @@ pub fn object_closure_root(
     closure: &PermittedObjectClosure,
 ) -> Result<Digest, RefusalCode> {
     if layout.commits_authority_object_closure_merkle() {
-        let ordered = closure.objects().iter().copied().collect::<Vec<_>>();
-        fgit_crypto::object_closure_merkle_root(&ordered)
-            .map_err(|_| RefusalCode::InternalInvariantBreach)
+        Ok(fgit_crypto::object_set_merkle_root(closure.objects()))
     } else {
         permitted_object_closure_root(closure)
     }

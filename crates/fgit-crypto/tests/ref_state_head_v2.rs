@@ -693,3 +693,76 @@ fn map_order_is_canonical_and_duplicates_and_nonbranch_head_are_refused() {
         );
     }
 }
+
+#[test]
+fn ordered_map_and_set_roots_match_slice_roots_at_promotion_boundaries() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let main = name("refs/heads/main");
+    let mut refs = BTreeMap::new();
+    let mut objects = BTreeSet::new();
+    for count in 0_u32..=4097 {
+        if count < 36
+            || count.is_power_of_two()
+            || (count + 1).is_power_of_two()
+            || count.saturating_sub(1).is_power_of_two()
+        {
+            let reversed: Vec<_> = refs
+                .iter()
+                .rev()
+                .map(|(key, value): (&RefName, &GitOid)| (key.clone(), *value))
+                .collect();
+            let ids: Vec<_> = objects.iter().rev().copied().collect();
+            assert_eq!(
+                fgit_crypto::object_set_merkle_root(&objects),
+                fgit_crypto::object_closure_merkle_root(&ids).unwrap(),
+                "objects={count}"
+            );
+            // Overlap every sixth key. Neither input alone covers both
+            // algorithms in general, and their union retains every key.
+            let left: BTreeSet<_> = ids.iter().copied().step_by(2).collect();
+            let right: BTreeSet<_> = ids
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, id)| (!i.is_multiple_of(2) || i.is_multiple_of(3)).then_some(id))
+                .collect();
+            assert_eq!(
+                fgit_crypto::object_union_merkle_root(&left, &right),
+                fgit_crypto::object_set_merkle_root(&objects)
+            );
+            assert_eq!(
+                fgit_crypto::ref_map_merkle_root(&refs),
+                ref_state_merkle_root(&reversed).unwrap(),
+                "v1 refs={count}"
+            );
+            for target in [None, Some(&main)] {
+                assert_eq!(
+                    fgit_crypto::ref_map_merkle_root_v2(&refs, target),
+                    ref_state_merkle_root_v2(&reversed, target),
+                    "v2 refs={count}, HEAD={target:?}"
+                );
+            }
+        }
+        let mut bytes = [0x42; 32];
+        bytes[..4].copy_from_slice(&count.to_le_bytes());
+        let object = if count.is_multiple_of(2) {
+            GitOid::Sha1(GitOidSha1::from_bytes(bytes[..20].try_into().unwrap()))
+        } else {
+            GitOid::Sha256(GitOidSha256::from_bytes(bytes))
+        };
+        let key = if count == 0 {
+            RefName::try_new(b"refs/tags/\xff").unwrap()
+        } else if count == 1 {
+            main.clone()
+        } else {
+            name(&format!("refs/heads/branch-{count}"))
+        };
+        refs.insert(key, object);
+        objects.insert(object);
+    }
+    assert_eq!(
+        fgit_crypto::ref_map_merkle_root_v2(&refs, Some(&name("refs/tags/main"))),
+        Err(MerkleRefusal::InvalidHeadTarget)
+    );
+}
