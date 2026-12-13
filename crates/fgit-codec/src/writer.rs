@@ -10,7 +10,7 @@ use fgit_types::hash::{Digest, DigestBytes};
 use fgit_types::identity::InternalObjectId;
 use fgit_types::numeric::{CanonicalScalar, CodecVersion};
 use fgit_types::{DomainTag, GitHashAlgorithm, GitOid, OPAQUE_ID_LEN, RefName, SchemaId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CodecRefusal;
 
@@ -305,6 +305,34 @@ impl Encoder {
             self.write_git_oid(oid);
         }
         Ok(())
+    }
+
+    /// Writes a ref-keyed map without cloning names or encoding each key and
+    /// value into temporary buffers. The map gives us unique names in raw byte
+    /// order. A canonical key starts with a big-endian u32 length, so a stable
+    /// sort by length retains precisely the required order within each length.
+    pub fn write_ref_map<V, F>(
+        &mut self,
+        field: &'static str,
+        refs: &BTreeMap<RefName, V>,
+        mut write_value: F,
+    ) -> Result<(), CodecRefusal>
+    where
+        F: FnMut(&mut Self, &V) -> Result<(), CodecRefusal>,
+    {
+        self.write_count(field, refs.len())?;
+        let write_entry = |(name, value): (&RefName, &V)| {
+            self.write_ref_name(name)?;
+            write_value(self, value)
+        };
+        // Uniform-length namespaces (and single-command deltas) need no
+        // permutation or scratch allocation at all.
+        if refs.keys().is_sorted_by_key(|name| name.as_bytes().len()) {
+            return refs.iter().try_for_each(write_entry);
+        }
+        let mut entries: Vec<_> = refs.iter().collect();
+        entries.sort_by_key(|(name, _)| name.as_bytes().len());
+        entries.into_iter().try_for_each(write_entry)
     }
 
     /// Writes a validated reference name as a length-prefixed byte string.

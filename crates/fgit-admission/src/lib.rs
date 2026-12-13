@@ -1955,20 +1955,10 @@ impl CanonicalBody for CanonicalRefState {
     const SCHEMA_MINOR: u16 = 1;
 
     fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
-        let entries = self
-            .refs
-            .iter()
-            .map(|(name, oid)| (name.clone(), *oid))
-            .collect::<Vec<_>>();
-        out.write_canonical_map(
-            "ref-state.refs",
-            &entries,
-            |encoder, name| encoder.write_ref_name(name),
-            |encoder, oid| {
-                encoder.write_git_oid(oid);
-                Ok(())
-            },
-        )?;
+        out.write_ref_map("ref-state.refs", &self.refs, |encoder, oid| {
+            encoder.write_git_oid(oid);
+            Ok(())
+        })?;
         out.write_option(self.head_target.as_ref(), |encoder, target| {
             encoder.write_ref_name(target)
         })
@@ -2072,22 +2062,12 @@ impl CanonicalBody for CanonicalRefDelta {
     const SCHEMA_MINOR: u16 = 0;
 
     fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
-        let entries = self
-            .changes
-            .iter()
-            .map(|(name, oid)| (name.clone(), *oid))
-            .collect::<Vec<_>>();
-        out.write_canonical_map(
-            "ref-delta.changes",
-            &entries,
-            |encoder, name| encoder.write_ref_name(name),
-            |encoder, oid| {
-                encoder.write_option(oid.as_ref(), |encoder, oid| {
-                    encoder.write_git_oid(oid);
-                    Ok(())
-                })
-            },
-        )
+        out.write_ref_map("ref-delta.changes", &self.changes, |encoder, oid| {
+            encoder.write_option(oid.as_ref(), |encoder, oid| {
+                encoder.write_git_oid(oid);
+                Ok(())
+            })
+        })
     }
 
     fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
