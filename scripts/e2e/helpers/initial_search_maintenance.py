@@ -20,15 +20,19 @@ UNICODE = "unicode-word-postings-v1"
 
 
 @contextlib.contextmanager
-def listening(binary, scope, work, fmt, mode, credentials, *, receive=False, token_profile=None):
+def listening(binary, scope, work, fmt, mode, credentials, *, receive=False, token_profile=None,
+              maintain=True):
     stop = work / (mode + ".stop")
     out = work / (mode + ".out")
     err = work / (mode + ".err")
     args = [binary, "serve-http", *scope, "127.0.0.1:0", "--trusted-local", "--credentials-file", credentials,
-            "--allow-source", "--continuous", "--stop-file", stop, "--index-profile", "both",
-            "--index-format", fmt, "--index-state", mode, "--index-state-dir", work / "lexical",
-            "--index-symbol-state-dir", work / "symbols", "--index-ref", "refs/heads/main",
-            "--index-interval-secs", "1"]
+            "--allow-source", "--continuous", "--stop-file", stop]
+    # Generation tests open a read-only listener so the background worker
+    # cannot repair a deliberately stale index before the query arrives.
+    if maintain:
+        args.extend(["--index-profile", "both", "--index-format", fmt, "--index-state", mode,
+                     "--index-state-dir", work / "lexical", "--index-symbol-state-dir", work / "symbols",
+                     "--index-ref", "refs/heads/main", "--index-interval-secs", "1"])
     if token_profile is not None:
         args.extend(["--index-token-profile", token_profile])
     if receive:
@@ -61,16 +65,18 @@ def listening(binary, scope, work, fmt, mode, credentials, *, receive=False, tok
                 raise
             if code and sys.exc_info()[0] is None:
                 raise RuntimeError(f"HTTP exit {code}: {err.read_text(errors='replace')}")
-    for name in ("lexical", "symbols"):
-        assert (work / name / "checkpoint").is_file()
-        assert not (work / name / "run.lock").exists()
+    if maintain:
+        for name in ("lexical", "symbols"):
+            assert (work / name / "checkpoint").is_file()
+            assert not (work / name / "run.lock").exists()
     events = (json.loads(line) for line in out.read_bytes().splitlines() if line.strip())
     assert sum(event.get("type") == "smart_http_drained" for event in events) == 1
 
 
-def query(endpoint, token, fmt, word, *, route="search-initial", **limits):
+def query(endpoint, token, fmt, word, *, route="search-initial", symbols=True, **limits):
+    selection = {"symbol_name_hex": word.hex(), "symbol_policy": "required"} if symbols else {}
     body = urlencode({"ref": "refs/heads/main", "object_format": fmt, "term_hex": word.hex(),
-                      "symbol_name_hex": word.hex(), "symbol_policy": "required", **limits})
+                      **selection, **limits})
     connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=10)
     try:
         connection.request("POST", endpoint.path + "/api/v1/source/" + route, body,
@@ -155,6 +161,20 @@ def check_maintenance(work, mode, result, *, token_profile=None):
         time.sleep(0.05)
 
 
+@contextlib.contextmanager
+def scoped_readers(work, incarnation):
+    reader, restricted = secrets.token_hex(32), secrets.token_hex(32)
+    with tempfile.TemporaryDirectory(dir=work) as private:
+        credentials = Path(private) / "credentials"
+        grants = [(hashlib.sha256(value.encode()).hexdigest(), actor, grant) for value, actor, grant in
+                  [(reader, PRINCIPAL, "read"), (restricted, "c4" * 16, "pulls-read")]]
+        with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            stream.write(f"frankengit-http-credentials-v1 {TENANT} {REPOSITORY} {incarnation}\n")
+            for digest, actor, grant in sorted(grants):
+                stream.write(f"{digest} {actor} {grant}\n")
+        yield credentials, reader, restricted
+
+
 def main():
     binary, output, fmt, bare, original, updated = sys.argv[1:]
     work = Path(output)
@@ -170,15 +190,7 @@ def main():
     imported = subprocess.run([binary, "import", *scope, PRINCIPAL, "initial-serving", bare, "--json"],
                               check=True, stdout=subprocess.PIPE, timeout=60)
     incarnation = json.loads(imported.stdout)["repository_incarnation_id"]
-    reader, restricted = secrets.token_hex(32), secrets.token_hex(32)
-    with tempfile.TemporaryDirectory(dir=work) as private:
-        credentials = Path(private) / "credentials"
-        grants = [(hashlib.sha256(value.encode()).hexdigest(), actor, grant) for value, actor, grant in
-                  [(reader, PRINCIPAL, "read"), (restricted, "c4" * 16, "pulls-read")]]
-        with os.fdopen(os.open(credentials, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
-            stream.write(f"frankengit-http-credentials-v1 {TENANT} {REPOSITORY} {incarnation}\n")
-            for digest, actor, grant in sorted(grants):
-                stream.write(f"{digest} {actor} {grant}\n")
+    with scoped_readers(work, incarnation) as (credentials, reader, restricted):
         with listening(binary, scope, work, fmt, "init", credentials) as endpoint:
             first = current(endpoint, reader, fmt, b"Thing", original)
             check_maintenance(work, "init", first)
