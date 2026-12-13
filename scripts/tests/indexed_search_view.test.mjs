@@ -226,17 +226,46 @@ test('changing query invalidates the old continuation and stale result buttons',
   f.get('query').value = 'changed'; f.get('query').emit('input'); oldButton.click(); await f.app.nextIndexed();
   assert.equal(f.results(), ''); assert.equal(f.calls.length, 1); assert.equal(f.next(), undefined);
 });
-test('cancelling a late indexed page never repopulates data or changes pins', async () => {
-  let resolve; const first = indexedDocument();
-  const f = fixture({ limit: '1', respond: (call, n, q) => n === 1
-    ? response(page(q, [first], { complete: false, next_after: 1, indexed_documents: 2 }))
-    : new Promise(done => { resolve = () => done(response(page(q, [], { after: 1 }))); }) });
-  await f.app.connect(); await f.app.search(); const pin = f.get('snapshot').textContent;
-  const work = f.app.nextIndexed(); assert.equal(f.next(), undefined);
-  f.app.cancel(); resolve(); await work;
-  assert.equal(f.results(), ''); assert.equal(f.get('snapshot').textContent, pin); assert.match(f.status(), /canceled/);
-  assert.equal(f.calls.length, 2);
-});
+for (const late of ['valid', 'empty', 'query changed']) {
+  test(`cancelled indexed continuation cannot repopulate data or change pins (${late})`, async () => {
+    let resolve;
+    const first = indexedDocument(), second = indexedDocument({ id: 2, path: 'src/z.rs' });
+    const counts = { indexed_documents: 2, indexed_source_bytes: first.bytes.length + second.bytes.length };
+    const f = fixture({ limit: '1', respond: (call, n, q) => {
+      if (n === 1) return response(page(q, [first], { ...counts, complete: false, next_after: 1 }));
+      const next = () => response(page(q, [second], { ...counts, after: 1 }));
+      if (n === 2) return new Promise(done => {
+        resolve = () => done(late === 'empty' ? response(page(q, [], { after: 1 })) : next());
+      });
+      return next();
+    } });
+    await f.app.connect(); await f.app.search();
+    const pin = f.get('snapshot').textContent, accepted = f.results(), button = f.next();
+    assert.match(accepted, /src\/a.rs/);
+    const work = f.app.nextIndexed();
+    assert.equal(button.disabled, true);
+    assert.ok(f.get('results').all('button').every(b => b.disabled));
+    button.click(); assert.equal(f.calls.length, 2);
+    f.app.cancel(); assert.match(f.status(), /canceled/);
+    if (late === 'query changed') {
+      f.get('query').value = 'changed'; f.get('query').emit('input');
+    }
+    const status = f.status();
+    resolve(); await work;
+    assert.equal(f.get('snapshot').textContent, pin); assert.equal(f.status(), status);
+    assert.equal(f.calls.length, 2); assert.equal(f.file(), '');
+    if (late === 'query changed') {
+      assert.equal(f.results(), ''); assert.equal(f.next(), undefined);
+      button.click(); await f.app.nextIndexed(); assert.equal(f.calls.length, 2);
+      return;
+    }
+    assert.equal(f.results(), accepted); assert.equal(f.next().disabled, false);
+    await f.app.nextIndexed();
+    assert.equal(f.calls.length, 3); assert.equal(f.calls[2].init.body, f.calls[1].init.body);
+    assert.match(f.results(), /src\/z.rs/); assert.doesNotMatch(f.results(), /src\/a.rs/);
+    assert.equal(f.next(), undefined); assertReadCalls(f.calls);
+  });
+}
 test('page exit wipes token, query, source data, download URL and all selection pins', async () => {
   const f = fixture(); await f.app.connect(); await f.app.search(); await f.app.openIndexed(0);
   f.get('file').all('button')[0].click(); f.events.emit('pagehide');
