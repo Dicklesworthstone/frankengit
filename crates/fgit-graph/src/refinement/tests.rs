@@ -2328,3 +2328,170 @@ fn memory_budget_accounts_for_authorized_graph_and_semantic_working_sets() {
         ok_frame.receipt.memory_bytes_used
     );
 }
+
+#[test]
+fn tenant_scoped_cache_enforces_global_partition_and_byte_caps_with_lru_whole_partition_eviction() {
+    let rcr = test_rcr(108);
+    let forge = test_digest(b"forge-108");
+    let nodes = vec![GraphNodeId::new(1), GraphNodeId::new(2)];
+    let edges = vec![GraphEdge::new(GraphNodeId::new(1), GraphNodeId::new(2), 1)];
+    let gbody = graph_body(rcr, forge, "code-deps", true, &nodes, &edges);
+    let graph_gen = gbody.generation_id().expect("graph gen");
+    let cands = fixture_candidates(GitHashAlgorithm::Sha256);
+    let graph = GraphRefinementInput {
+        generation: gbody,
+        directed: true,
+        nodes,
+        edges,
+        pagerank: PageRankConfig::new(8, 850_000),
+        resource_receipt_root: test_digest(b"rr-108"),
+        weight: GraphRefinementWeight::default(),
+    };
+
+    let run_for = |cache: &mut TenantScopedRefinementCache, tenant_byte: u8, query_tag: &[u8]| {
+        let mut id = fixture_identity(rcr, forge, Some(graph_gen), None);
+        id.capability_scope = scope(tenant_byte, 2, 3, &[tenant_byte]);
+        id.query_digest = test_digest(query_tag);
+        let exec = RefinementPipeline::execute(
+            RefinementRequest {
+                identity: id,
+                initial_candidates: &cands,
+                graph_input: Some(&graph),
+                semantic_policy: SemanticModelPolicy::LexicalFirstNoModel,
+                authorizer: &AllowAllAuthorizer,
+                options: RefinementOptions::default(),
+            },
+            Some(cache),
+            &mut |_| false,
+        )
+        .expect("refinement execute");
+        let Some(RefinementTerminal::Refined(frame)) = exec.stream.terminal() else {
+            panic!("expected Refined terminal");
+        };
+        frame.receipt.served_from_cache
+    };
+
+    // 1. Global max_partitions=2 with deterministic whole-partition LRU eviction:
+    //    insert across 4 partitions (exceeding cap) and verify LRU order + zero empty partitions.
+    let mut cap_parts =
+        TenantScopedRefinementCache::with_global_limits(4, 64 * 1024, 2, 256 * 1024);
+    assert!(!run_for(&mut cap_parts, 1, b"q1")); // partition 1 inserted (LRU=[1])
+    assert!(!run_for(&mut cap_parts, 1, b"q2")); // partition 1 has 2 entries
+    assert!(!run_for(&mut cap_parts, 2, b"q1")); // partition 2 inserted (LRU=[1, 2])
+    assert_eq!(cap_parts.partition_count(), 2);
+    assert_eq!(cap_parts.evicted_partitions(), 0);
+
+    // Insert into partition 3 -> partition 1 (LRU) evicted whole with BOTH its entries!
+    assert!(!run_for(&mut cap_parts, 3, b"q1")); // LRU=[2, 3]
+    assert_eq!(cap_parts.partition_count(), 2);
+    assert_eq!(cap_parts.evicted_partitions(), 1);
+    assert_eq!(
+        cap_parts
+            .partition_stats(
+                TenantId::from_bytes([1; 16]),
+                RepositoryId::from_bytes([2; 16])
+            )
+            .entries,
+        0
+    );
+    assert_eq!(
+        cap_parts
+            .partition_stats(
+                TenantId::from_bytes([2; 16]),
+                RepositoryId::from_bytes([2; 16])
+            )
+            .entries,
+        1
+    );
+    assert_eq!(
+        cap_parts
+            .partition_stats(
+                TenantId::from_bytes([3; 16]),
+                RepositoryId::from_bytes([2; 16])
+            )
+            .entries,
+        1
+    );
+
+    // Cache hit on partition 2 refreshes its recency (LRU becomes [3, 2]).
+    assert!(run_for(&mut cap_parts, 2, b"q1"));
+
+    // Insert into partition 4 -> partition 3 (now LRU) evicted whole; hot partition 2 survives!
+    assert!(!run_for(&mut cap_parts, 4, b"q1"));
+    assert_eq!(cap_parts.partition_count(), 2);
+    assert_eq!(cap_parts.evicted_partitions(), 2);
+    assert!(
+        run_for(&mut cap_parts, 2, b"q1"),
+        "hot partition 2 must survive"
+    );
+    assert!(
+        !run_for(&mut cap_parts, 3, b"q1"),
+        "evicted partition 3 must miss"
+    );
+    assert_eq!(cap_parts.partition_count(), 2);
+    assert!(cap_parts.stats().bytes <= cap_parts.max_total_bytes());
+
+    // Dropping a live partition explicitly leaves zero empty partitions and releases bytes.
+    assert!(cap_parts.clear_partition(
+        TenantId::from_bytes([2; 16]),
+        RepositoryId::from_bytes([2; 16])
+    ));
+    assert_eq!(cap_parts.partition_count(), 1);
+    assert!(
+        !cap_parts.clear_partition(
+            TenantId::from_bytes([2; 16]),
+            RepositoryId::from_bytes([2; 16])
+        ),
+        "second clear on already-dropped partition returns false"
+    );
+
+    // 2. Global max_total_bytes bound across partitions (max_partitions=8 allows many,
+    //    but max_total_bytes fits only 2 entries total -> evicts whole LRU partition).
+    let single_entry_bytes = cap_parts.stats().bytes;
+    assert!(single_entry_bytes > 0);
+    let max_total = single_entry_bytes * 2;
+    let mut cap_bytes =
+        TenantScopedRefinementCache::with_global_limits(4, single_entry_bytes * 4, 8, max_total);
+    assert!(!run_for(&mut cap_bytes, 10, b"b1"));
+    assert!(!run_for(&mut cap_bytes, 11, b"b1"));
+    assert_eq!(cap_bytes.partition_count(), 2);
+    assert_eq!(cap_bytes.stats().bytes, max_total);
+
+    // Inserting tenant 12 would exceed max_total -> evicts LRU tenant 10 whole!
+    assert!(!run_for(&mut cap_bytes, 12, b"b1"));
+    assert!(cap_bytes.stats().bytes <= max_total);
+    assert_eq!(cap_bytes.partition_count(), 2);
+    assert_eq!(cap_bytes.evicted_partitions(), 1);
+    assert!(
+        run_for(&mut cap_bytes, 11, b"b1"),
+        "surviving partition 11 keeps entry intact"
+    );
+    assert!(run_for(&mut cap_bytes, 12, b"b1"));
+
+    // 3. Oversized entry (smaller max_total_bytes than entry) never creates an empty partition
+    //    and never evicts existing partitions.
+    let mut tiny =
+        TenantScopedRefinementCache::with_global_limits(4, 64 * 1024, 4, single_entry_bytes - 1);
+    assert!(!run_for(&mut tiny, 20, b"too-big"));
+    assert_eq!(tiny.partition_count(), 0);
+    assert_eq!(tiny.stats().entries, 0);
+    assert_eq!(tiny.evicted_partitions(), 0);
+
+    // 4. Zero max_partitions is a strict no-op with zero partitions retained.
+    let mut zero_parts =
+        TenantScopedRefinementCache::with_global_limits(4, 64 * 1024, 0, 64 * 1024);
+    assert!(!run_for(&mut zero_parts, 21, b"noop"));
+    assert_eq!(zero_parts.partition_count(), 0);
+    assert_eq!(zero_parts.stats().entries, 0);
+
+    // 5. Default constructor enforces DEFAULT_MAX_PARTITIONS and finite global byte bound.
+    let default_cache = TenantScopedRefinementCache::new(4, 32 * 1024);
+    assert_eq!(
+        default_cache.max_partitions(),
+        TenantScopedRefinementCache::DEFAULT_MAX_PARTITIONS
+    );
+    assert_eq!(
+        default_cache.max_total_bytes(),
+        32 * 1024 * TenantScopedRefinementCache::DEFAULT_MAX_PARTITIONS
+    );
+}
