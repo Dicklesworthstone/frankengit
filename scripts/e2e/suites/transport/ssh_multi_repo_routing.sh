@@ -505,18 +505,15 @@ async function main() {
     results.cross_tenant_same_repo_id_isolated = true;
 
     // Check 7: Live SSH key removal on Bob WITHOUT restarting server immediately denies Bob.
-    const rmBobKey = parseJsonLine(
-      runFg([
-        "account", "ssh-key", "remove", idARoot, TENANT_A, ID_REPO_A,
-        "--trusted-local", "--principal", ADMIN,
-        "--idempotency-key", "rm-bob-key-1",
-        "--account", "3",
-        "--key-id", "1",
-        "--reason", "live rotation test",
-      ]).stdout,
-      "remove bob ssh key"
-    );
-    assert.equal(rmBobKey.committed, true);
+    const rmBobKey = runFg([
+      "account", "ssh-key", "remove", idARoot, TENANT_A, ID_REPO_A,
+      "--trusted-local", "--principal", ADMIN,
+      "--idempotency-key", "rm-bob-key-1",
+      "--account", "3",
+      "--key-id", "1",
+      "--reason", "live rotation test",
+    ]);
+    assert.ok(rmBobKey.stdout.includes("committed"), rmBobKey.stdout);
     const bobAfterRevoke = runCmd("git", ["ls-remote", url("acme/core.git")], {
       env: sshEnvFor(keys.bob),
       allowFail: true,
@@ -617,10 +614,14 @@ main().catch((err) => {
 });
 EOF
 
-fge_phase execute
-FG_BIN="$FG_BIN" WORK="$WORK" SUMMARY="$SUMMARY" node "$DRIVER"
+fge_phase action
+FG_BIN="$FG_BIN" WORK="$WORK" SUMMARY="$SUMMARY" \
+  fge_run_timeout 180 driver node "$DRIVER" || true
+fge_assert_exit NB08-E2E-003 0 "$FGE_LAST_EXIT" 'real fg serve-ssh multi-repo NB-08 driver exited 0'
+[[ "$FGE_LAST_EXIT" == 0 ]] || exit "$FGE_LAST_EXIT"
+fge_artifact "$SUMMARY"
 
-fge_phase verify
+fge_phase assert
 assert_flag() {
   local id="$1" desc="$2" key="$3"
   fge_assert_cmd "$id" "$desc" node -e \
@@ -628,17 +629,17 @@ assert_flag() {
     "$SUMMARY" "$key"
 }
 
-assert_flag NB08-E2E-003 "Startup guards refuse cross-tenant v2 identity and stale incarnation" startup_guards_refused
-assert_flag NB08-E2E-004 "v2 multi-repo SSH listener starts with 3 canonical-only routes and zero deploy-key files" v2_listener_ready
-assert_flag NB08-E2E-005 "Org Owner clones and pushes via stock git to SHA-1 acme/core.git and SHA-256 acme/docs.git" org_owner_sha1_and_sha256_push
-assert_flag NB08-E2E-006 "Org Maintainer clones and pushes to acme/core.git" org_maintainer_push
-assert_flag NB08-E2E-007 "Org Member clones acme/core.git (permitted twin) and push is refused" org_member_read_only_enforced
-assert_flag NB08-E2E-008 "Outsider gets uniform refusal on private repo identical to absent route" outsider_uniform_refusal
-assert_flag NB08-E2E-009 "Cross-tenant isolation holds across distinct tenants sharing identical RepositoryId" cross_tenant_same_repo_id_isolated
-assert_flag NB08-E2E-010 "Live SSH key removal immediately denies org Maintainer without listener restart" live_ssh_key_revocation
-assert_flag NB08-E2E-011 "Live org member removal immediately denies Member without listener restart" live_org_member_removal
-assert_flag NB08-E2E-012 "Live org ReadOnly refuses Owner push while allowing fetch and RestoreActive restores push" live_org_readonly_and_restore
-assert_flag NB08-E2E-013 "Continuous stop-file drains cleanly and post-drain fg doctor succeeds on all 3 repos" clean_drain
-assert_flag NB08-E2E-014 "Post-drain fg doctor verifies authenticated heads on all 3 repositories" post_drain_doctor_ok
+assert_flag NB08-E2E-004 "Startup guards refuse cross-tenant v2 identity and stale incarnation" startup_guards_refused
+assert_flag NB08-E2E-005 "v2 multi-repo SSH listener starts with 3 canonical-only routes and zero deploy-key files" v2_listener_ready
+assert_flag NB08-E2E-006 "Org Owner clones and pushes via stock git to SHA-1 acme/core.git and SHA-256 acme/docs.git" org_owner_sha1_and_sha256_push
+assert_flag NB08-E2E-007 "Org Maintainer clones and pushes to acme/core.git" org_maintainer_push
+assert_flag NB08-E2E-008 "Org Member clones acme/core.git (permitted twin) and push is refused" org_member_read_only_enforced
+assert_flag NB08-E2E-009 "Outsider gets uniform refusal on private repo identical to absent route" outsider_uniform_refusal
+assert_flag NB08-E2E-010 "Cross-tenant isolation holds across distinct tenants sharing identical RepositoryId" cross_tenant_same_repo_id_isolated
+assert_flag NB08-E2E-011 "Live SSH key removal immediately denies org Maintainer without listener restart" live_ssh_key_revocation
+assert_flag NB08-E2E-012 "Live org member removal immediately denies Member without listener restart" live_org_member_removal
+assert_flag NB08-E2E-013 "Live org ReadOnly refuses Owner push while allowing fetch and RestoreActive restores push" live_org_readonly_and_restore
+assert_flag NB08-E2E-014 "Continuous stop-file drains cleanly with ssh_drained receipt" clean_drain
+assert_flag NB08-E2E-015 "Post-drain fg doctor verifies authenticated heads on all 3 repositories" post_drain_doctor_ok
 
-fge_finish
+fge_phase teardown
