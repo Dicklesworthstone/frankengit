@@ -132,6 +132,8 @@ for (const format of ['sha1', 'sha256']) {
     for (const channel of [r.content, r.path]) {
       channel.omissions[0].source_bytes++; channel.omitted_source_bytes++;
     }
+    assert.throws(() => validate(response, full), /context_symbol_source_accounting/);
+    r.symbols.result.indexed_source_bytes++; // Now only the hydrated length disagrees.
     assert.throws(() => validate(response, full), /context_file_or_anchors/);
   });
 }
@@ -212,6 +214,23 @@ test('symbol query and floor are copied before network I/O and are not renewed o
   assert.equal(errorPeer.calls.length, 1);
 });
 
+for (const format of ['sha1', 'sha256']) {
+  test(`${format}: clipped declaration candidates still count against the indexed source total`, () => {
+    for (const terms of [['Recover'], ['missing']]) {
+      const q = symbolInput(format, { terms, limits: { context_max_files: 1 } });
+      const r = nativeSymbols(q), s = r.retrieval.symbols.result;
+      assert.equal(s.matches.length, 3);
+      assert.equal(r.files.length, 1);
+      const last = s.matches.at(-1);
+      // Count two declarations in the selected file once, plus the extent
+      // of the excerpt in the unselected file, whose full size is unknown.
+      s.indexed_source_bytes = FILES[0].bytes.length + last.excerpt_offset + last.excerpt_hex.length / 2;
+      assert.equal(validate(r, q).returned_files, 1);
+      s.indexed_source_bytes--;
+      assert.throws(() => validate(r, q), /context_symbol_source_accounting/);
+    }
+  });
+}
 test('selected symbol source sizes cannot exceed the recorded corpus even for symbol-only paths', () => {
   const q = symbolInput('sha1', { terms: ['missing'], limits: { context_radius_bytes: 0 } });
   const files = [{ path: Buffer.from('only.rs'), bytes: Buffer.from('pub fn Recover() {}\n' + 'x'.repeat(100)) }];

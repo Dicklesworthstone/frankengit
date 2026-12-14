@@ -582,6 +582,15 @@ export function validate(reply, input, check = () => {}) {
       ...(labelled ? { authorization_label: hit.authorization_label } : {}) });
     candidates.set(hit.path_hex, row);
   }
+  // Include every matching file before clipping. Each path contributes its
+  // known size or the furthest excerpt end, regardless of declaration count.
+  let symbolSourceBytes = 0;
+  for (const row of candidates.values()) {
+    if (row.minimum === undefined) continue;
+    check();
+    symbolSourceBytes += row.size ?? row.minimum;
+    if (symbolSourceBytes > r.symbols.result.indexed_source_bytes) fail('context_symbol_source_accounting');
+  }
   const ranked = q.selection === RANKING_PROFILE
     ? ranking(reply.ranking, q, candidates, [['content', r.content.hits], ['path', r.path.hits], ['symbol', symbol.matches]], check) : null;
   const paths = ranked ? ranked.selected.map(row => row.path_hex).sort() : [...candidates.keys()].sort().slice(0, limits.context_max_files);
@@ -606,7 +615,7 @@ export function validate(reply, input, check = () => {}) {
   if (!fileLimit || reply.source_file_limit !== fileLimit || reply.candidate_files !== candidates.size || reply.returned_files !== paths.length ||
       reply.files.length !== paths.length || reply.omitted_files !== candidates.size - paths.length || reply.source_blobs_read !== paths.length ||
       reply.complete !== (r.complete && paths.length === candidates.size)) fail('context_selection_or_completeness_changed');
-  let sourceBytes = 0, symbolSourceBytes = 0, excerptBytes = 0, windows = 0; const fullBlobs = [];
+  let sourceBytes = 0, excerptBytes = 0, windows = 0; const fullBlobs = [];
   for (let i = 0; i < paths.length; i++) {
     check(); const file = record(reply.files[i]), expected = candidates.get(paths[i]);
     const anchors = plans.get(paths[i]).map(w => ({ channel: w.channel, byte_offset: w.offset, byte_length: w.length,
@@ -618,8 +627,8 @@ export function validate(reply, input, check = () => {}) {
     } else if (['authorization_labels', 'lineage_commitment', 'position_domain'].some(k => Object.hasOwn(file, k))) fail('undeclared_context_read_labels');
     if (file.path_hex !== paths[i] || oid(file.blob, q.scope.object_format) !== expected.blob || (expected.size !== null && file.source_bytes !== expected.size) ||
         count(file.source_bytes, fileLimit, expected.minimum ?? 0) > fileLimit || !same(file.anchors, anchors) || !Array.isArray(file.excerpts)) fail('context_file_or_anchors_changed');
-    if (expected.witnesses.some(w => w.channel === 'symbol')) {
-      symbolSourceBytes += file.source_bytes;
+    if (expected.minimum !== undefined && expected.size === null) {
+      symbolSourceBytes += file.source_bytes - expected.minimum;
       if (symbolSourceBytes > r.symbols.result.indexed_source_bytes) fail('context_symbol_source_accounting');
     }
     let ranges = anchors.filter(a => a.channel !== 'path').map(a => [Math.max(0, a.byte_offset - limits.context_radius_bytes),
