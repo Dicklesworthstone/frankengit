@@ -600,13 +600,15 @@ async function main() {
   }
 
   // Post-drain doctor health check on all 3 repositories.
-  for (const [root, tenant, repo] of [
-    [acmeCoreRoot, TENANT_A, REPO_SHARED],
-    [acmeDocsRoot, TENANT_A, REPO_DOCS],
-    [betaCoreRoot, TENANT_B, REPO_SHARED],
+  for (const [root, tenant, repo, inc, fmt] of [
+    [acmeCoreRoot, TENANT_A, REPO_SHARED, acmeCoreInc, "sha1"],
+    [acmeDocsRoot, TENANT_A, REPO_DOCS, acmeDocsInc, "sha256"],
+    [betaCoreRoot, TENANT_B, REPO_SHARED, betaCoreInc, "sha1"],
   ]) {
     const doc = runFg(["doctor", root, tenant, repo]).stdout;
-    assert.ok(doc.includes("authority_head="), doc);
+    assert.ok(doc.includes("authenticated authority head at generation "), doc);
+    assert.ok(doc.includes(`repository_incarnation=${inc}`), doc);
+    assert.ok(doc.includes(`object_format=${fmt}`), doc);
   }
   results.post_drain_doctor_ok = true;
 
