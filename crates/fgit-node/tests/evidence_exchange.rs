@@ -149,14 +149,17 @@ fn seed_commit_on_ref(
         .block_on(node.import_loose_git_directory_durable_in(
             &req,
             loose.path(),
-            &op_session(principal, key),
-            AdmissionLimits::default(),
+            principal,
+            key.as_bytes(),
         ))
         .unwrap();
     assert!(
-        matches!(imported.outcome.outcome, DecisionOutcome::Committed { .. }),
+        imported
+            .commands
+            .iter()
+            .all(|c| matches!(c.terminal.outcome, DecisionOutcome::Committed { .. })),
         "seed import must commit: {:?}",
-        imported.outcome
+        imported.commands
     );
     commit
 }
@@ -249,7 +252,7 @@ fn try_advance_main(node: &OneNode, old: GitOid, new: GitOid, key: &str) -> Deci
             &op_session(ADMIN, key),
             &[RefCommand {
                 name: branch("main"),
-                expected_old: ExpectedOld::MustBe(old),
+                expected_old: ExpectedOld::Exactly(old),
                 proposed_new: ProposedNew::Update(new),
                 force: false,
             }],
@@ -473,7 +476,7 @@ fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_impor
     drop(up_req);
     downstream.shutdown().unwrap();
     upstream.shutdown().unwrap();
-    let mut reopened = OneNode::open(NodeConfig::new(
+    let mut reopened = OneNode::open_existing(NodeConfig::new(
         dir.path().join("downstream"),
         TENANT,
         DOWNSTREAM_REPO,

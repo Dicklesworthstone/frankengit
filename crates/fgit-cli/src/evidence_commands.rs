@@ -541,7 +541,18 @@ fn run_policy_set(args: &[String]) -> Result<u8, String> {
     let _ = node.shutdown();
 
     let mut stdout = std::io::stdout().lock();
-    write_terminal_receipt(&mut stdout, tx, &outcome).map_err(|e| e.to_string())?;
+    let receipt = match outcome.outcome {
+        DecisionOutcome::Committed { .. } => format!(
+            "{{\"type\":\"evidence_exchange_policy_updated\",\"schema_version\":1,\"committed\":true,\"tx_id\":{}}}",
+            quote(&tx.to_string()),
+        ),
+        DecisionOutcome::Refused { code, .. } => format!(
+            "{{\"type\":\"evidence_exchange_policy_refused\",\"schema_version\":1,\"committed\":false,\"tx_id\":{},\"refusal_code\":{}}}",
+            quote(&tx.to_string()),
+            quote(&format!("{code:?}")),
+        ),
+    };
+    write_terminal_receipt(&mut stdout, &receipt, tx, &outcome)?;
     match outcome.outcome {
         DecisionOutcome::Committed { .. } => Ok(0),
         DecisionOutcome::Refused { .. } => Ok(3),
@@ -789,9 +800,10 @@ fn open_serving_node(
     repository: RepositoryId,
     format: GitHashAlgorithm,
 ) -> Result<OneNode, String> {
-    let mut node =
-        OneNode::open(NodeConfig::new(storage, tenant, repository).with_object_format(format))
-            .map_err(|e| format!("open node: {e}"))?;
+    let mut node = OneNode::open_existing(
+        NodeConfig::new(storage, tenant, repository).with_object_format(format),
+    )
+    .map_err(|e| format!("open node: {e}"))?;
     node.bring_into_service_at_current_head()
         .map_err(|e| format!("bring node into service: {e}"))?;
     Ok(node)
