@@ -19,24 +19,25 @@ use super::{Profile, Status};
 use crate::plane_channel::{
     MAX_SIGNED_FRAME_BYTES, PLANE_CHANNEL_RESPONSE_SCHEMA, PlaneAuditEnvelope, PlaneChannelRefusal,
     PlaneCredentialKey, PlaneKeyRing, VerifiedPlaneIntent, emit_plane_audit_log, hex_32,
-    json_quote, now_epoch_seconds, verify_signed_frame,
+    json_quote, now_epoch_seconds, verify_signed_frame, verify_signed_query_frame,
 };
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, OneNode};
 
 const ROUTE_SUFFIX: &[u8] = b"/api/v1/plane/intent";
+const QUERY_ROUTE_SUFFIX: &[u8] = b"/api/v1/plane/query";
 
 const BUILD_SHA: &str = match option_env!("RCH_BUILD_SOURCE") {
     Some(sha) => sha,
     None => concat!("dev-", env!("CARGO_PKG_VERSION")),
 };
 
-/// Returns `true` iff `target` matches `<repository_route>/api/v1/plane/intent`.
+/// Match either typed mutation or capability-gated read on the same channel.
 #[must_use]
 pub(super) fn is_route(target: &str, repository_route: &[u8]) -> bool {
     let path = target.split('?').next().unwrap_or("");
     path.as_bytes()
         .strip_prefix(repository_route)
-        .is_some_and(|suffix| suffix == ROUTE_SUFFIX)
+        .is_some_and(|suffix| suffix == ROUTE_SUFFIX || suffix == QUERY_ROUTE_SUFFIX)
 }
 
 /// Handle one inbound signed plane channel HTTP request on the loopback listener.
@@ -151,6 +152,12 @@ pub(super) fn serve(
             return finish_refusal(writer, envelope.version, &audit, &refusal, started);
         }
     };
+
+    if envelope.target.as_bytes().ends_with(QUERY_ROUTE_SUFFIX) {
+        return serve_query(
+            profile, envelope, writer, &raw_frame, &keyring, now, started,
+        );
+    }
 
     // Authenticate Ed25519 signature, validity window, intent capability, staged file,
     // and body framing BEFORE booting `OneNode` so unauthenticated or invalid requests
@@ -293,6 +300,95 @@ pub(super) fn serve(
         Err(refusal) => {
             if let Err(err) = cleanup {
                 super::log_cleanup(&err);
+            }
+            finish_refusal(writer, envelope.version, &audit, &refusal, started)
+        }
+    }
+}
+
+/// Queries share listener, file, framing and cancellation bounds with intents,
+/// while bypassing every staging, minting and canonical publication path.
+fn serve_query(
+    profile: &Profile,
+    envelope: &Envelope<'_>,
+    writer: &mut impl Write,
+    raw_frame: &[u8],
+    keyring: &PlaneKeyRing,
+    now: u64,
+    started: Instant,
+) -> Result<(), Status> {
+    let mut audit = PlaneAuditEnvelope::default();
+    audit.message_sha256 = fgit_crypto::sha256_digest(raw_frame);
+    let verified = match verify_signed_query_frame(raw_frame, keyring, now) {
+        Ok(query) => query,
+        Err(refusal) => return finish_refusal(writer, envelope.version, &audit, &refusal, started),
+    };
+    audit.key_id = verified.message().key_id.clone();
+    audit.intent_kind = verified.kind().wire_name().to_owned();
+    let mut node = match OneNode::open_existing(profile.config.clone()) {
+        Ok(node) => node,
+        Err(error) => {
+            return finish_refusal(
+                writer,
+                envelope.version,
+                &audit,
+                &PlaneChannelRefusal::Unavailable {
+                    detail: error.to_string(),
+                },
+                started,
+            );
+        }
+    };
+    if let Err(error) = node.bring_into_service_at_current_head() {
+        let _ = node.shutdown();
+        return finish_refusal(
+            writer,
+            envelope.version,
+            &audit,
+            &PlaneChannelRefusal::Unavailable {
+                detail: error.to_string(),
+            },
+            started,
+        );
+    }
+    let deadline = GitDaemonSessionDeadline::new(
+        node.git_daemon_session_timeout,
+        GitDaemonSessionWorkScaling::FLAT,
+    );
+    let request = node.session_request_context(&deadline);
+    let result = drive_request_while(
+        &node,
+        &request,
+        node.read_verified_plane_query_in(&request, &verified),
+        &mut || !deadline.expired(),
+    );
+    let cleanup = node.shutdown();
+    match result {
+        Ok(receipt) => {
+            if let Err(error) = cleanup {
+                return finish_refusal(
+                    writer,
+                    envelope.version,
+                    &audit,
+                    &PlaneChannelRefusal::Unavailable {
+                        detail: format!("node shutdown failed after query: {error}"),
+                    },
+                    started,
+                );
+            }
+            emit_plane_audit_log(BUILD_SHA, &audit, "read", None, started);
+            write_json_response(
+                writer,
+                envelope.version,
+                200,
+                "200 OK",
+                receipt.response_json(),
+            )
+            .map_err(|_| Status::Unavailable)
+        }
+        Err(refusal) => {
+            if let Err(error) = cleanup {
+                super::log_cleanup(&error);
             }
             finish_refusal(writer, envelope.version, &audit, &refusal, started)
         }

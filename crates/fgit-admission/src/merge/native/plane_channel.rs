@@ -253,6 +253,24 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
+    Ok(read_latest_message_at(store, cx, basis, key_id, cancelled)
+        .await?
+        .map(|(version, record)| (version, record.sequence)))
+}
+
+/// Read the last accepted signed frame at this exact authenticated basis.
+/// The record contains no assertion body, token digest, or credential secret.
+pub async fn read_latest_message_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    key_id: &str,
+    cancelled: &C,
+) -> Result<Option<(AggregateVersion, NativePlaneChannelEvent)>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
     if cancelled() {
         return Err(unavailable(RefusalCode::CancellationInProgress));
     }
@@ -290,7 +308,84 @@ where
     if record.key_id != key_id || record.sequence == 0 {
         return Err(unavailable(RefusalCode::EvidenceInvalid));
     }
-    Ok(Some((event.version, record.sequence)))
+    Ok(Some((event.version, record.clone())))
+}
+
+/// Prove that a scoped recovered seal committed this exact plane message in
+/// the history of `basis`. A matching ordinary idempotency-key string alone
+/// never proves plane provenance. No newer head or accelerator can supply the
+/// answer, and missing historical evidence is an error, not a false abort.
+pub async fn read_committed_message_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    seal: &fgit_codec::TransactionSealBody,
+    key_id: &str,
+    sequence: u64,
+    message_sha256: &[u8; 32],
+    cancelled: &C,
+) -> Result<bool, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if seal.repository_id != basis.body().repository_id {
+        return Err(unavailable(RefusalCode::EvidenceInvalid));
+    }
+    let mut successor = basis.body().clone();
+    let mut walked = 0;
+    loop {
+        let step = fgit_chronicle::read_history_step_async(
+            store,
+            cx,
+            &successor,
+            &mut walked,
+            fgit_authority::MAX_REPLAY_BATCHES,
+            cancelled,
+        )
+        .await
+        .map_err(|_| {
+            unavailable(if cancelled() {
+                RefusalCode::CancellationInProgress
+            } else {
+                RefusalCode::EvidenceInvalid
+            })
+        })?;
+        match step {
+            fgit_chronicle::HistoryStep::Genesis => return Ok(false),
+            fgit_chronicle::HistoryStep::Checkpoint { predecessor, .. } => {
+                successor = predecessor.body().clone();
+            }
+            fgit_chronicle::HistoryStep::Decision { predecessor, batch } => {
+                if let Some(record) = batch
+                    .committed_rcrs
+                    .iter()
+                    .find(|rcr| rcr.tx_id == seal.tx_id)
+                {
+                    if record.canonical_request_digest != seal.canonical_request_digest {
+                        return Err(unavailable(RefusalCode::EvidenceInvalid));
+                    }
+                    let events = storage::read_events(
+                        store,
+                        cx,
+                        seal.repository_id,
+                        record.forge_event_batch_root,
+                    )
+                    .await?;
+                    if cancelled() {
+                        return Err(unavailable(RefusalCode::CancellationInProgress));
+                    }
+                    return Ok(events.events.iter().any(|event| {
+                        matches!(&event.payload,
+                            ForgeEventPayload::PlaneChannelSequenceAdvancedNative(message)
+                            if message.key_id == key_id && message.sequence == sequence
+                                && message.message_sha256 == *message_sha256)
+                    }));
+                }
+                successor = predecessor.body().clone();
+            }
+        }
+    }
 }
 
 /// Build the deterministic SealAttempt binding a plane channel message digest

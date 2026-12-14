@@ -64,6 +64,10 @@ mod credentials;
 mod http_credential_tests;
 mod issuance;
 pub mod keyring;
+mod query;
+mod query_read;
+#[cfg(test)]
+mod query_tests;
 pub mod staging;
 #[cfg(test)]
 mod tests;
@@ -98,6 +102,12 @@ pub use credentials::{
 };
 pub use issuance::IssuedPlaneCredential;
 pub use keyring::{PinnedPlaneKey, PlaneKeyRing};
+pub use query::{
+    LookupAccountIdentityQuery, PLANE_QUERY_PAYLOAD_TYPE, PLANE_QUERY_RESPONSE_SCHEMA, PlaneQuery,
+    PlaneQueryKind, PlaneQueryMessage, ResolveOwnOutcomeQuery, VerifiedPlaneQuery,
+    verify_signed_query_frame,
+};
+pub use query_read::PlaneQueryReceipt;
 pub use staging::{MAX_STAGED_PATH_BYTES, VerifiedStagedFile, verify_staged_file};
 
 /// HTTP media type and DSSE v1 payload type for signed plane messages.
@@ -332,6 +342,13 @@ pub enum PlaneChannelRefusal {
     UnknownIntentKind {
         intent_kind: String,
     },
+    UnknownQueryKind {
+        query_kind: String,
+    },
+    QueryKindNotGranted {
+        key_id: String,
+        query_kind: PlaneQueryKind,
+    },
     IntentKindNotGranted {
         key_id: String,
         intent_kind: PlaneIntentKind,
@@ -379,6 +396,8 @@ impl PlaneChannelRefusal {
             Self::Expired { .. } => "expired",
             Self::NotYetValid { .. } => "not_yet_valid",
             Self::UnknownIntentKind { .. } => "unknown_intent_kind",
+            Self::UnknownQueryKind { .. } => "unknown_query_kind",
+            Self::QueryKindNotGranted { .. } => "query_kind_not_granted",
             Self::IntentKindNotGranted { .. } => "intent_kind_not_granted",
             Self::StagedFileMissing { .. } => "staged_file_missing",
             Self::StagedLengthMismatch { .. } => "staged_length_mismatch",
@@ -398,13 +417,15 @@ impl PlaneChannelRefusal {
     pub const fn http_status_code(&self) -> u16 {
         match self {
             Self::OversizedBody { .. } => 413,
-            Self::MalformedMessage { .. } | Self::UnknownIntentKind { .. } => 400,
+            Self::MalformedMessage { .. }
+            | Self::UnknownIntentKind { .. }
+            | Self::UnknownQueryKind { .. } => 400,
             Self::UnknownKey { .. }
             | Self::WrongKey { .. }
             | Self::BadSignature
             | Self::Expired { .. }
             | Self::NotYetValid { .. } => 401,
-            Self::IntentKindNotGranted { .. } => 403,
+            Self::IntentKindNotGranted { .. } | Self::QueryKindNotGranted { .. } => 403,
             Self::StagedFileMissing { .. }
             | Self::StagedLengthMismatch { .. }
             | Self::StagedDigestMismatch { .. } => 422,
@@ -450,6 +471,16 @@ impl Display for PlaneChannelRefusal {
             }
             Self::UnknownIntentKind { intent_kind } => {
                 write!(f, "unknown plane intent kind {intent_kind:?}")
+            }
+            Self::UnknownQueryKind { query_kind } => {
+                write!(f, "unknown plane query kind {query_kind:?}")
+            }
+            Self::QueryKindNotGranted { key_id, query_kind } => {
+                write!(
+                    f,
+                    "plane key {key_id:?} is not granted query kind {:?}",
+                    query_kind.wire_name()
+                )
             }
             Self::IntentKindNotGranted {
                 key_id,

@@ -18,9 +18,9 @@ boundary; the generic
 This implements the native account/session/PAT and sponsored-agent intent
 surface of `frankengit-epic-zy8q.68`. The existing
 `revoke_agent_credential` operation retains its original body and behavior.
-Hosted signup and sign-in, OAuth/email flows, and browser cookie handling in
-`.27` remain separate work; issuing a canonical session does not implement
-those browser flows.
+The hosted broker's pre-provisioned GitHub sign-in flow uses the canonical
+lookup and own-outcome query protocol below. Email sign-in, invitation/terms
+signup and identity provisioning remain separate `.27` work.
 
 ## Deployment and authorization
 
@@ -39,7 +39,8 @@ the plane's Ed25519 signing keys. Session termination, PAT revocation, and the
 other non-secret operations do not load or require this minting key. See
 [Minting-key preparation](#minting-key-preparation) for the exact format.
 
-The pinned key file's final column is the comma-separated capability list.
+The version 1 pinned key file's final column is the comma-separated intent
+capability list. Version 2 adds the separate query grant column described below.
 Include `start_account_session`, `create_account_token`,
 `revoke_account_token`, `create_agent_credential`, and/or
 `revoke_agent_credential` only for senders authorized to request those operations.
@@ -83,6 +84,168 @@ Serialize sends for each `key_id`. Sequence numbers are positive and strictly
 increasing for that sender. Equality with the persisted high-water mark is a
 replay; a lower number is reordered. Gaps are allowed, but the channel does not
 queue or reorder messages on behalf of the sender.
+
+## Canonical account lookup and own-outcome recovery
+
+The hosted [broker](../web/src/auth/broker.ts) and its
+[native client](../web/src/auth/plane.ts) can authenticate a pre-provisioned
+GitHub identity before they have a native session. It uses the same pinned Ed25519 channel, with a separate read protocol:
+`POST <repository-route>/api/v1/plane/query`. These reads do not mint a
+credential, stage a file, create a transaction seal, advance a sender sequence,
+or publish an authority head. The broker must still prove the external identity
+with its configured OAuth provider before requesting a session.
+
+Read authority is explicitly granted. Existing version 1 key files and the
+in-memory `PlaneKeyRing::new` constructor grant no queries. Version 2 adds one
+column; each rotation entry retains its own independent grants:
+
+```text
+frankengit-plane-keys-v2 <tenant_hex_32> <repository_hex_32>
+<key_id> <ed25519_pub_hex_64> <not_before> <not_after> <allowed_intents_csv|none> <allowed_queries_csv|none>
+```
+
+The closed query capabilities are `lookup_account_identity` and
+`resolve_own_outcome`. Giving a key `start_account_session` does not implicitly
+grant either read capability. A hosted sign-in sender normally needs both
+queries plus `start_account_session` and `end_account_session`, so it can
+revoke an orphaned committed session whose initial credential response was
+lost. Private regular-file ownership, size, no-symlink, key validity and
+signature checks remain those of the existing plane channel. Queries also
+require the loopback listener. Replies use `Cache-Control: no-store`.
+
+### Query wire format
+
+The DSSE payload type is
+`application/vnd.frankengit.plane-query.v1`. The signature covers canonical
+query bytes using that domain, not the mutation payload type. The wire frame is
+a 64-byte Ed25519 signature followed by these unsigned canonical bytes:
+
+| Field | Encoding |
+| --- | --- |
+| Magic | Exactly eight ASCII bytes `FGPLQ001` |
+| Version | `u32`, value 1 |
+| Tenant ID | 16 bytes |
+| Repository ID | 16 bytes |
+| Sender key ID | `string`, existing 1–64-byte plane label grammar |
+| Issued at | `u64` Unix epoch seconds |
+| Expires at | `u64` Unix epoch seconds |
+| Query kind | `string`, one closed query name |
+| Body length | `u32` |
+| Body | Exactly the declared number of bytes |
+
+Integers are big-endian and `string` retains its two-byte UTF-8 byte length.
+There is no sequence, nonce, staged-file selector or trailing padding. The
+existing ceilings apply: at most 2,048 body bytes, 4,096 unsigned bytes and 4,160
+signed bytes. The half-open validity interval has a duration of 1–300 seconds.
+The query must be valid when authenticated. Per-entry query permission is
+checked before typed body decoding and before the node is opened.
+
+A query may be replayed within its validity interval. Each invocation can
+observe a newer canonical head; no artificial nonce registry or read-side
+replay publication is introduced.
+
+| Query kind | Body, in order |
+| --- | --- |
+| `lookup_account_identity` | `provider: string`, `external_id: u64`, `session_selector: u8`; selector 0 has no tail, selector 1 adds `session_id: u64` |
+| `resolve_own_outcome` | `original_actor: [u8;16]`, `original_sequence: u64`, `original_body_sha256: [u8;32]`, `original_message_sha256: [u8;32]` |
+
+The external numeric ID, selected session ID and original sequence must be
+positive. The provider must satisfy the canonical provider-slug grammar. A
+lookup matches the immutable provider/numeric-ID pair exactly; a display login,
+email guess or caller-selected principal cannot substitute for it.
+`original_message_sha256` hashes the complete original signed mutation frame,
+including its signature. Outcome recovery always uses the current query's
+authenticated sender key ID; there is no arbitrary sender selector.
+
+### Snapshot response and disclosure bounds
+
+Successful responses have schema `frankengit.plane-query.v1`. Common fields
+are `query_kind`, `query_sha256` (SHA-256 of the complete signed query frame),
+`tenant_id`, `repository_id`, `repository_incarnation_id`, `source_head`,
+`head_generation`, and:
+
+```json
+{
+  "sender": {
+    "key_id": "hosted",
+    "high_water": "12",
+    "last_message_sha256": "<64 lowercase hex characters>",
+    "last_intent_kind": "start_account_session"
+  }
+}
+```
+
+The three sender observation fields are null before that sender's first
+accepted mutation. They describe only the authenticated sender. Every u64 in a
+successful response is encoded as a decimal JSON string, including versions,
+sequences, account/session numbers, numeric external identities and timestamps.
+
+Identity lookup adds `account: null`, or an object containing
+`account_number`, `principal_id`, `version`, `next_session_id`, `kind`,
+`lifecycle`, `principal_status`, `identity`, and `selected_session`.
+The identity object contains `kind: "external_numeric_id"`, `provider`,
+`external_id` and current display `login`. Account kind is `human` or
+`organisation`; lifecycle is `active`, `read_only`, `closing` or
+`deleted`. Principal status is `active` or `deprovisioned`; absence of a
+principal lifecycle stream means active, as in ordinary credential admission.
+A session still cannot bypass canonical account or principal lifecycle policy.
+An exhausted session-ID range returns `next_session_id: null`.
+
+The selected session is null if omitted or absent. If present, it contains only
+`session_id`, `issued_at`, `expires_at` and the boolean `revoked`.
+Expired and revoked records remain visible for cleanup; their presence does
+not imply usable authentication. The endpoint returns no bearer, bearer hash,
+session label, revocation reason, SSH records, full session list or unrelated
+account list. Canonical account replay retains its existing event/byte limits
+and request cancellation deadline.
+
+Account state, principal lifecycle, sender state and returned outcome evidence
+all refer to the one authenticated authority basis named by `source_head`.
+The identity authority is the repository explicitly addressed by the request;
+the query does not introduce a second identity directory or silently follow
+another authority repository.
+
+### Lost-response recovery
+
+Own-outcome lookup returns:
+
+```json
+{
+  "outcome": {
+    "status": "committed",
+    "tx_id": "<canonical transaction ID>",
+    "refusal_code": null
+  }
+}
+```
+
+The native reader derives the original idempotency key from the authenticated
+sender label, original sequence and original body digest. Existing recovery
+validates its immutable binding and seal against the original actor and this
+tenant/repository. A commit is disclosed only after bounded authenticated
+history replay from the query's selected head proves that the same
+transaction's RCR contains the exact sender, sequence and complete signed-frame
+digest. An independently selected recovery outcome or matching idempotency-key
+string is not enough. No query can recover a raw credential.
+
+Currently an unproven result is
+`{"status":"unknown","tx_id":null,"refusal_code":null}`. A retained refusal
+seal contains the overall request digest, not the semantic frame-hash entry,
+so it cannot establish the supplied complete-frame identity. Such refusals
+also remain unknown; the endpoint does not invent an exact-frame refusal
+certificate. Missing keys, missing seals and undisclosed terminal evidence are
+observations, never proof that a request cannot commit.
+
+A broker must persist the exact signed mutation frame before sending it and
+serialize one unresolved mutation for each sender key. It may retry that exact
+frame while valid. If issuance is proven committed but the credential response
+was lost, it can read the selected session and current version, revoke that
+orphaned session canonically, and then issue a replacement. It must never
+replay a recovered secret into another browser callback. A greater sender
+sequence or equal sequence with a different frame hash is a conflict requiring
+reconciliation. Session metadata alone cannot prove which issuer won a race
+for a session ID. Credential expiry limits access power; it is not a
+transaction-abort certificate.
 
 ## Supported operations
 
