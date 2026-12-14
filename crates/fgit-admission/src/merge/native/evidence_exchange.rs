@@ -330,7 +330,7 @@ where
         let existing =
             list_imported_from_forge(store, cx, basis, &resolved.forge, &cancelled).await?;
         if existing.contains_key(&aggregate_id) {
-            return Err(ProjectionFailure::Refuse(RefusalCode::ConcurrencyConflict).into());
+            return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale).into());
         }
 
         // Seed the bounded equivocation detector from already-committed foreign
@@ -368,9 +368,7 @@ where
                 }
                 EquivocationDecision::Duplicate(imported) => {
                     if imported.record().id() == ev.evidence_id {
-                        return Err(
-                            ProjectionFailure::Refuse(RefusalCode::ConcurrencyConflict).into()
-                        );
+                        return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceStale).into());
                     }
                 }
                 EquivocationDecision::Conflict(_) => {

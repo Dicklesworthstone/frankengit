@@ -35,8 +35,8 @@ use fgit_node::{
     write_private_derived_file_atomic,
 };
 use fgit_types::{
-    CANONICAL_CODEC_VERSION, DecisionOutcome, DigestAlgorithmId, DigestBytes, EvidenceRecordId,
-    GitHashAlgorithm, PrincipalId, RefName, RepositoryId, TenantId,
+    CANONICAL_CODEC_VERSION, DecisionOutcome, DigestBytes, EvidenceRecordId, GitHashAlgorithm,
+    PrincipalId, RefName, RepositoryId, TenantId,
 };
 
 use crate::publication_support::{quote, write_terminal_receipt};
@@ -82,7 +82,7 @@ pub(crate) fn run(args: &[String]) -> Result<u8, String> {
 fn run_keygen(args: &[String]) -> Result<u8, String> {
     let mut out_path: Option<PathBuf> = None;
     let mut scope: Option<String> = None;
-    let mut epoch_num: u64 = 1;
+    let mut epoch_num: u32 = 1;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -106,7 +106,7 @@ fn run_keygen(args: &[String]) -> Result<u8, String> {
                 }
             }
             "--epoch" => {
-                epoch_num = parse_u64(val)?;
+                epoch_num = parse_u32(val)?;
             }
             _ => return Err(format!("unknown keygen option {flag:?}")),
         }
@@ -209,7 +209,7 @@ fn run_export(args: &[String]) -> Result<u8, String> {
         .ok_or("--key-scope is required")?
         .clone();
     let key_epoch_num = match fields.get("--key-epoch") {
-        Some(v) => parse_u64(v)?,
+        Some(v) => parse_u32(v)?,
         None => 1,
     };
     let key_epoch = KeyEpoch::new(key_epoch_num).ok_or("--key-epoch must be >= 1")?;
@@ -816,7 +816,7 @@ fn parse_origin_spec(spec: &str) -> Result<OriginDescriptor, String> {
                     .into(),
             );
         }
-        let epoch = KeyEpoch::new(parse_u64(kp[0])?).ok_or("origin key epoch must be >= 1")?;
+        let epoch = KeyEpoch::new(parse_u32(kp[0])?).ok_or("origin key epoch must be >= 1")?;
         let lifecycle = match kp[1] {
             "active" => KeyLifecycle::Active,
             "retired" => KeyLifecycle::Retired,
@@ -922,6 +922,14 @@ const fn replay_completeness_name(grade: ReplayCompleteness) -> &'static str {
     }
 }
 
+fn parse_u32(s: &str) -> Result<u32, String> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("expected canonical unsigned integer, got {s:?}"));
+    }
+    s.parse::<u32>().map_err(|_| format!("u32 overflow: {s:?}"))
+}
+
 fn parse_u64(s: &str) -> Result<u64, String> {
     if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
     {
@@ -955,8 +963,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 
 fn parse_evidence_record_id_sha256(hex: &str) -> Result<EvidenceRecordId, String> {
     let bytes = parse_hex_32(hex, "supersedes digest")?;
-    let algo = DigestAlgorithmId::try_new(fgit_crypto::DigestAlgorithm::Sha256.id().get())
-        .map_err(|e| e.to_string())?;
+    let algo = fgit_crypto::DigestAlgorithm::Sha256.id();
     let digest = DigestBytes::try_new(&bytes).map_err(|e| e.to_string())?;
     Ok(EvidenceRecordId::from_digest(
         algo,

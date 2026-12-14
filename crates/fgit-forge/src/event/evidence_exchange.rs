@@ -60,10 +60,11 @@ impl ForeignEvidenceId {
         let internal = record_id.as_internal_object_id();
         let digest = internal.digest().as_bytes();
         let mut preimage =
-            Vec::with_capacity(FOREIGN_EVIDENCE_ID_DOMAIN.len() + 2 + 2 + 4 + digest.len());
+            Vec::with_capacity(FOREIGN_EVIDENCE_ID_DOMAIN.len() + 2 + 4 + 4 + digest.len());
         preimage.extend_from_slice(FOREIGN_EVIDENCE_ID_DOMAIN);
-        preimage.extend_from_slice(&internal.algorithm().get().to_le_bytes());
-        preimage.extend_from_slice(&internal.codec_version().get().to_le_bytes());
+        preimage.extend_from_slice(&internal.algorithm().code_point().to_le_bytes());
+        preimage.extend_from_slice(&internal.codec_version().major().to_le_bytes());
+        preimage.extend_from_slice(&internal.codec_version().minor().to_le_bytes());
         preimage.extend_from_slice(&(digest.len() as u32).to_le_bytes());
         preimage.extend_from_slice(digest);
         Self(sha256_digest(&preimage))
@@ -463,7 +464,7 @@ pub fn apply_policy_event(
     match previous {
         None => {
             if event.version != AggregateVersion::FIRST {
-                return Err(RefusalCode::ConcurrencyConflict);
+                return Err(RefusalCode::EvidenceStale);
             }
         }
         Some(prev) => {
@@ -472,7 +473,7 @@ pub fn apply_policy_event(
                 .next()
                 .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
             if event.version != expected {
-                return Err(RefusalCode::ConcurrencyConflict);
+                return Err(RefusalCode::EvidenceStale);
             }
         }
     }
@@ -691,7 +692,7 @@ pub fn read_detached_signature(input: &mut Decoder<'_>) -> Result<DetachedSignat
     let purpose_code = input.read_scalar::<u16>("detached_signature.purpose")?;
     let purpose = KeyPurpose::from_code_point(purpose_code)
         .ok_or_else(|| invalid_native("detached_signature.purpose"))?;
-    let epoch = KeyEpoch::new(input.read_scalar::<u64>("detached_signature.epoch")?)
+    let epoch = KeyEpoch::new(input.read_scalar::<u32>("detached_signature.epoch")?)
         .ok_or_else(|| invalid_native("detached_signature.epoch"))?;
     let mut commitment = [0_u8; TAG_BYTES];
     commitment.copy_from_slice(input.take("detached_signature.key_commitment", TAG_BYTES)?);
@@ -748,7 +749,7 @@ fn read_origin(input: &mut Decoder<'_>) -> Result<OriginDescriptor, CodecRefusal
     }
     let mut keys = Vec::with_capacity(key_count);
     for _ in 0..key_count {
-        let epoch = KeyEpoch::new(input.read_scalar::<u64>("evidence_exchange.key_epoch")?)
+        let epoch = KeyEpoch::new(input.read_scalar::<u32>("evidence_exchange.key_epoch")?)
             .ok_or_else(|| invalid_native("evidence_exchange.key_epoch"))?;
         let lifecycle = key_lifecycle_from_code(
             input.read_raw_byte("evidence_exchange.key_lifecycle")?,
