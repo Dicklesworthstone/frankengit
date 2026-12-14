@@ -17,12 +17,13 @@ use std::path::{Path, PathBuf};
 use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::evidence::AdmissionAuthentication;
 use fgit_admission::merge::native::{accounts, repository_access, repository_ownership};
-use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits, PublicationBasis};
+use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{
     AsyncAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup, TerminalOutcome,
     authority_head_identity,
 };
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
+use fgit_chronicle::PublicationBasis;
 use fgit_crypto::{VerifyingKey, sha256_digest, verify_mac};
 use fgit_forge::aggregate::{
     AccountNumber, AggregateVersion, ExpectedVersion, PrincipalTokenNumber,
