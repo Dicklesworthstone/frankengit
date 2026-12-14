@@ -27,7 +27,7 @@ use crate::{
     LoopbackReceiveSession, NodeReceiveTransportRefusal, OneNode,
 };
 pub(super) use rendered::Rendering;
-use request::{Command, Operation};
+use request::{Command, Operation, ParsedCommand};
 pub(super) use request::{Page, Request};
 
 impl Request<'_> {
@@ -600,7 +600,16 @@ pub(super) fn execute(
         Operation::Mutate { .. }
         | Operation::MilestoneMutate { .. }
         | Operation::NotificationMutate { .. } => {
-            let command = command.ok_or_else(|| ApiError::bad("missing_command"))?;
+            let ParsedCommand {
+                command,
+                issue_scope,
+            } = command.ok_or_else(|| ApiError::bad("missing_command"))?;
+            if issue_scope.is_some_and(|scope| {
+                scope.expected_principal != principal
+                    || scope.expected_incarnation != node.repository_incarnation_id
+            }) {
+                return Err(ApiError::new(Status::Conflict, "issue_identity_changed"));
+            }
             let result = match &command {
                 Command::Versioned(command) => {
                     command
@@ -691,7 +700,14 @@ pub(super) fn execute(
                 }
             };
             let (tx, terminal) = result.map_err(admission_error)?;
-            let body = output::mutation(node, principal, &command, tx, terminal);
+            let body = output::mutation(
+                node,
+                principal,
+                &command,
+                issue_scope.is_some(),
+                tx,
+                terminal,
+            );
             if body.len() > maximum {
                 eprintln!("Issue HTTP response limit after canonical outcome for transaction {tx}");
                 return Err(ApiError::unknown());

@@ -198,6 +198,7 @@ pub(super) fn mutation(
     node: &OneNode,
     principal: PrincipalId,
     command: &Command,
+    issue_identity_bound: bool,
     tx: TxId,
     terminal: TerminalOutcome,
 ) -> String {
@@ -270,10 +271,18 @@ pub(super) fn mutation(
     } else {
         ""
     };
+    let incarnation = if issue_identity_bound {
+        format!(
+            "\"repository_incarnation\":{},",
+            quote(&node.repository_incarnation_id().to_string())
+        )
+    } else {
+        String::new()
+    };
     format!(
         concat!(
             "{{\"type\":{},\"schema_version\":1,\"tenant_id\":{},\"repository_id\":{},",
-            "\"principal_id\":{},\"number\":{},\"expected_version\":{},{}\"action\":{},",
+            "{}\"principal_id\":{},\"number\":{},\"expected_version\":{},{}\"action\":{},",
             "\"tx_id\":{},\"outcome\":{},\"decision_sequence\":{},\"repository_commit_id\":{},",
             "\"refusal_record_id\":{},\"refusal_code\":{},\"delivery_acknowledged\":null}}"
         ),
@@ -296,6 +305,7 @@ pub(super) fn mutation(
         }),
         quote(&node.tenant_id.to_string()),
         quote(&node.repository_id.to_string()),
+        incarnation,
         quote(&principal.to_string()),
         number,
         expected,

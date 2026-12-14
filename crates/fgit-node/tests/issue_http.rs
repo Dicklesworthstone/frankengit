@@ -787,6 +787,8 @@ mod discussion_notifications;
 mod discussions;
 #[path = "issue_http/milestones.rs"]
 mod milestones;
+#[path = "issue_http/mutation_identity.rs"]
+mod mutation_identity;
 #[path = "issue_http/notifications.rs"]
 mod notifications;
 #[path = "issue_http/rendering.rs"]
