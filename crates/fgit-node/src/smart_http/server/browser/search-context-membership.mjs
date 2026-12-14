@@ -447,13 +447,16 @@ export function mountContextMembership(document, result, { acquire, run, current
   async function execute(local) {
     if (disposed || !current() || !idle() || working || !consent.checked || !basis.context.files.length) return;
     const selectedFile = file.files?.[0], inputCount = file.files?.length, stamp = signature();
-    const serial = ++generation, controller = new AbortController(); active = controller; working = true;
-    chosen = null; consent.checked = false; revoke(); output.textContent = ''; sync();
+    const serial = ++generation, controller = new AbortController(), deadline = performance.now() + timeoutMs;
+    active = controller; working = true; chosen = null; consent.checked = false; revoke(); output.textContent = ''; sync();
     const guard = () => {
       controller.signal.throwIfAborted();
+      if (performance.now() >= deadline) refuse('membership deadline exceeded.');
       if (disposed || serial !== generation || !current() || signature() !== stamp) refuse('selection superseded.');
     };
     const timer = setTimeout(() => { controller.abort(new Error('Membership deadline exceeded')); cancelRead(); }, timeoutMs);
+    // cancelRead targets the host's current read, which can change before this one drains.
+    controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     try {
       const limits = membershipLimits(Object.fromEntries(Object.entries(budgets).map(([name, el]) => {
         if (!/^[1-9][0-9]{0,8}$/.test(el.value)) refuse('invalid metadata limit.'); return [name, Number(el.value)];

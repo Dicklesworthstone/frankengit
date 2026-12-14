@@ -6,6 +6,8 @@ import { webcrypto } from 'node:crypto';
 import { verifyContextFiles, mountContextVerification, contextVerificationSummary } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 import { fixture, check, copy, hex } from './search-context-fixtures.mjs';
 import { mountContextPackage } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-package-view.mjs';
+import { mountContextMembership } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-membership.mjs';
+import { basis, definitions, repository } from './search-context-package-fixture.mjs';
 class Element {
   children = []; handlers = new Map(); textContent = ''; disabled = false; checked = false; value = '';
   constructor(tag) { this.tag = tag; }
@@ -48,6 +50,33 @@ test('both panels show the exact read count for a mixed selection before consent
   assert.match(capture.element.find('context-package-cost').text(), /6 blob-page requests/);
   assert.ok(verify.submit.disabled && capture.submit.disabled);
 });
+for (const [name, mount] of [['membership', mountContextMembership], ['package', mountContextPackage]]) {
+  test(`${name} deadline belongs only to the current acquisition while a canceled one drains`, async t => {
+    const repo = repository('sha256', definitions), reads = [], canceled = [];
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const panel = mount({ createElement: tag => new Element(tag) }, basis(repo), {
+      current: () => true, idle: () => true, timeoutMs: 30000, run: action => action(() => {}),
+      acquire: () => { const read = deferred(); reads.push(read); return read.promise; },
+      cancelRead: () => canceled.push(reads.length),
+    });
+    const get = field => panel.element.find(`context-${name}-${field}`);
+    const consent = async () => {
+      get('commit').value = repo.commit; get('consent').checked = true;
+      await get('consent').fire('change');
+    };
+    await consent(); const first = panel.submit.click();
+    assert.equal(reads.length, 1);
+    t.mock.timers.tick(15000); panel.invalidate();
+    await consent(); const second = panel.submit.click();
+    assert.equal(reads.length, 2);
+    t.mock.timers.tick(15000); assert.deepEqual(canceled, []);
+    reads[0].reject(new Error('Canceled')); await first;
+    t.mock.timers.tick(15000); assert.deepEqual(canceled, [2]);
+    reads[1].reject(new Error('Deadline')); await second;
+    assert.equal(panel.download.disabled, true); assert.equal(get('result').textContent, '');
+    assert.match(get('status').textContent, /failed/); panel.dispose();
+  });
+}
 test('rendering and export attempts cannot trigger source reads without consent', async () => {
   const s = make(); assert.equal(s.panel.submit.disabled, true); assert.equal(s.panel.download.disabled, true);
   await s.panel.submit.click(); await s.panel.download.click(); assert.equal(s.calls.length, 0); assert.equal(s.downloads.length, 0);

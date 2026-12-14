@@ -94,6 +94,8 @@ export function mountContextPackage(document, result, { acquire, run, current, i
       if (disposed || serial !== generation || !current() || signature() !== stamp) throw new Error('Package selection superseded.');
     };
     const timer = setTimeout(() => { controller.abort(new Error('Package deadline exceeded')); cancelRead(); }, timeoutMs);
+    // cancelRead targets the host's current read, which can change before this one drains.
+    controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
     try {
       const { expected, limits } = contextPackageCost(basis, commit.value, readLimits());
       if (local && (count !== 1 || !selectedFile || !Number.isSafeInteger(size) || size < 1 || size > SOURCE_PACKAGE_BYTES)) throw new Error('Choose one bounded source package.');

@@ -147,6 +147,19 @@ test('superseded source prevents late acquisition from receiving a verification 
   await f.consent(); const pending = f.panel.submit.click(); f.state.current = false; wait.resolve({ proof: f.proof }); await pending;
   assert.equal(f.panel.download.disabled, true); assert.equal(f.get('result').textContent, '');
 });
+test('membership checks the elapsed deadline even before the timer callback runs', async t => {
+  const f = await setup(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  f.behavior.acquire = async () => { now += 5000; return { proof: f.proof }; };
+  await f.consent(); await f.panel.submit.click();
+  assert.equal(f.acquired.length, 1); assert.equal(f.state.busy, false);
+  assert.equal(f.panel.download.disabled, true); assert.equal(f.get('result').textContent, '');
+  assert.match(f.get('status').textContent, /failed/);
+  f.behavior.acquire = async () => { now += 4999; return { proof: f.proof }; };
+  await f.consent(); await f.panel.submit.click();
+  assert.equal(f.acquired.length, 2); assert.equal(f.panel.download.disabled, false);
+});
 test('offline file-read deadline clears busy state without calling acquire', async t => {
   const f = await setup(t, 'sha1', 50); f.get('file').files = [{ size: 1, arrayBuffer: () => new Promise(() => {}) }];
   await f.consent(); await f.panel.inspect.click();
