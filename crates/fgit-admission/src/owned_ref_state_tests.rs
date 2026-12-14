@@ -76,6 +76,42 @@ fn owned_transitions_preserve_immutable_basis_and_exact_refusal_semantics() {
             let changes: BTreeMap<_, _> = changes.into_iter().collect();
             let borrowed = before.apply(&changes);
             let actual = before.clone().into_applied(&changes);
+            let mut staging_basis = before.clone();
+            // This pointer is only an allocation witness, never an identity or
+            // authorization check. Untouched ref-name bytes must be lent to
+            // staging, not copied with the whole map for every command.
+            let retained = name("refs/heads/inherited-0000");
+            let retained_allocation = staging_basis
+                .refs()
+                .get_key_value(&retained)
+                .unwrap()
+                .0
+                .as_bytes()
+                .as_ptr();
+            let temporary =
+                match crate::ref_staging::RefStateInput::Borrowed(&mut staging_basis, None)
+                    .apply(&changes)
+                {
+                    Ok(prepared) => {
+                        assert_eq!(prepared.undo_len(), Some(changes.len()));
+                        assert_eq!(
+                            prepared
+                                .state()
+                                .refs()
+                                .get_key_value(&retained)
+                                .unwrap()
+                                .0
+                                .as_bytes()
+                                .as_ptr(),
+                            retained_allocation,
+                            "staging must retain untouched name allocations"
+                        );
+                        Ok(prepared.state().clone())
+                    }
+                    Err(code) => Err(code),
+                };
+            assert_eq!(temporary, actual, "temporary/owned transition disagreement");
+            assert_eq!(encode_body(&staging_basis).unwrap(), original);
             assert_eq!(
                 actual, borrowed,
                 "owned/immutable disagreement: {changes:?}"

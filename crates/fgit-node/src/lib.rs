@@ -3198,7 +3198,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         authority: &FsqliteAuthorityStore,
         cx: &FsqliteCx,
         basis: &PublicationBasis,
-        current: CanonicalRefState,
+        current: evidence_staging::RefCommitState<'_>,
         inherited_closure: Option<&PermittedObjectClosure>,
         root_layout: RootLayoutVersion,
         request: &TransactionRequest,
@@ -3220,7 +3220,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 cx,
                 &self.context,
                 basis,
-                &current,
+                current.current(),
                 root_layout,
                 request,
                 fold,
@@ -3237,7 +3237,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                         cx,
                         &self.context,
                         basis,
-                        &current,
+                        current.current(),
                         root_layout,
                         request,
                         fold,
@@ -3255,7 +3255,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
                 cx,
                 &self.context,
                 basis,
-                &current,
+                current.current(),
                 root_layout,
                 request,
                 fold,
@@ -3286,18 +3286,18 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
             .lock()
             .ok()
             .and_then(|mut cached| cached.take());
-        let mut prepared = prepare_canonical_commit_for_layout_reusing_closure(
-            basis,
-            request,
-            fold,
-            closure,
-            current,
-            root_layout,
-            inherited_closure,
-            evidence,
-            reusable,
-        )
-        .map_err(AsyncProjectionFailure::Refuse)?;
+        let mut prepared = current
+            .prepare(
+                basis,
+                request,
+                fold,
+                closure,
+                root_layout,
+                inherited_closure,
+                evidence,
+                reusable,
+            )
+            .map_err(AsyncProjectionFailure::Refuse)?;
         ensure_materializer_catch_up_live(&is_cancelled).map_err(async_projection_unavailable)?;
         require_authenticated_head_layout(root_layout).map_err(async_projection_unavailable)?;
         // The last refusal exit is behind us: this attempt stages a commit.
@@ -3375,7 +3375,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         &'a self,
         authority: &'a FsqliteAuthorityStore,
         cx: &'a FsqliteCx,
-        state: &'a fgit_admission::microbatch::BatchRefState,
+        state: fgit_admission::microbatch::BatchRefPreparation<'a>,
         request: &'a TransactionRequest,
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
@@ -3385,11 +3385,12 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
         // snapshot. The opaque admission state owns accepted prior ref effects;
         // no staged intermediate root is passed off as an authenticated authority head.
         let (root_layout, selected_closure) = self.ref_batch_inputs(state.basis())?;
+        let basis = state.basis().clone();
         self.stage_ref_commit(
             authority,
             cx,
-            state.basis(),
-            state.refs().clone(),
+            &basis,
+            evidence_staging::RefCommitState::Batch(state),
             Some(selected_closure.as_ref()),
             root_layout,
             request,
@@ -3532,8 +3533,22 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
     ) -> Result<CommitMaterialization, AsyncProjectionFailure> {
-        self.prepare_ref_batch_commit(authority, cx, state, request, fold, closure, None)
-            .await
+        // Keep the eager projection seam independently usable. Production
+        // microbatches enter through RefBatchStaging and lend the driver's map.
+        let (root_layout, selected_closure) = self.ref_batch_inputs(state.basis())?;
+        self.stage_ref_commit(
+            authority,
+            cx,
+            state.basis(),
+            evidence_staging::RefCommitState::Owned(state.refs().clone()),
+            Some(selected_closure.as_ref()),
+            root_layout,
+            request,
+            fold,
+            closure,
+            None,
+        )
+        .await
     }
 
     async fn materialize_commit_async<'a>(
@@ -3562,7 +3577,7 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for DurableAsyncAdmissionPr
             authority,
             cx,
             basis,
-            prepared_basis.ref_state,
+            evidence_staging::RefCommitState::Owned(prepared_basis.ref_state),
             Some(prepared_basis.selected_closure.as_ref()),
             prepared_basis.root_layout,
             request,

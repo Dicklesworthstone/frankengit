@@ -194,14 +194,16 @@ fn bodies(node: &OneNode, authenticated: bool) -> DecisionEvidenceBodies {
     }
 }
 
-fn prepared_ref_commit(node: &OneNode) -> (DecisionEvidenceBodies, PreparedCanonicalCommit) {
+fn prepared_ref_commit(
+    node: &OneNode,
+) -> (DecisionEvidenceBodies, PreparedCanonicalCommit<'static>) {
     prepared_ref_commit_named(node, b"refs/tags/grouped-staging")
 }
 
 fn prepared_ref_commit_named(
     node: &OneNode,
     name: &[u8],
-) -> (DecisionEvidenceBodies, PreparedCanonicalCommit) {
+) -> (DecisionEvidenceBodies, PreparedCanonicalCommit<'static>) {
     let oid = node
         .put_git_object(ObjectType::Blob, b"grouped ref commit object\n".to_vec())
         .unwrap()

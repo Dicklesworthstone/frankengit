@@ -130,7 +130,7 @@ pub trait RefBatchStaging: Send {
     /// the private overlay; they are publishable only after the final flush.
     fn prepare<'a>(
         &'a mut self,
-        state: &'a BatchRefState,
+        state: BatchRefPreparation<'a>,
         request: &'a TransactionRequest,
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
@@ -154,13 +154,13 @@ where
 {
     async fn prepare<'a>(
         &'a mut self,
-        state: &'a BatchRefState,
+        state: BatchRefPreparation<'a>,
         request: &'a TransactionRequest,
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
     ) -> Result<CommitMaterialization, ProjectionFailure> {
         self.projection
-            .materialize_batch_commit_async(self.store, self.cx, state, request, fold, closure)
+            .materialize_batch_commit_async(self.store, self.cx, &state, request, fold, closure)
             .await
     }
 
@@ -178,6 +178,7 @@ where
 pub struct BatchRefState {
     basis: PublicationBasis,
     refs: CanonicalRefState,
+    preparation_open: bool,
 }
 
 impl BatchRefState {
@@ -191,6 +192,56 @@ impl BatchRefState {
     #[must_use]
     pub const fn refs(&self) -> &CanonicalRefState {
         &self.refs
+    }
+}
+
+/// Exclusive preparation access without permission to replace or advance the
+/// driver's state. Its shared view supports ordinary materializers; the only
+/// mutable operation lends an opaque, automatically restored successor.
+pub struct BatchRefPreparation<'a> {
+    state: &'a mut BatchRefState,
+}
+
+impl std::ops::Deref for BatchRefPreparation<'_> {
+    type Target = BatchRefState;
+
+    fn deref(&self) -> &Self::Target {
+        self.state
+    }
+}
+
+impl<'a> BatchRefPreparation<'a> {
+    /// Prepare an exact successor using only the touched refs as undo state.
+    ///
+    /// The preparation exclusively borrows this private map and restores it
+    /// when consumed or dropped, including on semantic or storage failure.
+    /// Only the admission driver advances accepted effects after independently
+    /// validating the returned materialization. Immutable staging and authority
+    /// publication retain their ordinary completion and cancellation contracts.
+    pub fn prepare_canonical_commit(
+        self,
+        request: &TransactionRequest,
+        fold: &TransactionFoldReport,
+        closure: &ValidatedClosure,
+        root_layout: fgit_types::layout::RootLayoutVersion,
+        inherited_closure: Option<&super::PermittedObjectClosure>,
+        evidence: super::CommitEvidence,
+        reusable: Option<super::PreparedCanonicalClosure>,
+    ) -> Result<super::PreparedCanonicalCommit<'a>, RefusalCode> {
+        super::prepare_canonical_commit_from_ref_state(
+            &self.state.basis,
+            request,
+            fold,
+            closure,
+            super::ref_staging::RefStateInput::Borrowed(
+                &mut self.state.refs,
+                Some(&mut self.state.preparation_open),
+            ),
+            root_layout,
+            inherited_closure,
+            evidence,
+            reusable,
+        )
     }
 }
 
@@ -268,6 +319,7 @@ impl BatchAttempt {
                 let state = BatchRefState {
                     basis: basis.clone(),
                     refs,
+                    preparation_open: false,
                 };
                 (Some(snapshot), Some(state), None)
             }
@@ -309,6 +361,25 @@ impl BatchAttempt {
             .ok_or(AdmissionError::MaterializationMismatch(
                 "microbatch ref state",
             ))
+    }
+
+    fn preparation_state(&mut self) -> Result<BatchRefPreparation<'_>, AdmissionError> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or(AdmissionError::MaterializationMismatch(
+                "microbatch ref state",
+            ))?;
+        Ok(BatchRefPreparation { state })
+    }
+
+    fn require_restored_ref_state(&self) -> Result<(), AdmissionError> {
+        if self.state()?.preparation_open {
+            return Err(AdmissionError::MaterializationMismatch(
+                "microbatch unrestored ref state",
+            ));
+        }
+        Ok(())
     }
 
     fn commit(
@@ -1041,16 +1112,18 @@ where
                 let code = match attempt.prepare(context, lowered, tx_id, &mut request_closure)? {
                     BatchPreparation::Refuse(code) => code,
                     BatchPreparation::Commit(prepared) => {
-                        match complete_async_commit_materialization(
-                            staging
-                                .prepare(
-                                    attempt.state()?,
-                                    &prepared.request,
-                                    &prepared.fold,
-                                    input.closure,
-                                )
-                                .await,
-                        )? {
+                        let materialization = staging
+                            .prepare(
+                                attempt.preparation_state()?,
+                                &prepared.request,
+                                &prepared.fold,
+                                input.closure,
+                            )
+                            .await;
+                        // Even a deliberately forgotten guard must not let
+                        // tentative refs reach a sibling, refusal flush or CAS.
+                        attempt.require_restored_ref_state()?;
+                        match complete_async_commit_materialization(materialization)? {
                             PlannedPublication::Commit(materialization) => {
                                 attempt = attempt.commit(
                                     context,

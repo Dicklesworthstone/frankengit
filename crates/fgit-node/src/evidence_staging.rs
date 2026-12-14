@@ -16,6 +16,62 @@ use super::{
 use fgit_admission::PreparedCanonicalCommit;
 use fgit_authority::{MAX_IMMUTABLE_BATCH_BYTES, MAX_IMMUTABLE_BATCH_ITEMS};
 
+/// Ordinary preparation owns its resolved map. The receive driver can instead
+/// lend its private map while an opaque successor is hashed and staged.
+pub(super) enum RefCommitState<'a> {
+    Owned(super::CanonicalRefState),
+    Batch(fgit_admission::microbatch::BatchRefPreparation<'a>),
+}
+
+impl<'a> RefCommitState<'a> {
+    pub(super) fn current(&self) -> &super::CanonicalRefState {
+        match self {
+            Self::Owned(state) => state,
+            Self::Batch(state) => state.refs(),
+        }
+    }
+
+    pub(super) fn prepare(
+        self,
+        basis: &super::PublicationBasis,
+        request: &super::TransactionRequest,
+        fold: &super::TransactionFoldReport,
+        closure: &super::ValidatedClosure,
+        root_layout: super::RootLayoutVersion,
+        inherited_closure: Option<&super::PermittedObjectClosure>,
+        evidence: fgit_admission::CommitEvidence,
+        reusable: Option<fgit_admission::PreparedCanonicalClosure>,
+    ) -> Result<PreparedCanonicalCommit<'a>, RefusalCode> {
+        match self {
+            Self::Owned(current) => super::prepare_canonical_commit_for_layout_reusing_closure(
+                basis,
+                request,
+                fold,
+                closure,
+                current,
+                root_layout,
+                inherited_closure,
+                evidence,
+                reusable,
+            ),
+            Self::Batch(state) => {
+                if state.basis() != basis {
+                    return Err(RefusalCode::AuthorityReceiptStale);
+                }
+                state.prepare_canonical_commit(
+                    request,
+                    fold,
+                    closure,
+                    root_layout,
+                    inherited_closure,
+                    evidence,
+                    reusable,
+                )
+            }
+        }
+    }
+}
+
 pub(super) struct RefBatch<'a, 'm> {
     projection: &'a super::DurableAsyncAdmissionProjection<'m>,
     store: &'a super::FsqliteAuthorityStore,
@@ -41,7 +97,7 @@ impl<'a, 'm> RefBatch<'a, 'm> {
 impl fgit_admission::microbatch::RefBatchStaging for RefBatch<'_, '_> {
     async fn prepare<'a>(
         &'a mut self,
-        state: &'a fgit_admission::microbatch::BatchRefState,
+        state: fgit_admission::microbatch::BatchRefPreparation<'a>,
         request: &'a super::TransactionRequest,
         fold: &'a super::TransactionFoldReport,
         closure: &'a super::ValidatedClosure,
@@ -99,7 +155,7 @@ pub(super) async fn stage_commit_in<S, C>(
     store: &S,
     cx: &S::Context,
     bodies: &DecisionEvidenceBodies,
-    prepared: &mut PreparedCanonicalCommit,
+    prepared: &mut PreparedCanonicalCommit<'_>,
     cancelled: &C,
 ) -> Result<(), AdmissionMaterializationRefusal>
 where
@@ -154,7 +210,7 @@ pub(super) async fn prepare_commit_in<S, C>(
     store: &S,
     cx: &S::Context,
     bodies: &DecisionEvidenceBodies,
-    prepared: &mut PreparedCanonicalCommit,
+    prepared: &mut PreparedCanonicalCommit<'_>,
     cancelled: &C,
     mut pending: Option<&mut PendingRefEvidence>,
 ) -> Result<(), AdmissionMaterializationRefusal>

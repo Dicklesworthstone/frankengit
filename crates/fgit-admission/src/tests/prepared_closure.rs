@@ -33,7 +33,7 @@ fn prepared(
     layout: RootLayoutVersion,
     ordinal: u8,
     reusable: Option<PreparedCanonicalClosure>,
-) -> Result<PreparedCanonicalCommit, RefusalCode> {
+) -> Result<PreparedCanonicalCommit<'static>, RefusalCode> {
     let target = *closure.objects.iter().next().unwrap();
     let semantic = fgit_authority::SemanticRequest::build(
         RECEIVE_ADMISSION_SCHEMA,
