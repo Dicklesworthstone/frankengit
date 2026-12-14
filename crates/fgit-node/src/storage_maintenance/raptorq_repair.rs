@@ -1395,6 +1395,114 @@ impl OneNode {
                 "repair cursor settings differ from this request",
             ));
         }
+        let materialized = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        let authority_head = materialized.basis().id();
+        let generation = materialized.basis().generation().get();
+        if let Some(cursor) = &options.cursor
+            && cursor.authority_head() != authority_head
+        {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                expected: cursor.authority_head(),
+                current: authority_head,
+            });
+        }
+        if let Some(expected) = options.expected_head
+            && expected != authority_head
+        {
+            return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
+                expected,
+                current: authority_head,
+            });
+        }
+
+        let custody = resolve_custody_domain(
+            self,
+            options.repair_store.as_deref(),
+            options.failure_domain_label.as_deref(),
+            options.require_distinct_failure_domain,
+            options.require_distinct_device,
+            false,
+        )?;
+        let retained: BTreeSet<GitOid> =
+            materialized.selected_closure().closure().objects().clone();
+        let inventory = if custody.custody_root.exists() {
+            ProtectedInventory::open(&custody.custody_root, &custody.rq_dir, &mut live)?
+        } else {
+            None
+        };
+        let selected = match inventory.as_ref() {
+            Some(inventory) => targets::preflight(
+                self,
+                inventory,
+                custody.manifest_mirror_root.as_deref(),
+                &retained,
+                authority_head,
+                options.drop_source_symbols_for_drill,
+                &mut live,
+            )?,
+            None => Vec::new(),
+        };
+        ensure_live(request, &mut live)?;
+        let targets_loaded = selected.len();
+        let inventory_digest = targets::inventory_digest(inventory.as_ref(), &selected, &mut live)?;
+        let skipped_before_cursor = targets::resume_position(
+            inventory.as_ref(),
+            &selected,
+            inventory_digest,
+            options.cursor.as_ref(),
+        )?;
+        let inventory_entries = inventory
+            .as_ref()
+            .map_or(0, ProtectedInventory::scanned_entries);
+        let inventory_metadata_bytes = inventory
+            .as_ref()
+            .map_or(0, ProtectedInventory::metadata_bytes)
+            + targets::selection_bytes(&selected);
+
+        if targets_loaded == 0 {
+            let _final_lease = self.try_object_gc_lease().map_err(|error| {
+                StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
+            })?;
+            self.require_repair_head_current(request, authority_head, &mut live)
+                .await?;
+            if let Some(inventory) = &inventory {
+                inventory.verify_unchanged(&mut live)?;
+            }
+            return Ok(NodeRepairReport {
+                authority_head,
+                generation,
+                apply: options.apply,
+                failure_domain: custody.failure_domain,
+                distinct_failure_domain_path: custody.distinct_path,
+                distinct_failure_domain_device: custody.distinct_device,
+                same_device_warning: custody.same_device_warning,
+                key_epochs_verified: Vec::new(),
+                targets_loaded: 0,
+                inventory_digest,
+                skipped_before_cursor,
+                remaining_targets: 0,
+                inventory_complete: true,
+                next_cursor: None,
+                inventory_entries,
+                inventory_metadata_bytes,
+                peak_loaded_targets: 0,
+                peak_loaded_bundle_bytes: 0,
+                peak_loaded_target_bytes: 0,
+                objects_repaired: 0,
+                dry_run_repairable_targets: 0,
+                scrub_pages: Vec::new(),
+                repair_refusals: Vec::new(),
+                health: DurabilityHealth::default().metrics(),
+            });
+        }
+
+        // Acquire the cross-process Repair joint-budget permit only once the
+        // walk has real protected targets to scrub/repair, preserving the
+        // invariant that an empty or refused repair creates no maintenance/
+        // directory trace on disk.
         let requested_budget = crate::joint_budget::repair_walk_cost(
             options.max_targets,
             &self.joint_budget_profile(),
@@ -1415,114 +1523,6 @@ impl OneNode {
         let granted_budget = joint_permit.amount();
         let outcome: Result<(NodeRepairReport, ResourceVector), StorageMaintenanceRefusal> =
             async {
-                let materialized = self
-                    .materialize_admission_in(request)
-                    .await
-                    .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
-                let authority_head = materialized.basis().id();
-                let generation = materialized.basis().generation().get();
-                if let Some(cursor) = &options.cursor
-                    && cursor.authority_head() != authority_head
-                {
-                    return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
-                        expected: cursor.authority_head(),
-                        current: authority_head,
-                    });
-                }
-                if let Some(expected) = options.expected_head
-                    && expected != authority_head
-                {
-                    return Err(StorageMaintenanceRefusal::StaleAuthorityBasis {
-                        expected,
-                        current: authority_head,
-                    });
-                }
-
-                let custody = resolve_custody_domain(
-                    self,
-                    options.repair_store.as_deref(),
-                    options.failure_domain_label.as_deref(),
-                    options.require_distinct_failure_domain,
-                    options.require_distinct_device,
-                    false,
-                )?;
-                let retained: BTreeSet<GitOid> =
-                    materialized.selected_closure().closure().objects().clone();
-                let inventory = if custody.custody_root.exists() {
-                    ProtectedInventory::open(&custody.custody_root, &custody.rq_dir, &mut live)?
-                } else {
-                    None
-                };
-                let selected = match inventory.as_ref() {
-                    Some(inventory) => targets::preflight(
-                        self,
-                        inventory,
-                        custody.manifest_mirror_root.as_deref(),
-                        &retained,
-                        authority_head,
-                        options.drop_source_symbols_for_drill,
-                        &mut live,
-                    )?,
-                    None => Vec::new(),
-                };
-                ensure_live(request, &mut live)?;
-                let targets_loaded = selected.len();
-                let inventory_digest =
-                    targets::inventory_digest(inventory.as_ref(), &selected, &mut live)?;
-                let skipped_before_cursor = targets::resume_position(
-                    inventory.as_ref(),
-                    &selected,
-                    inventory_digest,
-                    options.cursor.as_ref(),
-                )?;
-                let inventory_entries = inventory
-                    .as_ref()
-                    .map_or(0, ProtectedInventory::scanned_entries);
-                let inventory_metadata_bytes = inventory
-                    .as_ref()
-                    .map_or(0, ProtectedInventory::metadata_bytes)
-                    + targets::selection_bytes(&selected);
-
-                if targets_loaded == 0 {
-                    let _final_lease = self.try_object_gc_lease().map_err(|error| {
-                        StorageMaintenanceRefusal::Node(Box::new(error.into_node_refusal()))
-                    })?;
-                    self.require_repair_head_current(request, authority_head, &mut live)
-                        .await?;
-                    if let Some(inventory) = &inventory {
-                        inventory.verify_unchanged(&mut live)?;
-                    }
-                    return Ok((
-                        NodeRepairReport {
-                            authority_head,
-                            generation,
-                            apply: options.apply,
-                            failure_domain: custody.failure_domain,
-                            distinct_failure_domain_path: custody.distinct_path,
-                            distinct_failure_domain_device: custody.distinct_device,
-                            same_device_warning: custody.same_device_warning,
-                            key_epochs_verified: Vec::new(),
-                            targets_loaded: 0,
-                            inventory_digest,
-                            skipped_before_cursor,
-                            remaining_targets: 0,
-                            inventory_complete: true,
-                            next_cursor: None,
-                            inventory_entries,
-                            inventory_metadata_bytes,
-                            peak_loaded_targets: 0,
-                            peak_loaded_bundle_bytes: 0,
-                            peak_loaded_target_bytes: 0,
-                            objects_repaired: 0,
-                            dry_run_repairable_targets: 0,
-                            scrub_pages: Vec::new(),
-                            repair_refusals: Vec::new(),
-                            health: DurabilityHealth::default().metrics(),
-                        },
-                        ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]),
-                    ));
-                }
-
                 let key_ring = if let Some(ring) = &options.key_ring {
                     ring.clone()
                 } else if let Some(key_path) = &options.key_file {
