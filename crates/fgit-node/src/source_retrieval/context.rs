@@ -273,6 +273,11 @@ impl ContextFile {
         live: &mut impl FnMut() -> Result<(), RetrievalError>,
     ) -> Result<(), RetrievalError> {
         self.validate_saved_lineage(live)?;
+        if let Some(known) = super::lexical_file(report.content, report.path, &self.path)
+            && known != (self.blob, self.source_bytes)
+        {
+            return Err(RetrievalError::MixedSource);
+        }
         let mut observed = Vec::with_capacity(self.authorization_labels.len());
         for (results, labels) in [
             (
@@ -580,7 +585,16 @@ impl Plan {
         if let SymbolChannel::Available(channel) = report.symbols {
             for hit in &channel.matches {
                 check(cancelled)?;
-                identity(&mut files, &hit.location.path, hit.location.blob, None)?;
+                let known = super::lexical_file(report.content, report.path, &hit.location.path);
+                if known.is_some_and(|(blob, _)| blob != hit.location.blob) {
+                    return Err(RetrievalError::MixedSource);
+                }
+                identity(
+                    &mut files,
+                    &hit.location.path,
+                    hit.location.blob,
+                    known.map(|(_, size)| size),
+                )?;
             }
         }
         let candidate_files = files.len();

@@ -385,6 +385,100 @@ fn check_lexical_join(
     }
     Ok(())
 }
+// The two Initial pages are in raw path order. They also carry the same
+// sorted, complete omission inventory, even on a miss. An omitted file can
+// identify a declaration result without contributing a lexical match.
+fn lexical_file(
+    content: &IndexedLexicalReport,
+    path: &IndexedLexicalReport,
+    name: &[u8],
+) -> Option<(GitOid, usize)> {
+    for hits in [&content.results.hits, &path.results.hits] {
+        if let Ok(i) = hits.binary_search_by(|hit| hit.path.as_slice().cmp(name)) {
+            return Some((hits[i].blob, hits[i].content_bytes as usize));
+        }
+    }
+    let i = content
+        .omissions
+        .binary_search_by(|row| row.path.as_slice().cmp(name))
+        .ok()?;
+    let row = &content.omissions[i];
+    Some((row.blob, row.source_bytes))
+}
+
+fn check_joined_files(
+    content: &IndexedLexicalReport,
+    path: &IndexedLexicalReport,
+    symbols: &SymbolChannel,
+    live: &mut impl FnMut() -> Result<(), RetrievalError>,
+) -> Result<(), RetrievalError> {
+    // Merge the returned paths without allocating another copy of the pages.
+    // A shared hit consumes one document in the corpus and two result rows.
+    let mut last_id = 0;
+    let mut remaining = content.indexed_documents;
+    let mut bytes = content.indexed_source_bytes;
+    let mut visit = |hit: &lexical::LexicalHit| {
+        live()?;
+        if hit.document_id <= last_id {
+            return Err(RetrievalError::MixedGeneration);
+        }
+        last_id = hit.document_id;
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or(RetrievalError::MixedGeneration)?;
+        bytes = bytes
+            .checked_sub(hit.content_bytes as usize)
+            .ok_or(RetrievalError::MixedGeneration)?;
+        Ok(())
+    };
+    let mut paths = path.results.hits.iter().peekable();
+    for hit in &content.results.hits {
+        while let Some(earlier) = paths.next_if(|other| other.path < hit.path) {
+            visit(earlier)?;
+        }
+        if let Some(other) = paths.next_if(|other| other.path == hit.path) {
+            if other.document_id != hit.document_id {
+                return Err(RetrievalError::MixedGeneration);
+            }
+            if other.blob != hit.blob || other.content_bytes != hit.content_bytes {
+                return Err(RetrievalError::MixedSource);
+            }
+        }
+        visit(hit)?;
+    }
+    for hit in paths {
+        visit(hit)?;
+    }
+    if let SymbolChannel::Available(symbols) = symbols {
+        for row in &symbols.matches {
+            live()?;
+            let at = &row.location;
+            if let Some((blob, size)) = lexical_file(content, path, &at.path)
+                && (at.blob != blob
+                    || at
+                        .byte_offset
+                        .checked_add(at.match_length)
+                        .is_none_or(|end| end > size)
+                    || at
+                        .excerpt_offset
+                        .checked_add(at.excerpt.len())
+                        .is_none_or(|end| end > size))
+            {
+                return Err(RetrievalError::MixedSource);
+            }
+        }
+        for row in &symbols.omissions {
+            live()?;
+            if let Some((blob, size)) = lexical_file(content, path, &row.path)
+                && (row.blob != blob || row.source_bytes != size)
+            {
+                return Err(RetrievalError::MixedSource);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_symbol_join(
     source: &LexicalSource,
     symbol: &symbols::Source,

@@ -183,6 +183,152 @@ fn fixture(format: GitHashAlgorithm) -> (SourceReadContext, InitialReport) {
     (context, report)
 }
 #[test]
+fn lexical_union_counts_overlaps_once_and_requires_one_path_order_in_both_modes() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (context, original) = fixture(format);
+        let check = |r: &InitialReport| {
+            for input in [
+                InitialLabelInput::exact(&r.content, &r.path, &r.symbols, &r.vector),
+                InitialLabelInput::revalidated(
+                    r.source(),
+                    &r.content,
+                    &r.path,
+                    &r.symbols,
+                    &r.vector,
+                ),
+            ] {
+                InitialAuthorization::bind(&context, input, &mut 0, 4096, &mut || Ok(()))?;
+            }
+            Ok::<_, RetrievalError>(())
+        };
+        check(&original).unwrap();
+        let mut disjoint = original.clone();
+        let row = &mut disjoint.path.results.hits[0];
+        row.path = b"src/Thing.txt".to_vec();
+        row.document_id = 3; // IDs need not be contiguous.
+        for channel in [&mut disjoint.content, &mut disjoint.path] {
+            channel.indexed_documents = 2;
+            channel.indexed_source_bytes = 26;
+        }
+        check(&disjoint).unwrap();
+        for (count, bytes) in [(1, 26), (2, 25)] {
+            let mut short = disjoint.clone();
+            for channel in [&mut short.content, &mut short.path] {
+                channel.indexed_documents = count;
+                channel.indexed_source_bytes = bytes;
+            }
+            assert!(matches!(
+                check(&short),
+                Err(RetrievalError::MixedGeneration)
+            ));
+        }
+        disjoint.content.results.hits[0].document_id = 4;
+        assert!(matches!(
+            check(&disjoint),
+            Err(RetrievalError::MixedGeneration)
+        ));
+        let mut changed = original.clone();
+        changed.path.results.hits[0].content_bytes -= 1;
+        assert!(matches!(check(&changed), Err(RetrievalError::MixedSource)));
+        check(&original).unwrap();
+    }
+}
+
+#[test]
+fn omitted_file_metadata_survives_symbol_selection_without_becoming_a_hit() {
+    use crate::source_retrieval::context::{Assembly, ContextLimits, Plan};
+    use fgit_graph::lexical::{LexicalOmission, LexicalOmissionReason};
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (read, mut report) = fixture(format);
+        let row = report.content.results.hits[0].clone();
+        for channel in [&mut report.content, &mut report.path] {
+            channel.results.hits.clear();
+            channel.indexed_documents = 0;
+            channel.indexed_source_bytes = 0;
+            channel.segments_read = 0;
+            channel.coverage_complete = false;
+            channel.omissions.push(LexicalOmission {
+                path: row.path.clone(),
+                blob: row.blob,
+                source_bytes: 13,
+                reason: LexicalOmissionReason::FileBytes,
+                limit: 12,
+            });
+            channel.validate_coverage().unwrap();
+        }
+        let before = report.result_bytes;
+        let mut calls = 0;
+        assert!(
+            bind(&read, &mut report, 4096, &mut || {
+                calls += 1;
+                if calls == 2 { cancelled() } else { Ok(()) }
+            })
+            .is_err()
+        );
+        assert_eq!(report.result_bytes, before);
+        report.authorization = bind(&read, &mut report, 4096, &mut || Ok(())).unwrap();
+        let limits = ContextLimits::default();
+        let plan = Plan::new(&report, limits, &|| false).unwrap();
+        assert_eq!(plan.files.len(), 1);
+        let mut assembly = Assembly::default();
+        assert!(matches!(
+            assembly.observe(&plan.files[0], b"struct Thing; ", limits, &|| false),
+            Err(RetrievalError::Invalid("context source length"))
+        ));
+        assembly
+            .observe(&plan.files[0], b"struct Thing;", limits, &|| false)
+            .unwrap();
+        for (blob, size) in [
+            (git_object_id(format, GitObjectKind::Blob, b"other"), 13),
+            (row.blob, 12),
+        ] {
+            let mut bad = report.clone();
+            for channel in [&mut bad.content, &mut bad.path] {
+                channel.omissions[0].blob = blob;
+                channel.omissions[0].source_bytes = size;
+                channel.omissions[0].limit = 10;
+            }
+            assert!(matches!(
+                bind(&read, &mut bad, 4096, &mut || Ok(())),
+                Err(RetrievalError::MixedSource)
+            ));
+            assert!(bad.validate_authorization(&read, &mut || Ok(())).is_err());
+        }
+        let SymbolChannel::Available(symbols) = &mut report.symbols else {
+            panic!("missing fixture symbols")
+        };
+        symbols.matches.clear();
+        symbols.indexed_files = 0;
+        symbols.indexed_source_bytes = 0;
+        symbols.indexed_declarations = 0;
+        symbols.tables_read = 0;
+        symbols.coverage_complete = false;
+        symbols.omissions.push(symbols::Omission {
+            path: row.path,
+            blob: row.blob,
+            source_bytes: 13,
+            reason: symbols::OmissionReason::FileBytes,
+            limit: Some(10),
+            byte_offset: None,
+        });
+        symbols.validate_coverage().unwrap();
+        report.authorization = bind(&read, &mut report, 4096, &mut || Ok(())).unwrap();
+        assert!(
+            Plan::new(&report, limits, &|| false)
+                .unwrap()
+                .files
+                .is_empty()
+        );
+        report.path.omissions[0].source_bytes += 1;
+        report.content.omissions[0].source_bytes += 1;
+        assert!(matches!(
+            bind(&read, &mut report, 4096, &mut || Ok(())),
+            Err(RetrievalError::MixedSource)
+        ));
+    }
+}
+
+#[test]
 fn labels_are_deterministic_and_keep_position_domains_and_host_grants_distinct() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let (context, mut report) = fixture(format);

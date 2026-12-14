@@ -403,7 +403,10 @@ pub(crate) const fn position_domain(channel: LexicalChannel) -> &'static str {
     }
 }
 
-fn validate_joins(input: &InitialLabelInput<'_>) -> Result<(), RetrievalError> {
+fn validate_joins(
+    input: &InitialLabelInput<'_>,
+    live: &mut impl FnMut() -> Result<(), RetrievalError>,
+) -> Result<(), RetrievalError> {
     super::check_lexical_join(input.content, input.path)?;
     if input.content.query.channel() != LexicalChannel::Content
         || input.path.query.channel() != LexicalChannel::Path
@@ -438,7 +441,7 @@ fn validate_joins(input: &InitialLabelInput<'_>) -> Result<(), RetrievalError> {
         }
         _ => {}
     }
-    Ok(())
+    super::check_joined_files(input.content, input.path, input.symbols, live)
 }
 fn slots(count: usize) -> Result<Vec<[u8; 32]>, RetrievalError> {
     let mut values = Vec::new();
@@ -470,7 +473,7 @@ impl InitialAuthorization {
     ) -> Result<Self, RetrievalError> {
         live()?;
         context.check_live()?;
-        validate_joins(&input)?;
+        validate_joins(&input, live)?;
         let symbol_count = match input.symbols {
             SymbolChannel::Available(s) => s.matches.len(),
             _ => 0,
@@ -532,7 +535,7 @@ impl InitialAuthorization {
     ) -> Result<(), RetrievalError> {
         live()?;
         context.check_live()?;
-        validate_joins(&input)?;
+        validate_joins(&input, live)?;
         if &self.context != context
             || self.binding != source_binding(context, &input)?
             || self.content.len() != input.content.results.hits.len()
