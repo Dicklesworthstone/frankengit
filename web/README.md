@@ -167,6 +167,10 @@ The PAT is shown only in the immediate successful response; use it as the passwo
 Git prompts. Subsequent lists show credential metadata and canonical revoke controls. Sign-out
 calls fg's current-session end operation and clears the cookie only after confirmed completion
 or canonical rejection of an already-invalid session. Every account response is `no-store`.
+The account page also shows the canonical active-session count and offers **Sign out everywhere**.
+That action ends all browser sessions through fg's existing end-all operation, including the
+current session. It is useful after a lost browser or before the account reaches its session
+limit; personal access tokens have their own revoke controls.
 
 Before any plane mutation is sent, its exact bytes and recovery metadata are durable. A failed
 or lost response retains that slot. The next callback or alarm queries the original sender,

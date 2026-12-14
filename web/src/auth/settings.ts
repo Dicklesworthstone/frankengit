@@ -237,7 +237,7 @@ async function nativeRequest(context: AccountSettingsContext, request: Request, 
   } finally { clearTimeout(timer); request.signal.removeEventListener("abort", abort); }
 }
 
-interface Account { number: string; principal: string; state: string; writes: boolean; identity: string }
+interface Account { number: string; principal: string; state: string; writes: boolean; identity: string; activeSessions: string }
 interface Token { number: string; state: string; label: string; scopes: string[]; refScope: string; expires: string | null }
 
 function accountRecord(body: Record<string, unknown>): Account {
@@ -249,7 +249,8 @@ function accountRecord(body: Record<string, unknown>): Account {
   else if (source.kind === "verified_email") identity = textField(source.email, 512);
   else if (source.kind === "operator_handle") identity = textField(source.handle, 256);
   else refuse("account_response_invalid", 502);
-  return { number, principal: body.principal_id, state: String(body.state), writes: body.writes_permitted && body.state === "active", identity };
+  return { number, principal: body.principal_id, state: String(body.state), writes: body.writes_permitted && body.state === "active", identity,
+    activeSessions: decimal(body.active_sessions, false) };
 }
 
 function tokenRecords(body: Record<string, unknown>, account: Account): Token[] {
@@ -282,7 +283,7 @@ function createForm(): string {
 
 function accountPage(account: Account, tokens: Token[], now: number): Response {
   const rows = tokens.map((token) => `<tr><td><strong>${escape(token.label)}</strong><br><small>Token ${escape(token.number)}</small></td><td>${escape(token.state)}<br><small>${escape(expiry(token.expires, now))}</small></td><td class="scopes">${token.scopes.map(escape).join(", ")}<br><small>Ref writes: <code>${escape(token.refScope || "all")}</code></small></td><td>${token.state === "active" ? revokeForm(token.number) : "Revoked"}</td></tr>`).join("");
-  return page("Your account", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><section><h2>Personal access tokens</h2><p>Tokens authenticate Git and API clients as your account, within their selected permissions. Existing token secrets cannot be retrieved.</p>${tokens.length ? `<div class="table-scroll"><table><thead><tr><th>Label</th><th>Status and expiry</th><th>Permissions</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>You have no personal access tokens.</p>"}</section>${account.writes ? createForm() : '<p class="notice">Your account currently prevents new tokens. Existing tokens can still be revoked.</p>'}`);
+  return page("Your account", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><section><h2>Browser sessions</h2><p>Active sessions: ${escape(account.activeSessions)}. Sign out everywhere to end every browser session, including this one. Use the token controls below to revoke personal access tokens.</p><form method="post" action="/auth/logout-all"><button type="submit">Sign out everywhere</button></form></section><section><h2>Personal access tokens</h2><p>Tokens authenticate Git and API clients as your account, within their selected permissions. Existing token secrets cannot be retrieved.</p>${tokens.length ? `<div class="table-scroll"><table><thead><tr><th>Label</th><th>Status and expiry</th><th>Permissions</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>You have no personal access tokens.</p>"}</section>${account.writes ? createForm() : '<p class="notice">Your account currently prevents new tokens. Existing tokens can still be revoked.</p>'}`);
 }
 
 /** Injectable transport supports contract tests without storing credentials or faking fg authority. */

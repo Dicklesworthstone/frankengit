@@ -416,3 +416,97 @@ test("a proxy or malformed 401 cannot clear the session cookie as if native logo
     assert.equal((await response!.json() as { refusal_cause: string }).refusal_cause, "session_end_unconfirmed");
   }
 });
+
+test("logout-all calls native EndAllSessions and clears cookies only for its committed receipt", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => { globalThis.fetch = originalFetch; });
+  let calls = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls++;
+    const request = new Request(input, init);
+    assert.equal(request.url, `${CONFIG.forgeOrigin}${CONFIG.forgeRoute}/api/v1/account/sessions/end-all`);
+    assert.equal(request.method, "POST");
+    assert.equal(request.headers.get("authorization"), `Bearer ${TOKEN}`);
+    assert.equal(request.headers.get("cookie"), null);
+    assert.equal(request.headers.get("origin"), CONFIG.publicOrigin);
+    assert.equal(request.redirect, "manual");
+    const body = await request.json() as Record<string, unknown>;
+    assert.equal(body.reason, "signed out everywhere from hosted account");
+    assert.match(String(body.idempotency_key), /^hosted-signout-all-[0-9a-f]{64}$/);
+    return json({ schema: "frankengit.account-api.v1", ended_all: true, account_number: 7, tx_id: `frankengit/ref-txn/v2/v1.0/alg:1/${"d".repeat(64)}` });
+  }) as typeof fetch;
+  const response = await authRoutes(browser("/auth/logout-all", { method: "POST", headers: { origin: CONFIG.publicOrigin, cookie: `${SESSION_COOKIE}=${TOKEN}` } }), BASE_ENV);
+  assert.equal(response?.status, 303);
+  assert.equal(response?.headers.get("location"), `${CONFIG.publicOrigin}/signin`);
+  assert.equal(response?.headers.get("cache-control"), "no-store");
+  assert.equal(calls, 1);
+  assert.equal(response!.headers.getSetCookie().length, 2);
+  assert.ok(response!.headers.getSetCookie().every((cookie) => cookie.endsWith("Max-Age=0")));
+});
+
+test("logout-all refuses cross-origin, absent-Origin, and GET requests before contacting native authority", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => { globalThis.fetch = originalFetch; });
+  let calls = 0;
+  globalThis.fetch = (async () => { calls++; throw new Error("must not contact native authority"); }) as typeof fetch;
+  const attempts: Array<Record<string, string>> = [
+    { origin: "https://attacker.example" },
+    {},
+    { origin: CONFIG.publicOrigin, "sec-fetch-site": "same-site" },
+  ];
+  for (const headers of attempts) {
+    const response = await authRoutes(browser("/auth/logout-all", { method: "POST", headers: { ...headers, cookie: `${SESSION_COOKIE}=${TOKEN}` } }), BASE_ENV);
+    assert.equal(response?.status, 403);
+    assert.equal(response?.headers.get("set-cookie"), null);
+  }
+  const get = await authRoutes(browser("/auth/logout-all", { headers: { origin: CONFIG.publicOrigin, cookie: `${SESSION_COOKIE}=${TOKEN}` } }), BASE_ENV);
+  assert.equal(get?.status, 405);
+  assert.equal(get?.headers.get("set-cookie"), null);
+  assert.equal(calls, 0);
+});
+
+test("single-session and all-session logout receipts cannot confirm the other operation", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => { globalThis.fetch = originalFetch; });
+  const attempts = [
+    { path: "/auth/logout-all", code: "all_sessions_end_unconfirmed", receipt: { ended: true, session_id: 11 } },
+    { path: "/auth/logout", code: "session_end_unconfirmed", receipt: { ended_all: true } },
+    { path: "/auth/logout-all", code: "all_sessions_end_unconfirmed", receipt: { ended: true, ended_all: true } },
+  ];
+  for (const attempt of attempts) {
+    globalThis.fetch = (async () => json({ schema: "frankengit.account-api.v1", ...attempt.receipt, account_number: 7, tx_id: `frankengit/ref-txn/v2/v1.0/alg:1/${"d".repeat(64)}` })) as typeof fetch;
+    const response = await authRoutes(browser(attempt.path, { method: "POST", headers: { origin: CONFIG.publicOrigin, cookie: `${SESSION_COOKIE}=${TOKEN}` } }), BASE_ENV);
+    assert.equal(response?.status, 503);
+    assert.equal(response?.headers.get("set-cookie"), null);
+    assert.equal((await response!.json() as { refusal_cause: string }).refusal_cause, attempt.code);
+  }
+});
+
+test("a rejected current session or unavailable origin cannot confirm logout everywhere", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => { globalThis.fetch = originalFetch; });
+  const refusals = [
+    ...["unauthenticated", "session_expired", "session_revoked"].map((cause) => () => json({ schema: "frankengit.account-api.v1", outcome: "refused", refusal_cause: cause }, 401)),
+    () => new Response("Access gateway authentication required", { status: 401, headers: { "content-type": "text/plain" } }),
+    () => json({ error: "native authority unavailable" }, 503),
+  ];
+  for (const makeResponse of refusals) {
+    globalThis.fetch = (async () => makeResponse()) as typeof fetch;
+    const response = await authRoutes(browser("/auth/logout-all", { method: "POST", headers: { origin: CONFIG.publicOrigin, cookie: `${SESSION_COOKIE}=${TOKEN}` } }), BASE_ENV);
+    assert.equal(response?.status, 503);
+    assert.equal(response?.headers.get("set-cookie"), null);
+    assert.equal((await response!.json() as { refusal_cause: string }).refusal_cause, "all_sessions_end_unconfirmed");
+  }
+});
+
+test("logout-all without an authenticated session cannot claim that other sessions ended", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => { globalThis.fetch = originalFetch; });
+  let calls = 0;
+  globalThis.fetch = (async () => { calls++; throw new Error("no credential is available"); }) as typeof fetch;
+  const response = await authRoutes(browser("/auth/logout-all", { method: "POST", headers: { origin: CONFIG.publicOrigin } }), BASE_ENV);
+  assert.equal(response?.status, 503);
+  assert.equal(response?.headers.get("set-cookie"), null);
+  assert.equal((await response!.json() as { refusal_cause: string }).refusal_cause, "all_sessions_end_unconfirmed");
+  assert.equal(calls, 0);
+});

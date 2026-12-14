@@ -8,7 +8,7 @@ const STATE = /^[0-9a-f]{64}$/;
 const U64 = /^(0|[1-9][0-9]{0,19})$/;
 const MAX_U64 = (1n << 64n) - 1n;
 const OAUTH_COOKIE_SECONDS = 600;
-const AUTH_PATHS = new Set(["/signin", "/auth/github/start", "/auth/github/callback", "/auth/logout"]);
+const AUTH_PATHS = new Set(["/signin", "/auth/github/start", "/auth/github/callback", "/auth/logout", "/auth/logout-all"]);
 
 function matchesEntire(value: string, pattern: RegExp): boolean {
   return pattern.exec(value)?.[0] === value;
@@ -83,6 +83,7 @@ const SAFE_MESSAGES: Record<string, string> = {
   sign_in_refused: "The sign-in could not be completed. An active, provisioned account is required.",
   sign_in_unavailable: "Sign-in is temporarily unavailable. Try again later.",
   session_end_unconfirmed: "Sign-out could not be confirmed. Retry sign-out to end the server session.",
+  all_sessions_end_unconfirmed: "Sign-out everywhere could not be confirmed. Retry, or sign in again if this session is no longer active.",
 };
 
 function refusal(error: unknown, clearBinding: boolean): Response {
@@ -157,11 +158,14 @@ async function discardUnusedBody(request: Request): Promise<void> {
   if (length !== null && (!/^[0-9]+$/.test(length) || Number(length) > 4096)) throw new AuthRefusal("request_too_large", 413);
 }
 
-async function endSession(request: Request, config: HostedAuthConfig): Promise<Response> {
+async function endSession(request: Request, config: HostedAuthConfig, scope: "current" | "all"): Promise<Response> {
   requireSameOrigin(request, config.publicOrigin);
   await discardUnusedBody(request);
+  const all = scope === "all";
+  const refusalCode = all ? "all_sessions_end_unconfirmed" : "session_end_unconfirmed";
   const token = readSessionCookie(request);
   const cookies = [setCookie(SESSION_COOKIE, "", 0), setCookie(OAUTH_COOKIE, "", 0)];
+  if (!token && all) throw new AuthRefusal(refusalCode, 503);
   if (!token) return redirect(`${config.publicOrigin}/signin`, cookies);
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -169,7 +173,7 @@ async function endSession(request: Request, config: HostedAuthConfig): Promise<R
   if (request.signal.aborted) abort();
   const timer = setTimeout(abort, 15_000);
   try {
-    const response = await fetch(`${config.forgeOrigin}${config.forgeRoute}/api/v1/account/sessions/end`, {
+    const response = await fetch(`${config.forgeOrigin}${config.forgeRoute}/api/v1/account/sessions/${all ? "end-all" : "end"}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -178,7 +182,10 @@ async function endSession(request: Request, config: HostedAuthConfig): Promise<R
         origin: config.publicOrigin,
         "cache-control": "no-store",
       },
-      body: JSON.stringify({ reason: "signed out from hosted account", idempotency_key: `hosted-signout-${randomHex()}` }),
+      body: JSON.stringify({
+        reason: all ? "signed out everywhere from hosted account" : "signed out from hosted account",
+        idempotency_key: `${all ? "hosted-signout-all" : "hosted-signout"}-${randomHex()}`,
+      }),
       redirect: "manual",
       cache: "no-store",
       signal: controller.signal,
@@ -189,27 +196,30 @@ async function endSession(request: Request, config: HostedAuthConfig): Promise<R
       const mediaType = (response.headers.get("content-type") ?? "").split(";", 1)[0]?.trim().toLowerCase();
       if (mediaType !== "application/json") {
         await response.body?.cancel().catch(() => {});
-        throw new AuthRefusal("session_end_unconfirmed", 503);
+        throw new AuthRefusal(refusalCode, 503);
       }
       const result = await readBoundedJson(response, 8192, controller.signal);
       if (!isRecord(result) || result.schema !== "frankengit.account-api.v1" || result.outcome !== "refused" || typeof result.refusal_cause !== "string" || !["unauthenticated", "session_expired", "session_revoked"].includes(result.refusal_cause)) {
-        throw new AuthRefusal("session_end_unconfirmed", 503);
+        throw new AuthRefusal(refusalCode, 503);
       }
+      // Current-session rejection cannot establish that any other session ended.
+      // Sign-out everywhere requires its own explicit committed receipt.
+      if (all) throw new AuthRefusal(refusalCode, 503);
       return redirect(`${config.publicOrigin}/signin`, cookies);
     }
     if (response.status !== 200) {
       await response.body?.cancel().catch(() => {});
-      throw new AuthRefusal("session_end_unconfirmed", 503);
+      throw new AuthRefusal(refusalCode, 503);
     }
     const result = await readBoundedJson(response, 8192, controller.signal);
-    if (!isRecord(result) || result.schema !== "frankengit.account-api.v1" || result.ended !== true || typeof result.tx_id !== "string" || !matchesEntire(result.tx_id, /^frankengit\/ref-txn\/v2\/v(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\/alg:[1-9][0-9]{0,4}\/[0-9a-f]{64}$/)) {
-      throw new AuthRefusal("session_end_unconfirmed", 503);
+    if (!isRecord(result) || result.schema !== "frankengit.account-api.v1" || result[all ? "ended_all" : "ended"] !== true || result[all ? "ended" : "ended_all"] !== undefined || typeof result.tx_id !== "string" || !matchesEntire(result.tx_id, /^frankengit\/ref-txn\/v2\/v(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})\/alg:[1-9][0-9]{0,4}\/[0-9a-f]{64}$/)) {
+      throw new AuthRefusal(refusalCode, 503);
     }
     return redirect(`${config.publicOrigin}/signin`, cookies);
   } catch {
     // A timeout/503 may follow commit. Retain the cookie for a deliberate retry,
-    // which either ends the session or observes canonical rejection of it.
-    throw new AuthRefusal("session_end_unconfirmed", 503);
+    // which either confirms the requested operation or requires fresh sign-in.
+    throw new AuthRefusal(refusalCode, 503);
   } finally {
     clearTimeout(timer);
     request.signal.removeEventListener("abort", abort);
@@ -235,7 +245,9 @@ export async function authRoutes(request: Request, env: HostedAuthEnvironment): 
       if (!env.HOSTED_SIGNIN) throw new AuthRefusal("auth_configuration_unavailable", 503);
       return new Response(SIGN_IN_HTML, { headers: authResponseHeaders("text/html; charset=utf-8") });
     }
-    if (url.pathname === "/auth/logout") return await endSession(request, config);
+    if (url.pathname === "/auth/logout" || url.pathname === "/auth/logout-all") {
+      return await endSession(request, config, url.pathname === "/auth/logout-all" ? "all" : "current");
+    }
     if (url.pathname === "/auth/github/start") {
       requireSameOrigin(request, config.publicOrigin);
       await discardUnusedBody(request);

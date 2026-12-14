@@ -123,6 +123,9 @@ test("recorded account contract: list is escaped, session-only, and offers usabl
   assert.doesNotMatch(html, /<script>|<img/);
   assert.ok(html.includes(`/account/tokens/${TOKEN_NUMBER}/revoke`));
   assert.ok(html.includes(`Account ${ACCOUNT}`));
+  assert.ok(html.includes('Active sessions: 1.'));
+  assert.ok(html.includes('method="post" action="/auth/logout-all"'));
+  assert.ok(html.includes('including this one'));
   for (const scope of ["read", "receive", "source-read", "source-publish"]) assert.ok(html.includes(`name="scope" value="${scope}" checked`));
   assert.doesNotMatch(html, /value="protection-write"/);
   assert.ok(!html.includes(TOKEN)); assert.ok(!html.includes(TOKEN_HASH)); assert.ok(!html.includes(SESSION));
