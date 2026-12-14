@@ -1256,3 +1256,15 @@ parent or switched between full and delta encoding. The SHA-256 count was
 found 11 and 14 changed bodies respectively. Replacing REF headers with OFS
 headers alone cannot reproduce either original pack. Keep the exact-byte
 assertion when testing changes to delta selection after rewind.
+
+### NEG-058 — Current whole-object single-node storage exceeds the proposed `PERF-010` (`<= 500 pct`) storage amplification target (`frankengit-root-doctrine-x2mv.4.63`)
+
+- **Class:** `performance`
+- **Status:** `active`
+- **Claim class:** `CLAIM-006` (benchmark measurement only; does not establish a hosted SLO or performance-leadership claim).
+- **Hypothesis tested:** The existing uncompressed whole-object single-node store fits inside the proposed `<= 500 pct` (`<= 5.0x` packed `.git` objects) CG2b storage amplification target (`PERF-010` in [`registries/performance_targets.tsv`](../registries/performance_targets.tsv)) on a modest 24-commit dogfood Rust repository (`crates/fgit-graph/src/`).
+- **Disposition:** Refuted. In the first full two-pass A-A run of `./scripts/verify.sh --no-artifact perf` (run `20261214T181318Z-1040055-36f8318b`, debug `fg` `sha256:14240a2a901f3c7d74335a961ec8c6e78289c78a1afc0a8a8a6e8caa8e95d2eb` built from `d7336d4e4`, host `git 2.56.1`, `single_host_linux_x86_64_nvme` `64c / 251 GiB`, 0 oracle failures across all 10 rows):
+  - `PERF-010` (`storage_footprint_amplification_x100`, cold, `sha1`) measured **`708,508 B`** on-disk `fg` store against **`67,986 B`** packed `.git/objects` = **`1042 pct` (`10.42x`)**, with exact `0.0%` A-A spread (`A1=1042`, `A2=1042`), exceeding the proposed `<= 500 pct` threshold by more than `2x` even on a small 24-commit history. This directly corroborates `NEG-053`–`NEG-055` and confirms that CG2b compressed delta-aware segment storage (`frankengit-epic-zy8q.13`) is required before `PERF-010` can pass.
+  - All other single-node benchmark rows (`PERF-001`–`PERF-009`) passed their proposed `status=specified` bounds with zero equivalence-oracle failures (clone `p95=241 ms`, clone bytes ratio `p50=100 pct`, incremental fetch `p95=47 ms`, SHA-1 push `p99=119 ms`, SHA-256 push `p99=126 ms`, 4-writer disjoint push `1111 pushes/min` & `p99=210 ms`, forge issue read `p95=73 ms` with paired `--limit 101` over-bound refusal, search index lag `p95=508 ms` & query `p95=214 ms`, backup/restore RTO `p95=2679 ms`).
+  - Secondary observation on `PERF-006` (`frankengit-root-doctrine-x2mv.4.9`): under `MAX_CONCURRENT_WRITERS = 1` on debug `fg`, 4 concurrent disjoint-ref pushes showed `25.69%` A-A median spread (`A1 p50=109 ms`, `A2 p50=137 ms`, `1277` vs `1111 pushes/min`) due to serialized single-writer permit scheduling.
+- **Revisit condition:** Re-run `./scripts/verify.sh perf` (and pinned `git-2.54.0` + `release-perf` campaigns) after delta-aware compressed segment storage (`frankengit-epic-zy8q.13`) lands and verify `PERF-010 <= 500 pct` with exact OID-closure equivalence and A-A stability.

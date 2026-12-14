@@ -370,6 +370,7 @@ fn check_required_files(root: &Path, report: &mut Report) {
         "registries/graph_views.tsv",
         "registries/invariants.tsv",
         "registries/negative_evidence.tsv",
+        "registries/performance_targets.tsv",
         "registries/publication_primitives.tsv",
         "registries/release_profiles.tsv",
         "registries/verification_lanes.tsv",
@@ -556,6 +557,25 @@ fn registry_schemas() -> BTreeMap<&'static str, &'static [&'static str]> {
                 "disposition",
                 "evidence",
                 "revisit_condition",
+                "status",
+            ][..],
+        ),
+        (
+            "performance_targets.tsv",
+            &[
+                "id",
+                "metric",
+                "workload",
+                "corpus",
+                "object_format",
+                "hardware_class",
+                "hot_cold_state",
+                "percentile",
+                "threshold",
+                "claim_class",
+                "equivalence_oracle",
+                "owner_bead",
+                "owning_suite",
                 "status",
             ][..],
         ),
@@ -802,8 +822,149 @@ fn check_registries(root: &Path, report: &mut Report) {
     check_artifact_inventory(root, report);
     check_negative_evidence_ledger_parity(root, report);
     check_release_profiles(root, report);
+    check_performance_targets(root, report);
     let _ = load_plane_only_runtime_rules(root, report, false);
     claims::check(root, report);
+}
+
+/// Validates `registries/performance_targets.tsv` (`frankengit-root-doctrine-x2mv.4.63`).
+///
+/// Enforces that every single-node performance/unit-economics target row:
+/// - carries a strictly shaped `PERF-NNN` identifier;
+/// - stays within benchmark/SLO claim classes (`CLAIM-006` or `CLAIM-005`) and
+///   never inflates a benchmark into a proof/model/invariant (`CLAIM-001..004`);
+/// - declares explicit hash format (`sha1`/`sha256`), hot/cold state, percentile,
+///   quantitative comparator threshold, and non-placeholder equivalence oracle;
+/// - points to an existing benchmark suite (`fge_kind benchmark`); and
+/// - binds at least one writer-throughput row to `frankengit-root-doctrine-x2mv.4.9`
+///   and covers both SHA-1 and SHA-256 hash domains.
+fn check_performance_targets(root: &Path, report: &mut Report) {
+    let path = root.join("registries/performance_targets.tsv");
+    let display = relative(root, &path);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return; // The generic registry gate reports the missing file.
+    };
+    let mut in_header = true;
+    let mut row_count = 0usize;
+    let mut saw_sha1 = false;
+    let mut saw_sha256 = false;
+    let mut saw_x2mv49_writer_row = false;
+    for (line_index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if in_header {
+            in_header = false;
+            continue;
+        }
+        let fields = line.split('\t').collect::<Vec<_>>();
+        if fields.len() != 14 {
+            continue; // The generic registry gate reports the column count.
+        }
+        row_count += 1;
+        let at = line_index + 1;
+        let (
+            id,
+            metric,
+            _workload,
+            _corpus,
+            object_format,
+            _hw,
+            hot_cold,
+            percentile,
+            threshold,
+            claim_class,
+            oracle,
+            owner_bead,
+            owning_suite,
+            _status,
+        ) = (
+            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
+            fields[8], fields[9], fields[10], fields[11], fields[12], fields[13],
+        );
+
+        let valid_id = id
+            .strip_prefix("PERF-")
+            .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_id {
+            report.error(format!(
+                "performance target row `{id}` at {display}:{at} must use `PERF-NNN` identifier"
+            ));
+        }
+        match object_format {
+            "sha1" => saw_sha1 = true,
+            "sha256" => saw_sha256 = true,
+            "sha1,sha256" => {
+                saw_sha1 = true;
+                saw_sha256 = true;
+            }
+            _ => report.error(format!(
+                "performance target row `{id}` at {display}:{at} has invalid object_format `{object_format}`"
+            )),
+        }
+        if !matches!(hot_cold, "hot" | "warm" | "cold" | "hot,cold") {
+            report.error(format!(
+                "performance target row `{id}` at {display}:{at} has invalid hot_cold_state `{hot_cold}`"
+            ));
+        }
+        if !matches!(percentile, "p50" | "p95" | "p99" | "exact" | "ratio") {
+            report.error(format!(
+                "performance target row `{id}` at {display}:{at} has invalid percentile `{percentile}`"
+            ));
+        }
+        if !(threshold.contains("<=") || threshold.contains(">=") || threshold.contains('=')) {
+            report.error(format!(
+                "performance target row `{id}` at {display}:{at} threshold `{threshold}` must state an explicit bound (`<=`, `>=`, or `=`)"
+            ));
+        }
+        if !matches!(claim_class, "CLAIM-006" | "CLAIM-005") {
+            report.error(format!(
+                "performance target row `{id}` at {display}:{at} uses forbidden claim_class `{claim_class}`; performance targets must not exceed CLAIM-005/CLAIM-006"
+            ));
+        }
+        let oracle_lower = oracle.trim().to_ascii_lowercase();
+        if oracle_lower.is_empty() || matches!(oracle_lower.as_str(), "-" | "none" | "tbd" | "todo")
+        {
+            report.error(format!(
+                "performance target row `{id}` at {display}:{at} must declare a concrete equivalence_oracle"
+            ));
+        }
+        if metric.contains("writer_throughput") && owner_bead == "frankengit-root-doctrine-x2mv.4.9"
+        {
+            saw_x2mv49_writer_row = true;
+        }
+        match fs::read_to_string(root.join(owning_suite)) {
+            Err(_) => report.error(format!(
+                "performance target row `{id}` at {display}:{at} names non-existent owning_suite `{owning_suite}`"
+            )),
+            Ok(source) => {
+                if !source
+                    .lines()
+                    .any(|line| line.trim() == "fge_kind benchmark")
+                {
+                    report.error(format!(
+                        "performance target row `{id}` at {display}:{at}: owning_suite `{owning_suite}` must declare `fge_kind benchmark`"
+                    ));
+                }
+            }
+        }
+    }
+    if row_count == 0 {
+        report.error(format!(
+            "{display} must declare at least one performance target row"
+        ));
+        return;
+    }
+    if !saw_sha1 || !saw_sha256 {
+        report.error(format!(
+            "{display} must cover both sha1 and sha256 object formats"
+        ));
+    }
+    if !saw_x2mv49_writer_row {
+        report.error(format!(
+            "{display} must bind a writer_throughput row to owner_bead `frankengit-root-doctrine-x2mv.4.9`"
+        ));
+    }
 }
 
 /// Validates `registries/release_profiles.tsv` against its profile documents and
@@ -10187,8 +10348,7 @@ impl CanonicalBody for EvidenceRecordBody {
         let workspace = empty_fixture_workspace("release-profiles");
         fs::create_dir_all(workspace.root.join("registries")).expect("create registries");
         fs::create_dir_all(workspace.root.join("docs")).expect("create docs");
-        fs::create_dir_all(workspace.root.join("scripts/e2e/manifests"))
-            .expect("create manifests");
+        fs::create_dir_all(workspace.root.join("scripts/e2e/manifests")).expect("create manifests");
         fs::write(
             workspace.root.join("docs/SINGLE_NODE_RELEASE_PROFILE.md"),
             "Excluded: frankengit-excl — Excluded feature non-claim.\n",
@@ -10215,7 +10375,11 @@ impl CanonicalBody for EvidenceRecordBody {
         .expect("write clean release_profiles");
         let mut clean = Report::new();
         check_release_profiles(&workspace.root, &mut clean);
-        assert!(clean.errors.is_empty(), "clean twin errors: {:?}", clean.errors);
+        assert!(
+            clean.errors.is_empty(),
+            "clean twin errors: {:?}",
+            clean.errors
+        );
 
         // Planted negatives: bad disposition + excluded missing non-claim + doc omission + manifest mismatch.
         fs::write(
@@ -10233,9 +10397,99 @@ impl CanonicalBody for EvidenceRecordBody {
         let mut defective = Report::new();
         check_release_profiles(&workspace.root, &mut defective);
         assert_error(&defective, "invalid release profile disposition `waived`");
-        assert_error(&defective, "excluded owner `frankengit-excl` must state an explicit non_claim");
-        assert_error(&defective, "omits excluded single-node owner `frankengit-missing-doc`");
-        assert_error(&defective, "missing required suite row for kept owner `frankengit-kept-extra`");
-        assert_error(&defective, "declares required owner `frankengit-kept` not listed as `kept`");
+        assert_error(
+            &defective,
+            "excluded owner `frankengit-excl` must state an explicit non_claim",
+        );
+        assert_error(
+            &defective,
+            "omits excluded single-node owner `frankengit-missing-doc`",
+        );
+        assert_error(
+            &defective,
+            "missing required suite row for kept owner `frankengit-kept-extra`",
+        );
+        assert_error(
+            &defective,
+            "declares required owner `frankengit-kept` not listed as `kept`",
+        );
+    }
+
+    #[test]
+    fn performance_targets_validation_checks_claim_class_oracle_suite_and_writer_binding() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repository root");
+        let mut live_report = Report::new();
+        check_performance_targets(root, &mut live_report);
+        assert!(
+            live_report.errors.is_empty(),
+            "live repository registries/performance_targets.tsv must validate cleanly: {:?}",
+            live_report.errors
+        );
+
+        let workspace = empty_fixture_workspace("perf-targets");
+        fs::create_dir_all(workspace.root.join("registries")).expect("create registries");
+        fs::create_dir_all(workspace.root.join("scripts/e2e/suites/benchmark"))
+            .expect("create benchmark dir");
+        fs::write(
+            workspace
+                .root
+                .join("scripts/e2e/suites/benchmark/perf_targets.sh"),
+            "#!/usr/bin/env bash\nfge_kind benchmark\n",
+        )
+        .expect("write benchmark suite");
+        fs::write(
+            workspace
+                .root
+                .join("scripts/e2e/suites/benchmark/not_benchmark.sh"),
+            "#!/usr/bin/env bash\nfge_kind e2e-binary\n",
+        )
+        .expect("write non-benchmark suite");
+
+        // Clean permitted twin passes.
+        fs::write(
+            workspace.root.join("registries/performance_targets.tsv"),
+            concat!(
+                "# franken-registry-v1\n",
+                "id\tmetric\tworkload\tcorpus\tobject_format\thardware_class\thot_cold_state\tpercentile\tthreshold\tclaim_class\tequivalence_oracle\towner_bead\towning_suite\tstatus\n",
+                "PERF-001\tconcurrent_writer_throughput\t4_writers\tcorpus_sha1\tsha1\tlinux_x86_64\twarm\tp99\t>= 12 pushes/min\tCLAIM-006\tfg fsck parity\tfrankengit-root-doctrine-x2mv.4.9\tscripts/e2e/suites/benchmark/perf_targets.sh\tspecified\n",
+                "PERF-002\tpush_latency_sha256\t1_writer\tcorpus_sha256\tsha256\tlinux_x86_64\tcold\tp99\t<= 2500 ms\tCLAIM-006\tfg fsck parity\tfrankengit-root-doctrine-x2mv.4.63\tscripts/e2e/suites/benchmark/perf_targets.sh\tspecified\n",
+            ),
+        )
+        .expect("write clean performance_targets");
+        let mut clean = Report::new();
+        check_performance_targets(&workspace.root, &mut clean);
+        assert!(
+            clean.errors.is_empty(),
+            "clean twin errors: {:?}",
+            clean.errors
+        );
+
+        // Planted negatives: inflated CLAIM-001, missing oracle, non-benchmark suite, missing x2mv.4.9 binding & sha256.
+        fs::write(
+            workspace.root.join("registries/performance_targets.tsv"),
+            concat!(
+                "# franken-registry-v1\n",
+                "id\tmetric\tworkload\tcorpus\tobject_format\thardware_class\thot_cold_state\tpercentile\tthreshold\tclaim_class\tequivalence_oracle\towner_bead\towning_suite\tstatus\n",
+                "BAD-1\tclone_latency\tclone\tcorpus_sha1\tsha1\tlinux_x86_64\tambient\tp90\tfast\tCLAIM-001\tnone\tfrankengit-root-doctrine-x2mv.4.63\tscripts/e2e/suites/benchmark/not_benchmark.sh\tspecified\n",
+            ),
+        )
+        .expect("write defective performance_targets");
+        let mut defective = Report::new();
+        check_performance_targets(&workspace.root, &mut defective);
+        assert_error(&defective, "must use `PERF-NNN` identifier");
+        assert_error(&defective, "has invalid hot_cold_state `ambient`");
+        assert_error(&defective, "has invalid percentile `p90`");
+        assert_error(&defective, "must state an explicit bound");
+        assert_error(&defective, "uses forbidden claim_class `CLAIM-001`");
+        assert_error(&defective, "must declare a concrete equivalence_oracle");
+        assert_error(&defective, "must declare `fge_kind benchmark`");
+        assert_error(&defective, "must cover both sha1 and sha256");
+        assert_error(
+            &defective,
+            "must bind a writer_throughput row to owner_bead `frankengit-root-doctrine-x2mv.4.9`",
+        );
     }
 }

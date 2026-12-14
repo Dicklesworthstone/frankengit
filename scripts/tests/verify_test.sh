@@ -611,6 +611,19 @@ OPERATOR_DISPATCH
         self.log.write_text("")
         self.invoke("upgrade", expected=2, changes={"TEST_UPGRADE_EXIT": "2"})
 
+    def test_perf_lane_builds_fg_and_runs_perf_targets_suite(self):
+        self.shell(
+            "scripts/e2e/suites/benchmark/perf_targets.sh",
+            'test "$FG_BIN" = "$TEST_TARGET/' + HOST + '/debug/fg"\n'
+            'test -x "$FG_BIN"\n'
+            'exit "${TEST_PERF_EXIT:-0}"\n',
+        )
+        _, rows = self.invoke("perf", expected=0, unset=("FG_BIN",))
+        build = [r for r in rows if r["kind"] == "cargo" and r["args"][0] == "build"][-1]
+        self.assertEqual(build["args"][-4:], ["-p", "fgit-cli", "--bin", "fg"])
+        self.log.write_text("")
+        self.invoke("perf", expected=7, changes={"TEST_PERF_EXIT": "7"}, unset=("FG_BIN",))
+
 unittest.main()
 PY
 "${PYTHON_BIN:-python3}" "${ROOT}/scripts/tests/test_host_integration_test.py"

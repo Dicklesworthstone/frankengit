@@ -34,3 +34,9 @@ encoder no longer carries the declaration.
 active `keep` rows register explicit product inputs outside standard crate or
 `scripts/` locations, while `rejected` `remove` rows record prohibited
 patch-transport debris and fail verification if reintroduced on disk.
+
+`performance_targets.tsv` defines the single-node performance and unit-economics
+target rows measured by `./scripts/verify.sh perf` (`LANE-014`). Every row is
+constrained to benchmark/SLO claim classes (`CLAIM-006` / `CLAIM-005`), names
+its exact equivalence oracle and owning benchmark suite, and binds writer
+throughput (`PERF-006`) directly to `frankengit-root-doctrine-x2mv.4.9`.

@@ -28,7 +28,7 @@ source "$ROOT/scripts/verify_native_tools.sh"
 echo_step() { printf '\033[1;36m==> %s\033[0m\n' "$*" >&2; }
 artifact_warning() { printf 'verify: replay artifact unavailable: %s\n' "$1" >&2 || true; }
 print_usage() {
-  printf 'usage: %s [--no-artifact] {docs|constitution|fast|e2e|operator|proof|upgrade|full|release}\n' "$0" >&2
+  printf 'usage: %s [--no-artifact] {docs|constitution|fast|e2e|operator|proof|upgrade|perf|full|release}\n' "$0" >&2
   printf 'feature lanes: exact-patch|index-maintenance|source-symbols|symbol-index|symbol-index-native|symbol-index-maintenance|review-protection|admission-tests|authority-companions|authenticated-publication|native-rebase-check|native-rebase-test|pull-request-checks|continuous-serve|tier-a|lab-admission|release-single-node\n' >&2
 }
 refuse_dormant() {
@@ -194,6 +194,22 @@ run_operator() {
   return "$source_failure"
 }
 
+run_perf() {
+  local fg_binary="${FG_BIN:-}"
+  if [[ -z "$fg_binary" || ! -x "$fg_binary" ]]; then
+    echo_step "Building fg binary for the single-node performance targets lane"
+    prepare_native_tools
+    build_native_tools -p fgit-cli --bin fg
+    fg_binary="$(native_binary_path fg)"
+    [ -x "$fg_binary" ] || {
+      printf 'verify: no returned native executable at %s\n' "$fg_binary" >&2
+      return 1
+    }
+  fi
+  echo_step "Running single-node performance targets lane against $fg_binary"
+  FG_BIN="$fg_binary" bash "$ROOT/scripts/e2e/suites/benchmark/perf_targets.sh"
+}
+
 run_full() {
   refuse_dormant "Full conformance/lab/fault/fuzz/corpus lane is not implemented yet"
 }
@@ -228,6 +244,7 @@ run_lane() {
     operator) run_operator ;;
     proof) bash "$ROOT/scripts/e2e/suites/proof/proof_lane.sh" ;;
     upgrade) "${PYTHON_BIN:-python3}" "$ROOT/scripts/verify_upgrade.py" --repo-root "$ROOT" ;;
+    perf) run_perf ;;
     full) run_full ;;
     release) run_release ;;
     # Feature lanes: thin dispatch to repository-owned verification scripts so
