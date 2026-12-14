@@ -251,9 +251,8 @@ where
     let mut started_path_ids = Vec::with_capacity(admitted_indices.len());
     for &idx in &admitted_indices {
         let ep = &endpoints[idx];
-        started_path_ids.push(ep.path_id);
         let key = live_path_effect_key(ep.path_id, input_root_bytes);
-        actor.reserve_effect(
+        if let Err(err) = actor.reserve_effect(
             broker,
             TransferEffectIntent::new(
                 key,
@@ -263,7 +262,11 @@ where
                 0,
                 ep.path_id.get().to_be_bytes().to_vec(),
             ),
-        )?;
+        ) {
+            abort_started_paths(actor, broker, &started_path_ids, input_root_bytes);
+            return Err(err);
+        }
+        started_path_ids.push(ep.path_id);
     }
 
     // Spawn concurrent Asupersync probe tasks for every admitted endpoint.
@@ -285,22 +288,28 @@ where
         active_probes.fetch_add(1, Ordering::SeqCst);
         let active_guard = ActiveProbeGuard(Arc::clone(&active_probes));
         let path_id = ep.path_id;
-        let handle = runtime_handle
-            .try_spawn(async move {
-                let _active_guard = active_guard;
-                let started = Instant::now();
-                let outcome = probe_fut.await;
-                let elapsed_micros = u64::try_from(started.elapsed().as_micros())
-                    .unwrap_or(u64::MAX)
-                    .max(1);
-                task_queue.push(ProbeArrival {
-                    path_id,
-                    outcome,
-                    elapsed_micros,
-                });
-                path_id
-            })
-            .map_err(|_| AtpRefusal::InvalidLimits)?;
+        let Ok(handle) = runtime_handle.try_spawn(async move {
+            let _active_guard = active_guard;
+            let started = Instant::now();
+            let outcome = probe_fut.await;
+            let elapsed_micros = u64::try_from(started.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            task_queue.push(ProbeArrival {
+                path_id,
+                outcome,
+                elapsed_micros,
+            });
+            path_id
+        }) else {
+            for spawned in tasks {
+                spawned.cancel.store(true, Ordering::SeqCst);
+                spawned.cancel_notify.notify_waiters();
+                let _ = spawned.handle.await;
+            }
+            abort_started_paths(actor, broker, &started_path_ids, input_root_bytes);
+            return Err(AtpRefusal::InvalidLimits);
+        };
         spawned_path_ids.insert(path_id);
         tasks.push(SpawnedProbe {
             path_id,
@@ -427,6 +436,7 @@ where
     let joined_paths: Vec<PathId> = joined_path_ids.iter().copied().collect();
     let losers_quiescent = joined_path_ids == spawned_path_ids && active_after_drain == 0;
     if !losers_quiescent {
+        abort_started_paths(actor, broker, &started_path_ids, input_root_bytes);
         let outstanding = spawned_path_ids
             .len()
             .saturating_sub(joined_path_ids.len())
@@ -462,8 +472,20 @@ where
         })
         .collect();
 
-    let limits = PathRaceLimits::new(endpoints.len(), admitted_indices.len())?;
-    let receipt = PathRacer::new(limits).race(candidates, &observations)?;
+    let limits = match PathRaceLimits::new(endpoints.len(), admitted_indices.len()) {
+        Ok(limits) => limits,
+        Err(err) => {
+            abort_started_paths(actor, broker, &started_path_ids, input_root_bytes);
+            return Err(err);
+        }
+    };
+    let receipt = match PathRacer::new(limits).race(candidates, &observations) {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            abort_started_paths(actor, broker, &started_path_ids, input_root_bytes);
+            return Err(err);
+        }
+    };
 
     // Settle durable PathAttempt obligations in broker: abort every loser, commit winner.
     for &loser in receipt.drained_losers() {
@@ -575,6 +597,21 @@ pub(crate) fn rebuild_persisted_path_race(
     };
     let limits = PathRaceLimits::new(candidates.len(), started_paths.len())?;
     PathRacer::new(limits).race(candidates, &observations)
+}
+
+fn abort_started_paths(
+    actor: &mut TransferActor,
+    broker: &mut impl TransferEffectBroker,
+    started_path_ids: &[PathId],
+    input_root_bytes: [u8; 32],
+) {
+    for &path_id in started_path_ids {
+        let _ = actor.abort_effect(
+            broker,
+            live_path_effect_key(path_id, input_root_bytes),
+            TransferAbortReason::Cancelled,
+        );
+    }
 }
 
 pub(crate) fn live_path_effect_key(path: PathId, input_root_bytes: [u8; 32]) -> TransferEffectKey {

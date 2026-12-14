@@ -971,91 +971,117 @@ impl OneNode {
         if use_compact_v2 {
             // Compact v2 path: basis-tip + optional 1-RTT IBLT reconciliation +
             // thin-delta / in-segment-delta + single-stream DEFLATE (`FGATPP02`).
-            let (known_common, valid_tips) = resolve_known_common_for_compact(
-                self.object_format,
-                &source,
-                selected.selected_closure().closure(),
-                &ids,
-                decoded_inventory.as_ref(),
-                &pack_limits,
-            )?;
+            let step_res: Result<_, StepOutcomeError> = (|| {
+                let (known_common, valid_tips) = resolve_known_common_for_compact(
+                    self.object_format,
+                    &source,
+                    selected.selected_closure().closure(),
+                    &ids,
+                    decoded_inventory.as_ref(),
+                    &pack_limits,
+                )?;
 
-            let mut missing_objects: Vec<(GitOid, ObjectType, Vec<u8>)> = Vec::new();
-            let mut missing_oids_sorted: Vec<GitOid> = Vec::new();
-            let mut total_logical_bytes = 0u64;
-            let mut cache_hits = 0usize;
-            let cache_principal = PrincipalId::from_bytes(*self.repository_id.as_bytes());
-            let cache_grant =
-                repository_cache_grant(self.tenant_id, self.repository_id, cache_principal, 1)?;
-            let cache_context = CacheAccessContext::new(
-                cache_principal,
-                self.tenant_id,
-                self.repository_id,
-                None,
-                CacheEpoch::new(1),
-            );
+                let mut missing_objects: Vec<(GitOid, ObjectType, Vec<u8>)> = Vec::new();
+                let mut missing_oids_sorted: Vec<GitOid> = Vec::new();
+                let mut total_logical_bytes = 0u64;
+                let mut cache_hits = 0usize;
+                let cache_principal = PrincipalId::from_bytes(*self.repository_id.as_bytes());
+                let cache_grant =
+                    repository_cache_grant(self.tenant_id, self.repository_id, cache_principal, 1)?;
+                let cache_context = CacheAccessContext::new(
+                    cache_principal,
+                    self.tenant_id,
+                    self.repository_id,
+                    None,
+                    CacheEpoch::new(1),
+                );
 
-            for &oid in &ids {
-                if !live() {
-                    return Err(cancel_actor(&mut actor, &mut broker));
-                }
-                if known_common.contains(&oid) {
-                    continue;
-                }
-                let (kind, body) = source
-                    .read_object(&oid)
-                    .map_err(|_| AtpTransferRefusal::RefUnavailable)?;
-                total_logical_bytes = total_logical_bytes
-                    .checked_add(u64::try_from(body.len()).unwrap_or(u64::MAX))
-                    .ok_or(AtpTransferRefusal::InvalidQuery("logical byte overflow"))?;
-                let pid = TransferPayload::new(body.clone())
-                    .map_err(AtpTransferRefusal::Atp)?
-                    .identity();
-                if let Ok(mut cache) = self.atp_transfer_cache.inner.lock() {
-                    match cache.read_shareable(&cache_grant, cache_context, pid) {
-                        Ok(CacheLookup::Hit { .. }) => {
-                            cache_hits = cache_hits.saturating_add(1);
-                        }
-                        Ok(CacheLookup::Miss) => {
-                            let _ = cache.store_shareable(
-                                &cache_grant,
-                                cache_context,
-                                source_peer,
-                                CachePieceCandidate::new(pid, body.clone()),
-                            );
-                        }
-                        Err(_) => {}
+                for &oid in &ids {
+                    if !live() {
+                        return Err(StepOutcomeError::Cancelled);
                     }
+                    if known_common.contains(&oid) {
+                        continue;
+                    }
+                    let (kind, body) = source
+                        .read_object(&oid)
+                        .map_err(|_| AtpTransferRefusal::RefUnavailable)?;
+                    total_logical_bytes = total_logical_bytes
+                        .checked_add(u64::try_from(body.len()).unwrap_or(u64::MAX))
+                        .ok_or(AtpTransferRefusal::InvalidQuery("logical byte overflow"))?;
+                    let pid = TransferPayload::new(body.clone())
+                        .map_err(AtpTransferRefusal::Atp)?
+                        .identity();
+                    if let Ok(mut cache) = self.atp_transfer_cache.inner.lock() {
+                        match cache.read_shareable(&cache_grant, cache_context, pid) {
+                            Ok(CacheLookup::Hit { .. }) => {
+                                cache_hits = cache_hits.saturating_add(1);
+                            }
+                            Ok(CacheLookup::Miss) => {
+                                let _ = cache.store_shareable(
+                                    &cache_grant,
+                                    cache_context,
+                                    source_peer,
+                                    CachePieceCandidate::new(pid, body.clone()),
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    missing_oids_sorted.push(oid);
+                    missing_objects.push((oid, kind, body));
                 }
-                missing_oids_sorted.push(oid);
-                missing_objects.push((oid, kind, body));
-            }
-            missing_oids_sorted.sort();
+                missing_oids_sorted.sort();
 
-            // Gather prioritized common receiver bases (tip commit -> root tree ->
-            // direct children first) for thin-delta compression!
-            let common_bases = if allow_compression && !missing_objects.is_empty() {
-                collect_prioritized_common_bases(&source, &valid_tips, &known_common, &mut live)
-            } else {
-                Vec::new()
+                // Gather prioritized common receiver bases (tip commit -> root tree ->
+                // direct children first) for thin-delta compression!
+                let common_bases = if allow_compression && !missing_objects.is_empty() {
+                    collect_prioritized_common_bases(&source, &valid_tips, &known_common, &mut live)
+                } else {
+                    Vec::new()
+                };
+
+                let (segment_bytes, segment_compressed, compact_stats) =
+                    encode_compact_delta_segment(
+                        self.object_format,
+                        &missing_objects,
+                        &common_bases,
+                        allow_compression,
+                        &pack_limits,
+                        &mut live,
+                    )?;
+
+                let m_digest = compact_package_digest(
+                    self.repository_id,
+                    self.object_format,
+                    &advertised_refs,
+                    &missing_oids_sorted,
+                    ids.len() as u32,
+                );
+                Ok((
+                    missing_objects,
+                    total_logical_bytes,
+                    cache_hits,
+                    segment_bytes,
+                    segment_compressed,
+                    compact_stats,
+                    m_digest,
+                ))
+            })();
+            let (
+                missing_objects,
+                total_logical_bytes,
+                cache_hits,
+                segment_bytes,
+                segment_compressed,
+                compact_stats,
+                m_digest,
+            ) = match step_res {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err(settle_step_error(&mut actor, &mut broker, encode_key, err));
+                }
             };
-
-            let (segment_bytes, segment_compressed, compact_stats) = encode_compact_delta_segment(
-                self.object_format,
-                &missing_objects,
-                &common_bases,
-                allow_compression,
-                &pack_limits,
-                &mut live,
-            )?;
-
-            let m_digest = compact_package_digest(
-                self.repository_id,
-                self.object_format,
-                &advertised_refs,
-                &missing_oids_sorted,
-                ids.len() as u32,
-            );
             let encode_receipt = TransferEffectReceipt::from_bytes(m_digest);
             actor.commit_effect(&mut broker, encode_key, encode_receipt)?;
             actor.acknowledge_effect(&mut broker, encode_key, encode_receipt)?;
@@ -1152,100 +1178,123 @@ impl OneNode {
 
         // Standard v1 (`FGATPP01`) export path (backward-compatible & deterministic
         // full-closure uncompressed fallback lane).
-        let have_from_wire = match decoded_inventory {
-            Some(WireDecodedInventory::V1(env)) => Some(env.have),
-            _ => None,
-        };
-        let mut entries = Vec::with_capacity(ids.len());
-        let mut payloads_by_content: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
-        let mut total_logical_bytes = 0_u64;
-        for oid in &ids {
-            if !live() {
-                return Err(cancel_actor(&mut actor, &mut broker));
-            }
-            let (kind, body) = source
-                .read_object(oid)
-                .map_err(|_| AtpTransferRefusal::RefUnavailable)?;
-            total_logical_bytes = total_logical_bytes
-                .checked_add(u64::try_from(body.len()).unwrap_or(u64::MAX))
-                .ok_or(AtpTransferRefusal::InvalidQuery("logical byte overflow"))?;
-            let entry =
-                TransferObjectEntry::from_payload(*oid, fabric_object_kind(kind), &body, None)?;
-            payloads_by_content
-                .entry(entry.payload_identity())
-                .or_insert(body);
-            entries.push(entry);
-        }
-        entries.sort_by_key(TransferObjectEntry::identity);
-        let manifest = TransferManifest::new(
-            self.repository_id,
-            self.object_format,
-            unique_roots.clone(),
-            entries,
-            query.limits,
-        )?;
-        let m_digest = manifest_digest(&manifest);
-
-        let effective_have = if controller_fallback.is_some() {
-            HaveSummary::exact_objects(Vec::new(), query.limits)?
-        } else {
-            match have_from_wire {
-                Some(have) => have,
-                None => HaveSummary::exact_objects(Vec::new(), query.limits)?,
-            }
-        };
-
-        let plan = PlanSelector::new(query.limits).select(
-            &manifest,
-            &source_caps,
-            &receiver_caps,
-            &effective_have,
-        );
-
-        let cache_principal = PrincipalId::from_bytes(*self.repository_id.as_bytes());
-        let cache_grant =
-            repository_cache_grant(self.tenant_id, self.repository_id, cache_principal, 1)?;
-        let cache_context = CacheAccessContext::new(
-            cache_principal,
-            self.tenant_id,
-            self.repository_id,
-            None,
-            CacheEpoch::new(1),
-        );
-
-        let mut wire_payloads = Vec::with_capacity(plan.payloads().len());
-        let mut compressed_payload_count = 0_usize;
-        let mut cache_hits = 0_usize;
-        for planned in plan.payloads() {
-            if !live() {
-                return Err(cancel_actor(&mut actor, &mut broker));
-            }
-            let pid = planned.payload_identity();
-            let raw = payloads_by_content
-                .get(&pid)
-                .ok_or(AtpTransferRefusal::RefUnavailable)?;
-            if let Ok(mut cache) = self.atp_transfer_cache.inner.lock() {
-                match cache.read_shareable(&cache_grant, cache_context, pid) {
-                    Ok(CacheLookup::Hit { .. }) => {
-                        cache_hits = cache_hits.saturating_add(1);
-                    }
-                    Ok(CacheLookup::Miss) => {
-                        let _ = cache.store_shareable(
-                            &cache_grant,
-                            cache_context,
-                            source_peer,
-                            CachePieceCandidate::new(pid, raw.clone()),
-                        );
-                    }
-                    Err(_) => {}
+        let v1_step: Result<_, StepOutcomeError> = (|| {
+            let have_from_wire = match decoded_inventory {
+                Some(WireDecodedInventory::V1(env)) => Some(env.have),
+                _ => None,
+            };
+            let mut entries = Vec::with_capacity(ids.len());
+            let mut payloads_by_content: BTreeMap<[u8; 32], Vec<u8>> = BTreeMap::new();
+            let mut total_logical_bytes = 0_u64;
+            for oid in &ids {
+                if !live() {
+                    return Err(StepOutcomeError::Cancelled);
                 }
+                let (kind, body) = source
+                    .read_object(oid)
+                    .map_err(|_| AtpTransferRefusal::RefUnavailable)?;
+                total_logical_bytes = total_logical_bytes
+                    .checked_add(u64::try_from(body.len()).unwrap_or(u64::MAX))
+                    .ok_or(AtpTransferRefusal::InvalidQuery("logical byte overflow"))?;
+                let entry =
+                    TransferObjectEntry::from_payload(*oid, fabric_object_kind(kind), &body, None)?;
+                payloads_by_content
+                    .entry(entry.payload_identity())
+                    .or_insert(body);
+                entries.push(entry);
             }
-            let record = compress_wire_payload(pid, raw, allow_compression)?;
-            if record.compressed {
-                compressed_payload_count = compressed_payload_count.saturating_add(1);
+            entries.sort_by_key(TransferObjectEntry::identity);
+            let manifest = TransferManifest::new(
+                self.repository_id,
+                self.object_format,
+                unique_roots.clone(),
+                entries,
+                query.limits,
+            )?;
+            let m_digest = manifest_digest(&manifest);
+
+            let effective_have = if controller_fallback.is_some() {
+                HaveSummary::exact_objects(Vec::new(), query.limits)?
+            } else {
+                match have_from_wire {
+                    Some(have) => have,
+                    None => HaveSummary::exact_objects(Vec::new(), query.limits)?,
+                }
+            };
+
+            let plan = PlanSelector::new(query.limits).select(
+                &manifest,
+                &source_caps,
+                &receiver_caps,
+                &effective_have,
+            );
+
+            let cache_principal = PrincipalId::from_bytes(*self.repository_id.as_bytes());
+            let cache_grant =
+                repository_cache_grant(self.tenant_id, self.repository_id, cache_principal, 1)?;
+            let cache_context = CacheAccessContext::new(
+                cache_principal,
+                self.tenant_id,
+                self.repository_id,
+                None,
+                CacheEpoch::new(1),
+            );
+
+            let mut wire_payloads = Vec::with_capacity(plan.payloads().len());
+            let mut compressed_payload_count = 0_usize;
+            let mut cache_hits = 0_usize;
+            for planned in plan.payloads() {
+                if !live() {
+                    return Err(StepOutcomeError::Cancelled);
+                }
+                let pid = planned.payload_identity();
+                let raw = payloads_by_content
+                    .get(&pid)
+                    .ok_or(AtpTransferRefusal::RefUnavailable)?;
+                if let Ok(mut cache) = self.atp_transfer_cache.inner.lock() {
+                    match cache.read_shareable(&cache_grant, cache_context, pid) {
+                        Ok(CacheLookup::Hit { .. }) => {
+                            cache_hits = cache_hits.saturating_add(1);
+                        }
+                        Ok(CacheLookup::Miss) => {
+                            let _ = cache.store_shareable(
+                                &cache_grant,
+                                cache_context,
+                                source_peer,
+                                CachePieceCandidate::new(pid, raw.clone()),
+                            );
+                        }
+                        Err(_) => {}
+                    }
+                }
+                let record = compress_wire_payload(pid, raw, allow_compression)?;
+                if record.compressed {
+                    compressed_payload_count = compressed_payload_count.saturating_add(1);
+                }
+                wire_payloads.push(record);
             }
-            wire_payloads.push(record);
-        }
+            Ok((
+                total_logical_bytes,
+                manifest,
+                m_digest,
+                plan,
+                wire_payloads,
+                compressed_payload_count,
+                cache_hits,
+            ))
+        })();
+        let (
+            total_logical_bytes,
+            manifest,
+            m_digest,
+            plan,
+            wire_payloads,
+            compressed_payload_count,
+            cache_hits,
+        ) = match v1_step {
+            Ok(v) => v,
+            Err(err) => return Err(settle_step_error(&mut actor, &mut broker, encode_key, err)),
+        };
 
         let encode_receipt = TransferEffectReceipt::from_bytes(m_digest);
         actor.commit_effect(&mut broker, encode_key, encode_receipt)?;
@@ -2055,136 +2104,145 @@ impl OneNode {
                     ),
                 )?;
 
-                // Decode any exact repair records into a lookup map for missing thin bases.
-                let mut repair_payloads_by_oid: BTreeMap<GitOid, (ObjectType, Vec<u8>)> =
-                    BTreeMap::new();
-                for repair_bytes in &query.repair_packages {
-                    total_wire_bytes = total_wire_bytes.saturating_add(repair_bytes.len());
-                    let repair = decode_repair_package(repair_bytes, query.limits)?;
-                    if repair.object_format != self.object_format {
-                        return Err(AtpTransferRefusal::ObjectFormatMismatch);
-                    }
-                    for record in repair.payloads {
-                        let raw = decode_wire_payload(&record, query.limits.max_payload_bytes())?;
-                        for kind in [
-                            ObjectType::Commit,
-                            ObjectType::Tree,
-                            ObjectType::Blob,
-                            ObjectType::Tag,
-                        ] {
-                            let oid = fgit_crypto::git_object_id(
-                                self.object_format,
-                                match kind {
-                                    ObjectType::Commit => fgit_crypto::GitObjectKind::Commit,
-                                    ObjectType::Tree => fgit_crypto::GitObjectKind::Tree,
-                                    ObjectType::Blob => fgit_crypto::GitObjectKind::Blob,
-                                    ObjectType::Tag => fgit_crypto::GitObjectKind::Tag,
-                                },
-                                &raw,
-                            );
-                            repair_payloads_by_oid.insert(oid, (kind, raw.clone()));
+                // Decode any exact repair records into a lookup map for missing thin bases,
+                // guaranteeing `decode_key` is aborted on ANY error before commit.
+                let v2_decode_step: Result<_, StepOutcomeError> = (|| {
+                    let mut repair_payloads_by_oid: BTreeMap<GitOid, (ObjectType, Vec<u8>)> =
+                        BTreeMap::new();
+                    for repair_bytes in &query.repair_packages {
+                        total_wire_bytes = total_wire_bytes.saturating_add(repair_bytes.len());
+                        let repair = decode_repair_package(repair_bytes, query.limits)?;
+                        if repair.object_format != self.object_format {
+                            return Err(AtpTransferRefusal::ObjectFormatMismatch.into());
+                        }
+                        for record in repair.payloads {
+                            let raw =
+                                decode_wire_payload(&record, query.limits.max_payload_bytes())?;
+                            for kind in [
+                                ObjectType::Commit,
+                                ObjectType::Tree,
+                                ObjectType::Blob,
+                                ObjectType::Tag,
+                            ] {
+                                let oid = fgit_crypto::git_object_id(
+                                    self.object_format,
+                                    match kind {
+                                        ObjectType::Commit => fgit_crypto::GitObjectKind::Commit,
+                                        ObjectType::Tree => fgit_crypto::GitObjectKind::Tree,
+                                        ObjectType::Blob => fgit_crypto::GitObjectKind::Blob,
+                                        ObjectType::Tag => fgit_crypto::GitObjectKind::Tag,
+                                    },
+                                    &raw,
+                                );
+                                repair_payloads_by_oid.insert(oid, (kind, raw.clone()));
+                            }
                         }
                     }
-                }
 
-                let decoded_objects = match decode_compact_delta_segment(
-                    self.object_format,
-                    compact_pkg.segment_compressed,
-                    usize::try_from(compact_pkg.segment_uncompressed_len)
-                        .map_err(|_| AtpTransferRefusal::InvalidQuery("segment len"))?,
-                    &compact_pkg.segment_bytes,
-                    &pack_limits,
-                    |base_oid| {
-                        if visible.objects().contains(&base_oid) {
-                            source.read_object(&base_oid).ok()
-                        } else {
-                            repair_payloads_by_oid.get(&base_oid).cloned()
+                    let decoded_objects = decode_compact_delta_segment(
+                        self.object_format,
+                        compact_pkg.segment_compressed,
+                        usize::try_from(compact_pkg.segment_uncompressed_len)
+                            .map_err(|_| AtpTransferRefusal::InvalidQuery("segment len"))?,
+                        &compact_pkg.segment_bytes,
+                        &pack_limits,
+                        |base_oid| {
+                            if visible.objects().contains(&base_oid) {
+                                source.read_object(&base_oid).ok()
+                            } else {
+                                repair_payloads_by_oid.get(&base_oid).cloned()
+                            }
+                        },
+                        &mut live,
+                    )?;
+
+                    // Verify every reconstructed object via TrustScopedTransferCache +
+                    // native SHA-1/SHA-256 GitOid & ObjectEnvelope verification.
+                    let mut reconstructed_by_oid: BTreeMap<GitOid, (ObjectType, VerifiedObject)> =
+                        BTreeMap::new();
+                    let mut reconstructed_oids_sorted = Vec::with_capacity(decoded_objects.len());
+                    for (oid, obj_type, body) in decoded_objects {
+                        if !live() {
+                            return Err(StepOutcomeError::Cancelled);
                         }
-                    },
-                    &mut live,
-                ) {
-                    Ok(objs) => objs,
-                    Err(err) => {
-                        let _ = actor.abort_effect(
-                            &mut broker,
-                            decode_key,
-                            TransferAbortReason::Cancelled,
-                        );
-                        let _ = actor.begin_finalization();
-                        let _ = actor.close();
-                        return Err(AtpTransferRefusal::Wire(err));
-                    }
-                };
-
-                // Verify every reconstructed object via TrustScopedTransferCache +
-                // native SHA-1/SHA-256 GitOid & ObjectEnvelope verification.
-                let mut reconstructed_by_oid: BTreeMap<GitOid, (ObjectType, VerifiedObject)> =
-                    BTreeMap::new();
-                let mut reconstructed_oids_sorted = Vec::with_capacity(decoded_objects.len());
-                for (oid, obj_type, body) in decoded_objects {
-                    if !live() {
-                        return Err(cancel_actor(&mut actor, &mut broker));
-                    }
-                    let pid = TransferPayload::new(body.clone())
-                        .map_err(AtpTransferRefusal::Atp)?
-                        .identity();
-                    {
-                        let mut cache =
-                            self.atp_transfer_cache.inner.lock().map_err(|_| {
+                        let pid = TransferPayload::new(body.clone())
+                            .map_err(AtpTransferRefusal::Atp)?
+                            .identity();
+                        {
+                            let mut cache = self.atp_transfer_cache.inner.lock().map_err(|_| {
                                 AtpTransferRefusal::InvalidQuery("cache lock poisoned")
                             })?;
-                        match cache.read_shareable(&cache_grant, cache_context, pid)? {
-                            CacheLookup::Hit { payload, .. }
-                                if payload.bytes() == body.as_slice() =>
-                            {
-                                cache_hits = cache_hits.saturating_add(1);
-                            }
-                            CacheLookup::Hit { .. } | CacheLookup::Miss => {
-                                match cache.store_shareable(
-                                    &cache_grant,
-                                    cache_context,
-                                    compact_pkg.source_peer,
-                                    CachePieceCandidate::new(pid, body.clone()),
-                                ) {
-                                    Ok(CacheWriteReceipt::Stored { .. }) => {
-                                        cache_writes = cache_writes.saturating_add(1);
+                            match cache.read_shareable(&cache_grant, cache_context, pid)? {
+                                CacheLookup::Hit { payload, .. }
+                                    if payload.bytes() == body.as_slice() =>
+                                {
+                                    cache_hits = cache_hits.saturating_add(1);
+                                }
+                                CacheLookup::Hit { .. } | CacheLookup::Miss => {
+                                    match cache.store_shareable(
+                                        &cache_grant,
+                                        cache_context,
+                                        compact_pkg.source_peer,
+                                        CachePieceCandidate::new(pid, body.clone()),
+                                    ) {
+                                        Ok(CacheWriteReceipt::Stored { .. }) => {
+                                            cache_writes = cache_writes.saturating_add(1);
+                                        }
+                                        Ok(CacheWriteReceipt::Quarantined { penalty, .. }) => {
+                                            return Err(
+                                                AtpTransferRefusal::PoisonedPayloadQuarantined {
+                                                    peer: compact_pkg.source_peer,
+                                                    penalty,
+                                                }
+                                                .into(),
+                                            );
+                                        }
+                                        Err(CacheRefusal::CandidateTooLarge { .. }) => {}
+                                        Err(other) => {
+                                            return Err(AtpTransferRefusal::Cache(other).into());
+                                        }
                                     }
-                                    Ok(CacheWriteReceipt::Quarantined { penalty, .. }) => {
-                                        return Err(
-                                            AtpTransferRefusal::PoisonedPayloadQuarantined {
-                                                peer: compact_pkg.source_peer,
-                                                penalty,
-                                            },
-                                        );
-                                    }
-                                    Err(CacheRefusal::CandidateTooLarge { .. }) => {}
-                                    Err(other) => return Err(AtpTransferRefusal::Cache(other)),
                                 }
                             }
                         }
+                        let verified = self.verified_git_object(obj_type, body).map_err(|_| {
+                            AtpTransferRefusal::Atp(AtpRefusal::NativeObjectIdentityMismatch {
+                                identity: oid,
+                            })
+                        })?;
+                        if verified.identity() != oid {
+                            return Err(AtpTransferRefusal::Atp(
+                                AtpRefusal::NativeObjectIdentityMismatch { identity: oid },
+                            )
+                            .into());
+                        }
+                        reconstructed_oids_sorted.push(oid);
+                        reconstructed_by_oid.insert(oid, (obj_type, verified));
                     }
-                    let verified = self.verified_git_object(obj_type, body).map_err(|_| {
-                        AtpTransferRefusal::Atp(AtpRefusal::NativeObjectIdentityMismatch {
-                            identity: oid,
-                        })
-                    })?;
-                    if verified.identity() != oid {
-                        return Err(AtpTransferRefusal::Atp(
-                            AtpRefusal::NativeObjectIdentityMismatch { identity: oid },
-                        ));
-                    }
-                    reconstructed_oids_sorted.push(oid);
-                    reconstructed_by_oid.insert(oid, (obj_type, verified));
-                }
-                reconstructed_oids_sorted.sort();
+                    reconstructed_oids_sorted.sort();
 
-                m_digest = compact_package_digest(
-                    compact_pkg.repository_id,
-                    compact_pkg.object_format,
-                    &compact_pkg.advertised_refs,
-                    &reconstructed_oids_sorted,
-                    compact_pkg.total_closure_objects,
-                );
+                    let digest = compact_package_digest(
+                        compact_pkg.repository_id,
+                        compact_pkg.object_format,
+                        &compact_pkg.advertised_refs,
+                        &reconstructed_oids_sorted,
+                        compact_pkg.total_closure_objects,
+                    );
+                    Ok((repair_payloads_by_oid, reconstructed_by_oid, digest))
+                })();
+                let (repair_payloads_by_oid, reconstructed_by_oid, computed_digest) =
+                    match v2_decode_step {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Err(settle_step_error(
+                                &mut actor,
+                                &mut broker,
+                                decode_key,
+                                err,
+                            ));
+                        }
+                    };
+                m_digest = computed_digest;
                 let decode_receipt = TransferEffectReceipt::from_bytes(m_digest);
                 actor.commit_effect(&mut broker, decode_key, decode_receipt)?;
                 actor.acknowledge_effect(&mut broker, decode_key, decode_receipt)?;
@@ -2348,53 +2406,65 @@ impl OneNode {
                     ),
                 )?;
 
-                let mut transfer_payloads = Vec::with_capacity(all_wire_records.len());
-                for (claimed_identity, record) in &all_wire_records {
-                    if !live() {
-                        return Err(cancel_actor(&mut actor, &mut broker));
-                    }
-                    let raw = decode_wire_payload(record, query.limits.max_payload_bytes())?;
-                    {
-                        let mut cache =
-                            self.atp_transfer_cache.inner.lock().map_err(|_| {
+                let v1_decode_step: Result<Vec<TransferPayload>, StepOutcomeError> = (|| {
+                    let mut transfer_payloads = Vec::with_capacity(all_wire_records.len());
+                    for (claimed_identity, record) in &all_wire_records {
+                        if !live() {
+                            return Err(StepOutcomeError::Cancelled);
+                        }
+                        let raw = decode_wire_payload(record, query.limits.max_payload_bytes())?;
+                        {
+                            let mut cache = self.atp_transfer_cache.inner.lock().map_err(|_| {
                                 AtpTransferRefusal::InvalidQuery("cache lock poisoned")
                             })?;
-                        match cache.read_shareable(
-                            &cache_grant,
-                            cache_context,
-                            *claimed_identity,
-                        )? {
-                            CacheLookup::Hit { payload, .. }
-                                if payload.bytes() == raw.as_slice() =>
-                            {
-                                cache_hits = cache_hits.saturating_add(1);
-                            }
-                            CacheLookup::Hit { .. } | CacheLookup::Miss => {
-                                match cache.store_shareable(
-                                    &cache_grant,
-                                    cache_context,
-                                    package.source_peer,
-                                    CachePieceCandidate::new(*claimed_identity, raw.clone()),
-                                ) {
-                                    Ok(CacheWriteReceipt::Stored { .. }) => {
-                                        cache_writes = cache_writes.saturating_add(1);
+                            match cache.read_shareable(
+                                &cache_grant,
+                                cache_context,
+                                *claimed_identity,
+                            )? {
+                                CacheLookup::Hit { payload, .. }
+                                    if payload.bytes() == raw.as_slice() =>
+                                {
+                                    cache_hits = cache_hits.saturating_add(1);
+                                }
+                                CacheLookup::Hit { .. } | CacheLookup::Miss => {
+                                    match cache.store_shareable(
+                                        &cache_grant,
+                                        cache_context,
+                                        package.source_peer,
+                                        CachePieceCandidate::new(*claimed_identity, raw.clone()),
+                                    ) {
+                                        Ok(CacheWriteReceipt::Stored { .. }) => {
+                                            cache_writes = cache_writes.saturating_add(1);
+                                        }
+                                        Ok(CacheWriteReceipt::Quarantined { penalty, .. }) => {
+                                            return Err(
+                                                AtpTransferRefusal::PoisonedPayloadQuarantined {
+                                                    peer: package.source_peer,
+                                                    penalty,
+                                                }
+                                                .into(),
+                                            );
+                                        }
+                                        Err(CacheRefusal::CandidateTooLarge { .. }) => {}
+                                        Err(other) => {
+                                            return Err(AtpTransferRefusal::Cache(other).into());
+                                        }
                                     }
-                                    Ok(CacheWriteReceipt::Quarantined { penalty, .. }) => {
-                                        return Err(
-                                            AtpTransferRefusal::PoisonedPayloadQuarantined {
-                                                peer: package.source_peer,
-                                                penalty,
-                                            },
-                                        );
-                                    }
-                                    Err(CacheRefusal::CandidateTooLarge { .. }) => {}
-                                    Err(other) => return Err(AtpTransferRefusal::Cache(other)),
                                 }
                             }
                         }
+                        transfer_payloads.push(TransferPayload::new(raw)?);
                     }
-                    transfer_payloads.push(TransferPayload::new(raw)?);
-                }
+                    Ok(transfer_payloads)
+                })(
+                );
+                let transfer_payloads = match v1_decode_step {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return Err(settle_step_error(&mut actor, &mut broker, decode_key, err));
+                    }
+                };
 
                 let decode_receipt = TransferEffectReceipt::from_bytes(m_digest);
                 actor.commit_effect(&mut broker, decode_key, decode_receipt)?;
@@ -2521,110 +2591,118 @@ impl OneNode {
             ),
         )?;
 
-        if !live() {
-            return Err(cancel_actor(&mut actor, &mut broker));
-        }
+        let stage_admit_step: Result<AdmissionResult, StepOutcomeError> = async {
+            if !live() {
+                return Err(StepOutcomeError::Cancelled);
+            }
 
-        // Stage newly reconstructed objects privately into ReceiveStaging in
-        // bounded batches of <= 1024 objects.
-        let staging = ReceiveStaging::default();
-        staged_verified_objects.sort_by_key(VerifiedObject::identity);
-        for chunk in staged_verified_objects.chunks(1024) {
+            // Stage newly reconstructed objects privately into ReceiveStaging in
+            // bounded batches of <= 1024 objects.
+            let staging = ReceiveStaging::default();
+            staged_verified_objects.sort_by_key(VerifiedObject::identity);
+            for chunk in staged_verified_objects.chunks(1024) {
+                if !live() {
+                    drop(staging);
+                    return Err(StepOutcomeError::Cancelled);
+                }
+                staging
+                    .stage(self, chunk, &mut live)
+                    .map_err(|e| AtpTransferRefusal::Node(Box::new(e)))?;
+            }
+
             if !live() {
                 drop(staging);
-                return Err(cancel_actor(&mut actor, &mut broker));
+                return Err(StepOutcomeError::Cancelled);
             }
-            staging
-                .stage(self, chunk, &mut live)
-                .map_err(|e| AtpTransferRefusal::Node(Box::new(e)))?;
-        }
 
-        if !live() {
-            drop(staging);
-            return Err(cancel_actor(&mut actor, &mut broker));
-        }
-
-        let closure = PermittedObjectClosure::new(combined_closure);
-        let object_closure_root = permitted_object_closure_root(&closure)
-            .map_err(|_| AtpTransferRefusal::InvalidQuery("canonical object closure"))?;
-        let absent = match self.object_format {
-            GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::ZERO),
-            GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::ZERO),
-        };
-        let updates = commands
-            .iter()
-            .map(|command| {
-                let ProposedNew::Update(new) = command.proposed_new else {
-                    return Err(AtpTransferRefusal::InvalidQuery("ATP update required"));
-                };
-                let old = match command.expected_old {
-                    ExpectedOld::Absent => absent,
-                    ExpectedOld::Exactly(old) => old,
-                    ExpectedOld::Unspecified => {
-                        return Err(AtpTransferRefusal::InvalidQuery("exact lease required"));
-                    }
-                };
-                Ok(SourceRefUpdate {
-                    old,
-                    new,
-                    ref_name: command.name.as_bytes().to_vec(),
+            let closure = PermittedObjectClosure::new(combined_closure);
+            let object_closure_root = permitted_object_closure_root(&closure)
+                .map_err(|_| AtpTransferRefusal::InvalidQuery("canonical object closure"))?;
+            let absent = match self.object_format {
+                GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::ZERO),
+                GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::ZERO),
+            };
+            let updates = commands
+                .iter()
+                .map(|command| {
+                    let ProposedNew::Update(new) = command.proposed_new else {
+                        return Err(AtpTransferRefusal::InvalidQuery("ATP update required"));
+                    };
+                    let old = match command.expected_old {
+                        ExpectedOld::Absent => absent,
+                        ExpectedOld::Exactly(old) => old,
+                        ExpectedOld::Unspecified => {
+                            return Err(AtpTransferRefusal::InvalidQuery("exact lease required"));
+                        }
+                    };
+                    Ok(SourceRefUpdate {
+                        old,
+                        new,
+                        ref_name: command.name.as_bytes().to_vec(),
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, AtpTransferRefusal>>()?;
+                .collect::<Result<Vec<_>, AtpTransferRefusal>>()?;
 
-        let source_receipt = SourceImportReceipt {
-            object_format: self.object_format,
-            object_count: u32::try_from(closure.objects().len())
-                .map_err(|_| AtpTransferRefusal::InvalidQuery("object count overflow"))?,
-            delete_only: false,
-            origin: SourceImportOrigin::AtpGitTransfer {
-                manifest_digest: m_digest,
-                reused_objects: u32::try_from(reused_oids.len())
-                    .map_err(|_| AtpTransferRefusal::InvalidQuery("reused count overflow"))?,
-                staged_objects: u32::try_from(staged_oids.len())
-                    .map_err(|_| AtpTransferRefusal::InvalidQuery("staged count overflow"))?,
-                reused_closure_root,
-            },
-        };
-        let validated = validate_source_import_at_basis(
-            &updates,
-            &source_receipt,
-            ValidatedClosure {
-                object_closure_root,
-                objects: closure.objects().clone(),
-            },
-            materialized.basis(),
-        )
-        .map_err(|_| AtpTransferRefusal::InvalidQuery("basis-bound ATP closure"))?;
+            let source_receipt = SourceImportReceipt {
+                object_format: self.object_format,
+                object_count: u32::try_from(closure.objects().len())
+                    .map_err(|_| AtpTransferRefusal::InvalidQuery("object count overflow"))?,
+                delete_only: false,
+                origin: SourceImportOrigin::AtpGitTransfer {
+                    manifest_digest: m_digest,
+                    reused_objects: u32::try_from(reused_oids.len())
+                        .map_err(|_| AtpTransferRefusal::InvalidQuery("reused count overflow"))?,
+                    staged_objects: u32::try_from(staged_oids.len())
+                        .map_err(|_| AtpTransferRefusal::InvalidQuery("staged count overflow"))?,
+                    reused_closure_root,
+                },
+            };
+            let validated = validate_source_import_at_basis(
+                &updates,
+                &source_receipt,
+                ValidatedClosure {
+                    object_closure_root,
+                    objects: closure.objects().clone(),
+                },
+                materialized.basis(),
+            )
+            .map_err(|_| AtpTransferRefusal::InvalidQuery("basis-bound ATP closure"))?;
 
-        if !live() {
-            drop(staging);
-            return Err(cancel_actor(&mut actor, &mut broker));
+            if !live() {
+                drop(staging);
+                return Err(StepOutcomeError::Cancelled);
+            }
+
+            let context = AdmissionContext {
+                head_key: self.head_key.clone(),
+                tenant_id: self.tenant_id,
+                repository_id: self.repository_id,
+                principal_id: authenticated.principal_id(),
+                idempotency_key: authenticated.client_idempotency_key().clone(),
+                object_format: self.object_format,
+            };
+            let projection = self
+                .durable_admission_projection_publishing(&context, Some(&staging))
+                .map_err(admission_err)?
+                .with_authentication(authenticated.authentication());
+
+            let admission = Box::pin(admit_basis_bound_source_import_async(
+                &self.authority,
+                request.authority(),
+                &context,
+                &validated,
+                limits,
+                &projection,
+            ))
+            .await
+            .map_err(admission_err)?;
+            Ok(admission)
         }
-
-        let context = AdmissionContext {
-            head_key: self.head_key.clone(),
-            tenant_id: self.tenant_id,
-            repository_id: self.repository_id,
-            principal_id: authenticated.principal_id(),
-            idempotency_key: authenticated.client_idempotency_key().clone(),
-            object_format: self.object_format,
+        .await;
+        let admission = match stage_admit_step {
+            Ok(v) => v,
+            Err(err) => return Err(settle_step_error(&mut actor, &mut broker, stage_key, err)),
         };
-        let projection = self
-            .durable_admission_projection_publishing(&context, Some(&staging))
-            .map_err(admission_err)?
-            .with_authentication(authenticated.authentication());
-
-        let admission = Box::pin(admit_basis_bound_source_import_async(
-            &self.authority,
-            request.authority(),
-            &context,
-            &validated,
-            limits,
-            &projection,
-        ))
-        .await
-        .map_err(admission_err)?;
 
         let commit_receipt = TransferEffectReceipt::from_bytes(m_digest);
         actor.commit_effect(&mut broker, stage_key, commit_receipt)?;
@@ -2956,6 +3034,52 @@ fn record_single_local_path(
     actor.commit_effect(broker, key, commit_receipt)?;
     actor.acknowledge_effect(broker, key, commit_receipt)?;
     Ok(receipt)
+}
+
+enum StepOutcomeError {
+    Cancelled,
+    Refusal(AtpTransferRefusal),
+}
+
+impl From<AtpTransferRefusal> for StepOutcomeError {
+    fn from(err: AtpTransferRefusal) -> Self {
+        Self::Refusal(err)
+    }
+}
+
+impl From<AtpRefusal> for StepOutcomeError {
+    fn from(err: AtpRefusal) -> Self {
+        Self::Refusal(AtpTransferRefusal::Atp(err))
+    }
+}
+
+impl From<CacheRefusal> for StepOutcomeError {
+    fn from(err: CacheRefusal) -> Self {
+        Self::Refusal(AtpTransferRefusal::Cache(err))
+    }
+}
+
+impl From<AtpWireError> for StepOutcomeError {
+    fn from(err: AtpWireError) -> Self {
+        Self::Refusal(AtpTransferRefusal::Wire(err))
+    }
+}
+
+fn settle_step_error(
+    actor: &mut TransferActor,
+    broker: &mut PersistentTransferEffectBroker,
+    key: TransferEffectKey,
+    err: StepOutcomeError,
+) -> AtpTransferRefusal {
+    match err {
+        StepOutcomeError::Cancelled => cancel_actor(actor, broker),
+        StepOutcomeError::Refusal(refusal) => {
+            let _ = actor.abort_effect(broker, key, TransferAbortReason::AdapterRefused);
+            let _ = actor.begin_finalization();
+            let _ = actor.close();
+            refusal
+        }
+    }
 }
 
 fn cancel_actor(
