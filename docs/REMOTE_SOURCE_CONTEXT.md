@@ -18,9 +18,9 @@ The saved `capture.json` and its retained `capture_sha256` can feed the existing
 understands the native joined source envelopes and declared excerpt lineage,
 rechecks the selected full source bytes through current commit/tree/blob reads,
 and accepts the same sponsored `source-read` credential for ordinary package
-capture. Its optional Rust `verify-read` authority-head mode requires an ordinary
-read credential and rejects a sponsored token before acquisition. The resulting
-portable package can create an existing sparse source workspace. Opaque context
+capture. For the optional Rust `verify-read` mode, follow the package guide's
+[separate proof grant and head pin requirements](SELECTED_SOURCE_PACKAGE_OPERATOR.md#native-authority-head-verification-at-capture).
+Use the portable package to create a sparse source workspace. Opaque context
 labels grant no effects and are not retained as authority proofs. Both Node
 acquisition clients send an explicit FrankenGit project User-Agent.
 
@@ -140,10 +140,10 @@ partial channel coverage still count against completeness.
 
 Continuation inherits both settings. A follow-up may explicitly change
 `selection` while retaining the original index mode. It pins the **current source
-observed by the saved capture**, together with its strongest observed generation floors. It
-cannot replace that pin with an index's older head or move to a newer authority
-head. A subsequent metadata change therefore requires a separately explicit new
-capture. Existing session reservations are not renewed or refunded by a refusal.
+observed by the saved capture** together with its strongest observed generation
+floors. It cannot replace that pin with an index's older head or move to a
+newer authority head. A subsequent metadata change therefore requires a new
+capture. A refusal leaves existing session reservations in force.
 
 Saved revalidated captures and raw native responses also feed the source package
 and byte-proof commands with an ordinary read or sponsored `source-read` credential.
