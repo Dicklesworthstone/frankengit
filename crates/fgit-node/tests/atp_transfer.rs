@@ -1732,6 +1732,11 @@ fn networked_atp_multipath_race_drains_slow_loser_and_matches_stock_git_sha1_and
             &[PathId::new(1)]
         );
         assert!(outcome.race_report.losers_quiescent);
+        assert_eq!(
+            outcome.race_report.joined_paths,
+            vec![PathId::new(1), PathId::new(2)],
+            "both spawned probe JoinHandles must be awaited to quiescence"
+        );
         assert!(
             outcome.race_report.loser_drain_micros < 250_000,
             "slow loser must cancel and drain promptly before 350ms proxy delay (got {}us)",
@@ -2283,4 +2288,133 @@ fn compact_iblt_segment_reconciliation_beats_v1_and_handles_divergent_histories(
     source.shutdown().expect("shutdown source");
     recv_v1.shutdown().expect("shutdown recv_v1");
     recv_v2.shutdown().expect("shutdown recv_v2");
+}
+
+#[test]
+fn networked_atp_tarpit_loser_socket_closes_and_joins_before_winner_commits() {
+    use std::io::Read as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let format = GitHashAlgorithm::Sha1;
+    let scratch = Scratch::new("atp-tarpit-quiescence");
+    let src_dir = scratch.0.join("src");
+    let base_dir = scratch.0.join("base-git");
+    let tip_dir = scratch.0.join("tip-git");
+    let base_tip = {
+        let mut s = open_fresh_node(&scratch.0, "seed", format);
+        let tip = seed_git_and_import_base_and_tip(&mut s, &base_dir, &tip_dir, format);
+        s.shutdown().expect("close seed");
+        tip
+    };
+    {
+        let src = open_fresh_node(&scratch.0, "src", format);
+        import_git_dir_into_node(&src, &tip_dir, b"seed-src-tarpit");
+        src.shutdown().expect("close src");
+    }
+
+    let (addr_fast, sd_fast, sn_fast, srv_fast) =
+        spawn_live_atp_server(src_dir, format, "tarpit-tok");
+
+    // Real TCP tarpit listener: accepts the loser probe connection, reads its request frame,
+    // never writes a response, and records `tarpit_eof_observed` ONLY when the client cancels
+    // and closes its socket.
+    let tarpit_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tarpit");
+    let tarpit_addr = tarpit_listener.local_addr().expect("tarpit addr");
+    tarpit_listener
+        .set_nonblocking(true)
+        .expect("nonblocking tarpit");
+    let stop_tarpit = Arc::new(AtomicBool::new(false));
+    let tarpit_accepted = Arc::new(AtomicBool::new(false));
+    let tarpit_eof_observed = Arc::new(AtomicBool::new(false));
+    let stop_t = Arc::clone(&stop_tarpit);
+    let acc_t = Arc::clone(&tarpit_accepted);
+    let eof_t = Arc::clone(&tarpit_eof_observed);
+    let tarpit_thread = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::SeqCst) {
+            match tarpit_listener.accept() {
+                Ok((mut stream, _)) => {
+                    acc_t.store(true, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                    let mut buf = [0u8; 256];
+                    while !stop_t.load(Ordering::SeqCst) {
+                        match stream.read(&mut buf) {
+                            Ok(0) => {
+                                eof_t.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => {
+                                eof_t.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let receiver = open_fresh_node(&scratch.0, "recv", format);
+    import_git_dir_into_node(&receiver, &base_dir, b"seed-recv-tarpit");
+    let tok = AtpBearerToken::new("tarpit-tok").expect("tok");
+    let ep_tarpit =
+        AtpRemoteEndpoint::direct_tcp(PathId::new(1), tarpit_addr, tok.clone(), 1, "tarpit");
+    let ep_fast = AtpRemoteEndpoint::direct_tcp(PathId::new(2), addr_fast, tok, 2, "fast");
+    let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+    let mut query = AtpRemoteFetchQuery::new(vec![ep_tarpit, ep_fast]);
+    query.probe_timeout = std::time::Duration::from_secs(3);
+    query.expectations_override = Some(vec![(main_ref, Some(base_tip))]);
+
+    let outcome = receiver
+        .runtime()
+        .block_on(receiver.fetch_atp_remote_in(
+            &receiver.request_context(),
+            &session("tarpit-race-key"),
+            query,
+        ))
+        .expect("fast winner must commit while draining tarpit loser");
+
+    assert_eq!(outcome.race_report.receipt.winner(), Some(PathId::new(2)));
+    assert!(outcome.race_report.losers_quiescent);
+    assert_eq!(
+        outcome.race_report.joined_paths,
+        vec![PathId::new(1), PathId::new(2)]
+    );
+    assert!(
+        outcome.race_report.loser_drain_micros < 500_000,
+        "tarpit loser must cancel well before 3s probe timeout (got {}us)",
+        outcome.race_report.loser_drain_micros
+    );
+    // Allow loopback kernel FIN delivery to wake the tarpit reader thread (well under 3s timeout).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while tarpit_accepted.load(Ordering::SeqCst)
+        && !tarpit_eof_observed.load(Ordering::SeqCst)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    if tarpit_accepted.load(Ordering::SeqCst) {
+        assert!(
+            tarpit_eof_observed.load(Ordering::SeqCst),
+            "cancelled tarpit loser probe must close its TCP socket promptly"
+        );
+    }
+
+    stop_tarpit.store(true, Ordering::SeqCst);
+    sd_fast.store(true, Ordering::SeqCst);
+    sn_fast.notify_waiters();
+    let _ = tarpit_thread.join();
+    let _ = srv_fast.join();
+    receiver.shutdown().expect("shutdown recv");
 }

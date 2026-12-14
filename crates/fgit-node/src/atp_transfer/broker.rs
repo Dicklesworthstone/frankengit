@@ -40,6 +40,17 @@ pub enum PersistedEffectState {
     Aborted(TransferAbortReason),
 }
 
+impl PersistedEffectState {
+    /// Returns `true` iff this effect has reached a terminal outcome.
+    ///
+    /// Both `Reserved` (in-flight) and `Committed` (awaiting external
+    /// acknowledgement) are non-terminal and must never be evicted.
+    #[must_use]
+    pub const fn is_terminal(&self) -> bool {
+        matches!(self, Self::Acknowledged(_) | Self::Aborted(_))
+    }
+}
+
 /// One persisted ATP-Git transfer effect record in `<storage-root>/atp_broker/effects.v1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistedEffectRecord {
@@ -84,14 +95,27 @@ pub struct PersistedAtpImportReceipt {
 pub struct PersistentTransferEffectBroker {
     dir: PathBuf,
     effects: BTreeMap<TransferEffectKey, PersistedEffectRecord>,
+    max_effect_records: usize,
 }
 
 impl PersistentTransferEffectBroker {
     /// Opens `<storage-root>/atp_broker/`, loading any prior persisted effect journal.
     pub fn open(dir: PathBuf) -> Result<Self, String> {
+        Self::open_with_max_effects(dir, MAX_EFFECT_RECORDS)
+    }
+
+    /// Opens `<storage-root>/atp_broker/` with an explicit positive effect-journal bound.
+    pub fn open_with_max_effects(dir: PathBuf, max_effect_records: usize) -> Result<Self, String> {
+        if max_effect_records == 0 || max_effect_records > MAX_EFFECT_RECORDS {
+            return Err("max_effect_records must be within 1..=16384".into());
+        }
         ensure_private_dir(&dir)?;
         let effects = read_effects_file(&dir.join("effects.v1"))?;
-        Ok(Self { dir, effects })
+        Ok(Self {
+            dir,
+            effects,
+            max_effect_records,
+        })
     }
 
     /// Returns all currently persisted effect records keyed by `TransferEffectKey`.
@@ -157,21 +181,16 @@ impl PersistentTransferEffectBroker {
 
     fn mutate_effect(
         &mut self,
-        f: impl FnOnce(&mut BTreeMap<TransferEffectKey, PersistedEffectRecord>),
+        f: impl FnOnce(
+            &mut BTreeMap<TransferEffectKey, PersistedEffectRecord>,
+        ) -> Result<(), AtpRefusal>,
     ) -> Result<(), AtpRefusal> {
         ensure_private_dir(&self.dir).map_err(|_| AtpRefusal::InvalidLimits)?;
         let _lock = acquire_sidecar_lock(&self.dir.join(".effects.v1.lock"))
             .map_err(|_| AtpRefusal::InvalidLimits)?;
         let mut records = read_effects_file(&self.dir.join("effects.v1"))
             .map_err(|_| AtpRefusal::InvalidLimits)?;
-        f(&mut records);
-        while records.len() > MAX_EFFECT_RECORDS {
-            if let Some(first_key) = records.keys().next().copied() {
-                records.remove(&first_key);
-            } else {
-                break;
-            }
-        }
+        f(&mut records)?;
         write_effects_locked(&self.dir, &records).map_err(|_| AtpRefusal::InvalidLimits)?;
         self.effects = records;
         Ok(())
@@ -185,7 +204,27 @@ impl TransferEffectBroker for PersistentTransferEffectBroker {
         let reserved_bytes = intent.reserved_bytes();
         let _cap: TransferCapability = intent.capability();
         let _root: TransferInputRoot = intent.input_root();
+        let max_records = self.max_effect_records;
         self.mutate_effect(|records| {
+            if let Some(existing) = records.get(&key)
+                && !existing.state.is_terminal()
+            {
+                return Err(AtpRefusal::DuplicateEffectKey { key });
+            }
+            if !records.contains_key(&key) {
+                while records.len() >= max_records {
+                    let evictable = records
+                        .iter()
+                        .find(|(_, rec)| rec.state.is_terminal())
+                        .map(|(&evict_key, _)| evict_key);
+                    let Some(evict_key) = evictable else {
+                        return Err(AtpRefusal::TooManyTransferEffects {
+                            maximum: max_records,
+                        });
+                    };
+                    records.remove(&evict_key);
+                }
+            }
             records.insert(
                 key,
                 PersistedEffectRecord {
@@ -195,6 +234,7 @@ impl TransferEffectBroker for PersistentTransferEffectBroker {
                     state: PersistedEffectState::Reserved,
                 },
             );
+            Ok(())
         })
     }
 
@@ -203,15 +243,16 @@ impl TransferEffectBroker for PersistentTransferEffectBroker {
         key: TransferEffectKey,
         receipt: TransferEffectReceipt,
     ) -> Result<(), AtpRefusal> {
-        let receipt_bytes = receipt_to_bytes(receipt);
+        let receipt_bytes = *receipt.as_bytes();
         self.mutate_effect(|records| {
-            let entry = records.entry(key).or_insert(PersistedEffectRecord {
-                key,
-                kind: TransferEffectKind::ManifestCompletion,
-                reserved_bytes: 0,
-                state: PersistedEffectState::Reserved,
-            });
-            entry.state = PersistedEffectState::Committed(receipt_bytes);
+            let Some(record) = records.get_mut(&key) else {
+                return Err(AtpRefusal::EffectNotReserved { key });
+            };
+            if !matches!(record.state, PersistedEffectState::Reserved) {
+                return Err(AtpRefusal::EffectNotReserved { key });
+            }
+            record.state = PersistedEffectState::Committed(receipt_bytes);
+            Ok(())
         })
     }
 
@@ -221,13 +262,14 @@ impl TransferEffectBroker for PersistentTransferEffectBroker {
         reason: TransferAbortReason,
     ) -> Result<(), AtpRefusal> {
         self.mutate_effect(|records| {
-            let entry = records.entry(key).or_insert(PersistedEffectRecord {
-                key,
-                kind: TransferEffectKind::PathAttempt,
-                reserved_bytes: 0,
-                state: PersistedEffectState::Reserved,
-            });
-            entry.state = PersistedEffectState::Aborted(reason);
+            let Some(record) = records.get_mut(&key) else {
+                return Err(AtpRefusal::EffectNotReserved { key });
+            };
+            if !matches!(record.state, PersistedEffectState::Reserved) {
+                return Err(AtpRefusal::EffectNotReserved { key });
+            }
+            record.state = PersistedEffectState::Aborted(reason);
+            Ok(())
         })
     }
 
@@ -236,23 +278,18 @@ impl TransferEffectBroker for PersistentTransferEffectBroker {
         key: TransferEffectKey,
         receipt: TransferEffectReceipt,
     ) -> Result<(), AtpRefusal> {
-        let receipt_bytes = receipt_to_bytes(receipt);
+        let receipt_bytes = *receipt.as_bytes();
         self.mutate_effect(|records| {
-            let entry = records.entry(key).or_insert(PersistedEffectRecord {
-                key,
-                kind: TransferEffectKind::ManifestCompletion,
-                reserved_bytes: 0,
-                state: PersistedEffectState::Reserved,
-            });
-            entry.state = PersistedEffectState::Acknowledged(receipt_bytes);
+            let Some(record) = records.get_mut(&key) else {
+                return Err(AtpRefusal::EffectNotReserved { key });
+            };
+            if !matches!(record.state, PersistedEffectState::Committed(_)) {
+                return Err(AtpRefusal::EffectNotReserved { key });
+            }
+            record.state = PersistedEffectState::Acknowledged(receipt_bytes);
+            Ok(())
         })
     }
-}
-
-fn receipt_to_bytes(receipt: TransferEffectReceipt) -> [u8; 32] {
-    // TransferEffectReceipt wraps [u8; 32] without exposing as_bytes; hash its Debug
-    // representation deterministically so persisted receipts remain exact across restarts.
-    fgit_crypto::sha256_digest(format!("{receipt:?}").as_bytes())
 }
 
 fn write_effects_locked(
@@ -731,5 +768,171 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgit_atp_git::PathId;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "fgit-atp-broker-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_intent(tag: u8) -> TransferEffectIntent {
+        TransferEffectIntent::new(
+            TransferEffectKey::from_bytes([tag; 32]),
+            TransferEffectKind::PathAttempt,
+            TransferCapability::Path(PathId::new(u32::from(tag).max(1))),
+            TransferInputRoot::from_bytes([0xEE; 32]),
+            128,
+            vec![tag],
+        )
+    }
+
+    #[test]
+    fn broker_persists_canonical_receipt_bytes_and_refuses_unknown_or_wrong_state_keys() {
+        let scratch = Scratch::new("canonical");
+        let dir = scratch.0.join("atp_broker");
+        let mut broker = PersistentTransferEffectBroker::open(dir.clone()).expect("open broker");
+
+        let unknown_key = TransferEffectKey::from_bytes([0x99; 32]);
+        let canonical_bytes = [0x42; 32];
+        let receipt = TransferEffectReceipt::from_bytes(canonical_bytes);
+
+        // Refusal twins: settling an unreserved key must fail closed without fabricating a record.
+        assert_eq!(
+            broker.commit(unknown_key, receipt),
+            Err(AtpRefusal::EffectNotReserved { key: unknown_key })
+        );
+        assert_eq!(
+            broker.abort(unknown_key, TransferAbortReason::Cancelled),
+            Err(AtpRefusal::EffectNotReserved { key: unknown_key })
+        );
+        assert_eq!(
+            broker.acknowledge(unknown_key, receipt),
+            Err(AtpRefusal::EffectNotReserved { key: unknown_key })
+        );
+        assert!(
+            broker.effects().is_empty(),
+            "refused settlements must not fabricate records"
+        );
+
+        // Permitted twin: reserve -> commit -> acknowledge stores exact canonical receipt bytes.
+        let known_intent = sample_intent(0x11);
+        let known_key = known_intent.key();
+        broker.reserve(&known_intent).expect("reserve");
+        // Acknowledge before commit must refuse.
+        assert_eq!(
+            broker.acknowledge(known_key, receipt),
+            Err(AtpRefusal::EffectNotReserved { key: known_key })
+        );
+        // Re-reserving an in-flight Reserved key must refuse.
+        assert_eq!(
+            broker.reserve(&known_intent),
+            Err(AtpRefusal::DuplicateEffectKey { key: known_key })
+        );
+
+        broker.commit(known_key, receipt).expect("commit");
+        // Aborting or committing an already-Committed effect must refuse.
+        assert_eq!(
+            broker.abort(known_key, TransferAbortReason::Cancelled),
+            Err(AtpRefusal::EffectNotReserved { key: known_key })
+        );
+        assert_eq!(
+            broker.commit(known_key, receipt),
+            Err(AtpRefusal::EffectNotReserved { key: known_key })
+        );
+        assert_eq!(
+            broker.effects().get(&known_key).map(|r| &r.state),
+            Some(&PersistedEffectState::Committed(canonical_bytes)),
+            "committed state must persist canonical receipt.as_bytes() verbatim"
+        );
+
+        broker.acknowledge(known_key, receipt).expect("acknowledge");
+        let reopened = PersistentTransferEffectBroker::open(dir).expect("reopen");
+        assert_eq!(
+            reopened.effects().get(&known_key).map(|r| &r.state),
+            Some(&PersistedEffectState::Acknowledged(canonical_bytes)),
+            "reopened broker must recover exact canonical receipt bytes"
+        );
+    }
+
+    #[test]
+    fn broker_eviction_never_drops_in_flight_reserved_or_committed_records() {
+        let scratch = Scratch::new("eviction");
+        let dir = scratch.0.join("atp_broker");
+        let mut broker =
+            PersistentTransferEffectBroker::open_with_max_effects(dir.clone(), 2).expect("open");
+
+        let k1 = sample_intent(0x01);
+        let k2 = sample_intent(0x02);
+        let k3 = sample_intent(0x03);
+        let k4 = sample_intent(0x04);
+
+        broker.reserve(&k1).expect("reserve k1");
+        broker.reserve(&k2).expect("reserve k2");
+
+        // Both slots hold non-terminal Reserved obligations: reserving k3 must refuse, not evict k1.
+        assert_eq!(
+            broker.reserve(&k3),
+            Err(AtpRefusal::TooManyTransferEffects { maximum: 2 })
+        );
+        assert_eq!(broker.effects().len(), 2);
+        assert!(broker.effects().contains_key(&k1.key()));
+        assert!(broker.effects().contains_key(&k2.key()));
+
+        // Committed (awaiting acknowledgement) is ALSO non-terminal: still refuses k3.
+        let r1 = TransferEffectReceipt::from_bytes([0xA1; 32]);
+        broker.commit(k1.key(), r1).expect("commit k1");
+        assert_eq!(
+            broker.reserve(&k3),
+            Err(AtpRefusal::TooManyTransferEffects { maximum: 2 })
+        );
+        assert!(broker.effects().contains_key(&k1.key()));
+        assert!(broker.effects().contains_key(&k2.key()));
+
+        // Permitted twin: once k1 reaches terminal Acknowledged, k3 succeeds by evicting ONLY k1,
+        // preserving the in-flight Reserved k2 so crash recovery still aborts k2!
+        broker.acknowledge(k1.key(), r1).expect("ack k1");
+        broker.reserve(&k3).expect("reserve k3 after k1 terminal");
+        assert!(!broker.effects().contains_key(&k1.key()));
+        assert_eq!(
+            broker.effects().get(&k2.key()).map(|r| &r.state),
+            Some(&PersistedEffectState::Reserved),
+            "in-flight Reserved k2 must never be evicted"
+        );
+        assert_eq!(
+            broker.effects().get(&k3.key()).map(|r| &r.state),
+            Some(&PersistedEffectState::Reserved)
+        );
+
+        // After crash recovery aborts both k2 and k3 to terminal Aborted(Cancelled), k4 fits cleanly.
+        let mut reopened =
+            PersistentTransferEffectBroker::open_with_max_effects(dir, 2).expect("reopen");
+        assert_eq!(
+            reopened.recover_abandoned_reservations().expect("recover"),
+            2
+        );
+        reopened.reserve(&k4).expect("reserve k4 after recovery");
+        assert!(reopened.effects().contains_key(&k4.key()));
     }
 }

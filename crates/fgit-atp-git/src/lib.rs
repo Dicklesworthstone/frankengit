@@ -2679,6 +2679,12 @@ impl TransferEffectReceipt {
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+
+    /// Canonical 32-byte receipt root.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// Why a reserved transfer effect was explicitly aborted before commit.

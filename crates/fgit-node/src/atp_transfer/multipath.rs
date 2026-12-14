@@ -9,8 +9,9 @@
 //! live `AtpTelemetrySample`s for `fgit-statistics`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,7 @@ pub struct AtpLiveRaceReport {
     pub winning_rtt_micros: u64,
     pub loser_drain_micros: u64,
     pub losers_quiescent: bool,
+    pub joined_paths: Vec<PathId>,
     pub measured_rtts_micros: BTreeMap<u32, u64>,
     pub bytes_exchanged: u64,
     pub telemetry_samples: Vec<AtpTelemetrySample>,
@@ -112,11 +114,27 @@ impl ArrivalQueue {
     }
 }
 
+struct ActiveProbeGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveProbeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct SpawnedProbe {
     path_id: PathId,
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
-    handle: JoinHandle<()>,
+    handle: JoinHandle<PathId>,
+}
+
+struct ProbeRaceParams<'a> {
+    endpoints: &'a [AtpRemoteEndpoint],
+    expected_format: GitHashAlgorithm,
+    regime_epoch: u64,
+    probe_timeout: Duration,
+    input_root_bytes: [u8; 32],
 }
 
 /// Races `endpoints` concurrently using real Asupersync TCP `Probe` RPCs.
@@ -136,6 +154,49 @@ pub async fn race_network_endpoints_in(
     actor: &mut TransferActor,
     broker: &mut impl TransferEffectBroker,
 ) -> Result<AtpLiveRaceReport, AtpRefusal> {
+    race_network_endpoints_with_probe_in(
+        runtime_handle,
+        ProbeRaceParams {
+            endpoints,
+            expected_format,
+            regime_epoch,
+            probe_timeout,
+            input_root_bytes,
+        },
+        actor,
+        broker,
+        |ep, timeout_budget, cancel, cancel_notify| async move {
+            atp_rpc_probe(
+                ep.addr,
+                &ep.bearer_token,
+                timeout_budget,
+                &cancel,
+                &cancel_notify,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn race_network_endpoints_with_probe_in<F, Fut>(
+    runtime_handle: &RuntimeHandle,
+    params: ProbeRaceParams<'_>,
+    actor: &mut TransferActor,
+    broker: &mut impl TransferEffectBroker,
+    mut probe_runner: F,
+) -> Result<AtpLiveRaceReport, AtpRefusal>
+where
+    F: FnMut(AtpRemoteEndpoint, Duration, Arc<AtomicBool>, Arc<Notify>) -> Fut,
+    Fut: Future<Output = Result<(AtpProbeResponse, AtpRpcMetrics), AtpNetError>> + Send + 'static,
+{
+    let ProbeRaceParams {
+        endpoints,
+        expected_format,
+        regime_epoch,
+        probe_timeout,
+        input_root_bytes,
+    } = params;
     let input_root = TransferInputRoot::from_bytes(input_root_bytes);
     if endpoints.is_empty() || endpoints.len() > MAX_CONCURRENT_ENDPOINTS {
         return Err(AtpRefusal::TooManyPathCandidates {
@@ -207,37 +268,42 @@ pub async fn race_network_endpoints_in(
 
     // Spawn concurrent Asupersync probe tasks for every admitted endpoint.
     let queue = Arc::new(ArrivalQueue::new());
+    let active_probes = Arc::new(AtomicUsize::new(0));
+    let mut spawned_path_ids = BTreeSet::new();
     let mut tasks: Vec<SpawnedProbe> = Vec::with_capacity(admitted_indices.len());
     for &idx in &admitted_indices {
         let ep = endpoints[idx].clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
-        let task_cancel = Arc::clone(&cancel);
-        let task_notify = Arc::clone(&cancel_notify);
         let task_queue = Arc::clone(&queue);
+        let probe_fut = probe_runner(
+            ep.clone(),
+            probe_timeout,
+            Arc::clone(&cancel),
+            Arc::clone(&cancel_notify),
+        );
+        active_probes.fetch_add(1, Ordering::SeqCst);
+        let active_guard = ActiveProbeGuard(Arc::clone(&active_probes));
+        let path_id = ep.path_id;
         let handle = runtime_handle
             .try_spawn(async move {
+                let _active_guard = active_guard;
                 let started = Instant::now();
-                let outcome = atp_rpc_probe(
-                    ep.addr,
-                    &ep.bearer_token,
-                    probe_timeout,
-                    &task_cancel,
-                    &task_notify,
-                )
-                .await;
+                let outcome = probe_fut.await;
                 let elapsed_micros = u64::try_from(started.elapsed().as_micros())
                     .unwrap_or(u64::MAX)
                     .max(1);
                 task_queue.push(ProbeArrival {
-                    path_id: ep.path_id,
+                    path_id,
                     outcome,
                     elapsed_micros,
                 });
+                path_id
             })
             .map_err(|_| AtpRefusal::InvalidLimits)?;
+        spawned_path_ids.insert(path_id);
         tasks.push(SpawnedProbe {
-            path_id: ep.path_id,
+            path_id,
             cancel,
             cancel_notify,
             handle,
@@ -338,11 +404,14 @@ pub async fn race_network_endpoints_in(
         }
     }
 
-    // Drain EVERY spawned probe task to full completion (quiescence).
+    // Drain EVERY spawned probe task to full completion (quiescence), deriving
+    // quiescence strictly from joined task outputs and active-task drop guards.
+    let mut joined_path_ids = BTreeSet::new();
     for task in tasks {
         task.cancel.store(true, Ordering::SeqCst);
         task.cancel_notify.notify_waiters();
-        task.handle.await;
+        let joined_id = task.handle.await;
+        joined_path_ids.insert(joined_id);
     }
     // Drain any final cancellation arrivals out of the queue for RTT bookkeeping.
     while let Some(item) = queue.pop() {
@@ -354,7 +423,17 @@ pub async fn race_network_endpoints_in(
     let loser_drain_micros = drain_started.map_or(0, |s| {
         u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
     });
-    let losers_quiescent = true;
+    let active_after_drain = active_probes.load(Ordering::SeqCst);
+    let joined_paths: Vec<PathId> = joined_path_ids.iter().copied().collect();
+    let losers_quiescent = joined_path_ids == spawned_path_ids && active_after_drain == 0;
+    if !losers_quiescent {
+        let outstanding = spawned_path_ids
+            .len()
+            .saturating_sub(joined_path_ids.len())
+            .max(active_after_drain)
+            .max(1);
+        return Err(AtpRefusal::ActorNotQuiescent { outstanding });
+    }
 
     // Build deterministic PathCandidates from real measured metrics and invoke PathRacer.
     let candidates: Vec<PathCandidate> = endpoints
@@ -429,6 +508,7 @@ pub async fn race_network_endpoints_in(
         winning_rtt_micros,
         loser_drain_micros,
         losers_quiescent,
+        joined_paths,
         measured_rtts_micros,
         bytes_exchanged,
         telemetry_samples,
@@ -526,5 +606,241 @@ const fn probe_latency_overhead_ppm(rtt_micros: u64) -> i64 {
         650_000
     } else {
         900_000
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asupersync::time::{timeout, wall_now};
+    use fgit_atp_git::TransferActorLimits;
+    use fgit_runtime::RuntimeProfile;
+    use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
+    use fgit_types::{
+        CANONICAL_CODEC_VERSION, InternalObjectId, RepositoryAuthorityHeadId, RepositoryId,
+    };
+
+    struct CommitOrderingBroker {
+        loser_finalized: Arc<AtomicBool>,
+        reserved: BTreeSet<TransferEffectKey>,
+        aborted: Vec<TransferEffectKey>,
+        committed: Vec<TransferEffectKey>,
+        acknowledged: Vec<TransferEffectKey>,
+        loser_finalized_at_commit: Option<bool>,
+    }
+
+    impl CommitOrderingBroker {
+        fn new(loser_finalized: Arc<AtomicBool>) -> Self {
+            Self {
+                loser_finalized,
+                reserved: BTreeSet::new(),
+                aborted: Vec::new(),
+                committed: Vec::new(),
+                acknowledged: Vec::new(),
+                loser_finalized_at_commit: None,
+            }
+        }
+    }
+
+    impl TransferEffectBroker for CommitOrderingBroker {
+        fn reserve(&mut self, intent: &TransferEffectIntent) -> Result<(), AtpRefusal> {
+            self.reserved.insert(intent.key());
+            Ok(())
+        }
+
+        fn commit(
+            &mut self,
+            key: TransferEffectKey,
+            _receipt: TransferEffectReceipt,
+        ) -> Result<(), AtpRefusal> {
+            self.loser_finalized_at_commit = Some(self.loser_finalized.load(Ordering::SeqCst));
+            self.committed.push(key);
+            Ok(())
+        }
+
+        fn abort(
+            &mut self,
+            key: TransferEffectKey,
+            _reason: TransferAbortReason,
+        ) -> Result<(), AtpRefusal> {
+            self.aborted.push(key);
+            Ok(())
+        }
+
+        fn acknowledge(
+            &mut self,
+            key: TransferEffectKey,
+            _receipt: TransferEffectReceipt,
+        ) -> Result<(), AtpRefusal> {
+            self.acknowledged.push(key);
+            Ok(())
+        }
+    }
+
+    fn dummy_head() -> RepositoryAuthorityHeadId {
+        let digest = DigestBytes::try_new(DigestAlgorithmId::Sha256, [0x11; 32].to_vec())
+            .expect("sha256 digest");
+        RepositoryAuthorityHeadId::new(InternalObjectId::new(
+            fgit_types::ObjectKind::RepositoryAuthorityHead,
+            CANONICAL_CODEC_VERSION,
+            digest,
+        ))
+    }
+
+    #[test]
+    fn losing_probe_task_must_finalize_before_winner_commits_in_broker() {
+        let runtime = RuntimeProfile::production(2).build().expect("runtime");
+        let handle = runtime.handle();
+        let tok = AtpBearerToken::new("unit-race-token").expect("tok");
+        let addr: SocketAddr = "127.0.0.1:9".parse().expect("addr");
+
+        let ep_loser = AtpRemoteEndpoint::direct_tcp(PathId::new(1), addr, tok.clone(), 1, "loser");
+        let ep_winner =
+            AtpRemoteEndpoint::direct_tcp(PathId::new(2), addr, tok.clone(), 2, "winner");
+        let mut ep_denied = AtpRemoteEndpoint::direct_tcp(PathId::new(3), addr, tok, 3, "denied");
+        ep_denied.admission = PathAdmission::PrivacyScopeDenied;
+
+        let loser_finalized = Arc::new(AtomicBool::new(false));
+        let loser_saw_cancel = Arc::new(AtomicBool::new(false));
+        let denied_invocations = Arc::new(AtomicUsize::new(0));
+        let mut broker = CommitOrderingBroker::new(Arc::clone(&loser_finalized));
+        let mut actor =
+            TransferActor::new(TransferActorLimits::new(16, 1024).expect("actor limits"));
+        actor.begin_race().expect("begin race");
+
+        let report = runtime
+            .block_on(race_network_endpoints_with_probe_in(
+                &handle,
+                ProbeRaceParams {
+                    endpoints: &[ep_loser, ep_winner, ep_denied.clone()],
+                    expected_format: GitHashAlgorithm::Sha1,
+                    regime_epoch: 1,
+                    probe_timeout: Duration::from_secs(2),
+                    input_root_bytes: [0x22; 32],
+                },
+                &mut actor,
+                &mut broker,
+                {
+                    let loser_finalized = Arc::clone(&loser_finalized);
+                    let loser_saw_cancel = Arc::clone(&loser_saw_cancel);
+                    let denied_invocations = Arc::clone(&denied_invocations);
+                    move |ep, _timeout_budget, cancel, cancel_notify| {
+                        let loser_finalized = Arc::clone(&loser_finalized);
+                        let loser_saw_cancel = Arc::clone(&loser_saw_cancel);
+                        let denied_invocations = Arc::clone(&denied_invocations);
+                        async move {
+                            if ep.path_id == PathId::new(3) {
+                                denied_invocations.fetch_add(1, Ordering::SeqCst);
+                                return Err(AtpNetError::Cancelled);
+                            }
+                            if ep.path_id == PathId::new(1) {
+                                let _ = crate::atp_transfer::network::run_cancelable(
+                                    std::future::pending::<()>(),
+                                    &cancel,
+                                    &cancel_notify,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                                loser_saw_cancel
+                                    .store(cancel.load(Ordering::SeqCst), Ordering::SeqCst);
+                                // Simulate bounded async teardown/finalization work on the loser.
+                                // Dropping the loser JoinHandle instead of awaiting it would let
+                                // race_network_endpoints_with_probe_in return and commit the winner
+                                // while `loser_finalized` is still false!
+                                let _ = timeout(
+                                    wall_now(),
+                                    Duration::from_millis(60),
+                                    std::future::pending::<()>(),
+                                )
+                                .await;
+                                loser_finalized.store(true, Ordering::SeqCst);
+                                return Err(AtpNetError::Cancelled);
+                            }
+                            Ok((
+                                AtpProbeResponse {
+                                    peer_identity: PeerIdentity::from_bytes([0x33; 32]),
+                                    repository_id: RepositoryId::from_bytes([0x44; 16]),
+                                    object_format: GitHashAlgorithm::Sha1,
+                                    source_head: dummy_head(),
+                                    visible_ref_count: 1,
+                                    visible_object_count: 3,
+                                    supports_compact_v2: true,
+                                },
+                                AtpRpcMetrics {
+                                    rtt_micros: 120,
+                                    bytes_sent: 64,
+                                    bytes_received: 128,
+                                },
+                            ))
+                        }
+                    }
+                },
+            ))
+            .expect("multipath race must succeed once loser drains to quiescence");
+
+        assert!(
+            loser_saw_cancel.load(Ordering::SeqCst),
+            "loser probe must observe cancellation signal"
+        );
+        assert!(
+            loser_finalized.load(Ordering::SeqCst),
+            "loser probe must finish finalization before race returns"
+        );
+        assert_eq!(
+            broker.loser_finalized_at_commit,
+            Some(true),
+            "loser probe MUST finalize to quiescence BEFORE winner is committed in broker"
+        );
+        assert!(report.losers_quiescent);
+        assert_eq!(report.joined_paths, vec![PathId::new(1), PathId::new(2)]);
+        assert_eq!(report.receipt.winner(), Some(PathId::new(2)));
+        assert_eq!(report.receipt.drained_losers(), &[PathId::new(1)]);
+        assert_eq!(report.receipt.policy_rejected(), &[PathId::new(3)]);
+        assert!(
+            report.loser_drain_micros >= 40_000,
+            "drain duration must cover the 60ms loser teardown (got {}us)",
+            report.loser_drain_micros
+        );
+        assert_eq!(
+            denied_invocations.load(Ordering::SeqCst),
+            0,
+            "policy-denied endpoint must never spawn a probe"
+        );
+        assert_eq!(broker.aborted.len(), 1);
+        assert_eq!(broker.committed.len(), 1);
+        assert_eq!(broker.acknowledged.len(), 1);
+
+        // Refusal twin: all policy-denied endpoints refuse with NoEligiblePath and spawn zero probes.
+        let mut denied_broker = CommitOrderingBroker::new(Arc::new(AtomicBool::new(false)));
+        let mut denied_actor =
+            TransferActor::new(TransferActorLimits::new(16, 1024).expect("actor limits"));
+        denied_actor.begin_race().expect("begin race");
+        let denied_err = runtime
+            .block_on(race_network_endpoints_with_probe_in(
+                &handle,
+                ProbeRaceParams {
+                    endpoints: &[ep_denied],
+                    expected_format: GitHashAlgorithm::Sha1,
+                    regime_epoch: 1,
+                    probe_timeout: Duration::from_secs(2),
+                    input_root_bytes: [0x22; 32],
+                },
+                &mut denied_actor,
+                &mut denied_broker,
+                {
+                    let denied_invocations = Arc::clone(&denied_invocations);
+                    move |_ep, _timeout_budget, _cancel, _cancel_notify| {
+                        let denied_invocations = Arc::clone(&denied_invocations);
+                        async move {
+                            denied_invocations.fetch_add(1, Ordering::SeqCst);
+                            Err(AtpNetError::Cancelled)
+                        }
+                    }
+                },
+            ))
+            .expect_err("all policy-denied endpoints must refuse");
+        assert_eq!(denied_err, AtpRefusal::NoEligiblePath);
+        assert_eq!(denied_invocations.load(Ordering::SeqCst), 0);
+        assert!(denied_broker.reserved.is_empty());
     }
 }
