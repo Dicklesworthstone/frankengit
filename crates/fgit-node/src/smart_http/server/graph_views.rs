@@ -1,6 +1,6 @@
-//! Read-only Smart HTTP endpoint for typed graph views (`GRAPH-002`, `GRAPH-006..009`):
-//! `GET <repository_route>/api/v1/graph/views/<view>[?expected_head=<id>&max_nodes=<n>&max_edges=<n>]`
-//! (`frankengit-fg064-context-routing-6hmx.1` / NB-10).
+//! Read-only Smart HTTP endpoint for typed graph views (`GRAPH-002..009`):
+//! `GET <repository_route>/api/v1/graph/views/<view>[?expected_head=<id>&changed_path=<path>&max_nodes=<n>&max_edges=<n>]`
+//! (`frankengit-fg064-context-routing-6hmx.1`, `frankengit-root-doctrine-x2mv.4.64`).
 //!
 //! Enforces authenticated source-read scope and pre-disclosure canonical repository
 //! authorization BEFORE reading or disclosing any graph node, edge, label, or
@@ -32,6 +32,7 @@ pub(super) struct Request<'a> {
     pub(super) view: GraphViewKind,
     pub(super) expected_head: Option<RepositoryAuthorityHeadId>,
     pub(super) limits: GraphLimits,
+    pub(super) changed_paths: Vec<String>,
 }
 
 pub(super) fn is_route(target: &str) -> bool {
@@ -74,6 +75,7 @@ impl<'a> Request<'a> {
         let mut saw_expected = false;
         let mut saw_nodes = false;
         let mut saw_edges = false;
+        let mut changed_paths: Vec<String> = Vec::new();
 
         if !query.is_empty() {
             for pair in query.split('&') {
@@ -114,6 +116,13 @@ impl<'a> Request<'a> {
                         }
                         max_edges = parsed;
                     }
+                    "changed_path" => {
+                        if changed_paths.len() >= 32 {
+                            return Err(ApiError::bad("too_many_changed_paths"));
+                        }
+                        let decoded = decode_query_value(value, "invalid_changed_path")?;
+                        changed_paths.push(decoded);
+                    }
                     _ => return Err(ApiError::bad("unknown_query_parameter")),
                 }
             }
@@ -127,12 +136,36 @@ impl<'a> Request<'a> {
                 nodes: max_nodes,
                 edges: max_edges,
             },
+            changed_paths,
         })
     }
 }
 
+fn decode_query_value(raw: &str, err_code: &'static str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ApiError::bad(err_code));
+            }
+            let hex =
+                std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| ApiError::bad(err_code))?;
+            let val = u8::from_str_radix(hex, 16).map_err(|_| ApiError::bad(err_code))?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ApiError::bad(err_code))
+}
+
 fn parse_head_id(raw: &str) -> Result<RepositoryAuthorityHeadId, ApiError> {
-    parse_graph_head_id(raw).map_err(|_| ApiError::bad("invalid_expected_head"))
+    let decoded = decode_query_value(raw, "invalid_expected_head")?;
+    parse_graph_head_id(&decoded).map_err(|_| ApiError::bad("invalid_expected_head"))
 }
 
 pub(super) fn authenticate(
@@ -186,7 +219,8 @@ pub(super) fn execute(
 
     let mut graph_request = GraphViewRequest::new(request.view, Some(principal))
         .with_visibility(RefVisibility::new())
-        .with_limits(request.limits);
+        .with_limits(request.limits)
+        .with_changed_paths(request.changed_paths.clone());
     if let Some(expected_head) = request.expected_head {
         graph_request = graph_request.with_expected_head(expected_head);
     }

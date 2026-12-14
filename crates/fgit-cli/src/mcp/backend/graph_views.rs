@@ -1,6 +1,5 @@
 //! Read-only MCP tool `frankengit_graph_view` exposing typed, position-bound
-//! graph intelligence views (`GRAPH-002`, `GRAPH-006..009`) under the
-//! source-read grant.
+//! graph intelligence views (`GRAPH-002..009`) under the source-read grant.
 //!
 //! Enforces pre-disclosure canonical repository authorization, hidden-ref
 //! filtering, bounded vertex/edge limits, exact `expected_head` snapshot
@@ -17,7 +16,7 @@ use fgit_node::graph_views::{
 
 pub(super) const READ: &str = "frankengit_graph_view";
 
-const VIEW_PATTERN: &str = "^(graph-002|graph-006|graph-007|graph-008|graph-009|GRAPH-002|GRAPH-006|GRAPH-007|GRAPH-008|GRAPH-009|object-closure|build-provenance|agent-coordination|placement-repair|change-risk)$";
+const VIEW_PATTERN: &str = "^(graph-002|graph-003|graph-004|graph-005|graph-006|graph-007|graph-008|graph-009|GRAPH-002|GRAPH-003|GRAPH-004|GRAPH-005|GRAPH-006|GRAPH-007|GRAPH-008|GRAPH-009|object-closure|decision-lineage|symbol-impact|review-ownership|build-provenance|agent-coordination|placement-repair|change-risk)$";
 
 pub(super) fn read_tool() -> Tool {
     let mut properties = Object::new();
@@ -29,7 +28,7 @@ pub(super) fn read_tool() -> Tool {
             ("pattern", text(VIEW_PATTERN)),
             (
                 "description",
-                text("Registered typed graph view slug: graph-002, graph-006, graph-007, graph-008, or graph-009."),
+                text("Registered typed graph view slug: graph-002 through graph-009."),
             ),
         ]),
     );
@@ -41,6 +40,17 @@ pub(super) fn read_tool() -> Tool {
             (
                 "description",
                 text("Optional exact current snapshot_token. A mismatch refuses; this does not select a historical snapshot."),
+            ),
+        ]),
+    );
+    properties.insert(
+        "changed_path".into(),
+        object([
+            ("type", text("string")),
+            ("maxLength", json::number(512)),
+            (
+                "description",
+                text("Optional relative repository path scoping graph-004 impact or graph-005 reviewer suggestions."),
             ),
         ]),
     );
@@ -76,7 +86,7 @@ pub(super) fn read_tool() -> Tool {
     );
     Tool {
         name: READ,
-        description: "Read one registered typed graph intelligence view (graph-002 object closure, graph-006 build provenance, graph-007 agent coordination, graph-008 placement repair, or graph-009 change risk) pinned to one authenticated RepositoryAuthorityHead under the source-read grant. Enforces pre-disclosure access checks, hidden-ref filtering, bounded vertex/edge budgets, and zero-float cryptographic decision witnesses. Graph views are strictly read-only and never grant authority.",
+        description: "Read one registered typed graph intelligence view (graph-002 through graph-009: object closure, decision lineage, symbol impact, review ownership, build provenance, agent coordination, placement repair, or change risk) pinned to one authenticated RepositoryAuthorityHead under the source-read grant. Enforces pre-disclosure access checks, hidden-ref filtering, bounded vertex/edge budgets, and zero-float cryptographic decision witnesses. Graph views are strictly read-only and never grant authority.",
         schema: common::input_schema(properties, &["view"]),
     }
 }
@@ -99,10 +109,22 @@ pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     if backend.options.agent_token_file.is_some() {
         super::agent::check_operation(backend, fgit_identity::agent::SOURCE_READ)?;
     }
-    require_fields(args, &["view", "expected_head", "max_nodes", "max_edges"])?;
+    require_fields(
+        args,
+        &[
+            "view",
+            "expected_head",
+            "changed_path",
+            "max_nodes",
+            "max_edges",
+        ],
+    )?;
     let view_raw = string(args, "view")?.ok_or(ToolError::invalid("invalid_graph_view"))?;
     let view = GraphViewKind::parse(view_raw).ok_or(ToolError::invalid("invalid_graph_view"))?;
     let expected_head = head(args, 0)?;
+    let changed_paths: Vec<String> = string(args, "changed_path")?
+        .map(|p| vec![p.to_owned()])
+        .unwrap_or_default();
     let max_nodes = parse_bound(
         args,
         "max_nodes",
@@ -127,10 +149,12 @@ pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         })
         .or(backend.options.principal);
 
-    let mut query = GraphViewRequest::new(view, principal).with_limits(GraphLimits {
-        nodes: max_nodes,
-        edges: max_edges,
-    });
+    let mut query = GraphViewRequest::new(view, principal)
+        .with_limits(GraphLimits {
+            nodes: max_nodes,
+            edges: max_edges,
+        })
+        .with_changed_paths(changed_paths);
     if let Some(expected) = expected_head {
         query = query.with_expected_head(expected);
     }

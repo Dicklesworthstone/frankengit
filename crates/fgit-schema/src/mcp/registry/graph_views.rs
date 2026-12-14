@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Read-only typed graph intelligence views (`GRAPH-002`, `GRAPH-006..009`).
+//! Read-only typed graph intelligence views (`GRAPH-002..009`).
 //! Every view binds one immutable `RepositoryAuthorityHead`, enforces
 //! pre-disclosure authorization and hidden-ref filtering, and emits
 //! cryptographic `fgit-graph` decision witnesses with zero floats.
@@ -16,11 +16,11 @@ const READ_INPUT: &[McpField] = &[
         name: "view",
         field_type: "string",
         classification: FieldClassification::SelectorPosition,
-        description: "Registered typed graph view slug: graph-002 (object closure), graph-006 (build provenance), graph-007 (agent coordination), graph-008 (placement repair), or graph-009 (change risk).",
+        description: "Registered typed graph view slug: graph-002 through graph-009.",
         required: true,
         max_bytes: Some(32),
         pattern: Some(
-            "^(graph-002|graph-006|graph-007|graph-008|graph-009|GRAPH-002|GRAPH-006|GRAPH-007|GRAPH-008|GRAPH-009|object-closure|build-provenance|agent-coordination|placement-repair|change-risk)$",
+            "^(graph-002|graph-003|graph-004|graph-005|graph-006|graph-007|graph-008|graph-009|GRAPH-002|GRAPH-003|GRAPH-004|GRAPH-005|GRAPH-006|GRAPH-007|GRAPH-008|GRAPH-009|object-closure|decision-lineage|symbol-impact|review-ownership|build-provenance|agent-coordination|placement-repair|change-risk)$",
         ),
     },
     McpField {
@@ -30,6 +30,15 @@ const READ_INPUT: &[McpField] = &[
         description: "Optional exact current snapshot_token. A mismatch refuses; this does not select a historical snapshot.",
         required: false,
         max_bytes: Some(140),
+        pattern: None,
+    },
+    McpField {
+        name: "changed_path",
+        field_type: "string",
+        classification: FieldClassification::SelectorPosition,
+        description: "Optional relative repository path scoping graph-004 impact or graph-005 reviewer suggestions.",
+        required: false,
+        max_bytes: Some(512),
         pattern: None,
     },
     McpField {
@@ -240,7 +249,7 @@ pub(super) const READ: McpToolEntry = McpToolEntry {
     entity_kind: McpEntityKind::Tool,
     owner_subsystem: "graph",
     support_profile: SupportProfile::Active,
-    description: "Read one registered typed graph intelligence view (graph-002 object closure, graph-006 build provenance, graph-007 agent coordination, graph-008 placement repair, or graph-009 change risk) pinned to one authenticated RepositoryAuthorityHead under the source-read grant. Enforces pre-disclosure access checks, hidden-ref filtering, bounded vertex/edge budgets, and zero-float cryptographic decision witnesses. Graph views are strictly read-only and never grant authority.",
+    description: "Read one registered typed graph intelligence view (graph-002 through graph-009: object closure, decision lineage, symbol impact, review ownership, build provenance, agent coordination, placement repair, or change risk) pinned to one authenticated RepositoryAuthorityHead under the source-read grant. Enforces pre-disclosure access checks, hidden-ref filtering, bounded vertex/edge budgets, and zero-float cryptographic decision witnesses. Graph views are strictly read-only and never grant authority.",
     read_mutation: ReadMutationClass::ReadOnly,
     capability: CapabilityRequirement::READ_CANONICAL_OBJECT,
     principal: PrincipalRequirement::None,

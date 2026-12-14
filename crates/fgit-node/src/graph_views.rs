@@ -1,12 +1,20 @@
-//! Typed, position-bound graph intelligence views (`GRAPH-002`, `GRAPH-006..009`)
-//! wired onto `OneNode` over `fgit-graph`'s deterministic algorithm core
-//! (`frankengit-fg064-context-routing-6hmx.1` / NB-10).
+//! Typed, position-bound graph intelligence views (`GRAPH-002..009`) wired onto
+//! `OneNode` over `fgit-graph`'s deterministic algorithm core
+//! (`frankengit-fg064-context-routing-6hmx.1`, `frankengit-root-doctrine-x2mv.4.64`).
 //!
 //! Every view follows the exact constitutional authority class, source, builder,
 //! allowed decisions, and forbidden decisions registered in
 //! `registries/graph_views.tsv`:
 //! - `GRAPH-002` (`canonical_exact`): Git object & ref root closure graph
 //!   (`ReachabilityV1`, `DominatorsV1`)
+//! - `GRAPH-003` (`canonical_exact`): repository decision & outcome provenance
+//!   lineage (`ReachabilityV1`, `TopologicalOrderV1`, `DominatorsV1`)
+//! - `GRAPH-004` (`deterministic_derived`): canonical-blob symbol & change-impact
+//!   graph (`ReachabilityV1`, `StronglyConnectedComponentsV1`,
+//!   `TopologicalOrderV1`, `BetweennessCentralityV1`)
+//! - `GRAPH-005` (`deterministic_derived`): forge review & ownership projector
+//!   (`HitsV1`, `PageRankV1`, `BetweennessCentralityV1`, with deterministic
+//!   low-support fallback)
 //! - `GRAPH-006` (`deterministic_derived`): workflow & build receipt provenance
 //!   graph (`StronglyConnectedComponentsV1`, `TopologicalOrderV1`, `CriticalPathV1`)
 //! - `GRAPH-007` (`deterministic_derived`): agent coordination & effect graph
@@ -111,11 +119,20 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum directory entries scanned in manifests/raptorq custody directories.
 const MAX_CUSTODY_SCAN_ENTRIES: usize = 1_024;
 
-/// Registered typed graph views productized by NB-10 (`registries/graph_views.tsv`).
+#[path = "graph_views_phase7.rs"]
+mod phase7;
+
+/// Registered typed graph views (`GRAPH-002..009` in `registries/graph_views.tsv`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GraphViewKind {
     /// `GRAPH-002` (`canonical_exact`): Git object & ref root closure.
     ObjectClosure,
+    /// `GRAPH-003` (`canonical_exact`): repository decision & outcome lineage.
+    DecisionLineage,
+    /// `GRAPH-004` (`deterministic_derived`): canonical-blob symbol & change impact.
+    SymbolImpact,
+    /// `GRAPH-005` (`deterministic_derived`): forge review & ownership projector.
+    ReviewOwnership,
     /// `GRAPH-006` (`deterministic_derived`): workflow & build receipt provenance.
     BuildProvenance,
     /// `GRAPH-007` (`deterministic_derived`): agent coordination & effect graph.
@@ -127,21 +144,27 @@ pub enum GraphViewKind {
 }
 
 impl GraphViewKind {
-    /// All NB-10 views in canonical registry order.
-    pub const ALL: [Self; 5] = [
+    /// All materialized typed graph views (`GRAPH-002..009`) in canonical registry order.
+    pub const ALL: [Self; 8] = [
         Self::ObjectClosure,
+        Self::DecisionLineage,
+        Self::SymbolImpact,
+        Self::ReviewOwnership,
         Self::BuildProvenance,
         Self::AgentCoordination,
         Self::PlacementRepair,
         Self::ChangeRisk,
     ];
 
-    /// Parse canonical lowercase slug (`graph-002`, `graph-006`..`graph-009`) or
-    /// uppercase registry ID (`GRAPH-002`, `GRAPH-006`..`GRAPH-009`).
+    /// Parse canonical lowercase slug (`graph-002`..`graph-009`) or uppercase
+    /// registry ID (`GRAPH-002`..`GRAPH-009`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "graph-002" | "GRAPH-002" | "object-closure" => Some(Self::ObjectClosure),
+            "graph-003" | "GRAPH-003" | "decision-lineage" => Some(Self::DecisionLineage),
+            "graph-004" | "GRAPH-004" | "symbol-impact" => Some(Self::SymbolImpact),
+            "graph-005" | "GRAPH-005" | "review-ownership" => Some(Self::ReviewOwnership),
             "graph-006" | "GRAPH-006" | "build-provenance" => Some(Self::BuildProvenance),
             "graph-007" | "GRAPH-007" | "agent-coordination" => Some(Self::AgentCoordination),
             "graph-008" | "GRAPH-008" | "placement-repair" => Some(Self::PlacementRepair),
@@ -155,6 +178,9 @@ impl GraphViewKind {
     pub const fn registry_id(self) -> &'static str {
         match self {
             Self::ObjectClosure => "GRAPH-002",
+            Self::DecisionLineage => "GRAPH-003",
+            Self::SymbolImpact => "GRAPH-004",
+            Self::ReviewOwnership => "GRAPH-005",
             Self::BuildProvenance => "GRAPH-006",
             Self::AgentCoordination => "GRAPH-007",
             Self::PlacementRepair => "GRAPH-008",
@@ -167,6 +193,9 @@ impl GraphViewKind {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::ObjectClosure => "graph-002",
+            Self::DecisionLineage => "graph-003",
+            Self::SymbolImpact => "graph-004",
+            Self::ReviewOwnership => "graph-005",
             Self::BuildProvenance => "graph-006",
             Self::AgentCoordination => "graph-007",
             Self::PlacementRepair => "graph-008",
@@ -178,10 +207,12 @@ impl GraphViewKind {
     #[must_use]
     pub const fn authority_class(self) -> GraphAuthorityClass {
         match self {
-            Self::ObjectClosure => GraphAuthorityClass::Exact,
-            Self::BuildProvenance | Self::AgentCoordination | Self::PlacementRepair => {
-                GraphAuthorityClass::DeterministicDerived
-            }
+            Self::ObjectClosure | Self::DecisionLineage => GraphAuthorityClass::Exact,
+            Self::SymbolImpact
+            | Self::ReviewOwnership
+            | Self::BuildProvenance
+            | Self::AgentCoordination
+            | Self::PlacementRepair => GraphAuthorityClass::DeterministicDerived,
             Self::ChangeRisk => GraphAuthorityClass::Statistical,
         }
     }
@@ -190,10 +221,12 @@ impl GraphViewKind {
     #[must_use]
     pub const fn authority_class_label(self) -> &'static str {
         match self {
-            Self::ObjectClosure => "canonical_exact",
-            Self::BuildProvenance | Self::AgentCoordination | Self::PlacementRepair => {
-                "deterministic_derived"
-            }
+            Self::ObjectClosure | Self::DecisionLineage => "canonical_exact",
+            Self::SymbolImpact
+            | Self::ReviewOwnership
+            | Self::BuildProvenance
+            | Self::AgentCoordination
+            | Self::PlacementRepair => "deterministic_derived",
             Self::ChangeRisk => "statistical_inferred",
         }
     }
@@ -201,7 +234,7 @@ impl GraphViewKind {
     /// Whether this view is strictly advisory (never authority).
     #[must_use]
     pub const fn advisory_only(self) -> bool {
-        !matches!(self, Self::ObjectClosure)
+        !matches!(self, Self::ObjectClosure | Self::DecisionLineage)
     }
 
     /// Allowed decisions declared in `registries/graph_views.tsv`.
@@ -209,6 +242,9 @@ impl GraphViewKind {
     pub const fn allowed_decisions(self) -> &'static str {
         match self {
             Self::ObjectClosure => "retention and closure proof",
+            Self::DecisionLineage => "outcome and provenance lineage",
+            Self::SymbolImpact => "context, impact, build evidence",
+            Self::ReviewOwnership => "reviewer candidates and explanations",
             Self::BuildProvenance => "scheduling and provenance",
             Self::AgentCoordination => "task assignment and deadlock evidence",
             Self::PlacementRepair => "failure-domain and repair planning",
@@ -221,6 +257,9 @@ impl GraphViewKind {
     pub const fn forbidden_decisions(self) -> &'static str {
         match self {
             Self::ObjectClosure => "GC from incomplete projection",
+            Self::DecisionLineage => "last-writer conflict resolution",
+            Self::SymbolImpact => "authorization without policy revalidation",
+            Self::ReviewOwnership => "centrality-based authority grant",
             Self::BuildProvenance => "trusting undeclared observed input as canonical",
             Self::AgentCoordination => "self-declared verifier independence",
             Self::PlacementRepair => "accepting unverified placement",
@@ -232,7 +271,12 @@ impl GraphViewKind {
     #[must_use]
     pub const fn directed(self) -> bool {
         match self {
-            Self::ObjectClosure | Self::BuildProvenance | Self::AgentCoordination => true,
+            Self::ObjectClosure
+            | Self::DecisionLineage
+            | Self::SymbolImpact
+            | Self::ReviewOwnership
+            | Self::BuildProvenance
+            | Self::AgentCoordination => true,
             Self::PlacementRepair | Self::ChangeRisk => false,
         }
     }
@@ -240,6 +284,9 @@ impl GraphViewKind {
     fn builder_profile(self) -> &'static [u8] {
         match self {
             Self::ObjectClosure => b"graph-002-object-closure-v1",
+            Self::DecisionLineage => b"graph-003-decision-lineage-v1",
+            Self::SymbolImpact => b"graph-004-symbol-impact-v1",
+            Self::ReviewOwnership => b"graph-005-review-ownership-v1",
             Self::BuildProvenance => b"graph-006-build-provenance-v1",
             Self::AgentCoordination => b"graph-007-agent-coordination-v1",
             Self::PlacementRepair => b"graph-008-placement-repair-v1",
@@ -250,6 +297,9 @@ impl GraphViewKind {
     fn schema_id(self) -> GraphSchemaId {
         let family = match self {
             Self::ObjectClosure => SchemaFamily::from_static("graph-view-002-object-closure"),
+            Self::DecisionLineage => SchemaFamily::from_static("graph-view-003-decision-lineage"),
+            Self::SymbolImpact => SchemaFamily::from_static("graph-view-004-symbol-impact"),
+            Self::ReviewOwnership => SchemaFamily::from_static("graph-view-005-review-ownership"),
             Self::BuildProvenance => SchemaFamily::from_static("graph-view-006-build-provenance"),
             Self::AgentCoordination => {
                 SchemaFamily::from_static("graph-view-007-agent-coordination")
@@ -265,6 +315,22 @@ impl GraphViewKind {
             Self::ObjectClosure => {
                 GraphViewPolicy::new([GraphDecision::Reachability, GraphDecision::Dominators])
             }
+            Self::DecisionLineage => GraphViewPolicy::new([
+                GraphDecision::Reachability,
+                GraphDecision::TopologicalOrder,
+                GraphDecision::Dominators,
+            ]),
+            Self::SymbolImpact => GraphViewPolicy::new([
+                GraphDecision::Reachability,
+                GraphDecision::StronglyConnectedComponents,
+                GraphDecision::TopologicalOrder,
+                GraphDecision::BetweennessCentrality,
+            ]),
+            Self::ReviewOwnership => GraphViewPolicy::new([
+                GraphDecision::Hits,
+                GraphDecision::PageRank,
+                GraphDecision::BetweennessCentrality,
+            ]),
             Self::BuildProvenance => GraphViewPolicy::new([
                 GraphDecision::Reachability,
                 GraphDecision::StronglyConnectedComponents,
@@ -301,6 +367,9 @@ pub struct GraphViewRequest {
     pub visibility: RefVisibility,
     /// Bounded vertex/edge limits checked before graph allocation.
     pub limits: GraphLimits,
+    /// Optional named changed paths scoping `GRAPH-004` (impact set) and `GRAPH-005`
+    /// (reviewer suggestions). Filtered strictly against visible paths before use.
+    pub changed_paths: Vec<String>,
 }
 
 impl GraphViewRequest {
@@ -316,6 +385,7 @@ impl GraphViewRequest {
                 nodes: DEFAULT_GRAPH_VIEW_MAX_NODES,
                 edges: DEFAULT_GRAPH_VIEW_MAX_EDGES,
             },
+            changed_paths: Vec::new(),
         }
     }
 
@@ -334,6 +404,12 @@ impl GraphViewRequest {
     #[must_use]
     pub const fn with_limits(mut self, limits: GraphLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    #[must_use]
+    pub fn with_changed_paths(mut self, changed_paths: Vec<String>) -> Self {
+        self.changed_paths = changed_paths;
         self
     }
 }
@@ -478,6 +554,25 @@ pub struct GraphRankEntry {
     pub score: u64,
 }
 
+/// One affected file in a `GRAPH-004` blast-radius impact set.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphImpactEntry {
+    pub node: GraphNodeId,
+    pub path: String,
+    pub distance: u64,
+    pub defining_symbols: Vec<String>,
+}
+
+/// One advisory reviewer candidate with explicit decision-path reasons (`GRAPH-005`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphReviewerCandidate {
+    pub node: GraphNodeId,
+    pub candidate_id: String,
+    pub principal: Option<String>,
+    pub score: u64,
+    pub reasons: Vec<String>,
+}
+
 /// View-specific deterministic analysis output backed by `fgit-graph` witnesses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GraphViewAnalysis {
@@ -488,6 +583,40 @@ pub enum GraphViewAnalysis {
         reachable_objects: usize,
         per_root_reachable: Vec<(String, usize)>,
         dominator_entries: usize,
+    },
+    /// `GRAPH-003`: exact canonical decision & outcome provenance lineage.
+    DecisionLineage {
+        batches: usize,
+        decisions: usize,
+        committed_rcrs: usize,
+        latest_decision_sequence: Option<u64>,
+        reachable_nodes: usize,
+        acyclic: bool,
+        topological_order: Vec<GraphNodeId>,
+        dominator_entries: usize,
+    },
+    /// `GRAPH-004`: deterministic symbol & change blast-radius impact set.
+    SymbolImpact {
+        files_scanned: usize,
+        symbols_extracted: usize,
+        seed_changed_paths: Vec<String>,
+        impact_set: Vec<GraphImpactEntry>,
+        affected_symbols: Vec<String>,
+        acyclic: bool,
+        strongly_connected_components: usize,
+        topological_order: Vec<GraphNodeId>,
+        bottleneck_modules: Vec<GraphRationalEntry>,
+    },
+    /// `GRAPH-005`: deterministic advisory reviewer suggestions and ownership reasons.
+    ReviewOwnership {
+        seed_changed_paths: Vec<String>,
+        protection_rules_matched: usize,
+        reviews_inspected: usize,
+        commits_scanned: usize,
+        regime: &'static str,
+        deterministic_fallback: bool,
+        reviewer_candidates: Vec<GraphReviewerCandidate>,
+        betweenness: Vec<GraphRationalEntry>,
     },
     /// `GRAPH-006`: workflow & build provenance DAG schedule + critical path.
     BuildProvenance {
@@ -814,6 +943,7 @@ impl OneNode {
                 "graph limits must be within 1..4096 nodes and 1..65536 edges",
             ));
         }
+        phase7::validate_changed_paths(&query.changed_paths)?;
 
         // 1. Pre-disclosure canonical authorization check BEFORE reading refs,
         //    objects, workflows, segments, or forge events.
@@ -875,6 +1005,44 @@ impl OneNode {
                 forge_root,
                 resource_receipt_root,
             )?,
+            GraphViewKind::DecisionLineage => {
+                self.build_graph_003_decision_lineage(
+                    request,
+                    query.limits,
+                    stamp_rcr_id,
+                    forge_root,
+                    resource_receipt_root,
+                )
+                .await?
+            }
+            GraphViewKind::SymbolImpact => self.build_graph_004_symbol_impact(
+                request,
+                &selected,
+                &ref_visible,
+                &query.changed_paths,
+                phase7::Phase7BuildStamp {
+                    limits: query.limits,
+                    stamp_rcr_id,
+                    forge_root,
+                    resource_receipt_root,
+                },
+            )?,
+            GraphViewKind::ReviewOwnership => {
+                self.build_graph_005_review_ownership(
+                    request,
+                    &selected,
+                    basis,
+                    &ref_visible,
+                    &query.changed_paths,
+                    phase7::Phase7BuildStamp {
+                        limits: query.limits,
+                        stamp_rcr_id,
+                        forge_root,
+                        resource_receipt_root,
+                    },
+                )
+                .await?
+            }
             GraphViewKind::BuildProvenance => {
                 self.build_graph_006_build_provenance(
                     request,
@@ -2796,6 +2964,126 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
                 );
             }
             out.push_str("]}");
+        }
+        GraphViewAnalysis::DecisionLineage {
+            batches,
+            decisions,
+            committed_rcrs,
+            latest_decision_sequence,
+            reachable_nodes,
+            acyclic,
+            topological_order,
+            dominator_entries,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"decision_lineage\",\"batches\":{batches},\"decisions\":{decisions},\"committed_rcrs\":{committed_rcrs},\"latest_decision_sequence\":{},\"reachable_nodes\":{reachable_nodes},\"acyclic\":{acyclic},\"dominator_entries\":{dominator_entries},\"topological_order\":",
+                latest_decision_sequence.map_or_else(|| "null".to_owned(), |s| s.to_string()),
+            );
+            write_node_id_list(out, topological_order);
+            out.push('}');
+        }
+        GraphViewAnalysis::SymbolImpact {
+            files_scanned,
+            symbols_extracted,
+            seed_changed_paths,
+            impact_set,
+            affected_symbols,
+            acyclic,
+            strongly_connected_components,
+            topological_order,
+            bottleneck_modules,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"symbol_impact\",\"files_scanned\":{files_scanned},\"symbols_extracted\":{symbols_extracted},\"acyclic\":{acyclic},\"strongly_connected_components\":{strongly_connected_components},\"seed_changed_paths\":["
+            );
+            for (idx, p) in seed_changed_paths.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(p));
+            }
+            out.push_str("],\"impact_set\":[");
+            for (idx, entry) in impact_set.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"node\":{},\"path\":{},\"distance\":{},\"defining_symbols\":[",
+                    entry.node.get(),
+                    json_quote(&entry.path),
+                    entry.distance,
+                );
+                for (sidx, sym) in entry.defining_symbols.iter().enumerate() {
+                    if sidx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&json_quote(sym));
+                }
+                out.push_str("]}");
+            }
+            out.push_str("],\"affected_symbols\":[");
+            for (idx, sym) in affected_symbols.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(sym));
+            }
+            out.push_str("],\"topological_order\":");
+            write_node_id_list(out, topological_order);
+            out.push_str(",\"bottleneck_modules\":");
+            write_rational_list(out, bottleneck_modules);
+            out.push('}');
+        }
+        GraphViewAnalysis::ReviewOwnership {
+            seed_changed_paths,
+            protection_rules_matched,
+            reviews_inspected,
+            commits_scanned,
+            regime,
+            deterministic_fallback,
+            reviewer_candidates,
+            betweenness,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"kind\":\"review_ownership\",\"protection_rules_matched\":{protection_rules_matched},\"reviews_inspected\":{reviews_inspected},\"commits_scanned\":{commits_scanned},\"regime\":{},\"deterministic_fallback\":{deterministic_fallback},\"seed_changed_paths\":[",
+                json_quote(regime),
+            );
+            for (idx, p) in seed_changed_paths.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(p));
+            }
+            out.push_str("],\"reviewer_candidates\":[");
+            for (idx, cand) in reviewer_candidates.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"node\":{},\"candidate_id\":{},\"principal\":{},\"score\":{},\"reasons\":[",
+                    cand.node.get(),
+                    json_quote(&cand.candidate_id),
+                    cand.principal
+                        .as_deref()
+                        .map_or_else(|| "null".to_owned(), json_quote),
+                    cand.score,
+                );
+                for (ridx, reason) in cand.reasons.iter().enumerate() {
+                    if ridx > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&json_quote(reason));
+                }
+                out.push_str("]}");
+            }
+            out.push_str("],\"betweenness\":");
+            write_rational_list(out, betweenness);
+            out.push('}');
         }
         GraphViewAnalysis::BuildProvenance {
             workflow_checks,

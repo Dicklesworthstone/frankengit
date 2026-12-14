@@ -1,5 +1,5 @@
 //! Operator CLI for typed, position-bound graph intelligence views
-//! (`GRAPH-002`, `GRAPH-006..009`) (`fg graph view`).
+//! (`GRAPH-002..009`) (`fg graph view`).
 //!
 //! Every view runs over `OneNode::read_graph_view_in`, enforcing pre-disclosure
 //! canonical repository authorization, hidden-ref filtering, bounded vertex/edge
@@ -24,9 +24,10 @@ use crate::publication_support::set_once;
 
 const USAGE: &str = "usage:
   fg graph view <storage-root> <tenant-id> <repository-id> --trusted-local
-      --view <graph-002|graph-006|graph-007|graph-008|graph-009>
+      --view <graph-002|graph-003|graph-004|graph-005|graph-006|graph-007|graph-008|graph-009>
       [--principal <32hex>]
       [--expected-head <head-id|alg:2:<64hex>|<64hex>>]
+      [--changed-path <relative-path>]...
       [--max-nodes <1..4096>] [--max-edges <1..65536>]
       [--object-format sha1|sha256]
       [--identity-storage-root <dir> --identity-tenant <32hex> --identity-repository <32hex>
@@ -46,6 +47,7 @@ struct ParsedArgs {
     view: GraphViewKind,
     principal: Option<PrincipalId>,
     expected_head: Option<RepositoryAuthorityHeadId>,
+    changed_paths: Vec<String>,
     limits: GraphLimits,
     identity: Option<IdentityAuthorityConfig>,
 }
@@ -76,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut format: Option<GitHashAlgorithm> = None;
     let mut principal: Option<PrincipalId> = None;
     let mut expected_head: Option<RepositoryAuthorityHeadId> = None;
+    let mut changed_paths: Vec<String> = Vec::new();
     let mut max_nodes: Option<u32> = None;
     let mut max_edges: Option<u32> = None;
     let mut id_root: Option<PathBuf> = None;
@@ -98,9 +101,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 let value = args.get(idx).ok_or("missing value for --view")?;
                 idx += 1;
                 let parsed = GraphViewKind::parse(value).ok_or_else(|| {
-                    format!(
-                        "unknown graph view `{value}`; expected graph-002, graph-006, graph-007, graph-008, or graph-009"
-                    )
+                    format!("unknown graph view `{value}`; expected graph-002..graph-009")
                 })?;
                 set_once(&mut view, parsed, flag)?;
             }
@@ -120,6 +121,14 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 let value = args.get(idx).ok_or("missing value for --expected-head")?;
                 idx += 1;
                 set_once(&mut expected_head, parse_expected_head(value)?, flag)?;
+            }
+            "--changed-path" => {
+                let value = args.get(idx).ok_or("missing value for --changed-path")?;
+                idx += 1;
+                if value.is_empty() || changed_paths.len() >= 32 {
+                    return Err("invalid or excessive --changed-path values (1..=32)".to_owned());
+                }
+                changed_paths.push(value.clone());
             }
             "--max-nodes" => {
                 let value = args.get(idx).ok_or("missing value for --max-nodes")?;
@@ -217,6 +226,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         view,
         principal,
         expected_head,
+        changed_paths,
         limits: GraphLimits {
             nodes: max_nodes.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_NODES),
             edges: max_edges.unwrap_or(DEFAULT_GRAPH_VIEW_MAX_EDGES),
@@ -246,7 +256,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     node.bring_into_service(generation.max(HeadGeneration::FIRST))
         .map_err(|e| e.to_string())?;
 
-    let mut query = GraphViewRequest::new(parsed.view, parsed.principal).with_limits(parsed.limits);
+    let mut query = GraphViewRequest::new(parsed.view, parsed.principal)
+        .with_limits(parsed.limits)
+        .with_changed_paths(parsed.changed_paths);
     if let Some(expected) = parsed.expected_head {
         query = query.with_expected_head(expected);
     }
@@ -301,9 +313,11 @@ mod tests {
             repo,
             "--trusted-local",
             "--view",
-            "graph-009",
+            "graph-004",
             "--principal",
             principal,
+            "--changed-path",
+            "crates/fgit-graph/src/lib.rs",
             "--max-nodes",
             "256",
             "--max-edges",
@@ -312,7 +326,8 @@ mod tests {
             "sha256",
         ]))
         .expect("valid graph view arguments must parse");
-        assert_eq!(ok.view, GraphViewKind::ChangeRisk);
+        assert_eq!(ok.view, GraphViewKind::SymbolImpact);
+        assert_eq!(ok.changed_paths, vec!["crates/fgit-graph/src/lib.rs"]);
         assert_eq!(ok.format, GitHashAlgorithm::Sha256);
         assert_eq!(ok.limits.nodes, 256);
         assert_eq!(ok.limits.edges, 1024);

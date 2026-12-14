@@ -335,6 +335,27 @@ pub fn search_source_symbols<A: GitHashAlgorithm, S: ObjectSource<A>>(
     Ok(report)
 }
 
+/// Bounded pure-Rust declaration-head extraction over one verified source blob
+/// (`rust-declaration-heads-v1`), returning `(SymbolKind, name)` pairs in
+/// deterministic source order. Never executes code or accesses the filesystem.
+pub fn extract_rust_declarations(
+    bytes: &[u8],
+    max_work: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<(SymbolKind, String)>, SymbolSyntaxError> {
+    let mut budget = engine::Budget::new(max_work)?;
+    let scan = engine::extract(bytes, &mut budget, cancelled)?;
+    let mut out = Vec::with_capacity(scan.declarations.len());
+    for decl in scan.declarations {
+        if let Some(slice) = bytes.get(decl.byte_offset..decl.byte_offset + decl.byte_length)
+            && let Ok(name) = std::str::from_utf8(slice)
+        {
+            out.push((decl.kind, name.to_owned()));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

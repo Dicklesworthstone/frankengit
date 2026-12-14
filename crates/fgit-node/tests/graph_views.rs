@@ -434,7 +434,13 @@ fn all_five_typed_graph_views_emit_deterministic_witnesses_for_sha1_and_sha256()
                 "{view:?} JSON must be byte-identical"
             );
             assert!(r1.authority_grant_forbidden);
-            assert_eq!(r1.advisory_only, view != GraphViewKind::ObjectClosure);
+            assert_eq!(
+                r1.advisory_only,
+                !matches!(
+                    view,
+                    GraphViewKind::ObjectClosure | GraphViewKind::DecisionLineage
+                )
+            );
             assert!(!r1.witnesses.is_empty(), "{view:?} must emit witnesses");
 
             // Exact head pin succeeds; stale head refuses.
@@ -475,6 +481,55 @@ fn all_five_typed_graph_views_emit_deterministic_witnesses_for_sha1_and_sha256()
                     assert!(r1.witnesses.iter().any(|w| w.algorithm == "dominators-v1"));
                     // Every object node must carry a true verified Git kind, never generic "object".
                     assert!(r1.nodes.iter().all(|n| n.kind != "object"));
+                }
+                GraphViewAnalysis::DecisionLineage {
+                    batches,
+                    decisions,
+                    committed_rcrs,
+                    acyclic,
+                    ..
+                } => {
+                    assert_eq!(view, GraphViewKind::DecisionLineage);
+                    assert!(*batches >= 1);
+                    assert!(*decisions >= 1);
+                    assert!(*committed_rcrs >= 1);
+                    assert!(*acyclic);
+                    assert!(
+                        r1.witnesses
+                            .iter()
+                            .any(|w| w.algorithm == "reachability-v1")
+                    );
+                    assert!(r1.witnesses.iter().any(|w| w.algorithm == "dominators-v1"));
+                    assert!(
+                        r1.witnesses
+                            .iter()
+                            .any(|w| w.algorithm == "topological-order-v1")
+                    );
+                }
+                GraphViewAnalysis::SymbolImpact {
+                    seed_changed_paths,
+                    impact_set,
+                    ..
+                } => {
+                    assert_eq!(view, GraphViewKind::SymbolImpact);
+                    assert!(!seed_changed_paths.is_empty());
+                    assert!(!impact_set.is_empty());
+                    assert!(
+                        r1.witnesses
+                            .iter()
+                            .any(|w| w.algorithm == "reachability-v1")
+                    );
+                }
+                GraphViewAnalysis::ReviewOwnership {
+                    commits_scanned,
+                    reviewer_candidates,
+                    ..
+                } => {
+                    assert_eq!(view, GraphViewKind::ReviewOwnership);
+                    assert!(*commits_scanned >= 1);
+                    assert!(!reviewer_candidates.is_empty());
+                    assert!(r1.witnesses.iter().any(|w| w.algorithm == "hits-v1"));
+                    assert!(r1.witnesses.iter().any(|w| w.algorithm == "page-rank-v1"));
                 }
                 GraphViewAnalysis::BuildProvenance {
                     releases,

@@ -36,7 +36,7 @@ const USAGE: &str = "usage:
       --org <1..> --principal <32hex> --repo <repo-id>[=<storage-dir>][:<sha1|sha256>] ...
       (--seed <node-spec> | --checkpoint-in <path>) [options]
   fg graph view <storage-root> <tenant-id> <repository-id> --trusted-local
-      --view <graph-002|graph-006|graph-007|graph-008|graph-009> [options]
+      --view <graph-002|graph-003|graph-004|graph-005|graph-006|graph-007|graph-008|graph-009> [options]
 
 Maintains and verifies the derived GRAPH-001 commit ancestry index bound to the
 current authenticated RepositoryAuthorityHead. Refuses refs/replace/* and Git
