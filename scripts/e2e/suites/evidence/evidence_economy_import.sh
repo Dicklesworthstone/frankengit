@@ -49,11 +49,11 @@ done
 fge_context git_version "$(git --version)"
 fge_pass EVEX-E2E-002 'node and stock git are available'
 
-WORK="$(fge_workdir)"
+WORK="$(fge_tempdir evidence-economy-import)"
 SUMMARY_JSON="$WORK/summary.json"
 DRIVER_LOG="$WORK/driver.log"
 
-fge_phase run
+fge_phase action
 set +e
 FG_BIN="$FG_BIN" WORK="$WORK" SUMMARY_JSON="$SUMMARY_JSON" node - <<'JS' >"$DRIVER_LOG" 2>&1
 "use strict";
@@ -449,8 +449,9 @@ async function main() {
   );
   results.local_check_bypass_refused = true;
 
-  // 6. Open PR #1 on downstream (`feature` -> `main`), submit local REVIEWER approval so local
-  //    branch protection IS satisfied, and prove `fg pr fast-forward` REFUSES BEFORE upstream import!
+  // 6. Open PR #1 on downstream (`feature` -> `main`), prepare merge candidate bundle,
+  //    submit local REVIEWER approval so local branch protection IS satisfied, and prove
+  //    `fg merge apply` REFUSES BEFORE upstream import!
   runFg([
     "pr", "open", downstreamStorage, TENANT, DOWNSTREAM_REPO, "1",
     "--trusted-local", "--principal", ADMIN, "--idempotency-key", "pr1-open",
@@ -458,31 +459,46 @@ async function main() {
     "--target-ref", "refs/heads/main", "--expected-target", downSeed.headOid,
     "--expected-version", "0", "--title", "Bump dep-core to 1.2.3", "--body", "Needs upstream evidence",
   ]);
+  const mergeBundle = path.join(WORK, "merge-pr1.bundle");
+  const prepOut = parseJsonLine(
+    runFg([
+      "merge", "prepare", downstreamStorage, TENANT, DOWNSTREAM_REPO, "refs/heads/main", mergeBundle,
+      "--trusted-local", "--profile", "path-v1", "--source-ref", "refs/heads/feature",
+      "--author", "Dev <dev@example.invalid>", "--committer", "Dev <dev@example.invalid>",
+      "--timestamp", "1700000000", "--message", "Merge feature into main",
+    ]).stdout,
+    "merge prepare"
+  );
+  const candidateOid = prepOut.candidate_commit;
+  const mergeBaseOid = prepOut.merge_base;
+  assert.ok(candidateOid && mergeBaseOid);
+
   runFg([
     "pr", "review", downstreamStorage, TENANT, DOWNSTREAM_REPO, "1",
     "--trusted-local", "--principal", REVIEWER, "--idempotency-key", "pr1-approve",
     "--expected-version", "1", "--review-version", "0", "--decision", "approve",
     "--source-ref", "refs/heads/feature", "--target-ref", "refs/heads/main",
     "--source-tip", featureOid, "--target-tip", downSeed.headOid,
-    "--merge-base", downSeed.headOid, "--candidate", featureOid,
-    "--policy-epoch", "2",
+    "--merge-base", mergeBaseOid, "--candidate", candidateOid,
+    "--policy-epoch", "2", "--bundle", mergeBundle,
   ]);
 
-  const ffBeforeImport = runFg(
+  const mergeBeforeImport = runFg(
     [
-      "pr", "fast-forward", downstreamStorage, TENANT, DOWNSTREAM_REPO, "1",
-      "--trusted-local", "--principal", SUBMITTER, "--idempotency-key", "pr1-ff-before-import",
-      "--expected-version", "1",
+      "merge", "apply", downstreamStorage, TENANT, DOWNSTREAM_REPO, "refs/heads/main", mergeBundle,
+      "--trusted-local", "--principal", SUBMITTER, "--idempotency-key", "pr1-merge-before-import",
       "--source-ref", "refs/heads/feature", "--expected-source", featureOid,
-      "--target-ref", "refs/heads/main", "--expected-target", downSeed.headOid,
+      "--expected-target", downSeed.headOid, "--merge-base", mergeBaseOid,
+      "--expected-commit", candidateOid, "--pull-request", "1", "--expected-version", "1",
     ],
     { allowFail: true }
   );
-  assert.equal(ffBeforeImport.status, 3, "protected merge must refuse before upstream pack import");
+  assert.equal(mergeBeforeImport.status, 2, `protected merge must refuse before upstream pack import\nstdout=${mergeBeforeImport.stdout}\nstderr=${mergeBeforeImport.stderr}`);
+  assert.equal(parseJsonLine(mergeBeforeImport.stdout, "merge before import").outcome, "refused");
   results.tightened_branch_refused_before_import = true;
 
   // 7. AC1 Permitted twin: import the real upstream pack from the second FrankenGit node,
-  //    verify receipt fields, and prove `fg pr fast-forward` NOW COMMITS!
+  //    verify receipt fields, and prove `fg merge apply` NOW COMMITS!
   const impOk = parseJsonLine(
     runFg([
       "evidence", "import", downstreamStorage, TENANT, DOWNSTREAM_REPO, "--trusted-local",
@@ -499,14 +515,15 @@ async function main() {
   assert.equal(impOk.local_checks_satisfied, 0);
   results.valid_import_verified_bytes = impOk.verified_bytes;
 
-  const ffAfterImport = runFg([
-    "pr", "fast-forward", downstreamStorage, TENANT, DOWNSTREAM_REPO, "1",
-    "--trusted-local", "--principal", SUBMITTER, "--idempotency-key", "pr1-ff-after-import",
-    "--expected-version", "1",
+  const mergeAfterImport = runFg([
+    "merge", "apply", downstreamStorage, TENANT, DOWNSTREAM_REPO, "refs/heads/main", mergeBundle,
+    "--trusted-local", "--principal", SUBMITTER, "--idempotency-key", "pr1-merge-after-import",
     "--source-ref", "refs/heads/feature", "--expected-source", featureOid,
-    "--target-ref", "refs/heads/main", "--expected-target", downSeed.headOid,
+    "--expected-target", downSeed.headOid, "--merge-base", mergeBaseOid,
+    "--expected-commit", candidateOid, "--pull-request", "1", "--expected-version", "1",
   ]);
-  assert.equal(ffAfterImport.status, 0);
+  assert.equal(mergeAfterImport.status, 0);
+  assert.equal(parseJsonLine(mergeAfterImport.stdout, "merge after import").outcome, "committed");
   results.tightened_branch_admitted_after_import = true;
 
   // 8. Prove foreign pack CANNOT bypass local protection over live `fg serve-http`:
