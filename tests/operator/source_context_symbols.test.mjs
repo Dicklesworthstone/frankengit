@@ -110,6 +110,56 @@ for (const [name, change] of Object.entries(corrupt)) test(`symbol corruption fa
   const q = symbolInput(), r = nativeSymbols(q); change(r.retrieval.symbols.result); assert.throws(() => validate(r, q));
 });
 
+for (const format of ['sha1', 'sha256']) {
+  test(`${format} lexical omissions still bind symbol-only paths before context file selection`, () => {
+    const files = [...FILES.slice(0, 2), { ...FILES[2], bytes: Buffer.concat([FILES[2].bytes, Buffer.alloc(64, 32)]) }];
+    const q = symbolInput(format, { limits: { context_max_files: 1 } }), response = nativeSymbols(q, files);
+    const r = response.retrieval, match = r.symbols.result.matches.at(-1);
+    const row = { path_hex: match.path_hex, blob: match.blob.split(':')[1], source_bytes: files[2].bytes.length, reason: 'file_bytes', limit: 64 };
+    for (const channel of [r.content, r.path]) Object.assign(channel, {
+      schema_version: 2, index_profile: 'ascii-word-postings-omissions-v1', coverage_complete: false,
+      indexed_documents: 2, indexed_source_bytes: channel.indexed_source_bytes - row.source_bytes,
+      omitted_files: 1, omitted_source_bytes: row.source_bytes, omissions: [{ ...row }],
+    });
+    assemble(response, q, files);
+    assert.equal(validate(response, q).returned_files, 1);
+    const other = structuredClone(response);
+    other.retrieval.symbols.result.matches.at(-1).blob = 'a'.repeat(row.blob.length);
+    assert.throws(() => validate(other, q), /context_file_identity/);
+    const full = symbolInput(format, { limits: { context_max_files: files.length } });
+    response.context_max_files = full.limits.context_max_files;
+    assemble(response, full, files); assert.equal(validate(response, full).returned_files, 3);
+    for (const channel of [r.content, r.path]) {
+      channel.omissions[0].source_bytes++; channel.omitted_source_bytes++;
+    }
+    assert.throws(() => validate(response, full), /context_file_or_anchors/);
+  });
+}
+
+test('symbol omissions agree with the same lexical path whether indexed or omitted', () => {
+  const q = symbolInput(), response = nativeSymbols(q), r = response.retrieval;
+  const path = hex('a/Recover.rs'), row = { path_hex: path, blob: r.content.hits[0].blob, source_bytes: FILES[0].bytes.length,
+    reason: 'file_bytes', byte_offset: null, limit: 30 };
+  const s = r.symbols.result;
+  s.matches = s.matches.filter(hit => hit.path_hex !== path);
+  Object.assign(s, { schema_version: 2, index_profile: 'rust-declaration-omissions-v1', coverage_complete: false,
+    coverage_scope: 'recorded-rust-files', returned_matches: 1, indexed_files: 1, indexed_declarations: 1,
+    indexed_source_bytes: FILES[2].bytes.length, tables_read: 1,
+    omitted_files: 1, omitted_source_bytes: row.source_bytes, omissions: [row] });
+  assemble(response, q, FILES); assert.equal(validate(response, q).complete, false);
+  const other = structuredClone(response); other.retrieval.symbols.result.omissions[0].blob = 'b'.repeat(40);
+  assert.throws(() => validate(other, q), /context_file_identity/);
+  for (const channel of [r.content, r.path]) {
+    channel.hits = channel.hits.filter(hit => hit.path_hex !== path);
+    Object.assign(channel, { schema_version: 2, index_profile: 'ascii-word-postings-omissions-v1', coverage_complete: false,
+      indexed_documents: 2, indexed_source_bytes: channel.indexed_source_bytes - row.source_bytes, returned_hits: channel.hits.length,
+      omitted_files: 1, omitted_source_bytes: row.source_bytes, omissions: [{ path_hex: path, blob: row.blob,
+        source_bytes: row.source_bytes, reason: 'file_bytes', limit: 32 }] });
+  }
+  assemble(response, q, FILES); assert.equal(validate(response, q).complete, false);
+  row.source_bytes++; s.omitted_source_bytes++;
+  assert.throws(() => validate(response, q), /context_file_identity/);
+});
 test('every supported omission diagnostic is retained and prevents complete coverage', () => {
   for (const reason of ['file_bytes', 'invalid_utf8', 'unsupported_identifier', 'unterminated_comment', 'unterminated_literal', 'unbalanced_delimiter', 'depth_limit', 'name_limit', 'table_bytes', 'declaration_limit']) {
     const q = symbolInput(), r = nativeSymbols(q), s = r.retrieval.symbols.result;

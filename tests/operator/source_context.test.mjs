@@ -5,6 +5,19 @@ import { input, report, peer, json, TOKEN, hex, withReadLabels } from './source_
 import { symbolInput, nativeSymbols } from './source_context_symbols_fixtures.mjs';
 import { nativeRanked } from './source_context_ranking_fixtures.mjs';
 
+test('joined context fits the union of indexed paths and bytes in document order', () => {
+  const q = input(), original = report(q, [
+    { path: 'a.txt', bytes: 'recover' }, { path: 'recover.rs', bytes: 'nothing' },
+  ]);
+  assert.equal(validate(original, q).returned_files, 2);
+  for (const change of [{ indexed_documents: 1 }, { indexed_source_bytes: 13 }]) {
+    const { retrieval } = structuredClone(original);
+    for (const channel of [retrieval.content, retrieval.path]) Object.assign(channel, change);
+    assert.throws(() => validate({ ...original, retrieval }, q), /context_lexical_corpus/);
+  }
+  original.retrieval.content.hits[0].document_id = '3';
+  assert.throws(() => validate(original, q), /context_document_identity/);
+});
 test('context acquisition identifies the project on the actual HTTP request', async t => {
   const q = input(), p = await peer(t, (_req, res) => json(res, report(q)));
   await acquire(p.endpoint, TOKEN, q);

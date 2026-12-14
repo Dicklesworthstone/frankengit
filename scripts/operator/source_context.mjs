@@ -421,7 +421,7 @@ function symbols(channel, vector, q, selected, sourceHead, check, evidence) {
     if (total !== value.omitted_source_bytes || total + value.indexed_source_bytes > LIMITS.corpus) fail('context_symbol_omission_accounting');
   }
   return { state: 'available', generation, complete: value.complete, coverage, retained,
-    payload: value.payload_bytes_read, work: value.work_units, matches: value.matches };
+    payload: value.payload_bytes_read, work: value.work_units, matches: value.matches, omissions: value.omissions };
 }
 
 // Preserve the native original witness order/dedup key. An opaque origin label
@@ -537,12 +537,10 @@ export function validate(reply, input, check = () => {}) {
   if (r.completed_work_units !== r.content.work_units + r.path.work_units + symbol.work ||
       r.completed_payload_bytes_read !== r.content.payload_bytes_read + r.path.payload_bytes_read + symbol.payload ||
       r.complete !== (contentCoverage && pathCoverage && r.content.complete && r.path.complete && symbol.complete && symbol.coverage)) fail('context_retrieval_accounting_changed');
-  const candidates = new Map(), documents = new Map(); let anchorCount = 0;
+  const candidates = new Map(); let anchorCount = 0;
   for (const channel of ['content', 'path']) for (const hit of r[channel].hits) {
     check(); const blob = oid(hit.blob, q.scope.object_format), prior = candidates.get(hit.path_hex);
     const document = exact(hit.document_id);
-    if (documents.has(document) && documents.get(document) !== hit.path_hex) fail('context_document_identity_conflict');
-    documents.set(document, hit.path_hex);
     if (prior && (prior.document !== document || prior.blob !== blob || prior.size !== hit.content_bytes)) fail('context_file_identity_conflict');
     const row = prior ?? { blob, document, size: hit.content_bytes, anchors: [], witnesses: [], origins: [] };
     if (labelled && !row.origins.includes(hit.authorization_label)) row.origins.push(hit.authorization_label);
@@ -552,11 +550,30 @@ export function validate(reply, input, check = () => {}) {
         ...(labelled ? { authorization_label: hit.authorization_label } : {}) });
     }); candidates.set(hit.path_hex, row);
   }
+  // A path returned by both lexical channels counts only once in the corpus.
+  // Absolute IDs must increase across their union, including across gaps.
+  let lastDocument = 0n, matchedBytes = 0;
+  for (const key of [...candidates.keys()].sort()) {
+    check(); const row = candidates.get(key), id = BigInt(row.document);
+    if (id <= lastDocument) fail('context_document_identity_conflict');
+    lastDocument = id; matchedBytes += row.size;
+  }
+  if (candidates.size > r.content.indexed_documents || matchedBytes > r.content.indexed_source_bytes) fail('context_lexical_corpus_changed');
+  // Omission receipts identify files but cannot add ranking candidates.
+  const omitted = new Map();
+  if (symbol.state === 'available') for (const row of r.content.omissions ?? []) {
+    check(); omitted.set(row.path_hex, { blob: oid(row.blob, q.scope.object_format), size: row.source_bytes });
+  }
+  for (const row of symbol.omissions ?? []) {
+    check(); const known = candidates.get(row.path_hex) ?? omitted.get(row.path_hex);
+    if (known && (known.blob !== oid(row.blob, q.scope.object_format) || known.size !== row.source_bytes)) fail('context_file_identity_conflict');
+  }
   for (const hit of symbol.matches) {
     check(); const blob = oid(hit.blob, q.scope.object_format), prior = candidates.get(hit.path_hex);
+    const known = prior ?? omitted.get(hit.path_hex);
     const minimum = hit.excerpt_offset + hit.excerpt_hex.length / 2;
-    if (prior && (prior.blob !== blob || prior.size !== null && prior.size < minimum)) fail('context_file_identity_conflict');
-    const row = prior ?? { blob, document: null, size: null, anchors: [], witnesses: [], origins: [] };
+    if (known && (known.blob !== blob || known.size !== null && known.size < minimum)) fail('context_file_identity_conflict');
+    const row = prior ?? { blob, document: null, size: known?.size ?? null, anchors: [], witnesses: [], origins: [] };
     if (labelled && !row.origins.includes(hit.authorization_label)) row.origins.push(hit.authorization_label);
     row.minimum = Math.max(row.minimum ?? 0, minimum);
     row.anchors.push({ channel: 'symbol', byte_offset: hit.byte_offset, byte_length: hit.match_length });
