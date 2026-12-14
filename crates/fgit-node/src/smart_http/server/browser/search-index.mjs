@@ -145,13 +145,14 @@ export function indexReply(reply, selected, q, scope = null, pin = null, previou
   });
   if ((previous && !hits.length) || (reply.complete ? reply.next_after !== null : (!hits.length || hits.length !== q.maxMatches || reply.next_after !== lastId))) fail('Invalid indexed completion or continuation.');
   const seen = (previous?.seen ?? 0) + hits.length;
-  if (seen > stats.documents || (!reply.complete && seen >= stats.documents)) fail('Indexed page exceeds the corpus.');
+  const seenSourceBytes = hits.reduce((total, hit) => total + hit.contentBytes, previous?.seenSourceBytes ?? 0);
+  if (seenSourceBytes > stats.sourceBytes || seen > stats.documents || (!reply.complete && seen >= stats.documents)) fail('Indexed page exceeds the corpus.');
   const omissions = lexicalOmissions(reply, selected.format, partial, stats, new Set(hits.map(hit => hit.pathHex)), retained);
   if (previous && (previous.coverageComplete !== !partial || !sameOmissions(previous.omissions, omissions))) {
     fail('Indexed continuation changed source coverage.');
   }
   return { ...source, ...(sources ? { sources } : {}), query: copy(q), index, selectedIndex, stats, hits,
-    complete: reply.complete, coverageComplete: !partial, omissions, nextAfter: reply.next_after, seen };
+    complete: reply.complete, coverageComplete: !partial, omissions, nextAfter: reply.next_after, seen, seenSourceBytes };
 }
 
 function sameOmissions(left, right) {
@@ -457,9 +458,12 @@ function readAuthorization(reply) {
   if (!Object.hasOwn(reply, 'authorization')) return { state: 'legacy-unlabelled' };
   const raw = reply.authorization;
   keys(raw, ['profile', 'host', 'principal', 'scope', 'binding', 'reusable_capability']);
-  if (raw.profile !== READ_LABEL_PROFILE || !['trusted-local-native', 'trusted-local-cli', 'trusted-local-mcp', 'http-repository-read-credential'].includes(raw.host) ||
+  const sponsored = raw.host === 'http-sponsored-agent-source-read-credential';
+  const remote = sponsored || raw.host === 'http-repository-read-credential';
+  if (raw.profile !== READ_LABEL_PROFILE || (!remote && !['trusted-local-native', 'trusted-local-cli', 'trusted-local-mcp'].includes(raw.host)) ||
       raw.scope !== 'whole-repository' || raw.reusable_capability !== false ||
-      (raw.host === 'http-repository-read-credential' ? typeof raw.principal !== 'string' || !/^[0-9a-f]{32}$/.test(raw.principal) : raw.principal !== null)) {
+      (remote ? typeof raw.principal !== 'string' || !/^[0-9a-f]{32}$/.test(raw.principal) : raw.principal !== null) ||
+      (sponsored && /^0+$/.test(raw.principal))) {
     fail('Invalid source-read authorization descriptor.');
   }
   return { state: 'labelled', profile: raw.profile, host: raw.host, principal: raw.principal,
@@ -536,14 +540,24 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
     symbols = { state: 'available', result };
   }
   let retained = 0, payload = content.stats.payloadBytes + path.stats.payloadBytes, work = content.stats.work + path.stats.work;
-  const documents = new Map(), identities = new Map();
+  const documents = new Map();
   for (const channel of [content, path]) for (const hit of channel.hits) {
-    const previous = documents.get(hit.pathHex), previousPath = identities.get(hit.documentId);
-    if ((previous && (previous.documentId !== hit.documentId || previous.blob !== hit.blob || previous.contentBytes !== hit.contentBytes)) ||
-        (previousPath !== undefined && previousPath !== hit.pathHex)) fail('Combined channels disagree on a document identity.');
-    documents.set(hit.pathHex, hit); identities.set(hit.documentId, hit.pathHex);
+    const previous = documents.get(hit.pathHex);
+    if (previous && (previous.documentId !== hit.documentId || previous.blob !== hit.blob || previous.contentBytes !== hit.contentBytes)) {
+      fail('Combined channels disagree on a document identity.');
+    }
+    documents.set(hit.pathHex, hit);
     retained += hit.pathHex.length / 2 + hit.spans.length * 24 + 64;
   }
+  // The two pages may overlap. Count each distinct path once against the
+  // corpus, preserving absolute ID gaps left by omissions.
+  let lastId = 0, matchedBytes = 0;
+  for (const key of [...documents.keys()].sort()) {
+    const doc = documents.get(key);
+    if (compareCounters(doc.documentId, lastId) <= 0) fail('Combined document order disagrees with raw paths.');
+    lastId = doc.documentId; matchedBytes += doc.contentBytes;
+  }
+  if (documents.size > content.stats.documents || matchedBytes > content.stats.sourceBytes) fail('Combined hits exceed the indexed corpus.');
   // Both channel receipts retain the same whole-corpus inventory. Charge it
   // once per channel, just like duplicate lexical hits across the channels.
   for (const channel of [content, path]) for (const omission of channel.omissions) {
@@ -551,10 +565,14 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
   }
   if (symbols.state === 'available') {
     payload += symbols.result.stats.payloadBytes; work += symbols.result.stats.work;
+    // An omitted file has no lexical postings but still names an exact
+    // blob and length. It may legitimately have a declaration table.
+    for (const row of content.omissions) documents.set(row.pathHex, { blob: row.blob, contentBytes: row.sourceBytes });
     for (const hit of symbols.result.hits) {
       const doc = documents.get(hit.pathHex);
       if (doc && (doc.blob !== hit.blob || hit.offset + hit.length > doc.contentBytes ||
           hit.excerptOffset + hit.excerptHex.length / 2 > doc.contentBytes)) fail('Combined declaration disagrees with the indexed file.');
+      if (doc) hit.contentBytes = doc.contentBytes;
       retained += (hit.pathHex.length + hit.nameHex.length + hit.excerptHex.length) / 2 + 96;
     }
     for (const omission of symbols.result.omissions) {

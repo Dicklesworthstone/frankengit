@@ -26,6 +26,22 @@ for (const format of ['sha1', 'sha256']) test(`labelled context keeps original r
   assert.equal(exported.independentBlobVerification, false);
   assert.deepEqual(f.reply, original);
 });
+for (const format of ['sha1', 'sha256']) test(`sponsored HTTP Initial keeps the agent and row evidence through context export (${format})`, () => {
+  const f = labelledContextFixture({ format }), descriptor = f.reply.retrieval.authorization;
+  descriptor.host = 'http-sponsored-agent-source-read-credential';
+  const result = labelledContext(f), exported = JSON.parse(contextReport(result));
+  assert.equal(exported.retrieval.authorization.host, descriptor.host);
+  assert.equal(exported.retrieval.authorization.principal, descriptor.principal);
+  assert.equal(exported.retrieval.authorization.reusableCapability, false);
+  assert.deepEqual(exported.context.files[0].authorizationLabels, f.reply.files[0].authorization_labels);
+  for (const principal of [null, '', '0'.repeat(32), 'A'.repeat(32), '1'.repeat(33)]) {
+    descriptor.principal = principal;
+    assert.throws(() => labelledContext(f), /authorization descriptor/);
+  }
+  descriptor.principal = '1'.repeat(32);
+  descriptor.host = 'mcp-sponsored-agent-source-read-credential';
+  assert.throws(() => labelledContext(f), /authorization descriptor/);
+});
 test('labelled context rejects detached origins, anchor labels, domains, commitments and metadata accounting', () => {
   const original = labelledContextFixture(); labelledContext(original);
   for (const mutate of [r => { r.files[0].authorization_labels[0] = 'f'.repeat(64); },
@@ -177,6 +193,11 @@ test('symbol-only paths are hydrated even without lexical hits', () => {
   const f = fixture(); f.retrieval.content.hits = []; f.retrieval.path.hits = [];
   f.reply.files[0].anchors = [f.reply.files[0].anchors[2]];
   assert.equal(check(f).files[0].sourceBytes, 18);
+  const hit = f.retrieval.symbols.result.hits[0];
+  hit.contentBytes = 18;
+  assert.equal(check(f).files[0].sourceBytes, 18);
+  hit.contentBytes++;
+  assert.throws(() => check(f), /source accounting changed/);
 });
 test('missing optional symbols and partial coverage stay incomplete after hydration', () => {
   for (const symbols of [{ state: 'unavailable', reason: 'stale', result: null }, { state: 'not_requested' }]) {

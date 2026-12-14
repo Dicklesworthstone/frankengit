@@ -254,7 +254,7 @@ export class CodeSearch {
     if (lexical && hit.contentBytes > result.query.maxFileBytes) fail('Indexed file exceeds the selected navigation byte limit.');
     return this.#run(async check => {
       const selected = this.#selection;
-      const file = await this.#readFile(selected, result, hit, check, lexical ? hit.contentBytes : null);
+      const file = await this.#readFile(selected, result, hit, check, hit.contentBytes ?? null);
       const verified = lexical
         ? await verifyIndexedFile(file.bytes, hit, result.query, selected.format, this.#transport.crypto, check)
         : await verifyFile(file.bytes, hit, result.query, 0, selected.format, this.#transport.crypto, check);

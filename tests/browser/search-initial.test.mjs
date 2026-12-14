@@ -4,6 +4,8 @@ import { initialQuery, initialCommand, initialReply, indexQuery, symbolQuery } f
 import { Transport } from '../../crates/fgit-node/src/smart_http/server/browser/pulls-core.mjs';
 import { clone, fixture, harness, hex, token, selected, response, fileReply, webcrypto } from './search-initial-fixtures.mjs';
 import { labelledInitialFixture } from './search-label-fixtures.mjs';
+import { partialInitial } from './search-index-omission-fixtures.mjs';
+import { partialReply as partialSymbols } from './search-symbol-omission-fixtures.mjs';
 const accepted = f => initialReply(f.reply, selected(f.format), initialQuery(f.input));
 
 for (const format of ['sha1', 'sha256']) test(`retains declared native read-result labels without a browser proof claim (${format})`, async () => {
@@ -123,6 +125,65 @@ test('maintenance may advance observed heads without changing the queried genera
   f.reply.content.selected_index_number = 8; f.reply.content.selected_index_token = token('c');
   assert.throws(() => accepted(f), /Contradictory/);
   f.reply.content.selected_index_token = token('b'); assert.equal(accepted(f).lexicalCheckpoint.number, 8);
+});
+
+for (const format of ['sha1', 'sha256']) {
+  test(`lexical omissions still identify files returned by the declaration index (${format})`, async t => {
+    const f = fixture({ format }), r = f.reply;
+    const omissions = r.content.hits.map(hit => ({ path_hex: hit.path_hex, blob: format + ':' + hit.blob,
+      source_bytes: hit.content_bytes, reason: 'file_bytes', limit: 1 }));
+    for (const channel of [r.content, r.path]) {
+      for (const hit of channel.hits) r.retained_result_bytes -= hit.path_hex.length / 2 + 24 + 64;
+      Object.assign(channel, { indexed_documents: 0, indexed_source_bytes: 0, segments_read: 0, hits: [], returned_hits: 0 });
+    }
+    partialInitial(r, omissions);
+    assert.equal(accepted(f).totalHits, 2);
+    const h = harness(f); t.after(() => h.client.disconnect());
+    await h.connect(); await h.client.search(f.input);
+    assert.equal((await h.client.openInitial('symbols', 0)).blobVerified, true);
+    for (const channel of [r.content, r.path]) {
+      channel.omissions[0].source_bytes++; channel.omitted_source_bytes++;
+    }
+    await h.client.search(f.input);
+    await assert.rejects(h.client.openInitial('symbols', 0), /size changed/);
+    const different = clone(f);
+    different.reply.symbols.result.matches[0].blob = 'f'.repeat(f.files[0].blob.length);
+    assert.throws(() => accepted(different), /disagrees/);
+    const short = clone(f);
+    for (const channel of [short.reply.content, short.reply.path]) {
+      channel.omitted_source_bytes -= channel.omissions[0].source_bytes - 14;
+      channel.omissions[0].source_bytes = 14;
+    }
+    assert.throws(() => accepted(short), /disagrees/);
+  });
+  test(`one path omitted from both indexes keeps one blob and length (${format})`, () => {
+    const f = fixture({ format }), r = f.reply;
+    partialSymbols(r.symbols.result);
+    const [row] = r.symbols.result.omissions;
+    r.retained_result_bytes += row.path_hex.length / 2 + 96;
+    partialInitial(r, [{ path_hex: row.path_hex, blob: format + ':' + row.blob, source_bytes: row.source_bytes,
+      reason: 'file_bytes', limit: 24 }]);
+    assert.equal(accepted(f).complete, false);
+    const other = clone(f);
+    other.reply.symbols.result.omissions[0].blob = 'e'.repeat(row.blob.length);
+    assert.throws(() => accepted(other), /disagrees/);
+    row.source_bytes++; r.symbols.result.omitted_source_bytes++;
+    assert.throws(() => accepted(f), /disagrees/);
+  });
+}
+
+test('the union of lexical hits must fit one corpus in raw path and document order', () => {
+  const f = fixture({ symbols: 'not_requested' }), r = f.reply;
+  for (const hit of [r.content.hits.pop(), r.path.hits.shift()]) r.retained_result_bytes -= hit.path_hex.length / 2 + 24 + 64;
+  r.content.returned_hits = r.path.returned_hits = 1;
+  assert.equal(accepted(f).totalHits, 2);
+  for (const change of [{ indexed_documents: 1 }, { indexed_source_bytes: r.content.indexed_source_bytes - 1 }]) {
+    const other = clone(f);
+    for (const channel of [other.reply.content, other.reply.path]) Object.assign(channel, change);
+    assert.throws(() => accepted(other), /corpus/);
+  }
+  r.content.hits[0].document_id = 3;
+  assert.throws(() => accepted(f), /order/);
 });
 
 test('same-tree channel claims cannot disagree on document IDs, blobs or file lengths', () => {

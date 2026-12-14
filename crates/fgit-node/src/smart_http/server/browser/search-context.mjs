@@ -122,7 +122,7 @@ function plan(retrieval, limits, checkpoint) {
   if (!symbols || !['available', 'unavailable', 'not_requested'].includes(symbols.state)) reject('invalid symbol availability.');
   const symbolHits = symbols.state === 'available' ? symbols.result?.hits : [];
   if (!Array.isArray(symbolHits) || symbolHits.length > 100) reject('invalid selected symbols.');
-  for (const hit of symbolHits) select(hit, null, 'symbol');
+  for (const hit of symbolHits) select(hit, hit.contentBytes ?? null, 'symbol');
   const candidateFiles = files.size;
   let ranking = null;
   if (ranked) {

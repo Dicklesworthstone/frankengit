@@ -9,6 +9,19 @@ import { indexQuery, indexReply, verifyWordSpans, INDEX_WORK, INDEX_PAYLOAD } fr
 import { crypto, token, href, hex, fixture, json, deferred } from './search-index-fixtures.mjs';
 const input = (channel = 'content') => ({ mode: 'indexed', channel, termsHex: [hex('BETA'), hex('alpha'), hex('beta')], maxMatches: 1 });
 async function connect(f, options = {}) { const c = new CodeSearch({ href, fetchImpl: f.fetchImpl, cryptoImpl: crypto, ...options }); await c.connect(token, f.common.ref, f.algorithm); return c; }
+for (const maxMatches of [1, 3]) test(`indexed hit sizes fit the source corpus across pages of ${maxMatches}`, async t => {
+  const f = fixture(), c = await connect(f);
+  t.after(() => c.disconnect());
+  f.config.query = r => { r.indexed_source_bytes--; };
+  const query = { ...input(), maxMatches };
+  if (maxMatches === 1) {
+    await c.search(query); await c.nextIndexed();
+    await assert.rejects(c.nextIndexed(), /corpus/);
+  } else await assert.rejects(c.search(query), /corpus/);
+  assert.equal(c.state.result, null); assert.equal(c.canContinueIndexed, false);
+  f.config.query = null;
+  assert.equal((await c.search({ ...query, maxMatches: 3 })).seen, 3);
+});
 for (const replacement of [false, true]) {
   test(`cancel during connection cannot install a partial selection (replacement: ${replacement})`, async t => {
     const f = fixture(), gate = deferred();
