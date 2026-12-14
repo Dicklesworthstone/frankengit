@@ -287,15 +287,16 @@ for (const format of ['sha1', 'sha256']) test(format + ': real native proofs cap
     assert.equal(replay.verified.authorityVerified, false);
   });
 
-async function remoteUnicode(p, current, expected) {
+async function remoteUnicode(p, expected, { current = false, ranked = false }) {
   const { endpoint, ref, expected_commit, expected_head, ...scope } = p.selected;
   const cli = join(ROOT, 'scripts/fg_source_context.mjs');
-  const label = current ? 'remote-current' : 'remote-ranked';
+  const label = 'remote' + (current ? '-current' : '') + (ranked ? '-ranked' : '');
   const queryFile = join(p.dir, label + '.json'), bundle = join(p.dir, label);
   const token = ['--token-file', p.tokenFile], profile = 'unicode-word-postings-v1';
   const request = { schema: 'frankengit-source-context-query-v1', scope, reference: ref, expected_commit, expected_head,
     token_profile: profile, terms: ['i\u0307stanbul'], limits: { context_radius_bytes: 0 },
-    ...(current ? { index_source: 'current-native-v1' } : { selection: 'context-weighted-rrf-q16-v1' }) };
+    ...(current ? { index_source: 'current-native-v1' } : {}),
+    ...(ranked ? { selection: 'context-weighted-rrf-q16-v1' } : {}) };
   await writeFile(queryFile, JSON.stringify(request), { flag: 'wx', mode: 0o600 });
   const call = async (step, args) => JSON.parse((await run(p.dir, label + step, process.execPath, [cli, ...args], 3)).stdout);
   const capture = ['capture', '--endpoint', endpoint, '--query-file', queryFile, ...token];
@@ -308,7 +309,18 @@ async function remoteUnicode(p, current, expected) {
     read_only: true, acquisition_retried: false, wire_response_hash_rechecked: false });
   const saved = await readFile(join(bundle, 'capture.json'));
   assert.equal(sha256(saved), receipt.capture_sha256);
-  const { native_response: reply } = JSON.parse(saved);
+  const { native_response: reply, summary } = JSON.parse(saved);
+  if (current) {
+    const original = JSON.parse(p.contexts[1]).retrieval;
+    assert.deepEqual(summary.index_sources.lexical, original.index_sources.lexical);
+    assert.equal(summary.current_source.snapshot_token, expected_head);
+    assert.equal(summary.lexical_generation.token, original.generation_vector.lexical.index_token);
+  }
+  if (ranked) {
+    assert.equal(summary.ranking.profile, request.selection);
+    assert.deepEqual(summary.ranking.selected.map(r => [r.position, r.path_hex, r.score_q16]),
+      expected.files.map((file, i) => [i + 1, file.pathHex, Math.floor(65536 / (61 + i))]));
+  }
   assert.equal(reply.retrieval.content.omitted_files, 1);
   assert.deepEqual(reply.files.map(file => file.path_hex), expected.files.map(file => file.pathHex));
   for (const file of reply.files) {
@@ -325,6 +337,9 @@ async function remoteUnicode(p, current, expected) {
   assert.deepEqual(continued.source, receipt.source);
   const child = JSON.parse(await readFile(join(next, 'capture.json')));
   assert.equal(child.summary.query.expected_head, expected_head);
+  assert.deepEqual(child.summary.current_source, summary.current_source);
+  assert.deepEqual(child.summary.index_sources, summary.index_sources);
+  assert.deepEqual(child.summary.ranking, summary.ranking);
   assert.deepEqual(child.summary.query.minimum_lexical, receipt.lexical_checkpoint);
   assert.deepEqual(child.native_response.retrieval.content.terms_hex,
     ['i\u0307'.repeat(64), 'οσ', '東京'].map(s => Buffer.from(s).toString('hex')));
@@ -461,6 +476,17 @@ for (const format of ['sha1', 'sha256']) test(format + ': a real issue write all
         assert.equal(call.form.get('expected_commit'), p.f.commitId);
       }
     } finally { client.disconnect(); }
+    const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
+    const context = await remoteUnicode(p, expected, { current: true, ranked: true }), hash = sha256(context);
+    assert.notEqual(JSON.parse(context).summary.current_source.snapshot_token, original.snapshot_token);
+    const acquired = await captureSourcePackage(context, hash, p.selected, expected, TOKEN);
+    const replay = await inspectSourcePackage(acquired.bytes, sha256(acquired.bytes), context, hash, p.selected, expected);
+    assert.equal(replay.context_excerpt_bytes_verified, true);
+    assert.equal(replay.search_evidence_verified, false);
+    const proof = await captureContextProof(context, hash, p.selected, TOKEN);
+    const verified = inspectContextProof(proof.bytes, sha256(proof.bytes), context, hash, p.selected);
+    assert.equal(verified.excerpt_bytes_verified, true);
+    assert.equal(verified.search_evidence_verified, false);
   });
 
 for (const format of ['sha1', 'sha256']) test(format + ': native Unicode verification and package capture cross the maximum blob page',
@@ -491,7 +517,7 @@ for (const format of ['sha1', 'sha256']) test(format + ': real partial Unicode c
     const expected = { ...p.f.expected, files: p.f.expected.files.slice(1, 3) };
     assert.equal(p.contexts.length, 2);
     await checkPagedUnicode(p);
-    const captures = [await remoteUnicode(p, false, expected), await remoteUnicode(p, true, expected)];
+    const captures = [await remoteUnicode(p, expected, { ranked: true }), await remoteUnicode(p, expected, { current: true })];
     const packages = [];
     for (const context of [...p.contexts, ...captures]) {
       const hash = sha256(context);

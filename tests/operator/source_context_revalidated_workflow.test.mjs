@@ -14,6 +14,7 @@ import { exportSessionContext, inspectSessionContextExport }
   from '../../scripts/operator/source_context_session_export.mjs';
 import { fixture, input, TOKEN } from './source_context_continue_fixtures.mjs';
 import { withRevalidatedSources } from './source_context_revalidated_fixtures.mjs';
+import { PROFILE, CORPUS, rank, hex } from './source_context_ranking_fixtures.mjs';
 
 const MODE = 'current-native-v1';
 const budget = { queries: 2, work: 2 * 16777216, payload_bytes: 2 * 33554432,
@@ -22,6 +23,47 @@ const setup = (t, format) => fixture(t, input(format, { index_source: MODE }),
   { decorate: raw => withRevalidatedSources(raw) });
 
 for (const format of ['sha1', 'sha256']) {
+  test(`${format}: ranked follow-ups retain current pins, replay priority and charge refused session reads`, async t => {
+    const f = await fixture(t, input(format, { index_source: MODE }),
+      { files: CORPUS, decorate: raw => withRevalidatedSources(raw) });
+    const parent = f.capture.summary, delta = { terms: ['recover'], selection: PROFILE };
+    const ranked = (raw, q) => withRevalidatedSources(rank(raw, q, CORPUS));
+    f.state.decorate = ranked;
+    const { capture } = await continueCapture(f.bundle, f.receipt.manifest_sha256, TOKEN, delta);
+    const form = new URLSearchParams(f.p.calls[0].body);
+    assert.deepEqual(form.getAll('context_selection'), [PROFILE]);
+    assert.deepEqual(form.getAll('index_source'), [MODE]);
+    assert.equal(form.get('expected_head'), parent.current_source.snapshot_token);
+    assert.equal(form.get('minimum_lexical_number'), parent.lexical_checkpoint.number);
+    assert.deepEqual(capture.summary.index_sources, parent.index_sources);
+    assert.equal(capture.summary.ranking.selected[0].path_hex, hex('z/Recover.rs'));
+    const saved = await publishBundle(join(f.root, 'ranked'), capture);
+    const restored = await loadBundle(saved.bundle, saved.manifest_sha256);
+    assert.deepEqual(restored.capture.summary, capture.summary);
+    assert.equal((await inspectBundle(saved.bundle, saved.manifest_sha256)).selection, PROFILE);
+    const text = await readFile(join(saved.bundle, 'context.txt'), 'utf8');
+    assert.ok(text.indexOf('pub fn Recover') >= 0 && text.indexOf('pub fn Recover') < text.indexOf('Recover is mentioned'));
+    const root = join(f.root, 'session');
+    const start = await createSession(root, saved.bundle, saved.manifest_sha256, budget);
+    const ok = await runSessionStep(root, start.session_sha256, start.tip_sha256, { terms: ['recover'] }, TOKEN);
+    const union = await assembleSessionContext(root, start.session_sha256, ok.tip_sha256);
+    assert.equal(union.value.context.queries.length, 2);
+    for (const { evidence } of union.value.context.queries) {
+      assert.deepEqual(evidence.ranking, capture.summary.ranking);
+      assert.deepEqual(evidence.current_source, parent.current_source);
+    }
+    f.state.decorate = (raw, q) => {
+      const changed = ranked(raw, q); changed.ranking.selected[0].score_q16++; return changed;
+    };
+    const refused = await runSessionStep(root, start.session_sha256, ok.tip_sha256, { terms: ['recover'] }, TOKEN);
+    assert.equal(refused.type, 'source_context_session_refused');
+    const state = await inspectSession(root, start.session_sha256, refused.tip_sha256);
+    assert.equal(state.reserved.queries, 2);
+    assert.equal(state.latest_manifest_sha256, ok.latest_manifest_sha256);
+    assert.equal(f.p.calls.length, 3);
+    assert.deepEqual(await f.readParent(), f.originalBytes);
+  });
+
   test(`${format}: revalidated continuation retains original index provenance and the current source pin`, async t => {
     const f = await setup(t, format), summary = f.capture.summary;
     assert.notEqual(summary.current_source.snapshot_token, summary.index_sources.lexical.snapshot_token);
@@ -154,14 +196,14 @@ test('recovery refuses an internally valid candidate whose complete current sour
   assert.deepEqual(await f.readParent(), f.originalBytes);
 });
 
-test('a follow-up cannot replace its inherited index mode or select ranked revalidation', async t => {
+test('a follow-up cannot replace its inherited index mode or request an unknown ranking', async t => {
   const f = await setup(t, 'sha1');
   for (const index_source of [null, 'current-native-v1', 'current-native-v2']) {
     await assert.rejects(continueCapture(f.bundle, f.receipt.manifest_sha256, TOKEN,
       { terms: ['recover'], index_source }), /invalid_context_followup_fields/);
   }
   await assert.rejects(continueCapture(f.bundle, f.receipt.manifest_sha256, TOKEN,
-    { terms: ['recover'], selection: 'context-weighted-rrf-q16-v1' }), /unsupported_context_selection/);
+    { terms: ['recover'], selection: 'context-weighted-rrf-q16-v2' }), /unsupported_context_selection/);
   assert.equal(f.p.calls.length, 0);
   assert.deepEqual(await f.readParent(), f.originalBytes);
 });

@@ -97,6 +97,13 @@ context bytes and hash, including those omissions. A successful capture
 proves only the selected files. It cannot turn partial coverage into a
 complete search result.
 
+For [ranked current-source captures](REMOTE_SOURCE_CONTEXT.md), keep the
+independent expected files in raw path order. The reader checks that each ranked
+path and blob occurs exactly once in the captured inventory, even when priority
+order differs or two paths share a blob. The current source supplies the read
+pin. The older index heads never replace it. Use context inspection to check
+scores and winner selection. Package verification concerns selected bytes only.
+
 Declared native excerpt lineage is accepted only with a bounded file-label
 inventory, the `source-blob-bytes` position domain and an exact matching file/
 excerpt commitment. Unknown excerpt fields, missing labels and changed domains

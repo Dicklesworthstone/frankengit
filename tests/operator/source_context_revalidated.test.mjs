@@ -5,13 +5,14 @@ import assert from 'node:assert/strict';
 import { acquire, command, query, validate, parse, RANKING_PROFILE } from '../../scripts/operator/source_context.mjs';
 import { contextProvenance, CURRENT_INDEX_SOURCE } from '../../scripts/operator/source_context_provenance.mjs';
 import { input, report, peer, json, TOKEN, withReadLabels } from './source_context_fixtures.mjs';
-import { symbolInput, nativeSymbols } from './source_context_symbols_fixtures.mjs';
+import { symbolInput, nativeSymbols, assemble } from './source_context_symbols_fixtures.mjs';
+import { nativeRanked, oracle, CORPUS, hex } from './source_context_ranking_fixtures.mjs';
 import { withRevalidatedSources } from './source_context_revalidated_fixtures.mjs';
 
 const current = (q = input()) => ({ ...q, index_source: CURRENT_INDEX_SOURCE });
 const stamp = digit => `alg:2:${digit.repeat(64)}`;
 
-test('current-source selection is explicit, closed and incompatible with ranked context', () => {
+test('current-source reuse and ranking are independent closed opt-ins', () => {
   const strict = input(), fields = command(strict);
   assert.equal(fields.body, 'object_format=sha1&ref=refs%2Fheads%2Fmain&max_results_per_channel=100&max_work=16777216&max_payload_bytes=33554432&max_result_bytes=2097152&context_max_files=8&context_radius_bytes=128&context_max_source_bytes=67108864&context_max_excerpt_bytes=262144&term_hex=7265636f766572');
   assert.equal(Object.hasOwn(fields.query, 'index_source'), false);
@@ -24,11 +25,79 @@ test('current-source selection is explicit, closed and incompatible with ranked 
     assert.throws(() => query({ ...strict, index_source }), { code: 'unsupported_index_source' });
   }
   assert.equal(query({ ...strict, selection: RANKING_PROFILE }).selection, RANKING_PROFILE);
-  assert.throws(() => query({ ...current(strict), selection: RANKING_PROFILE }), { code: 'unsupported_context_selection' });
+  const both = new URLSearchParams(command({ ...current(strict), selection: RANKING_PROFILE }).body);
+  assert.deepEqual(both.getAll('context_selection'), [RANKING_PROFILE]);
+  both.delete('context_selection'); assert.equal(both.toString(), selected.body);
+  for (const selection of [null, '', 'context-weighted-rrf-q16-v2', true]) {
+    assert.throws(() => query({ ...current(strict), selection }), { code: 'unsupported_context_selection' });
+  }
   assert.equal(query({ ...current(strict), selection: 'raw-path-prefix' }).selection, 'raw-path-prefix');
 });
 
 for (const format of ['sha1', 'sha256']) {
+  test(`${format}: ranked reuse checks the winner across three independently positioned channels`, () => {
+    const q = current(symbolInput(format, { selection: RANKING_PROFILE, limits: { context_max_files: 1 } }));
+    const raw = withRevalidatedSources(nativeRanked(q)), r = raw.retrieval;
+    const [winner, other] = oracle(r);
+    q.expected_head = r.current_source.snapshot_token;
+    const summary = validate(raw, q);
+    assert.deepEqual(summary.ranking.selected, [{ position: 1, ...winner, blob: winner.blob.slice(format.length + 1) }]);
+    assert.equal(winner.score_q16, 4279);
+    assert.equal(raw.files[0].path_hex, hex('z/Recover.rs'));
+    assert.equal(summary.omitted_files, 1); assert.equal(summary.complete, false);
+    assert.deepEqual(summary.current_source, r.current_source);
+    assert.deepEqual(summary.index_sources, r.index_sources);
+    assert.equal(new Set([r.current_source, r.index_sources.lexical, r.index_sources.symbols].map(s => s.snapshot_token)).size, 3);
+    const swapped = nativeRanked(q);
+    assemble(swapped, q, CORPUS, [other.path_hex]);
+    swapped.ranking.selected = [{ position: 1, ...other }];
+    assert.throws(() => validate(withRevalidatedSources(swapped), q), /context_ranking_selection_changed/);
+    assert.throws(() => validate(raw, { ...q, expected_head: r.index_sources.lexical.snapshot_token }), /snapshot_changed/);
+    assert.throws(() => validate(raw, { ...q, selection: 'raw-path-prefix' }), /unsupported_native_context/);
+    for (const change of [
+      x => { x.ranking.selected[0].contributions[0].weight++; },
+      x => { x.ranking.tie_break = 'score'; },
+      x => { x.retrieval.generation_vector.symbols.index_number++; },
+      x => { x.files[0].anchors[0].authorization_label = 'f'.repeat(64); },
+      x => { x.lineage_metadata_bytes--; },
+      x => { delete x.ranking; x.selection = 'raw-path-prefix'; },
+    ]) {
+      const altered = structuredClone(raw); change(altered);
+      assert.throws(() => validate(altered, q), change.toString());
+    }
+  });
+
+  test(`${format}: current source projections bind the exact ranked inventory in independent orders`, () => {
+    const q = current(symbolInput(format, { selection: RANKING_PROFILE }));
+    const raw = withRevalidatedSources(nativeRanked(q));
+    const summary = validate(raw, q);
+    assert.equal(summary.complete, true);
+    assert.deepEqual(summary.ranking.selected.map(s => s.path_hex), raw.files.map(f => f.path_hex).reverse());
+    assert.deepEqual(contextProvenance(raw).current, summary.current_source);
+    for (const change of [
+      x => { delete x.ranking; },
+      x => { x.ranking.profile = 'context-weighted-rrf-q16-v2'; },
+      x => { x.ranking.semantic_relevance = true; },
+      x => { x.ranking.selected[0].extra = true; },
+      x => { x.ranking.selected[0].blob = x.files[1].blob = '0'.repeat(format === 'sha1' ? 40 : 64); },
+      x => { x.files = Array(33).fill(x.files[0]); x.ranking.selected = Array(33).fill(x.ranking.selected[0]); },
+      x => { x.ranking.selected.pop(); },
+      x => { x.ranking.selected[0].position++; },
+      x => { x.ranking.selected[0].blob = x.ranking.selected[1].blob; },
+      x => { x.ranking.selected[0].path_hex = hex('other'); },
+      x => { x.ranking.selected[1] = { ...x.ranking.selected[0], position: 2 }; },
+      x => { x.files[1] = x.files[0]; },
+    ]) {
+      const altered = structuredClone(raw); change(altered);
+      assert.throws(() => contextProvenance(altered), change.toString());
+    }
+    let steps = 0;
+    contextProvenance(raw, undefined, () => { steps++; });
+    assert.throws(() => contextProvenance(raw, undefined, () => {
+      if (--steps === 1) throw new Error('request expired');
+    }), /request expired/);
+  });
+
   for (const includeSymbols of [false, true]) {
     test(`${format}: one current read preserves ${includeSymbols ? 'three independently positioned' : 'both lexical'} channels and exact source`, async t => {
       const base = includeSymbols ? symbolInput(format) : input(format), q = current(base);
@@ -158,8 +227,9 @@ test('current metadata never renews the original label, lineage or successful-ch
   assert.throws(() => validate(raw, q, () => { if (++checkpoints === 6) throw new Error('original request expired'); }), /original request expired/);
 });
 
-test('full-width generations survive current-source parsing without rounding or source relabelling', () => {
-  const q = current(symbolInput()), raw = withRevalidatedSources(nativeSymbols(q));
+for (const selection of ['raw-path-prefix', RANKING_PROFILE]) test(`${selection}: full-width generations survive current-source parsing without rounding or source relabelling`, () => {
+  const q = current(symbolInput('sha1', { selection }));
+  const raw = withRevalidatedSources(selection === RANKING_PROFILE ? nativeRanked(q) : nativeSymbols(q));
   const maximum = '18446744073709551615';
   for (const channel of [raw.retrieval.content, raw.retrieval.path]) {
     channel.index_number = maximum; channel.selected_index_number = maximum;
@@ -190,12 +260,15 @@ test('legacy strict summaries and source-only projection inputs retain their ori
   assert.equal(JSON.stringify(validate(raw, input())), JSON.stringify(summary));
 });
 
-test('HTTP current-mode refusal performs one read with no strict fallback or index mutation', async t => {
+for (const selection of ['raw-path-prefix', RANKING_PROFILE]) test(`${selection}: HTTP current-mode refusal performs one read with no strict fallback or index mutation`, async t => {
   for (const status of [403, 409]) {
     const p = await peer(t, (_req, res) => { res.writeHead(status); res.end('source unavailable'); });
-    await assert.rejects(acquire(p.endpoint, TOKEN, current()), { code: 'context_http_refused', status });
+    const q = selection === RANKING_PROFILE ? { ...current(), selection } : current();
+    await assert.rejects(acquire(p.endpoint, TOKEN, q), { code: 'context_http_refused', status });
     assert.equal(p.calls.length, 1);
-    assert.equal(new URLSearchParams(p.calls[0].body).get('index_source'), CURRENT_INDEX_SOURCE);
+    const form = new URLSearchParams(p.calls[0].body);
+    assert.equal(form.get('index_source'), CURRENT_INDEX_SOURCE);
+    assert.equal(form.get('context_selection'), q.selection ?? null);
     assert.equal(p.calls[0].headers['idempotency-key'], undefined);
   }
 });

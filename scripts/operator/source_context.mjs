@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isCredentialToken } from './credential_token.mjs';
-import { CURRENT_INDEX_SOURCE, UNICODE, contextProvenance } from './source_context_provenance.mjs';
+import { CURRENT_INDEX_SOURCE, RANKING_HEADER, UNICODE, checkRankingHeader, contextProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 import { hasEarlierWord, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 
@@ -21,7 +21,7 @@ export const LIMITS = Object.freeze({ response: 8 * 1024 * 1024, request: 256 * 
   files: 32, anchors: 4096, windows: 128, source: 64 * 1024 * 1024, corpus: 256 * 1024 * 1024,
   file: 8 * 1024 * 1024, excerpts: 1024 * 1024, results: 100, work: 16 * 1024 * 1024,
   payload: 32 * 1024 * 1024 });
-export const RANKING_PROFILE = "context-weighted-rrf-q16-v1";
+export const RANKING_PROFILE = RANKING_HEADER.profile;
 const U64 = 18446744073709551615n;
 const SYMBOL_KINDS = Object.freeze(['enum', 'function', 'macro', 'module', 'struct', 'trait', 'type', 'union']);
 const READ_LABEL_PROFILE = 'source-read-result-labels-v1';
@@ -182,7 +182,6 @@ export function query(input) {
   if (!symbols && input.minimum_symbol != null) fail('context_symbol_floor_without_query');
   if (Object.hasOwn(input, 'index_source') && input.index_source !== CURRENT_INDEX_SOURCE) fail('unsupported_index_source');
   if (Object.hasOwn(input, 'selection') && !['raw-path-prefix', RANKING_PROFILE].includes(input.selection)) fail('unsupported_context_selection');
-  if (input.index_source === CURRENT_INDEX_SOURCE && input.selection === RANKING_PROFILE) fail('unsupported_context_selection');
   const limits = input.limits ?? {}; keys(limits, Object.keys(defaults), []);
   const selected = { ...defaults, ...limits };
   for (const [name, maximum, minimum] of [['max_results_per_channel', 100, 1], ['max_work', LIMITS.work, symbols ? 3 : 2],
@@ -456,10 +455,7 @@ function plannedWitnesses(row) {
 // must fail even when all of its arithmetic and hydrated source bytes agree.
 function ranking(value, q, candidates, channels, check) {
   check();
-  keys(value, ['profile', 'rank_constant', 'score_scale', 'input_order', 'tie_break', 'ranked_over', 'semantic_relevance', 'selected']);
-  if (value.profile !== RANKING_PROFILE || value.rank_constant !== 60 || value.score_scale !== 65536 ||
-      value.input_order !== 'raw-path-distinct-documents' || value.tie_break !== 'raw-path-ascending' ||
-      value.ranked_over !== 'returned-channel-hits' || value.semantic_relevance !== false || !Array.isArray(value.selected)) fail('context_ranking_profile_changed');
+  checkRankingHeader(value, fail);
   let pathBytes = 0;
   const scores = new Map();
   for (const [path, candidate] of candidates) {
@@ -479,7 +475,7 @@ function ranking(value, q, candidates, channels, check) {
       if (!row) fail('context_ranking_unknown_candidate');
       // Products and sums are below 2^53: exact integer arithmetic, no
       // accumulated floating scores and no caller-supplied weights/constant.
-      const contribution = Math.floor(weight * 65536 / (60 + documentRank));
+      const contribution = Math.floor(weight * RANKING_HEADER.score_scale / (RANKING_HEADER.rank_constant + documentRank));
       row.score_q16 += contribution;
       row.contributions.push({ channel, document_rank: documentRank, weight, score_q16: contribution });
     }
@@ -505,9 +501,7 @@ function ranking(value, q, candidates, channels, check) {
   check();
   // Fresh, normalized data; no response-owned object can mutate the checked
   // ordering when a capture is projected into a private text export.
-  return { profile: RANKING_PROFILE, rank_constant: 60, score_scale: 65536,
-    input_order: 'raw-path-distinct-documents', tie_break: 'raw-path-ascending',
-    ranked_over: 'returned-channel-hits', semantic_relevance: false, selected };
+  return { ...RANKING_HEADER, selected };
 }
 
 export function validate(reply, input, check = () => {}) {

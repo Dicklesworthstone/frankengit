@@ -3,6 +3,11 @@
 // Original index coordinates never become a replacement current-source receipt.
 import { sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 export const CURRENT_INDEX_SOURCE = 'current-native-v1';
+export const RANKING_HEADER = Object.freeze({
+  profile: 'context-weighted-rrf-q16-v1', rank_constant: 60, score_scale: 65536,
+  input_order: 'raw-path-distinct-documents', tie_break: 'raw-path-ascending',
+  ranked_over: 'returned-channel-hits', semantic_relevance: false,
+});
 export const UNICODE = 'unicode-word-postings-v1';
 const COVERAGE = ['index_profile', 'coverage_complete', 'omitted_files', 'omitted_source_bytes', 'omissions'];
 const OMISSION_FIELDS = ['path_hex', 'blob', 'source_bytes', 'reason', 'limit'];
@@ -13,6 +18,13 @@ const JOIN_FIELDS = ENVELOPE_FIELDS.filter(k => k !== 'source_head');
 const NATIVE_FIELDS = ['tenant_id', 'repository_id', 'repository_incarnation', 'object_format',
   'ref', 'ref_hex', 'source_commit', 'root_tree'];
 const reject = code => { throw Object.assign(new Error(code), { code }); };
+
+export function checkRankingHeader(value, fail) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('invalid_context_record');
+  const fields = [...Object.keys(RANKING_HEADER), 'selected'];
+  if (Object.keys(value).length !== fields.length || fields.some(k => !Object.hasOwn(value, k))) fail('unsupported_context_fields');
+  if (Object.entries(RANKING_HEADER).some(([k, v]) => value[k] !== v) || !Array.isArray(value.selected)) fail('context_ranking_profile_changed');
+}
 
 // null keeps the old strict path, including legacy source-only proof inputs.
 // Current records are bounded, detached copies of the full native source_json
@@ -34,6 +46,11 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
     if (typeof value !== 'string' || !/^alg:[1-9][0-9]{0,4}:[0-9a-f]{64}$/.test(value) ||
         Number(value.split(':')[1]) > 65535 || nonzero && /^0+$/.test(value.split(':')[2])) fail('invalid_context_provenance_identity');
   };
+  const objectId = (id, format) => {
+    const raw = typeof id === 'string' && id.startsWith(`${format}:`) ? id.slice(format.length + 1) : id;
+    if (typeof raw !== 'string' || !new RegExp(`^[0-9a-f]{${format === 'sha1' ? 40 : 64}}$`).test(raw) || /^0+$/.test(raw)) fail('invalid_context_provenance_object');
+    return raw;
+  };
   const source = value => {
     check(); keys(value, SOURCE_FIELDS);
     for (const k of ['tenant_id', 'repository_id', 'repository_incarnation']) {
@@ -44,11 +61,7 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
     try { validReference = typeof value.ref_hex === 'string' && value.ref === sourceReference(`hex:${value.ref_hex}`).text; }
     catch { /* Refuse invalid native bytes below. */ }
     if (!validReference) fail('invalid_context_provenance_reference');
-    for (const k of ['source_commit', 'root_tree']) {
-      const raw = typeof value[k] === 'string' && value[k].startsWith(`${value.object_format}:`)
-        ? value[k].slice(value.object_format.length + 1) : value[k];
-      if (typeof raw !== 'string' || !new RegExp(`^[0-9a-f]{${value.object_format === 'sha1' ? 40 : 64}}$`).test(raw) || /^0+$/.test(raw)) fail('invalid_context_provenance_object');
-    }
+    for (const k of ['source_commit', 'root_tree']) objectId(value[k], value.object_format);
     opaque(value.source_head); opaque(value.source_rcr);
     digest(value.snapshot_token, true); digest(value.forge_position_root);
     const [, algorithm, bytes] = value.snapshot_token.split(':');
@@ -131,9 +144,27 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
   }
   if (context.index_source !== CURRENT_INDEX_SOURCE || r.index_source !== CURRENT_INDEX_SOURCE ||
       r.profile !== 'source-initial-revalidated-v1') fail('unsupported_index_source');
-  if (context.selection !== 'raw-path-prefix' || Object.hasOwn(context, 'ranking')) fail('unsupported_context_selection');
   if (Object.hasOwn(context, 'current_source') || Object.hasOwn(context, 'index_sources')) fail('invalid_context_provenance_fields');
   const selected = source(r.current_source);
+  if (context.selection === RANKING_HEADER.profile) {
+    // Source-only readers bind the ranked set to the hydrated inventory.
+    // Only query validation recomputes scores and chooses the winning prefix.
+    const { ranking, files } = context;
+    checkRankingHeader(ranking, fail);
+    if (!Array.isArray(files) || files.length > 32 || ranking.selected.length !== files.length) fail('context_ranking_selection_changed');
+    const remaining = new Map();
+    for (const file of files) {
+      check(); record(file);
+      if (typeof file.path_hex !== 'string' || file.path_hex.length > 8192 || remaining.has(file.path_hex)) fail('context_ranking_selection_changed');
+      remaining.set(file.path_hex, objectId(file.blob, selected.object_format));
+    }
+    for (const [i, row] of ranking.selected.entries()) {
+      check(); keys(row, ['position', 'path_hex', 'blob', 'score_q16', 'contributions']);
+      if (row.position !== i + 1 || typeof row.path_hex !== 'string' || row.path_hex.length > 8192 ||
+          remaining.get(row.path_hex) !== objectId(row.blob, selected.object_format)) fail('context_ranking_selection_changed');
+      remaining.delete(row.path_hex);
+    }
+  } else if (context.selection !== 'raw-path-prefix' || Object.hasOwn(context, 'ranking')) fail('unsupported_context_selection');
   sameFields(r, selected, JOIN_FIELDS);
   for (const k of ['source_head', 'forge_position_root']) {
     if (Object.hasOwn(r, k) && r[k] !== selected[k]) fail('context_provenance_source_changed');

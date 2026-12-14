@@ -10,9 +10,8 @@ The client calls the existing authenticated `POST /api/v1/source/context-initial
 operation once. Native joined retrieval, source selection, and TreeFS hydration
 remain in Rust. The client validates the returned coordinates, query, coverage,
 budgets, and excerpt layout in that one response. The default selection is
-`raw-path-prefix`. Strict queries can opt into ranking with
-`"selection": "context-weighted-rrf-q16-v1"`. Current-source queries require
-the default selection.
+`raw-path-prefix`. Both strict and current-source queries can opt into ranking
+with `"selection": "context-weighted-rrf-q16-v1"`.
 
 The saved `capture.json` and its retained `capture_sha256` can feed the existing
 [source package command](SELECTED_SOURCE_PACKAGE_OPERATOR.md) directly. It
@@ -130,13 +129,18 @@ coordinates. The native response, `context.txt`, export receipt, and each query
 in a merged session preserve that distinction. Original generations, row labels,
 anchor lineage, omissions and resource accounting remain checked.
 
-The selector is explicit and closed. Omission retains the existing strict
-request and export encodings; other values refuse. Revalidated context supports
-`raw-path-prefix` selection. Combining it with ranked selection refuses before
-network dispatch.
+Omit `index_source` for strict reads. To prioritize corroborated matches after
+a metadata change, add both `"index_source": "current-native-v1"` and
+`"selection": "context-weighted-rrf-q16-v1"` to the query file. Unknown
+selectors refuse before dispatch. The client recomputes document scores over
+the returned channel hits and checks the winners against the file limit.
+`context.txt` presents priority order while `capture.json` retains the native
+raw-path inventory and the separate ranking receipt. Omitted files and
+partial channel coverage still count against completeness.
 
-Continuation inherits the mode and pins the **current source observed by the
-saved capture**, together with its strongest observed generation floors. It
+Continuation inherits both settings. A follow-up may explicitly change
+`selection` while retaining the original index mode. It pins the **current source
+observed by the saved capture**, together with its strongest observed generation floors. It
 cannot replace that pin with an index's older head or move to a newer authority
 head. A subsequent metadata change therefore requires a separately explicit new
 capture. Existing session reservations are not renewed or refunded by a refusal.
