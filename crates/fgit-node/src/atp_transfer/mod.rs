@@ -1008,7 +1008,9 @@ impl OneNode {
                 total_logical_bytes = total_logical_bytes
                     .checked_add(u64::try_from(body.len()).unwrap_or(u64::MAX))
                     .ok_or(AtpTransferRefusal::InvalidQuery("logical byte overflow"))?;
-                let pid = sha256_digest(&body);
+                let pid = TransferPayload::new(body.clone())
+                    .map_err(AtpTransferRefusal::Atp)?
+                    .identity();
                 if let Ok(mut cache) = self.atp_transfer_cache.inner.lock() {
                     match cache.read_shareable(&cache_grant, cache_context, pid) {
                         Ok(CacheLookup::Hit { .. }) => {
@@ -1663,6 +1665,7 @@ impl OneNode {
             Err(AtpTransferRefusal::Wire(AtpWireError::MissingThinBase(base_oid))) => {
                 Some(vec![base_oid])
             }
+            Err(AtpTransferRefusal::IncompleteObjectGraph { missing }) => Some(vec![missing]),
             Err(err) => return Err(err),
         };
 
@@ -2122,7 +2125,9 @@ impl OneNode {
                     if !live() {
                         return Err(cancel_actor(&mut actor, &mut broker));
                     }
-                    let pid = sha256_digest(&body);
+                    let pid = TransferPayload::new(body.clone())
+                        .map_err(AtpTransferRefusal::Atp)?
+                        .identity();
                     {
                         let mut cache =
                             self.atp_transfer_cache.inner.lock().map_err(|_| {
@@ -2215,6 +2220,21 @@ impl OneNode {
                             // and present in receiver's closure, so we do NOT need to
                             // re-walk the entire historical graph!
                             continue;
+                        } else if let Some((kind, raw)) = repair_payloads_by_oid.remove(&oid) {
+                            let verified =
+                                self.verified_git_object(kind, raw.clone()).map_err(|_| {
+                                    AtpTransferRefusal::Atp(
+                                        AtpRefusal::NativeObjectIdentityMismatch { identity: oid },
+                                    )
+                                })?;
+                            if verified.identity() != oid {
+                                return Err(AtpTransferRefusal::Atp(
+                                    AtpRefusal::NativeObjectIdentityMismatch { identity: oid },
+                                ));
+                            }
+                            staged_set.insert(oid);
+                            reconstructed_by_oid.insert(oid, (kind, verified));
+                            (kind, raw)
                         } else {
                             return Err(AtpTransferRefusal::IncompleteObjectGraph { missing: oid });
                         };
