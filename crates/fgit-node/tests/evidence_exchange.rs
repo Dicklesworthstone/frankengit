@@ -113,6 +113,47 @@ fn write_loose_object(root: &Path, kind: GitObjectKind, label: &str, body: &[u8]
     id
 }
 
+fn write_commit_to_loose(
+    loose_root: &Path,
+    blob_bytes: &[u8],
+    workflow_job: Option<&str>,
+    commit_msg: &str,
+    ref_name: &str,
+    parent: Option<GitOid>,
+) -> GitOid {
+    let blob = write_loose_object(loose_root, GitObjectKind::Blob, "blob", blob_bytes);
+    let mut tree_body = Vec::new();
+    tree_body.extend_from_slice(b"100644 README.md\0");
+    tree_body.extend_from_slice(blob.as_bytes());
+    if let Some(job_name) = workflow_job {
+        let workflow_bytes = format!(
+            "name: checks\non: push\njobs:\n  {job_name}:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: printf 'check:{job_name}:ok\\n'\n"
+        );
+        let wf_blob = write_loose_object(
+            loose_root,
+            GitObjectKind::Blob,
+            "blob",
+            workflow_bytes.as_bytes(),
+        );
+        // Canonical Git tree order: "README.md" (0x52) < "workflow.yml" (0x77).
+        tree_body.extend_from_slice(b"100644 workflow.yml\0");
+        tree_body.extend_from_slice(wf_blob.as_bytes());
+    }
+    let tree = write_loose_object(loose_root, GitObjectKind::Tree, "tree", &tree_body);
+    let parent_line = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
+    let commit_body = format!(
+        "tree {tree}\n{parent_line}author Dev <dev@example.invalid> 1700000000 +0000\ncommitter Dev <dev@example.invalid> 1700000000 +0000\n\n{commit_msg}\n"
+    )
+    .into_bytes();
+    let commit = write_loose_object(loose_root, GitObjectKind::Commit, "commit", &commit_body);
+    let ref_path = loose_root.join(ref_name);
+    if let Some(p) = ref_path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(&ref_path, format!("{commit}\n")).unwrap();
+    commit
+}
+
 fn seed_commit_on_ref(
     node: &OneNode,
     principal: PrincipalId,
@@ -121,7 +162,6 @@ fn seed_commit_on_ref(
     workflow_job: Option<&str>,
     commit_msg: &str,
     ref_name: &str,
-    parent: Option<GitOid>,
 ) -> GitOid {
     let loose = TempDir::new("loose-evex");
     fs::create_dir_all(loose.path().join("refs/heads")).unwrap();
@@ -131,37 +171,14 @@ fn seed_commit_on_ref(
         "[core]\nrepositoryformatversion = 0\nbare = true\n",
     )
     .unwrap();
-    let blob = write_loose_object(loose.path(), GitObjectKind::Blob, "blob", blob_bytes);
-    let mut tree_body = Vec::new();
-    tree_body.extend_from_slice(b"100644 README.md\0");
-    tree_body.extend_from_slice(blob.as_bytes());
-    if let Some(job_name) = workflow_job {
-        let workflow_bytes = format!(
-            "name: checks\non: push\njobs:\n  {job_name}:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: printf 'check:{job_name}:ok\\n'\n"
-        );
-        let wf_blob = write_loose_object(
-            loose.path(),
-            GitObjectKind::Blob,
-            "blob",
-            workflow_bytes.as_bytes(),
-        );
-        // Canonical Git tree order: "README.md" (0x52) < "workflow.yml" (0x77).
-        tree_body.extend_from_slice(b"100644 workflow.yml\0");
-        tree_body.extend_from_slice(wf_blob.as_bytes());
-    }
-    let tree = write_loose_object(loose.path(), GitObjectKind::Tree, "tree", &tree_body);
-    let parent_line = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
-    let commit_body = format!(
-        "tree {tree}\n{parent_line}author Dev <dev@example.invalid> 1700000000 +0000\ncommitter Dev <dev@example.invalid> 1700000000 +0000\n\n{commit_msg}\n"
-    )
-    .into_bytes();
-    let commit = write_loose_object(loose.path(), GitObjectKind::Commit, "commit", &commit_body);
-    let ref_path = loose.path().join(ref_name);
-    if let Some(p) = ref_path.parent() {
-        fs::create_dir_all(p).unwrap();
-    }
-    fs::write(&ref_path, format!("{commit}\n")).unwrap();
-
+    let commit = write_commit_to_loose(
+        loose.path(),
+        blob_bytes,
+        workflow_job,
+        commit_msg,
+        ref_name,
+        None,
+    );
     let req = node.request_context();
     let imported = node
         .runtime()
@@ -181,6 +198,52 @@ fn seed_commit_on_ref(
         imported.commands
     );
     commit
+}
+
+fn seed_two_branch_commits(node: &OneNode, principal: PrincipalId, key: &str) -> (GitOid, GitOid) {
+    let loose = TempDir::new("loose-evex-two");
+    fs::create_dir_all(loose.path().join("refs/heads")).unwrap();
+    fs::write(loose.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        loose.path().join("config"),
+        "[core]\nrepositoryformatversion = 0\nbare = true\n",
+    )
+    .unwrap();
+    let base = write_commit_to_loose(
+        loose.path(),
+        b"consumer v1\n",
+        None,
+        "base commit",
+        "refs/heads/main",
+        None,
+    );
+    let cand = write_commit_to_loose(
+        loose.path(),
+        b"consumer v2 bump dep-core 1.2.3\n",
+        Some("local-ci"),
+        "bump dep-core to 1.2.3",
+        "refs/heads/ci-candidate",
+        Some(base),
+    );
+    let req = node.request_context();
+    let imported = node
+        .runtime()
+        .block_on(node.import_loose_git_directory_durable_in(
+            &req,
+            loose.path(),
+            principal,
+            key.as_bytes(),
+        ))
+        .unwrap();
+    assert!(
+        imported
+            .commands
+            .iter()
+            .all(|c| matches!(c.terminal.outcome, DecisionOutcome::Committed { .. })),
+        "two-branch seed import must commit: {:?}",
+        imported.commands
+    );
+    (base, cand)
 }
 
 fn init_node(path: &Path, repo: RepositoryId) -> OneNode {
@@ -348,36 +411,17 @@ fn setup_two_nodes(
         Some("dep-tests"),
         "release v1.2.3",
         "refs/heads/main",
-        None,
     );
     let up_runs = dir.path().join("up-runs");
     let up_check =
         execute_trusted_workflow_check(&upstream, &up_runs, &branch("main"), up_commit, [0x11; 16]);
     admit_workflow_check(&upstream, UPSTREAM_CI, "up-check-1", &up_check);
 
-    // Downstream node seeds main and ci-candidate branches, executes local-ci to learn its
-    // canonical graph_root (WITHOUT admitting it yet so AC2c can prove non-bypass before
-    // local admission), and protects main with RequiredWorkflowCheck.
-    let down_base = seed_commit_on_ref(
-        &downstream,
-        ADMIN,
-        "down-seed-base",
-        b"consumer v1\n",
-        None,
-        "base commit",
-        "refs/heads/main",
-        None,
-    );
-    let down_cand = seed_commit_on_ref(
-        &downstream,
-        ADMIN,
-        "down-seed-cand",
-        b"consumer v2 bump dep-core 1.2.3\n",
-        Some("local-ci"),
-        "bump dep-core to 1.2.3",
-        "refs/heads/ci-candidate",
-        Some(down_base),
-    );
+    // Downstream node seeds main and ci-candidate branches together from one self-contained
+    // loose directory, executes local-ci to learn its canonical graph_root (WITHOUT admitting
+    // it yet so AC2c can prove non-bypass before local admission), and protects main with
+    // RequiredWorkflowCheck.
+    let (down_base, down_cand) = seed_two_branch_commits(&downstream, ADMIN, "down-seed-both");
     let down_runs = dir.path().join("down-runs");
     let local_check = execute_trusted_workflow_check(
         &downstream,
