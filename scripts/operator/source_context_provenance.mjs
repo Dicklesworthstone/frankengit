@@ -31,6 +31,17 @@ export function checkRankingHeader(value, fail) {
 // shape. Callers still enforce independent expected scope/head/commit and their
 // own query, generation, label, membership, byte and resource requirements.
 export function contextProvenance(context, fail = reject, check = () => {}) {
+  if (!context || typeof context !== 'object') fail('invalid_context_provenance');
+  return sourcePositions(context.retrieval, context, fail, check);
+}
+
+// A progressive Initial report has no hydration envelope yet. Apply the same
+// source and channel joins without inventing files or a ranking receipt.
+export function initialProvenance(retrieval, fail = reject, check = () => {}) {
+  return sourcePositions(retrieval, null, fail, check);
+}
+
+function sourcePositions(r, context, fail, check) {
   const record = value => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) fail('invalid_context_provenance');
     return value;
@@ -78,14 +89,17 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
     if (value.read_only !== true || value.transaction_created !== false ||
         Object.hasOwn(value, 'published') && value.published !== false) fail('context_provenance_not_read_only');
   };
-  check(); read(context);
-  const r = record(context.retrieval); read(r);
-  const unicode = context.schema_version === 2;
-  const current = context.profile === 'source-initial-context-revalidated-v1';
+  check(); read(r);
+  const unicode = r.schema_version === 2;
+  const current = r.profile === 'source-initial-revalidated-v1';
   const matchesProfile = value => unicode ? value.token_profile === UNICODE : !Object.hasOwn(value, 'token_profile');
-  if (context.type !== 'source_context_initial' || ![1, 2].includes(context.schema_version) ||
-      context.source_material_untrusted !== true || !matchesProfile(context) ||
-      r.type !== 'source_search_initial' || r.schema_version !== context.schema_version || !matchesProfile(r)) fail('unsupported_native_context');
+  if (r.type !== 'source_search_initial' || ![1, 2].includes(r.schema_version) || !matchesProfile(r)) fail('unsupported_native_context');
+  if (context) {
+    read(context);
+    if (context.type !== 'source_context_initial' || context.schema_version !== r.schema_version ||
+        context.profile !== (current ? 'source-initial-context-revalidated-v1' : 'source-initial-context-v1') ||
+        context.source_material_untrusted !== true || !matchesProfile(context)) fail('unsupported_native_context');
+  }
 
   const channel = (value, selected, kind) => {
     check(); read(value);
@@ -131,8 +145,8 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
   };
 
   if (!current) {
-    if (context.profile !== 'source-initial-context-v1' || r.profile !== 'source-initial-retrieval-v1' ||
-        [context, r].some(v => ['index_source', 'current_source', 'index_sources'].some(k => Object.hasOwn(v, k)))) fail('unsupported_native_context');
+    if (r.profile !== 'source-initial-retrieval-v1' ||
+        [context, r].some(v => v && ['index_source', 'current_source', 'index_sources'].some(k => Object.hasOwn(v, k)))) fail('unsupported_native_context');
     // Only legacy ASCII source-only captures can lack both joined channels.
     if (unicode || Object.hasOwn(r, 'content') || Object.hasOwn(r, 'path')) {
       opaque(record(r.content).source_head);
@@ -142,11 +156,10 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
     }
     check(); return null;
   }
-  if (context.index_source !== CURRENT_INDEX_SOURCE || r.index_source !== CURRENT_INDEX_SOURCE ||
-      r.profile !== 'source-initial-revalidated-v1') fail('unsupported_index_source');
-  if (Object.hasOwn(context, 'current_source') || Object.hasOwn(context, 'index_sources')) fail('invalid_context_provenance_fields');
+  if (r.index_source !== CURRENT_INDEX_SOURCE || (context && context.index_source !== CURRENT_INDEX_SOURCE)) fail('unsupported_index_source');
+  if (context && (Object.hasOwn(context, 'current_source') || Object.hasOwn(context, 'index_sources'))) fail('invalid_context_provenance_fields');
   const selected = source(r.current_source);
-  if (context.selection === RANKING_HEADER.profile) {
+  if (context?.selection === RANKING_HEADER.profile) {
     // Source-only readers bind the ranked set to the hydrated inventory.
     // Only query validation recomputes scores and chooses the winning prefix.
     const { ranking, files } = context;
@@ -164,7 +177,7 @@ export function contextProvenance(context, fail = reject, check = () => {}) {
           remaining.get(row.path_hex) !== objectId(row.blob, selected.object_format)) fail('context_ranking_selection_changed');
       remaining.delete(row.path_hex);
     }
-  } else if (context.selection !== 'raw-path-prefix' || Object.hasOwn(context, 'ranking')) fail('unsupported_context_selection');
+  } else if (context && (context.selection !== 'raw-path-prefix' || Object.hasOwn(context, 'ranking'))) fail('unsupported_context_selection');
   sameFields(r, selected, JOIN_FIELDS);
   for (const k of ['source_head', 'forge_position_root']) {
     if (Object.hasOwn(r, k) && r[k] !== selected[k]) fail('context_provenance_source_changed');

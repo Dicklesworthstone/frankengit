@@ -10,13 +10,13 @@ import { MAX_CREDENTIAL_TOKEN_BYTES, isCredentialToken } from './operator/creden
 const USAGE = `usage: node scripts/fg_source_context.mjs capture
   --endpoint <https-repository-endpoint> --query-file <absolute-private-json>
   --token-file <absolute-private-token> --output <absolute-new-bundle-directory>
-  [--ca-file <absolute-private-pem>] [--timeout-ms <1..300000>] [--require-complete]
+  [--ca-file <absolute-private-pem>] [--timeout-ms <1..300000>] [--require-complete] [--progressive]
 
        node scripts/fg_source_context.mjs continue
   --bundle <absolute-private-prior-bundle> --expected-sha256 <retained-manifest-sha256>
   --followup-file <absolute-private-json> --token-file <absolute-private-token>
   --output <absolute-new-bundle-directory>
-  [--ca-file <absolute-private-pem>] [--timeout-ms <1..300000>] [--require-complete]
+  [--ca-file <absolute-private-pem>] [--timeout-ms <1..300000>] [--require-complete] [--progressive]
 
        node scripts/fg_source_context.mjs inspect
   --bundle <absolute-private-bundle-directory> --expected-sha256 <retained-manifest-sha256>
@@ -25,6 +25,8 @@ One native content/path query, with optional explicit symbols, supplies excerpts
 under the original scope, source pins, independent index checkpoints and budgets.
 An explicit fixed document-fusion profile may select ranked context. No fallback,
 automatic retry, semantic ranking, workflow execution or remote write is allowed.
+--progressive selects ranked context and emits a bounded Initial hit preview
+then Refined or RefinementFailed as JSON lines. Only Refined can publish a bundle.
 Tokens are read from 0600 files in private 0700 directories, never argv or output.
 Outputs are capture.json (byte-exact hex excerpts), context.txt (quoted untrusted
 source), and a last-written manifest.json. Keep its printed hash independently.
@@ -36,16 +38,16 @@ or incomplete bundle to make a retry succeed. See docs/REMOTE_SOURCE_CONTEXT.md.
 Exit 0: complete context; 3: explicit partial coverage (or --require-complete refused);
 2: input/read/export failure; 4: bundle committed locally but stdout failed.`;
 function options(args) {
-  if (args.length > 16 || args.some(v => typeof v !== 'string' || Buffer.byteLength(v) > 4096) ||
+  if (args.length > 17 || args.some(v => typeof v !== 'string' || Buffer.byteLength(v) > 4096) ||
       !['capture', 'continue', 'inspect'].includes(args[0])) fail('invalid_context_cli_arguments');
-  const allowed = args[0] === 'capture' ? ['--endpoint', '--query-file', '--token-file', '--output', '--ca-file', '--timeout-ms', '--require-complete']
-    : args[0] === 'continue' ? ['--bundle', '--expected-sha256', '--followup-file', '--token-file', '--output', '--ca-file', '--timeout-ms', '--require-complete']
+  const allowed = args[0] === 'capture' ? ['--endpoint', '--query-file', '--token-file', '--output', '--ca-file', '--timeout-ms', '--require-complete', '--progressive']
+    : args[0] === 'continue' ? ['--bundle', '--expected-sha256', '--followup-file', '--token-file', '--output', '--ca-file', '--timeout-ms', '--require-complete', '--progressive']
     : ['--bundle', '--expected-sha256'];
   const fields = new Map();
   for (let i = 1; i < args.length;) {
     const flag = args[i++];
     if (!allowed.includes(flag) || fields.has(flag)) fail('invalid_context_cli_option');
-    const value = flag === '--require-complete' ? true : args[i++];
+    const value = flag === '--require-complete' || flag === '--progressive' ? true : args[i++];
     if (value === undefined || value === '' || typeof value === 'string' && value.startsWith('--')) fail('missing_context_cli_value');
     fields.set(flag, value);
   }
@@ -72,7 +74,7 @@ async function emit(stream, value) {
 export async function main(args, { stdout = process.stdout, stderr = process.stderr } = {}) {
   const stop = new AbortController(), abort = () => stop.abort(new Error('context_stop_requested'));
   process.on('SIGTERM', abort); process.on('SIGINT', abort);
-  let result;
+  let result, progressive = false;
   try {
     if (args.length === 1 && args[0] === '--help') { await emit(stdout, { usage: USAGE }); return 0; }
     const { operation, fields } = options(args);
@@ -95,21 +97,36 @@ export async function main(args, { stdout = process.stdout, stderr = process.std
       const timeoutText = fields.get('--timeout-ms') ?? '30000';
       if (!/^[1-9][0-9]{0,5}$/.test(timeoutText) || Number(timeoutText) > 300000) fail('invalid_context_cli_timeout');
       const options = { timeoutMs: Number(timeoutText), ca, signal: stop.signal };
+      progressive = fields.has('--progressive');
+      if (progressive) options.onInitial = preview => {
+        // Bound stdout even for maximum-length paths. The remainder of this
+        // prefix is still checked in the final ranking and saved capture.
+        const hits = preview.hits.slice(0, 4);
+        return emit(stdout, { ...preview, hits, omitted_preview_files: preview.candidate_files - hits.length });
+      };
       const acquired = continuing
         ? await continueCapture(bundle, fields.get('--expected-sha256'), token, q, options)
         : { capture: await acquire(address, token, q, options) };
       const { capture, continued_from } = acquired;
       if (fields.has('--require-complete') && !capture.summary.complete) {
-        await emit(stdout, { type: 'source_context_incomplete', exported: false, complete: false,
+        await emit(stdout, { type: 'source_context_incomplete', exported: false, complete: false, ...(progressive ? { phase: 'Refined' } : {}),
           returned_files: capture.summary.returned_files, omitted_files: capture.summary.omitted_files,
           source: capture.summary.source, source_material_untrusted: true,
           ...(continued_from ? { continued_from } : {}) }); return 3;
       }
       result = await publishBundle(output, capture, { signal: stop.signal });
       if (continued_from) result = { ...result, continued_from };
+      if (progressive) result = { ...result, phase: 'Refined' };
     }
     await emit(stdout, result); return result.complete ? 0 : 3;
   } catch (error) {
+    if (progressive && error.code === 'context_refinement_failed' && error.refinement_code) {
+      try {
+        await emit(stdout, { type: 'source_context_refusal', phase: 'RefinementFailed',
+          code: error.refinement_code, exported: false, acquisition_retried: false });
+        return 2;
+      } catch (writeError) { error = writeError; }
+    }
     try { await emit(stderr, { type: 'source_context_error', code: error.code ?? 'context_operation_failed', status: error.status ?? null,
       message: error.message, repository_mutated: false, acquisition_retried: false,
       ...(error.context_bundle ? { incomplete_or_unconfirmed_bundle: error.context_bundle } : {}),

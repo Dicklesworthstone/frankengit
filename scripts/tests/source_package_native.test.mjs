@@ -301,6 +301,36 @@ async function remoteUnicode(p, expected, { current = false, ranked = false }) {
   const call = async (step, args) => JSON.parse((await run(p.dir, label + step, process.execPath, [cli, ...args], 3)).stdout);
   const capture = ['capture', '--endpoint', endpoint, '--query-file', queryFile, ...token];
   const receipt = await call('-capture', [...capture, '--output', bundle]);
+  if (ranked) {
+    const streamed = bundle + '-progressive';
+    const { stdout } = await run(p.dir, label + '-progressive', process.execPath,
+      [cli, ...capture, '--progressive', '--output', streamed], 3);
+    const stages = stdout.toString().trimEnd().split('\n').map(row => JSON.parse(row));
+    assert.deepEqual(stages.map(s => s.phase), ['Initial', 'Refined']);
+    const [early, done] = stages;
+    assert.equal(early.exported, false); assert.equal(early.retrieval_complete, false);
+    assert.deepEqual(early.source, receipt.source);
+    assert.deepEqual(early.lexical_checkpoint, receipt.lexical_checkpoint);
+    assert.deepEqual(early.hits.map(h => [h.path_hex, h.blob, h.first_match.byte_offset, h.first_match.byte_length]),
+      expected.files.map(f => [f.pathHex, f.blob, 0, 9]));
+    assert.equal(done.complete, false);
+    const inspected = await call('-progressive-inspect', ['inspect', '--bundle', streamed, '--expected-sha256', done.manifest_sha256]);
+    const data = JSON.parse(await readFile(join(streamed, 'capture.json')));
+    assert.deepEqual(data.summary, JSON.parse(await readFile(join(bundle, 'capture.json'))).summary);
+    assert.deepEqual(inspected.source, early.source);
+    assert.deepEqual(early.index_sources, data.summary.index_sources);
+    const limited = streamed + '-limited', smallQuery = limited + '.json';
+    await writeFile(smallQuery, JSON.stringify({ ...request, limits: { ...request.limits, context_max_source_bytes: 1 } }),
+      { flag: 'wx', mode: 0o600 });
+    const refusal = await run(p.dir, label + '-progressive-limited', process.execPath,
+      [cli, 'capture', '--endpoint', endpoint, '--query-file', smallQuery, ...token, '--progressive', '--output', limited], 2);
+    const refused = refusal.stdout.toString().trimEnd().split('\n').map(row => JSON.parse(row));
+    assert.deepEqual(refused.map(s => s.phase), ['Initial', 'RefinementFailed']);
+    assert.deepEqual(refused[0], early);
+    assert.equal(refused[1].code, 'resource_limit');
+    assert.equal(refused[1].exported, false);
+    await assert.rejects(lstat(limited), { code: 'ENOENT' });
+  }
   assert.equal(receipt.token_profile, profile);
   assert.equal(receipt.complete, false);
   const pin = ['--bundle', bundle, '--expected-sha256', receipt.manifest_sha256];

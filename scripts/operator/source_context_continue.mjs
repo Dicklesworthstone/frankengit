@@ -74,7 +74,9 @@ export function continuationQuery(summary, followup) {
 /// A new capture can be exported with publishBundle; the old bundle is read-only.
 /// Returned linkage is a local integrity receipt, not authenticated ancestry.
 export async function continueCapture(bundle, expectedManifest, credential, followup, options = {}) {
-  fields(options, ['signal', 'timeoutMs', 'ca']);
+  fields(options, ['signal', 'timeoutMs', 'ca', 'onInitial']);
+  const { onInitial } = options;
+  if (onInitial !== undefined && typeof onInitial !== 'function') fail('invalid_context_initial_consumer');
   const timeout = options.timeoutMs ?? 30000, signal = options.signal;
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 300000) fail('invalid_context_cli_timeout');
   if (signal !== undefined && !(signal instanceof AbortSignal)) fail('invalid_context_signal');
@@ -91,17 +93,17 @@ export async function continueCapture(bundle, expectedManifest, credential, foll
   const address = endpoint(previous.capture.endpoint), selected = nextQuery(previous.capture.summary, delta);
   const remaining = Math.floor(timeout - (performance.now() - started));
   if (remaining < 1) fail('context_deadline_exceeded');
-  const capture = await acquire(address, credential, selected, { signal, timeoutMs: remaining, ca });
-  check();
-  // Native expected_head/expected_commit pins are necessary but do not excuse
-  // inconsistent RCR/tree metadata in a response claiming the same head.
-  if (JSON.stringify(capture.summary.source) !== JSON.stringify(previous.capture.summary.source)) fail('context_followup_source_changed');
-  // A revalidated capture also retains the forge position bound by this exact
-  // authority head. Different original index observations are allowed, but a
-  // new read cannot replace the capture's current disclosure observation.
-  if (capture.summary.index_source !== previous.capture.summary.index_source ||
-      (previous.capture.summary.index_source &&
-        JSON.stringify(capture.summary.current_source) !== JSON.stringify(previous.capture.summary.current_source))) fail('context_followup_source_changed');
+  // Compare the original RCR, tree and current forge position before exposing
+  // either phase. Original index observations may differ at the same head.
+  const parent = previous.capture.summary;
+  const checkSource = value => {
+    check();
+    if (JSON.stringify(value.source) !== JSON.stringify(parent.source) || value.index_source !== parent.index_source ||
+        (parent.index_source && JSON.stringify(value.current_source) !== JSON.stringify(parent.current_source))) fail('context_followup_source_changed');
+  };
+  const capture = await acquire(address, credential, selected, { signal, timeoutMs: remaining, ca,
+    onInitial: onInitial && (value => { checkSource(value); return onInitial(value); }) });
+  checkSource(capture.summary);
   return { capture, continued_from: { manifest_sha256: expectedManifest, capture_sha256: previous.receipt.capture_sha256,
     source: previous.capture.summary.source, lexical_checkpoint: previous.capture.summary.lexical_checkpoint,
     ...(previous.capture.summary.symbols?.generation ? { symbol_checkpoint: previous.capture.summary.symbols.generation } : {}) } };

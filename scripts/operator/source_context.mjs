@@ -3,8 +3,10 @@
 import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { isDeepStrictEqual } from 'node:util';
 import { isCredentialToken } from './credential_token.mjs';
-import { CURRENT_INDEX_SOURCE, RANKING_HEADER, UNICODE, checkRankingHeader, contextProvenance } from './source_context_provenance.mjs';
+import { CURRENT_INDEX_SOURCE, RANKING_HEADER, UNICODE, checkRankingHeader, contextProvenance,
+  initialProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
 import { hasEarlierWord, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 
@@ -450,12 +452,10 @@ function plannedWitnesses(row) {
     value.length !== values[i - 1].length || !value.word.equals(values[i - 1].word) || !!value.raw !== !!values[i - 1].raw);
 }
 
-// Recompute the COMPLETE returned candidate ordering, not just the scores in
-// the selected prefix. A self-consistent receipt for a lower-scoring substitute
-// must fail even when all of its arithmetic and hydrated source bytes agree.
-function ranking(value, q, candidates, channels, check) {
+// Score the entire returned candidate set before clipping. The early preview
+// and the independent check of the final receipt use the same ordering.
+function rankedFiles(q, candidates, channels, check) {
   check();
-  checkRankingHeader(value, fail);
   let pathBytes = 0;
   const scores = new Map();
   for (const [path, candidate] of candidates) {
@@ -480,16 +480,20 @@ function ranking(value, q, candidates, channels, check) {
       row.contributions.push({ channel, document_rank: documentRank, weight, score_q16: contribution });
     }
   }
-  const selected = [...scores.values()].sort((a, b) => {
+  return [...scores.values()].sort((a, b) => {
     check(); return b.score_q16 - a.score_q16 || (a.path_hex < b.path_hex ? -1 : a.path_hex > b.path_hex ? 1 : 0);
   }).slice(0, q.limits.context_max_files).map((row, ordinal) => ({ position: ordinal + 1, ...row }));
+}
+
+function ranking(value, selected, format, check) {
+  checkRankingHeader(value, fail);
   if (value.selected.length !== selected.length) fail('context_ranking_selection_changed');
   for (let i = 0; i < selected.length; i++) {
     check();
     const actual = value.selected[i], expected = selected[i];
     keys(actual, ['position', 'path_hex', 'blob', 'score_q16', 'contributions']);
     if (actual.position !== expected.position || actual.path_hex !== expected.path_hex ||
-        oid(actual.blob, q.scope.object_format) !== expected.blob || actual.score_q16 !== expected.score_q16 ||
+        oid(actual.blob, format) !== expected.blob || actual.score_q16 !== expected.score_q16 ||
         !Array.isArray(actual.contributions) || actual.contributions.length !== expected.contributions.length) fail('context_ranking_selection_changed');
     for (let j = 0; j < expected.contributions.length; j++) {
       check();
@@ -504,21 +508,14 @@ function ranking(value, q, candidates, channels, check) {
   return { ...RANKING_HEADER, selected };
 }
 
-export function validate(reply, input, check = () => {}) {
-  const q = query(input), limits = q.limits; check(); record(reply);
-  const provenance = contextProvenance(reply, fail, check);
+function initialCandidates(r, q, provenance, check) {
   if ((provenance?.mode ?? null) !== (q.index_source ?? null)) fail('context_index_source_changed');
-  const unicode = q.token_profile === UNICODE;
-  if (reply.schema_version !== (unicode ? 2 : 1)) fail('context_token_profile_changed');
-  if (reply.type !== 'source_context_initial' ||
-      reply.read_only !== true || reply.transaction_created !== false || reply.source_material_untrusted !== true ||
-      reply.selection !== (q.selection ?? 'raw-path-prefix') ||
-      (reply.selection === 'raw-path-prefix' && Object.hasOwn(reply, 'ranking')) || !Array.isArray(reply.files)) fail('unsupported_native_context');
-  for (const k of ['context_max_files', 'context_radius_bytes', 'context_max_source_bytes', 'context_max_excerpt_bytes']) if (reply[k] !== limits[k]) fail('context_budget_echo_changed');
-  const r = record(reply.retrieval), selected = source(r, q);
+  const limits = q.limits, unicode = q.token_profile === UNICODE;
+  if (r.schema_version !== (unicode ? 2 : 1)) fail('context_token_profile_changed');
+  const selected = source(r, q);
   const evidence = readLabels(r), labelled = evidence.state === 'labelled';
   if (provenance && !labelled) fail('undeclared_context_read_labels');
-  if (r.type !== 'source_search_initial' || r.schema_version !== reply.schema_version || r.phase !== 'Initial' ||
+  if (r.phase !== 'Initial' ||
       r.streaming !== false || r.semantic_refinement !== false || r.source_blobs_read !== 0 || r.source_bytes_read !== 0) fail('unsupported_context_retrieval');
   for (const k of ['max_results_per_channel', 'max_work', 'max_payload_bytes', 'max_result_bytes']) if (r[k] !== limits[k]) fail('context_query_budget_changed');
   keys(r.generation_vector, ['lexical', 'symbols']);
@@ -549,7 +546,7 @@ export function validate(reply, input, check = () => {}) {
   if (r.completed_work_units !== r.content.work_units + r.path.work_units + symbol.work ||
       r.completed_payload_bytes_read !== r.content.payload_bytes_read + r.path.payload_bytes_read + symbol.payload ||
       r.complete !== (contentCoverage && pathCoverage && r.content.complete && r.path.complete && symbol.complete && symbol.coverage)) fail('context_retrieval_accounting_changed');
-  const candidates = new Map(); let anchorCount = 0;
+  const candidates = new Map();
   for (const channel of ['content', 'path']) for (const hit of r[channel].hits) {
     check(); const blob = oid(hit.blob, q.scope.object_format), prior = candidates.get(hit.path_hex);
     const document = exact(hit.document_id);
@@ -609,8 +606,41 @@ export function validate(reply, input, check = () => {}) {
     symbolSourceBytes += row.size ?? row.minimum;
     if (symbolSourceBytes > r.symbols.result.indexed_source_bytes) fail('context_symbol_source_accounting');
   }
-  const ranked = q.selection === RANKING_PROFILE
-    ? ranking(reply.ranking, q, candidates, [['content', r.content.hits], ['path', r.path.hits], ['symbol', symbol.matches]], check) : null;
+  const priority = q.selection === RANKING_PROFILE
+    ? rankedFiles(q, candidates, [['content', r.content.hits], ['path', r.path.hits], ['symbol', symbol.matches]], check) : null;
+  return { selected, generation, checkpoint, candidates, evidence, labelled, retained, symbol, symbolSourceBytes, priority };
+}
+
+function preview(r, q, check) {
+  const provenance = initialProvenance(r, fail, check);
+  const { selected, generation, checkpoint, candidates, labelled, symbol, priority } = initialCandidates(r, q, provenance, check);
+  if (!labelled) fail('undeclared_context_read_labels');
+  const hits = priority.map(row => {
+    check();
+    const first = candidates.get(row.path_hex).witnesses[0];
+    return { ...row, first_match: { channel: first.channel, byte_offset: first.offset, byte_length: first.length,
+      position_domain: first.channel === 'symbol' ? 'source-declaration-bytes' : positionDomain(first.channel),
+      authorization_label: first.authorization_label } };
+  });
+  return { type: 'source_context_preview', phase: 'Initial', exported: false, source: selected,
+    lexical_generation: generation, lexical_checkpoint: checkpoint, symbol_generation: symbol.generation,
+    ...(provenance ? { index_source: provenance.mode, current_source: provenance.current,
+      index_sources: { lexical: provenance.lexical, symbols: provenance.symbols } } : {}),
+    selection: RANKING_PROFILE, retrieval_complete: r.complete, candidate_files: candidates.size,
+    hits, source_material_untrusted: true, authority_verified: false };
+}
+
+export function validate(reply, input, check = () => {}) {
+  const q = query(input), limits = q.limits; check(); record(reply);
+  const provenance = contextProvenance(reply, fail, check), unicode = q.token_profile === UNICODE;
+  if (reply.selection !== (q.selection ?? 'raw-path-prefix') ||
+      (reply.selection === 'raw-path-prefix' && Object.hasOwn(reply, 'ranking')) || !Array.isArray(reply.files)) fail('unsupported_native_context');
+  for (const k of ['context_max_files', 'context_radius_bytes', 'context_max_source_bytes', 'context_max_excerpt_bytes']) if (reply[k] !== limits[k]) fail('context_budget_echo_changed');
+  const r = reply.retrieval;
+  const { selected, generation, checkpoint, candidates, evidence, labelled, retained, symbol, priority,
+    symbolSourceBytes: initialBytes } = initialCandidates(r, q, provenance, check);
+  let anchorCount = 0, symbolSourceBytes = initialBytes;
+  const ranked = priority ? ranking(reply.ranking, priority, q.scope.object_format, check) : null;
   const paths = ranked ? ranked.selected.map(row => row.path_hex).sort() : [...candidates.keys()].sort().slice(0, limits.context_max_files);
   const plans = new Map(); let lineageBytes = 0, maximumWindows = 0;
   for (const p of paths) {
@@ -711,11 +741,31 @@ export function validate(reply, input, check = () => {}) {
       index_sources: { lexical: provenance.lexical, symbols: provenance.symbols } } : {}) };
 }
 
+// The second line stays provisional until the entire HTTP body has ended.
+// Hash the original two-line response, but store the same replayable context
+// as the non-streaming route. Native u64 fields go through parse on both lines.
+function refinement(bytes, initial) {
+  if (!initial || !bytes.length || bytes.indexOf(10) !== bytes.length - 1) fail('invalid_context_progressive_framing');
+  const row = parse(bytes.subarray(0, -1));
+  if (row?.phase === 'RefinementFailed') {
+    keys(row, ['phase', 'code']);
+    if (typeof row.code !== 'string' || !/^[a-z][a-z0-9_]{0,95}$/.test(row.code)) fail('invalid_context_refinement_code');
+    throw Object.assign(new ContextError('context_refinement_failed'), { refinement_code: row.code });
+  }
+  keys(row, ['phase', 'answer']);
+  if (row.phase !== 'Refined' || !isDeepStrictEqual(row.answer?.retrieval, initial)) fail('context_refinement_changed');
+  return row.answer;
+}
+
 // Closed single-request acquisition. Never follows redirects or changes the
 // selected query, credential, pins or endpoint in response to a refusal.
 export async function acquire(address, credential, input, options = {}) {
-  keys(options, ['signal', 'timeoutMs', 'ca'], []);
-  const base = endpoint(address), prepared = command(input);
+  keys(options, ['signal', 'timeoutMs', 'ca', 'onInitial'], []);
+  const { onInitial } = options;
+  if (onInitial !== undefined && typeof onInitial !== 'function') fail('invalid_context_initial_consumer');
+  const base = endpoint(address);
+  const prepared = command(onInitial && !Object.hasOwn(record(input), 'selection') ? { ...input, selection: RANKING_PROFILE } : input);
+  if (onInitial && prepared.query.selection !== RANKING_PROFILE) fail('unsupported_context_selection');
   if (!isCredentialToken(credential)) fail('invalid_source_read_token');
   const timeout = count(options.timeoutMs ?? 30000, 300000, 1), signal = options.signal;
   if (signal !== undefined && !(signal instanceof AbortSignal)) fail('invalid_context_signal');
@@ -723,9 +773,11 @@ export async function acquire(address, credential, input, options = {}) {
   const ca = options.ca === undefined ? undefined : Buffer.from(options.ca);
   const started = performance.now(), check = () => { signal?.throwIfAborted(); if (performance.now() - started >= timeout) fail('context_deadline_exceeded'); };
   check();
-  const url = new URL(`${base}/api/v1/source/context-initial`);
+  const url = new URL(`${base}/api/v1/source/${onInitial ? 'search-progressive' : 'context-initial'}`);
+  const mediaType = onInitial ? 'application/x-ndjson' : 'application/json';
+  let initial, boundary;
   const raw = await new Promise((resolve, reject) => {
-    let req, res, closed = false, settled = false, result, failure, timer;
+    let req, res, closed = false, settled = false, ended = false, result, failure, timer, delivery;
     const deliver = () => failure ? reject(failure) : resolve(result);
     const finish = (error, bytes) => {
       if (settled) return; settled = true; failure = error; result = bytes;
@@ -736,26 +788,56 @@ export async function acquire(address, credential, input, options = {}) {
     try {
       req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, { method: 'POST', agent: false,
         rejectUnauthorized: true, ...(ca ? { ca } : {}), maxHeaderSize: 16384,
-        headers: { Authorization: `Bearer ${credential}`, Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded',
+        headers: { Authorization: `Bearer ${credential}`, Accept: mediaType, 'Content-Type': 'application/x-www-form-urlencoded',
           'User-Agent': 'frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)',
           'Content-Length': Buffer.byteLength(prepared.body), 'Accept-Encoding': 'identity', Connection: 'close', 'Cache-Control': 'no-store' } });
       req.on('error', () => finish(new ContextError('context_transport_unavailable')));
-      req.once('close', () => { closed = true; if (!settled) finish(new ContextError('context_response_incomplete')); else deliver(); });
+      req.once('close', () => {
+        closed = true;
+        if (settled) deliver();
+        else if (!ended) finish(new ContextError('context_response_incomplete'));
+      });
       req.once('response', incoming => {
         res = incoming;
         if (res.statusCode !== 200) { finish(new ContextError('context_http_refused', res.statusCode)); return; }
         const names = res.rawHeaders.filter((_, i) => i % 2 === 0).map(n => n.toLowerCase()).filter(n => ['content-type', 'content-length', 'content-encoding'].includes(n));
-        if (names.length !== new Set(names).size || !/^application\/json(?:\s*;|$)/i.test(res.headers['content-type'] ?? '') ||
+        if (names.length !== new Set(names).size || res.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== mediaType ||
             (res.headers['content-encoding'] ?? 'identity').toLowerCase() !== 'identity') { finish(new ContextError('invalid_context_response_headers')); return; }
         const length = res.headers['content-length'];
         if (length !== undefined && (!/^(0|[1-9][0-9]*)$/.test(length) || BigInt(length) > BigInt(LIMITS.response))) { finish(new ContextError('context_response_limit')); return; }
         const chunks = []; let size = 0;
         res.on('error', () => finish(new ContextError('context_response_incomplete')));
-        res.on('data', bytes => { if (settled) return; size += bytes.length;
-          if (size > LIMITS.response || chunks.length >= 16384) finish(new ContextError('context_response_limit')); else chunks.push(bytes); });
+        res.on('data', bytes => {
+          if (settled) return;
+          size += bytes.length;
+          if (size > LIMITS.response || chunks.length >= 16384) { finish(new ContextError('context_response_limit')); return; }
+          chunks.push(bytes);
+          if (!onInitial || boundary !== undefined) return;
+          const newline = bytes.indexOf(10);
+          if (newline < 0) return;
+          boundary = size - bytes.length + newline + 1;
+          try {
+            check();
+            const row = parse(Buffer.concat(chunks, boundary - 1));
+            keys(row, ['phase', 'answer']);
+            if (row.phase !== 'Initial') fail('invalid_context_progressive_framing');
+            initial = row.answer;
+            const value = preview(initial, prepared.query, check);
+            check();
+            delivery = Promise.resolve(onInitial(value));
+            delivery.catch(error => finish(error || new ContextError('context_preview_failed')));
+          } catch (error) { finish(error || new ContextError('context_preview_failed')); }
+        });
         res.once('end', () => {
-          if (!res.complete || length !== undefined && BigInt(length) !== BigInt(size)) finish(new ContextError('context_response_incomplete'));
-          else finish(null, Buffer.concat(chunks, size));
+          ended = true;
+          if (settled) return;
+          if (!res.complete || length !== undefined && BigInt(length) !== BigInt(size)) {
+            finish(new ContextError('context_response_incomplete')); return;
+          }
+          // A slow or failed preview writer must not allow early publication.
+          // Leave the original deadline and abort handler active until it drains.
+          const complete = () => { if (!settled) finish(null, Buffer.concat(chunks, size)); };
+          if (delivery) delivery.then(complete, () => {}); else complete();
         });
       });
       timer = setTimeout(() => finish(new ContextError('context_deadline_exceeded')), timeout);
@@ -763,7 +845,9 @@ export async function acquire(address, credential, input, options = {}) {
       if (signal?.aborted) abort(); else req.end(prepared.body);
     } catch { finish(new ContextError('context_transport_unavailable')); }
   });
-  check(); const native = parse(raw), summary = validate(native, prepared.query, check); check();
+  check();
+  const native = onInitial ? refinement(raw.subarray(boundary), initial) : parse(raw);
+  const summary = validate(native, prepared.query, check); check();
   return { schema: 'frankengit-source-context-capture-v1', endpoint: base, request_sha256: sha256(prepared.body),
     response_sha256: sha256(raw), summary, native_response: native };
 }

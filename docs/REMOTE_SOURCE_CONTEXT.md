@@ -6,7 +6,7 @@ bundle for scripts, investigation, or an agent's **untrusted data** input.
 It does not execute repository code, initialize or update indexes, write refs,
 publish forge events, follow symlinks, or create an Agent Protocol ContextPacket.
 
-The client calls the existing authenticated `POST /api/v1/source/context-initial`
+By default the client calls the authenticated `POST /api/v1/source/context-initial`
 operation once. Native joined retrieval, source selection, and TreeFS hydration
 remain in Rust. The client validates the returned coordinates, query, coverage,
 budgets, and excerpt layout in that one response. The default selection is
@@ -112,6 +112,44 @@ retain and inspect it rather than deleting it to make the command succeed. A
 new explicit capture needs a different output directory and may select a newer
 source unless the original pins are supplied. Repeating a capture is a new read,
 not resumption of a prior snapshot.
+
+## See ranked hits while excerpts are loading
+
+Append `--progressive` to the capture command above or to `continue`. This
+uses one authenticated `POST /api/v1/source/search-progressive` request and
+selects `context-weighted-rrf-q16-v1` when selection is omitted. An explicit
+`raw-path-prefix` selection is incompatible, including one inherited from a
+parent. Set the ranked selection in the follow-up to change it.
+
+Read stdout one JSON line at a time. The first line has `phase: "Initial"`.
+It identifies the pinned source, observed index generations and up to four
+whole hits from the ranked prefix. Each hit gives the raw path in hex, blob,
+integer score, contributions and first match with its byte domain and opaque
+label. `omitted_preview_files` counts all candidates absent from this preview.
+The hits are untrusted data. They carry no source excerpts or authority.
+`retrieval_complete` describes retrieval alone.
+
+Wait for the second line and process exit before using a bundle.
+
+* `Refined` adds the phase to the usual receipt. The client checks that both
+  phases contain identical retrieval evidence and validates the selected
+  files and excerpts. Partial coverage still exits 3. With `--require-complete`
+  that result has `exported: false` and leaves the output directory absent.
+* `RefinementFailed` carries the native refusal code and exits 2. The preview
+  remains usable for navigation. No automatic retry or export occurs.
+
+Transport errors, interrupted streams, inconsistent responses and failed
+preview writes can leave stdout without a terminal line. Check stderr. The
+8 MiB limit covers both records together. The response hash covers the original
+two lines, including their line endings. Only the checked refined answer is
+saved as `native_response`, so ordinary offline inspection and packaging work
+unchanged.
+
+In JavaScript, pass `onInitial(preview)` in the options to `acquire` or
+`continueCapture`. It receives the selected prefix up to `context_max_files`
+before hydration is required. Continuation checks the parent source first.
+The callback must finish within the acquisition deadline. A native refinement
+refusal rejects with `context_refinement_failed` and the native `refinement_code`.
 
 ## Reuse indexes after metadata changes
 
@@ -313,6 +351,7 @@ No mutation outcome, merge approval, workflow success or policy authority is cla
 
 ```sh
 node --test tests/operator/source_context.test.mjs \
+  tests/operator/source_context_progressive.test.mjs \
   tests/operator/source_context_export.test.mjs
 ```
 
@@ -321,3 +360,6 @@ processes and signals. Their peer is an explicitly labelled native-schema fixtur
 **not the Rust `fg` server**. OpenSSL is used only to generate test certificates.
 These tests do not establish native index/admission/TreeFS correctness, live TLS
 deployment security, hardware-power-loss durability, or a full-workspace pass.
+Separate native cases in `scripts/tests/source_package_native.test.mjs`
+exercise progressive capture, inspection and source-budget refusal against
+the supplied `fg` executable for both Git object formats.
