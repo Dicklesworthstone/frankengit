@@ -5,6 +5,39 @@ import { peer, json, TOKEN } from './source_context_fixtures.mjs';
 import { symbolInput, nativeSymbols, assemble, FILES, DECLARATIONS, hex } from './source_context_symbols_fixtures.mjs';
 
 for (const format of ['sha1', 'sha256']) {
+  test(`${format}: declaration bytes constrain first content positions before file selection`, () => {
+    const path = Buffer.from('z/sample.rs'), bytes = Buffer.from('pub fn Recover() { Recover(); }\n');
+    const files = [{ path: Buffer.from('a.txt'), bytes: Buffer.from('Recover') }, { path, bytes }];
+    for (const count of [1, 2]) {
+      const q = symbolInput(format, { limits: { context_max_files: count, context_radius_bytes: 0 } });
+      const r = nativeSymbols(q, files, [{ path, name: 'Recover', at: 7 }]);
+      assert.equal(validate(r, q).returned_files, count);
+      const span = r.retrieval.content.hits[1].spans[0];
+      span.byte_offset = bytes.lastIndexOf('Recover');
+      assemble(r, q, files);
+      assert.throws(() => validate(r, q), { code: 'context_excerpt_anchor_mismatch' });
+      span.byte_offset = 7;
+      assemble(r, q, files);
+      assert.equal(validate(r, q).returned_files, count);
+    }
+  });
+
+  test(`${format}: only the Unicode profile sees an earlier Kelvin sign in the declaration`, () => {
+    const path = Buffer.from('src/sample.rs'), bytes = Buffer.from('pub fn Recover() { K(); k(); }\n');
+    const files = [{ path, bytes }], q = symbolInput(format, { terms: ['k'], limits: { context_radius_bytes: 0 } });
+    const r = nativeSymbols(q, files, [{ path, name: 'Recover', at: 7 }]);
+    assert.equal(validate(r, q).complete, true);
+    const profile = 'unicode-word-postings-v1', unicode = { ...q, token_profile: profile };
+    for (const part of [r, r.retrieval]) Object.assign(part, { schema_version: 2, token_profile: profile });
+    for (const channel of [r.retrieval.content, r.retrieval.path]) {
+      Object.assign(channel, { schema_version: 3, profile, token_profile: profile });
+    }
+    assert.throws(() => validate(r, unicode), { code: 'context_excerpt_anchor_mismatch' });
+    Object.assign(r.retrieval.content.hits[0].spans[0], { byte_offset: bytes.indexOf('K'), byte_length: 3 });
+    assemble(r, unicode, files);
+    assert.equal(validate(r, unicode).complete, true);
+  });
+
   test(`${format}: symbol-only raw paths join exact lexical context through one HTTP request`, async t => {
     const q = symbolInput(format), r = nativeSymbols(q), p = await peer(t, (_req, res) => json(res, r));
     const capture = await acquire(p.endpoint, TOKEN, q);

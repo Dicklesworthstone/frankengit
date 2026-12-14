@@ -77,6 +77,39 @@ for (const format of ['sha1', 'sha256']) {
     assert.equal(f.calls.length, 2);
   });
 
+  test(`${format}: a declaration can disprove a first content match without hydration`, async t => {
+    const path = Buffer.from('src/sample.rs'), bytes = Buffer.from('pub fn Recover() { Recover(); }\n');
+    const f = await fixture(t, { format, symbols: true, files: [{ path, bytes }],
+      declarations: [{ path, name: 'Recover', at: 7 }] });
+    const request = { ...f.request };
+    delete request.context;
+    const span = f.wire.retrieval.content.hits[0].spans[0];
+    span.byte_offset = bytes.lastIndexOf('Recover');
+    await assert.rejects(f.client.search(request), /earlier complete word/);
+    noResultOrCheckpoint(f.client);
+    span.byte_offset = 7;
+    assert.equal((await f.client.search(request)).content.hits[0].spans[0].offset, 7);
+    assert.equal(f.calls.length, 2);
+  });
+
+  test(`${format}: declaration windows use Unicode word folding and original byte positions`, async t => {
+    const path = Buffer.from('src/sample.rs'), bytes = Buffer.from('pub fn Recover() { K(); k(); }\n');
+    const f = await fixture(t, { format, symbols: true, files: [{ path, bytes }],
+      declarations: [{ path, name: 'Recover', at: 7 }], override: { terms: ['k'] } });
+    const profile = 'unicode-word-postings-v1', r = f.wire.retrieval;
+    Object.assign(r, { schema_version: 2, token_profile: profile });
+    for (const channel of [r.content, r.path]) Object.assign(channel, { schema_version: 3, profile, token_profile: profile });
+    const request = { ...f.request, tokenProfile: profile };
+    delete request.context;
+    const span = r.content.hits[0].spans[0];
+    assert.equal(span.byte_offset, bytes.indexOf('k'));
+    await assert.rejects(f.client.search(request), /earlier complete word/);
+    noResultOrCheckpoint(f.client);
+    Object.assign(span, { byte_offset: bytes.indexOf('K'), byte_length: 3 });
+    const [first] = (await f.client.search(request)).content.hits[0].spans;
+    assert.deepEqual(first, { queryIndex: 0, offset: bytes.indexOf('K'), length: 3 });
+  });
+
   test(`${format}: declaration and context bytes must agree beyond the highlighted name`, async t => {
     const f = await fixture(t, { format, symbols: true });
     const original = clone(f.wire);

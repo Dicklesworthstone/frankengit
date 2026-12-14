@@ -183,6 +183,21 @@ test('late Content-Length mismatch cannot install the private Refined candidate'
   f.stream.record(initial(f.wire)); f.stream.record(refined(f.wire)); f.stream.close();
   await rejection; retainedInitial(f.client);
 });
+test('a declaration contradicting a later content span prevents even the Initial notification', async t => {
+  const f = await connected(t), row = initial(f.wire);
+  const first = row.answer.symbols.result.matches[0];
+  const hit = row.answer.content.hits.find(h => h.path_hex === first.path_hex);
+  assert.equal(hit.spans[0].byte_offset, first.byte_offset);
+  hit.spans[0].byte_offset = row.answer.symbols.result.matches[1].byte_offset;
+  let calls = 0;
+  const pending = f.client.search(f.request, { progressive: true, onInitial: () => { calls++; } });
+  const rejection = assert.rejects(pending, /earlier complete word/);
+  f.stream.record(row); f.stream.record({ phase: 'RefinementFailed', code: 'unavailable' }); f.stream.close();
+  await rejection;
+  assert.equal(calls, 0);
+  assert.equal(f.client.state.result, null); assert.equal(f.client.state.pin, null);
+  assert.equal(f.client.state.indexMinimum, null); assert.equal(f.client.state.symbolMinimum, null);
+});
 test('an invalid Initial never advances the source or emits the callback', async t => {
   const f = await connected(t), row = initial(f.wire); row.answer.streaming = true;
   let calls = 0;

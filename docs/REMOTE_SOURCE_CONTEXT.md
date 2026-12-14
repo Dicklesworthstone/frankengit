@@ -174,9 +174,10 @@ occurrence of each term in every returned path hit, including paths outside
 the hydration limit. For content hits, the operator checks the first
 occurrence when the returned bytes cover the file from byte zero through
 the match. It also rejects an earlier complete word anywhere in the retained
-windows, including one returned for a different query term. A later window
-cannot rule out an earlier match in an unseen prefix. A clipped word or
-UTF-8 scalar cannot establish a boundary in missing bytes.
+windows, including one returned for a different query term. Declaration
+excerpts count even when the file falls outside the hydration limit. A later
+window cannot rule out an earlier match in an unseen prefix. A clipped word
+or UTF-8 scalar cannot establish a boundary in missing bytes.
 
 Captures and receipts retain the explicit profile. Continuations and session
 steps inherit it from the pinned capture. Omit `token_profile` from follow-up

@@ -3,7 +3,7 @@
 import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
 import { coordinates, fields, FILE_LIMIT, pathHex, same, sourcePin } from './search-data.mjs';
 import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter, CURRENT_INDEX_SOURCE, initialSources } from './search-current.mjs';
-import { ASCII_WORDS, MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, normalizedWord, verifyFileWordSpans, verifyWordSpans } from './search-context-verify.mjs';
+import { ASCII_WORDS, MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, hasEarlierWord, normalizedWord, verifyFileWordSpans, verifyWordSpans } from './search-context-verify.mjs';
 export { verifyWordSpans };
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
 export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
@@ -479,7 +479,7 @@ function rowAuthorization(raw, authorization, domain) {
   if (raw.position_domain !== domain) fail('Source-read result position domain changed.');
   return { authorizationLabel: digestLabel(raw.authorization_label), positionDomain: domain };
 }
-export function initialReply(reply, selected, q, scope = null, pin = null, minimum = {}) {
+export function initialReply(reply, selected, q, scope = null, pin = null, minimum = {}, check = () => {}) {
   record(reply);
   const unicode = requireProfile(reply, q);
   const current = q.indexSource === CURRENT_INDEX_SOURCE;
@@ -567,14 +567,24 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
   }
   if (symbols.state === 'available') {
     payload += symbols.result.stats.payloadBytes; work += symbols.result.stats.work;
+    // Declaration bytes arrive with Initial, even for files that will never
+    // be hydrated. Only content postings use those byte coordinates.
+    const terms = content.query.termsHex.map(term => unhex(term, 384));
+    const postings = new Map(content.hits.map(hit => [hit.pathHex,
+      hit.spans.map(span => ({ offset: span.offset, word: terms[span.queryIndex] }))]));
     // An omitted file has no lexical postings but still names an exact
     // blob and length. It may legitimately have a declaration table.
     for (const row of content.omissions) documents.set(row.pathHex, { blob: row.blob, contentBytes: row.sourceBytes });
     for (const hit of symbols.result.hits) {
+      check();
       const doc = documents.get(hit.pathHex);
       if (doc && (doc.blob !== hit.blob || hit.offset + hit.length > doc.contentBytes ||
           hit.excerptOffset + hit.excerptHex.length / 2 > doc.contentBytes)) fail('Combined declaration disagrees with the indexed file.');
       if (doc) hit.contentBytes = doc.contentBytes;
+      const witnesses = postings.get(hit.pathHex);
+      if (witnesses && hasEarlierWord(unhex(hit.excerptHex, 416), hit.excerptOffset, unicode, witnesses, check)) {
+        fail('Declaration excerpt contains an earlier complete word.');
+      }
       retained += (hit.pathHex.length + hit.nameHex.length + hit.excerptHex.length) / 2 + 96;
     }
     checkSymbolBytes(symbols.result);

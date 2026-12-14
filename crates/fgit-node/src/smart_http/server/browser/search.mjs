@@ -170,7 +170,7 @@ export class CodeSearch {
     const response = await this.#transport.request(context ? 'source/context-initial' : 'source/search-initial',
       { method: 'POST', body: context ? contextCommand(body, context) : body });
     check();
-    const validate = value => initialReply(value, selected, q, this.#scope, this.#pin, minimum);
+    const validate = value => initialReply(value, selected, q, this.#scope, this.#pin, minimum, check);
     return context ? joinInitialContext(response.value, validate, context, check) : validate(response.value);
   }
   async #progressive(q, check, context, onInitial) {
@@ -184,7 +184,7 @@ export class CodeSearch {
           keys(row, ['phase', 'answer']);
           if (row.phase !== 'Initial' || !Object.hasOwn(row, 'answer') || initial !== null) fail('Progressive search must begin with one Initial record.');
           original = copy(row.answer);
-          const value = initialReply(original, selected, q, this.#scope, this.#pin, minimum);
+          const value = initialReply(original, selected, q, this.#scope, this.#pin, minimum, check);
           check();
           initial = { ...value, progressive: { phase: 'Initial' } };
           const early = onInitial === null ? null : copy(initial);
@@ -197,7 +197,7 @@ export class CodeSearch {
             if (!Object.hasOwn(row, 'answer')) fail('Progressive refinement has no answer.');
             const value = joinInitialContext(row.answer, raw => {
               if (!sameInitial(raw, original, check)) fail('Progressive refinement changed its original Initial receipt.');
-              return initialReply(raw, selected, q, initial.scope, initial.pin, minimum);
+              return initialReply(raw, selected, q, initial.scope, initial.pin, minimum, check);
             }, context, check);
             terminal = { ...value, progressive: { phase: 'Refined' } };
           } else {

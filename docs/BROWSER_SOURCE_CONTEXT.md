@@ -7,14 +7,16 @@ excerpt bytes. No new access grant, mutation, index build or fallback is used.
 The same source observation, generation checkpoints and absolute request deadline
 span retrieval, hydration and complete-response validation.
 
-The browser checks every retained window against each claimed first content
-match in the same file. A complete earlier word contradicts the posting, even
+Before displaying Initial, the browser checks declaration excerpts against
+the first content positions for the same file. This includes files outside
+the hydration limit. A complete earlier word contradicts the posting, even
 in a window around another term. A word cut by a window edge may be part of
 a longer word. The browser also compares every byte shared by a declaration
 excerpt and a hydrated window, including surrounding source. A disagreement
-invalidates the context. In progressive search the validated Initial remains
-available. These checks require no extra reads and cannot establish what
-appears in the gaps between windows.
+invalidates the context. In progressive search, a contradiction in Initial
+prevents the first notification. A contradiction introduced by refinement
+leaves the validated Initial available. These checks require no extra reads
+and cannot establish what appears in the gaps between windows.
 
 ## File selection
 

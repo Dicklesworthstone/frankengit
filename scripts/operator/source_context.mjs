@@ -592,11 +592,17 @@ export function validate(reply, input, check = () => {}) {
     const minimum = hit.excerpt_offset + hit.excerpt_hex.length / 2;
     if (known && (known.blob !== blob || known.size !== null && known.size < minimum)) fail('context_file_identity_conflict');
     const row = prior ?? { blob, document: null, size: known?.size ?? null, anchors: [], witnesses: [], origins: [] };
+    // Selection can omit this file entirely. Check the already retained
+    // declaration against its content postings before clipping candidates.
+    const excerpt = Buffer.from(hit.excerpt_hex, 'hex');
+    if (hasEarlierWord(excerpt, hit.excerpt_offset, unicode, row.witnesses.filter(w => w.channel === 'content'), check)) {
+      fail('context_excerpt_anchor_mismatch');
+    }
     if (labelled && !row.origins.includes(hit.authorization_label)) row.origins.push(hit.authorization_label);
     row.minimum = Math.max(row.minimum ?? 0, minimum);
     row.anchors.push({ channel: 'symbol', byte_offset: hit.byte_offset, byte_length: hit.match_length });
     row.witnesses.push({ channel: 'symbol', offset: hit.byte_offset, length: hit.match_length, word: Buffer.from(hit.name_hex, 'hex'),
-      raw: hit.raw_identifier, excerptOffset: hit.excerpt_offset, excerpt: Buffer.from(hit.excerpt_hex, 'hex'),
+      raw: hit.raw_identifier, excerptOffset: hit.excerpt_offset, excerpt,
       ...(labelled ? { authorization_label: hit.authorization_label } : {}) });
     candidates.set(hit.path_hex, row);
   }
