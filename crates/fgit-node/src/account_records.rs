@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 
 use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::evidence::AdmissionAuthentication;
-use fgit_admission::merge::native::{accounts, repository_access, repository_ownership};
+use fgit_admission::merge::native::{
+    accounts, organisations, principal_lifecycle, repository_access, repository_ownership,
+};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{
     AsyncAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup, TerminalOutcome,
@@ -30,14 +32,16 @@ use fgit_forge::aggregate::{
 };
 use fgit_forge::event::account::{
     ACCOUNT_SESSION_TOKEN_LEN, ACCOUNT_SESSION_TOKEN_PREFIX, AccountAction, AccountCommand,
-    AccountLifecycleState, AccountSnapshot, MAX_ACCOUNT_CLOSE_NOTICE_SECS,
-    valid_account_session_token as valid_session_secret,
+    AccountIdentityKey, AccountKind, AccountLifecycleState, AccountSnapshot,
+    MAX_ACCOUNT_CLOSE_NOTICE_SECS, valid_account_session_token as valid_session_secret,
 };
 use fgit_forge::event::agent_credential::{
     AgentCredentialAction, AgentCredentialCommand, AgentCredentialGrant, AgentCredentialId,
     MAX_LIFETIME_SECONDS, SourcePublicationScope, SponsorKind,
 };
 use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE};
+use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
+use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
 use fgit_forge::event::principal_token::{
     PrincipalTokenAction, PrincipalTokenCommand, PrincipalTokenSnapshot,
 };
@@ -1160,19 +1164,38 @@ impl OneNode {
             })
             .await
             .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        let owner_account = all_accounts
+            .iter()
+            .find(|acc| acc.number == owner.owner_account);
+        let all_organisations =
+            if owner_account.is_some_and(|acc| acc.kind == AccountKind::Organisation) {
+                organisations::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
+            } else {
+                Vec::new()
+            };
+        let owner_organisation = match owner_account {
+            Some(acc) => resolve_owner_organisation(acc, &all_organisations)?,
+            None => None,
+        };
 
         let mut live_account: Option<&AccountSnapshot> = None;
         let mut authorized_account_saw_revoked = false;
         for account in &all_accounts {
-            let account_is_owner_or_collab = account.number == owner.owner_account
+            let account_has_repo_relation = account.number == owner.owner_account
                 || access
                     .as_ref()
                     .and_then(|acc| acc.collaborator_by_account(account.number))
-                    .is_some();
+                    .is_some()
+                || owner_organisation
+                    .is_some_and(|org| org.members.contains_key(&account.principal));
             for key in account.ssh_keys.values() {
                 if key.public_key == *public_key {
                     if !key.is_active() {
-                        if account_is_owner_or_collab {
+                        if account_has_repo_relation {
                             authorized_account_saw_revoked = true;
                         }
                     } else if live_account.replace(account).is_some() {
@@ -1190,12 +1213,22 @@ impl OneNode {
                 DeployKeyRefusal::NoBindingForKey
             }));
         };
-        let owner_account = all_accounts
-            .iter()
-            .find(|acc| acc.number == owner.owner_account);
         if account.lifecycle.is_deleted()
             || owner_account.is_some_and(|acc| acc.lifecycle.is_deleted())
         {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+        }
+        let principal_deprovisioned = principal_lifecycle::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            account.principal,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
+        .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
+        if principal_deprovisioned {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
         }
 
@@ -1216,34 +1249,17 @@ impl OneNode {
             Some(account.principal),
             requirement,
         );
-        let owner_read_only = owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes());
-        let granted_scopes: &[DeployKeyScope] = match decision {
-            AccessDecision::AllowOwner
-            | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {
-                if owner_read_only {
-                    if requirement == AccessRequirement::Write {
-                        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
-                            requested: DeployKeyScope::Write,
-                        }));
-                    }
-                    &[DeployKeyScope::Read]
-                } else {
-                    &[DeployKeyScope::Read, DeployKeyScope::Write]
-                }
-            }
-            AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
-            | AccessDecision::AllowPublicRead => &[DeployKeyScope::Read],
-            AccessDecision::DenyInsufficientPermission => {
-                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
-                    requested: requested_scope,
-                }));
-            }
-            AccessDecision::DenyPrivate
-            | AccessDecision::DenyUnauthenticated
-            | AccessDecision::Uncontrolled => {
-                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
-            }
-        };
+        let org_role =
+            owner_organisation.and_then(|org| org.members.get(&account.principal).copied());
+        let write_restricted = !account.lifecycle.permits_writes()
+            || owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes());
+        let granted_scopes = resolve_ssh_account_scopes(
+            decision,
+            org_role,
+            requirement,
+            requested_scope,
+            write_restricted,
+        )?;
 
         let verifying_key = VerifyingKey::from_bytes(*public_key);
         let binding = DeployKeyBinding::register(
@@ -1305,6 +1321,9 @@ impl OneNode {
         let Some(id_cfg) = self.service_config.identity_authority() else {
             return Ok(());
         };
+        if id_cfg.tenant_id != self.tenant_id {
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
         let id_node_cfg = id_cfg.to_node_config();
         let id_db_path = crate::authority_database_path(&id_cfg.storage_root)
             .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
@@ -2666,6 +2685,97 @@ fn check_account_writable_for_repo_access(
         }
         AccountLifecycleState::Deleted { .. } => {
             Err(RepositoryAccessRefusal::AccountDeleted(account.number))
+        }
+    }
+}
+
+fn resolve_owner_organisation<'a>(
+    owner_account: &AccountSnapshot,
+    all_organisations: &'a [OrganisationSnapshot],
+) -> Result<Option<&'a OrganisationSnapshot>, AuthRefusal> {
+    if owner_account.kind != AccountKind::Organisation {
+        return Ok(None);
+    }
+    if let AccountIdentityKey::OperatorHandle { handle } = &owner_account.identity {
+        let slug_matches: Vec<&OrganisationSnapshot> = all_organisations
+            .iter()
+            .filter(|org| org.slug == *handle)
+            .collect();
+        match slug_matches.as_slice() {
+            [org] => return Ok(Some(org)),
+            [] => {}
+            many => {
+                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::AmbiguousBinding {
+                    matched: many.len(),
+                }));
+            }
+        }
+    }
+    let principal_matches: Vec<&OrganisationSnapshot> = all_organisations
+        .iter()
+        .filter(|org| org.members.get(&owner_account.principal) == Some(&OrganisationRole::Owner))
+        .collect();
+    match principal_matches.as_slice() {
+        [org] => Ok(Some(org)),
+        [] => Ok(None),
+        many => Err(AuthRefusal::DeployKey(DeployKeyRefusal::AmbiguousBinding {
+            matched: many.len(),
+        })),
+    }
+}
+
+fn resolve_ssh_account_scopes(
+    decision: AccessDecision,
+    org_role: Option<OrganisationRole>,
+    requirement: AccessRequirement,
+    requested_scope: DeployKeyScope,
+    owner_read_only: bool,
+) -> Result<&'static [DeployKeyScope], AuthRefusal> {
+    let grants_write = matches!(
+        decision,
+        AccessDecision::AllowOwner
+            | AccessDecision::AllowCollaborator(CollaboratorPermission::Write)
+    ) || matches!(
+        org_role,
+        Some(OrganisationRole::Owner | OrganisationRole::Maintainer)
+    );
+    if grants_write {
+        if owner_read_only {
+            if requirement == AccessRequirement::Write {
+                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                    requested: DeployKeyScope::Write,
+                }));
+            }
+            return Ok(&[DeployKeyScope::Read]);
+        }
+        return Ok(&[DeployKeyScope::Read, DeployKeyScope::Write]);
+    }
+    let grants_read = matches!(
+        decision,
+        AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
+            | AccessDecision::AllowPublicRead
+    ) || matches!(org_role, Some(OrganisationRole::Member));
+    if grants_read {
+        if requirement == AccessRequirement::Write {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                requested: requested_scope,
+            }));
+        }
+        return Ok(&[DeployKeyScope::Read]);
+    }
+    match decision {
+        AccessDecision::DenyInsufficientPermission => {
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                requested: requested_scope,
+            }))
+        }
+        AccessDecision::DenyPrivate
+        | AccessDecision::DenyUnauthenticated
+        | AccessDecision::Uncontrolled
+        | AccessDecision::AllowOwner
+        | AccessDecision::AllowCollaborator(_)
+        | AccessDecision::AllowPublicRead => {
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
         }
     }
 }

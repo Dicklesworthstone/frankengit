@@ -92,6 +92,13 @@ impl SshRepositoryRoute {
         if node.cell_state() != fgit_types::cell::CellState::Serving {
             return Err(NodeSshRefusal::NotServing);
         }
+        if let Some(id_cfg) = node.service_config.identity_authority()
+            && id_cfg.tenant_id != node.tenant_id
+        {
+            return Err(NodeSshRefusal::InvalidRoutes(
+                "identity authority tenant mismatch",
+            ));
+        }
         let root = node
             .service_config
             .storage_root

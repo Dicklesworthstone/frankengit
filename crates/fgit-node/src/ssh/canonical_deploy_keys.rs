@@ -17,7 +17,7 @@ use std::sync::Arc;
 use fgit_identity::deploy_key::DeployKeyRefusal;
 use fgit_ssh::command::SshGitService;
 use fgit_ssh::{AuthRefusal, SshCommandAuthorizer, SshCommandGrant};
-use fgit_types::{PrincipalId, RepositoryId};
+use fgit_types::{PrincipalId, RepositoryId, TenantId};
 
 use crate::node_lanes::NodeLanes;
 use crate::{IdentityAuthorityConfig, NodeConfig, OneNode};
@@ -29,6 +29,8 @@ use crate::{IdentityAuthorityConfig, NodeConfig, OneNode};
 pub struct CanonicalDeployKeyAuthorizer {
     lanes: NodeLanes,
     identity_lanes: Option<NodeLanes>,
+    tenant_id: TenantId,
+    identity_tenant_mismatch: bool,
     repository_id: RepositoryId,
     route_repository_id: RepositoryId,
     fallback: Option<Arc<dyn SshCommandAuthorizer>>,
@@ -37,6 +39,11 @@ pub struct CanonicalDeployKeyAuthorizer {
 impl CanonicalDeployKeyAuthorizer {
     /// Constructs a live canonical authorizer bound to the given repository
     /// configuration and exact route alias.
+    ///
+    /// If `configuration` carries an `IdentityAuthorityConfig` whose `tenant_id`
+    /// disagrees with `configuration.tenant_id`, the authorizer fails closed
+    /// with `AuthRefusal::AuthorizationSourceUnavailable` on every command to
+    /// prevent cross-tenant identity leakage.
     #[must_use]
     pub fn new(
         configuration: NodeConfig,
@@ -44,12 +51,24 @@ impl CanonicalDeployKeyAuthorizer {
         route_repository_id: RepositoryId,
         fallback: Option<Arc<dyn SshCommandAuthorizer>>,
     ) -> Self {
-        let identity_lanes = configuration
-            .identity_authority()
-            .map(|id_cfg| NodeLanes::new(id_cfg.to_node_config(), 2, "SSH-CanonicalIdentity"));
+        let tenant_id = configuration.tenant_id;
+        let (identity_lanes, identity_tenant_mismatch) = match configuration.identity_authority() {
+            Some(id_cfg) if id_cfg.tenant_id != tenant_id => (None, true),
+            Some(id_cfg) => (
+                Some(NodeLanes::new(
+                    id_cfg.to_node_config(),
+                    2,
+                    "SSH-CanonicalIdentity",
+                )),
+                false,
+            ),
+            None => (None, false),
+        };
         Self {
             lanes: NodeLanes::new(configuration, 2, "SSH-CanonicalAuth"),
             identity_lanes,
+            tenant_id,
+            identity_tenant_mismatch,
             repository_id,
             route_repository_id,
             fallback,
@@ -80,13 +99,27 @@ impl CanonicalDeployKeyAuthorizer {
     /// Attach a shared canonical identity/account authority store
     /// (`frankengit-epic-zy8q.26`) so removing an account SSH key takes effect
     /// immediately across every repository owned by that account.
+    ///
+    /// Enforces exact tenant boundary: if `identity.tenant_id != self.tenant_id`,
+    /// every authorization request fails closed with
+    /// `AuthRefusal::AuthorizationSourceUnavailable`.
     #[must_use]
     pub fn with_identity_authority(mut self, identity: IdentityAuthorityConfig) -> Self {
-        self.identity_lanes = Some(NodeLanes::new(
-            identity.to_node_config(),
-            2,
-            "SSH-CanonicalIdentity",
-        ));
+        if let Some(old_lanes) = self.identity_lanes.take()
+            && let Err(error) = old_lanes.close()
+        {
+            eprintln!("SSH canonical identity authorizer could not close replaced lanes: {error}");
+        }
+        if identity.tenant_id != self.tenant_id {
+            self.identity_tenant_mismatch = true;
+        } else {
+            self.identity_lanes = Some(NodeLanes::new(
+                identity.to_node_config(),
+                2,
+                "SSH-CanonicalIdentity",
+            ));
+            self.identity_tenant_mismatch = false;
+        }
         self
     }
 
@@ -213,6 +246,9 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
     ) -> Result<SshCommandGrant, AuthRefusal> {
         if repository_id != self.repository_id && repository_id != self.route_repository_id {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
+        }
+        if self.identity_tenant_mismatch {
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
         }
         // 1. Check canonical Account SSH keys first; a removed account key
         //    fails closed immediately (`DeployKeyRefusal::Revoked`) and never
