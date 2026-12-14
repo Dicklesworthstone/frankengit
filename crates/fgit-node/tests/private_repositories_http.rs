@@ -1785,7 +1785,7 @@ fn assert_public_catalog_tracks_owner_lifecycle(id_node: &OneNode, addr: SocketA
             None,
         );
         assert_eq!(reply.status, 200, "{phase}: {}", reply.body);
-        assert!(reply.headers.contains("Cache-Control: no-store"));
+        assert!(reply.head.contains("Cache-Control: no-store"));
         assert_eq!(
             reply.body.contains(PUBLIC_ROUTE),
             expected,
