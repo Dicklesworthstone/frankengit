@@ -475,7 +475,7 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 &session("ssh-owner-close"),
                 AccountNumber::FIRST,
                 4,
-                3,
+                5,
                 1,
                 "owner closing".to_owned(),
                 AdmissionLimits::default(),

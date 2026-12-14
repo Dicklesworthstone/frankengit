@@ -200,6 +200,30 @@ never retried automatically. Inspect the key list before retrying or removing a 
 uncertain result. The hosted contract tests exercise this adapter; they do not establish a live
 provider sign-in or SSH transport qualification.
 
+The **Account status** link opens `/account/lifecycle`. It reads the canonical lifecycle notice
+and owned-repository inventory from `GET /api/v1/account`, preserving full unsigned 64-bit
+account IDs and timestamps. Repository routes are displayed as data; the inventory does not
+claim collaborator access or make a browser session into a Git credential.
+
+Active and read-only accounts can request closure at `POST /account/close` after typing
+`CLOSE`. The adapter sends only a reason and form idempotency key to the existing native close
+endpoint. The server supplies the request time and seven-day notice, immediately disables
+account writes, and returns the deletion eligibility date. Reaching that date does not itself
+delete the account: deletion requires the separate native retention decision. A closing account
+can use `POST /account/close/cancel` before the deadline; the server rechecks eligibility and
+restores the prior active or read-only state. Cancellation never lifts an existing read-only
+restriction. The status page shows the current notice and allowed action instead of assuming
+that an earlier response still describes current state.
+
+Both forms require the actual same-origin `Origin` and an existing account session. The browser
+cannot supply an account, principal, notice period, deletion timestamp, or authority server.
+Successful receipts must match the account, operation and native timestamp relationships;
+closure also binds the actor and reason. Lost or unusable write responses remain unconfirmed,
+without automatic retry; follow **Check your account status** to read the current state before
+submitting another request. All lifecycle responses retain the account pages' no-store, bounded
+body and script-free policy. These adapter tests do not establish a live hosted deletion journey
+or add an account-export download endpoint.
+
 Before any plane mutation is sent, its exact bytes and recovery metadata are durable. A failed
 or lost response retains that slot. The next callback or alarm queries the original sender,
 actor, sequence, body digest and full-frame digest. If a session committed without a delivered

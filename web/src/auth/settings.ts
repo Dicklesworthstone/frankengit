@@ -21,6 +21,7 @@ const TX_ID = /^frankengit\/ref-txn\/v2\/v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_FORM_BYTES = 8192;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const DEFAULT_CLOSE_NOTICE_SECS = 604800n;
 const SSH_KEY = /^[0-9a-f]{64}$/;
 const SSH_PREFIX = new Uint8Array([0, 0, 0, 11, 115, 115, 104, 45, 101, 100, 50, 53, 53, 49, 57, 0, 0, 0, 32]);
 const enc = new TextEncoder();
@@ -82,11 +83,11 @@ function page(title: string, content: string, status = 200, extraHeaders?: Recor
   });
   return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)} · frankengit</title><style nonce="${nonce}">
 body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#182332;background:#f5f7fa}main{max-width:960px;margin:auto;padding:32px 20px 64px}nav{display:flex;gap:24px;align-items:center;margin-bottom:28px}a{color:#1458b0}h1,h2{line-height:1.2}section,.notice{background:white;border:1px solid #cbd4df;border-radius:8px;padding:20px;margin:20px 0}label{display:block;margin:12px 0}input:not([type=checkbox]):not([type=hidden]),select,textarea{box-sizing:border-box;display:block;max-width:100%;padding:9px;font:inherit;border:1px solid #6b7e95;border-radius:4px}input[type=text],textarea{width:100%}textarea{font:14px/1.5 monospace;overflow-wrap:anywhere}fieldset{border:1px solid #cbd4df;margin:18px 0;padding:12px}button{font:inherit;padding:9px 16px;background:#154c8b;color:white;border:0;border-radius:4px;cursor:pointer}button:disabled{opacity:.5;cursor:default}small,.muted{color:#43566d}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px 8px;border-bottom:1px solid #cbd4df;vertical-align:top;overflow-wrap:anywhere}code{overflow-wrap:anywhere}.table-scroll{overflow-x:auto}.scopes{font-size:14px;max-width:260px}.notice{border-left:5px solid #a86600}.inline{display:inline}nav .inline{margin-left:auto}
-</style></head><body><main><nav><a href="/">frankengit</a><a href="/account">Account</a><a href="/account/ssh-keys">SSH keys</a><form class="inline" method="post" action="/auth/logout"><button type="submit">Sign out</button></form></nav><h1>${escape(title)}</h1>${content}</main></body></html>`, { status, headers });
+</style></head><body><main><nav><a href="/">frankengit</a><a href="/account">Account</a><a href="/account/ssh-keys">SSH keys</a><a href="/account/lifecycle">Account status</a><form class="inline" method="post" action="/auth/logout"><button type="submit">Sign out</button></form></nav><h1>${escape(title)}</h1>${content}</main></body></html>`, { status, headers });
 }
 
 const SAFE_ERRORS: Record<string, string> = {
-  sign_in_required: "Sign in to manage your personal access tokens and SSH keys. Your session may have expired or been revoked.",
+  sign_in_required: "Sign in to manage your account, personal access tokens and SSH keys. Your session may have expired or been revoked.",
   csrf_origin_denied: "Submit this form from this site's account page.",
   invalid_account_request: "The form is invalid. Return to your account page and check its label, permissions, expiry, and ref selection.",
   request_too_large: "This form exceeds the allowed size.",
@@ -94,6 +95,8 @@ const SAFE_ERRORS: Record<string, string> = {
   account_response_invalid: "The account server returned an unusable response.",
   account_operation_unconfirmed: "The account server did not confirm this request. Check your token list and revoke any token you did not save before creating another. A request can commit even when its response is lost.",
   ssh_operation_unconfirmed: "The account server did not confirm this request. Check your SSH key list before retrying. A request can commit even when its response is lost.",
+  lifecycle_operation_unconfirmed: "The account server did not confirm this request. Check your account status before retrying. A request can commit even when its response is lost. This page does not retry it automatically.",
+  invalid_lifecycle_request: "Check the reason and confirmation on the account status page. Reasons must fit in 256 UTF-8 bytes and contain no control characters. Type CLOSE to confirm a closure request.",
   invalid_ssh_key: "Enter one Ed25519 public key from your .pub file, or its 64-character hexadecimal public key. Never enter a private key.",
   account_operation_refused: "The account server refused this request. Your current account state, permissions, or a concurrent change may prevent it.",
   account_rate_limited: "The account server's current limit prevents this request. Try again later.",
@@ -106,7 +109,7 @@ function errorPage(error: unknown): Response {
   const refusal = error instanceof SettingsRefusal ? error : error instanceof AuthRefusal && error.status === 401
     ? new SettingsRefusal("sign_in_required", 401) : new SettingsRefusal("account_unavailable", 503);
   const message = SAFE_ERRORS[refusal.code] ?? SAFE_ERRORS.account_unavailable!;
-  return page("Account request could not be completed", `<p class="notice">${escape(message)}</p><p><a href="/account">Check your token list</a> · <a href="/account/ssh-keys">Check your SSH keys</a> · <a href="/signin">Sign in</a></p>`, refusal.status);
+  return page("Account request could not be completed", `<p class="notice">${escape(message)}</p><p><a href="/account/lifecycle">Check your account status</a> · <a href="/account">Check your token list</a> · <a href="/account/ssh-keys">Check your SSH keys</a> · <a href="/signin">Sign in</a></p>`, refusal.status);
 }
 
 function validateContext(context: AccountSettingsContext): void {
@@ -274,6 +277,12 @@ async function nativeRequest(context: AccountSettingsContext, request: Request, 
 interface Account { number: string; principal: string; state: string; writes: boolean; identity: string; activeSessions: string }
 interface Token { number: string; state: string; label: string; scopes: string[]; refScope: string; expires: string | null }
 interface SshKey { number: string; publicKey: string; label: string; active: boolean }
+interface CloseNotice { requestedBy: string; requestedAt: string; deletionDate: string; noticePeriod: string; priorReadOnly: boolean; reason: string }
+type Lifecycle = { kind: "active" }
+  | { kind: "read_only"; changedBy: string; changedAt: string; reason: string }
+  | { kind: "closing"; notice: CloseNotice }
+  | { kind: "deleted"; decidedBy: string; decidedAt: string; deletionDate: string; retentionRoot: string; reason: string };
+interface AccountStatus { lifecycle: Lifecycle; repositories: { id: string; route: string }[] }
 
 function accountRecord(body: Record<string, unknown>): Account {
   const number = decimal(body.account_number);
@@ -286,6 +295,79 @@ function accountRecord(body: Record<string, unknown>): Account {
   else refuse("account_response_invalid", 502);
   return { number, principal: body.principal_id, state: String(body.state), writes: body.writes_permitted && body.state === "active", identity,
     activeSessions: decimal(body.active_sessions, false) };
+}
+
+function principal(value: unknown): string {
+  if (typeof value !== "string" || !matchesEntire(value, ID) || /^0+$/.test(value)) refuse("account_response_invalid", 502);
+  return value;
+}
+
+function lifecycleReason(value: unknown): string {
+  const reason = textField(value, 256);
+  if (/[\x00-\x1f\x7f-\x9f]/.test(reason)) refuse("account_response_invalid", 502);
+  return reason;
+}
+
+function closeNotice(body: Record<string, unknown>, priorReadOnly: boolean): CloseNotice {
+  const requestedAt = decimal(body.requested_at);
+  const deletionDate = decimal(body.deletion_date);
+  const noticePeriod = decimal(body.notice_period_secs);
+  if (BigInt(noticePeriod) > 31_536_000n || BigInt(requestedAt) + BigInt(noticePeriod) > BigInt(deletionDate)) refuse("account_response_invalid", 502);
+  return { requestedBy: principal(body.requested_by), requestedAt, deletionDate, noticePeriod,
+    priorReadOnly, reason: lifecycleReason(body.reason) };
+}
+
+/** Lifecycle fields are a single canonical state, not independently optional notices. */
+function accountStatus(body: Record<string, unknown>, account: Account): AccountStatus {
+  if (body.writes_permitted !== (account.state === "active")) refuse("account_response_invalid", 502);
+  const readOnly = body.read_only_notice;
+  const closing = body.close_notice;
+  const deleted = body.deletion_record;
+  let lifecycle: Lifecycle;
+  if (account.state === "active" && readOnly === null && closing === null && deleted === null) {
+    lifecycle = { kind: "active" };
+  } else if (account.state === "read_only" && record(readOnly) && closing === null && deleted === null) {
+    lifecycle = { kind: "read_only", changedBy: principal(readOnly.changed_by), changedAt: decimal(readOnly.changed_at), reason: lifecycleReason(readOnly.reason) };
+  } else if (account.state === "closing" && readOnly === null && record(closing) && deleted === null && typeof closing.prior_read_only === "boolean") {
+    lifecycle = { kind: "closing", notice: closeNotice(closing, closing.prior_read_only) };
+  } else if (account.state === "deleted" && readOnly === null && closing === null && record(deleted)) {
+    const decidedAt = decimal(deleted.decided_at);
+    const deletionDate = decimal(deleted.deletion_date);
+    if (BigInt(decidedAt) < BigInt(deletionDate) || typeof deleted.retention_root_sha256 !== "string"
+        || !matchesEntire(deleted.retention_root_sha256, /^[0-9a-f]{64}$/) || /^0+$/.test(deleted.retention_root_sha256)) refuse("account_response_invalid", 502);
+    lifecycle = { kind: "deleted", decidedBy: principal(deleted.decided_by), decidedAt, deletionDate,
+      retentionRoot: deleted.retention_root_sha256, reason: lifecycleReason(deleted.reason) };
+  } else return refuse("account_response_invalid", 502);
+  if (!Array.isArray(body.owned_repositories) || body.owned_repositories.length > 4096) refuse("account_response_invalid", 502);
+  const routes = new Set<string>();
+  const repositories = body.owned_repositories.map((entry: unknown) => {
+    if (!record(entry)) refuse("account_response_invalid", 502);
+    const id = principal(entry.repository_id);
+    const route = textField(entry.route, 4096);
+    if (!route.startsWith("/") || /[\x00-\x1f\x7f-\x9f]/.test(route) || routes.has(route)) refuse("account_response_invalid", 502);
+    routes.add(route);
+    return { id, route };
+  });
+  return { lifecycle, repositories };
+}
+
+function lifecycleIdempotency(fields: Map<string, string[]>, cancel: boolean): string {
+  const value = field(fields, "idempotency_key");
+  if (!matchesEntire(value, new RegExp(`^web-account-${cancel ? "cancel-close" : "close"}-[0-9a-f]{32}$`))) refuse("invalid_lifecycle_request", 400);
+  return value;
+}
+
+function lifecycleFormReason(fields: Map<string, string[]>): string {
+  const raw = field(fields, "reason");
+  const reason = raw.trim();
+  if (!reason || enc.encode(raw).length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(raw)) refuse("invalid_lifecycle_request", 400);
+  return reason;
+}
+
+function timestamp(value: string): string {
+  const seconds = BigInt(value);
+  return seconds > 8_640_000_000_000n ? `Unix seconds ${value}`
+    : new Date(Number(seconds) * 1000).toISOString().replace(".000Z", " UTC");
 }
 
 function tokenRecords(body: Record<string, unknown>, account: Account): Token[] {
@@ -352,10 +434,39 @@ function accountPage(account: Account, tokens: Token[], now: number): Response {
   return page("Your account", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><section><h2>Browser sessions</h2><p>Active sessions: ${escape(account.activeSessions)}. Sign out everywhere to end every browser session, including this one. Use the token controls below to revoke personal access tokens.</p><form method="post" action="/auth/logout-all"><button type="submit">Sign out everywhere</button></form></section><section><h2>Personal access tokens</h2><p>Tokens authenticate Git and API clients as your account, within their selected permissions. Existing token secrets cannot be retrieved.</p>${tokens.length ? `<div class="table-scroll"><table><thead><tr><th>Label</th><th>Status and expiry</th><th>Permissions</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>You have no personal access tokens.</p>"}</section>${account.writes ? createForm() : '<p class="notice">Your account currently prevents new tokens. Existing tokens can still be revoked.</p>'}`);
 }
 
+function closureDates(notice: CloseNotice): string {
+  return `<dl><dt>Requested at</dt><dd>${escape(timestamp(notice.requestedAt))}</dd><dt>Deletion eligibility date</dt><dd>${escape(timestamp(notice.deletionDate))}</dd><dt>Notice period</dt><dd>${escape(notice.noticePeriod)} seconds</dd><dt>Reason</dt><dd>${escape(notice.reason)}</dd></dl>`;
+}
+
+function lifecyclePage(account: Account, status: AccountStatus, now: number): Response {
+  const state = status.lifecycle;
+  let notice: string;
+  let action = "";
+  if (state.kind === "active") notice = "<p>Your account is active. Account writes are permitted, subject to each repository's permissions.</p>";
+  else if (state.kind === "read_only") {
+    notice = `<p class="notice">Your account is read-only. Account writes are disabled. Requesting and cancelling closure cannot remove this restriction.</p><dl><dt>Changed at</dt><dd>${escape(timestamp(state.changedAt))}</dd><dt>Changed by</dt><dd><code>${escape(state.changedBy)}</code></dd><dt>Reason</dt><dd>${escape(state.reason)}</dd></dl>`;
+  } else if (state.kind === "closing") {
+    notice = `<p class="notice">Your account is closing. Account writes are disabled.</p>${closureDates(state.notice)}<p>Requested by <code>${escape(state.notice.requestedBy)}</code>.</p><p>Deletion requires a separate retention decision. Reaching the date above does not itself confirm deletion.</p>`;
+    if (BigInt(now) < BigInt(state.notice.deletionDate)) {
+      action = `<section><h2>Cancel account closure</h2><p>You can cancel before the deletion eligibility date. The account server checks the deadline when it receives your request.</p><p>${state.notice.priorReadOnly ? "Your account was already read-only. Cancellation restores read-only status; writes stay disabled." : "Cancellation restores active account status, subject to any current restrictions."}</p><form method="post" action="/account/close/cancel"><input type="hidden" name="idempotency_key" value="web-account-cancel-close-${randomHex()}"><label>Reason<input type="text" name="reason" maxlength="256" value="Keep my account" required></label><button type="submit">Cancel account closure</button></form></section>`;
+    } else action = '<p class="notice">The cancellation deadline has passed. No deletion is confirmed by this notice; refresh this page to read the current account status.</p>';
+  } else {
+    notice = `<p class="notice">The account server reports this account deleted. This page cannot restore it.</p><dl><dt>Decision time</dt><dd>${escape(timestamp(state.decidedAt))}</dd><dt>Deletion eligibility date</dt><dd>${escape(timestamp(state.deletionDate))}</dd><dt>Decided by</dt><dd><code>${escape(state.decidedBy)}</code></dd><dt>Retention receipt</dt><dd><code>${escape(state.retentionRoot)}</code></dd><dt>Reason</dt><dd>${escape(state.reason)}</dd></dl>`;
+  }
+  if (state.kind === "active" || state.kind === "read_only") {
+    action = `<section><h2>Close your account</h2><p>Requesting closure disables account writes immediately. The account server records a seven-day notice period and its deletion eligibility date. You can cancel before that date; actual deletion requires a separate retention decision.</p><p>Save the repository data you need before requesting closure. Existing credentials remain subject to current account and repository permissions.</p><form method="post" action="/account/close" autocomplete="off"><input type="hidden" name="idempotency_key" value="web-account-close-${randomHex()}"><label>Reason<input type="text" name="reason" maxlength="256" value="Close my account" required></label><label>Type CLOSE to confirm<input type="text" name="confirmation" pattern="CLOSE" spellcheck="false" required></label><button type="submit">Request account closure</button></form></section>`;
+  }
+  const repositories = status.repositories.length
+    ? `<div class="table-scroll"><table><thead><tr><th>Repository route</th><th>Repository ID</th></tr></thead><tbody>${status.repositories.map((repository) => `<tr><td><code>${escape(repository.route)}</code></td><td><code>${escape(repository.id)}</code></td></tr>`).join("")}</tbody></table></div>`
+    : "<p>You do not own any repositories listed by this account server.</p>";
+  return page("Account status", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><section><h2>Current account state</h2>${notice}<p><a href="/account/lifecycle">Refresh account status</a></p></section><section><h2>Owned repositories</h2>${repositories}<p class="muted">This inventory lists owned repositories, not every repository you can access. Use a configured clone URL with a personal access token or SSH key; this browser session alone does not authenticate Git.</p></section>${action}`);
+}
+
 /** Injectable transport supports contract tests without storing credentials or faking fg authority. */
 export async function handleAccountSettings(request: Request, context: AccountSettingsContext): Promise<Response> {
   let mutationStarted = false;
   let sshMutation = false;
+  let lifecycleMutation = false;
   try {
     validateContext(context);
     const url = new URL(request.url);
@@ -366,12 +477,20 @@ export async function handleAccountSettings(request: Request, context: AccountSe
     const create = url.pathname === "/account/tokens";
     const sshKeys = url.pathname === "/account/ssh-keys";
     const removeSsh = url.pathname.match(/^\/account\/ssh-keys\/([1-9][0-9]{0,19})\/remove$/);
-    if (!read && !create && !revoke && !sshKeys && !removeSsh) refuse("not_found", 404);
-    const method = read || (sshKeys && request.method === "GET") ? "GET" : "POST";
-    if (request.method !== method) return page("Method not allowed", "<p>Use the account pages to manage your credentials.</p>", 405, { allow: sshKeys ? "GET, POST" : method });
+    const lifecycle = url.pathname === "/account/lifecycle";
+    const close = url.pathname === "/account/close";
+    const cancelClose = url.pathname === "/account/close/cancel";
+    if (!read && !create && !revoke && !sshKeys && !removeSsh && !lifecycle && !close && !cancelClose) refuse("not_found", 404);
+    const method = read || lifecycle || (sshKeys && request.method === "GET") ? "GET" : "POST";
+    if (request.method !== method) return page("Method not allowed", "<p>Use the account pages to manage your account and credentials.</p>", 405, { allow: sshKeys ? "GET, POST" : method });
     if (request.headers.has("authorization") || context.sessionToken === null || !matchesEntire(context.sessionToken, SESSION)) refuse("sign_in_required", 401);
     const now = context.now?.() ?? Math.floor(Date.now() / 1000);
     if (!Number.isSafeInteger(now) || now <= 0) refuse("account_configuration_unavailable", 503);
+    if (lifecycle) {
+      const body = await nativeRequest(context, request, "", 200);
+      const account = accountRecord(body);
+      return lifecyclePage(account, accountStatus(body, account), now);
+    }
     if (read) {
       const [accountBody, tokensBody] = await Promise.all([nativeRequest(context, request, "", 200), nativeRequest(context, request, "/tokens", 200)]);
       const account = accountRecord(accountBody);
@@ -384,6 +503,30 @@ export async function handleAccountSettings(request: Request, context: AccountSe
     }
     const fetchSite = request.headers.get("sec-fetch-site");
     if (request.headers.get("origin") !== context.publicOrigin || (fetchSite !== null && fetchSite !== "same-origin")) refuse("csrf_origin_denied", 403);
+    if (close || cancelClose) {
+      const fields = await formFields(request, new Set(cancelClose ? ["idempotency_key", "reason"] : ["idempotency_key", "reason", "confirmation"]));
+      const key = lifecycleIdempotency(fields, cancelClose);
+      const reason = lifecycleFormReason(fields);
+      if (close && field(fields, "confirmation") !== "CLOSE") refuse("invalid_lifecycle_request", 400);
+      const current = await nativeRequest(context, request, "", 200);
+      const account = accountRecord(current);
+      const state = accountStatus(current, account).lifecycle;
+      if (close && state.kind !== "active" && state.kind !== "read_only") refuse("account_operation_refused", 409);
+      if (cancelClose && (state.kind !== "closing" || BigInt(now) >= BigInt(state.notice.deletionDate))) refuse("account_operation_refused", 409);
+      mutationStarted = true; lifecycleMutation = true;
+      const receipt = await nativeRequest(context, request, cancelClose ? "/close/cancel" : "/close", 200,
+        { idempotency_key: key, reason });
+      if (decimal(receipt.account_number) !== account.number || typeof receipt.tx_id !== "string" || !matchesEntire(receipt.tx_id, TX_ID)) refuse("account_response_invalid", 502);
+      if (cancelClose) {
+        if (state.kind !== "closing" || receipt.cancelled !== true || receipt.state !== (state.notice.priorReadOnly ? "read_only" : "active")) refuse("account_response_invalid", 502);
+        return page("Account closure cancelled", `<p>The account server confirmed cancellation. ${receipt.state === "read_only" ? "Your account remains read-only; writes stay disabled." : "Your account is active."}</p><p><a href="/account/lifecycle">Check your account status</a></p>`, 303, { location: "/account/lifecycle" });
+      }
+      const notice = closeNotice(receipt, state.kind === "read_only");
+      if (receipt.state !== "closing" || notice.requestedBy !== account.principal || notice.reason !== reason
+          || BigInt(notice.noticePeriod) !== DEFAULT_CLOSE_NOTICE_SECS
+          || BigInt(notice.deletionDate) !== BigInt(notice.requestedAt) + DEFAULT_CLOSE_NOTICE_SECS) refuse("account_response_invalid", 502);
+      return page("Account closure requested", `<p>The account server confirmed your closure request. Account writes are disabled.</p>${closureDates(notice)}<p>You can cancel before the deletion eligibility date. Actual deletion requires a separate retention decision.</p><p><a href="/account/lifecycle">Check your account status or cancel closure</a></p>`);
+    }
     if (sshKeys) {
       const fields = await formFields(request, new Set(["idempotency_key", "label", "public_key"]));
       const label = field(fields, "label").trim();
@@ -441,7 +584,7 @@ export async function handleAccountSettings(request: Request, context: AccountSe
     return page("Token revoked", '<p>The account server confirmed this token is revoked.</p><p><a href="/account">Return to your token list</a></p>', 303, { location: "/account" });
   } catch (error) {
     if (mutationStarted && (!(error instanceof SettingsRefusal) || error.code === "account_response_invalid"
-        || error.code === "account_operation_unconfirmed")) return errorPage(new SettingsRefusal(sshMutation ? "ssh_operation_unconfirmed" : "account_operation_unconfirmed", 503));
+        || error.code === "account_operation_unconfirmed")) return errorPage(new SettingsRefusal(lifecycleMutation ? "lifecycle_operation_unconfirmed" : sshMutation ? "ssh_operation_unconfirmed" : "account_operation_unconfirmed", 503));
     return errorPage(error);
   }
 }
