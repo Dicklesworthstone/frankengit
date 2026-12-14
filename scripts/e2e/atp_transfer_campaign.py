@@ -1073,6 +1073,10 @@ def run_live_network_and_520_commit_benchmark(
                         "950000:1",
                         "--telemetry-sample",
                         "950000:1",
+                        "--telemetry-sample",
+                        "950000:1",
+                        "--telemetry-sample",
+                        "950000:1",
                     ],
                 )
             )

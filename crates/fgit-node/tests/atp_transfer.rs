@@ -1840,7 +1840,7 @@ fn live_cusum_and_eprocess_regime_drift_triggers_automatic_deterministic_fallbac
     import_git_dir_into_node(&drift_recv, &base_dir, b"seed-drift");
     let mut drift_query = AtpRemoteFetchQuery::new(vec![ep]);
     drift_query.expectations_override = Some(vec![(main_ref, Some(base_tip))]);
-    drift_query.extra_telemetry_samples = (1..=4)
+    drift_query.extra_telemetry_samples = (1..=6)
         .map(|seq| AtpTelemetrySample {
             sequence: seq,
             overhead_ppm: 950_000,
