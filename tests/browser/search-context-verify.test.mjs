@@ -72,6 +72,11 @@ for (const format of ['sha1', 'sha256']) {
     assert.equal(summary.independentlyReplayableProof, false);
     assert.deepEqual(s.calls, s.result.context.files.map(file => file.pathHex));
     assert.deepEqual(summary.files.map(file => file.excerptBytes), Array(32).fill(32768));
+    for (const file of summary.files) {
+      assert.deepEqual(file.locations, Array.from({ length: 4 }, (_, queryIndex) => ({
+        channel: 'content', queryIndex, offset: 8193 * queryIndex + 4095, length: 2, line: 1, column: 8193 * queryIndex + 4096
+      })));
+    }
     const last = s.result.context.files.at(-1).excerpts.at(-1);
     last.bytesHex = last.bytesHex.slice(0, -2) + 'ff';
     await assert.rejects(run(s, limits), /differs from the verified bytes/);
@@ -82,6 +87,11 @@ for (const format of ['sha1', 'sha256']) {
     assert.equal(result.profile, CONTEXT_VERIFY_PROFILE); assert.equal(result.completeSelectedContext, true);
     assert.equal(result.files.length, 1); assert.equal(result.files[0].blob, oid(s.f.bytes, format));
     assert.equal(result.files[0].lexicalDocuments, 2); assert.equal(result.files[0].declarations, 1);
+    assert.deepEqual(result.files[0].locations, [
+      { channel: 'content', queryIndex: 0, offset: 11, length: 5, line: 1, column: 12 },
+      { channel: 'path', queryIndex: 0, offset: 4, length: 5 },
+      { channel: 'symbol', offset: 11, length: 5, line: 1, column: 12 },
+    ]);
     assert.equal(result.requests, 1); assert.equal(result.sourceBytesRead, s.f.bytes.length);
     assert.equal(result.excerptBytesVerified, s.f.bytes.length); assert.deepEqual(s.result, before);
     assert.deepEqual(result.generationVector, before.vector);
@@ -190,6 +200,8 @@ test('path-only empty source still needs one read and the exact empty Git blob h
   Object.assign(s.result.path.hits[0], { blob: file.blob, contentBytes: 0 });
   const receipt = await run(s, { maxSourceBytes: 1, maxRequests: 1 });
   assert.equal(receipt.requests, 1); assert.equal(receipt.sourceBytesRead, 0); assert.equal(receipt.files[0].blob, 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391');
+  assert.deepEqual(contextVerificationSummary(s.result, receipt).files[0].locations,
+    [{ channel: 'path', queryIndex: 0, offset: 4, length: 5 }]);
 });
 test('valid raw declaration names on a later line are verified with their exact coordinates', async () => {
   const s = sample(); s.f.bytes = Buffer.from('// fixture\n\tpub fn r#type() {}\n');
@@ -205,4 +217,53 @@ test('valid raw declaration names on a later line are verified with their exact 
   Object.assign(s.result.symbols.result.hits[0], { pathHex: file.pathHex, blob: id, offset: at, length: 4, nameHex: hex('type'),
     rawIdentifier: true, line: 2, column: at - 11 + 1, excerptOffset: 11, excerptHex: hex(s.f.bytes.subarray(11, -1)) });
   const receipt = await run(s); assert.equal(receipt.files[0].declarations, 1); assert.equal(receipt.files[0].blob, id);
+  assert.deepEqual(contextVerificationSummary(s.result, receipt).files[0].locations.at(-1),
+    { channel: 'symbol', offset: at, length: 4, line: 2, column: at - 11 + 1 });
+});
+
+test('the local summary checks the ordered locations and exports only known fields', async () => {
+  const s = sample(), receipt = await run(s);
+  const sparse = copy(receipt);
+  delete sparse.files[0];
+  assert.throws(() => contextVerificationSummary(s.result, sparse), /inventory/);
+  for (const change of [
+    rows => rows.pop(), rows => rows.reverse(), rows => { rows[0].queryIndex++; },
+    rows => { rows[0].offset++; }, rows => { rows[0].column--; }, rows => { rows[0].line = 0; },
+    rows => { rows[1].line = 1; }, rows => { rows[1].length++; }, rows => { rows[2].column++; },
+  ]) {
+    const altered = copy(receipt);
+    change(altered.files[0].locations);
+    assert.throws(() => contextVerificationSummary(s.result, altered), /location/);
+  }
+  receipt.files[0].locations[0].extra = 'private';
+  const summary = contextVerificationSummary(s.result, receipt);
+  receipt.files[0].locations[0].column = 0;
+  assert.equal(summary.files[0].locations[0].column, 12);
+  assert.equal(JSON.stringify(summary).includes('private'), false);
+});
+
+test('32 files with 32 terms in both channels fit the existing download limit', async () => {
+  const s = sample('sha256'), { f, result } = s;
+  const terms = Array.from({ length: 32 }, (_, i) => 'q' + String(i).padStart(2, '0'));
+  const termsHex = terms.map(hex), words = terms.join(' ');
+  f.bytes = Buffer.from(words);
+  const blob = oid(f.bytes, 'sha256');
+  const spans = terms.map((term, queryIndex) => ({ queryIndex, offset: queryIndex * 4, length: term.length }));
+  const hits = Array.from({ length: 32 }, (_, i) => ({
+    pathHex: hex(words + '-'.repeat(4096 - words.length - 2) + String(i).padStart(2, '0')),
+    blob, contentBytes: f.bytes.length, spans
+  }));
+  const channels = ['content', 'path'];
+  for (const channel of channels) f.retrieval[channel] = { query: { termsHex, channel }, hits };
+  f.retrieval.symbols = { state: 'not_requested' };
+  const files = hits.map(hit => ({ path_hex: hit.pathHex, blob, source_bytes: f.bytes.length,
+    anchors: channels.flatMap(channel => spans.map(span => ({ channel, byte_offset: span.offset, byte_length: span.length }))),
+    excerpts: [{ byte_offset: 0, untrusted_bytes_hex: hex(f.bytes) }] }));
+  Object.assign(f.reply, { files, candidate_files: 32, returned_files: 32, source_blobs_read: 32,
+    source_bytes_read: 32 * f.bytes.length, excerpt_bytes: 32 * f.bytes.length });
+  Object.assign(result, f.retrieval, { context: context(f, limitsFor(f, { maxFiles: 32 })) });
+  const summary = contextVerificationSummary(result, await run(s));
+  assert.equal(summary.files.flatMap(file => file.locations).length, 2048);
+  assert.equal(s.calls.length, 32);
+  assert.ok(Buffer.byteLength(JSON.stringify(summary, null, 2)) <= 1024 * 1024);
 });

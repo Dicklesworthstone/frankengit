@@ -87,11 +87,18 @@ test('explicit verification uses exact displayed limits and exports a token-free
   assert.deepEqual(s.calls, [{ maxSourceBytes: 18, maxRequests: 1 }]);
   assert.equal(s.get('verify-context-consent').checked, false); assert.equal(s.panel.submit.disabled, true); assert.equal(s.panel.download.disabled, false);
   assert.match(s.panel.element.text(), /Every selected context file and excerpt passed/);
+  const text = s.get('verify-context-result').textContent;
+  assert.match(text, /Content.*line 1, byte column 12.*\[11, 16\)/);
+  assert.match(text, /Path.*path bytes \[4, 9\)/);
+  assert.match(text, /Declaration.*line 1, byte column 12.*\[11, 16\)/);
   await s.panel.download.click(); const report = JSON.parse(await s.downloads[0].text());
   assert.equal(report.localObservationOnly, true); assert.equal(report.independentlyReplayableProof, false);
   assert.equal(report.repositoryMembershipVerified, false); assert.equal(report.searchCoverageVerified, false); assert.equal(report.files.length, 1);
   assert.equal(JSON.stringify(report).includes('authorization'), false); assert.equal(JSON.stringify(report).includes('private-credential-not-exportable'), false);
   assert.deepEqual(report.generationVector, s.result.vector, 'generation tokens are retained identities, not credentials');
+  assert.equal(report.files[0].locations.length, 3);
+  assert.equal(JSON.stringify(report).includes(hex('Thing')), false);
+  assert.equal(JSON.stringify(report).includes('termsHex'), false);
 });
 test('budget edits invalidate consent, not the exact completed observation', async () => {
   const s = make(); await s.consent(); s.get('verify-context-bytes').value = '17'; await s.get('verify-context-bytes').fire('input');

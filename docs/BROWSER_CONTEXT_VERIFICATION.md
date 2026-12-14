@@ -33,6 +33,14 @@ excerpt, line and byte column. A source shared by several channels or declaratio
 is fetched and hashed once per selected path, not once per hit. Path coordinates
 remain path coordinates; they do not acquire file line numbers.
 
+After the whole selection succeeds, the page lists the verified locations
+under each file. Content and declaration locations use one-based lines and
+one-based byte columns. A line starts at the beginning of the file or just
+after LF. A tab counts as one byte, and a multibyte character counts by its
+original encoded width. Every range starts at a zero-based byte offset and
+excludes its end. The displayed lexical term is the normalized query word,
+so its spelling and width may differ from the source.
+
 Only a complete successful selection returns a summary. A later failure cannot
 publish a successful prefix. One operation deadline and cancellation generation
 span every page, hash and witness check. Disconnect, source replacement or query
@@ -69,11 +77,17 @@ that the whole repository was searched. Source text remains untrusted data.
 
 **Download local verification summary** produces a token-free record bound to
 the selected source and generation vector. It includes exact checked file IDs,
-counts and original verification limits. It deliberately does not include the
-full blobs or authenticated membership proofs: `localObservationOnly` is true
-and `independentlyReplayableProof` is false. It is not an import format, attestation
-or permission grant. Keep it private. The original source-context report remains
-unchanged and continues to describe its own verification limits. Repeated exports
+counts and original verification limits. The `locations` array on each file
+lists content words, path words and declarations, in that order. Its entries
+contain `channel`, `offset` and `length`. Content and path entries carry a
+zero-based `queryIndex` into the sorted, deduplicated terms. Content and
+symbol entries carry `line` and `column`. Declaration order follows the
+source. The download omits query text, excerpts, declaration names, full blobs
+and authenticated membership proofs. It sets `localObservationOnly` to true
+and `independentlyReplayableProof` to false. This private record grants no
+permissions and serves neither as an attestation nor as an import format.
+The original source-context report remains unchanged and continues to
+describe its own verification limits. Repeated exports
 revoke prior object URLs; query changes and page disposal revoke the remaining URL.
 
 ## Executable evidence boundary

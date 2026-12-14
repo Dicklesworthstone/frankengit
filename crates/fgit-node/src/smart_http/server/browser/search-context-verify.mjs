@@ -326,6 +326,30 @@ function prepare(result, input, check) {
   if (context.sourceBlobsRead !== files.length || context.sourceBytesRead !== sourceBytes || context.excerptBytes !== excerptBytes) reject('context accounting changed.');
   check(); return { limits, files, sourceBytes, requests, excerptBytes, format };
 }
+
+// Each file has at most one document per lexical channel. Preserve query
+// order, even when a later query term occurs earlier in the file. Only
+// content uses the scanner's line positions. Paths have their own byte domain.
+function matchLocations(entry, positions) {
+  const locations = [];
+  for (const { hit } of entry.content) for (const { queryIndex, offset, length } of hit.spans) {
+    const position = positions[queryIndex];
+    const line = position?.line, column = position?.column;
+    if (!Number.isSafeInteger(line) || !Number.isSafeInteger(column) ||
+        line < 1 || column < 1 || line + column > offset + 2 || (line === 1 && column !== offset + 1)) {
+      reject('invalid content location.');
+    }
+    locations.push({ channel: 'content', queryIndex, offset, length, line, column });
+  }
+  for (const { hit } of entry.pathHits) for (const { queryIndex, offset, length } of hit.spans) {
+    locations.push({ channel: 'path', queryIndex, offset, length });
+  }
+  for (const { offset, length, line, column } of entry.symbols) {
+    locations.push({ channel: 'symbol', offset, length, line, column });
+  }
+  return locations;
+}
+
 // No partial success escapes. One full file is held at a time; its hash is
 // computed once even when many channels or declarations reference that file.
 // readFile(file, chargeRequest) must return the pinned full regular file and
@@ -357,11 +381,13 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     if (id !== entry.file.blob) reject('complete native blob hash mismatch.');
     const actual = framed.subarray(header.length);
     for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, EXCERPT_BYTES), check);
-    for (const { hit, query } of entry.content) await verifyFileWordSpans(actual, query, hit.spans, check);
+    const content = entry.content[0];
+    const positions = content ? await verifyFileWordSpans(actual, content.query, content.hit.spans, check) : [];
     for (const { hit, query } of entry.pathHits) verifyWordSpans(entry.path, query, hit.spans, check);
     if (entry.symbols.length) await declarations(actual, entry.symbols, check);
     check();
     verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length,
+      locations: matchLocations(entry, positions),
       excerptBytes: entry.file.excerpts.reduce((n, e) => n + e.bytesHex.length / 2, 0),
       lexicalDocuments: entry.content.length + entry.pathHits.length, declarations: entry.symbols.length });
   }
@@ -387,14 +413,21 @@ export function contextVerificationSummary(result, receipt) {
       JSON.stringify(receipt.scope) !== JSON.stringify(result.scope) || JSON.stringify(receipt.pin) !== JSON.stringify(result.pin) ||
       JSON.stringify(receipt.initialSources) !== JSON.stringify(result.initialSources) ||
       JSON.stringify(receipt.generationVector) !== JSON.stringify(result.vector)) reject('verification does not belong to this context.');
-  const files = receipt.files.map((row, index) => {
-    const expected = plan.files[index];
-    if (row.pathHex !== expected.file.pathHex || row.blob !== expected.file.blob || row.sourceBytes !== expected.file.sourceBytes ||
+  const files = plan.files.map((expected, index) => {
+    const row = receipt.files[index];
+    if (!row || row.pathHex !== expected.file.pathHex || row.blob !== expected.file.blob || row.sourceBytes !== expected.file.sourceBytes ||
         !['file', 'executable'].includes(row.kind) || row.excerptBytes !== expected.file.excerpts.reduce((n, e) => n + e.bytesHex.length / 2, 0) ||
         row.lexicalDocuments !== expected.content.length + expected.pathHits.length || row.declarations !== expected.symbols.length) reject('verification file inventory changed.');
+    // Reconstruct every field from the selected witnesses except the line
+    // positions computed from complete content, which we no longer retain.
+    if (!Array.isArray(row.locations)) reject('missing verification locations.');
+    const locations = matchLocations(expected, row.locations);
+    if (locations.length !== row.locations.length || locations.some((location, i) =>
+      ['channel', 'queryIndex', 'offset', 'length', 'line', 'column'].some(key =>
+        location[key] !== row.locations[i]?.[key]))) reject('verification locations changed.');
     // Whitelist output, even though this is normally an internally owned receipt.
     return { pathHex: row.pathHex, blob: row.blob, sourceBytes: row.sourceBytes, kind: row.kind,
-      excerptBytes: row.excerptBytes, lexicalDocuments: row.lexicalDocuments, declarations: row.declarations };
+      excerptBytes: row.excerptBytes, lexicalDocuments: row.lexicalDocuments, declarations: row.declarations, locations };
   });
   return { schema: 'frankengit-context-verification-summary-v1', localObservationOnly: true, independentlyReplayableProof: false,
     profile: CONTEXT_VERIFY_PROFILE, scope: structuredClone(result.scope), pin: structuredClone(result.pin),
@@ -405,6 +438,13 @@ export function contextVerificationSummary(result, receipt) {
 }
 export function mountContextVerification(document, result, { verify, current, display, urlApi = globalThis.URL }) {
   const node = (tag, text = '') => { const value = document.createElement(tag); value.textContent = text; return value; };
+  function describeMatch({ channel, queryIndex, offset, length, line, column }) {
+    const range = `[${offset}, ${offset + length})`;
+    const term = channel === 'symbol' ? '' : display(bytes(result[channel].query.termsHex[queryIndex], 384));
+    if (channel === 'path') return `  Path “${term}” · path bytes ${range}`;
+    const label = channel === 'content' ? `Content “${term}”` : 'Declaration';
+    return `  ${label} · line ${line}, byte column ${column} · bytes ${range}`;
+  }
   const section = node('section'); section.id = 'context-verification';
   section.append(node('h3', 'Verify all selected context files'));
   const requiredBytes = result.context.sourceBytesRead;
@@ -454,7 +494,10 @@ export function mountContextVerification(document, result, { verify, current, di
       if (disposed || serial !== generation || !current()) return;
       summary = contextVerificationSummary(result, receipt);
       output.textContent = `Checked ${summary.files.length} complete files; ${summary.sourceBytesRead} source bytes; ${summary.requests} page requests.\n` +
-        summary.files.map(file => `${display(bytes(file.pathHex, 4096))}: ${file.blob} · ${file.sourceBytes} bytes · ${file.lexicalDocuments} lexical witnesses · ${file.declarations} declarations`).join('\n');
+        summary.files.flatMap(file => [
+          `${display(bytes(file.pathHex, 4096))}: ${file.blob} · ${file.sourceBytes} bytes · ${file.lexicalDocuments} lexical witnesses · ${file.declarations} declarations`,
+          ...file.locations.map(describeMatch)
+        ]).join('\n');
       status.textContent = 'Every selected context file and excerpt passed byte verification. Coverage and repository membership remain unverified.';
     } catch {
       if (!disposed && serial === generation) { summary = null; output.textContent = ''; status.textContent = 'Whole-context verification failed or was canceled. No successful subset is selected; no retry was attempted.'; }

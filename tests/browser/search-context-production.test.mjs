@@ -454,6 +454,23 @@ for (const format of ['sha1', 'sha256']) {
   }
 }
 
+for (const format of ['sha1', 'sha256']) test(`${format}: one pinned read locates all terms in query order`, async t => {
+  const path = Buffer.from('src/zeta/alpha.txt'), bytes = Buffer.from('zeta\r\n界 alpha\n');
+  const f = await fixture(t, { format, files: [{ path, bytes }], limits: { context_radius_bytes: 0 },
+    override: { terms: ['ZETA', 'alpha'] } });
+  const result = await f.client.search(f.request);
+  const receipt = await f.client.verifyContext({ maxRequests: 1, maxSourceBytes: bytes.length });
+  const summary = contextVerificationSummary(result, receipt);
+  assert.deepEqual(summary.files[0].locations, [
+    { channel: 'content', queryIndex: 0, offset: 10, length: 5, line: 2, column: 5 },
+    { channel: 'content', queryIndex: 1, offset: 0, length: 4, line: 1, column: 1 },
+    { channel: 'path', queryIndex: 0, offset: 9, length: 5 },
+    { channel: 'path', queryIndex: 1, offset: 4, length: 4 },
+  ]);
+  assert.equal(f.calls.length, 2);
+  assert.equal(new URLSearchParams(f.calls[1].body).get('expected_commit'), result.pin.commit);
+});
+
 test('multi-page full-blob verification preserves exact snapshot and byte identity', async t => {
   const bytes = Buffer.concat([Buffer.from('recover\n'), Buffer.alloc(140000, 32)]);
   const f = await fixture(t, { format: 'sha256', files: [{ path: Buffer.from('recover.txt'), bytes }] });

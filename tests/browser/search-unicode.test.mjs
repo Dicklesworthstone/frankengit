@@ -362,6 +362,10 @@ for (const format of ['sha1', 'sha256']) {
         assert.equal(retry.completeSelectedContext, true);
         assert.equal(retry.requests, 2);
         assert.equal(retry.sourceBytesRead, f.docs[0].bytes.length);
+        assert.deepEqual(retry.files[0].locations, [
+          { channel: 'content', queryIndex: 0, offset: 65535, length: 128, line: 1, column: 65536 },
+          { channel: 'path', queryIndex: 0, offset: 4, length: 128 },
+        ]);
       }
     });
   }
