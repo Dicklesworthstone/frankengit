@@ -610,17 +610,25 @@ fn two_repository_account_revocation_across_every_route_and_transport() {
         res
     });
 
-    // 0. Unauthenticated malformed revoke/remove paths must NEVER panic or crash the server!
-    for (bad_path, expected_status) in [
+    // 0. Malformed revoke/remove paths must NEVER panic or crash the server:
+    //    - Unauthenticated probes against owned private `repo-a` must return 401
+    //      without disclosing route existence (`frankengit-epic-zy8q.28`).
+    //    - Authenticated owner requests reach endpoint parsing and return exact 404/400.
+    for (bad_path, expected_authorized_status) in [
         ("/acme/repo-a.git/api/v1/account/tokens/revoke", 404_u16),
         ("/acme/repo-a.git/api/v1/account/tokens//revoke", 400_u16),
         ("/acme/repo-a.git/api/v1/account/ssh-keys/remove", 404_u16),
         ("/acme/repo-a.git/api/v1/account/ssh-keys//remove", 400_u16),
     ] {
-        let (st, body) = http_call(addr, "POST", bad_path, None, None);
+        let (st_unauth, body_unauth) = http_call(addr, "POST", bad_path, None, None);
         assert_eq!(
-            st, expected_status,
-            "malformed path {bad_path} must return {expected_status} without panicking: {body}"
+            st_unauth, 401,
+            "unauthenticated malformed path {bad_path} on private repo-a must return 401 without panicking: {body_unauth}"
+        );
+        let (st_auth, body_auth) = http_call(addr, "POST", bad_path, Some(&ses_active), None);
+        assert_eq!(
+            st_auth, expected_authorized_status,
+            "authenticated malformed path {bad_path} must return {expected_authorized_status} without panicking: {body_auth}"
         );
     }
 
