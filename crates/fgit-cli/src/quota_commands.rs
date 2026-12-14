@@ -193,7 +193,7 @@ fn run_reconcile(args: &[String]) -> Result<u8, String> {
     let mut node = OneNode::open_existing(cfg).map_err(|e| e.to_string())?;
     node.bring_into_service_at_current_head()
         .map_err(|e| e.to_string())?;
-    let request = node.request_context();
+    let request = fgit_cli::command_request_context(&node);
     let result = node
         .runtime()
         .block_on(node.reconcile_capacity_usage_in(&request, account, apply));
