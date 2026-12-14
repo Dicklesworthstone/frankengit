@@ -53,7 +53,7 @@ fn actual_head_movement_refuses_initial_materialization_and_final_disclosure() {
             None,
             Some("prs"),
             None,
-            false,
+            None,
         ))
         .unwrap();
     assert!(
@@ -76,7 +76,7 @@ fn actual_head_movement_refuses_initial_materialization_and_final_disclosure() {
             None,
             Some("prs"),
             None,
-            false
+            None,
         )),
         Err(CliRefusal::Snapshot(
             SnapshotRefusal::ConsistencyMismatch { .. }
@@ -96,7 +96,7 @@ fn actual_head_movement_refuses_initial_materialization_and_final_disclosure() {
             None,
             Some("prs"),
             None,
-            false,
+            None,
         ))
         .unwrap();
     assert!(
@@ -114,7 +114,7 @@ fn actual_head_movement_refuses_initial_materialization_and_final_disclosure() {
                 None,
                 Some("prs"),
                 None,
-                false
+                None,
             ))
             .is_err()
     );
@@ -399,7 +399,7 @@ fn reopen_conversation_and_line_comments_survive_restart_in_fg_at() {
             None,
             Some("prs"),
             None,
-            false,
+            None,
         ))
         .unwrap();
     assert!(
@@ -415,7 +415,7 @@ fn reopen_conversation_and_line_comments_survive_restart_in_fg_at() {
             None,
             Some("comments"),
             Some(PullRequestNumber::FIRST),
-            false,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -437,7 +437,7 @@ fn reopen_conversation_and_line_comments_survive_restart_in_fg_at() {
             None,
             Some("comments"),
             Some(PullRequestNumber::FIRST),
-            false,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -459,7 +459,7 @@ fn reopen_conversation_and_line_comments_survive_restart_in_fg_at() {
             None,
             Some("prs"),
             None,
-            false,
+            None,
         ))
         .unwrap();
     assert!(
@@ -475,7 +475,7 @@ fn reopen_conversation_and_line_comments_survive_restart_in_fg_at() {
             None,
             Some("comments"),
             Some(PullRequestNumber::FIRST),
-            false,
+            None,
         ))
         .unwrap();
     let CliOutcome::At(AtReport::Comments {
@@ -499,4 +499,426 @@ fn reopen_conversation_and_line_comments_survive_restart_in_fg_at() {
         Some(SourceCommentStatus::Exact)
     );
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn fg_at_projects_across_checkpoint_and_policy_epoch_transitions() {
+    use fgit_authority::IdempotencyKey;
+    use fgit_forge::event::protection::{ProtectionCommand, ReviewProtection};
+    use fgit_node::LoopbackReceiveSession;
+    use fgit_node::outcome_checkpoint::RepositoryCheckpointLimits;
+    use fgit_types::{DecisionSequence, PolicyEpoch};
+
+    let scratch = Scratch::new();
+    let fixture = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
+    let node = fixture.node;
+    let request = node.request_context();
+
+    // Capture pre-checkpoint open decision (decision 2: import=1, pr-open=2).
+    let pre_checkpoint_head = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&request))
+        .unwrap();
+    let pre_checkpoint_seq = pre_checkpoint_head
+        .body()
+        .unwrap()
+        .latest_decision_sequence
+        .expect("pre-checkpoint decision exists");
+
+    // Close the PR, then activate a FullClosure repository checkpoint.
+    close(&node);
+    let cp = node
+        .runtime()
+        .block_on(node.checkpoint_repository_in(&request, RepositoryCheckpointLimits::default()))
+        .expect("checkpoint repository succeeds");
+    assert!(cp.published);
+
+    // Advance policy epoch via canonical review protection installation after the checkpoint.
+    let after_cp_head = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&request))
+        .unwrap();
+    let before_epoch = after_cp_head.body().unwrap().policy_epoch;
+    let prot_session = LoopbackReceiveSession::authenticated(
+        actor(1),
+        IdempotencyKey::new(b"fg038c-prot-bump".to_vec()).unwrap(),
+    );
+    committed(
+        node.runtime()
+            .block_on(node.admit_review_protection_durable_in(
+                &request,
+                &prot_session,
+                &ProtectionCommand {
+                    expected_version: ExpectedVersion::NewStream,
+                    expected_epoch: before_epoch,
+                    protection: ReviewProtection {
+                        administrators: vec![actor(1)],
+                        branches: Vec::new(),
+                        ref_policy: None,
+                    },
+                },
+                Default::default(),
+            ))
+            .expect("install review protection")
+            .1,
+    );
+
+    let current = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&request))
+        .unwrap();
+    let current_epoch = current.body().unwrap().policy_epoch;
+    assert!(
+        current_epoch.get() > before_epoch.get(),
+        "policy epoch must advance"
+    );
+
+    // Pre-checkpoint, pre-policy-epoch summary, PR list, and diff MUST ALL succeed
+    // and report historical policy epoch as data!
+    let summary = node
+        .runtime()
+        .block_on(read_in(
+            &node,
+            &request,
+            &current,
+            PositionTarget::Decision(pre_checkpoint_seq),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("pre-checkpoint fg at summary must succeed");
+    let CliOutcome::At(AtReport::Summary {
+        snapshot_summary,
+        prs_count,
+        ..
+    }) = summary
+    else {
+        panic!("expected summary report");
+    };
+    assert_eq!(prs_count, 1);
+    assert!(
+        snapshot_summary.contains(&format!("Policy Epoch: {}", before_epoch.get())),
+        "historical policy epoch must remain visible as data: {snapshot_summary}"
+    );
+    assert_eq!(before_epoch, PolicyEpoch::try_new(1).unwrap());
+
+    let pre_prs = node
+        .runtime()
+        .block_on(read_in(
+            &node,
+            &request,
+            &current,
+            PositionTarget::Decision(pre_checkpoint_seq),
+            None,
+            Some("prs"),
+            None,
+            None,
+        ))
+        .expect("pre-checkpoint fg at prs must succeed");
+    assert!(
+        matches!(pre_prs, CliOutcome::At(AtReport::PullRequests { pull_requests, .. }) if pull_requests.len() == 1 && pull_requests[0].2 == "open")
+    );
+
+    let diff = node
+        .runtime()
+        .block_on(read_in(
+            &node,
+            &request,
+            &current,
+            PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+            Some(PositionTarget::Latest),
+            Some("diff"),
+            None,
+            None,
+        ))
+        .expect("pre-checkpoint to latest diff must succeed");
+    assert!(matches!(
+        diff,
+        CliOutcome::At(AtReport::Diff {
+            pr_changes_count: 1,
+            ..
+        })
+    ));
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn fg_at_enforces_current_canonical_authorization_and_prevents_revoked_disclosure() {
+    use fgit_authority::IdempotencyKey;
+    use fgit_forge::AccountNumber;
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
+    use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
+    use fgit_node::{DeprovisionPrincipalRequest, LoopbackReceiveSession};
+    use fgit_types::DecisionSequence;
+
+    let scratch = Scratch::new();
+    let fixture = fixture(&scratch.0, GitHashAlgorithm::Sha256, false);
+    let node = fixture.node;
+    let request = node.request_context();
+    let owner = actor(1);
+    let collab = actor(2);
+    let outsider = actor(3);
+    let repo_id = node.repository_id();
+
+    let sess = |p, k: &str| {
+        LoopbackReceiveSession::authenticated(
+            p,
+            IdempotencyKey::new(k.as_bytes().to_vec()).unwrap(),
+        )
+    };
+    let acct1 = AccountNumber::try_new(1).unwrap();
+    let acct2 = AccountNumber::try_new(2).unwrap();
+
+    // Create owner and collaborator accounts, assign repository ownership (private), grant then revoke collaborator.
+    committed(
+        node.runtime()
+            .block_on(node.admit_account_durable_in(
+                &request,
+                &sess(owner, "acct-owner"),
+                &AccountCommand {
+                    number: acct1,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal: owner,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: "owner".to_owned(),
+                        },
+                    },
+                },
+                Default::default(),
+            ))
+            .expect("create owner")
+            .1,
+    );
+    committed(
+        node.runtime()
+            .block_on(node.admit_account_durable_in(
+                &request,
+                &sess(owner, "acct-collab"),
+                &AccountCommand {
+                    number: acct2,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal: collab,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: "collab".to_owned(),
+                        },
+                    },
+                },
+                Default::default(),
+            ))
+            .expect("create collab")
+            .1,
+    );
+    committed(
+        node.runtime()
+            .block_on(node.assign_repository_owner_in(
+                &request,
+                &sess(owner, "assign-owner"),
+                repo_id,
+                acct1,
+                "/owner/repo.git".to_owned(),
+                Default::default(),
+            ))
+            .expect("assign repo owner")
+            .1,
+    );
+    committed(
+        node.runtime()
+            .block_on(node.set_repository_visibility_in(
+                &request,
+                &sess(owner, "set-private"),
+                repo_id,
+                RepositoryVisibility::Private,
+                None,
+                Default::default(),
+            ))
+            .expect("set private")
+            .1,
+    );
+    committed(
+        node.runtime()
+            .block_on(node.grant_repository_collaborator_in(
+                &request,
+                &sess(owner, "grant-collab"),
+                repo_id,
+                acct2,
+                CollaboratorPermission::Read,
+                None,
+                Default::default(),
+            ))
+            .expect("grant collaborator")
+            .1,
+    );
+
+    // Permitted twin WHILE collaborator holds access: historical read succeeds!
+    let head_while_granted = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&request))
+        .unwrap();
+    let granted_seq = head_while_granted
+        .body()
+        .unwrap()
+        .latest_decision_sequence
+        .unwrap();
+    assert!(
+        node.runtime()
+            .block_on(read_in(
+                &node,
+                &request,
+                &head_while_granted,
+                PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+                None,
+                Some("refs"),
+                None,
+                Some(collab),
+            ))
+            .is_ok(),
+        "active collaborator must be permitted to read historical snapshot"
+    );
+
+    // Now revoke collaborator access!
+    committed(
+        node.runtime()
+            .block_on(node.revoke_repository_collaborator_in(
+                &request,
+                &sess(owner, "revoke-collab"),
+                repo_id,
+                acct2,
+                None,
+                Default::default(),
+            ))
+            .expect("revoke collaborator")
+            .1,
+    );
+
+    let head_after_revoke = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&request))
+        .unwrap();
+    // Revoked collaborator MUST be denied even at `granted_seq` when they historically held access!
+    for target in [
+        PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+        PositionTarget::Decision(granted_seq),
+        PositionTarget::Latest,
+    ] {
+        assert!(
+            matches!(
+                node.runtime().block_on(read_in(
+                    &node,
+                    &request,
+                    &head_after_revoke,
+                    target,
+                    None,
+                    Some("refs"),
+                    None,
+                    Some(collab),
+                )),
+                Err(CliRefusal::Snapshot(SnapshotRefusal::AccessDenied { .. }))
+            ),
+            "revoked collaborator must be refused at {target}"
+        );
+    }
+    // Outsider MUST also be denied.
+    assert!(matches!(
+        node.runtime().block_on(read_in(
+            &node,
+            &request,
+            &head_after_revoke,
+            PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+            None,
+            None,
+            None,
+            Some(outsider),
+        )),
+        Err(CliRefusal::Snapshot(SnapshotRefusal::AccessDenied { .. }))
+    ));
+    // Permitted twin: owner STILL reads historical decision:1 and observes historical policy as data!
+    let owner_summary = node
+        .runtime()
+        .block_on(read_in(
+            &node,
+            &request,
+            &head_after_revoke,
+            PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+            None,
+            None,
+            None,
+            Some(owner),
+        ))
+        .expect("owner must retain historical read access");
+    assert!(matches!(
+        owner_summary,
+        CliOutcome::At(AtReport::Summary { ref snapshot_summary, .. })
+            if snapshot_summary.contains("Policy Epoch: 1")
+    ));
+
+    // Also prove deprovisioned principal is refused even if repo becomes Public!
+    committed(
+        node.runtime()
+            .block_on(node.set_repository_visibility_in(
+                &request,
+                &sess(owner, "set-public"),
+                repo_id,
+                RepositoryVisibility::Public,
+                None,
+                Default::default(),
+            ))
+            .expect("set public")
+            .1,
+    );
+    let deprov = node
+        .runtime()
+        .block_on(node.deprovision_principal_in(
+            &request,
+            &sess(owner, "deprov-outsider"),
+            &DeprovisionPrincipalRequest {
+                target_principal: outsider,
+                reason: "offboarded".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
+            },
+            Default::default(),
+        ))
+        .expect("deprovision outsider");
+    assert!(deprov.receipt.containment_failures.is_empty());
+    let head_after_deprov = node
+        .runtime()
+        .block_on(node.authenticate_authority_head_in(&request))
+        .unwrap();
+    assert!(matches!(
+        node.runtime().block_on(read_in(
+            &node,
+            &request,
+            &head_after_deprov,
+            PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+            None,
+            Some("refs"),
+            None,
+            Some(outsider),
+        )),
+        Err(CliRefusal::Snapshot(SnapshotRefusal::AccessDenied { .. }))
+    ));
+    // Active non-deprovisioned collaborator can read public repo again (permitted twin).
+    assert!(
+        node.runtime()
+            .block_on(read_in(
+                &node,
+                &request,
+                &head_after_deprov,
+                PositionTarget::Decision(DecisionSequence::try_new(1).unwrap()),
+                None,
+                Some("refs"),
+                None,
+                Some(collab),
+            ))
+            .is_ok()
+    );
+    node.shutdown().unwrap();
 }

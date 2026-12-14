@@ -935,6 +935,43 @@ impl OneNode {
         })
     }
 
+    /// Enforce CURRENT canonical repository read authorization for `actor`
+    /// before disclosing historical snapshot state (`fg at --actor`, FG-038c).
+    ///
+    /// Revoked collaborators, non-members of private repositories, deleted owner
+    /// accounts, and deprovisioned principals are refused fail-closed even for
+    /// historical decisions where they previously held access.
+    pub async fn check_historical_snapshot_read_access_in(
+        &self,
+        request: &NodeRequestContext,
+        actor: PrincipalId,
+    ) -> Result<(), fgit_forge::snapshot::SnapshotRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current).map_err(|error| {
+            fgit_forge::snapshot::SnapshotRefusal::ConsistencyMismatch {
+                detail: format!("cell state refused historical read authorization: {error}"),
+            }
+        })?;
+        check_live(request).map_err(|error| {
+            fgit_forge::snapshot::SnapshotRefusal::ConsistencyMismatch {
+                detail: format!("historical read authorization cancelled: {error}"),
+            }
+        })?;
+        match self
+            .enforce_graph_read_access_in(request, Some(actor))
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(GraphViewRefusal::Unauthorized) => {
+                Err(fgit_forge::snapshot::SnapshotRefusal::AccessDenied {
+                    reason: "current repository access is revoked or principal is deprovisioned; historical state cannot be disclosed",
+                })
+            }
+            Err(other) => Err(fgit_forge::snapshot::SnapshotRefusal::ConsistencyMismatch {
+                detail: format!("canonical historical access evaluation failed: {other}"),
+            }),
+        }
+    }
+
     async fn enforce_graph_read_access_in(
         &self,
         request: &NodeRequestContext,
@@ -2277,6 +2314,22 @@ async fn evaluate_graph_access_on_store(
     .await
     .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
 
+    if let Some(caller) = principal {
+        let deprovisioned = principal_lifecycle::read_snapshot_at(
+            store,
+            request.authority(),
+            basis,
+            caller,
+            &cancelled,
+        )
+        .await
+        .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?
+        .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
+        if deprovisioned {
+            return Err(GraphViewRefusal::Unauthorized);
+        }
+    }
+
     let Some(owner) = owner else {
         // Standalone unowned repository: surface-level launch/transport read grant governs.
         return Ok(());
@@ -2296,22 +2349,6 @@ async fn evaluate_graph_access_on_store(
         .is_some_and(|acc| acc.lifecycle.is_deleted())
     {
         return Err(GraphViewRefusal::Unauthorized);
-    }
-
-    if let Some(caller) = principal {
-        let deprovisioned = principal_lifecycle::read_snapshot_at(
-            store,
-            request.authority(),
-            basis,
-            caller,
-            &cancelled,
-        )
-        .await
-        .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?
-        .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
-        if deprovisioned {
-            return Err(GraphViewRefusal::Unauthorized);
-        }
     }
 
     let decision = evaluate_repository_access(

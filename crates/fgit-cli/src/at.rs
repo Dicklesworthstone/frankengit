@@ -15,7 +15,7 @@ use fgit_forge::snapshot::{
     SnapshotLimits, SnapshotRefusal, project_snapshot_from_history,
 };
 use fgit_node::{NodeRequestContext, OneNode, PullRequestChecksPage, PullRequestCommentsPage};
-use fgit_types::{GitOid, RepositoryAuthorityHeadId};
+use fgit_types::{GitOid, PrincipalId, RepositoryAuthorityHeadId};
 
 use crate::{AtReport, CliOutcome, CliRefusal, encode_derived_id};
 
@@ -158,7 +158,13 @@ async fn native_prs(
     loop {
         live(request)?;
         let page = node
-            .read_pull_requests_in(request, &Default::default(), after, PAGE_ROWS, Some(head))
+            .read_pull_requests_at_historical_head_in(
+                request,
+                &Default::default(),
+                after,
+                PAGE_ROWS,
+                head,
+            )
             .await
             .map_err(|error| inconsistent(error.to_string()))?;
         if page.source_head != head {
@@ -220,13 +226,13 @@ async fn checks(
     loop {
         live(request)?;
         let page = node
-            .read_pull_request_checks_in(
+            .read_pull_request_checks_at_historical_head_in(
                 request,
                 &Default::default(),
                 number,
                 after,
                 PAGE_ROWS,
-                Some(head),
+                head,
             )
             .await
             .map_err(|error| inconsistent(error.to_string()))?;
@@ -298,12 +304,12 @@ async fn comments(
     if let Some(refs) = allowed_refs {
         live(request)?;
         let pr_page = node
-            .read_pull_requests_in(
+            .read_pull_requests_at_historical_head_in(
                 request,
                 &Default::default(),
                 number.get() - 1,
                 1,
-                Some(head),
+                head,
             )
             .await
             .map_err(|error| inconsistent(error.to_string()))?;
@@ -337,13 +343,13 @@ async fn comments(
     loop {
         live(request)?;
         let page = node
-            .read_pull_request_comments_in(
+            .read_pull_request_comments_at_historical_head_in(
                 request,
                 &Default::default(),
                 number,
                 after,
                 PAGE_ROWS,
-                Some(head),
+                head,
             )
             .await
             .map_err(|error| inconsistent(error.to_string()))?;
@@ -495,8 +501,13 @@ pub(super) async fn read_in(
     diff_target: Option<PositionTarget>,
     subcommand: Option<&str>,
     check_pr: Option<PullRequestNumber>,
-    restrict_to_current_refs: bool,
+    actor: Option<PrincipalId>,
 ) -> Result<CliOutcome, CliRefusal> {
+    if let Some(principal) = actor {
+        node.check_historical_snapshot_read_access_in(request, principal)
+            .await
+            .map_err(CliRefusal::Snapshot)?;
+    }
     let admission = node
         .materialize_admission_in(request)
         .await
@@ -518,6 +529,13 @@ pub(super) async fn read_in(
         .iter()
         .map(|(name, id)| (name.as_bytes().to_vec(), *id))
         .collect();
+    let visible_live_refs: BTreeMap<_, _> = admission
+        .snapshot()
+        .refs
+        .iter()
+        .filter(|(name, _)| !admission.snapshot().hidden_refs.hides(name.as_bytes()))
+        .map(|(name, id)| (name.as_bytes().to_vec(), *id))
+        .collect();
     let mut history = node.snapshot_history_in(request).await.map_err(|error| {
         CliRefusal::Node(fgit_node::NodeRefusal::AdmissionMaterialization(Box::new(
             error,
@@ -525,9 +543,9 @@ pub(super) async fn read_in(
     })?;
     order_history(&mut history, request)?;
     ensure_current(node, request, initial).await?;
-    let policy = if restrict_to_current_refs {
+    let policy = if actor.is_some() {
         SnapshotDisclosurePolicy::Restricted {
-            allowed_refs: Some(live_refs.keys().cloned().collect()),
+            allowed_refs: Some(visible_live_refs.keys().cloned().collect()),
             revoked_refs: BTreeSet::new(),
             allowed_prs: None,
             revoked_prs: BTreeSet::new(),
@@ -539,7 +557,7 @@ pub(super) async fn read_in(
     let snapshot = policy
         .filter_snapshot(project(target, head_id, head, &history, &live_refs)?)
         .map_err(CliRefusal::Snapshot)?;
-    let allowed = restrict_to_current_refs.then_some(&live_refs);
+    let allowed = actor.is_some().then_some(&visible_live_refs);
     let native = if matches!(subcommand, None | Some("prs") | Some("diff")) {
         native_prs(node, request, snapshot.effective_head_id, allowed).await?
     } else {

@@ -1,0 +1,24 @@
+# FG-038c expected-suite manifest -- profile: bisection
+#
+# Columns and semantics match manifests/harness.tsv (FG-091): this profile
+# owns the top-level `suites/bisection` area and pins its exact release
+# surface by full-corpus suite id. Set equality is enforced against discovery:
+# no missing, no unregistered, no renamed alias.
+#
+# Root compatibility entrypoints `scripts/e2e/forge_bisect.sh` and
+# `scripts/e2e/forge_snapshot_offline.sh` forward directly to these two
+# suites so both root-path callers and `run_all.sh --profile bisection`
+# execute the exact same implementation.
+#
+# columns, tab-separated:
+#   suite_id           the id run_all derives from the script path
+#   owning_bead        the capability bead that owns the suite
+#   gate               the gate/profile this entry belongs to
+#   script_path        repository-relative path
+#   targets            supported target classes, or "any"
+#   classification     required | optional
+#   proof_class        what a pass establishes, in claim-lattice terms
+#   expected_terminal  the terminal status a pass must carry
+#
+suites-bisection-forge_bisect	frankengit-fg038c-bisection-evidence-mtpu	g4	scripts/e2e/suites/bisection/forge_bisect.sh	linux	required	mechanism	pass
+suites-bisection-forge_snapshot_offline	frankengit-fg038c-bisection-evidence-mtpu	g4	scripts/e2e/suites/bisection/forge_snapshot_offline.sh	linux	required	mechanism	pass

@@ -197,6 +197,115 @@ impl OneNode {
         self.retain_pull_request_history_in(request, index);
         Ok(page)
     }
+
+    /// Walk verified chronicle history (`Decision` and `Checkpoint` edges) from
+    /// an already-authenticated current basis to a requested historical head.
+    ///
+    /// Unlike [`snapshots::select`], which intentionally refuses checkpoint and
+    /// policy-epoch boundaries for HTTP pagination cursors, this helper serves
+    /// explicit time-travel inspection (`fg at`) while binding every read to
+    /// the caller's CURRENT hidden-ref and disclosure policy.
+    pub(super) async fn select_historical_basis_from_current_in(
+        &self,
+        request: &NodeRequestContext,
+        current: &fgit_chronicle::PublicationBasis,
+        wanted: RepositoryAuthorityHeadId,
+    ) -> Result<fgit_chronicle::PublicationBasis, snapshots::SnapshotReadRefusal> {
+        if !super::workspace_request_live(request) {
+            return Err(AdmissionError::AsyncProjectionUnavailable(
+                RefusalCode::CancellationInProgress,
+            )
+            .into());
+        }
+        if current.id() == wanted {
+            return Ok(current.clone());
+        }
+        let mut successor = current.body().clone();
+        let mut walked = 0_usize;
+        loop {
+            if !super::workspace_request_live(request) {
+                return Err(AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::CancellationInProgress,
+                )
+                .into());
+            }
+            let predecessor = match crate::capsule_history::predecessor_in(
+                &self.authority,
+                request.authority(),
+                &successor,
+                &mut walked,
+                &|| !super::workspace_request_live(request),
+            )
+            .await
+            {
+                Ok(crate::capsule_history::HistoryStep::Genesis) => {
+                    return Err(snapshots::SnapshotReadRefusal::Unavailable);
+                }
+                Ok(
+                    crate::capsule_history::HistoryStep::Checkpoint { predecessor, .. }
+                    | crate::capsule_history::HistoryStep::Decision { predecessor, .. },
+                ) => predecessor,
+                Err(AdmissionMaterializationRefusal::Cancelled) => {
+                    return Err(AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::CancellationInProgress,
+                    )
+                    .into());
+                }
+                Err(AdmissionMaterializationRefusal::Authority(error)) => {
+                    return Err(AdmissionError::from(error).into());
+                }
+                Err(_) => return Err(snapshots::SnapshotReadRefusal::Unavailable),
+            };
+            if predecessor.id() == wanted {
+                return Ok(predecessor);
+            }
+            successor = predecessor.body().clone();
+        }
+    }
+
+    /// Read native PRs at a verified historical head across checkpoint and
+    /// policy-epoch transitions (`fg at`), while enforcing CURRENT canonical
+    /// hidden-ref policy and caller visibility before disclosure.
+    pub async fn read_pull_requests_at_historical_head_in(
+        &self,
+        request: &NodeRequestContext,
+        visibility: &RefVisibility,
+        after: u64,
+        limit: u16,
+        historical_head: RepositoryAuthorityHeadId,
+    ) -> Result<PullRequestPage, PullRequestReadRefusal> {
+        if limit == 0 || limit > 100 {
+            return Err(PullRequestReadRefusal::InvalidLimit);
+        }
+        admits_read(self.cell_state(), ReadMode::Current).map_err(PullRequestReadRefusal::Cell)?;
+        let current = self
+            .event_read_basis_in(request, None)
+            .await
+            .map_err(|error| PullRequestReadRefusal::Selection(Box::new(error)))?;
+        let selected = self
+            .select_historical_basis_from_current_in(request, &current.basis, historical_head)
+            .await
+            .map_err(|error| match error {
+                snapshots::SnapshotReadRefusal::Unavailable => {
+                    PullRequestReadRefusal::SnapshotMoved
+                }
+                snapshots::SnapshotReadRefusal::Admission(error) => {
+                    PullRequestReadRefusal::Admission(error)
+                }
+            })?;
+        let visible = |source: &fgit_types::RefName, target: &fgit_types::RefName| {
+            [source, target].iter().all(|reference| {
+                !visibility.hides(reference.as_bytes())
+                    && !current.hidden_refs.hides(reference.as_bytes())
+            })
+        };
+        let (page, index) = self
+            .read_pull_request_page_at_in(request, &selected, after, limit, &[], &visible)
+            .await
+            .map_err(|error| PullRequestReadRefusal::Admission(Box::new(error)))?;
+        self.retain_pull_request_history_in(request, index);
+        Ok(page)
+    }
 }
 
 #[derive(Debug)]

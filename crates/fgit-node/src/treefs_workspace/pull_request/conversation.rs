@@ -223,6 +223,70 @@ impl OneNode {
         }
         Ok(result)
     }
+
+    /// Read PR discussion comments at a verified historical head across
+    /// checkpoint and policy-epoch transitions (`fg at`), while enforcing
+    /// CURRENT canonical hidden-ref policy and caller visibility.
+    pub async fn read_pull_request_comments_at_historical_head_in(
+        &self,
+        request: &NodeRequestContext,
+        visibility: &RefVisibility,
+        number: PullRequestNumber,
+        after: u64,
+        limit: u16,
+        historical_head: RepositoryAuthorityHeadId,
+    ) -> Result<Option<PullRequestCommentsPage>, PullRequestCommentsReadRefusal> {
+        if !(1..=100).contains(&limit) {
+            return Err(PullRequestCommentsReadRefusal::InvalidLimit);
+        }
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(PullRequestCommentsReadRefusal::Cell)?;
+        let current = self
+            .event_read_basis_in(request, None)
+            .await
+            .map_err(|error| PullRequestCommentsReadRefusal::Selection(Box::new(error)))?;
+        let selected = self
+            .select_historical_basis_from_current_in(request, &current.basis, historical_head)
+            .await
+            .map_err(|error| match error {
+                snapshots::SnapshotReadRefusal::Unavailable => {
+                    PullRequestCommentsReadRefusal::SnapshotMoved
+                }
+                snapshots::SnapshotReadRefusal::Admission(error) => {
+                    PullRequestCommentsReadRefusal::Admission(error)
+                }
+            })?;
+        let visible = |source: &fgit_types::RefName, target: &fgit_types::RefName| {
+            [source, target].iter().all(|name| {
+                !visibility.hides(name.as_bytes()) && !current.hidden_refs.hides(name.as_bytes())
+            })
+        };
+        let result = comments::read_page_at(
+            &self.authority,
+            request.authority(),
+            &selected,
+            number,
+            after,
+            limit,
+            &visible,
+            &|| !super::super::workspace_request_live(request),
+        )
+        .await
+        .map_err(|error| PullRequestCommentsReadRefusal::Admission(Box::new(error)))?;
+        if let Some(page) = &result {
+            if page.number != number || page.source_head != selected.id() {
+                return Err(PullRequestCommentsReadRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(RefusalCode::EvidenceInvalid),
+                )));
+            }
+            page.validate_window(after, limit).map_err(|code| {
+                PullRequestCommentsReadRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(code),
+                ))
+            })?;
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Debug)]

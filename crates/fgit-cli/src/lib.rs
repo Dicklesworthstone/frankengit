@@ -2313,7 +2313,7 @@ fn run_at(opts: AtOptions<'_>) -> Result<CliOutcome, CliRefusal> {
             diff_target,
             opts.subcommand,
             opts.check_pr,
-            actor_id.is_some(),
+            actor_id,
         ))
     })();
     let cleanup = node.shutdown();

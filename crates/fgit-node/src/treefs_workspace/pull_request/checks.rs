@@ -66,6 +66,71 @@ impl OneNode {
         .map_err(|error| PullRequestChecksReadRefusal::Admission(Box::new(error)))
     }
 
+    /// Read workflow check observations at a verified historical head across
+    /// checkpoint and policy-epoch transitions (`fg at`), while enforcing
+    /// CURRENT canonical hidden-ref policy and caller visibility.
+    pub async fn read_pull_request_checks_at_historical_head_in(
+        &self,
+        request: &NodeRequestContext,
+        visibility: &RefVisibility,
+        number: PullRequestNumber,
+        after: Option<WorkflowCheckId>,
+        limit: u16,
+        historical_head: RepositoryAuthorityHeadId,
+    ) -> Result<Option<PullRequestChecksPage>, PullRequestChecksReadRefusal> {
+        if limit == 0 || limit > 100 {
+            return Err(PullRequestChecksReadRefusal::InvalidLimit);
+        }
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(PullRequestChecksReadRefusal::Cell)?;
+        let current = self
+            .event_read_basis_in(request, None)
+            .await
+            .map_err(|error| PullRequestChecksReadRefusal::Selection(Box::new(error)))?;
+        let selected = self
+            .select_historical_basis_from_current_in(request, &current.basis, historical_head)
+            .await
+            .map_err(|error| match error {
+                snapshots::SnapshotReadRefusal::Unavailable => {
+                    PullRequestChecksReadRefusal::SnapshotMoved
+                }
+                snapshots::SnapshotReadRefusal::Admission(error) => {
+                    PullRequestChecksReadRefusal::Admission(error)
+                }
+            })?;
+        let ref_state = crate::read_historical_ref_state_in(
+            &self.authority,
+            request.authority(),
+            self.repository_id,
+            selected.body(),
+        )
+        .await
+        .map_err(|error| PullRequestChecksReadRefusal::Authority(Box::new(error)))?;
+        if !super::super::workspace_request_live(request) {
+            return Err(PullRequestChecksReadRefusal::Admission(Box::new(
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::CancellationInProgress),
+            )));
+        }
+        let visible = |source: &fgit_types::RefName, target: &fgit_types::RefName| {
+            [source, target].iter().all(|name| {
+                !visibility.hides(name.as_bytes()) && !current.hidden_refs.hides(name.as_bytes())
+            })
+        };
+        workflow_checks::read_pull_request_page_at(
+            &self.authority,
+            request.authority(),
+            &selected,
+            number,
+            ref_state.refs(),
+            after,
+            limit,
+            &visible,
+            &|| !super::super::workspace_request_live(request),
+        )
+        .await
+        .map_err(|error| PullRequestChecksReadRefusal::Admission(Box::new(error)))
+    }
+
     /// Return one exact check's canonical evidence at a mandatory selected head.
     /// The host must authorize both PR reads and execution-output disclosure.
     /// Current caller/hidden-ref visibility still applies to retained snapshots;
