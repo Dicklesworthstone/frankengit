@@ -2296,17 +2296,16 @@ fn networked_atp_tarpit_loser_socket_closes_and_joins_before_winner_commits() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use fgit_atp_git::PathId;
+    use fgit_node::atp_transfer::AtpRemoteFetchQuery;
+    use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+    use fgit_node::atp_transfer::network::AtpBearerToken;
+
     let format = GitHashAlgorithm::Sha1;
     let scratch = Scratch::new("atp-tarpit-quiescence");
+    let (base_dir, tip_dir, base_tip, _head_tip) =
+        build_shared_history_git_dirs(&scratch.0, format, 6, 4);
     let src_dir = scratch.0.join("src");
-    let base_dir = scratch.0.join("base-git");
-    let tip_dir = scratch.0.join("tip-git");
-    let base_tip = {
-        let mut s = open_fresh_node(&scratch.0, "seed", format);
-        let tip = seed_git_and_import_base_and_tip(&mut s, &base_dir, &tip_dir, format);
-        s.shutdown().expect("close seed");
-        tip
-    };
     {
         let src = open_fresh_node(&scratch.0, "src", format);
         import_git_dir_into_node(&src, &tip_dir, b"seed-src-tarpit");
