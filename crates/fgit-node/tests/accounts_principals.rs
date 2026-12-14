@@ -36,6 +36,7 @@ use fgit_crypto::{DsseEd25519SigningKey, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
 use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, MAX_LIFETIME_SECONDS};
 use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_ALL, DeployKeyAction, DeployKeyCommand};
+use fgit_forge::event::repository_access::RepositoryVisibility;
 use fgit_forge::{AccountNumber, DeployKeyNumber, ExpectedVersion, PrincipalTokenNumber};
 use fgit_identity::deploy_key::DeployKeyRefusal;
 use fgit_identity::session::AuthenticationStrength;
@@ -648,9 +649,12 @@ fn two_repository_account_revocation_across_every_route_and_transport() {
             );
             assert_eq!(
                 st_exp, 401,
-                "expired session must fail on {repo_route}{sub_route}: {body_exp}"
+                "expired session must fail on private {repo_route}{sub_route}: {body_exp}"
             );
-            assert!(body_exp.contains("session_expired"), "{body_exp}");
+            assert!(
+                !body_exp.contains("session_expired"),
+                "private repo must not disclose existence via session_expired JSON: {body_exp}"
+            );
 
             let (st_ok, body_ok) = http_call(
                 addr,
@@ -944,8 +948,66 @@ fn two_repository_account_revocation_across_every_route_and_transport() {
             None,
         );
         assert_eq!(st_after, 401, "{body_after}");
-        assert!(body_after.contains("session_revoked"), "{body_after}");
+        assert!(
+            !body_after.contains("session_revoked"),
+            "private repo must not disclose existence via session_revoked JSON: {body_after}"
+        );
     }
+
+    // 5. Flip `repo-b` to Public live (no restart) to confirm public account routes
+    //    return exact 404/400 malformed-path parse errors and typed JSON `session_expired`
+    //    / `session_revoked` diagnostics while `repo-a` stays Private non-disclosing.
+    let req_vis = id_node.request_context();
+    let (_, vis_out) = id_node
+        .runtime()
+        .block_on(id_node.set_repository_visibility_in(
+            &req_vis,
+            &op_session(ALICE, "repo-b-public-for-account-diagnostics"),
+            REPO_B,
+            RepositoryVisibility::Public,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(vis_out.outcome, DecisionOutcome::Committed { .. }));
+    drop(req_vis);
+
+    for (bad_path, expected_status) in [
+        ("/acme/repo-b.git/api/v1/account/tokens/revoke", 404_u16),
+        ("/acme/repo-b.git/api/v1/account/tokens//revoke", 400_u16),
+        ("/acme/repo-b.git/api/v1/account/ssh-keys/remove", 404_u16),
+        ("/acme/repo-b.git/api/v1/account/ssh-keys//remove", 400_u16),
+    ] {
+        let (st_pub_bad, body_pub_bad) = http_call(addr, "POST", bad_path, None, None);
+        assert_eq!(
+            st_pub_bad, expected_status,
+            "public malformed path {bad_path} must return {expected_status} without panicking: {body_pub_bad}"
+        );
+    }
+    let (st_pub_exp, body_pub_exp) = http_call(
+        addr,
+        "GET",
+        "/acme/repo-b.git/api/v1/account",
+        Some(&ses_expired),
+        None,
+    );
+    assert_eq!(st_pub_exp, 401, "{body_pub_exp}");
+    assert!(
+        body_pub_exp.contains("session_expired"),
+        "public repo must emit typed session_expired diagnostic: {body_pub_exp}"
+    );
+    let (st_pub_rev, body_pub_rev) = http_call(
+        addr,
+        "GET",
+        "/acme/repo-b.git/api/v1/account/tokens",
+        Some(&ses_active),
+        None,
+    );
+    assert_eq!(st_pub_rev, 401, "{body_pub_rev}");
+    assert!(
+        body_pub_rev.contains("session_revoked"),
+        "public repo must emit typed session_revoked diagnostic: {body_pub_rev}"
+    );
 
     // Cleanly stop server & shut down.
     stop_flag.store(true, Ordering::Release);
