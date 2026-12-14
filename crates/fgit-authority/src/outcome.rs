@@ -1179,6 +1179,34 @@ fn hidden_ref_policy_key(root: &Digest) -> Result<ImmutableKey, OutcomeFailure> 
     Ok(body_key_for_id(&identity)?)
 }
 
+/// A decodable policy in an immutable slot still has to match the root the
+/// authenticated configuration selected. Both read surfaces use this check
+/// before returning any rules to publication or disclosure callers.
+fn identified_hidden_ref_policy(
+    bytes: &[u8],
+    policy_root: &Digest,
+) -> Result<HiddenRefPolicyBody, OutcomeFailure> {
+    let body: HiddenRefPolicyBody = decode_body(bytes, DecodeLimits::DEFAULT)?;
+    let found = canonical_body_id(
+        IdentityDomain::HiddenRefPolicy,
+        CANONICAL_CODEC_VERSION,
+        &body,
+    )?;
+    let requested = InternalObjectId::new(
+        policy_root.algorithm(),
+        IdentityDomain::HiddenRefPolicy.domain_tag(),
+        CANONICAL_CODEC_VERSION,
+        *policy_root.bytes(),
+    );
+    if found != requested {
+        return Err(OutcomeFailure::BodyIdentityMismatch {
+            link: "hidden-ref policy",
+            identities: Box::new(IdentityDisagreement { requested, found }),
+        });
+    }
+    Ok(body)
+}
+
 /// Stage the shared hidden-ref policy body and return the root a configuration
 /// carrier names.
 ///
@@ -1193,7 +1221,12 @@ where
     S: AuthorityStore + ?Sized,
 {
     let key = body_key(IdentityDomain::HiddenRefPolicy, policy)?;
-    store.put_if_absent(&key, &encode_body(policy)?)?;
+    if store.put_if_absent(&key, &encode_body(policy)?)? == PutOutcome::Conflict {
+        return Err(SealFailure::SlotContentUnexpected {
+            slot: "hidden-ref policy",
+        }
+        .into());
+    }
     let identity = canonical_body_id(
         IdentityDomain::HiddenRefPolicy,
         CANONICAL_CODEC_VERSION,
@@ -1202,7 +1235,7 @@ where
     Ok(Digest::new(identity.algorithm(), *identity.digest()))
 }
 
-/// Reads the exact hidden-ref policy named by a configuration carrier.
+/// Reads and re-identifies the hidden-ref policy named by a configuration carrier.
 pub fn read_hidden_ref_policy<S>(
     store: &S,
     policy_root: &Digest,
@@ -1214,7 +1247,7 @@ where
     let ImmutableRead::Present(bytes) = store.read_immutable(&key)? else {
         return Err(OutcomeFailure::ConfigurationUnresolvable);
     };
-    Ok(decode_body(&bytes, DecodeLimits::DEFAULT)?)
+    identified_hidden_ref_policy(&bytes, policy_root)
 }
 
 /// Stage a repository configuration body and return the root a head selects it by.
@@ -1436,7 +1469,12 @@ where
     S: AsyncAuthorityStore + ?Sized,
 {
     let key = body_key(IdentityDomain::HiddenRefPolicy, policy)?;
-    store.put_if_absent(cx, &key, &encode_body(policy)?).await?;
+    if store.put_if_absent(cx, &key, &encode_body(policy)?).await? == PutOutcome::Conflict {
+        return Err(SealFailure::SlotContentUnexpected {
+            slot: "hidden-ref policy",
+        }
+        .into());
+    }
     let identity = canonical_body_id(
         IdentityDomain::HiddenRefPolicy,
         CANONICAL_CODEC_VERSION,
@@ -1445,8 +1483,8 @@ where
     Ok(Digest::new(identity.algorithm(), *identity.digest()))
 }
 
-/// Reads the exact hidden-ref policy named by a configuration carrier on the
-/// production surface.
+/// Reads and re-identifies the hidden-ref policy named by a configuration
+/// carrier on the production surface.
 pub async fn read_hidden_ref_policy_async<S>(
     store: &S,
     cx: &S::Context,
@@ -1459,7 +1497,7 @@ where
     let ImmutableRead::Present(bytes) = store.read_immutable(cx, &key).await? else {
         return Err(OutcomeFailure::ConfigurationUnresolvable);
     };
-    Ok(decode_body(&bytes, DecodeLimits::DEFAULT)?)
+    identified_hidden_ref_policy(&bytes, policy_root)
 }
 
 /// Stage an exact historical schema-2.0 incarnation configuration body on the

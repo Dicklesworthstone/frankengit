@@ -34,6 +34,8 @@ use fgit_types::{
 use super::{delivery, issues, pull_request, storage};
 use crate::{AdmissionError, RefusalCode};
 
+mod credential_lifecycle;
+
 pub(super) fn run<F: Future>(future: F) -> F::Output {
     match Box::pin(future)
         .as_mut()

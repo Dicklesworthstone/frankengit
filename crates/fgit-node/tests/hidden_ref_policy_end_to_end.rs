@@ -64,6 +64,8 @@
 //! visibility and durable publication. These tests stage the stored policy
 //! through the authority API, not a CLI configuration command; they do not
 //! establish shell-level CLI coverage.
+//! Every scenario runs in both native object-format domains, including pack
+//! checksums, protocol negotiation, publication and reads after reopen.
 
 use std::convert::Infallible;
 use std::io::{self, Cursor, Read, Write};
@@ -80,7 +82,7 @@ use fgit_authority::{
 };
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_codec::{DecodeLimits, HiddenRefPolicyBody, RepositoryAuthorityHeadBody, decode_body};
-use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest};
+use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
 use fgit_git_object::ParseLimits;
 use fgit_node::{
     GitDaemonSessionOutcome, GitDaemonSessionTimeout, LoopbackReceiveSession, NodeConfig, OneNode,
@@ -97,8 +99,8 @@ use fgit_types::{
 use fgit_wire::receive::{ReceiveContext, ReceiveLimits, SignedPushProfile};
 use fgit_wire::visibility::RefVisibility;
 use fgit_wire::{
-    Capabilities, GitObjectFormat, PackPayloadSource, Packet, UploadPackRepository, WireError,
-    WireLimits, encode_packets,
+    Capabilities, PackPayloadSource, Packet, UploadPackRepository, WireError, WireLimits,
+    encode_packets,
 };
 use fsqlite_types::cx::Cx as FsqliteCx;
 
@@ -106,7 +108,6 @@ const HEAD_KEY_PREFIX: &[u8] = b"frankengit/node/head/";
 const AUTHORITY_DATABASE_FILE: &str = "authority.fsqlite";
 const STORE_INSTANCE: StoreInstanceId = StoreInstanceId::from_raw(1);
 const REPOSITORY_ID: RepositoryId = RepositoryId::from_bytes([0x0B; 16]);
-const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 const VISIBLE_REF: &[u8] = b"refs/tags/visible";
 const HIDDEN_REF: &[u8] = b"refs/private/secret";
 const HIDE_RULE: &[u8] = b"refs/private";
@@ -139,8 +140,9 @@ impl Drop for ScratchDirectory {
     }
 }
 
-fn config(root: PathBuf) -> NodeConfig {
+fn config(root: PathBuf, format: GitHashAlgorithm) -> NodeConfig {
     NodeConfig::new(root, TenantId::from_bytes([0x4C; 16]), REPOSITORY_ID)
+        .with_object_format(format)
 }
 
 fn authority_path(root: &Path) -> String {
@@ -157,24 +159,31 @@ fn head_key(repository_id: RepositoryId) -> HeadKey {
     HeadKey::new(bytes).expect("the fixed node head key is within the key bound")
 }
 
-fn visible_oid() -> GitOid {
-    git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, VISIBLE_BLOB)
+fn visible_oid(format: GitHashAlgorithm) -> GitOid {
+    git_object_id(format, GitObjectKind::Blob, VISIBLE_BLOB)
 }
 
-fn hidden_oid() -> GitOid {
-    git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, HIDDEN_BLOB)
+fn hidden_oid(format: GitHashAlgorithm) -> GitOid {
+    git_object_id(format, GitObjectKind::Blob, HIDDEN_BLOB)
 }
 
 // ---------------------------------------------------------------------------
 // Two real refs at two real objects, through the production durable receive path
 // ---------------------------------------------------------------------------
 
-fn receive_context() -> ReceiveContext {
+fn receive_context(format: GitHashAlgorithm) -> ReceiveContext {
     let limits = ReceiveLimits::default();
     ReceiveContext::new(
-        GitObjectFormat::Sha1,
-        Capabilities::parse_v1(b"report-status delete-refs", &limits.wire)
-            .expect("fixed capabilities parse"),
+        format,
+        Capabilities::parse_v1(
+            format!(
+                "report-status delete-refs object-format={}",
+                format.as_str()
+            )
+            .as_bytes(),
+            &limits.wire,
+        )
+        .expect("fixed capabilities parse"),
         limits,
         SignedPushProfile::Refuse,
     )
@@ -216,7 +225,7 @@ fn zlib_stored(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A bounded whole-object pack carrying `bodies` as blobs, in order.
-fn blob_pack(bodies: &[&[u8]]) -> Vec<u8> {
+fn blob_pack(format: GitHashAlgorithm, bodies: &[&[u8]]) -> Vec<u8> {
     let count = u32::try_from(bodies.len()).expect("small bounded fixture");
     let mut pack = b"PACK\0\0\0\x02".to_vec();
     pack.extend_from_slice(&count.to_be_bytes());
@@ -224,7 +233,10 @@ fn blob_pack(bodies: &[&[u8]]) -> Vec<u8> {
         pack.extend_from_slice(&object_header(3, body.len()));
         pack.extend_from_slice(&zlib_stored(body));
     }
-    let trailer = sha1_digest(&pack);
+    let trailer = match format {
+        GitHashAlgorithm::Sha1 => sha1_digest(&pack).to_vec(),
+        GitHashAlgorithm::Sha256 => sha256_digest(&pack).to_vec(),
+    };
     pack.extend_from_slice(&trailer);
     pack
 }
@@ -247,15 +259,20 @@ fn push(
         .block_on(node.materialize_admission_in(&node.request_context()))
         .expect("the current head materializes before a receive");
 
+    let format = node.object_format();
+    let zero_oid = "00".repeat(format.digest_len());
     let mut packets = Vec::with_capacity(creations.len() + 1);
     for (index, (name, body)) in creations.iter().enumerate() {
         let name = String::from_utf8(name.to_vec()).expect("fixed ASCII ref name");
-        let oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, body);
+        let oid = git_object_id(format, GitObjectKind::Blob, body);
         // Only the first command carries the capability suffix, as a client does.
         let command = if index == 0 {
-            format!("{ZERO_OID} {oid} {name}\0report-status")
+            format!(
+                "{zero_oid} {oid} {name}\0report-status object-format={}",
+                format.as_str()
+            )
         } else {
-            format!("{ZERO_OID} {oid} {name}")
+            format!("{zero_oid} {oid} {name}")
         };
         packets.push(Packet::Data(command.into_bytes()));
     }
@@ -264,7 +281,7 @@ fn push(
     let bodies: Vec<&[u8]> = creations.iter().map(|(_, body)| *body).collect();
     let mut input =
         encode_packets(&packets, &WireLimits::default()).expect("bounded command packets encode");
-    input.extend_from_slice(&blob_pack(&bodies));
+    input.extend_from_slice(&blob_pack(format, &bodies));
 
     let mut live = || true;
     let outcome = node
@@ -278,9 +295,12 @@ fn push(
                         .expect("bounded retry key constructs"),
                 ),
                 &materialized,
-                receive_context(),
+                receive_context(format),
                 &input,
-                ParseLimits::default(),
+                ParseLimits {
+                    tree_reference_bytes: format.digest_len(),
+                    ..ParseLimits::default()
+                },
                 AdmissionLimits::default(),
                 &mut live,
             ),
@@ -300,9 +320,10 @@ fn push(
 /// makes the later assertions meaningful: a push to an already-hidden ref is
 /// refused, so a policy staged first would leave nothing to hide.
 fn push_two_refs(node: &OneNode) {
+    let format = node.object_format();
     assert_ne!(
-        visible_oid(),
-        hidden_oid(),
+        visible_oid(format),
+        hidden_oid(format),
         "the fixture objects must differ, or the object-id assertions are vacuous"
     );
     let outcomes = push(
@@ -423,11 +444,14 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 
 /// A v2 greeting, one `ls-refs` command, a flush — the exchange `git ls-remote`
 /// performs and nothing more.
-fn ls_refs_session() -> Vec<u8> {
+fn ls_refs_session(format: GitHashAlgorithm) -> Vec<u8> {
     let mut payload = b"git-upload-pack /demo.git\0".to_vec();
     payload.extend_from_slice(b"version=2\0");
     let mut wire = frame(&payload);
     wire.extend_from_slice(&frame(b"command=ls-refs"));
+    wire.extend_from_slice(&frame(
+        format!("object-format={}", format.as_str()).as_bytes(),
+    ));
     wire.extend_from_slice(b"0001");
     wire.extend_from_slice(b"0000");
     wire
@@ -459,9 +483,12 @@ struct Observed {
 /// policy, and reopens through the production path.
 ///
 /// The scratch directory is returned because it must outlive the node.
-fn open_repository(rules: Option<&[&[u8]]>) -> (ScratchDirectory, OneNode) {
+fn open_repository(
+    format: GitHashAlgorithm,
+    rules: Option<&[&[u8]]>,
+) -> (ScratchDirectory, OneNode) {
     let scratch = ScratchDirectory::new();
-    let node_config = config(scratch.0.clone());
+    let node_config = config(scratch.0.clone(), format);
 
     let (mut created, _) =
         OneNode::init(node_config.clone()).expect("the genesis configuration persists");
@@ -481,8 +508,8 @@ fn open_repository(rules: Option<&[&[u8]]>) -> (ScratchDirectory, OneNode) {
     (scratch, node)
 }
 
-fn observe(rules: Option<&[&[u8]]>) -> Observed {
-    let (_scratch, node) = open_repository(rules);
+fn observe(format: GitHashAlgorithm, rules: Option<&[&[u8]]>) -> Observed {
+    let (_scratch, node) = open_repository(format, rules);
 
     let materialized = node
         .runtime()
@@ -528,11 +555,18 @@ fn observe(rules: Option<&[&[u8]]>) -> Observed {
 
     let mut served = Vec::new();
     let outcome = serve_git_daemon_upload_pack(
-        &mut Cursor::new(ls_refs_session()),
+        &mut Cursor::new(ls_refs_session(format)),
         &mut served,
         &repository,
-        Capabilities::parse_v1(b"agent=hidden-ref-policy-e2e", &WireLimits::default())
-            .expect("deterministic test capabilities"),
+        Capabilities::parse_v1(
+            format!(
+                "agent=hidden-ref-policy-e2e object-format={}",
+                format.as_str()
+            )
+            .as_bytes(),
+            &WireLimits::default(),
+        )
+        .expect("deterministic test capabilities"),
         WireLimits::default(),
         |_request, _pack_request| -> Result<EmptyPayload, Infallible> { Ok(EmptyPayload) },
     )
@@ -566,8 +600,14 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn a_stored_policy_reaches_the_snapshot_and_removes_exactly_that_ref_from_the_advertisement() {
-    let without = observe(None);
-    let with = observe(Some(&[HIDE_RULE]));
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_stored_policy_advertisement(format);
+    }
+}
+
+fn assert_stored_policy_advertisement(format: GitHashAlgorithm) {
+    let without = observe(format, None);
+    let with = observe(format, Some(&[HIDE_RULE]));
 
     // The refs exist on both sides. Without this the omission below is also
     // satisfied by a repository that never published the ref at all.
@@ -654,6 +694,12 @@ fn a_stored_policy_reaches_the_snapshot_and_removes_exactly_that_ref_from_the_ad
 
 #[test]
 fn a_stored_policy_keeps_the_hidden_name_and_object_id_out_of_a_real_ls_refs_session() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_stored_policy_ls_refs(format);
+    }
+}
+
+fn assert_stored_policy_ls_refs(format: GitHashAlgorithm) {
     // The closest reachable thing to `git ls-remote`: the exact serve function
     // `fg serve` calls, answering the exact command `git ls-remote` sends, with
     // the policy resolved from durable storage rather than handed in.
@@ -661,11 +707,11 @@ fn a_stored_policy_keeps_the_hidden_name_and_object_id_out_of_a_real_ls_refs_ses
     // Asserted on the SERVED BYTES rather than on a parsed ref list, because the
     // property is that nothing about the ref reaches the client — a ref filtered
     // out of one section but named in another would still be a disclosure.
-    let without = observe(None);
-    let with = observe(Some(&[HIDE_RULE]));
+    let without = observe(format, None);
+    let with = observe(format, Some(&[HIDE_RULE]));
 
-    let hidden_oid = hidden_oid().to_string().into_bytes();
-    let visible_oid = visible_oid().to_string().into_bytes();
+    let hidden_oid = hidden_oid(format).to_string().into_bytes();
+    let visible_oid = visible_oid(format).to_string().into_bytes();
 
     // The twin first: this is what makes every absence below evidence.
     assert!(
@@ -711,9 +757,15 @@ fn a_stored_policy_keeps_the_hidden_name_and_object_id_out_of_a_real_ls_refs_ses
 
 #[test]
 fn a_stored_policy_excludes_hidden_only_objects_from_streamed_bundles_even_if_caller_unhides() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_stored_policy_bundle(format);
+    }
+}
+
+fn assert_stored_policy_bundle(format: GitHashAlgorithm) {
     for stored in [false, true] {
         let rules = [HIDE_RULE];
-        let (_scratch, node) = open_repository(stored.then_some(rules.as_slice()));
+        let (_scratch, node) = open_repository(format, stored.then_some(rules.as_slice()));
         let before = node
             .runtime()
             .block_on(node.materialize_admission_in(&node.request_context()))
@@ -721,7 +773,7 @@ fn a_stored_policy_excludes_hidden_only_objects_from_streamed_bundles_even_if_ca
         assert_eq!(before.snapshot().refs.len(), 2);
         assert_eq!(before.snapshot().hidden_refs.hides(HIDDEN_REF), stored);
         assert!(
-            node.read_git_object(hidden_oid()).is_ok(),
+            node.read_git_object(hidden_oid(format)).is_ok(),
             "the hidden object is physically present"
         );
 
@@ -779,9 +831,9 @@ fn a_stored_policy_excludes_hidden_only_objects_from_streamed_bundles_even_if_ca
             },
         )
         .expect("the native streamed reader verifies every emitted object and pack checksum");
-        let mut expected_objects = std::collections::BTreeSet::from([visible_oid()]);
+        let mut expected_objects = std::collections::BTreeSet::from([visible_oid(format)]);
         if !stored {
-            expected_objects.insert(hidden_oid());
+            expected_objects.insert(hidden_oid(format));
         }
         assert_eq!(objects, expected_objects);
         assert_eq!(
@@ -820,6 +872,12 @@ fn a_stored_policy_excludes_hidden_only_objects_from_streamed_bundles_even_if_ca
 
 #[test]
 fn a_stored_policy_refuses_a_push_beneath_the_hidden_prefix_and_admits_its_twin() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_stored_policy_push(format);
+    }
+}
+
+fn assert_stored_policy_push(format: GitHashAlgorithm) {
     // Acceptance line 3's push half, from DURABLE storage. `fgit-admission`
     // already proves a stored rule list drives the guard, but it builds the
     // snapshot in memory after a codec round trip. This drives the production
@@ -829,13 +887,13 @@ fn a_stored_policy_refuses_a_push_beneath_the_hidden_prefix_and_admits_its_twin(
     // Note the receive path re-materializes through the node's own projection
     // rather than trusting the `MaterializedAdmission` a caller hands it, so the
     // policy consulted here is the repository's at the moment of the push.
-    let (scratch, node) = open_repository(Some(&[HIDE_RULE]));
+    let (scratch, node) = open_repository(format, Some(&[HIDE_RULE]));
     let staged = || {
         std::fs::read_dir(scratch.0.join("staging"))
             .expect("the node's staging directory exists")
             .count()
     };
-    let blob = |body: &[u8]| git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, body);
+    let blob = |body: &[u8]| git_object_id(format, GitObjectKind::Blob, body);
 
     let refused = push(
         &node,
@@ -905,6 +963,12 @@ fn a_stored_policy_refuses_a_push_beneath_the_hidden_prefix_and_admits_its_twin(
 
 #[test]
 fn a_stored_policy_filters_live_daemon_receive_and_refuses_hidden_publication() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_stored_policy_daemon(format);
+    }
+}
+
+fn assert_stored_policy_daemon(format: GitHashAlgorithm) {
     fn read_through_flush(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
         let mut collected = Vec::new();
         loop {
@@ -925,14 +989,25 @@ fn a_stored_policy_filters_live_daemon_receive_and_refuses_hidden_publication() 
         }
     }
 
-    fn session(scratch: &ScratchDirectory, target: &[u8]) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    fn session(
+        scratch: &ScratchDirectory,
+        format: GitHashAlgorithm,
+        target: &[u8],
+    ) -> io::Result<(Vec<u8>, Vec<u8>)> {
         let timeout = Duration::from_secs(30);
-        let oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, REFUSED_BLOB);
+        let oid = git_object_id(format, GitObjectKind::Blob, REFUSED_BLOB);
         let target = std::str::from_utf8(target).map_err(io::Error::other)?;
         // Both pushes carry the same valid blob; only the destination differs.
-        let mut body = frame(format!("{ZERO_OID} {oid} {target}\0report-status").as_bytes());
+        let zero_oid = "00".repeat(format.digest_len());
+        let mut body = frame(
+            format!(
+                "{zero_oid} {oid} {target}\0report-status object-format={}",
+                format.as_str()
+            )
+            .as_bytes(),
+        );
         body.extend_from_slice(b"0000");
-        body.extend_from_slice(&blob_pack(&[REFUSED_BLOB]));
+        body.extend_from_slice(&blob_pack(format, &[REFUSED_BLOB]));
 
         let listener = TcpListener::bind("127.0.0.1:0")?;
         // Queue the connection before starting the server, so accept cannot be
@@ -940,7 +1015,7 @@ fn a_stored_policy_filters_live_daemon_receive_and_refuses_hidden_publication() 
         let mut client = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
         client.set_read_timeout(Some(timeout))?;
         client.set_write_timeout(Some(timeout))?;
-        let configuration = config(scratch.0.clone())
+        let configuration = config(scratch.0.clone(), format)
             .with_git_daemon_receive_principal(PrincipalId::from_bytes([0x73; 16]))
             .with_git_daemon_session_timeout(
                 GitDaemonSessionTimeout::try_new(timeout).map_err(io::Error::other)?,
@@ -985,21 +1060,21 @@ fn a_stored_policy_filters_live_daemon_receive_and_refuses_hidden_publication() 
         exchange
     }
 
-    let (without_scratch, without_node) = open_repository(None);
+    let (without_scratch, without_node) = open_repository(format, None);
     without_node
         .shutdown()
         .expect("the no-policy fixture quiesces");
-    let without = session(&without_scratch, REFUSED_REF)
+    let without = session(&without_scratch, format, REFUSED_REF)
         .expect("the no-policy daemon completes a valid push");
 
-    let (scratch, node) = open_repository(Some(&[HIDE_RULE]));
+    let (scratch, node) = open_repository(format, Some(&[HIDE_RULE]));
     node.shutdown().expect("the stored-policy fixture quiesces");
-    let refused =
-        session(&scratch, REFUSED_REF).expect("the daemon reports the hidden target refusal");
-    let admitted =
-        session(&scratch, ADMITTED_REF).expect("the same daemon policy admits the permitted twin");
+    let refused = session(&scratch, format, REFUSED_REF)
+        .expect("the daemon reports the hidden target refusal");
+    let admitted = session(&scratch, format, ADMITTED_REF)
+        .expect("the same daemon policy admits the permitted twin");
 
-    let mut node = OneNode::open_existing(config(scratch.0.clone()))
+    let mut node = OneNode::open_existing(config(scratch.0.clone(), format))
         .expect("the daemon's persisted head reopens");
     let refs = node
         .bring_into_service(HeadGeneration::FIRST)
@@ -1014,8 +1089,8 @@ fn a_stored_policy_filters_live_daemon_receive_and_refuses_hidden_publication() 
     shutdown.expect("the verifying node quiesces before assertions");
     let refs = refs.expect("the reopened authenticated head materializes");
 
-    let hidden_oid_text = hidden_oid().to_string();
-    let visible_oid_text = visible_oid().to_string();
+    let hidden_oid_text = hidden_oid(format).to_string();
+    let visible_oid_text = visible_oid(format).to_string();
     assert!(contains(&without.0, HIDDEN_REF));
     assert!(contains(&without.0, hidden_oid_text.as_bytes()));
     assert!(contains(&without.0, VISIBLE_REF));
@@ -1059,9 +1134,9 @@ fn a_stored_policy_filters_live_daemon_receive_and_refuses_hidden_publication() 
     let hidden = fgit_types::RefName::try_new(HIDDEN_REF).expect("valid fixture ref");
     let attempted = fgit_types::RefName::try_new(REFUSED_REF).expect("valid fixture ref");
     let allowed = fgit_types::RefName::try_new(ADMITTED_REF).expect("valid fixture ref");
-    assert_eq!(refs.get(&hidden), Some(&hidden_oid()));
+    assert_eq!(refs.get(&hidden), Some(&hidden_oid(format)));
     assert!(!refs.contains_key(&attempted));
-    let expected = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, REFUSED_BLOB);
+    let expected = git_object_id(format, GitObjectKind::Blob, REFUSED_BLOB);
     assert_eq!(refs.get(&allowed), Some(&expected));
 }
 
@@ -1072,6 +1147,63 @@ fn names(refs: &[Vec<u8>]) -> Vec<String> {
         .collect()
 }
 
+/// Configuration publication may be the first decision in a repository.
+/// Later hidden-ref refusals and visible-ref commits extend that same outcome
+/// history, including after the durable authority is closed and reopened.
+#[test]
+fn pushes_after_a_first_policy_publication_commit_before_and_after_reopen() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = ScratchDirectory::new();
+        let node_config = config(scratch.0.clone(), format);
+        let (created, _) = OneNode::init(node_config.clone()).unwrap();
+        created.shutdown().unwrap();
+        publish_policy(&scratch.0, REPOSITORY_ID, &[HIDE_RULE]);
+
+        let mut node = OneNode::open_existing(node_config.clone()).unwrap();
+        node.bring_into_service(HeadGeneration::FIRST).unwrap();
+        let refused = push(
+            &node,
+            &[(REFUSED_REF, REFUSED_BLOB)],
+            b"policy-first-hidden-push",
+        );
+        assert!(matches!(
+            refused.as_slice(),
+            [DecisionOutcome::Refused {
+                code: RefusalCode::HiddenRefUnauthorized,
+                ..
+            }]
+        ));
+        let committed = push(
+            &node,
+            &[(ADMITTED_REF, ADMITTED_BLOB)],
+            b"policy-first-visible-push",
+        );
+        assert!(matches!(
+            committed.as_slice(),
+            [DecisionOutcome::Committed { .. }]
+        ));
+        node.shutdown().unwrap();
+
+        let mut reopened = OneNode::open_existing(node_config).unwrap();
+        reopened.bring_into_service(HeadGeneration::FIRST).unwrap();
+        assert!(
+            reopened
+                .read_git_object(git_object_id(format, GitObjectKind::Blob, ADMITTED_BLOB))
+                .is_ok()
+        );
+        let committed = push(
+            &reopened,
+            &[(VISIBLE_REF, VISIBLE_BLOB)],
+            b"policy-first-push-after-reopen",
+        );
+        assert!(matches!(
+            committed.as_slice(),
+            [DecisionOutcome::Committed { .. }]
+        ));
+        reopened.shutdown().unwrap();
+    }
+}
+
 /// A node whose first publication is a production forge write, not a receive,
 /// still admits pushes, before and after a reopen: each later batch folds its
 /// decisions into the cumulative outcome index the forge publication left
@@ -1079,13 +1211,19 @@ fn names(refs: &[Vec<u8>]) -> Vec<String> {
 /// fgit-authority's outcome_index cumulative_publication tests.
 #[test]
 fn pushes_after_a_first_forge_publication_commit_before_and_after_reopen() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        assert_first_forge_publication(format);
+    }
+}
+
+fn assert_first_forge_publication(format: GitHashAlgorithm) {
     use fgit_forge::{
         ExpectedVersion, IssueNumber,
         event::issue::{IssueAction, IssueCommand},
     };
 
     let scratch = ScratchDirectory::new();
-    let node_config = config(scratch.0.clone());
+    let node_config = config(scratch.0.clone(), format);
     let (mut created, _) =
         OneNode::init(node_config.clone()).expect("the genesis configuration persists");
     created

@@ -1422,3 +1422,31 @@ fn related_source_registry_requires_bounded_history_evidence_without_publication
             .any(|f| matches!(f.name, "principal" | "force" | "idempotency_key"))
     );
 }
+
+#[test]
+fn initial_and_context_tools_accept_exactly_one_bounded_reference_encoding() {
+    for name in [
+        "frankengit_source_initial",
+        "frankengit_source_context",
+        "frankengit_agent_context",
+    ] {
+        let tool = find_tool(name).unwrap();
+        for (field_name, maximum) in [("reference", 1024), ("reference_hex", 2048)] {
+            let field = tool.input_fields.iter().find(|field| field.name == field_name).unwrap();
+            assert!(!field.required, "{name} permits either reference encoding");
+            assert_eq!(field.max_bytes, Some(maximum));
+            assert_eq!(field.classification, FieldClassification::SelectorPosition);
+        }
+        assert!(tool.refusal_codes.contains(&"exactly_one_reference_required"));
+        assert_eq!(tool.read_mutation, ReadMutationClass::ReadOnly);
+        assert_eq!(tool.idempotency, IdempotencyRequirement::NotApplicable);
+        assert_eq!(
+            tool.capability,
+            if name == "frankengit_agent_context" {
+                CapabilityRequirement::READ_AGENT_CONTEXT
+            } else {
+                CapabilityRequirement::READ_DERIVED_GENERATION
+            },
+        );
+    }
+}
