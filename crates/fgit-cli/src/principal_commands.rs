@@ -441,7 +441,7 @@ fn run_deprovision(args: &[String]) -> Result<u8, String> {
     };
 
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let result = node.runtime().block_on(node.deprovision_principal_in(
         &req_cx,
         &session,
@@ -484,7 +484,7 @@ fn run_reactivate(args: &[String]) -> Result<u8, String> {
         .unwrap_or_else(|| "operator principal reactivate (membership only)".to_owned());
 
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let result = node.runtime().block_on(node.reactivate_principal_in(
         &req_cx,
         &session,
@@ -520,7 +520,7 @@ fn run_status(args: &[String]) -> Result<u8, String> {
         .target_principal
         .ok_or_else(|| "target principal is required".to_owned())?;
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let lifecycle = node
         .runtime()
         .block_on(node.read_principal_lifecycle_in(&req_cx, target_principal))
@@ -577,7 +577,7 @@ fn run_link(args: &[String]) -> Result<u8, String> {
     let subject = req(&parsed, "--subject")?.to_owned();
 
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let result = node.runtime().block_on(node.link_external_subject_in(
         &req_cx,
         &session,
@@ -621,7 +621,7 @@ fn run_unlink(args: &[String]) -> Result<u8, String> {
         .unwrap_or_else(|| "operator unlink".to_owned());
 
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let result = node.runtime().block_on(node.unlink_external_subject_in(
         &req_cx,
         &session,
@@ -659,7 +659,7 @@ fn run_resolve_subject(args: &[String]) -> Result<u8, String> {
     let subject = req(&parsed, "--subject")?;
 
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let resolved = node
         .runtime()
         .block_on(node.resolve_external_subject_in(&req_cx, issuer, subject))
@@ -694,7 +694,7 @@ fn run_list_links(args: &[String]) -> Result<u8, String> {
         return Err("principal list-links requires --trusted-local".into());
     }
     let node = open_serving(&parsed)?;
-    let req_cx = node.request_context();
+    let req_cx = fgit_cli::command_request_context(&node);
     let links = node
         .runtime()
         .block_on(node.read_all_external_subject_links_in(&req_cx))
