@@ -8,6 +8,27 @@ import { input, hex, report, TOKEN } from './source_context_fixtures.mjs';
 const profile = 'unicode-word-postings-v1';
 const unicode = (terms, format = 'sha1') => input(format, { token_profile: profile, terms });
 
+for (const format of ['sha1', 'sha256']) {
+  test(format + ': a three-byte Kelvin sign precedes the matching ASCII spelling across invalid bytes', () => {
+    const q = unicode(['K'], format);
+    const bytes = Buffer.from([0xe2, 0x84, 0xaa, 0xff, 0x4b]);
+    // The ASCII fixture finds only K. Both original spellings fold to k in the Unicode index.
+    const r = report(input(format, { terms: ['k'] }), [{ path: bytes, bytes }]);
+    for (const x of [r, r.retrieval]) Object.assign(x, { schema_version: 2, token_profile: profile });
+    for (const c of [r.retrieval.content, r.retrieval.path]) Object.assign(c, { profile, schema_version: 3, token_profile: profile });
+    function move(channel, byte_offset, byte_length) {
+      Object.assign(r.retrieval[channel].hits[0].spans[0], { byte_offset, byte_length });
+      Object.assign(r.files[0].anchors.find(a => a.channel === channel), { byte_offset, byte_length });
+    }
+    move('path', 0, 3); move('content', 0, 3);
+    assert.deepEqual(validate(r, q).full_blob_hash_verified_paths, [hex(bytes)]);
+    move('path', 4, 1);
+    assert.throws(() => validate(r, q), { code: 'context_path_anchor_mismatch' });
+    move('path', 0, 3); move('content', 4, 1);
+    assert.throws(() => validate(r, q), { code: 'context_excerpt_anchor_mismatch' });
+  });
+}
+
 test('preserve short input spellings on the wire and sort by normalized UTF-8 bytes', () => {
   const expanded = 'İ'.repeat(64);
   const values = [expanded, 'ΟΣ', '東京', 'K', 'k', 'É', 'e\u0301', '𐐀', 'Ⅷ', 'Ａ'];

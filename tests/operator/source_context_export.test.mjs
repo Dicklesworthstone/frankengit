@@ -84,6 +84,27 @@ test('deterministic exports have identical manifest hashes in different selected
   assert.equal(first.manifest_sha256, second.manifest_sha256); assert.equal(first.capture_sha256, second.capture_sha256);
 });
 
+test('a later occurrence cannot be published or reopened even when the manifest binds the edited capture', async t => {
+  const q = input(), raw = report(q, [{ path: 'src/example', bytes: 'recover recover' }]);
+  const f = await fixture(t, q, raw), original = capture(q, raw);
+  const receipt = await publishBundle(f.output, original);
+  await inspectBundle(f.output, receipt.manifest_sha256);
+  const stored = JSON.parse(await readFile(join(f.output, 'capture.json'), 'utf8'));
+  const data = stored.native_response;
+  data.retrieval.content.hits[0].spans[0].byte_offset = data.files[0].anchors[0].byte_offset = 8;
+  stored.response_sha256 = sha256(JSON.stringify(data));
+  const next = join(f.root, 'later');
+  await assert.rejects(publishBundle(next, stored), { code: 'context_excerpt_anchor_mismatch' });
+  assert.equal(await exists(next), false);
+  const manifestFile = join(f.output, 'manifest.json'), manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+  await save(join(f.output, 'capture.json'), stored);
+  const edited = Buffer.from(JSON.stringify(stored));
+  Object.assign(manifest.files[0], { bytes: edited.length, sha256: sha256(edited) });
+  await save(manifestFile, manifest);
+  await assert.rejects(inspectBundle(f.output, sha256(JSON.stringify(manifest))), { code: 'context_excerpt_anchor_mismatch' });
+  assert.equal(f.p.calls.length, 0);
+});
+
 for (const mode of ['capture', 'text', 'manifest']) test(`offline inspection refuses changed ${mode} bytes`, async t => {
   const f = await fixture(t), run = await child(f.args).done, receipt = JSON.parse(run.stdout);
   const name = mode === 'capture' ? 'capture.json' : mode === 'text' ? 'context.txt' : 'manifest.json';

@@ -5,6 +5,34 @@ import { input, report, peer, json, TOKEN, hex, withReadLabels } from './source_
 import { symbolInput, nativeSymbols } from './source_context_symbols_fixtures.mjs';
 import { nativeRanked } from './source_context_ranking_fixtures.mjs';
 
+for (const format of ['sha1', 'sha256']) {
+  test(format + ': later path and content words cannot replace the first posting, even with a matching blob', async t => {
+    const q = input(format, { terms: ['z', 'recover'] });
+    const original = report(q, [{ path: 'z/RECOVER/recover.rs', bytes: 'z RECOVER recover' }]);
+    const valid = withReadLabels(original);
+    assert.deepEqual(validate(valid, q).full_blob_hash_verified_paths, [hex('z/RECOVER/recover.rs')]);
+    for (const channel of ['path', 'content']) {
+      const changed = structuredClone(original);
+      changed.retrieval[channel].hits[0].spans[0].byte_offset = 10;
+      changed.files[0].anchors.find(a => a.channel === channel && a.byte_offset === 2).byte_offset = 10;
+      const response = withReadLabels(changed);
+      const code = channel === 'path' ? 'context_path_anchor_mismatch' : 'context_excerpt_anchor_mismatch';
+      assert.throws(() => validate(response, q), { code });
+      const p = await peer(t, (_req, res) => json(res, response));
+      await assert.rejects(acquire(p.endpoint, TOKEN, q), { code });
+      assert.equal(p.calls.length, 1);
+    }
+  });
+
+  test(format + ': paths outside the hydrated prefix are complete evidence, partial content remains partial', () => {
+    const q = input(format, { limits: { context_max_files: 1, context_radius_bytes: 0 } });
+    const raw = report(q, [{ path: 'a', bytes: 'recover recover' }, { path: 'recover/recover.rs', bytes: '' }]);
+    assert.deepEqual(validate(raw, q).full_blob_hash_verified_paths, []);
+    raw.retrieval.path.hits[0].spans[0].byte_offset = 8;
+    assert.throws(() => validate(raw, q), { code: 'context_path_anchor_mismatch' });
+  });
+}
+
 test('joined context fits the union of indexed paths and bytes in document order', () => {
   const q = input(), original = report(q, [
     { path: 'a.txt', bytes: 'recover' }, { path: 'recover.rs', bytes: 'nothing' },
@@ -17,6 +45,30 @@ test('joined context fits the union of indexed paths and bytes in document order
   }
   original.retrieval.content.hits[0].document_id = '3';
   assert.throws(() => validate(original, q), /context_document_identity/);
+});
+test('a visible prefix rules out a later occurrence without making a whole-blob claim', () => {
+  const q = input('sha256', { terms: ['recover', 'z'], limits: { context_radius_bytes: 8 } });
+  const bytes = 'recover recover ' + ' '.repeat(128) + 'z';
+  const raw = report(q, [{ path: 'a', bytes }]);
+  assert.deepEqual(validate(raw, q).full_blob_hash_verified_paths, []);
+  raw.retrieval.content.hits[0].spans[0].byte_offset = raw.files[0].anchors[0].byte_offset = 8;
+  raw.files[0].excerpts[0].untrusted_bytes_hex = hex(bytes.slice(0, 23));
+  raw.excerpt_bytes += 8;
+  assert.throws(() => validate(raw, q), { code: 'context_excerpt_anchor_mismatch' });
+});
+
+test('cancellation during a first-word scan propagates unchanged at every checkpoint', () => {
+  const q = input('sha1', { limits: { context_radius_bytes: 4096 } });
+  const raw = report(q, [{ path: 'recover.rs', bytes: ' '.repeat(4096) + 'recover' }]);
+  let calls = 0;
+  assert.equal(validate(raw, q, () => { calls++; }).complete, true);
+  const reason = new Error('stop the operation');
+  for (let at = 1; at <= calls; at++) {
+    let now = 0;
+    assert.throws(() => validate(raw, q, () => { if (++now === at) throw reason; }), error => error === reason);
+    assert.equal(now, at);
+  }
+  assert.equal(validate(raw, q).complete, true);
 });
 test('context acquisition identifies the project on the actual HTTP request', async t => {
   const q = input(), p = await peer(t, (_req, res) => json(res, report(q)));

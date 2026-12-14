@@ -169,8 +169,12 @@ requires Unicode 17.0 data and lowercases each scalar independently. It sorts
 and deduplicates by lowercase UTF-8 bytes and sends the bytewise first input
 spelling for each word. This preserves the input limit when lowercase expands.
 The client checks the normalized terms against the response. Anchors and
-windows still count original bytes. A window ending at a word edge cannot
-prove what lies just outside it.
+windows still count original bytes. The operator checks the first complete
+occurrence of each term in every returned path hit, including paths outside
+the hydration limit. For content hits, the operator checks the first
+occurrence when the returned bytes cover the file from byte zero through
+the match. A later window cannot rule out an earlier match in an unseen
+prefix. A window ending at a word edge cannot prove what lies just outside it.
 
 Captures and receipts retain the explicit profile. Continuations and session
 steps inherit it from the pinned capture. Omit `token_profile` from follow-up

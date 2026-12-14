@@ -6,6 +6,7 @@ import { request as httpsRequest } from 'node:https';
 import { isCredentialToken } from './credential_token.mjs';
 import { CURRENT_INDEX_SOURCE, UNICODE, contextProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
+import { verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 
 // Match the persistent symbol corpus profile without widening per-file tables
 // or any initial query, response, work, source-byte or excerpt allowance.
@@ -256,14 +257,29 @@ function insideWord(bytes, start, end, unicode) {
   const next = Array.from(bytes.toString('utf8', end, end + 4))[0];
   return unicodeWord.test(previous ?? '') || unicodeWord.test(next ?? '');
 }
-function lexical(value, name, q, selected, generation, ordinal, check, evidence, terms) {
+// The index retains the first complete occurrence of each term. A later
+// occurrence can match both the reported spelling and the native blob ID.
+function firstWords(bytes, words, spans, check, code) {
+  let checking = false;
+  try {
+    verifyWordSpans(bytes, words, spans, () => {
+      checking = true;
+      check();
+      checking = false;
+    });
+  } catch (error) {
+    if (checking) throw error; // Preserve caller cancellation and deadlines.
+    fail(code);
+  }
+}
+function lexical(value, name, q, selected, generation, ordinal, check, evidence, words) {
   source(value, q, selected, q.index_source !== CURRENT_INDEX_SOURCE); opaque(value.source_head);
   const limits = q.limits, share = total => channelShare(total, q, ordinal);
   const unicode = q.token_profile === UNICODE;
   const version = unicode ? 3 : 1;
   if (value.type !== 'source_search_index' || ![version, version + 1].includes(value.schema_version) || value.profile !== (q.token_profile ?? ASCII) ||
       value.published !== false || value.channel !== name || value.after !== null || value.limit !== limits.max_results_per_channel ||
-      !same(value.terms_hex, terms.map(t => t.toString('hex'))) || !same(value.path_prefix_hex, q.prefixes_hex) ||
+      !same(value.terms_hex, words.termsHex) || !same(value.path_prefix_hex, q.prefixes_hex) ||
       !Array.isArray(value.hits) || value.hits.length > limits.max_results_per_channel || value.returned_hits !== value.hits.length ||
       typeof value.complete !== 'boolean') fail('invalid_context_retrieval_channel');
   const index = activation({ token: value.index_token, number: value.index_number });
@@ -283,12 +299,13 @@ function lexical(value, name, q, selected, generation, ordinal, check, evidence,
     count(hit.content_bytes, LIMITS.file);
     if (hit.content_bytes > value.indexed_source_bytes || !Array.isArray(hit.spans) || hit.spans.length !== q.terms.length) fail('invalid_context_hit');
     const extent = name === 'path' ? hit.path_hex.length / 2 : hit.content_bytes;
-    const pathBytes = name === 'path' ? Buffer.from(hit.path_hex, 'hex') : null;
     for (let i = 0; i < hit.spans.length; i++) {
       const span = record(hit.spans[i]); count(span.byte_offset, extent); count(span.byte_length, unicode ? 1152 : 128, 1);
-      if (span.query_index !== i || (!unicode && span.byte_length !== terms[i].length) || span.byte_offset + span.byte_length > extent) fail('invalid_context_anchor');
-      if (pathBytes && (!matchWord(pathBytes, span.byte_offset, span.byte_length, terms[i], unicode) ||
-          insideWord(pathBytes, span.byte_offset, span.byte_offset + span.byte_length, unicode))) fail('context_path_anchor_mismatch');
+      if (span.query_index !== i || (!unicode && span.byte_length !== words.termsHex[i].length / 2) || span.byte_offset + span.byte_length > extent) fail('invalid_context_anchor');
+    }
+    if (name === 'path') {
+      const spans = hit.spans.map(s => ({ queryIndex: s.query_index, offset: s.byte_offset, length: s.byte_length }));
+      firstWords(Buffer.from(hit.path_hex, 'hex'), words, spans, check, 'context_path_anchor_mismatch');
     }
   }
   if (value.complete ? value.next_after !== null : (!value.hits.length || value.hits.length !== limits.max_results_per_channel ||
@@ -519,8 +536,9 @@ export function validate(reply, input, check = () => {}) {
   const lexicalSource = provenance ? source(r.content, q, null, false) : selected;
   const symbolSource = provenance?.symbols ? source(r.symbols.result, q, null, false) : selected;
   const terms = q.terms.map(t => unicode ? folded(t) : Buffer.from(t));
-  const contentCoverage = lexical(r.content, 'content', q, lexicalSource, generation, 0, check, evidence, terms);
-  const pathCoverage = lexical(r.path, 'path', q, lexicalSource, generation, 1, check, evidence, terms);
+  const words = { tokenProfile: q.token_profile, termsHex: terms.map(t => t.toString('hex')) };
+  const contentCoverage = lexical(r.content, 'content', q, lexicalSource, generation, 0, check, evidence, words);
+  const pathCoverage = lexical(r.path, 'path', q, lexicalSource, generation, 1, check, evidence, words);
   const symbol = symbols(r.symbols, r.generation_vector.symbols, q, symbolSource,
     provenance?.symbols?.source_head ?? r.content.source_head, check, evidence);
   if (r.content.source_head !== r.path.source_head || r.content.indexed_documents !== r.path.indexed_documents ||
@@ -646,7 +664,8 @@ export function validate(reply, input, check = () => {}) {
       if (excerptBytes > limits.context_max_excerpt_bytes) fail('context_excerpt_byte_limit');
       return value;
     });
-    for (const witness of expected.witnesses.filter(w => w.channel === 'content')) {
+    const content = expected.witnesses.filter(w => w.channel === 'content');
+    for (const witness of content) {
       const index = merged.findIndex(([from, to]) => from <= witness.offset && to >= witness.offset + witness.length);
       if (index < 0 || !matchWord(bytes[index], witness.offset - merged[index][0], witness.length, witness.word, unicode)) fail('context_excerpt_anchor_mismatch');
       const offset = witness.offset - merged[index][0];
@@ -663,6 +682,16 @@ export function validate(reply, input, check = () => {}) {
       }
       // r# was checked in the native row excerpt. A zero-radius hydration
       // may exclude it; no independent partial-blob hash proof is claimed.
+    }
+    // Only a window starting at byte zero can establish a first occurrence.
+    // Keep the original query order even if a later window holds other terms.
+    if (content.length && merged[0][0] === 0) {
+      const visible = content.filter(w => w.offset + w.length <= merged[0][1]);
+      if (visible.length) {
+        const prefixWords = { tokenProfile: q.token_profile, termsHex: visible.map(w => w.word.toString('hex')) };
+        const spans = visible.map(({ offset, length }, queryIndex) => ({ queryIndex, offset, length }));
+        firstWords(bytes[0], prefixWords, spans, check, 'context_excerpt_anchor_mismatch');
+      }
     }
     if (merged.length === 1 && merged[0][0] === 0 && merged[0][1] === file.source_bytes) {
       const actual = createHash(q.scope.object_format).update(`blob ${file.source_bytes}\0`).update(bytes[0]).digest('hex');
