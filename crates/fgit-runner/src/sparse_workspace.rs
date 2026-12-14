@@ -11,12 +11,14 @@
 //! It supports trusted tools, not hostile-process isolation. The broker must
 //! exclude concurrent tools during import/close and protect the parent from
 //! rename or deletion by other principals. The optional shared-input cache
-//! uses distinct-inode reflinks, with an explicit private-copy fallback.
+//! shares immutable file bytes via distinct-inode reflinks where supported,
+//! or (under `ReflinkOrHardlink` / `RequireHardlink`) via read-only hardlinks
+//! into an invocation-owned content-addressed cache with copy-up on first write.
 //! Gitlinks become empty uninitialized directories with no recursive access;
 //! their opaque source identities remain in the manifest. An explicit file-link
 //! copy profile projects selected, independently authorized symlink targets as
-//! private read-only ordinary files. FUSE, shared host inodes and actual host
-//! symlink materialization remain unsupported.
+//! private read-only ordinary files. FUSE and actual host symlink
+//! materialization remain unsupported.
 
 mod file_links;
 mod gitlinks;
@@ -28,6 +30,10 @@ use file_links::{FileLinkCopies, FileLinksPlan};
 use gitlinks::GitlinkDirectories;
 use inputs::WorkspaceManifest;
 pub use job_inputs::JobInput;
+use shared_inputs::{
+    MaterializeInputRequest, MaterializedInput, SharedHardlinkRecord, cas_content_key,
+    verify_reader_cas_content_key,
+};
 pub use shared_inputs::{
     SharedInputCache, SharedInputCacheClosed, SharedInputCacheLease, SharedInputCachePlan,
     SharedInputCacheReservation, SharedInputCacheStats, SharedInputFallback, SharedInputPolicy,
@@ -132,6 +138,10 @@ pub struct HostClosed {
     /// Bytes written for the local plan marker by this lease, zero on reopen.
     pub metadata_bytes: u64,
     pub shared_host_bytes: u64,
+    /// Number of read-only shared hardlinks detached into private writable inodes.
+    pub copy_up_operations: u64,
+    /// Bytes written while detaching shared hardlinks into private writable inodes.
+    pub copy_up_bytes: u64,
     /// Cumulative changed payload bytes returned by successful imports.
     pub imported_bytes: u64,
     /// Entries created inside the workspace, including its plan marker.
@@ -139,6 +149,63 @@ pub struct HostClosed {
     /// Cumulative intents returned by successful imports, including deletions.
     pub imported_entries: u64,
     pub removed_entries: u64,
+}
+
+/// Kernel-observed physical disk usage across a set of host directories beneath
+/// a private broker parent, deduplicated by `(st_dev, st_ino)` using
+/// `st_blocks * 512`. No symlink or cross-mount traversal is performed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PhysicalHostFootprint {
+    /// Distinct regular-file inodes visited across all inspected slots.
+    pub unique_file_inodes: u64,
+    /// Total regular-file directory entries visited (including hardlinks).
+    pub file_links: u64,
+    /// Distinct directory inodes visited (including workspace roots and subdirs).
+    pub directory_inodes: u64,
+    /// Sum of `st_size` across distinct regular-file inodes.
+    pub unique_file_logical_bytes: u64,
+    /// Sum of `st_blocks * 512` across distinct regular-file inodes.
+    pub unique_file_allocated_bytes: u64,
+    /// Sum of `st_blocks * 512` across distinct directory inodes.
+    pub directory_allocated_bytes: u64,
+    /// Sum of `st_blocks * 512` across all distinct file and directory inodes.
+    pub total_allocated_bytes: u64,
+}
+
+/// Measure physical kernel-allocated bytes (`st_blocks * 512`) deduplicated by
+/// `(st_dev, st_ino)` across the named subdirectories of `parent`.
+pub fn measure_physical_host_footprint(
+    parent: &File,
+    names: &[&[u8]],
+    max_entries: usize,
+) -> Result<PhysicalHostFootprint, HostRefusal> {
+    validate_parent(parent)?;
+    let mut footprint = PhysicalHostFootprint::default();
+    let mut seen_files = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut remaining = max_entries;
+    for name in names {
+        remaining = remaining.checked_sub(1).ok_or(HostRefusal::ResourceLimit)?;
+        let dir = open(parent, name, OFlags::RDONLY | OFlags::DIRECTORY)?;
+        let stat = fs::fstat(&dir).map_err(|e| io_error("measure host root", e))?;
+        record_dir_footprint(&stat, &mut seen_dirs, &mut footprint)?;
+        measure_children(
+            &dir,
+            &mut seen_files,
+            &mut seen_dirs,
+            &mut footprint,
+            &mut remaining,
+            0,
+        )?;
+    }
+    Ok(footprint)
+}
+
+/// Query free bytes on the filesystem hosting `parent` via `fstatvfs`.
+pub fn parent_filesystem_free_bytes(parent: &File) -> Result<u64, HostRefusal> {
+    validate_parent(parent)?;
+    let stat = fs::fstatvfs(parent).map_err(|e| io_error("inspect parent filesystem", e))?;
+    Ok(stat.f_bfree.saturating_mul(stat.f_frsize))
 }
 
 /// Internal workspace responsibility. Tools run under their own runner slot;
@@ -443,18 +510,22 @@ impl<A: GitHashAlgorithm> SparseWorkspacePlan<A> {
 #[derive(Debug)]
 pub struct SparseWorkspace<A: GitHashAlgorithm> {
     plan: SparseWorkspacePlan<A>,
-    parent: File,
+    parent: Arc<File>,
     root: WorkspaceRoot,
     gitlinks: GitlinkDirectories,
     file_links: FileLinkCopies,
+    shared_hardlinks: BTreeMap<TreePath, SharedHardlinkRecord>,
     name: TreePath,
     obligation: ReservedObligation<SparseDirectoryLease>,
     copied_bytes: u64,
     shared_host_bytes: u64,
+    copy_up_operations: u64,
+    copy_up_bytes: u64,
     metadata_bytes: u64,
     imported_bytes: u64,
     created_entries: u64,
     imported_entries: u64,
+    next_cow_seq: u64,
 }
 
 impl<A: GitHashAlgorithm> SparseWorkspace<A> {
@@ -471,7 +542,14 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         cancelled: &dyn Fn(HostEpoch) -> bool,
     ) -> Result<Self, HostRefusal> {
         Self::materialize_inner(
-            plan, parent, name, obligation, capability, now, cancelled, None,
+            plan,
+            Arc::new(parent),
+            name,
+            obligation,
+            capability,
+            now,
+            cancelled,
+            None,
         )
     }
 
@@ -491,7 +569,7 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
     ) -> Result<Self, HostRefusal> {
         Self::materialize_inner(
             plan,
-            parent,
+            Arc::new(parent),
             name,
             obligation,
             capability,
@@ -501,9 +579,26 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         )
     }
 
+    /// Materialize using a shared broker-owned parent directory descriptor so
+    /// many simultaneously live workspaces share one parent file descriptor.
+    pub fn materialize_with_shared_parent(
+        plan: SparseWorkspacePlan<A>,
+        parent: Arc<File>,
+        name: TreePath,
+        obligation: ReservedObligation<SparseDirectoryLease>,
+        capability: &TreeCapability,
+        now: u64,
+        cancelled: &dyn Fn(HostEpoch) -> bool,
+        cache: Option<&mut SharedInputCache>,
+    ) -> Result<Self, HostRefusal> {
+        Self::materialize_inner(
+            plan, parent, name, obligation, capability, now, cancelled, cache,
+        )
+    }
+
     fn materialize_inner(
         plan: SparseWorkspacePlan<A>,
-        parent: File,
+        parent: Arc<File>,
         name: TreePath,
         obligation: ReservedObligation<SparseDirectoryLease>,
         capability: &TreeCapability,
@@ -550,6 +645,7 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         let mut shared_host_bytes = 0_u64;
         let mut gitlinks = GitlinkDirectories::default();
         let mut file_links = FileLinkCopies::default();
+        let mut shared_hardlinks = BTreeMap::new();
         let result = (|| {
             root.lock()?;
             write_new(
@@ -561,6 +657,7 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
             )?;
             checkpoint(cancelled, HostEpoch::Staging)?;
             let mut aliases = BTreeSet::new();
+            let mut shared_inodes = BTreeSet::new();
             for (index, path) in plan.directories.iter().enumerate() {
                 checkpoint(cancelled, HostEpoch::CreatingParent(index))?;
                 let parent = open_parent(&root, path)?;
@@ -573,29 +670,68 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
             for (index, entry) in plan.manifest.entries().iter().enumerate() {
                 checkpoint(cancelled, HostEpoch::Writing(index))?;
                 let input = match entry.kind() {
-                    SparseEntryKind::File { mode, body } => {
-                        Some((body.as_slice(), plan.file_links.mode(entry.path(), *mode)))
-                    }
+                    SparseEntryKind::File { mode, body } => Some((
+                        body.as_slice(),
+                        *mode,
+                        plan.file_links.mode(entry.path(), *mode),
+                        Some(entry.source_oid().digest_bytes()),
+                        !plan.file_links.is_protected(entry.path()),
+                    )),
                     SparseEntryKind::Symlink { .. } => {
-                        Some(plan.file_links.copied_input(&plan.manifest, entry.path())?)
+                        let (body, mode) =
+                            plan.file_links.copied_input(&plan.manifest, entry.path())?;
+                        let file_mode = if mode.bits() & 0o100 == 0 {
+                            FileMode::Regular
+                        } else {
+                            FileMode::Executable
+                        };
+                        Some((body, file_mode, mode, None, false))
                     }
                     SparseEntryKind::Directory | SparseEntryKind::Gitlink => None,
                 };
-                if let Some((body, mode)) = input {
+                if let Some((body, file_mode, mode, source_oid, allow_hardlink)) = input {
                     let live = || checkpoint(cancelled, HostEpoch::Writing(index));
-                    let (file, shared) = match cache.as_deref_mut() {
-                        Some(cache) => cache.write_input(&root, entry.path(), body, mode, &live)?,
+                    let (file, materialized) = match cache.as_deref_mut() {
+                        Some(cache) => cache.materialize_input(
+                            MaterializeInputRequest {
+                                root: &root,
+                                path: entry.path(),
+                                body,
+                                file_mode,
+                                mode,
+                                source_oid,
+                                allow_hardlink,
+                            },
+                            &live,
+                        )?,
                         None => (
                             write_new(&root, entry.path().as_bytes(), body, mode, &live)?,
-                            false,
+                            MaterializedInput::PrivateCopy,
                         ),
                     };
-                    if shared {
+                    if materialized.is_shared() {
                         shared_host_bytes = shared_host_bytes
                             .checked_add(body.len() as u64)
                             .ok_or(HostRefusal::ResourceLimit)?;
                     }
-                    remember_inode(&file, entry.path(), &mut aliases)?;
+                    match materialized {
+                        MaterializedInput::Hardlinked(record) => {
+                            let inode = (record.dev, record.ino);
+                            if aliases.contains(&inode) {
+                                return Err(HostRefusal::AliasedEntry(entry.path().clone()));
+                            }
+                            shared_inodes.insert(inode);
+                            shared_hardlinks.insert(entry.path().clone(), record);
+                        }
+                        MaterializedInput::PrivateCopy | MaterializedInput::Reflinked => {
+                            let stat = fs::fstat(&file)
+                                .map_err(|e| io_error("inspect workspace inode", e))?;
+                            if shared_inodes.contains(&(stat.st_dev, stat.st_ino)) {
+                                return Err(HostRefusal::AliasedEntry(entry.path().clone()));
+                            }
+                            remember_inode(&file, entry.path(), &mut aliases)?;
+                        }
+                    }
                 }
             }
             for (index, input) in plan.job_inputs.iter().enumerate() {
@@ -615,6 +751,10 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
                         )
                     },
                 )?;
+                let stat = fs::fstat(&file).map_err(|e| io_error("inspect workspace inode", e))?;
+                if shared_inodes.contains(&(stat.st_dev, stat.st_ino)) {
+                    return Err(HostRefusal::AliasedEntry(input.path.clone()));
+                }
                 remember_inode(&file, &input.path, &mut aliases)?;
             }
             file_links =
@@ -688,14 +828,18 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
             root,
             gitlinks,
             file_links,
+            shared_hardlinks,
             name,
             obligation,
             copied_bytes,
             shared_host_bytes,
+            copy_up_operations: 0,
+            copy_up_bytes: 0,
             metadata_bytes,
             imported_bytes: 0,
             created_entries,
             imported_entries: 0,
+            next_cow_seq: 0,
         })
     }
 
@@ -732,18 +876,22 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         match opened {
             Ok((root, gitlinks, file_links)) => Ok(Self {
                 plan,
-                parent,
+                parent: Arc::new(parent),
                 root,
                 gitlinks,
                 file_links,
+                shared_hardlinks: BTreeMap::new(),
                 name,
                 obligation,
                 copied_bytes: 0,
                 shared_host_bytes: 0,
+                copy_up_operations: 0,
+                copy_up_bytes: 0,
                 metadata_bytes: 0,
                 imported_bytes: 0,
                 created_entries: 0,
                 imported_entries: 0,
+                next_cow_seq: 0,
             }),
             Err(error) => {
                 let _settled = obligation.abort_unused(error.clone());
@@ -800,6 +948,323 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         ))
     }
 
+    /// Number of manifest files currently backed by read-only shared hardlinks.
+    #[must_use]
+    pub fn shared_hardlink_count(&self) -> usize {
+        self.shared_hardlinks.len()
+    }
+
+    /// Number of read-only shared hardlinks detached into private writable inodes.
+    #[must_use]
+    pub const fn copy_up_operations(&self) -> u64 {
+        self.copy_up_operations
+    }
+
+    /// Bytes written while detaching shared hardlinks into private writable inodes.
+    #[must_use]
+    pub const fn copy_up_bytes(&self) -> u64 {
+        self.copy_up_bytes
+    }
+
+    /// Name of this workspace's slot beneath its private broker parent.
+    #[must_use]
+    pub fn slot_name(&self) -> &TreePath {
+        &self.name
+    }
+
+    fn known_shared_inodes(&self) -> BTreeSet<(u64, u64)> {
+        self.shared_hardlinks
+            .values()
+            .map(|rec| (rec.dev, rec.ino))
+            .collect()
+    }
+
+    /// Detach a read-only shared hardlink at `path` into a brand-new private
+    /// writable inode by atomic `openat2(O_CREAT|O_EXCL)` + `fsync` + `renameat`.
+    /// Never opens or modifies the shared cache inode. Returns `Ok(true)` if a
+    /// shared hardlink was copied up, or `Ok(false)` if `path` was already private.
+    pub fn copy_up_for_write(
+        &mut self,
+        path: &TreePath,
+        capability: &TreeCapability,
+        now: u64,
+    ) -> Result<bool, HostRefusal> {
+        self.plan.authorize(capability, now)?;
+        if !self.plan.outputs.contains(path) {
+            return Err(HostRefusal::UndeclaredChange(path.clone()));
+        }
+        gitlinks::refuse_overlap(&self.plan.gitlinks, path)?;
+        self.plan.file_links.refuse_overlap(path)?;
+        check_marker(&self.root, &self.plan.marker)?;
+        let Some(rec) = self.shared_hardlinks.get(path).cloned() else {
+            self.verify_private_writable_target(path)?;
+            return Ok(false);
+        };
+        let mut existing = open(&self.root, path.as_bytes(), OFlags::RDONLY)?;
+        let before = fs::fstat(&existing).map_err(|e| io_error("inspect copy-up source", e))?;
+        if !matches_shared_hardlink(&before, &rec) {
+            return Err(HostRefusal::SharedInputCorrupt);
+        }
+        let expected_len = usize::try_from(rec.length).map_err(|_| HostRefusal::ResourceLimit)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(expected_len)
+            .map_err(|_| HostRefusal::ResourceLimit)?;
+        let mut chunk = [0_u8; 8192];
+        loop {
+            let count = existing
+                .read(&mut chunk)
+                .map_err(|e| io_error("read copy-up source", e))?;
+            if count == 0 {
+                break;
+            }
+            if count > expected_len.saturating_sub(bytes.len()) {
+                return Err(HostRefusal::SharedInputCorrupt);
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        if bytes.len() != expected_len
+            || cas_content_key(&bytes, rec.file_mode, &|| Ok(()))? != rec.content_key
+        {
+            return Err(HostRefusal::SharedInputCorrupt);
+        }
+        let after = fs::fstat(&existing).map_err(|e| io_error("recheck copy-up source", e))?;
+        if !matches_shared_hardlink(&after, &rec) {
+            return Err(HostRefusal::SharedInputCorrupt);
+        }
+        drop(existing);
+        self.atomic_replace_private(path, &bytes, host_mode(rec.file_mode))?;
+        self.shared_hardlinks.remove(path);
+        self.shared_host_bytes = self.shared_host_bytes.saturating_sub(rec.length);
+        self.copied_bytes = self
+            .copied_bytes
+            .checked_add(rec.length)
+            .ok_or(HostRefusal::ResourceLimit)?;
+        self.copy_up_operations = self
+            .copy_up_operations
+            .checked_add(1)
+            .ok_or(HostRefusal::ResourceLimit)?;
+        self.copy_up_bytes = self
+            .copy_up_bytes
+            .checked_add(rec.length)
+            .ok_or(HostRefusal::ResourceLimit)?;
+        Ok(true)
+    }
+
+    /// Write `content` to a declared output path with copy-on-write semantics.
+    /// Always creates a brand-new private inode beneath the openat2-confined
+    /// workspace root and atomically replaces `path`; never opens or mutates a
+    /// shared cache inode, and refuses symlinks or unauthorized hardlink aliases.
+    pub fn write_file(
+        &mut self,
+        path: &TreePath,
+        content: &[u8],
+        mode: FileMode,
+        capability: &TreeCapability,
+        now: u64,
+    ) -> Result<(), HostRefusal> {
+        if content.len() > self.plan.limits.max_entry_bytes {
+            return Err(HostRefusal::ResourceLimit);
+        }
+        self.plan.authorize(capability, now)?;
+        if !self.plan.outputs.contains(path) {
+            return Err(HostRefusal::UndeclaredChange(path.clone()));
+        }
+        gitlinks::refuse_overlap(&self.plan.gitlinks, path)?;
+        self.plan.file_links.refuse_overlap(path)?;
+        check_marker(&self.root, &self.plan.marker)?;
+        let shared_rec = self.shared_hardlinks.get(path).cloned();
+        if let Some(rec) = &shared_rec {
+            let existing = open(&self.root, path.as_bytes(), OFlags::RDONLY)?;
+            let stat = fs::fstat(&existing).map_err(|e| io_error("inspect write target", e))?;
+            if !matches_shared_hardlink(&stat, rec) {
+                return Err(HostRefusal::SharedInputCorrupt);
+            }
+        } else {
+            self.verify_private_writable_target(path)?;
+        }
+        self.atomic_replace_private(path, content, host_mode(mode))?;
+        if let Some(rec) = self.shared_hardlinks.remove(path) {
+            self.shared_host_bytes = self.shared_host_bytes.saturating_sub(rec.length);
+            self.copied_bytes = self
+                .copied_bytes
+                .checked_add(rec.length)
+                .ok_or(HostRefusal::ResourceLimit)?;
+            self.copy_up_operations = self
+                .copy_up_operations
+                .checked_add(1)
+                .ok_or(HostRefusal::ResourceLimit)?;
+            self.copy_up_bytes = self
+                .copy_up_bytes
+                .checked_add(content.len() as u64)
+                .ok_or(HostRefusal::ResourceLimit)?;
+        }
+        Ok(())
+    }
+
+    /// Copy up every declared writable output path that is currently backed by
+    /// a read-only shared hardlink, leaving all other input files shared.
+    /// Trusted subprocess runners call this before spawning unmodified POSIX
+    /// tools so writes to declared outputs never hit `EACCES` or shared inodes.
+    pub fn copy_up_declared_outputs(
+        &mut self,
+        capability: &TreeCapability,
+        now: u64,
+    ) -> Result<u64, HostRefusal> {
+        let targets: Vec<TreePath> = self
+            .plan
+            .outputs
+            .iter()
+            .filter(|path| self.shared_hardlinks.contains_key(*path))
+            .cloned()
+            .collect();
+        let mut copied = 0_u64;
+        for path in targets {
+            if self.copy_up_for_write(&path, capability, now)? {
+                copied = copied.checked_add(1).ok_or(HostRefusal::ResourceLimit)?;
+            }
+        }
+        Ok(copied)
+    }
+
+    fn verify_private_writable_target(&self, path: &TreePath) -> Result<(), HostRefusal> {
+        match open(&self.root, path.as_bytes(), OFlags::RDONLY) {
+            Err(HostRefusal::Io {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }) => Ok(()),
+            Err(error) => Err(error),
+            Ok(existing) => {
+                let stat =
+                    fs::fstat(&existing).map_err(|e| io_error("inspect existing output", e))?;
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(HostRefusal::UnsupportedEntry(path.clone()));
+                }
+                if stat.st_nlink != 1
+                    || self
+                        .known_shared_inodes()
+                        .contains(&(stat.st_dev, stat.st_ino))
+                {
+                    return Err(HostRefusal::AliasedEntry(path.clone()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn atomic_replace_private(
+        &mut self,
+        path: &TreePath,
+        content: &[u8],
+        mode: Mode,
+    ) -> Result<(), HostRefusal> {
+        let parent_dir = open_parent(&self.root, path)?;
+        let (tmp_name, mut file) = loop {
+            let seq = self.next_cow_seq;
+            self.next_cow_seq = self
+                .next_cow_seq
+                .checked_add(1)
+                .ok_or(HostRefusal::ResourceLimit)?;
+            let candidate = format!(".fgit-cow-{}-{seq}", std::process::id());
+            match fs::openat2(
+                &parent_dir,
+                candidate.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                mode,
+                RESOLVE,
+            ) {
+                Ok(fd) => break (candidate, File::from(fd)),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(io_error("create copy-up file", error)),
+            }
+        };
+        let written = (|| {
+            fs::fchmod(&file, mode).map_err(|e| io_error("set copy-up file mode", e))?;
+            for chunk in content.chunks(8192) {
+                file.write_all(chunk)
+                    .map_err(|e| io_error("write copy-up file", e))?;
+            }
+            sync(&file)?;
+            let stat = fs::fstat(&file).map_err(|e| io_error("inspect copy-up file", e))?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+                || stat.st_nlink != 1
+                || stat.st_size < 0
+                || stat.st_size as u64 != content.len() as u64
+            {
+                return Err(HostRefusal::AliasedEntry(path.clone()));
+            }
+            drop(file);
+            fs::renameat(
+                &parent_dir,
+                tmp_name.as_str(),
+                &parent_dir,
+                os(path.file_name()),
+            )
+            .map_err(|e| io_error("publish copy-up file", e))?;
+            sync(&parent_dir)
+        })();
+        if let Err(error) = written {
+            let _ = fs::unlinkat(&parent_dir, tmp_name.as_str(), AtFlags::empty());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Re-verify every still-attached read-only shared hardlink in this
+    /// workspace against its immutable mode, inode identity, length, mtime,
+    /// and cryptographic SHA-256 content key.
+    pub fn verify_shared_hardlinks(
+        &self,
+        cancelled: &dyn Fn(HostEpoch) -> bool,
+    ) -> Result<(), HostRefusal> {
+        let known_shared = self.known_shared_inodes();
+        for (index, (path, rec)) in self.shared_hardlinks.iter().enumerate() {
+            checkpoint(cancelled, HostEpoch::ValidatingLinkCopy(index))?;
+            let is_output = self.plan.outputs.contains(path);
+            let mut file = match open(&self.root, path.as_bytes(), OFlags::RDONLY) {
+                Err(HostRefusal::Io {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }) if is_output => continue,
+                Err(HostRefusal::Io {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }) => return Err(HostRefusal::UndeclaredChange(path.clone())),
+                result => result?,
+            };
+            let stat =
+                fs::fstat(&file).map_err(|e| io_error("inspect shared hardlink input", e))?;
+            if (stat.st_dev, stat.st_ino) != (rec.dev, rec.ino) {
+                if !is_output {
+                    return Err(HostRefusal::UndeclaredChange(path.clone()));
+                }
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(HostRefusal::UnsupportedEntry(path.clone()));
+                }
+                if stat.st_nlink != 1 || known_shared.contains(&(stat.st_dev, stat.st_ino)) {
+                    return Err(HostRefusal::AliasedEntry(path.clone()));
+                }
+                continue;
+            }
+            if !matches_shared_hardlink(&stat, rec) {
+                return Err(HostRefusal::SharedInputCorrupt);
+            }
+            verify_reader_cas_content_key(
+                &mut file,
+                rec.length,
+                rec.file_mode,
+                &rec.content_key,
+                &|| checkpoint(cancelled, HostEpoch::ValidatingLinkCopy(index)),
+            )?;
+            let after =
+                fs::fstat(&file).map_err(|e| io_error("recheck shared hardlink input", e))?;
+            if !matches_shared_hardlink(&after, rec) {
+                return Err(HostRefusal::SharedInputCorrupt);
+            }
+        }
+        Ok(())
+    }
+
     /// Read one explicitly selected regular output for immutable artifact custody.
     /// The caller owns the output contract, cumulative byte budget and proof of
     /// process quiescence. This does not import edits or grant cache reuse. Reads
@@ -819,11 +1284,14 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         self.verify_opaque_inputs(cancelled)?;
         checkpoint(cancelled, HostEpoch::Importing(0))?;
         check_marker(&self.root, &self.plan.marker)?;
-        let result = read_regular(
+        let known_shared = self.known_shared_inodes();
+        let result = read_regular_checked(
             &self.root,
             path,
             maximum_bytes,
             &mut BTreeSet::new(),
+            self.shared_hardlinks.get(path),
+            &known_shared,
             &|| checkpoint(cancelled, HostEpoch::Importing(0)),
         )?;
         checkpoint(cancelled, HostEpoch::Imported)?;
@@ -832,11 +1300,11 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         Ok(result)
     }
 
-    /// Recheck opaque submodule and projected file-link inputs after tools
-    /// quiesce. Gitlink directories must remain empty. Link copies and their
-    /// targets must retain exact source bytes, read-only modes and pinned inode
-    /// identities. This follows no host link and authorizes no Git edit.
-    /// Workflow controllers call this before accepting a job's result even
+    /// Recheck opaque submodule, projected file-link, and shared hardlink inputs
+    /// after tools quiesce. Gitlink directories must remain empty. Link copies
+    /// and shared hardlinks must retain exact source bytes, read-only modes and
+    /// pinned inode identities. This follows no host link and authorizes no Git
+    /// edit. Workflow controllers call this before accepting a job's result even
     /// when the job emits no artifact or imported edit.
     pub fn verify_opaque_inputs(
         &self,
@@ -848,7 +1316,8 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
             &self.plan.file_links,
             &self.plan.manifest,
             cancelled,
-        )
+        )?;
+        self.verify_shared_hardlinks(cancelled)
     }
 
     /// Read a declared output set at quiescence and return an all-or-nothing
@@ -884,6 +1353,7 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
             .cloned()
             .collect();
         let mut aliases = BTreeSet::new();
+        let known_shared = self.known_shared_inodes();
         let mut total = 0_usize;
         let mut changed_bytes = 0_u64;
         let remaining_bytes =
@@ -894,11 +1364,13 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
         for (index, path) in paths.iter().enumerate() {
             checkpoint(cancelled, HostEpoch::Importing(index))?;
             let remaining = self.plan.limits.max_payload_bytes.saturating_sub(total);
-            let current = read_regular(
+            let current = read_regular_checked(
                 &self.root,
                 path,
                 remaining.min(self.plan.limits.max_entry_bytes),
                 &mut aliases,
+                self.shared_hardlinks.get(path),
+                &known_shared,
                 &|| checkpoint(cancelled, HostEpoch::Importing(index)),
             )?;
             if let Some((body, _)) = &current {
@@ -967,6 +1439,8 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
             copied_bytes: self.copied_bytes,
             metadata_bytes: self.metadata_bytes,
             shared_host_bytes: self.shared_host_bytes,
+            copy_up_operations: self.copy_up_operations,
+            copy_up_bytes: self.copy_up_bytes,
             imported_bytes: self.imported_bytes,
             created_entries: self.created_entries,
             imported_entries: self.imported_entries,
@@ -1225,11 +1699,131 @@ fn check_marker(root: &File, expected: &[u8]) -> Result<(), HostRefusal> {
     }
     Ok(())
 }
+fn matches_shared_hardlink(stat: &fs::Stat, rec: &SharedHardlinkRecord) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        && (stat.st_dev, stat.st_ino) == (rec.dev, rec.ino)
+        && stat.st_mode & 0o7777 == rec.mode_bits
+        && stat.st_mode & 0o222 == 0
+        && stat.st_size >= 0
+        && stat.st_size as u64 == rec.length
+        && i64::from(stat.st_mtime) == rec.mtime
+        && u64::from(stat.st_mtime_nsec) == rec.mtime_nsec
+}
+
+fn allocated_bytes(stat: &fs::Stat) -> u64 {
+    u64::try_from(stat.st_blocks)
+        .unwrap_or(0)
+        .saturating_mul(512)
+}
+
+fn record_dir_footprint(
+    stat: &fs::Stat,
+    seen_dirs: &mut BTreeSet<(u64, u64)>,
+    footprint: &mut PhysicalHostFootprint,
+) -> Result<(), HostRefusal> {
+    if seen_dirs.insert((stat.st_dev, stat.st_ino)) {
+        let blocks = allocated_bytes(stat);
+        footprint.directory_inodes = footprint
+            .directory_inodes
+            .checked_add(1)
+            .ok_or(HostRefusal::ResourceLimit)?;
+        footprint.directory_allocated_bytes = footprint
+            .directory_allocated_bytes
+            .checked_add(blocks)
+            .ok_or(HostRefusal::ResourceLimit)?;
+        footprint.total_allocated_bytes = footprint
+            .total_allocated_bytes
+            .checked_add(blocks)
+            .ok_or(HostRefusal::ResourceLimit)?;
+    }
+    Ok(())
+}
+
+fn measure_children(
+    dir: &File,
+    seen_files: &mut BTreeSet<(u64, u64)>,
+    seen_dirs: &mut BTreeSet<(u64, u64)>,
+    footprint: &mut PhysicalHostFootprint,
+    remaining: &mut usize,
+    depth: usize,
+) -> Result<(), HostRefusal> {
+    if depth > 64 {
+        return Err(HostRefusal::ResourceLimit);
+    }
+    let entries =
+        fs::Dir::read_from(dir).map_err(|e| io_error("enumerate footprint entries", e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error("read footprint entry", e))?;
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        *remaining = remaining.checked_sub(1).ok_or(HostRefusal::ResourceLimit)?;
+        let stat = fs::statat(dir, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| io_error("inspect footprint entry", e))?;
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                let child = open(dir, name, OFlags::RDONLY | OFlags::DIRECTORY)?;
+                record_dir_footprint(&stat, seen_dirs, footprint)?;
+                measure_children(
+                    &child,
+                    seen_files,
+                    seen_dirs,
+                    footprint,
+                    remaining,
+                    depth + 1,
+                )?;
+            }
+            FileType::RegularFile => {
+                footprint.file_links = footprint
+                    .file_links
+                    .checked_add(1)
+                    .ok_or(HostRefusal::ResourceLimit)?;
+                if seen_files.insert((stat.st_dev, stat.st_ino)) {
+                    let blocks = allocated_bytes(&stat);
+                    let logical = u64::try_from(stat.st_size).unwrap_or(0);
+                    footprint.unique_file_inodes = footprint
+                        .unique_file_inodes
+                        .checked_add(1)
+                        .ok_or(HostRefusal::ResourceLimit)?;
+                    footprint.unique_file_logical_bytes = footprint
+                        .unique_file_logical_bytes
+                        .checked_add(logical)
+                        .ok_or(HostRefusal::ResourceLimit)?;
+                    footprint.unique_file_allocated_bytes = footprint
+                        .unique_file_allocated_bytes
+                        .checked_add(blocks)
+                        .ok_or(HostRefusal::ResourceLimit)?;
+                    footprint.total_allocated_bytes = footprint
+                        .total_allocated_bytes
+                        .checked_add(blocks)
+                        .ok_or(HostRefusal::ResourceLimit)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn read_regular(
     root: &File,
     path: &TreePath,
     limit: usize,
     aliases: &mut BTreeSet<(u64, u64)>,
+    checkpoint: &dyn Fn() -> Result<(), HostRefusal>,
+) -> Result<Option<(Vec<u8>, FileMode)>, HostRefusal> {
+    let empty_shared = BTreeSet::new();
+    read_regular_checked(root, path, limit, aliases, None, &empty_shared, checkpoint)
+}
+
+fn read_regular_checked(
+    root: &File,
+    path: &TreePath,
+    limit: usize,
+    aliases: &mut BTreeSet<(u64, u64)>,
+    expected_shared: Option<&SharedHardlinkRecord>,
+    known_shared: &BTreeSet<(u64, u64)>,
     checkpoint: &dyn Fn() -> Result<(), HostRefusal>,
 ) -> Result<Option<(Vec<u8>, FileMode)>, HostRefusal> {
     let mut file = match open(root, path.as_bytes(), OFlags::RDONLY) {
@@ -1240,8 +1834,22 @@ fn read_regular(
         result => result?,
     };
     let before = fs::fstat(&file).map_err(|e| io_error("inspect output", e))?;
-    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile || before.st_nlink != 1 {
+    if FileType::from_raw_mode(before.st_mode) != FileType::RegularFile {
         return Err(HostRefusal::UnsupportedEntry(path.clone()));
+    }
+    let matched_shared =
+        expected_shared.filter(|rec| (before.st_dev, before.st_ino) == (rec.dev, rec.ino));
+    if let Some(rec) = matched_shared {
+        if !matches_shared_hardlink(&before, rec) {
+            return Err(HostRefusal::SharedInputCorrupt);
+        }
+    } else {
+        if known_shared.contains(&(before.st_dev, before.st_ino)) {
+            return Err(HostRefusal::AliasedEntry(path.clone()));
+        }
+        if before.st_nlink != 1 {
+            return Err(HostRefusal::UnsupportedEntry(path.clone()));
+        }
     }
     // Git records the owner's executable bit, not the host's umask-derived
     // group/other read-write permissions. Those ordinary permissions do not
@@ -1260,7 +1868,9 @@ fn read_regular(
     if size > limit {
         return Err(HostRefusal::ResourceLimit);
     }
-    remember_inode(&file, path, aliases)?;
+    if matched_shared.is_none() {
+        remember_inode(&file, path, aliases)?;
+    }
     let mut body = Vec::new();
     body.try_reserve_exact(size)
         .map_err(|_| HostRefusal::ResourceLimit)?;
@@ -1281,28 +1891,48 @@ fn read_regular(
     let after = fs::fstat(&file).map_err(|e| io_error("recheck output", e))?;
     let named = open(root, path.as_bytes(), OFlags::RDONLY)?;
     let named = fs::fstat(&named).map_err(|e| io_error("recheck output path", e))?;
-    if (
-        before.st_dev,
-        before.st_ino,
-        before.st_size,
-        before.st_mode,
-        before.st_nlink,
-        before.st_mtime,
-        before.st_mtime_nsec,
-        before.st_ctime,
-        before.st_ctime_nsec,
-    ) != (
-        after.st_dev,
-        after.st_ino,
-        after.st_size,
-        after.st_mode,
-        after.st_nlink,
-        after.st_mtime,
-        after.st_mtime_nsec,
-        after.st_ctime,
-        after.st_ctime_nsec,
-    ) || (after.st_dev, after.st_ino) != (named.st_dev, named.st_ino)
-    {
+    let stable = if let Some(rec) = matched_shared {
+        matches_shared_hardlink(&after, rec)
+            && (
+                before.st_dev,
+                before.st_ino,
+                before.st_size,
+                before.st_mode,
+                before.st_mtime,
+                before.st_mtime_nsec,
+            ) == (
+                after.st_dev,
+                after.st_ino,
+                after.st_size,
+                after.st_mode,
+                after.st_mtime,
+                after.st_mtime_nsec,
+            )
+            && (after.st_dev, after.st_ino) == (named.st_dev, named.st_ino)
+    } else {
+        (
+            before.st_dev,
+            before.st_ino,
+            before.st_size,
+            before.st_mode,
+            before.st_nlink,
+            before.st_mtime,
+            before.st_mtime_nsec,
+            before.st_ctime,
+            before.st_ctime_nsec,
+        ) == (
+            after.st_dev,
+            after.st_ino,
+            after.st_size,
+            after.st_mode,
+            after.st_nlink,
+            after.st_mtime,
+            after.st_mtime_nsec,
+            after.st_ctime,
+            after.st_ctime_nsec,
+        ) && (after.st_dev, after.st_ino) == (named.st_dev, named.st_ino)
+    };
+    if !stable {
         return Err(HostRefusal::ChangedDuringRead(path.clone()));
     }
     Ok(Some((body, mode)))

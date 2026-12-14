@@ -320,3 +320,237 @@ fn unsupported_classifier_does_not_hide_io_permission_or_storage_failure() {
     assert!(!unsupported(rustix::io::Errno::ACCESS));
     assert!(!unsupported(rustix::io::Errno::PERM));
 }
+
+fn cas_plan(bytes: u64, entries: u64, policy: SharedInputPolicy) -> SharedInputCachePlan {
+    SharedInputCachePlan {
+        reservation: SharedInputCacheReservation {
+            scope: [9; 32],
+            max_bytes: bytes,
+            max_entries: entries,
+            policy,
+        },
+    }
+}
+
+#[test]
+fn cas_hardlink_cache_shares_inodes_segregates_modes_and_reaps_on_close() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = Scratch::new();
+    let body = b"identical payload across regular and executable inputs";
+    let plan = cas_plan(
+        (body.len() as u64) * 2,
+        10,
+        SharedInputPolicy::RequireHardlink,
+    );
+    assert_eq!(
+        plan.budget().get(Grade::FileDescriptors),
+        CAS_DESCRIPTOR_BUDGET
+    );
+    let (mut cache, ledger) = cache(&scratch, plan);
+    let cas_name = cache
+        .cas_dir_name()
+        .expect("CAS directory must exist under RequireHardlink")
+        .to_owned();
+    assert!(scratch.0.join(&cas_name).is_dir());
+
+    let p_reg1 = TreePath::parse_default(b"reg1.txt").unwrap();
+    let p_reg2 = TreePath::parse_default(b"reg2.txt").unwrap();
+    let p_exec = TreePath::parse_default(b"run.sh").unwrap();
+
+    let (_, m_reg1) = cache
+        .materialize_input(
+            MaterializeInputRequest {
+                root: &scratch.root(),
+                path: &p_reg1,
+                body,
+                file_mode: FileMode::Regular,
+                mode: Mode::RUSR | Mode::WUSR,
+                source_oid: Some(&[1; 20]),
+                allow_hardlink: true,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+    let (_, m_reg2) = cache
+        .materialize_input(
+            MaterializeInputRequest {
+                root: &scratch.root(),
+                path: &p_reg2,
+                body,
+                file_mode: FileMode::Regular,
+                mode: Mode::RUSR | Mode::WUSR,
+                source_oid: Some(&[1; 20]),
+                allow_hardlink: true,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+    let (_, m_exec) = cache
+        .materialize_input(
+            MaterializeInputRequest {
+                root: &scratch.root(),
+                path: &p_exec,
+                body,
+                file_mode: FileMode::Executable,
+                mode: Mode::RWXU,
+                source_oid: Some(&[1; 20]),
+                allow_hardlink: true,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+
+    let MaterializedInput::Hardlinked(rec_reg1) = m_reg1 else {
+        panic!("expected Hardlinked for reg1");
+    };
+    let MaterializedInput::Hardlinked(rec_reg2) = m_reg2 else {
+        panic!("expected Hardlinked for reg2");
+    };
+    let MaterializedInput::Hardlinked(rec_exec) = m_exec else {
+        panic!("expected Hardlinked for exec");
+    };
+    assert_eq!((rec_reg1.dev, rec_reg1.ino), (rec_reg2.dev, rec_reg2.ino));
+    assert_ne!(
+        (rec_reg1.dev, rec_reg1.ino),
+        (rec_exec.dev, rec_exec.ino),
+        "regular and executable entries with identical bytes must not alias inodes"
+    );
+    assert_eq!(rec_reg1.mode_bits, 0o400);
+    assert_eq!(rec_exec.mode_bits, 0o500);
+
+    let meta_reg1 = std_fs::metadata(scratch.0.join("reg1.txt")).unwrap();
+    let meta_exec = std_fs::metadata(scratch.0.join("run.sh")).unwrap();
+    assert_eq!(meta_reg1.mode() & 0o777, 0o400);
+    assert_eq!(meta_reg1.nlink(), 3); // CAS + reg1 + reg2
+    assert_eq!(meta_exec.mode() & 0o777, 0o500);
+    assert_eq!(meta_exec.nlink(), 2); // CAS + run.sh
+    assert_eq!(cache.verify_cas_integrity().unwrap(), 2);
+    assert_eq!(cache.stats().seeded_entries, 2);
+    assert_eq!(cache.stats().hardlink_operations, 3);
+    assert_eq!(cache.stats().hardlinked_bytes, (body.len() as u64) * 3);
+
+    let receipt = close(cache, ledger);
+    assert!(
+        !scratch.0.join(&cas_name).exists(),
+        "CAS directory must be reaped on cache close"
+    );
+    assert_eq!(receipt.stats.hardlink_operations, 3);
+    assert_eq!(std_fs::read(scratch.0.join("reg1.txt")).unwrap(), body);
+    assert_eq!(std_fs::read(scratch.0.join("run.sh")).unwrap(), body);
+}
+
+#[test]
+fn cas_hardlink_cache_detects_tampering_and_cancels_cleanly() {
+    let scratch = Scratch::new();
+    let body = vec![42_u8; CHUNK * 3 + 7];
+    let plan = cas_plan(body.len() as u64, 4, SharedInputPolicy::RequireHardlink);
+    let (mut cache1, ledger) = cache(&scratch, plan);
+    let cas_name = cache1.cas_dir_name().unwrap().to_owned();
+
+    // Cancelled seed cleans temp file, poisons cache, and reaps cleanly on close.
+    let calls = Cell::new(0);
+    let cancel = || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 7 {
+            Err(HostRefusal::Cancelled(HostEpoch::Writing(0)))
+        } else {
+            Ok(())
+        }
+    };
+    let path = TreePath::parse_default(b"cancelled").unwrap();
+    assert_eq!(
+        cache1
+            .materialize_input(
+                MaterializeInputRequest {
+                    root: &scratch.root(),
+                    path: &path,
+                    body: &body,
+                    file_mode: FileMode::Regular,
+                    mode: Mode::RUSR | Mode::WUSR,
+                    source_oid: None,
+                    allow_hardlink: true,
+                },
+                &cancel,
+            )
+            .unwrap_err(),
+        HostRefusal::Cancelled(HostEpoch::Writing(0))
+    );
+    assert!(!scratch.0.join("cancelled").exists());
+    assert_eq!(
+        std_fs::read_dir(scratch.0.join(&cas_name)).unwrap().count(),
+        0,
+        "aborted seed temp file must be cleaned up"
+    );
+    assert_eq!(
+        cache1
+            .materialize_input(
+                MaterializeInputRequest {
+                    root: &scratch.root(),
+                    path: &path,
+                    body: &body,
+                    file_mode: FileMode::Regular,
+                    mode: Mode::RUSR | Mode::WUSR,
+                    source_oid: None,
+                    allow_hardlink: true,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+        HostRefusal::SharedInputCacheUnusable
+    );
+    close(cache1, ledger);
+    assert!(!scratch.0.join(&cas_name).exists());
+
+    // Tampering with a sealed CAS entry triggers SharedInputCorrupt.
+    let (mut cache2, ledger2) = cache(
+        &scratch,
+        cas_plan(body.len() as u64, 4, SharedInputPolicy::RequireHardlink),
+    );
+    let cas_name2 = cache2.cas_dir_name().unwrap().to_owned();
+    let p1 = TreePath::parse_default(b"ok1").unwrap();
+    cache2
+        .materialize_input(
+            MaterializeInputRequest {
+                root: &scratch.root(),
+                path: &p1,
+                body: &body,
+                file_mode: FileMode::Regular,
+                mode: Mode::RUSR | Mode::WUSR,
+                source_oid: None,
+                allow_hardlink: true,
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+    let entry_path = std_fs::read_dir(scratch.0.join(&cas_name2))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std_fs::set_permissions(&entry_path, std_fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        cache2.verify_cas_integrity(),
+        Err(HostRefusal::SharedInputCorrupt)
+    );
+    let p2 = TreePath::parse_default(b"ok2").unwrap();
+    assert_eq!(
+        cache2
+            .materialize_input(
+                MaterializeInputRequest {
+                    root: &scratch.root(),
+                    path: &p2,
+                    body: &body,
+                    file_mode: FileMode::Regular,
+                    mode: Mode::RUSR | Mode::WUSR,
+                    source_oid: None,
+                    allow_hardlink: true,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+        HostRefusal::SharedInputCorrupt
+    );
+    close(cache2, ledger2);
+}

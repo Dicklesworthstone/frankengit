@@ -151,6 +151,9 @@ impl FileLinksPlan {
     pub(super) fn is_empty(&self) -> bool {
         self.protected.is_empty()
     }
+    pub(super) fn is_protected(&self, path: &TreePath) -> bool {
+        self.protected.contains_key(path.as_bytes())
+    }
 
     pub(super) fn authorize(
         &self,
