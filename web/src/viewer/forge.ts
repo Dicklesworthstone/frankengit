@@ -1,7 +1,7 @@
 // Reads what one `fg serve-http` forge publishes, for the page generator: its advertised refs
 // (the Git ref advertisement a clone starts with), its native Forge Source API (whole-tree,
 // last-changes, commit-range, commit-diff, blob, tag inspection, pull diff), and its issues and
-// pull requests. Every read uses a read-only credential, and every page of a listing is pinned to
+// pull requests. Reads may be anonymous for public generation; every page of a listing is pinned to
 // the snapshot token of its first page, so one generation never mixes two forge heads.
 import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
@@ -12,6 +12,7 @@ export type { Commit, Person, Ref, TreeEntry };
 export interface Forge {
   /** http://127.0.0.1:8092/<repository id>.git */
   url: string;
+  /** Empty for public-only generation; credentials are reserved for visibility probes there. */
   token: string;
   /** Optional observer for per-endpoint request and retry accounting. */
   onRequest?: (path: string, outcome: number | "reset", retried?: boolean) => void;
@@ -72,12 +73,13 @@ async function get(forge: Forge, path: string, accept = "application/json"): Pro
     try {
       r = await fetch(forge.url + path, {
         headers: {
-          authorization: `Bearer ${forge.token}`,
+          ...(forge.token ? { authorization: `Bearer ${forge.token}` } : {}),
           accept,
           connection: "close",
           "user-agent": UA,
         },
         signal: AbortSignal.timeout(180_000),
+        redirect: "manual",
       });
     } catch (err) {
       if (isRetryableTransportError(err) && attempt < MAX_READ_RETRIES) {
@@ -437,7 +439,7 @@ async function postFormBody(
       r = await fetch(forge.url + path, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${forge.token}`,
+          ...(forge.token ? { authorization: `Bearer ${forge.token}` } : {}),
           accept: "application/json",
           "content-type": "application/x-www-form-urlencoded",
           connection: "close",
@@ -445,6 +447,7 @@ async function postFormBody(
         },
         body,
         signal: AbortSignal.timeout(180_000),
+        redirect: "manual",
       });
     } catch (err) {
       if (isRetryableTransportError(err) && attempt < MAX_READ_RETRIES) {

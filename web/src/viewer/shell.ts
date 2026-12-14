@@ -1,8 +1,11 @@
 // The frame every forge page shares, its stylesheet and its one small script. The Worker puts a
 // generated page fragment inside this frame on each request, so a design change ships with the
 // Worker and never requires the pages to be generated again.
+import type { RepositoryBinding } from "../visibility";
 
 export interface Chrome {
+  /** Provenance only: serving still requires fg's current public-visibility answer. */
+  repository?: RepositoryBinding;
   slug: string;
   owner: string;
   name: string;

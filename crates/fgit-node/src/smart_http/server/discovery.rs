@@ -436,9 +436,9 @@ fn collect_public_head(
         // Closing retains authorized recovery reads without public listing.
         if effective_visibility(ownership.as_ref(), access.as_ref())
             != Some(RepositoryVisibility::Public)
-            || owner_account.as_ref().is_some_and(|owner| {
-                owner.lifecycle.is_closing() || owner.lifecycle.is_deleted()
-            })
+            || owner_account
+                .as_ref()
+                .is_some_and(|owner| owner.lifecycle.is_closing() || owner.lifecycle.is_deleted())
         {
             continue;
         }
