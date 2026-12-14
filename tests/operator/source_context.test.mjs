@@ -57,6 +57,25 @@ test('a visible prefix rules out a later occurrence without making a whole-blob 
   assert.throws(() => validate(raw, q), { code: 'context_excerpt_anchor_mismatch' });
 });
 
+for (const format of ['sha1', 'sha256']) {
+  test(format + ': an earlier complete word in a disjoint excerpt contradicts the retained posting', () => {
+    const q = input(format, { terms: ['x', 'z'], limits: { context_radius_bytes: 4 } });
+    // The first window is [4, 13). A clipped prefix or suffix is not a complete word.
+    for (const [window, reject] of [['  Z x    ', true], ['z   x    ', false], ['    x   z', false], [' az x    ', false]]) {
+      const bytes = 'aaaa' + window + 'bbbb     z';
+      const raw = report(q, [{ path: 'a', bytes }]);
+      const offset = bytes.lastIndexOf('z'), file = raw.files[0];
+      raw.retrieval.content.hits[0].spans[1].byte_offset = offset;
+      file.anchors = [8, offset].map(byte_offset => ({ channel: 'content', byte_offset, byte_length: 1 }));
+      file.excerpts = [{ byte_offset: 4, untrusted_bytes_hex: hex(window) },
+        { byte_offset: offset - 4, untrusted_bytes_hex: hex(bytes.slice(offset - 4)) }];
+      raw.excerpt_bytes = 14;
+      if (reject) assert.throws(() => validate(raw, q), { code: 'context_excerpt_anchor_mismatch' });
+      else assert.deepEqual(validate(raw, q).full_blob_hash_verified_paths, []);
+    }
+  });
+}
+
 test('cancellation during a first-word scan propagates unchanged at every checkpoint', () => {
   const q = input('sha1', { limits: { context_radius_bytes: 4096 } });
   const raw = report(q, [{ path: 'recover.rs', bytes: ' '.repeat(4096) + 'recover' }]);

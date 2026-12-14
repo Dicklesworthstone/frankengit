@@ -1,7 +1,8 @@
 // Bounded, inert source excerpts from the native source/context-initial read.
 // The caller MUST validate reply.retrieval with initialReply before this join.
 // Partial excerpts do not independently prove a Git OID or grant agent authority.
-import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, verifyUnicodeExcerpt } from './search-context-verify.mjs';
+import { MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, hasEarlierWord, verifyUnicodeExcerpt } from './search-context-verify.mjs';
+import { unhex } from './pulls-core.mjs';
 import { CURRENT_INDEX_SOURCE } from './search-current.mjs';
 export const CONTEXT_PROFILE = 'source-initial-context-v1';
 export const CONTEXT_RANKED_PROFILE = 'context-weighted-rrf-q16-v1';
@@ -313,6 +314,8 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
     const expected = windows(file.witnesses, bytes, limits.radiusBytes);
     totalWindows += expected.length;
     if (totalWindows > MAX_WINDOWS || !Array.isArray(raw.excerpts) || raw.excerpts.length !== expected.length) reject('window budget or shape changed.');
+    const content = file.witnesses.filter(w => w.channel === 'content')
+      .map(w => ({ offset: w.offset, word: decode(w.expected) }));
     const excerpts = raw.excerpts.map((excerpt, e) => {
       checkpoint();
       object(excerpt, ['byte_offset', 'untrusted_bytes_hex', ...(labelled ? ['position_domain', 'lineage_commitment'] : [])]);
@@ -326,6 +329,9 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
           witnessBytes(witness, value, start, bytes, unicode);
         }
       }
+      if (content.some(w => w.offset > start) && hasEarlierWord(unhex(value, end - start), start, unicode, content, checkpoint)) {
+        reject('excerpt contains an earlier complete word.');
+      }
       return { offset: start, bytesHex: value,
         ...(labelled ? { lineageCommitment: raw.lineage_commitment, positionDomain: 'source-blob-bytes' } : {}) };
     });
@@ -335,7 +341,7 @@ export function contextReply(reply, retrieval, input, checkpoint = () => {}) {
         ...(labelled ? { authorizationLabel: anchor.authorization_label, positionDomain: anchor.position_domain } : {}) })), excerpts };
   });
   if (reply.source_bytes_read !== sourceBytes || reply.excerpt_bytes !== excerptBytes) reject('aggregate byte accounting changed.');
-  if (retrieval.symbols.state === 'available') checkSymbolBytes(retrieval.symbols.result, files);
+  if (retrieval.symbols.state === 'available') checkSymbolBytes(retrieval.symbols.result, files, checkpoint);
   checkpoint();
   return { profile, selection: limits.selection, ...(selected.ranking ? { ranking: selected.ranking } : {}), complete: reply.complete, candidateFiles: selected.candidateFiles,
     omittedFiles: selected.candidateFiles - number, sourceBlobsRead: number, sourceBytesRead: sourceBytes,

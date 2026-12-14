@@ -6,7 +6,7 @@ import { request as httpsRequest } from 'node:https';
 import { isCredentialToken } from './credential_token.mjs';
 import { CURRENT_INDEX_SOURCE, UNICODE, contextProvenance } from './source_context_provenance.mjs';
 import { referenceField, sourceReference } from '../../crates/fgit-node/src/smart_http/server/browser/source-reference.mjs';
-import { verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
+import { hasEarlierWord, verifyWordSpans } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 
 // Match the persistent symbol corpus profile without widening per-file tables
 // or any initial query, response, work, source-byte or excerpt allowance.
@@ -683,15 +683,10 @@ export function validate(reply, input, check = () => {}) {
       // r# was checked in the native row excerpt. A zero-radius hydration
       // may exclude it; no independent partial-blob hash proof is claimed.
     }
-    // Only a window starting at byte zero can establish a first occurrence.
-    // Keep the original query order even if a later window holds other terms.
-    if (content.length && merged[0][0] === 0) {
-      const visible = content.filter(w => w.offset + w.length <= merged[0][1]);
-      if (visible.length) {
-        const prefixWords = { tokenProfile: q.token_profile, termsHex: visible.map(w => w.word.toString('hex')) };
-        const spans = visible.map(({ offset, length }, queryIndex) => ({ queryIndex, offset, length }));
-        firstWords(bytes[0], prefixWords, spans, check, 'context_excerpt_anchor_mismatch');
-      }
+    // No window proves absence in an unseen prefix. Any window can expose a
+    // complete earlier occurrence, including one retained for another term.
+    for (let j = 0; j < merged.length; j++) {
+      if (hasEarlierWord(bytes[j], merged[j][0], unicode, content, check)) fail('context_excerpt_anchor_mismatch');
     }
     if (merged.length === 1 && merged[0][0] === 0 && merged[0][1] === file.source_bytes) {
       const actual = createHash(q.scope.object_format).update(`blob ${file.source_bytes}\0`).update(bytes[0]).digest('hex');

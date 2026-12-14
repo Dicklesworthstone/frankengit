@@ -10,14 +10,26 @@ const reject = message => { throw new Error(`Context verification: ${message}`);
 
 // Matches are in raw path order. A file contributes its furthest excerpt
 // end until a lexical receipt or a pinned read supplies the actual length.
-export function checkSymbolBytes(result, files = []) {
-  const sizes = new Map(files.map(file => [file.pathHex, file.sourceBytes]));
+export function checkSymbolBytes(result, files = [], check = () => {}) {
+  const selected = new Map(files.map(file => [file.pathHex, file]));
   let previous = null, extent = 0, total = 0;
   for (const hit of result.hits) {
     if (hit.pathHex !== previous) { previous = hit.pathHex; extent = 0; }
     const end = hit.excerptOffset + hit.excerptHex.length / 2;
-    const size = sizes.get(hit.pathHex) ?? hit.contentBytes ?? end;
+    const file = selected.get(hit.pathHex);
+    const size = file?.sourceBytes ?? hit.contentBytes ?? end;
     if (end > size) reject('Declaration excerpt exceeds the file length.');
+    // The declaration can cover several separate hydration windows. Compare
+    // only their intersections, including bytes outside the identifier.
+    for (const part of file?.excerpts ?? []) {
+      check();
+      const start = Math.max(hit.excerptOffset, part.offset);
+      const stop = Math.min(end, part.offset + part.bytesHex.length / 2);
+      if (start < stop && hit.excerptHex.slice(2 * (start - hit.excerptOffset), 2 * (stop - hit.excerptOffset)) !==
+          part.bytesHex.slice(2 * (start - part.offset), 2 * (stop - part.offset))) {
+        reject('Declaration excerpt differs from the selected source bytes.');
+      }
+    }
     if (size > extent) { total += size - extent; extent = size; }
   }
   if (total > result.stats.sourceBytes) reject('Declaration source bytes exceed the indexed corpus.');
@@ -106,6 +118,50 @@ function* wordSpanScan(actual, query, spans, check, positions = null) {
     if (wanted.has(text)) reject('duplicate lexical word.');
     wanted.set(text, i);
   }
+  yield* scanWords(actual, unicode, wanted, check, (i, start, end, line, lineStart, text) => {
+    const span = spans[i];
+    if (span?.queryIndex !== i || span.offset !== start || span.length !== end - start) {
+      reject('lexical spans do not reproduce the first complete words.');
+    }
+    if (positions) positions[i] = { line, column: start - lineStart + 1 };
+    wanted.delete(text);
+    return !wanted.size;
+  });
+  if (wanted.size) reject('missing first complete words in the verified bytes.');
+}
+
+// An excerpt can disprove a claimed first position even when the prefix of
+// the file is unavailable. Only count words with both boundaries visible.
+// An initial run of up to three continuation bytes can finish a word scalar
+// started before this window. A final incomplete lead can start one after it.
+export function hasEarlierWord(actual, offset, unicode, witnesses, check) {
+  const wanted = new Map();
+  for (const witness of witnesses) {
+    if (witness.offset > offset) wanted.set(decoder.decode(witness.word), witness.offset);
+  }
+  if (!wanted.size) return false;
+  let firstKnownStart = 0;
+  if (offset > 0) {
+    if (unicode) {
+      while (firstKnownStart < 3 && (actual[firstKnownStart] & 0xc0) === 0x80) firstKnownStart++;
+    }
+    firstKnownStart++;
+  }
+  let found = false;
+  const scan = scanWords(actual, unicode, wanted, check, (claimed, start, end) => {
+    if (start < firstKnownStart || start + offset >= claimed || end === actual.length) return false;
+    // Streaming decode holds back an incomplete scalar, but emits a
+    // replacement for malformed bytes, which are genuine word delimiters.
+    if (unicode && actual.length - end <= 3 && actual[end] >= 0xc2 &&
+        new TextDecoder('utf-8', { ignoreBOM: true }).decode(actual.subarray(end), { stream: true }) === '') return false;
+    found = true;
+    return true;
+  });
+  while (!scan.next().done) check();
+  return found;
+}
+
+function* scanWords(actual, unicode, wanted, check, match) {
   const maximum = unicode ? MAX_SOURCE_WORD_BYTES : 128;
   let line = 1, lineStart = 0;
   let start = -1, nextCheck = 0, nextYield = SCAN_INTERVAL, text = '';
@@ -137,17 +193,8 @@ function* wordSpanScan(actual, query, spans, check, positions = null) {
       } else if (start >= 0) {
         if (at - start <= maximum) {
           const i = wanted.get(text);
-          if (i !== undefined) {
-            const span = spans[i];
-            if (span?.queryIndex !== i || span.offset !== start || span.length !== at - start) {
-              reject('lexical spans do not reproduce the first complete words.');
-            }
-            // The word ends before this delimiter. Record the position before
-            // counting a terminating LF, in query order and original bytes.
-            if (positions) positions[i] = { line, column: start - lineStart + 1 };
-            wanted.delete(text);
-            if (!wanted.size) { check(); return; }
-          }
+          // Capture the position before counting a terminating LF.
+          if (i !== undefined && match(i, start, at, line, lineStart, text)) { check(); return; }
         }
         start = -1; text = '';
       }
@@ -156,7 +203,6 @@ function* wordSpanScan(actual, query, spans, check, positions = null) {
     } while (at < end);
   }
   check();
-  if (wanted.size) reject('missing first complete words in the verified bytes.');
 }
 // Raw paths are bounded to 4096 bytes and checked during reply validation.
 export function verifyWordSpans(actual, query, spans, check = () => {}) {

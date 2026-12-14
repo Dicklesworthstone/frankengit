@@ -9,6 +9,32 @@ const profile = 'unicode-word-postings-v1';
 const unicode = (terms, format = 'sha1') => input(format, { token_profile: profile, terms });
 
 for (const format of ['sha1', 'sha256']) {
+  test(format + ': a clipped scalar does not turn a word fragment into an earlier complete match', () => {
+    const limits = { context_radius_bytes: 8 };
+    const q = { ...unicode(['k', 'z'], format), limits };
+    // The window around z is [4, 21). Both 界 and k are word characters.
+    for (const [prefix, reject] of [
+      ['aaa界k     z        ', false], // starts inside 界k
+      ['            z      k界', false], // ends inside k界
+      ['aaaa  K   z        ', true], // a complete Kelvin sign folds to k
+      ['aaaa  Kx  z        ', false],
+    ]) {
+      const bytes = Buffer.from(prefix + ' '.repeat(32) + 'k');
+      assert.equal(bytes[12], 122);
+      const raw = report(input(format, { terms: ['k', 'z'], limits }), [{ path: 'a', bytes }]);
+      for (const x of [raw, raw.retrieval]) Object.assign(x, { schema_version: 2, token_profile: profile });
+      for (const c of [raw.retrieval.content, raw.retrieval.path]) Object.assign(c, { profile, schema_version: 3, token_profile: profile });
+      const last = bytes.length - 1, file = raw.files[0];
+      raw.retrieval.content.hits[0].spans[0].byte_offset = last;
+      file.anchors = [12, last].map(byte_offset => ({ channel: 'content', byte_offset, byte_length: 1 }));
+      file.excerpts = [{ byte_offset: 4, untrusted_bytes_hex: hex(bytes.subarray(4, 21)) },
+        { byte_offset: last - 8, untrusted_bytes_hex: hex(bytes.subarray(last - 8)) }];
+      raw.excerpt_bytes = 26;
+      if (reject) assert.throws(() => validate(raw, q), { code: 'context_excerpt_anchor_mismatch' });
+      else assert.deepEqual(validate(raw, q).full_blob_hash_verified_paths, []);
+    }
+  });
+
   test(format + ': a three-byte Kelvin sign precedes the matching ASCII spelling across invalid bytes', () => {
     const q = unicode(['K'], format);
     const bytes = Buffer.from([0xe2, 0x84, 0xaa, 0xff, 0x4b]);

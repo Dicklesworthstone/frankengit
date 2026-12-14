@@ -118,6 +118,19 @@ for (const [name, mutate] of [
     await assert.rejects(f.client.verifyContext(), /Load source context/);
   });
 }
+test('a disagreement outside a declaration name discards only the refinement', async t => {
+  const f = await connected(t), terminal = refined(f.wire);
+  const excerpt = terminal.answer.files[0].excerpts[0];
+  excerpt.untrusted_bytes_hex = hex('xyz') + excerpt.untrusted_bytes_hex.slice(6);
+  const pending = f.client.search(f.request, { progressive: true });
+  const rejection = assert.rejects(pending, /declaration excerpt/i);
+  f.stream.record(initial(f.wire)); f.stream.record(terminal); f.stream.close();
+  await rejection;
+  const kept = retainedInitial(f.client);
+  assert.equal(kept.symbols.result.hits[0].excerptHex, f.wire.retrieval.symbols.result.matches[0].excerpt_hex);
+  assert.equal(f.calls.length, 1);
+  await assert.rejects(f.client.verifyContext(), /Load source context/);
+});
 test('Refined still checks every ranked selection contribution', async t => {
   const f = await connected(t), terminal = refined(f.wire);
   terminal.answer.ranking.selected[0].contributions[0].score_q16++;

@@ -223,11 +223,33 @@ test('source and excerpt exhaustion refuse the whole hydration, not a shortened 
 test('cancellation checkpoints can interrupt before or during validation without mutation', () => {
   const f = fixture(), saved = copy(f); let total = 0;
   contextReply(f.reply, f.retrieval, {}, () => total++);
-  for (const stop of [1, 5, Math.floor(total / 2), total]) {
+  assert.ok(total >= 5);
+  for (let stop = 1; stop <= total; stop++) {
     let calls = 0; assert.throws(() => contextReply(f.reply, f.retrieval, {}, () => {
       if (++calls === stop) throw new Error('cancelled');
     }), /cancelled/);
+    assert.equal(calls, stop);
     assert.deepEqual(copy(f), saved);
+  }
+});
+
+test('declaration and source windows compare their exact intersection across a gap', () => {
+  const f = fixture(), file = f.reply.files[0];
+  // "pub" and "Thing" each expose one surrounding byte. The middle of
+  // "struct" is visible only in the declaration.
+  f.retrieval.content.query.termsHex = [hex('pub')];
+  f.retrieval.content.hits[0].spans = [{ queryIndex: 0, offset: 0, length: 3 }];
+  Object.assign(file.anchors[0], { byte_offset: 0, byte_length: 3 });
+  file.excerpts = [{ byte_offset: 0, untrusted_bytes_hex: hex('pub ') },
+    { byte_offset: 10, untrusted_bytes_hex: hex(' Thing;') }];
+  f.reply.excerpt_bytes = 11;
+  const limits = limitsFor(f, { radiusBytes: 1 });
+  const hit = f.retrieval.symbols.result.hits[0];
+  hit.excerptHex = hex('pub xxxxxx Thing;');
+  assert.equal(check(f, limits).files[0].excerpts.length, 2);
+  for (const changed of ['pub!xxxxxx Thing;', 'pub xxxxxx Thing!']) {
+    hit.excerptHex = hex(changed);
+    assert.throws(() => check(f, limits), /declaration excerpt/i);
   }
 });
 

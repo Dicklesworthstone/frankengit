@@ -65,6 +65,31 @@ function noResultOrCheckpoint(client) {
 }
 const current = 'current-native-v1';
 for (const format of ['sha1', 'sha256']) {
+  test(`${format}: a later posting with the same spelling and blob cannot install an Initial pin`, async t => {
+    const f = await fixture(t, { format, files: [{ path: 'a', bytes: 'Recover recover' }] });
+    const original = clone(f.wire);
+    f.wire.retrieval.content.hits[0].spans[0].byte_offset = 8;
+    f.wire.files[0].anchors[0].byte_offset = 8;
+    await assert.rejects(f.client.search(f.request), /earlier complete word/);
+    noResultOrCheckpoint(f.client);
+    f.wire = original;
+    assert.equal((await f.client.search(f.request)).context.files[0].anchors[0].offset, 0);
+    assert.equal(f.calls.length, 2);
+  });
+
+  test(`${format}: declaration and context bytes must agree beyond the highlighted name`, async t => {
+    const f = await fixture(t, { format, symbols: true });
+    const original = clone(f.wire);
+    const row = f.wire.retrieval.symbols.result.matches[0];
+    row.excerpt_hex = hex('xyz') + row.excerpt_hex.slice(6);
+    await assert.rejects(f.client.search(f.request), /declaration excerpt/i);
+    noResultOrCheckpoint(f.client);
+    f.wire = original;
+    const result = await f.client.search(f.request);
+    assert.ok(result.context.files.length);
+    assert.equal(f.calls.length, 2);
+  });
+
   test(`revalidated Initial keeps three positions and navigates only at the current pin (${format})`, async t => {
     const f = await fixture(t, { format, symbols: true });
     f.wire = withRevalidatedSources(f.wire, { lexicalDigit: '4' });
