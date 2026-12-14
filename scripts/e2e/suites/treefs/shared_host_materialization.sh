@@ -62,14 +62,26 @@ const BIG_REPO = "52525252525252525252525252525252";
 const SMALL_REPO = "53535353535353535353535353535353";
 const ADMIN = "11111111111111111111111111111111";
 
+let cmdSeq = 0;
 function runCmd(cmd, args, opts = {}) {
-  const res = spawnSync(cmd, args, {
-    encoding: "utf8",
-    cwd: opts.cwd || WORK,
-    env: opts.env || process.env,
-    timeout: opts.timeout || 600000,
-    maxBuffer: 32 * 1024 * 1024,
-  });
+  cmdSeq += 1;
+  const stderrFile = path.join(WORK, `.stderr-${cmdSeq}.log`);
+  const stderrFd = fs.openSync(stderrFile, "w");
+  let res;
+  try {
+    res = spawnSync(cmd, args, {
+      encoding: "utf8",
+      cwd: opts.cwd || WORK,
+      env: opts.env || process.env,
+      timeout: opts.timeout || 600000,
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ["ignore", "pipe", stderrFd],
+    });
+  } finally {
+    fs.closeSync(stderrFd);
+  }
+  const stderr = fs.existsSync(stderrFile) ? fs.readFileSync(stderrFile, "utf8") : "";
+  res.stderr = stderr;
   if (res.error) throw res.error;
   if (!opts.allowFail && res.status !== 0) {
     throw new Error(
