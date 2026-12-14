@@ -1761,11 +1761,133 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         assert_no_private_canary(&metrics_resp, "metrics listener");
     }
 
+    assert_public_catalog_tracks_owner_lifecycle(&id_node, addr);
+
     // Cleanly stop server.
     stop_flag.store(true, Ordering::Release);
     let _ = TcpStream::connect(addr);
     let _ = server_handle.join().unwrap();
     let _ = id_node.shutdown();
+}
+
+/// A still-public visibility row must not keep an owner's repositories in
+/// anonymous discovery after closing/deletion. Exercise fresh canonical reads
+/// on one running listener, including recovery from a cancelled close.
+fn assert_public_catalog_tracks_owner_lifecycle(id_node: &OneNode, addr: SocketAddr) {
+    let assert_listed = |expected: bool, phase: &str| {
+        let reply = http_raw(
+            addr,
+            "GET",
+            "/api/v1/repositories/public",
+            None,
+            None,
+            "",
+            None,
+        );
+        assert_eq!(reply.status, 200, "{phase}: {}", reply.body);
+        assert!(reply.headers.contains("Cache-Control: no-store"));
+        assert_eq!(
+            reply.body.contains(PUBLIC_ROUTE),
+            expected,
+            "{phase}: {}",
+            reply.body
+        );
+        assert_eq!(
+            reply.body.contains(&PUBLIC_REPO.to_string()),
+            expected,
+            "{phase}: {}",
+            reply.body,
+        );
+        assert_no_private_canary(&reply, phase);
+        if !expected {
+            assert!(
+                reply.body.contains("\"repositories\":[]"),
+                "{phase}: {}",
+                reply.body
+            );
+        }
+    };
+    let req = id_node.request_context();
+    let (_, outcome) = id_node
+        .runtime()
+        .block_on(id_node.set_repository_visibility_in(
+            &req,
+            &op_session(ALICE, "catalog-public-again"),
+            PUBLIC_REPO,
+            RepositoryVisibility::Public,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+    assert_listed(true, "active public owner");
+
+    let now = now_secs();
+    let (_, outcome) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &req,
+            &op_session(ADMIN, "catalog-read-only"),
+            AccountNumber::FIRST,
+            now,
+            "catalog lifecycle test".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+    assert_listed(true, "read-only public owner");
+
+    let close = |key: &str| {
+        let (_, outcome) = id_node
+            .runtime()
+            .block_on(id_node.request_account_close_in(
+                &req,
+                &op_session(ALICE, key),
+                AccountNumber::FIRST,
+                now,
+                now + 3_600,
+                3_600,
+                "catalog lifecycle test".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+    };
+    close("catalog-close");
+    assert_listed(false, "closing owner before cleanup");
+
+    let (_, outcome) = id_node
+        .runtime()
+        .block_on(id_node.cancel_account_close_in(
+            &req,
+            &op_session(ALICE, "catalog-cancel-close"),
+            AccountNumber::FIRST,
+            now + 1,
+            "keep account".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+    assert_listed(true, "cancelled close restores public listing");
+
+    close("catalog-close-again");
+    assert_listed(false, "closing owner again");
+    // Commit the authenticated deletion decision without purging any files:
+    // the catalog must honor canonical lifecycle rather than storage absence.
+    let (_, outcome) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &req,
+            &op_session(ADMIN, "catalog-delete"),
+            AccountNumber::FIRST,
+            now + 3_600,
+            sha256_digest(b"catalog deletion test retention root"),
+            "catalog lifecycle test".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+    assert_listed(false, "deleted owner before cleanup");
 }
 
 #[test]
