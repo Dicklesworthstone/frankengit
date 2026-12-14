@@ -877,8 +877,10 @@ mod tests {
     use super::*;
     use crate::event::ForgeEventBatch;
     use fgit_codec::{DecodeLimits, decode_body, encode_body};
-    use fgit_crypto::{Identity, KeyScope, RootSecret, SecretKey};
-    use fgit_evidence::{EvidenceContext, EvidenceRecord, EvidenceRecordBody};
+    use fgit_crypto::{
+        Digest, DigestAlgorithm, DigestBytes, Identity, KeyScope, RootSecret, SecretKey,
+    };
+    use fgit_evidence::{EvidenceArtifact, EvidenceContext, EvidenceRecord, EvidenceRecordBody};
     use fgit_exchange::{ArtifactAvailability, ArtifactResolver, ForeignEvidenceUse};
 
     struct AllVerified;
@@ -910,6 +912,13 @@ mod tests {
     }
 
     fn sample_record(claim_rank: ClaimRank, evidence_rank: ClaimRank) -> EvidenceRecord {
+        let artifact = EvidenceArtifact::new(
+            EvidenceText::parse("artifact_location", "artifact:unit-proof.bin").unwrap(),
+            Digest::new(
+                DigestAlgorithm::Sha256.id(),
+                DigestBytes::try_new(&sha256_digest(b"unit-proof-artifact-bytes")).unwrap(),
+            ),
+        );
         let context = EvidenceContext::new(
             vec![EvidenceText::parse("source_input", "commit:abc123").unwrap()],
             EvidenceText::parse("implementation", "fgit-node@0.0.1").unwrap(),
@@ -919,7 +928,7 @@ mod tests {
             EvidenceText::parse("policy_regime", "ci-strict").unwrap(),
             vec![EvidenceText::parse("assumption", "deterministic-seed").unwrap()],
             EvidenceText::parse("verifier_class", "trusted-workflow").unwrap(),
-            Vec::new(),
+            vec![artifact],
             EvidenceText::parse("deterministic_fallback", "fail-closed").unwrap(),
             ReplayCompleteness::Replayable,
             None,
