@@ -237,8 +237,16 @@ for (const kind of ['empty', 'truncated', 'tampered']) test(`interrupted ${kind}
 });
 for (const kind of ['public-file', 'public-directory', 'symlink', 'hardlink', 'fifo']) test(`private inputs refuse ${kind}`, async t => {
   const f = await fixture(t), target = join(f.directory, 'unsafe');
-  if (kind === 'public-file') { await writeFile(target, 'x', { mode: 0o644 }); }
-  else if (kind === 'public-directory') { await chmod(f.directory, 0o755); await writeFile(target, 'x', { mode: 0o600 }); }
+  if (kind === 'public-file') {
+    await writeFile(target, 'x', { mode: 0o600 });
+    assert.deepEqual(await readIssuePrivate(target), Buffer.from('x'));
+    // Creation mode is filtered by the caller's umask. Change only the permissions.
+    await chmod(target, 0o644);
+    assert.equal((await stat(target)).mode & 0o777, 0o644);
+    await assert.rejects(readIssuePrivate(target), { code: 'issue_private_owned_file_required' });
+    return;
+  }
+  if (kind === 'public-directory') { await chmod(f.directory, 0o755); await writeFile(target, 'x', { mode: 0o600 }); }
   else if (kind === 'symlink') await symlink(f.tokenFile, target);
   else if (kind === 'hardlink') await link(f.tokenFile, target);
   else execFileSync('mkfifo', ['-m', '600', target]);
