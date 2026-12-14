@@ -511,7 +511,7 @@ where
         basis: &PublicationBasis,
         _: &AuthenticatedHead,
         _: &AdmissionSnapshot,
-        _: &NativeMergeBasis,
+        resolved: &NativeMergeBasis,
         event: &ForgeEvent,
         projection: &P,
     ) -> Result<ValidatedClosure, PreparationFailure> {
@@ -558,6 +558,15 @@ where
         let current = states.iter().find(|state| state.id == id);
         match &change.action {
             AgentCredentialAction::Issue(_) | AgentCredentialAction::IssueSource { .. } => {
+                super::principal_lifecycle::validate_credential_issuance(
+                    store,
+                    cx,
+                    basis,
+                    resolved,
+                    &[grant.agent, grant.sponsor],
+                    &cancelled,
+                )
+                .await?;
                 if current.is_some() {
                     return Err(refuse(RefusalCode::EvidenceStale).into());
                 }

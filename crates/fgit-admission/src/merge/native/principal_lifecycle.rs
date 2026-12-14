@@ -10,7 +10,7 @@ use fgit_authority::{
 use fgit_chronicle::PublicationBasis;
 use fgit_codec::{CanonicalForgePositionState, CanonicalOutboxState};
 use fgit_forge::event::principal_lifecycle::{
-    PrincipalLifecycleCommand, PrincipalLifecycleSnapshot, apply_event,
+    PrincipalLifecycleCommand, PrincipalLifecycleSnapshot, PrincipalLifecycleStatus, apply_event,
 };
 use fgit_forge::{
     AggregateId, AggregateVersion, ExpectedVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload,
@@ -213,6 +213,48 @@ where
         cancelled,
     )
     .await
+}
+
+/// Credential creation and rotation must observe lifecycle state at the same
+/// candidate authority head that will publish the credential. The metadata
+/// driver reruns this check after every failed compare-and-exchange. A principal
+/// with no lifecycle stream is active; only canonical reactivation clears a
+/// deprovisioned state. Revocation deliberately does not call this guard.
+pub(super) async fn validate_credential_issuance<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    resolved: &NativeMergeBasis,
+    principals: &[PrincipalId],
+    cancelled: &C,
+) -> Result<(), PreparationFailure>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    for (index, principal) in principals.iter().enumerate() {
+        checkpoint(cancelled)?;
+        if principals[..index].contains(principal) {
+            continue;
+        }
+        if read_snapshot_from_roots(
+            store,
+            cx,
+            basis,
+            &resolved.forge,
+            &resolved.outbox,
+            *principal,
+            cancelled,
+        )
+        .await?
+        .is_some_and(|snapshot| snapshot.status == PrincipalLifecycleStatus::Deprovisioned)
+        {
+            return Err(
+                ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied).into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn read_snapshot_from_roots<S, C>(

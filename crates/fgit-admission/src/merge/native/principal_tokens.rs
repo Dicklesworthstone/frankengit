@@ -239,6 +239,18 @@ where
                 );
             }
         }
+        if let Some(principal) = issuing_principal {
+            super::principal_lifecycle::validate_credential_issuance(
+                store,
+                cx,
+                basis,
+                resolved,
+                &[principal, ev.actor],
+                &cancelled,
+            )
+            .await?;
+        }
+
         // Reject any duplicate digest colliding with another token (active or revoked)
         // so secret reuse never re-enables a revoked credential or creates ambiguity.
         let proposed_digest = match &ev.action {
