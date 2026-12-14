@@ -288,7 +288,9 @@ clone, fetch and push:
   `--repositories-file` to serve up to 64 exact `tenant/repository` routes on
   one listener, with separate live key grants, incarnation checks, writer
   gates and cache domains. Each row selects read-only or read-write service
-  and optional LFS payload enforcement.
+  and optional LFS payload enforcement. A `-` key-file field selects canonical
+  credentials without a deploy-key file; configured file sources retain their
+  explicit grants unless the canonical chain is separately enabled.
 - `fg serve` and `fg serve-ssh` support `--continuous --stop-file <path>`, with
   SIGTERM/SIGINT requesting the same drain. The owned listener closes before
   accepted sessions settle; [service lifetime controls](docs/GIT_SERVICE_LIFETIME.md)

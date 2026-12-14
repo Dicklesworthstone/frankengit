@@ -24,7 +24,7 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   --repositories-file <absolute-private-file> --host-key-file <path>
   (--identity-storage-root <path> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256] | --unowned-repositories)
-  [--allow-receive] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
+  [--canonical-deploy-keys] [--allow-receive] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
   [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>]
@@ -33,12 +33,13 @@ pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
 
 The private table begins with frankengit-ssh-repositories-v1 and has eight fields:
   <tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id>
-  <expected-incarnation> <absolute-deploy-keys-file> <read-only|read-write> <absolute-lfs-root|->
+  <expected-incarnation> <absolute-deploy-keys-file|-> <read-only|read-write> <absolute-lfs-root|->
 Each record occupies one line. Paths cannot contain whitespace. At most 64
 nonoverlapping repositories are accepted; every incarnation is mandatory.
 Writes require --allow-receive, read-write in the table, and a key's write grant.
 The final field requires LFS payload custody, or '-' leaves that policy disabled.
-Routing is fixed until restart; deploy-key files are reloaded at each command.
+A key-file field of '-' requires --canonical-deploy-keys or a configured identity authority.
+Routing is fixed until restart; configured deploy-key files remain live.
 See docs/MULTI_REPOSITORY_SSH.md.";
 
 #[derive(Clone, Debug)]
@@ -48,7 +49,7 @@ struct Record {
     tenant: TenantId,
     repository: RepositoryId,
     incarnation: RepositoryIncarnationId,
-    keys: PathBuf,
+    keys: Option<PathBuf>,
     receive: bool,
     lfs: Option<PathBuf>,
 }
@@ -125,7 +126,11 @@ fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
                 .map_err(|_| "invalid route repository ID")?,
             incarnation: RepositoryIncarnationId::from_hex(incarnation)
                 .map_err(|_| "invalid route incarnation ID")?,
-            keys: absolute_path(keys)?,
+            keys: if *keys == "-" {
+                None
+            } else {
+                Some(absolute_path(keys)?)
+            },
             receive: match *mode {
                 "read-only" => false,
                 "read-write" => true,
@@ -388,6 +393,40 @@ fn open_route(
     open_route_with_identity(record, config, receive, false, None)
 }
 
+const MISSING_KEY_SOURCE: &str =
+    "an SSH route without a deploy-key file requires --canonical-deploy-keys or a configured identity authority";
+
+fn validate_key_source(
+    record: &Record,
+    canonical_deploy_keys: bool,
+    identity: Option<&IdentityAuthorityConfig>,
+) -> Result<(), String> {
+    if record.keys.is_none() && !canonical_deploy_keys && identity.is_none() {
+        return Err(MISSING_KEY_SOURCE.into());
+    }
+    Ok(())
+}
+
+fn validate_catalog_key_sources(
+    records: &[Record],
+    canonical_deploy_keys: bool,
+    identity: Option<&IdentityAuthorityConfig>,
+) -> Result<(), String> {
+    let mut identity_repositories = BTreeSet::new();
+    for record in records {
+        validate_key_source(record, canonical_deploy_keys, identity)?;
+        // Ownership in one identity authority is keyed by RepositoryId.
+        // A route's tenant/incarnation cannot disambiguate a repeated ID there.
+        if identity.is_some() && !identity_repositories.insert(record.repository) {
+            return Err(
+                "a shared SSH identity authority requires distinct repository IDs across routes"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn open_route_with_identity(
     record: &Record,
     config: NodeConfig,
@@ -395,10 +434,19 @@ fn open_route_with_identity(
     canonical_deploy_keys: bool,
     identity: Option<&IdentityAuthorityConfig>,
 ) -> Result<(OneNode, SshRepositoryRoute), String> {
-    let file_authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = Arc::new(
-        FileDeployKeyAuthorizer::try_new(record.keys.clone(), record.repository, record.repository)
-            .map_err(|error| format!("invalid route deploy keys: {error}"))?,
-    );
+    validate_key_source(record, canonical_deploy_keys, identity)?;
+    let file_authorizer: Option<Arc<dyn fgit_ssh::SshCommandAuthorizer>> =
+        match &record.keys {
+            Some(path) => Some(Arc::new(
+                FileDeployKeyAuthorizer::try_new(
+                    path.clone(),
+                    record.repository,
+                    record.repository,
+                )
+                .map_err(|error| format!("invalid route deploy keys: {error}"))?,
+            )),
+            None => None,
+        };
     let config = match identity {
         Some(id_cfg) => config.with_identity_authority(id_cfg.clone()),
         None => config,
@@ -416,18 +464,18 @@ fn open_route_with_identity(
         node.bring_into_service(generation)
             .map_err(|error| error.to_string())?;
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
-            if canonical_deploy_keys {
+            if canonical_deploy_keys || (identity.is_some() && file_authorizer.is_none()) {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_node(
                     &node,
-                    Some(file_authorizer),
+                    file_authorizer,
                 ))
             } else if identity.is_some() {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
                     &node,
-                    file_authorizer,
+                    file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?,
                 ))
             } else {
-                file_authorizer
+                file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?
             };
         SshRepositoryRoute::try_new(
             record.route.clone(),
@@ -451,6 +499,11 @@ fn open_route_with_identity(
 pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
     let options = parse(arguments)?;
     let mut records = read_table(&options.table)?;
+    validate_catalog_key_sources(
+        &records,
+        options.canonical_deploy_keys,
+        options.identity.as_ref(),
+    )?;
     resolve_roots(&mut records)?;
     let configurations = records
         .iter()

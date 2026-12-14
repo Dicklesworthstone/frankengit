@@ -658,8 +658,8 @@ fn repository(format: GitHashAlgorithm) -> (Scratch, Record) {
     let scratch = Scratch::new();
     let mut record = record();
     record.root = scratch.0.join("repository");
-    record.keys = scratch.0.join("deploy-keys");
-    private_write(&record.keys, deploy_keys().as_bytes());
+    record.keys = Some(scratch.0.join("deploy-keys"));
+    private_write(record.keys.as_ref().unwrap(), deploy_keys().as_bytes());
     let (node, _) = OneNode::init(
         NodeConfig::new(record.root.clone(), record.tenant, record.repository)
             .with_object_format(format),
@@ -699,7 +699,7 @@ fn real_route_open_preserves_native_format_identity_and_requires_both_write_swit
             // node tests independently prove this switch refuses SSH receive.
             let description = format!("{route:?}");
             assert!(description.contains(&format!("allow_receive: {}", global && per_route)));
-            assert!(!description.contains(record.keys.to_str().unwrap()));
+            assert!(!description.contains(record.keys.as_ref().unwrap().to_str().unwrap()));
             node.shutdown().unwrap();
         }
     }
@@ -747,12 +747,12 @@ fn private_scoped_keys_are_required_before_repository_open() {
     let scratch = Scratch::new();
     let mut record = record();
     record.root = scratch.0.join("must-not-be-created");
-    record.keys = scratch.0.join("deploy-keys");
+    record.keys = Some(scratch.0.join("deploy-keys"));
     let args = arguments(&[]);
     let options = parse(&args).unwrap();
-    private_write(&record.keys, deploy_keys().as_bytes());
+    private_write(record.keys.as_ref().unwrap(), deploy_keys().as_bytes());
     let source =
-        FileDeployKeyAuthorizer::try_new(record.keys.clone(), REPOSITORY, REPOSITORY).unwrap();
+        FileDeployKeyAuthorizer::try_new(record.keys.clone().unwrap(), REPOSITORY, REPOSITORY).unwrap();
     let key = SigningKey::from_bytes(&[0x61; 32])
         .verifying_key()
         .to_bytes();
@@ -771,7 +771,7 @@ fn private_scoped_keys_are_required_before_repository_open() {
         b"bad first row\n".to_vec(),
         format!("{}bad final row\n", deploy_keys()).into_bytes(),
     ] {
-        fs::write(&record.keys, malformed).unwrap();
+        fs::write(record.keys.as_ref().unwrap(), malformed).unwrap();
         let error = open_route(&record, configuration(&record, &options, 1).unwrap(), true)
             .err()
             .expect("malformed credential source was accepted");
@@ -781,8 +781,8 @@ fn private_scoped_keys_are_required_before_repository_open() {
             "credential failure opened repository state"
         );
     }
-    fs::write(&record.keys, deploy_keys()).unwrap();
-    fs::set_permissions(&record.keys, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(record.keys.as_ref().unwrap(), deploy_keys()).unwrap();
+    fs::set_permissions(record.keys.as_ref().unwrap(), fs::Permissions::from_mode(0o644)).unwrap();
     let error = open_route(&record, configuration(&record, &options, 1).unwrap(), true)
         .err()
         .unwrap();
@@ -825,5 +825,183 @@ fn lfs_startup_refusal_closes_the_open_node_and_private_custody_allows_reopen() 
         fs::read_dir(&lfs).unwrap().count(),
         0,
         "opening custody creates no payload namespace"
+    );
+}
+
+#[test]
+fn canonical_only_catalog_rows_keep_file_fallbacks_explicit() {
+    let mut row = fields();
+    row[5] = "-".into();
+    let canonical = records(&table(&[row.join(" ")])).unwrap().pop().unwrap();
+    assert!(canonical.keys.is_none());
+    assert_eq!(canonical.root, Path::new("/srv/frankengit/repository"));
+    assert_eq!(validate_key_source(&canonical, false, None).unwrap_err(), MISSING_KEY_SOURCE);
+    assert!(validate_key_source(&canonical, true, None).is_ok());
+    let identity = IdentityAuthorityConfig::new(
+        PathBuf::from("/operator/identity"),
+        TENANT,
+        REPOSITORY,
+        GitHashAlgorithm::Sha256,
+    );
+    assert!(validate_key_source(&canonical, false, Some(&identity)).is_ok());
+
+    let fallback = record();
+    assert_eq!(fallback.keys.as_deref(), Some(Path::new("/operator/deploy-keys")));
+    assert!(validate_key_source(&fallback, false, None).is_ok());
+    assert!(validate_key_source(&fallback, true, Some(&identity)).is_ok());
+}
+
+#[test]
+fn a_missing_authorization_source_in_any_route_refuses_before_roots_are_opened() {
+    let scratch = Scratch::new();
+    let mut first = fields();
+    first[1] = scratch.0.join("first-must-not-open").to_str().unwrap().into();
+    let mut second = fields();
+    second[0] = "team/second.git".into();
+    second[1] = scratch.0.join("second-must-not-open").to_str().unwrap().into();
+    second[3] = RepositoryId::from_bytes([0x55; 16]).to_string();
+    second[5] = "-".into();
+    let catalog = scratch.0.join("catalog");
+    private_write(&catalog, &table(&[first.join(" "), second.join(" ")]));
+    let args: Vec<String> = [
+        "serve-ssh",
+        "127.0.0.1:0",
+        "--repositories-file",
+        catalog.to_str().unwrap(),
+        "--host-key-file",
+        scratch.0.join("host-must-not-open").to_str().unwrap(),
+        "--unowned-repositories",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(run(&args).err().unwrap(), MISSING_KEY_SOURCE);
+    assert!(!scratch.0.join("first-must-not-open").exists());
+    assert!(!scratch.0.join("second-must-not-open").exists());
+    assert!(!scratch.0.join("host-must-not-open").exists());
+}
+
+#[test]
+fn canonical_only_routes_open_without_credential_files_in_both_object_formats() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let mut record = record();
+        record.root = scratch.0.join("repository");
+        record.keys = None;
+        let (node, _) = OneNode::init(
+            NodeConfig::new(record.root.clone(), TENANT, REPOSITORY)
+                .with_object_format(format),
+        )
+        .unwrap();
+        record.incarnation = node.repository_incarnation_id();
+        node.shutdown().unwrap();
+        let args = arguments(&[]);
+        let options = parse(&args).unwrap();
+        let identity = IdentityAuthorityConfig::new(
+            record.root.clone(),
+            TENANT,
+            REPOSITORY,
+            format,
+        );
+
+        for (canonical, identity) in [(true, None), (false, Some(&identity))] {
+            for (global, per_route) in [(false, true), (true, false), (true, true)] {
+                record.receive = per_route;
+                let (node, route) = open_route_with_identity(
+                    &record,
+                    configuration(&record, &options, 1).unwrap(),
+                    global,
+                    canonical,
+                    identity,
+                )
+                .unwrap();
+                assert_eq!(node.cell_state(), CellState::Serving);
+                assert_eq!(node.object_format(), format);
+                assert_eq!(node.repository_incarnation_id(), record.incarnation);
+                assert!(
+                    format!("{route:?}")
+                        .contains(&format!("allow_receive: {}", global && per_route))
+                );
+                drop(route);
+                node.shutdown().unwrap();
+                assert!(!scratch.0.join("deploy-keys").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_authorization_does_not_hide_an_invalid_configured_fallback() {
+    let scratch = Scratch::new();
+    let mut record = record();
+    record.root = scratch.0.join("must-not-open");
+    let key_file = scratch.0.join("keys");
+    record.keys = Some(key_file.clone());
+    let args = arguments(&[]);
+    let options = parse(&args).unwrap();
+
+    let error = open_route_with_identity(
+        &record,
+        configuration(&record, &options, 1).unwrap(),
+        false,
+        true,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("invalid route deploy keys"), "{error}");
+    private_write(&key_file, b"bad first row\n");
+    for (contents, mode) in [
+        (b"bad first row\n".to_vec(), 0o600),
+        (format!("{}bad final row\n", deploy_keys()).into_bytes(), 0o600),
+        (deploy_keys().into_bytes(), 0o644),
+    ] {
+        fs::write(&key_file, contents).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(mode)).unwrap();
+        let error = open_route_with_identity(
+            &record,
+            configuration(&record, &options, 1).unwrap(),
+            true,
+            true,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("invalid route deploy keys"), "{error}");
+        assert!(!record.root.exists());
+    }
+}
+
+#[test]
+fn shared_identity_cannot_alias_repository_ids_across_tenant_routes() {
+    let first = record();
+    let mut second = first.clone();
+    second.route = "other/repository.git".into();
+    second.root = PathBuf::from("/other/repository");
+    second.tenant = TenantId::from_bytes([0x55; 16]);
+    let identity = IdentityAuthorityConfig::new(
+        PathBuf::from("/operator/identity"),
+        TENANT,
+        RepositoryId::from_bytes([0x66; 16]),
+        GitHashAlgorithm::Sha1,
+    );
+    for records in [
+        vec![first.clone(), second.clone()],
+        vec![second.clone(), first.clone()],
+    ] {
+        // Independent standalone credential domains may reuse an ID.
+        assert!(validate_catalog_key_sources(&records, false, None).is_ok());
+        for canonical in [false, true] {
+            assert!(
+                validate_catalog_key_sources(&records, canonical, Some(&identity))
+                    .unwrap_err()
+                    .contains("distinct repository IDs")
+            );
+        }
+    }
+    second.repository = RepositoryId::from_bytes([0x77; 16]);
+    second.keys = None;
+    assert!(
+        validate_catalog_key_sources(&[first, second], false, Some(&identity)).is_ok()
     );
 }

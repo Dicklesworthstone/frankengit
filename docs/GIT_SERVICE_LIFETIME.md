@@ -67,8 +67,8 @@ human-readable completion line remains compatible with the bring-up script.
 
 On Unix, `--deploy-keys-file` selects a live authorization source in both bounded
 and continuous service modes. The server validates the complete file at startup
-and again before each Git command, after the peer proves possession of its SSH
-key and before a successful exec reply or repository data. The listener retains
+and again whenever that source is used for a Git command, after the peer proves
+possession of its SSH key and before a successful exec reply or repository data. The listener retains
 the source path, not a cached grant table. A relative path is anchored to the
 startup working directory.
 
@@ -106,10 +106,13 @@ chmod 600 "$next"
 mv -- "$next" "$key_dir/deploy-keys"
 ```
 
-That replacement authorizes only the listed key. Preserve other rows explicitly
-when they should remain authorized. An empty or comment-only replacement revokes
-all keys. A missing, unreadable, oversized, unsafe or malformed replacement
-refuses subsequent commands; the server never falls back to its previous grants.
+For that file source, the replacement authorizes only the listed key. Preserve
+other rows explicitly when they should remain authorized. An empty or
+comment-only replacement revokes all file grants. A missing, unreadable,
+oversized, unsafe or malformed replacement refuses commands using that source;
+the server never falls back to its previous grants. If the canonical chain is
+also enabled, canonical credentials remain governed by their own registrations
+and revocations; editing the fallback file does not revoke a canonical grant.
 A later valid replacement restores access without a restart. A concurrent file
 change can refuse that attempt, so use a fresh command after completing the
 replacement.
