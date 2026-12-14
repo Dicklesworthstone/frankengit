@@ -511,20 +511,27 @@ async function main() {
 
   // 8. Prove foreign pack CANNOT bypass local protection over live `fg serve-http`:
   //    Direct `git push` to reviewer-protected `refs/heads/main` STILL REFUSES even though
-  //    the upstream evidence pack IS imported and satisfied!
+  //    the upstream evidence pack IS imported and satisfied, while pushing the exact same
+  //    commit to unprotected `refs/heads/unprotected-twin` SUCCEEDS (permitted twin)!
   const httpStop = path.join(WORK, "http.stop");
+  const httpToken = "ab".repeat(32);
+  const httpTokenFile = path.join(WORK, "http.token");
+  fs.writeFileSync(httpTokenFile, httpToken + "\n", { mode: 0o600 });
+  fs.chmodSync(httpTokenFile, 0o600);
   const httpProc = spawn(
     FG_BIN,
     [
       "serve-http", downstreamStorage, TENANT, DOWNSTREAM_REPO, "127.0.0.1:0",
-      "--trusted-local", "--allow-receive", "--continuous", "--stop-file", httpStop,
+      "--trusted-local", "--token-file", httpTokenFile, "--principal", SUBMITTER,
+      "--allow-receive", "--continuous", "--stop-file", httpStop,
     ],
     { stdio: ["ignore", "pipe", "pipe"] }
   );
   const httpReady = await waitForListeningLine(httpProc, "smart_http_listening");
+  const authUrl = httpReady.url.replace("http://", `http://git:${httpToken}@`);
   try {
     const cloneDir = path.join(WORK, "http-clone");
-    runCmd("git", ["clone", httpReady.url, cloneDir]);
+    runCmd("git", ["clone", authUrl, cloneDir]);
     runCmd("git", ["-C", cloneDir, "config", "user.name", "Dev"]);
     runCmd("git", ["-C", cloneDir, "config", "user.email", "dev@example.invalid"]);
     fs.writeFileSync(path.join(cloneDir, "bypass.txt"), "attempting direct push to protected main\n");
@@ -532,6 +539,8 @@ async function main() {
     runCmd("git", ["-C", cloneDir, "commit", "-m", "direct push without local review"]);
     const directPush = runCmd("git", ["-C", cloneDir, "push", "origin", "main"], { allowFail: true });
     assert.notEqual(directPush.status, 0, "foreign pack must NEVER bypass local protection on direct push");
+    const permittedPush = runCmd("git", ["-C", cloneDir, "push", "origin", "HEAD:refs/heads/unprotected-twin"]);
+    assert.equal(permittedPush.status, 0, "permitted twin push to unprotected branch must succeed");
     results.direct_push_still_blocked_by_local_protection = true;
   } finally {
     fs.writeFileSync(httpStop, "stop\n");
