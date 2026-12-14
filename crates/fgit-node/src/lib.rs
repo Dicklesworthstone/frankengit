@@ -171,11 +171,11 @@ pub use treefs_workspace::{
 #[cfg(target_os = "linux")]
 pub use treefs_workspace::{
     DEFAULT_ARTIFACT_BYTES, DEFAULT_ARTIFACT_INPUT_TOTAL_BYTES, DEFAULT_ARTIFACT_TOTAL_BYTES,
-    TrustedWorkflowArtifactConfig, TrustedWorkflowArtifactInput,
-    TrustedWorkflowArtifactInputReceipt, TrustedWorkflowArtifactOutput,
-    TrustedWorkflowArtifactSelection, TrustedWorkflowFailure, TrustedWorkflowJobArtifactInputs,
-    TrustedWorkflowJobArtifacts, TrustedWorkflowJobLogs, TrustedWorkflowLogStream,
-    TrustedWorkflowRebase, TrustedWorkflowRetainedArtifactInput,
+    SharedHostBenchmarkReport, SharedHostBenchmarkRequest, TrustedWorkflowArtifactConfig,
+    TrustedWorkflowArtifactInput, TrustedWorkflowArtifactInputReceipt,
+    TrustedWorkflowArtifactOutput, TrustedWorkflowArtifactSelection, TrustedWorkflowFailure,
+    TrustedWorkflowJobArtifactInputs, TrustedWorkflowJobArtifacts, TrustedWorkflowJobLogs,
+    TrustedWorkflowLogStream, TrustedWorkflowRebase, TrustedWorkflowRetainedArtifactInput,
     TrustedWorkflowRetainedArtifactProvenance, TrustedWorkflowRun, TrustedWorkflowStepLog,
     WorkspaceBatchJob, WorkspaceBatchResult, WorkspaceHostTelemetry, WorkspaceInputSharing,
     WorkspaceSymlinkInputs, WorkspaceToolFailure, WorkspaceToolResult,

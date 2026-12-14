@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 const FETCH_BYTES: u64 = 256 * 1024 * 1024;
 const FETCH_OBJECTS: u64 = 100_000;
-const PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BATCH_JOBS: usize = 64;
 
 /// Host input-materialization policy for sparse TreeFS workspaces.
@@ -53,6 +53,13 @@ pub enum WorkspaceInputSharing {
     /// Require kernel copy-on-write cloning (`FICLONE`); refuse before tool
     /// execution when the host filesystem cannot share immutable extents.
     RequireReflink,
+    /// Share immutable input bytes by reflink where supported, otherwise via
+    /// read-only hardlinks into an invocation-owned content-addressed cache
+    /// with copy-up on first write.
+    ReflinkOrHardlink,
+    /// Share immutable input bytes strictly via read-only hardlinks into an
+    /// invocation-owned content-addressed cache with copy-up on first write.
+    RequireHardlink,
     /// Copy every materialized file privately without probing or seeding a
     /// shared-input descriptor cache.
     Copy,
@@ -63,16 +70,25 @@ impl WorkspaceInputSharing {
         match self {
             Self::PreferReflink => "prefer-reflink",
             Self::RequireReflink => "require-reflink",
+            Self::ReflinkOrHardlink => "reflink-or-hardlink",
+            Self::RequireHardlink => "require-hardlink",
             Self::Copy => "copy",
         }
     }
 
-    const fn cache_policy(self) -> Option<SharedInputPolicy> {
+    pub(super) const fn cache_policy(self) -> Option<SharedInputPolicy> {
         match self {
             Self::PreferReflink => Some(SharedInputPolicy::PreferReflink),
             Self::RequireReflink => Some(SharedInputPolicy::RequireReflink),
+            Self::ReflinkOrHardlink => Some(SharedInputPolicy::ReflinkOrHardlink),
+            Self::RequireHardlink => Some(SharedInputPolicy::RequireHardlink),
             Self::Copy => None,
         }
+    }
+
+    #[must_use]
+    pub const fn allows_hardlink(self) -> bool {
+        matches!(self, Self::ReflinkOrHardlink | Self::RequireHardlink)
     }
 }
 
@@ -82,6 +98,7 @@ impl WorkspaceInputSharing {
 pub struct WorkspaceHostTelemetry {
     pub sharing_mode: WorkspaceInputSharing,
     pub reflink_supported: bool,
+    pub hardlink_fallback_active: bool,
     pub copied_bytes: u64,
     pub shared_host_bytes: u64,
     pub metadata_bytes: u64,
@@ -91,6 +108,9 @@ pub struct WorkspaceHostTelemetry {
     pub removed_entries: u64,
     pub seeded_bytes: u64,
     pub cloned_bytes: u64,
+    pub hardlinked_bytes: u64,
+    pub copy_up_operations: u64,
+    pub copy_up_bytes: u64,
     pub fallback_bytes: u64,
     pub creation_ns: u64,
     pub execution_ns: u64,
@@ -694,13 +714,13 @@ fn elapsed_ns(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-struct SharedCacheOwner {
-    cache: Option<SharedInputCache>,
+pub(super) struct SharedCacheOwner {
+    pub(super) cache: Option<SharedInputCache>,
     ledger: Option<ObligationLedger>,
 }
 
 impl SharedCacheOwner {
-    fn open<A: GitHashAlgorithm>(
+    pub(super) fn open<A: GitHashAlgorithm>(
         source: &SparseWorkspacePlan<A>,
         parent: &File,
         policy: SharedInputPolicy,
@@ -742,13 +762,19 @@ impl SharedCacheOwner {
         }
     }
 
-    fn cache_mut(&mut self) -> Result<&mut SharedInputCache, WorkspaceToolFailure> {
+    pub(super) fn cache_mut(&mut self) -> Result<&mut SharedInputCache, WorkspaceToolFailure> {
         self.cache.as_mut().ok_or(WorkspaceToolFailure::Host(
             HostRefusal::SharedInputCacheUnusable,
         ))
     }
 
-    fn close(mut self) -> Result<SharedInputCacheStats, WorkspaceToolFailure> {
+    pub(super) fn cache_ref(&self) -> Result<&SharedInputCache, WorkspaceToolFailure> {
+        self.cache.as_ref().ok_or(WorkspaceToolFailure::Host(
+            HostRefusal::SharedInputCacheUnusable,
+        ))
+    }
+
+    pub(super) fn close(mut self) -> Result<SharedInputCacheStats, WorkspaceToolFailure> {
         let cache = self.cache.take().ok_or(WorkspaceToolFailure::Host(
             HostRefusal::SharedInputCacheUnusable,
         ))?;
@@ -776,7 +802,7 @@ impl SharedCacheOwner {
     }
 }
 
-fn close_workspace_and_ledger<A: GitHashAlgorithm>(
+pub(super) fn close_workspace_and_ledger<A: GitHashAlgorithm>(
     workspace: SparseWorkspace<A>,
     ledger: ObligationLedger,
 ) -> Result<HostClosed, WorkspaceToolFailure> {
@@ -987,6 +1013,11 @@ fn run_at_base<A: GitHashAlgorithm>(
         .stderr(Stdio::inherit());
     let exec_started = Instant::now();
     let operation = (|| {
+        if sharing.allows_hardlink() {
+            workspace
+                .copy_up_declared_outputs(&tool, 0)
+                .map_err(WorkspaceToolFailure::Host)?;
+        }
         // Keep the caller's stdout available for a machine-readable receipt.
         // Neither stream is accumulated in unbounded in-memory buffers.
         let diagnostics = File::options()
@@ -1037,6 +1068,7 @@ fn run_at_base<A: GitHashAlgorithm>(
             let telemetry = WorkspaceHostTelemetry {
                 sharing_mode: sharing,
                 reflink_supported: cache_stats.reflink_supported,
+                hardlink_fallback_active: cache_stats.hardlink_fallback_active,
                 copied_bytes: closed.copied_bytes,
                 shared_host_bytes: closed.shared_host_bytes,
                 metadata_bytes: closed.metadata_bytes,
@@ -1046,6 +1078,9 @@ fn run_at_base<A: GitHashAlgorithm>(
                 removed_entries: closed.removed_entries,
                 seeded_bytes: cache_stats.seeded_bytes,
                 cloned_bytes: cache_stats.cloned_bytes,
+                hardlinked_bytes: cache_stats.hardlinked_bytes,
+                copy_up_operations: closed.copy_up_operations,
+                copy_up_bytes: closed.copy_up_bytes,
                 fallback_bytes: cache_stats.fallback_bytes,
                 creation_ns,
                 execution_ns,
@@ -1076,6 +1111,7 @@ struct PreparedBatchWorkspace<A: GitHashAlgorithm> {
     creation_ns: u64,
     seeded_bytes: u64,
     cloned_bytes: u64,
+    hardlinked_bytes: u64,
     fallback_bytes: u64,
 }
 
@@ -1286,6 +1322,9 @@ where
                     cloned_bytes: after_stats
                         .cloned_bytes
                         .saturating_sub(before_stats.cloned_bytes),
+                    hardlinked_bytes: after_stats
+                        .hardlinked_bytes
+                        .saturating_sub(before_stats.hardlinked_bytes),
                     fallback_bytes: after_stats
                         .fallback_bytes
                         .saturating_sub(before_stats.fallback_bytes),
@@ -1324,6 +1363,7 @@ where
         None => SharedInputCacheStats::default(),
     };
     let reflink_supported = cache_stats.reflink_supported;
+    let hardlink_fallback_active = cache_stats.hardlink_fallback_active;
 
     let outcomes = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(jobs.len());
@@ -1338,6 +1378,7 @@ where
                     creation_ns,
                     seeded_bytes,
                     cloned_bytes,
+                    hardlinked_bytes,
                     fallback_bytes,
                 } = item;
                 job.command
@@ -1349,6 +1390,11 @@ where
                     .stderr(Stdio::inherit());
                 let exec_started = Instant::now();
                 let operation = (|| {
+                    if sharing.allows_hardlink() {
+                        workspace
+                            .copy_up_declared_outputs(&tool_capability, 0)
+                            .map_err(WorkspaceToolFailure::Host)?;
+                    }
                     let diagnostics = File::options()
                         .write(true)
                         .open("/proc/self/fd/2")
@@ -1377,6 +1423,7 @@ where
                         WorkspaceHostTelemetry {
                             sharing_mode: sharing,
                             reflink_supported,
+                            hardlink_fallback_active,
                             copied_bytes: closed.copied_bytes,
                             shared_host_bytes: closed.shared_host_bytes,
                             metadata_bytes: closed.metadata_bytes,
@@ -1386,6 +1433,9 @@ where
                             removed_entries: closed.removed_entries,
                             seeded_bytes,
                             cloned_bytes,
+                            hardlinked_bytes,
+                            copy_up_operations: closed.copy_up_operations,
+                            copy_up_bytes: closed.copy_up_bytes,
                             fallback_bytes,
                             creation_ns,
                             execution_ns,
@@ -1550,7 +1600,7 @@ fn make_pack<A: GitHashAlgorithm>(
     let mut commit_body = format!("tree {root_tree}\nparent {source_commit}\nauthor {author} {timestamp} +0000\ncommitter {author} {timestamp} +0000\n\n").into_bytes();
     commit_body.extend_from_slice(message);
     let limits = PackLimits {
-        max_input_bytes: 128 * 1024 * 1024,
+        max_input_bytes: PAYLOAD_BYTES + 4 * 1024 * 1024,
         max_entries: 100_002,
         max_object_bytes: PAYLOAD_BYTES,
         max_total_expanded_bytes: PAYLOAD_BYTES + 2 * 1024 * 1024,

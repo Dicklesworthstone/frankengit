@@ -72,6 +72,10 @@ pub use session_state::WorkspaceSessionRefusal;
 pub use sessions::NodeWorkspaceSessions;
 pub use sessions::{MergeWorkspaceReceipt, WorkspaceShutdownBlocked};
 #[cfg(target_os = "linux")]
+mod shared_bench;
+#[cfg(target_os = "linux")]
+pub use shared_bench::{SharedHostBenchmarkReport, SharedHostBenchmarkRequest};
+#[cfg(target_os = "linux")]
 mod trusted_tool;
 #[cfg(target_os = "linux")]
 pub use trusted_tool::{

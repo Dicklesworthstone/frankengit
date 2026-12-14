@@ -3,10 +3,10 @@
 mod invocation;
 
 use fgit_node::{
-    NodeConfig, OneNode, WorkspaceBatchJob, WorkspaceHostTelemetry, WorkspaceInputSharing,
-    WorkspaceSymlinkInputs, WorkspaceToolResult,
+    NodeConfig, OneNode, SharedHostBenchmarkReport, SharedHostBenchmarkRequest, WorkspaceBatchJob,
+    WorkspaceHostTelemetry, WorkspaceInputSharing, WorkspaceSymlinkInputs, WorkspaceToolResult,
 };
-use fgit_runner::sparse_workspace::SharedInputCacheStats;
+use fgit_runner::sparse_workspace::{PhysicalHostFootprint, SharedInputCacheStats};
 use fgit_schema::json::{self, Value as JsonValue};
 use fgit_types::{
     GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
@@ -20,8 +20,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-const USAGE: &str = "usage: fg workspace run <storage-root> <tenant-id> <repository-id> <ref> <private-parent> <workspace-id-hex> <new-bundle-name> --trusted-local --read <top-level-path> [--read ...] [--write <exact-output-path> ...] [--shared-inputs copy|prefer-reflink|require-reflink] [--symlink-inputs refuse|selected-file-link-copies-v1] --author 'Name <email>' --timestamp <unix-seconds> --message <text> [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] -- /absolute/tool [args...]\nSelected-file link copies are private ordinary files projected from already-selected regular inputs. Both the link and its target remain read-only; exported Git symlinks retain their original text and identity. No host symlink is created or followed. This opt-in profile applies only to workspace run.";
-const BATCH_USAGE: &str = "usage: fg workspace run-batch <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] [--shared-inputs copy|prefer-reflink|require-reflink] [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] --spec <batch-spec-json>";
+const USAGE: &str = "usage: fg workspace run <storage-root> <tenant-id> <repository-id> <ref> <private-parent> <workspace-id-hex> <new-bundle-name> --trusted-local --read <top-level-path> [--read ...] [--write <exact-output-path> ...] [--shared-inputs copy|prefer-reflink|require-reflink|reflink-or-hardlink|require-hardlink] [--symlink-inputs refuse|selected-file-link-copies-v1] --author 'Name <email>' --timestamp <unix-seconds> --message <text> [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] -- /absolute/tool [args...]\nSelected-file link copies are private ordinary files projected from already-selected regular inputs. Both the link and its target remain read-only; exported Git symlinks retain their original text and identity. No host symlink is created or followed. This opt-in profile applies only to workspace run.";
+const BATCH_USAGE: &str = "usage: fg workspace run-batch <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] [--shared-inputs copy|prefer-reflink|require-reflink|reflink-or-hardlink|require-hardlink] [--timeout-secs <1..3600>] [--expected-head <snapshot-token>] [--expected-commit <native-oid>] --spec <batch-spec-json>";
+const BENCH_USAGE: &str = "usage: fg workspace bench-shared <storage-root> <tenant-id> <repository-id> <ref> <private-parent> --trusted-local --read <top-level-path> [--read ...] --write <changed-path> --workspaces <1..2000> [--baseline-copy-workspaces <1..64>] [--shared-inputs reflink-or-hardlink|require-hardlink|prefer-reflink|require-reflink] [--timeout-secs <1..3600>]";
 const MAX_SPEC_BYTES: usize = json::MAX_INPUT;
 const MAX_BATCH_JOBS: usize = 64;
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -54,6 +55,9 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     }
     if arguments.first().is_some_and(|arg| arg == "run-batch") {
         return run_batch(arguments);
+    }
+    if arguments.first().is_some_and(|arg| arg == "bench-shared") {
+        return bench_shared(arguments);
     }
     let options = parse(arguments)?;
     ensure_bundle_absent(&options.destination)?;
@@ -312,14 +316,16 @@ fn telemetry_json(telemetry: &WorkspaceHostTelemetry) -> String {
     format!(
         concat!(
             "{{\"profile\":\"linux-openat2-v2\",\"sharing_mode\":\"{}\",",
-            "\"reflink_supported\":{},\"copied_bytes\":{},\"shared_host_bytes\":{},",
+            "\"reflink_supported\":{},\"hardlink_fallback_active\":{},\"copied_bytes\":{},\"shared_host_bytes\":{},",
             "\"metadata_bytes\":{},\"imported_bytes\":{},\"created_entries\":{},",
             "\"imported_entries\":{},\"removed_entries\":{},\"seeded_bytes\":{},",
-            "\"cloned_bytes\":{},\"fallback_bytes\":{},\"creation_ns\":{},",
+            "\"cloned_bytes\":{},\"hardlinked_bytes\":{},\"copy_up_operations\":{},\"copy_up_bytes\":{},",
+            "\"fallback_bytes\":{},\"creation_ns\":{},",
             "\"execution_ns\":{},\"cleanup_ns\":{}}}"
         ),
         telemetry.sharing_mode.as_str(),
         telemetry.reflink_supported,
+        telemetry.hardlink_fallback_active,
         telemetry.copied_bytes,
         telemetry.shared_host_bytes,
         telemetry.metadata_bytes,
@@ -329,6 +335,9 @@ fn telemetry_json(telemetry: &WorkspaceHostTelemetry) -> String {
         telemetry.removed_entries,
         telemetry.seeded_bytes,
         telemetry.cloned_bytes,
+        telemetry.hardlinked_bytes,
+        telemetry.copy_up_operations,
+        telemetry.copy_up_bytes,
         telemetry.fallback_bytes,
         telemetry.creation_ns,
         telemetry.execution_ns,
@@ -337,15 +346,22 @@ fn telemetry_json(telemetry: &WorkspaceHostTelemetry) -> String {
 }
 
 fn cache_stats_json(stats: &SharedInputCacheStats) -> String {
+    let profile = if stats.hardlink_fallback_active {
+        "verified-reflink-or-hardlink-v2"
+    } else {
+        "verified-reflink-or-copy-v1"
+    };
     format!(
         concat!(
-            "{{\"profile\":\"verified-reflink-or-copy-v1\",\"cache_closed\":true,",
-            "\"reflink_supported\":{},\"resident_bytes\":{},\"resident_entries\":{},",
+            "{{\"profile\":\"{}\",\"cache_closed\":true,",
+            "\"reflink_supported\":{},\"hardlink_fallback_active\":{},\"resident_bytes\":{},\"resident_entries\":{},",
             "\"seeded_bytes\":{},\"seeded_entries\":{},\"probe_entries\":{},",
-            "\"cloned_bytes\":{},\"clone_operations\":{},\"fallback_bytes\":{},",
-            "\"fallback_files\":{},\"unsupported_files\":{},\"capacity_files\":{}}}"
+            "\"cloned_bytes\":{},\"clone_operations\":{},\"hardlinked_bytes\":{},\"hardlink_operations\":{},",
+            "\"fallback_bytes\":{},\"fallback_files\":{},\"unsupported_files\":{},\"capacity_files\":{}}}"
         ),
+        profile,
         stats.reflink_supported,
+        stats.hardlink_fallback_active,
         stats.resident_bytes,
         stats.resident_entries,
         stats.seeded_bytes,
@@ -353,10 +369,230 @@ fn cache_stats_json(stats: &SharedInputCacheStats) -> String {
         stats.probe_entries,
         stats.cloned_bytes,
         stats.clone_operations,
+        stats.hardlinked_bytes,
+        stats.hardlink_operations,
         stats.fallback_bytes,
         stats.fallback_files,
         stats.unsupported_files,
         stats.capacity_files,
+    )
+}
+
+struct BenchOptions {
+    storage: PathBuf,
+    tenant: TenantId,
+    repository: RepositoryId,
+    reference: RefName,
+    parent: PathBuf,
+    request: SharedHostBenchmarkRequest,
+}
+
+fn bench_shared(arguments: &[String]) -> Result<(), String> {
+    let options = parse_bench_shared(arguments)?;
+    let signals = fgit_node::TerminationSignals::install()
+        .map_err(|error| format!("workspace signal registration failed: {error}"))?;
+    let mut node = OneNode::open_existing(NodeConfig::new(
+        options.storage.clone(),
+        options.tenant,
+        options.repository,
+    ))
+    .map_err(|error| error.to_string())?;
+    let mut monitor_cleanup = None;
+    let operation = (|| {
+        let head = node
+            .runtime()
+            .block_on(node.authenticate_authority_head())
+            .map_err(|error| error.to_string())?;
+        node.bring_into_service(head.receipt().generation())
+            .map_err(|error| error.to_string())?;
+        let request = fgit_cli::command_request_context(&node);
+        let (result, cleanup) = signals
+            .run_request(node.runtime(), &request, |request| {
+                node.runtime()
+                    .block_on(node.benchmark_shared_host_materialization_in(
+                        request,
+                        &options.reference,
+                        &options.parent,
+                        &options.request,
+                    ))
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|error| error.to_string())?;
+        monitor_cleanup = cleanup.err().map(|error| error.to_string());
+        result.map_err(|error| error.to_string())
+    })();
+    let node_cleanup = node.shutdown().err().map(|error| error.to_string());
+    let report = settled_result(operation, monitor_cleanup, node_cleanup)?;
+    let json = bench_report_json(&report);
+    writeln!(std::io::stdout().lock(), "{json}")
+        .map_err(|error| format!("benchmark completed; receipt output failed: {error}"))
+}
+
+fn parse_bench_shared(arguments: &[String]) -> Result<BenchOptions, String> {
+    if arguments.len() < 10 || arguments[0] != "bench-shared" {
+        return Err(BENCH_USAGE.to_owned());
+    }
+    let tenant = TenantId::from_hex(&arguments[2]).map_err(|e| e.to_string())?;
+    let repository = RepositoryId::from_hex(&arguments[3]).map_err(|e| e.to_string())?;
+    let reference = RefName::try_new(arguments[4].as_bytes()).map_err(|e| e.to_string())?;
+    let parent = PathBuf::from(&arguments[5]);
+    let mut reads = Vec::new();
+    let mut changed_path = None;
+    let mut workspaces = None;
+    let mut baseline_copy_workspaces = None;
+    let mut sharing = None;
+    let mut timeout = None;
+    let mut trusted = false;
+    let mut cursor = 6;
+    while cursor < arguments.len() {
+        let flag = arguments[cursor].as_str();
+        cursor += 1;
+        if flag == "--trusted-local" {
+            if trusted {
+                return Err("duplicate --trusted-local".to_owned());
+            }
+            trusted = true;
+            continue;
+        }
+        let value = arguments
+            .get(cursor)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        cursor += 1;
+        match flag {
+            "--read" => reads.push(value.as_bytes().to_vec()),
+            "--write" => set_once(&mut changed_path, value.as_bytes().to_vec(), flag)?,
+            "--workspaces" => set_once(&mut workspaces, number(value)?, flag)?,
+            "--baseline-copy-workspaces" => {
+                set_once(&mut baseline_copy_workspaces, number(value)?, flag)?
+            }
+            "--shared-inputs" => set_once(&mut sharing, parse_sharing(value)?, flag)?,
+            "--timeout-secs" => set_once(&mut timeout, number(value)?, flag)?,
+            _ => return Err(format!("unknown workspace bench-shared option {flag}")),
+        }
+    }
+    if !trusted {
+        return Err("--trusted-local is required: this command runs with host-user privileges, not in a hostile-code sandbox".to_owned());
+    }
+    if reads.is_empty() || reads.len() > 1024 {
+        return Err("invalid read count".to_owned());
+    }
+    let changed_path = changed_path.ok_or("--write is required")?;
+    let workspaces = workspaces
+        .ok_or_else(|| "--workspaces is required".to_owned())
+        .and_then(|v| usize::try_from(v).map_err(|_| "workspaces out of range".to_owned()))?;
+    if workspaces == 0 || workspaces > 2_000 {
+        return Err("--workspaces must be 1..2000".to_owned());
+    }
+    let baseline_copy_workspaces = usize::try_from(baseline_copy_workspaces.unwrap_or(2))
+        .map_err(|_| "baseline-copy-workspaces out of range".to_owned())?;
+    if baseline_copy_workspaces == 0 || baseline_copy_workspaces > 64 {
+        return Err("--baseline-copy-workspaces must be 1..64".to_owned());
+    }
+    let sharing = sharing.unwrap_or(WorkspaceInputSharing::ReflinkOrHardlink);
+    if sharing == WorkspaceInputSharing::Copy {
+        return Err("--shared-inputs cannot be copy for bench-shared".to_owned());
+    }
+    let seconds = timeout.unwrap_or(600);
+    if seconds == 0 || seconds > 3600 {
+        return Err("timeout must be 1..3600 seconds".to_owned());
+    }
+    Ok(BenchOptions {
+        storage: arguments[1].clone().into(),
+        tenant,
+        repository,
+        reference,
+        parent,
+        request: SharedHostBenchmarkRequest {
+            reads,
+            changed_path,
+            workspaces,
+            baseline_copy_workspaces,
+            sharing,
+            timeout: Duration::from_secs(seconds),
+        },
+    })
+}
+
+fn footprint_json(fp: &PhysicalHostFootprint) -> String {
+    format!(
+        concat!(
+            "{{\"unique_file_inodes\":{},\"file_links\":{},\"directory_inodes\":{},",
+            "\"unique_file_logical_bytes\":{},\"unique_file_allocated_bytes\":{},",
+            "\"directory_allocated_bytes\":{},\"total_allocated_bytes\":{}}}"
+        ),
+        fp.unique_file_inodes,
+        fp.file_links,
+        fp.directory_inodes,
+        fp.unique_file_logical_bytes,
+        fp.unique_file_allocated_bytes,
+        fp.directory_allocated_bytes,
+        fp.total_allocated_bytes,
+    )
+}
+
+fn bench_report_json(report: &SharedHostBenchmarkReport) -> String {
+    let format = match report.object_format {
+        GitHashAlgorithm::Sha1 => "sha1",
+        GitHashAlgorithm::Sha256 => "sha256",
+    };
+    format!(
+        concat!(
+            "{{\"type\":\"workspace_shared_host_benchmark\",\"object_format\":\"{}\",",
+            "\"source_commit\":\"{}\",\"source_rcr\":\"{}\",\"sharing_mode\":\"{}\",",
+            "\"reflink_supported\":{},\"hardlink_fallback_active\":{},",
+            "\"tree_file_count\":{},\"tree_logical_bytes\":{},",
+            "\"workspaces\":{},\"baseline_copy_workspaces\":{},\"changed_path_hex\":\"{}\",",
+            "\"copy_up_operations\":{},\"copy_up_bytes\":{},",
+            "\"cache\":{},\"first_shared_footprint\":{},\"shared_footprint\":{},\"baseline_copy_footprint\":{},",
+            "\"shared_per_additional_file_allocated_bytes\":{},\"shared_per_additional_total_allocated_bytes\":{},",
+            "\"baseline_copy_per_workspace_file_allocated_bytes\":{},\"baseline_copy_per_workspace_total_allocated_bytes\":{},",
+            "\"projected_copy_total_file_allocated_bytes\":{},\"projected_copy_total_allocated_bytes\":{},",
+            "\"statvfs_shared_delta_bytes\":{},",
+            "\"first_workspace_creation_ns\":{},\"additional_creation_p50_ns\":{},",
+            "\"additional_creation_p95_ns\":{},\"additional_creation_p99_ns\":{},",
+            "\"additional_creation_mean_ns\":{},\"baseline_copy_creation_mean_ns\":{},",
+            "\"copy_up_p50_ns\":{},\"copy_up_p95_ns\":{},\"copy_up_p99_ns\":{},",
+            "\"cleanup_total_ns\":{},\"cas_verified_entries\":{},\"sample_imports_verified\":{},",
+            "\"cross_workspace_isolation_verified\":{},\"leaked_entries_after_close\":{}}}"
+        ),
+        format,
+        report.source_commit,
+        report.source_rcr,
+        report.sharing_mode.as_str(),
+        report.reflink_supported,
+        report.hardlink_fallback_active,
+        report.tree_file_count,
+        report.tree_logical_bytes,
+        report.workspaces,
+        report.baseline_copy_workspaces,
+        hex(&report.changed_path),
+        report.copy_up_operations,
+        report.copy_up_bytes,
+        cache_stats_json(&report.cache_stats),
+        footprint_json(&report.first_shared_footprint),
+        footprint_json(&report.shared_footprint),
+        footprint_json(&report.baseline_copy_footprint),
+        report.shared_per_additional_file_allocated_bytes,
+        report.shared_per_additional_total_allocated_bytes,
+        report.baseline_copy_per_workspace_file_allocated_bytes,
+        report.baseline_copy_per_workspace_total_allocated_bytes,
+        report.projected_copy_total_file_allocated_bytes,
+        report.projected_copy_total_allocated_bytes,
+        report.statvfs_shared_delta_bytes,
+        report.first_workspace_creation_ns,
+        report.additional_creation_p50_ns,
+        report.additional_creation_p95_ns,
+        report.additional_creation_p99_ns,
+        report.additional_creation_mean_ns,
+        report.baseline_copy_creation_mean_ns,
+        report.copy_up_p50_ns,
+        report.copy_up_p95_ns,
+        report.copy_up_p99_ns,
+        report.cleanup_total_ns,
+        report.cas_verified_entries,
+        report.sample_imports_verified,
+        report.cross_workspace_isolation_verified,
+        report.leaked_entries_after_close,
     )
 }
 
@@ -753,9 +989,11 @@ fn parse_sharing(value: &str) -> Result<WorkspaceInputSharing, String> {
     match value {
         "prefer-reflink" => Ok(WorkspaceInputSharing::PreferReflink),
         "require-reflink" => Ok(WorkspaceInputSharing::RequireReflink),
+        "reflink-or-hardlink" => Ok(WorkspaceInputSharing::ReflinkOrHardlink),
+        "require-hardlink" => Ok(WorkspaceInputSharing::RequireHardlink),
         "copy" => Ok(WorkspaceInputSharing::Copy),
         _ => Err(format!(
-            "invalid --shared-inputs value {value}; expected copy, prefer-reflink, or require-reflink"
+            "invalid --shared-inputs value {value}; expected copy, prefer-reflink, require-reflink, reflink-or-hardlink, or require-hardlink"
         )),
     }
 }
@@ -998,6 +1236,11 @@ mod tests {
             ("copy", WorkspaceInputSharing::Copy),
             ("prefer-reflink", WorkspaceInputSharing::PreferReflink),
             ("require-reflink", WorkspaceInputSharing::RequireReflink),
+            (
+                "reflink-or-hardlink",
+                WorkspaceInputSharing::ReflinkOrHardlink,
+            ),
+            ("require-hardlink", WorkspaceInputSharing::RequireHardlink),
         ] {
             let mut input = args();
             let at = input.iter().position(|s| s == "--").unwrap();
@@ -1140,5 +1383,51 @@ mod tests {
             vec!["--message", "do not parse this"]
         );
         assert_eq!(quote("a\n\"b\\é"), "\"a\\u000a\\\"b\\\\é\"");
+    }
+
+    #[test]
+    fn bench_shared_parses_options_and_enforces_bounds() {
+        let valid: Vec<String> = [
+            "bench-shared",
+            "node",
+            "11111111111111111111111111111111",
+            "22222222222222222222222222222222",
+            "refs/heads/main",
+            "/private/workspaces",
+            "--trusted-local",
+            "--read",
+            "data",
+            "--write",
+            "data/config.txt",
+            "--workspaces",
+            "1000",
+            "--baseline-copy-workspaces",
+            "4",
+            "--shared-inputs",
+            "reflink-or-hardlink",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let parsed = parse_bench_shared(&valid).unwrap();
+        assert_eq!(parsed.request.workspaces, 1000);
+        assert_eq!(parsed.request.baseline_copy_workspaces, 4);
+        assert_eq!(
+            parsed.request.sharing,
+            WorkspaceInputSharing::ReflinkOrHardlink
+        );
+        assert_eq!(parsed.request.changed_path, b"data/config.txt");
+
+        let mut copy_mode = valid.clone();
+        *copy_mode.last_mut().unwrap() = "copy".to_owned();
+        assert!(parse_bench_shared(&copy_mode).is_err());
+
+        let mut too_many = valid.clone();
+        too_many[12] = "2001".to_owned();
+        assert!(parse_bench_shared(&too_many).is_err());
+
+        let mut untrusted = valid;
+        untrusted.retain(|a| a != "--trusted-local");
+        assert!(parse_bench_shared(&untrusted).is_err());
     }
 }
