@@ -1,7 +1,8 @@
 # Persistent lexical search in the existing code browser
 
-`<repository-route>/ui/search/` offers **Indexed content words (AND)** and
-**Indexed path words (AND)** alongside the existing literal, batch and native
+`<repository-route>/ui/search/` offers **Indexed content words (AND)**,
+**Indexed path words (AND)**, **Ranked content words (ANY)** and
+**Ranked path words (ANY)** alongside the existing literal, batch and native
 byte-regex modes. These use the existing authenticated `source/search-index`
 API and persisted native index, not a browser-built index or a replacement scan.
 See `INDEXED_SEARCH_HTTP.md` for operator setup and the native protocol.
@@ -22,9 +23,10 @@ used to build the index, even when the query contains only ASCII.
   spellings remain distinct. Invalid UTF-8 bytes in source files or paths
   separate words.
 
-The browser displays the sorted, deduplicated conjunction. Path prefixes
-match slash-component boundaries on the original bytes. Standalone searches
-support both **Current Git source** and **Exact index snapshot**. In
+The browser displays the sorted, deduplicated terms and the selected AND/ANY
+semantics. Path prefixes match slash-component boundaries on the original bytes.
+Standalone AND searches support both **Current Git source** and **Exact index
+snapshot**; ranked searches require **Current Git source**. In
 **Combined indexed search**, the profile applies to content, paths, excerpts
 and progressive results. Combined search defaults to an exact snapshot and
 has a [separate option for reuse after metadata changes](BROWSER_SOURCE_CONTEXT.md#reuse-after-metadata-changes).
@@ -36,7 +38,7 @@ stops the request. Changing the profile clears results and keeps the snapshot
 and index checkpoints. Selecting a different profile never rebuilds the index.
 
 Each result is one indexed regular file with its absolute document ID, raw path,
-blob identity, file size and the first byte span of every normalized query term.
+blob identity, file size and the first byte span of each matched query term.
 Path-channel spans are checked against the returned path before accepting the
 page. Results contain no invented source excerpts. The page shows the queried
 index, observed index head, corpus size, excluded non-regular entries and actual
@@ -71,10 +73,48 @@ a fixed name. Repository strings are never HTML, executable code or URL paths.
 Download handles and file buffers are cleared on replacement, cancellation,
 query changes, disconnect and page exit.
 
+## Ranked exploratory search
+
+Choose **Ranked content words (ANY)** or **Ranked path words (ANY)** to find
+files containing any of the entered words. For example, `admission`, `retry`
+and `budget` on separate lines can find related files even when no file contains
+all three terms. The browser selects Current Git source and disables the exact
+snapshot selector for these modes.
+
+The native scorer ranks by the number of distinct matching query words, then
+by the words' rarity within the selected indexed paths, then by raw path bytes.
+The page shows each file's matched-word count and rarity, the total matching
+population and the number of indexed documents in the selected scope. The
+[native ranking profile](PERSISTENT_LEXICAL_INDEX.md#ranked-exploratory-queries)
+defines the exact fixed-point score; repeated occurrences do not raise it.
+
+The requested document limit selects a top-k after a complete bounded candidate
+scan. A limited result has no **Next indexed page** action. Increase the limit
+(up to 100) or narrow the query and run a new search. The source snapshot and
+observed index checkpoint stay pinned; the new query can select a newer valid
+index generation. Current source provenance, original index provenance and
+omitted-file coverage remain visible even when all indexed matches fit.
+
+Before accepting a response, the browser checks the profile, scoped corpus
+counts, per-term frequencies, score arithmetic, rank ordering, unique document
+identities and sparse term spans. Complete results must reconcile their full
+term frequencies; top-k results may include frequencies for matching files
+outside the returned selection. These checks establish internal consistency,
+not independent proof of the server's entire corpus or ranking completeness.
+
+Opening a content result hashes the complete native Git blob and checks all
+query terms against those exact bytes. The verifier confirms the claimed first
+matches and rejects an additional matching term hidden by the response. If some
+query terms are absent, verification scans to EOF with bounded cancellation
+checkpoints. Path results receive the equivalent check against their raw path
+bytes. Match navigation keeps original query indices even when the first or
+middle query terms are absent; it never highlights a different word by shifting
+the sparse list. Download remains available only after full-file verification.
+
 ## Two independent pins and a retained checkpoint
 
 The first successful query selects a canonical source snapshot and an immutable
-index identity/authority-position pair. **Next indexed page** sends the original
+index identity/authority-position pair. In an AND search, **Next indexed page** sends the original
 profile, one bounded input spelling per term, source head, source commit, index token, index number and last
 absolute document ID. It does not reread the form or substitute the newest index.
 Both document IDs and raw paths must advance. Corpus metadata must stay fixed.
@@ -129,8 +169,10 @@ original position and length. The scan records each first occurrence's line
 and byte column before counting any terminating LF. CR and every byte of a
 multibyte character count toward the column. The preview can display terms
 in query order without scanning the file again. Path hits have no file
-coordinates. Verification stops scanning once it has checked the first
-complete occurrence of every term. It still hashes the entire file.
+coordinates. Verification can stop scanning once it has checked the first
+complete occurrence of every query term. Ranked queries with absent terms
+scan the full file to verify that no match was omitted. Every mode hashes the
+entire file.
 Cancelling the read discards partial checks. Retrying uses the same result,
 source snapshot and index checkpoint.
 
@@ -159,6 +201,7 @@ server, index coverage, authority signatures or other documents.
 
 ```sh
 node --test tests/browser/search-index.test.mjs tests/browser/search-index-view.test.mjs tests/browser/search-unicode.test.mjs
+node --test tests/browser/search-index-ranked.test.mjs
 node --test tests/browser/search-context-production.test.mjs
 ```
 
@@ -180,6 +223,19 @@ page must revalidate the unchanged commit, retain the original index token
 and highlight `İSTANBUL` and `東京` at the byte ranges read from a stock
 Git clone. A second grant without repository read permission must receive
 HTTP 403 on both literal and indexed search without requesting any blob.
+
+### Ranked browser implementation run
+
+On December 14, 2026, the 22 new ranked browser-module tests passed. The focused
+regression run covering the touched indexed, current-source, omission, Unicode,
+full-file verification, Initial, ordinary-search and mounted-view paths passed
+453 tests with zero failures, skips or cancellations. The run used Node 24.24.0;
+it does not qualify the project's pinned Node 26.8.1 full-browser profile.
+The ranked fixtures independently compute small-corpus scores and original byte
+positions, and the UI tests mount the shipped controls. They are explicit HTTP
+and DOM doubles, not native-server or live-browser E2E evidence. Unicode-specific
+ranked checks exercise the production validator and verifier directly; they do
+not establish that this host passed the separate Unicode 17 runtime guard.
 
 ### Historical ASCII implementation run
 

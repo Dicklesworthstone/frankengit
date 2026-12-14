@@ -146,7 +146,10 @@ in force. `candidate_scan_complete` describes the indexed query scope;
 `coverage_complete` separately describes omitted source files. Neither a
 complete top-k nor zero matches establishes absence in an omitted file.
 
-## Ordinary AND responses and continuation
+## Responses and continuation
+
+The following pagination contract applies to ordinary AND queries. Ranked
+queries use the top-k contract above.
 
 The default response uses `type: source_search_index_current` and
 `profile: source-lexical-revalidated-v1`. It preserves `current_source` and

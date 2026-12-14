@@ -8,7 +8,8 @@ import { mountContextMembership } from './search-context-membership.mjs';
 import { mountContextPackage } from './search-context-package-view.mjs';
 import { decimal, fail, unhex } from './pulls-core.mjs';
 
-const indexedMode = mode => ['indexed-content', 'indexed-path'].includes(mode);
+const rankedMode = mode => ['ranked-content', 'ranked-path'].includes(mode);
+const indexedMode = mode => ['indexed-content', 'indexed-path'].includes(mode) || rankedMode(mode);
 const PREVIEW_BYTES = 4096, PAGE_MATCHES = 50;
 export function display(bytes, multiline = false) {
   try {
@@ -58,7 +59,7 @@ export function readQuery(document) {
     maxPayloadBytes: decimal(value('index-payload'), 'combined payload bytes', 1),
     maxResultBytes: decimal(value('initial-result-bytes'), 'combined retained result bytes', 1),
   };
-  const indexMode = indexedMode(mode) || mode === 'symbols' ? sourceMode(document.getElementById('index-source-mode')?.value) : 'exact';
+  const indexMode = rankedMode(mode) ? 'revalidated' : indexedMode(mode) || mode === 'symbols' ? sourceMode(document.getElementById('index-source-mode')?.value) : 'exact';
   if (mode === 'symbols') return {
     ...(indexMode === 'revalidated' ? { sourceMode: indexMode } : {}),
     mode, nameHex: byteInput(raw, encoding, 128), match: value('symbol-match'),
@@ -71,7 +72,7 @@ export function readQuery(document) {
   };
   if (indexedMode(mode)) return {
     ...(indexMode === 'revalidated' ? { sourceMode: indexMode } : {}),
-    ...lexical, mode: 'indexed', channel: mode === 'indexed-path' ? 'path' : 'content',
+    ...lexical, mode: 'indexed', ...(rankedMode(mode) ? { ranked: true } : {}), channel: mode.endsWith('-path') ? 'path' : 'content',
     termsHex: lines(raw, 32).map(line => byteInput(line, encoding, 128)),
     prefixesHex: prefixes === '' ? [] : lines(prefixes, 128).map(line => byteInput(line, value('prefix-encoding'), 4096)),
     maxMatches: decimal(value('max-matches'), 'indexed page size', 1),
@@ -129,7 +130,10 @@ export function mount(document, location, options = {}) {
     if (revalidate) { revalidate.disabled = !combined; if (!combined) revalidate.checked = false; }
     get('initial-symbol-name').disabled = !combined; get('initial-symbol-policy').disabled = !(combined && symbolEnabled);
     get('initial-result-bytes').disabled = !combined;
-    if (get('index-source-mode')) get('index-source-mode').disabled = !(indexed || symbols);
+    if (get('index-source-mode')) {
+      if (rankedMode(mode)) get('index-source-mode').value = 'revalidated';
+      get('index-source-mode').disabled = !(indexed || symbols) || rankedMode(mode);
+    }
     const profile = get('index-token-profile');
     if (profile) profile.disabled = !(indexed || combined);
     get('index-source-help').hidden = !(indexed || symbols);
@@ -138,11 +142,13 @@ export function mount(document, location, options = {}) {
     get('regex-help').hidden = !regex;
     get('query-help').textContent = (indexed || combined) && profile?.value === UNICODE_WORDS
       ? 'Enter one whole Unicode word per line, up to 32 words of 128 UTF-8 bytes each. Letters, numbers, marks and underscores stay together. Case is lowered one character at a time without normalization. Choose this only for a Unicode index.' +
-        (combined ? ' Content and paths are searched separately. Declaration names remain case-sensitive ASCII.' : '')
+        (combined ? ' Content and paths are searched separately. Declaration names remain case-sensitive ASCII.' : rankedMode(mode) ? ' Any query word can match. Results rank by matched words, then word rarity in the selected paths.' : '')
       : combined
       ? 'One whole ASCII word per line (AND), searched separately in content and paths by one native request. Add a separate case-sensitive declaration name below. Query encoding applies to both inputs; up to 100 results per channel.'
       : symbols
       ? 'One case-sensitive ASCII declaration name, up to 128 bytes. Query type to find r#type. Exact or prefix matching and an optional declaration-kind filter; not regex or references/call sites.'
+      : rankedMode(mode)
+      ? 'One whole ASCII alphanumeric/underscore word per line, up to 32. Any word can match. Results rank by matched words, then word rarity in the selected paths. ASCII case is folded; up to 100 top documents. Uses Current Git source.'
       : indexed
       ? 'One whole ASCII alphanumeric/underscore word per line, up to 32. All words must occur in the selected channel. ASCII case is folded; terms are sorted and deduplicated. Up to 100 documents per page.'
       : get('mode').value === 'batch'
@@ -400,16 +406,17 @@ export function mount(document, location, options = {}) {
     region.append(section); page(0);
   }
   function renderIndexed(value, region, version, openHit = openIndexed, allowNext = true) {
-    const stats = value.stats;
-    region.append(element('h2', `${value.hits.length} indexed documents in this page`),
-      element('p', `${value.query.tokenProfile === UNICODE_WORDS ? 'Unicode 17 · ' : ''}AND in ${value.query.channel}: ${value.query.termsHex.map(t => display(unhex(t))).join(' AND ')}`),
+    const stats = value.stats, ranking = value.ranking;
+    region.append(element('h2', ranking ? `Top ${value.hits.length} of ${ranking.matchedDocuments} matching documents` : `${value.hits.length} indexed documents in this page`),
+      element('p', `${value.query.tokenProfile === UNICODE_WORDS ? 'Unicode 17 · ' : ''}${ranking ? 'ANY' : 'AND'} in ${value.query.channel}: ${value.query.termsHex.map(t => display(unhex(t))).join(ranking ? ' OR ' : ' AND ')}`),
       element('pre', `Queried index ${value.index.number}: ${value.index.token}\nObserved index head ${value.selectedIndex.number}: ${value.selectedIndex.token}`),
       element('p', `${stats.documents} indexed regular files · ${stats.sourceBytes} indexed source bytes · ${stats.nonRegular} non-regular entries excluded.`),
       element('p', `This page read ${stats.segments} segments / ${stats.payloadBytes} payload bytes / ${stats.generationBytes} generation bytes and used ${stats.work} native work units. This is not a live source scan.`),
-      element('p', value.complete ? (value.coverageComplete ? `Native server reports the query complete; ${value.seen} matching documents visited.`
+      element('p', ranking ? `The native server scanned ${ranking.scopedDocuments} indexed documents in the selected paths. ${value.complete ? 'All ranked matches are shown.' : 'Top results are limited. Raise the result limit or narrow this query.'}` : value.complete ? (value.coverageComplete ? `Native server reports the query complete; ${value.seen} matching documents visited.`
         : `All matching indexed documents have been returned; ${value.seen} visited. Source coverage is incomplete.`)
         : allowNext ? `${value.seen} matching documents visited; more remain in this exact index. Fetch the next page explicitly.`
           : `${value.seen} matching documents shown; this combined channel is truncated. Narrow the query or increase its per-channel limit.`));
+    if (ranking) region.append(element('p', 'More matched query words rank first. Rarer words break ties, followed by raw path order. Rarity uses the scoped indexed corpus, including files with no matching terms.'));
     renderSources(value, region);
     if (!value.coverageComplete) renderOmissions(value.omissions, region, version, true);
     for (const [index, hit] of value.hits.entries()) {
@@ -421,6 +428,7 @@ export function mount(document, location, options = {}) {
       article.append(open, element('p', `Document ${hit.documentId} · ${hit.contentBytes} bytes · ${hit.blob}`),
         element('p', 'First word positions in ' + value.query.channel + ': ' + hit.spans.map(span =>
           `${display(unhex(value.query.termsHex[span.queryIndex]))} [${span.offset}, ${span.offset + span.length})`).join('; ')));
+      if (ranking) article.append(element('p', `${hit.matchedTerms} of ${value.query.termsHex.length} query words · word rarity ${(Number(hit.rarityQ16) / 65536).toFixed(3)}`));
       region.append(article);
     }
     if (allowNext && value.nextAfter !== null) {
@@ -429,6 +437,7 @@ export function mount(document, location, options = {}) {
     }
   }
   function indexedStatus(value) {
+    if (value.ranking) return `${value.hits.length} of ${value.ranking.matchedDocuments} ranked matches shown.${value.complete ? ' All matches from indexed files are returned.' : ' Raise the result limit or narrow this query.'}${value.coverageComplete ? '' : ` Source coverage is incomplete: ${value.omissions.length} files omitted.`} Open a document to verify its bytes and matching words.`;
     if (!value.coverageComplete) return `Indexed source coverage is incomplete: ${value.omissions.length} files omitted.${value.complete
       ? ' Matches from indexed files are complete.' : ' More indexed documents remain; use Next indexed page.'}`;
     return value.complete ? 'Indexed query complete according to the native server. Open a document to verify its bytes and word positions.'

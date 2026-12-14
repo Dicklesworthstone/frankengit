@@ -103,12 +103,18 @@ function multibyteScalar(bytes, at, width) {
 // byte as a delimiter. Unicode tracks original scalar widths and consumes
 // malformed bytes one at a time. Keep an overlong word open until a real
 // delimiter so neither a prefix nor a suffix can become a false hit.
-function* wordSpanScan(actual, query, spans, check, positions = null) {
+function* wordSpanScan(actual, query, spans, check, positions = null, ranked = false) {
   const { termsHex: terms, tokenProfile } = query;
   const unicode = tokenProfile === UNICODE_WORDS;
   if (!unicode && tokenProfile !== undefined && tokenProfile !== ASCII_WORDS) reject('unknown word profile.');
   if (!Array.isArray(terms) || !terms.length || terms.length > 32 ||
-      !Array.isArray(spans) || spans.length !== terms.length) reject('invalid lexical witness.');
+      !Array.isArray(spans) || (ranked ? !spans.length || spans.length > terms.length : spans.length !== terms.length)) reject('invalid lexical witness.');
+  const selected = ranked ? new Map() : null;
+  if (ranked) for (const span of spans) {
+    const index = count(span?.queryIndex, 0, terms.length - 1);
+    if (selected.has(index)) reject('duplicate lexical witness.');
+    selected.set(index, span);
+  }
   const wanted = new Map();
   for (const [i, term] of terms.entries()) {
     const raw = bytes(term, unicode ? 384 : 128);
@@ -119,15 +125,16 @@ function* wordSpanScan(actual, query, spans, check, positions = null) {
     wanted.set(text, i);
   }
   yield* scanWords(actual, unicode, wanted, check, (i, start, end, line, lineStart, text) => {
-    const span = spans[i];
+    const span = ranked ? selected.get(i) : spans[i];
     if (span?.queryIndex !== i || span.offset !== start || span.length !== end - start) {
       reject('lexical spans do not reproduce the first complete words.');
     }
     if (positions) positions[i] = { line, column: start - lineStart + 1 };
+    selected?.delete(i);
     wanted.delete(text);
     return !wanted.size;
   });
-  if (wanted.size) reject('missing first complete words in the verified bytes.');
+  if (ranked ? selected.size : wanted.size) reject('missing first complete words in the verified bytes.');
 }
 
 // An excerpt can disprove a claimed first position even when the prefix of
@@ -214,6 +221,22 @@ export async function verifyFileWordSpans(actual, query, spans, check) {
   const scan = wordSpanScan(actual, query, spans, check, positions);
   while (!scan.next().done) {
     // A checkpoint alone cannot deliver queued cancel or navigation events.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    check();
+  }
+  return positions;
+}
+// ANY-term results still enumerate every matching query word in a returned
+// document. Scan the full bytes when terms are absent, so an unreported match
+// cannot silently alter the claimed coverage score. AND verification above
+// keeps its original all-terms requirement.
+export function verifyRankedWordSpans(actual, query, spans, check = () => {}) {
+  const scan = wordSpanScan(actual, query, spans, check, null, true);
+  while (!scan.next().done) check();
+}
+export async function verifyRankedFileWordSpans(actual, query, spans, check) {
+  const positions = [], scan = wordSpanScan(actual, query, spans, check, positions, true);
+  while (!scan.next().done) {
     await new Promise(resolve => setTimeout(resolve, 0));
     check();
   }

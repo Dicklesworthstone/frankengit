@@ -54,6 +54,15 @@ cancellation, retry, and the existing 8 KiB protected-source profile.
 
 For source search, `fg search --progressive` and the authenticated HTTP endpoint stream authorized lexical, path and symbol matches first, followed by ranked excerpts from the same snapshot. Clients retain the initial matches when refinement exhausts its budget. See [progressive source context](docs/SOURCE_CONTEXT.md#progressive-ranked-context) for the command, endpoint and response format.
 
+Exploratory lexical search now exposes the existing native ANY-term scorer
+through authenticated HTTP, MCP and the embedded browser. Choose **Ranked
+content words (ANY)** or **Ranked path words (ANY)** to find files containing
+some of several query terms, ordered by matched-word coverage, scoped word
+rarity and raw path. Results retain current/index provenance, omissions and
+finite work limits. Opening a hit verifies its Git blob and checks which query
+words occur in those bytes. See [ranked browser search](docs/BROWSER_INDEXED_SEARCH.md#ranked-exploratory-search)
+and [the HTTP/MCP ranking contract](docs/PERSISTENT_LEXICAL_INDEX.md#ranked-exploratory-queries).
+
 Standalone object proofs are available through authenticated HTTP and MCP for
 repositories initialized with `--root-layout authority-object-merkle-v2`.
 Clients supply an independently trusted authority head and exact SHA-1 or SHA-256
