@@ -200,6 +200,25 @@ where
             }
         }
 
+        let credential_principal = match &ev.action {
+            AccountAction::Create { principal, .. } => Some(*principal),
+            AccountAction::StartSession { .. } | AccountAction::AddSshKey { .. } => {
+                previous.map(|account| account.principal)
+            }
+            _ => None,
+        };
+        if let Some(principal) = credential_principal {
+            super::principal_lifecycle::validate_credential_issuance(
+                store,
+                cx,
+                basis,
+                resolved,
+                &[principal, ev.actor],
+                &cancelled,
+            )
+            .await?;
+        }
+
         // Enforce cross-account uniqueness invariants before applying the single-stream transition.
         match &ev.action {
             AccountAction::Create {
