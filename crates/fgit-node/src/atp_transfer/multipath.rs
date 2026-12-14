@@ -616,9 +616,7 @@ mod tests {
     use fgit_atp_git::TransferActorLimits;
     use fgit_runtime::RuntimeProfile;
     use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
-    use fgit_types::{
-        CANONICAL_CODEC_VERSION, InternalObjectId, RepositoryAuthorityHeadId, RepositoryId,
-    };
+    use fgit_types::{CANONICAL_CODEC_VERSION, RepositoryAuthorityHeadId, RepositoryId};
 
     struct CommitOrderingBroker {
         loser_finalized: Arc<AtomicBool>,
@@ -678,13 +676,12 @@ mod tests {
     }
 
     fn dummy_head() -> RepositoryAuthorityHeadId {
-        let digest = DigestBytes::try_new(DigestAlgorithmId::Sha256, [0x11; 32].to_vec())
-            .expect("sha256 digest");
-        RepositoryAuthorityHeadId::new(InternalObjectId::new(
-            fgit_types::ObjectKind::RepositoryAuthorityHead,
+        let digest = DigestBytes::try_new(&[0x11; 32]).expect("sha256 digest");
+        RepositoryAuthorityHeadId::from_digest(
+            DigestAlgorithmId::SHA256,
             CANONICAL_CODEC_VERSION,
             digest,
-        ))
+        )
     }
 
     #[test]
