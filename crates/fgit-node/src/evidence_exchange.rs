@@ -21,7 +21,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use fgit_admission::merge::native::{delivery, evidence_exchange, workflow_checks};
+use fgit_admission::merge::native::{evidence_exchange, workflow_checks};
 use fgit_admission::{AdmissionContext, AdmissionLimits};
 use fgit_authority::OutcomeLookup;
 use fgit_claim::ClaimRank;
@@ -52,10 +52,31 @@ use fgit_types::{
     RepositoryAuthorityHeadId, SchemaFamily, TxId,
 };
 
+use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
 use crate::{
-    LoopbackReceiveSession, NodeNativeMergeProjection, NodeReceiveTransportRefusal,
-    NodeRequestContext, OneNode, checkpoint, read_historical_ref_state_in,
+    LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode,
+    read_historical_ref_state_in,
 };
+
+fn checkpoint(request: &NodeRequestContext) -> Result<(), NodeReceiveTransportRefusal> {
+    match crate::checkpoint_pack_context(request.authority()) {
+        crate::PackContextCheckpoint::Live => Ok(()),
+        crate::PackContextCheckpoint::Stopped {
+            budget_exhaustion: Some(_),
+        } => Err(NodeReceiveTransportRefusal::Admission(Box::new(
+            fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                RefusalCode::ResourceBudgetExceeded,
+            ),
+        ))),
+        crate::PackContextCheckpoint::Stopped {
+            budget_exhaustion: None,
+        } => Err(NodeReceiveTransportRefusal::Admission(Box::new(
+            fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                RefusalCode::CancellationInProgress,
+            ),
+        ))),
+    }
+}
 
 /// Largest single local artifact file read during evidence import verification.
 pub const MAX_EVIDENCE_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
@@ -473,7 +494,10 @@ impl From<ExchangeRefusal> for EvidenceExchangeNodeRefusal {
 /// Generate 32 fresh cryptographic bytes for an evidence-exchange origin [`RootSecret`].
 #[must_use]
 pub fn generate_origin_root_secret_bytes() -> [u8; 32] {
-    std::random::random()
+    let mut out = [0_u8; 32];
+    out[..16].copy_from_slice(&std::random::random::<u128>(..).to_be_bytes());
+    out[16..].copy_from_slice(&std::random::random::<u128>(..).to_be_bytes());
+    out
 }
 
 /// Derive a deterministic origin identity signing key and matching active
@@ -484,7 +508,7 @@ pub fn derive_origin_signing_key(
     epoch: KeyEpoch,
     scope: &str,
 ) -> (SecretKey<Identity>, OriginSigningKey) {
-    let key = SecretKey::<Identity>::derive(root, epoch, KeyScope::new(scope));
+    let key = SecretKey::<Identity>::derive(root, epoch, KeyScope::tenant(scope.as_bytes()));
     let entry = OriginSigningKey::new(
         key.id().epoch(),
         KeyLifecycle::Active,
@@ -643,37 +667,18 @@ impl OneNode {
                         String::from_utf8_lossy(source_ref.as_bytes()).into_owned(),
                     ));
                 };
-                let state = delivery::read_roots_in(
+                let Some(obs) = evidence_exchange::find_branch_workflow_check_at(
                     &self.authority,
                     request.authority(),
                     &basis,
+                    source_ref,
+                    tip,
+                    job,
                     &cancelled,
                 )
                 .await
-                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-                let mut matched = None;
-                for entry in state.forge.entries() {
-                    let label = entry.stream();
-                    let Some(check_id) = WorkflowCheckId::from_label(label.as_str()) else {
-                        continue;
-                    };
-                    if let Some(obs) = workflow_checks::read_at(
-                        &self.authority,
-                        request.authority(),
-                        &basis,
-                        check_id,
-                        &cancelled,
-                    )
-                    .await
-                    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
-                        && obs.record.source_ref == *source_ref
-                        && obs.record.source_commit == tip
-                        && obs.record.job == *job
-                    {
-                        matched = Some(obs);
-                    }
-                }
-                let Some(obs) = matched else {
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                else {
                     return Err(EvidenceExchangeNodeRefusal::SourceCheckMissing(format!(
                         "{}:{}",
                         String::from_utf8_lossy(source_ref.as_bytes()),
@@ -1011,12 +1016,13 @@ impl OneNode {
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
         };
 
-        let authority_head = match outcome.outcome {
-            DecisionOutcome::Committed { authority_head, .. } => authority_head,
+        match outcome.outcome {
+            DecisionOutcome::Committed { .. } => {}
             DecisionOutcome::Refused { code, .. } => {
                 return Err(EvidenceExchangeNodeRefusal::AdmissionRefused(code));
             }
-        };
+        }
+        let authority_head = self.select_head_basis_in(request, None).await?.id();
 
         let after_records = self.list_imported_foreign_evidence_in(request).await?;
         let after_satisfied = evidence_exchange::evaluate_satisfied_requirements(

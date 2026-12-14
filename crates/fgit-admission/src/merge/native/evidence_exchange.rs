@@ -20,11 +20,12 @@ use fgit_forge::event::evidence_exchange::{
     EvidenceExchangePolicySnapshot, ForeignEvidenceId, NativeForeignEvidenceEvent,
     apply_policy_event,
 };
+use fgit_forge::event::workflow_check::{NativeWorkflowCheck, WorkflowCheckId};
 use fgit_forge::{
     AggregateId, AggregateVersion, ExpectedVersion, ForgeEvent, ForgeEventBatch, ForgeEventPayload,
 };
 use fgit_reference::effect::RefEffect;
-use fgit_types::{AsciiSlug, EvidenceRecordId, RefName, RefusalCode};
+use fgit_types::{AsciiSlug, EvidenceRecordId, GitOid, RefName, RefusalCode};
 
 use super::super::NativeMergeBasis;
 use super::{NativeMergeProjection, PreparationFailure, delivery, metadata, storage, unavailable};
@@ -436,6 +437,42 @@ where
     let state = delivery::read_roots_in(store, cx, basis, cancelled).await?;
     let records = list_imported_from_forge(store, cx, basis, &state.forge, cancelled).await?;
     Ok(records.into_values().collect())
+}
+
+/// Find a canonical branch workflow check observation at `basis` matching
+/// `(source_ref, source_commit, job)`.
+pub async fn find_branch_workflow_check_at<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    source_ref: &RefName,
+    source_commit: GitOid,
+    job: &str,
+    cancelled: &C,
+) -> Result<Option<NativeWorkflowCheck>, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    checkpoint(cancelled)?;
+    let state = delivery::read_roots_in(store, cx, basis, cancelled).await?;
+    let mut matched = None;
+    for entry in state.forge.entries() {
+        checkpoint(cancelled)?;
+        let label = entry.stream();
+        let Some(check_id) = WorkflowCheckId::from_label(label.as_str()) else {
+            continue;
+        };
+        if let Some(obs) =
+            super::workflow_checks::read_at(store, cx, basis, check_id, cancelled).await?
+            && obs.record.source_ref == *source_ref
+            && obs.record.source_commit == source_commit
+            && obs.record.job == job
+        {
+            matched = Some(obs);
+        }
+    }
+    Ok(matched)
 }
 
 /// Enforce all configured foreign-evidence tightening requirements for every ref

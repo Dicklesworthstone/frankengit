@@ -893,7 +893,7 @@ mod tests {
         let key = SecretKey::<Identity>::derive(
             &root,
             KeyEpoch::FIRST,
-            KeyScope::new("upstream-dep-origin"),
+            KeyScope::tenant(b"upstream-dep-origin"),
         );
         let descriptor = OriginDescriptor::new(
             TrustDomain::parse("upstream.example").unwrap(),
