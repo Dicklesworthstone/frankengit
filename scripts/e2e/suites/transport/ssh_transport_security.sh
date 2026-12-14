@@ -107,7 +107,7 @@ SERVE_STATE=''
 SERVE_PID=''
 START_SERVE() {
   local name=$1 port=$2 max_sess=${3:-100}
-  fge_spawn "$name" bash -c 'exec "$1" serve-ssh "$2" "$3" "$4" "127.0.0.1:$5" --host-key-file "$6" --deploy-keys-file "$7" --allow-receive --max-sessions "$8" >"/tmp/ssh-serve-$5.out" 2>"/tmp/ssh-serve-$5.err"' _ "$FG_BIN" "$STORAGE" "$TENANT" "$REPOID" "$port" "$HOST_KEY" "$DEPLOY_KEYS_FILE" "$max_sess"
+  fge_spawn "$name" bash -c 'exec "$1" serve-ssh "$2" "$3" "$4" "127.0.0.1:$5" --host-key-file "$6" --deploy-keys-file "$7" --unowned-repositories --allow-receive --max-sessions "$8" >"/tmp/ssh-serve-$5.out" 2>"/tmp/ssh-serve-$5.err"' _ "$FG_BIN" "$STORAGE" "$TENANT" "$REPOID" "$port" "$HOST_KEY" "$DEPLOY_KEYS_FILE" "$max_sess"
   sleep 1
   SERVE_PID=$FGE_LAST_PID
   if kill -0 "$FGE_LAST_PID" 2>/dev/null; then

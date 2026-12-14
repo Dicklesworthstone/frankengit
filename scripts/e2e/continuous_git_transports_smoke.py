@@ -170,7 +170,7 @@ class Service:
             private_file(deploy, f"{blob[-32:].hex()} {PRINCIPAL} read,write\n")
             private_file(host, secrets.token_hex(32) + "\n")
             self.credentials = ["--host-key-file", str(host), "--deploy-keys-file", str(deploy),
-                                "--allow-receive"]
+                                "--unowned-repositories", "--allow-receive"]
             # The generated host is intentionally test-local. Ignore ambient
             # SSH config/agents and retain all host-key/connection diagnostics.
             self.ssh_base = [ssh, "-F", os.devnull, "-i", str(key), "-o", "IdentitiesOnly=yes",

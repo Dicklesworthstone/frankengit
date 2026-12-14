@@ -422,6 +422,7 @@ async function main() {
       "serve-ssh", storage, TENANT, REPO, "127.0.0.1:0",
       "--host-key-file", hostKeyFile,
       "--canonical-deploy-keys",
+      "--unowned-repositories",
       "--allow-receive",
       "--continuous",
       "--stop-file", sshStop,

@@ -779,3 +779,119 @@ fn lfs_startup_refusal_closes_the_open_node_and_private_custody_allows_reopen() 
         "opening custody creates no payload namespace"
     );
 }
+
+#[test]
+fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
+    use fgit_admission::AdmissionLimits;
+    use fgit_admission::evidence::AdmissionAuthentication;
+    use fgit_authority::IdempotencyKey;
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
+    use fgit_forge::{AccountNumber, ExpectedVersion};
+    use fgit_node::LoopbackReceiveSession;
+
+    // 1. CLI parsing: --unowned-repositories accepted, duplicate refused,
+    //    and combined with --identity-* refused.
+    let unowned_args = arguments(&["--unowned-repositories"]);
+    assert!(parse(&unowned_args).unwrap().unowned_repositories);
+    assert!(
+        parse(&arguments(&[
+            "--unowned-repositories",
+            "--unowned-repositories"
+        ]))
+        .err()
+        .unwrap()
+        .contains("duplicate --unowned-repositories")
+    );
+    assert!(
+        parse(&arguments(&[
+            "--unowned-repositories",
+            "--identity-storage-root",
+            "/tmp/id",
+            "--identity-tenant",
+            &TENANT.to_string(),
+            "--identity-repository",
+            &REPOSITORY.to_string(),
+        ]))
+        .err()
+        .unwrap()
+        .contains("--unowned-repositories cannot be combined with --identity-*")
+    );
+
+    // 2. Without --identity-* and without --unowned-repositories, an unowned/separately-owned
+    //    route refuses at startup; WITH --unowned-repositories it succeeds (permitted twin).
+    let (scratch, record) = repository(GitHashAlgorithm::Sha1);
+    let args = arguments(&[]);
+    let options = parse(&args).unwrap();
+    let cfg = configuration(&record, &options, 1).unwrap();
+    let refused = open_route_with_identity(&record, cfg.clone(), true, false, None, false)
+        .err()
+        .expect("route without identity authority or --unowned-repositories must refuse");
+    assert!(
+        refused.contains("refusing to serve SSH deploy keys"),
+        "unexpected: {refused}"
+    );
+    let (node_unowned, _) = open_route_with_identity(&record, cfg.clone(), true, false, None, true)
+        .expect("explicit --unowned-repositories permitted twin");
+    node_unowned.shutdown().unwrap();
+
+    // 3. Single-node locally owned route succeeds WITHOUT --identity-* and WITHOUT --unowned-repositories,
+    //    and REFUSES if --unowned-repositories is passed against it!
+    let admin = PrincipalId::from_bytes([0xaa; 16]);
+    let alice = PrincipalId::from_bytes([0xbb; 16]);
+    let op_session = |key: &str| {
+        LoopbackReceiveSession::new(
+            admin,
+            IdempotencyKey::try_new(key.as_bytes()).unwrap(),
+            AdmissionAuthentication::OperatorAssertion,
+        )
+    };
+    let mut seed_node = OneNode::open_existing(cfg.clone()).unwrap();
+    seed_node.bring_into_service_at_current_head().unwrap();
+    let req = fgit_cli::command_request_context(&seed_node);
+    seed_node
+        .runtime()
+        .block_on(seed_node.admit_account_durable_in(
+            &req,
+            &op_session("multi-create-alice"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: alice,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "alice-multi".into(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    seed_node
+        .runtime()
+        .block_on(seed_node.assign_repository_owner_in(
+            &req,
+            &op_session("multi-assign-owner"),
+            record.repository,
+            AccountNumber::FIRST,
+            "/team/repository.git".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    drop(req);
+    seed_node.shutdown().unwrap();
+
+    let (node_local, _) = open_route_with_identity(&record, cfg.clone(), true, false, None, false)
+        .expect("locally owned route permitted without external identity flags");
+    node_local.shutdown().unwrap();
+    let contradict = open_route_with_identity(&record, cfg, true, false, None, true)
+        .err()
+        .expect("--unowned-repositories must refuse on locally owned route");
+    assert!(
+        contradict.contains("already has a canonical owner"),
+        "unexpected: {contradict}"
+    );
+    drop(scratch);
+}

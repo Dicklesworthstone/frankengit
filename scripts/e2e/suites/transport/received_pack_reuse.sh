@@ -247,7 +247,8 @@ def exercise(fg: str, fixture_root: Path, root: Path, transport: str, budget: st
         private_file(root / "host-key", secrets.token_hex(32) + "\n")
         private_file(root / "deploy-keys", f"{blob[-32:].hex()} {PRINCIPAL} read,write\n")
         credentials = ["--host-key-file", str(root / "host-key"),
-                       "--deploy-keys-file", str(root / "deploy-keys"), "--allow-receive"]
+                       "--deploy-keys-file", str(root / "deploy-keys"),
+                       "--unowned-repositories", "--allow-receive"]
         remote_env.update(GIT_SSH_VARIANT="ssh", GIT_SSH_COMMAND=shlex.join([
             shutil.which("ssh"), "-F", os.devnull, "-i", str(key),
             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",

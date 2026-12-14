@@ -2164,3 +2164,205 @@ fn crash_during_deletion_resumes_and_completes_with_zero_markers_remaining() {
         );
     }
 }
+
+#[test]
+fn single_node_local_ownership_deploy_keys_honor_owner_lifecycle() {
+    // Covers the single-node layout (account, repository ownership, canonical
+    // deploy key, and fallback static deploy key all stored on REPO_A's own
+    // node without external `IdentityAuthorityConfig`), closing Z2 coverage.
+    let dir = TempDir::new("single-node-deploy-key-lifecycle").unwrap();
+    let mut node = init_serving_node(dir.path(), REPO_A);
+    let req = node.request_context();
+
+    // 1. Create owner Account #1 (Alice) and assign local ownership of REPO_A.
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(ADMIN, "local-create-alice"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: ALICE,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "alice-single-node".into(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "local-assign-owner"),
+            REPO_A,
+            AccountNumber::FIRST,
+            ROUTE_A.into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // 2. Register one write-scoped canonical deploy key AND one static fallback deploy key.
+    let canonical_key_pub = test_pubkey(0x5a);
+    let fallback_key_pub = test_pubkey(0x5b);
+    let unknown_key_pub = test_pubkey(0x5c);
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_deploy_key_durable_in(
+            &req,
+            &op_session(ADMIN, "local-create-dk"),
+            &DeployKeyCommand {
+                number: DeployKeyNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: DeployKeyAction::Create {
+                    principal: ALICE,
+                    public_key: canonical_key_pub,
+                    scopes: DEPLOY_KEY_SCOPE_ALL,
+                    ref_write_scope: None,
+                    label: "single-node-canonical-dk".into(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let static_fallback: Arc<dyn SshCommandAuthorizer> =
+        Arc::new(StaticDeployKeyAuthorizer::new(vec![
+            DeployKeyBinding::register(
+                REPO_A,
+                ALICE,
+                VerifyingKey::from_bytes(fallback_key_pub),
+                &[DeployKeyScope::Read, DeployKeyScope::Write],
+            )
+            .unwrap(),
+        ]));
+    let ssh_authorizer = CanonicalDeployKeyAuthorizer::for_node(&node, Some(static_fallback));
+
+    // Active owner: BOTH canonical and fallback deploy keys allow ReceivePack & UploadPack.
+    assert!(
+        node.runtime()
+            .block_on(node.authorize_canonical_deploy_key_in(
+                &req,
+                &canonical_key_pub,
+                REPO_A,
+                REPO_A,
+                SshGitService::ReceivePack,
+            ))
+            .is_ok()
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&canonical_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok()
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&fallback_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok()
+    );
+
+    // Move local owner -> ReadOnly: ReceivePack MUST refuse while UploadPack stays permitted!
+    let now = now_secs();
+    let (_, out) = node
+        .runtime()
+        .block_on(node.set_account_read_only_in(
+            &req,
+            &op_session(ADMIN, "local-set-ro"),
+            AccountNumber::FIRST,
+            now,
+            "single-node read-only".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    assert_eq!(
+        node.runtime()
+            .block_on(node.authorize_canonical_deploy_key_in(
+                &req,
+                &canonical_key_pub,
+                REPO_A,
+                REPO_A,
+                SshGitService::ReceivePack,
+            )),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+            requested: DeployKeyScope::Write,
+        }))
+    );
+    assert_eq!(
+        ssh_authorizer.authorize_command_grant(
+            &canonical_key_pub,
+            REPO_A,
+            SshGitService::ReceivePack
+        ),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+            requested: DeployKeyScope::Write,
+        }))
+    );
+    assert_eq!(
+        ssh_authorizer.authorize_command_grant(
+            &fallback_key_pub,
+            REPO_A,
+            SshGitService::ReceivePack
+        ),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+            requested: DeployKeyScope::Write,
+        }))
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&canonical_key_pub, REPO_A, SshGitService::UploadPack)
+            .is_ok(),
+        "single-node canonical deploy-key read must remain permitted while ReadOnly"
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&fallback_key_pub, REPO_A, SshGitService::UploadPack)
+            .is_ok(),
+        "single-node fallback deploy-key read must remain permitted while ReadOnly"
+    );
+    assert_eq!(
+        ssh_authorizer.authorize_command_grant(
+            &unknown_key_pub,
+            REPO_A,
+            SshGitService::ReceivePack
+        ),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+        "unknown key must not receive a ScopeNotGranted existence oracle"
+    );
+
+    // Restore Active: ReceivePack succeeds again on BOTH canonical & fallback deploy keys!
+    let (_, out) = node
+        .runtime()
+        .block_on(node.restore_account_active_in(
+            &req,
+            &op_session(ADMIN, "local-restore-active"),
+            AccountNumber::FIRST,
+            now + 1,
+            "single-node restore".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&canonical_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok()
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&fallback_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok()
+    );
+
+    drop(ssh_authorizer);
+    drop(req);
+    node.shutdown().unwrap();
+}

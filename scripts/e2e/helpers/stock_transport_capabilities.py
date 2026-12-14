@@ -267,7 +267,7 @@ def served(fg: str, transport: str, node: Path, root: Path):
         host = root / f"{label}.host"
         host.write_text(secrets.token_hex(32))
         args = [fg, "serve-ssh", node, TENANT, REPOSITORY, f"127.0.0.1:{port}", "--host-key-file", host,
-                "--deploy-keys-file", deploy, "--allow-receive", *common]
+                "--deploy-keys-file", deploy, "--unowned-repositories", "--allow-receive", *common]
         extra_env = {"GIT_SSH_COMMAND": f"ssh -p {port} -i {key} -o StrictHostKeyChecking=no "
                                         "-o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR"}
     process = subprocess.Popen([str(a) for a in args], stdout=out, stderr=err)

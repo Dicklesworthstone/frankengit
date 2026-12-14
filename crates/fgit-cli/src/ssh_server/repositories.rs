@@ -23,6 +23,8 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 
 pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   --repositories-file <absolute-private-file> --host-key-file <path>
+  [--canonical-deploy-keys]
+  [--identity-storage-root <path> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256] | --unowned-repositories]
   [--allow-receive] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
@@ -37,6 +39,9 @@ Each record occupies one line. Paths cannot contain whitespace. At most 64
 nonoverlapping repositories are accepted; every incarnation is mandatory.
 Writes require --allow-receive, read-write in the table, and a key's write grant.
 The final field requires LFS payload custody, or '-' leaves that policy disabled.
+Pass --identity-storage-root/--identity-tenant/--identity-repository when
+repositories are owned in a separate identity authority, or pass
+--unowned-repositories to explicitly assert all served repositories are unowned.
 Routing is fixed until restart; deploy-key files are reloaded at each command.
 See docs/MULTI_REPOSITORY_SSH.md.";
 
@@ -58,6 +63,7 @@ struct Options<'a> {
     host: &'a Path,
     receive: bool,
     canonical_deploy_keys: bool,
+    unowned_repositories: bool,
     limits: SshServerLimits,
     stop: Option<PathBuf>,
     flags: BTreeMap<&'a str, &'a str>,
@@ -158,6 +164,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     let mut receive = false;
     let mut continuous = false;
     let mut canonical_deploy_keys = false;
+    let mut unowned_repositories = false;
     let mut index = 1;
     while index < arguments.len() {
         let name = arguments[index].as_str();
@@ -177,7 +184,14 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                 canonical_deploy_keys = true;
                 index += 1;
             }
-            "--allow-receive" | "--continuous" | "--canonical-deploy-keys" => {
+            "--unowned-repositories" if !unowned_repositories => {
+                unowned_repositories = true;
+                index += 1;
+            }
+            "--allow-receive"
+            | "--continuous"
+            | "--canonical-deploy-keys"
+            | "--unowned-repositories" => {
                 return Err(format!("duplicate {name}"));
             }
             value if crate::guarded_git_server::UPLOAD_PACK_FEATURE_FLAGS.contains(&value) => {
@@ -251,12 +265,24 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         (true, Some(path)) if !flags.contains_key("--max-sessions") => Some(PathBuf::from(*path)),
         _ => return Err("--continuous requires --stop-file and excludes --max-sessions".into()),
     };
+    let any_identity_flag = [
+        "--identity-storage-root",
+        "--identity-tenant",
+        "--identity-repository",
+        "--identity-object-format",
+    ]
+    .iter()
+    .any(|flag| flags.contains_key(flag));
+    if unowned_repositories && any_identity_flag {
+        return Err("--unowned-repositories cannot be combined with --identity-*".into());
+    }
     Ok(Options {
         listen,
         table,
         host,
         receive,
         canonical_deploy_keys,
+        unowned_repositories,
         limits,
         stop,
         flags,
@@ -378,7 +404,7 @@ fn open_route(
     config: NodeConfig,
     receive: bool,
 ) -> Result<(OneNode, SshRepositoryRoute), String> {
-    open_route_with_identity(record, config, receive, false, None)
+    open_route_with_identity(record, config, receive, false, None, true)
 }
 
 fn open_route_with_identity(
@@ -387,6 +413,7 @@ fn open_route_with_identity(
     receive: bool,
     canonical_deploy_keys: bool,
     identity: Option<&IdentityAuthorityConfig>,
+    unowned_repositories: bool,
 ) -> Result<(OneNode, SshRepositoryRoute), String> {
     let file_authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = Arc::new(
         FileDeployKeyAuthorizer::try_new(record.keys.clone(), record.repository, record.repository)
@@ -408,8 +435,14 @@ fn open_route_with_identity(
             .generation();
         node.bring_into_service(generation)
             .map_err(|error| error.to_string())?;
+        let has_local_owner = super::validate_ssh_ownership_posture(
+            &node,
+            record.repository,
+            identity.is_some(),
+            unowned_repositories,
+        )?;
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
-            if canonical_deploy_keys || identity.is_some() {
+            if canonical_deploy_keys || identity.is_some() || has_local_owner {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_node(
                     &node,
                     Some(file_authorizer),
@@ -499,6 +532,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         options.receive,
         options.canonical_deploy_keys,
         identity.as_ref(),
+        options.unowned_repositories,
     )?;
     let serving: Result<(std::net::SocketAddr, SshServerReceipt), String> = (|| {
         let mut routes = vec![first_route];
@@ -509,6 +543,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
                 options.receive,
                 options.canonical_deploy_keys,
                 identity.as_ref(),
+                options.unowned_repositories,
             )?;
             node.shutdown()
                 .map_err(|error| format!("route startup shutdown failed: {error}"))?;

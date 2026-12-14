@@ -194,8 +194,8 @@ def exercise(fg: str, root: Path) -> dict:
     host.write_text(secrets.token_hex(32))
     port = free_port()
     with spawned([fg, "serve-ssh", node, TENANT, REPOSITORY, f"127.0.0.1:{port}",
-                  "--host-key-file", host, "--deploy-keys-file", deploy, "--allow-receive",
-                  "--max-sessions", "16", "--max-in-flight", "1"], root, "ssh") as process:
+                  "--host-key-file", host, "--deploy-keys-file", deploy, "--unowned-repositories",
+                  "--allow-receive", "--max-sessions", "16", "--max-in-flight", "1"], root, "ssh") as process:
         wait_listening(port, process)
         ssh = (f"ssh -p {port} -i {key} -o StrictHostKeyChecking=no "
                "-o UserKnownHostsFile=/dev/null -o BatchMode=yes -o LogLevel=ERROR")
