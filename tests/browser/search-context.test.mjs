@@ -193,6 +193,9 @@ test('symbol-only paths are hydrated even without lexical hits', () => {
   const f = fixture(); f.retrieval.content.hits = []; f.retrieval.path.hits = [];
   f.reply.files[0].anchors = [f.reply.files[0].anchors[2]];
   assert.equal(check(f).files[0].sourceBytes, 18);
+  f.retrieval.symbols.result.stats.sourceBytes--;
+  assert.throws(() => check(f), /declaration source bytes/i);
+  f.retrieval.symbols.result.stats.sourceBytes++;
   const hit = f.retrieval.symbols.result.hits[0];
   hit.contentBytes = 18;
   assert.equal(check(f).files[0].sourceBytes, 18);
@@ -248,7 +251,9 @@ for (const radius of [0, 1, 2]) test(`source windows have native gap/adjacency m
 for (const radius of [0, 1, 2]) test(`raw identifiers verify exactly the visible prefix at radius ${radius}`, () => {
   const f = fixture(), bytes = Buffer.from('pub struct r#Thing;\n'), blob = oid(bytes, 'sha1');
   f.retrieval.content.hits = []; f.retrieval.path.hits = [];
-  Object.assign(f.retrieval.symbols.result.hits[0], { blob, offset: 13, rawIdentifier: true });
+  f.retrieval.symbols.result.stats.sourceBytes = bytes.length;
+  Object.assign(f.retrieval.symbols.result.hits[0], { blob, offset: 13, rawIdentifier: true,
+    excerptHex: hex(bytes.subarray(0, -1)) });
   const start = 13 - radius, end = Math.min(bytes.length, 18 + radius);
   Object.assign(f.reply.files[0], { blob, source_bytes: bytes.length,
     anchors: [{ channel: 'symbol', byte_offset: 13, byte_length: 5 }],

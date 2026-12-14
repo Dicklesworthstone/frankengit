@@ -3,7 +3,7 @@
 import { copy, fail, form, hex, integer, keys, oid, record, snapshot, unhex, utf8 } from './pulls-core.mjs';
 import { coordinates, fields, FILE_LIMIT, pathHex, same, sourcePin } from './search-data.mjs';
 import { compareCounters, currentSources, sourceMode, symbolSources, wireCounter, CURRENT_INDEX_SOURCE, initialSources } from './search-current.mjs';
-import { ASCII_WORDS, MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, normalizedWord, verifyFileWordSpans, verifyWordSpans } from './search-context-verify.mjs';
+import { ASCII_WORDS, MAX_SOURCE_WORD_BYTES, UNICODE_WORDS, checkSymbolBytes, normalizedWord, verifyFileWordSpans, verifyWordSpans } from './search-context-verify.mjs';
 export { verifyWordSpans };
 export const INDEX_WORK = 16 * 1024 * 1024, INDEX_PAYLOAD = 32 * 1024 * 1024;
 export const INDEX_SOURCE_BYTES = 256 * 1024 * 1024;
@@ -333,8 +333,10 @@ function exactSymbolReply(reply, selected, q, scope = null, pin = null, minimum 
   if (blobs.size > stats.tables) fail('Declaration matches exceed the tables read.');
   const omissions = symbolOmissions(reply, selected.format, partial, stats, blobs);
   for (let i = 0; i < hits.length; i++) Object.assign(hits[i], rowAuthorization(reply.matches[i], authorization, 'source-declaration-bytes'));
-  return { ...source, query: copy(q), index, stats, hits, complete: reply.complete,
+  const result = { ...source, query: copy(q), index, stats, hits, complete: reply.complete,
     coverageComplete: !partial, omissions };
+  checkSymbolBytes(result);
+  return result;
 }
 
 const omissionReasons = new Set(['file_bytes', 'invalid_utf8', 'unsupported_identifier', 'unterminated_comment',
@@ -575,6 +577,7 @@ export function initialReply(reply, selected, q, scope = null, pin = null, minim
       if (doc) hit.contentBytes = doc.contentBytes;
       retained += (hit.pathHex.length + hit.nameHex.length + hit.excerptHex.length) / 2 + 96;
     }
+    checkSymbolBytes(symbols.result);
     for (const omission of symbols.result.omissions) {
       const doc = documents.get(omission.pathHex);
       if (doc && (doc.blob !== omission.blob || doc.contentBytes !== omission.sourceBytes)) fail('Combined omission disagrees with the indexed file.');

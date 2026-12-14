@@ -6,7 +6,7 @@ import { filePageRequest, filePage, query, searchCommand, searchReply, selection
 import { indexCommand, indexQuery, indexReply, verifyIndexedFile, symbolCommand, symbolQuery, symbolReply, initialCommand, initialQuery, initialReply } from './search-index.mjs';
 
 import { CONTEXT_RANKED_PROFILE, splitContextQuery, contextCommand, joinInitialContext } from './search-context.mjs';
-import { UNICODE_WORDS, unicodeTableDigest, verifyContextFiles } from './search-context-verify.mjs';
+import { UNICODE_WORDS, checkSymbolBytes, unicodeTableDigest, verifyContextFiles } from './search-context-verify.mjs';
 import { acquireContextMembership } from './search-context-membership.mjs';
 import { acquireContextPackage } from './search-context-package.mjs';
 
@@ -255,6 +255,7 @@ export class CodeSearch {
     return this.#run(async check => {
       const selected = this.#selection;
       const file = await this.#readFile(selected, result, hit, check, hit.contentBytes ?? null);
+      if (!lexical) checkSymbolBytes(result, [{ pathHex: hit.pathHex, sourceBytes: file.bytes.length }]);
       const verified = lexical
         ? await verifyIndexedFile(file.bytes, hit, result.query, selected.format, this.#transport.crypto, check)
         : await verifyFile(file.bytes, hit, result.query, 0, selected.format, this.#transport.crypto, check);
@@ -271,6 +272,7 @@ export class CodeSearch {
     const hit = result.hits[hitIndex];
     return this.#run(async check => {
       const file = await this.#readFile(this.#selection, result, hit, check);
+      checkSymbolBytes(result, [{ pathHex: hit.pathHex, sourceBytes: file.bytes.length }]);
       const verified = await verifyFile(file.bytes, hit, result.query, 0, this.#selection.format, this.#transport.crypto, check);
       check();
       return { hit: copy(hit), query: copy(result.query), scope: copy(result.scope), pin: copy(result.pin), ...file, ...verified };

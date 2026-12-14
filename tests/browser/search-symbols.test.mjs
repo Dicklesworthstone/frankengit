@@ -9,6 +9,29 @@ const parsed = (f, extra = {}) => symbolQuery({ ...f.input, ...extra });
 const validated = (f, q = parsed(f)) => symbolReply(f.reply, selected(f.source.object_format), q);
 const client = async (f, intercept) => { const env = transport(f, intercept), value = new CodeSearch(env.options); await value.connect(token, 'refs/heads/main', f.source.object_format); return { ...env, value }; };
 
+for (const format of ['sha1', 'sha256']) {
+  test(`declaration source bytes include every matched path and the whole excerpt (${format})`, () => {
+    const f = fixture(format), row = f.row, end = row.excerpt_offset + row.excerpt_hex.length / 2;
+    f.reply.indexed_source_bytes = end - 1;
+    assert.throws(() => validated(f), /declaration source bytes/i);
+    f.reply.matches.push({ ...row, path_hex: hex('src/z.rs') });
+    Object.assign(f.reply, { returned_matches: 2, indexed_files: 2, indexed_declarations: 2, tables_read: 2,
+      indexed_source_bytes: 2 * end });
+    assert.equal(validated(f).hits.length, 2);
+    f.reply.indexed_source_bytes--;
+    assert.throws(() => validated(f), /declaration source bytes/i);
+  });
+  test(`opening a declaration accounts for bytes beyond its excerpt (${format})`, async t => {
+    const f = fixture(format), { value } = await client(f);
+    t.after(() => value.disconnect());
+    f.reply.indexed_source_bytes = f.body.length - 1;
+    await value.search(f.input);
+    await assert.rejects(value.openSymbol(0), /declaration source bytes/i);
+    f.reply.indexed_source_bytes++;
+    await value.search(f.input);
+    assert.equal((await value.openSymbol(0)).blobVerified, true);
+  });
+}
 test('names retain case and kinds and byte scopes are copied, sorted and deduplicated', () => {
   const input = { mode: 'symbols', nameHex: hex('Thing'), match: 'prefix', kinds: ['struct', 'function', 'struct'], prefixesHex: [hex('src'), hex('src')] };
   const q = symbolQuery(input); input.kinds.push('enum'); input.prefixesHex[0] = hex('other');

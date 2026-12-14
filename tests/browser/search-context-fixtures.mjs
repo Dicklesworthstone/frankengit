@@ -11,7 +11,8 @@ export function fixture(format = 'sha1') {
     hits: [{ pathHex, blob, contentBytes: bytes.length, spans: [{ queryIndex: 0, offset, length: 5 }] }] });
   const retrieval = { query: { mode: 'initial' }, scope: { format }, pin: { commit: 'source-commit' },
     complete: true, content: lexical('content', 11), path: lexical('path', 4),
-    symbols: { state: 'available', result: { hits: [{ pathHex, blob, offset: 11, length: 5,
+    symbols: { state: 'available', result: { stats: { sourceBytes: bytes.length },
+      hits: [{ pathHex, blob, offset: 11, length: 5, excerptOffset: 0, excerptHex: hex(bytes.subarray(0, -1)),
       nameHex: hex('Thing'), rawIdentifier: false }] } }, vector: { lexical: { token: 'lexical', number: 3 }, symbols: { token: 'symbols', number: 7 } } };
   const wireRetrieval = { marker: 'the native Initial child, validated by initialReply in production' };
   const reply = { type: 'source_context_initial', schema_version: 1, profile: CONTEXT_PROFILE,

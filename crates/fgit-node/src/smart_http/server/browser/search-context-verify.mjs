@@ -7,6 +7,22 @@ export const CONTEXT_VERIFY_PROFILE = 'source-context-full-blob-verification-v1'
 export const CONTEXT_VERIFY_LIMITS = Object.freeze({ maxSourceBytes: 64 * 1024 * 1024, maxRequests: 1056 });
 const FILE_BYTES = 8 * 1024 * 1024, EXCERPT_BYTES = 1024 * 1024, SCAN_INTERVAL = 64 * 1024;
 const reject = message => { throw new Error(`Context verification: ${message}`); };
+
+// Matches are in raw path order. A file contributes its furthest excerpt
+// end until a lexical receipt or a pinned read supplies the actual length.
+export function checkSymbolBytes(result, files = []) {
+  const sizes = new Map(files.map(file => [file.pathHex, file.sourceBytes]));
+  let previous = null, extent = 0, total = 0;
+  for (const hit of result.hits) {
+    if (hit.pathHex !== previous) { previous = hit.pathHex; extent = 0; }
+    const end = hit.excerptOffset + hit.excerptHex.length / 2;
+    const size = sizes.get(hit.pathHex) ?? hit.contentBytes ?? end;
+    if (end > size) reject('Declaration excerpt exceeds the file length.');
+    if (size > extent) { total += size - extent; extent = size; }
+  }
+  if (total > result.stats.sourceBytes) reject('Declaration source bytes exceed the indexed corpus.');
+}
+
 const encoder = new TextEncoder();
 const word = b => b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b === 95;
 const fold = b => b >= 65 && b <= 90 ? b + 32 : b;

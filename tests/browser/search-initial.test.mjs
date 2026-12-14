@@ -128,6 +128,12 @@ test('maintenance may advance observed heads without changing the queried genera
 });
 
 for (const format of ['sha1', 'sha256']) {
+  test(`declarations count the known length of each lexical file once (${format})`, () => {
+    const f = fixture({ format }), stats = f.reply.symbols.result;
+    assert.equal(accepted(f).symbols.result.hits.length, 2);
+    stats.indexed_source_bytes--; // Both excerpts fit, but their two files do not.
+    assert.throws(() => accepted(f), /declaration source bytes/i);
+  });
   test(`lexical omissions still identify files returned by the declaration index (${format})`, async t => {
     const f = fixture({ format }), r = f.reply;
     const omissions = r.content.hits.map(hit => ({ path_hex: hit.path_hex, blob: format + ':' + hit.blob,
@@ -144,6 +150,8 @@ for (const format of ['sha1', 'sha256']) {
     for (const channel of [r.content, r.path]) {
       channel.omissions[0].source_bytes++; channel.omitted_source_bytes++;
     }
+    assert.throws(() => accepted(f), /declaration source bytes/i);
+    r.symbols.result.indexed_source_bytes++; // Keep the totals plausible until the file read.
     await h.client.search(f.input);
     await assert.rejects(h.client.openInitial('symbols', 0), /size changed/);
     const different = clone(f);
