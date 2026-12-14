@@ -783,7 +783,6 @@ fn lfs_startup_refusal_closes_the_open_node_and_private_custody_allows_reopen() 
 #[test]
 fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     use fgit_admission::AdmissionLimits;
-    use fgit_admission::evidence::AdmissionAuthentication;
     use fgit_authority::IdempotencyKey;
     use fgit_forge::event::account::{
         AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
@@ -841,11 +840,7 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     let admin = PrincipalId::from_bytes([0xaa; 16]);
     let alice = PrincipalId::from_bytes([0xbb; 16]);
     let op_session = |key: &str| {
-        LoopbackReceiveSession::new(
-            admin,
-            IdempotencyKey::try_new(key.as_bytes()).unwrap(),
-            AdmissionAuthentication::OperatorAssertion,
-        )
+        LoopbackReceiveSession::authenticated(admin, IdempotencyKey::new(key.as_bytes()).unwrap())
     };
     let mut seed_node = OneNode::open_existing(cfg.clone()).unwrap();
     seed_node.bring_into_service_at_current_head().unwrap();

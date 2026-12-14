@@ -1018,7 +1018,8 @@ mod tests {
                 "--unowned-repositories",
                 "--unowned-repositories"
             ]))
-            .unwrap_err()
+            .err()
+            .unwrap()
             .contains("duplicate --unowned-repositories")
         );
 
@@ -1035,14 +1036,16 @@ mod tests {
         combined.extend(id_flags.iter().map(|s| (*s).to_owned()));
         assert!(
             parse(&combined)
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .contains("--unowned-repositories cannot be combined with --identity-*")
         );
 
         // --identity-* WITHOUT any deploy-key credential source still refuses.
         assert!(
             parse(&base(&id_flags))
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .contains("must be provided")
         );
 
@@ -1060,7 +1063,6 @@ mod tests {
     #[test]
     fn startup_guard_refuses_unconfigured_owned_repo_and_allows_explicit_twins() {
         use fgit_admission::AdmissionLimits;
-        use fgit_admission::evidence::AdmissionAuthentication;
         use fgit_authority::IdempotencyKey;
         use fgit_forge::AccountNumber;
         use fgit_forge::ExpectedVersion;
@@ -1093,10 +1095,9 @@ mod tests {
         fs::write(&host_key_path, "11".repeat(32)).unwrap();
 
         let op_session = |key: &str| {
-            LoopbackReceiveSession::new(
+            LoopbackReceiveSession::authenticated(
                 admin,
-                IdempotencyKey::try_new(key.as_bytes()).unwrap(),
-                AdmissionAuthentication::OperatorAssertion,
+                IdempotencyKey::new(key.as_bytes()).unwrap(),
             )
         };
 
@@ -1109,7 +1110,7 @@ mod tests {
         }
 
         // Seed separate identity node owning `owned_repo`.
-        let mut id_node = OneNode::init_or_open(
+        let (mut id_node, _) = OneNode::init(
             NodeConfig::new(id_root.clone(), tenant, id_repo)
                 .with_object_format(GitHashAlgorithm::Sha1),
         )
@@ -1150,7 +1151,7 @@ mod tests {
         let id_cfg = fgit_node::IdentityAuthorityConfig::for_node(&id_node);
 
         // Initialize `owned_repo` (no local ownership), `local_repo` (local ownership), and `standalone_repo` (unowned).
-        let mut owned_node = OneNode::init_or_open(
+        let (mut owned_node, _) = OneNode::init(
             NodeConfig::new(owned_root.clone(), tenant, owned_repo)
                 .with_object_format(GitHashAlgorithm::Sha1),
         )
@@ -1158,7 +1159,7 @@ mod tests {
         owned_node.bring_into_service_at_current_head().unwrap();
         owned_node.shutdown().unwrap();
 
-        let mut local_node = OneNode::init_or_open(
+        let (mut local_node, _) = OneNode::init(
             NodeConfig::new(local_root.clone(), tenant, local_repo)
                 .with_object_format(GitHashAlgorithm::Sha1),
         )
@@ -1197,7 +1198,7 @@ mod tests {
             .unwrap();
         drop(local_req);
 
-        let mut standalone_node = OneNode::init_or_open(
+        let (mut standalone_node, _) = OneNode::init(
             NodeConfig::new(standalone_root.clone(), tenant, standalone_repo)
                 .with_object_format(GitHashAlgorithm::Sha1),
         )
