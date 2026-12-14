@@ -78,7 +78,7 @@ Setting `FORGE_UI_DIR` to `../crates/fgit-node/src/smart_http/server/browser` ma
 ## Hosted GitHub sign-in and account settings
 
 The Worker serves `/signin`, GitHub OAuth start/callback, `/account`, token creation/revocation,
-and canonical sign-out. This slice signs in **already-provisioned human accounts** whose
+SSH key management, and canonical sign-out. This slice signs in **already-provisioned human accounts** whose
 canonical identity is `ExternalNumericId { provider: "github", external_id, login }`.
 The numeric GitHub ID selects the account; renaming or re-registering a login cannot select
 another principal. Unknown identities are refused. Invitation/signup, email-link sign-in,
@@ -171,6 +171,34 @@ The account page also shows the canonical active-session count and offers **Sign
 That action ends all browser sessions through fg's existing end-all operation, including the
 current session. It is useful after a lost browser or before the account reaches its session
 limit; personal access tokens have their own revoke controls.
+
+The **SSH keys** link opens `/account/ssh-keys`. It lists active and removed keys with their
+native key IDs and standard OpenSSH SHA-256 fingerprints. Add a label and the Ed25519 public
+key from a `.pub` file, or its 64-character hexadecimal public key. The page normalizes the
+public bytes before submission and rejects private-key input, other algorithms, multiple keys,
+and malformed encodings. Compare the displayed fingerprint with
+`ssh-keygen -lf ~/.ssh/id_ed25519.pub` on the device that holds the private key.
+
+| Browser request | Session-authenticated native account operation |
+| --- | --- |
+| `GET /account/ssh-keys` | Read the account and `GET /api/v1/account/ssh-keys` |
+| `POST /account/ssh-keys` | `POST /api/v1/account/ssh-keys` with the public key, label and form idempotency key |
+| `POST /account/ssh-keys/<key-id>/remove` | `POST /api/v1/account/ssh-keys/<key-id>/remove` with a reason and form idempotency key |
+
+These requests use the visitor's existing session and fg's canonical account operations.
+The browser cannot select an account, principal, key ID to allocate, or authority server.
+Read-only and closing accounts cannot add a key; existing keys retain their remove controls.
+SSH authentication still requires a server configured for account keys and the current
+repository and account permissions. Account keys and repository deploy keys remain distinct.
+
+The adapter checks the account identity on lists and the exact key, account, label and
+transaction receipt on successful writes. Key IDs retain their full unsigned 64-bit precision.
+Every mutation requires the actual same-origin `Origin`; response bodies are private and
+uncacheable. Forms are bounded to 8 KiB, key input to 2 KiB, and native responses to 1 MiB
+and at most 4,096 key records. A lost or malformed write response stays unconfirmed and is
+never retried automatically. Inspect the key list before retrying or removing a key after an
+uncertain result. The hosted contract tests exercise this adapter; they do not establish a live
+provider sign-in or SSH transport qualification.
 
 Before any plane mutation is sent, its exact bytes and recovery metadata are durable. A failed
 or lost response retains that slot. The next callback or alarm queries the original sender,

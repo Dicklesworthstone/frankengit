@@ -21,6 +21,8 @@ const TX_ID = /^frankengit\/ref-txn\/v2\/v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4
 const MAX_U64 = (1n << 64n) - 1n;
 const MAX_FORM_BYTES = 8192;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+const SSH_KEY = /^[0-9a-f]{64}$/;
+const SSH_PREFIX = new Uint8Array([0, 0, 0, 11, 115, 115, 104, 45, 101, 100, 50, 53, 53, 49, 57, 0, 0, 0, 32]);
 const enc = new TextEncoder();
 const SCOPE_OPTIONS = [
   ["read", "Git clone and fetch", true],
@@ -80,17 +82,19 @@ function page(title: string, content: string, status = 200, extraHeaders?: Recor
   });
   return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)} · frankengit</title><style nonce="${nonce}">
 body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#182332;background:#f5f7fa}main{max-width:960px;margin:auto;padding:32px 20px 64px}nav{display:flex;gap:24px;align-items:center;margin-bottom:28px}a{color:#1458b0}h1,h2{line-height:1.2}section,.notice{background:white;border:1px solid #cbd4df;border-radius:8px;padding:20px;margin:20px 0}label{display:block;margin:12px 0}input:not([type=checkbox]):not([type=hidden]),select,textarea{box-sizing:border-box;display:block;max-width:100%;padding:9px;font:inherit;border:1px solid #6b7e95;border-radius:4px}input[type=text],textarea{width:100%}textarea{font:14px/1.5 monospace;overflow-wrap:anywhere}fieldset{border:1px solid #cbd4df;margin:18px 0;padding:12px}button{font:inherit;padding:9px 16px;background:#154c8b;color:white;border:0;border-radius:4px;cursor:pointer}button:disabled{opacity:.5;cursor:default}small,.muted{color:#43566d}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px 8px;border-bottom:1px solid #cbd4df;vertical-align:top;overflow-wrap:anywhere}code{overflow-wrap:anywhere}.table-scroll{overflow-x:auto}.scopes{font-size:14px;max-width:260px}.notice{border-left:5px solid #a86600}.inline{display:inline}nav .inline{margin-left:auto}
-</style></head><body><main><nav><a href="/">frankengit</a><a href="/account">Account</a><form class="inline" method="post" action="/auth/logout"><button type="submit">Sign out</button></form></nav><h1>${escape(title)}</h1>${content}</main></body></html>`, { status, headers });
+</style></head><body><main><nav><a href="/">frankengit</a><a href="/account">Account</a><a href="/account/ssh-keys">SSH keys</a><form class="inline" method="post" action="/auth/logout"><button type="submit">Sign out</button></form></nav><h1>${escape(title)}</h1>${content}</main></body></html>`, { status, headers });
 }
 
 const SAFE_ERRORS: Record<string, string> = {
-  sign_in_required: "Sign in to manage your personal access tokens. Your session may have expired or been revoked.",
+  sign_in_required: "Sign in to manage your personal access tokens and SSH keys. Your session may have expired or been revoked.",
   csrf_origin_denied: "Submit this form from this site's account page.",
   invalid_account_request: "The form is invalid. Return to your account page and check its label, permissions, expiry, and ref selection.",
   request_too_large: "This form exceeds the allowed size.",
   account_unavailable: "The account server is temporarily unavailable.",
   account_response_invalid: "The account server returned an unusable response.",
   account_operation_unconfirmed: "The account server did not confirm this request. Check your token list and revoke any token you did not save before creating another. A request can commit even when its response is lost.",
+  ssh_operation_unconfirmed: "The account server did not confirm this request. Check your SSH key list before retrying. A request can commit even when its response is lost.",
+  invalid_ssh_key: "Enter one Ed25519 public key from your .pub file, or its 64-character hexadecimal public key. Never enter a private key.",
   account_operation_refused: "The account server refused this request. Your current account state, permissions, or a concurrent change may prevent it.",
   account_rate_limited: "The account server's current limit prevents this request. Try again later.",
   account_configuration_unavailable: "Account settings are not configured for this deployment.",
@@ -102,7 +106,7 @@ function errorPage(error: unknown): Response {
   const refusal = error instanceof SettingsRefusal ? error : error instanceof AuthRefusal && error.status === 401
     ? new SettingsRefusal("sign_in_required", 401) : new SettingsRefusal("account_unavailable", 503);
   const message = SAFE_ERRORS[refusal.code] ?? SAFE_ERRORS.account_unavailable!;
-  return page("Account request could not be completed", `<p class="notice">${escape(message)}</p><p><a href="/account">Check your token list</a> · <a href="/signin">Sign in</a></p>`, refusal.status);
+  return page("Account request could not be completed", `<p class="notice">${escape(message)}</p><p><a href="/account">Check your token list</a> · <a href="/account/ssh-keys">Check your SSH keys</a> · <a href="/signin">Sign in</a></p>`, refusal.status);
 }
 
 function validateContext(context: AccountSettingsContext): void {
@@ -194,6 +198,36 @@ function refScope(mode: string, target: string): string {
   return `${mode}:${hex}`;
 }
 
+/** Normalize only public Ed25519 material. Private keys and multi-key input never reach fg. */
+function sshPublicKey(raw: string): string {
+  if (enc.encode(raw).length > 2048) refuse("invalid_ssh_key", 400);
+  const value = raw.trim();
+  if (matchesEntire(value, /^[0-9a-fA-F]{64}$/)) return value.toLowerCase();
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(value)) refuse("invalid_ssh_key", 400);
+  const parts = value.match(/^ssh-ed25519[ \t]+([A-Za-z0-9+/]{68})(?:[ \t]+[^\r\n]*)?$/);
+  if (!parts || parts[0] !== value) refuse("invalid_ssh_key", 400);
+  let wire: string;
+  try { wire = atob(parts[1]!); } catch { return refuse("invalid_ssh_key", 400); }
+  if (wire.length !== SSH_PREFIX.length + 32 || btoa(wire) !== parts[1]
+      || SSH_PREFIX.some((byte, index) => wire.charCodeAt(index) !== byte)) refuse("invalid_ssh_key", 400);
+  return Array.from(wire.slice(SSH_PREFIX.length), (byte) => byte.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+}
+
+async function sshDisplay(publicKey: string): Promise<{ publicLine: string; fingerprint: string }> {
+  const bytes = new Uint8Array(SSH_PREFIX.length + 32);
+  bytes.set(SSH_PREFIX);
+  for (let index = 0; index < 32; index++) bytes[SSH_PREFIX.length + index] = Number.parseInt(publicKey.slice(index * 2, index * 2 + 2), 16);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return { publicLine: `ssh-ed25519 ${btoa(String.fromCharCode(...bytes))}`,
+    fingerprint: `SHA256:${btoa(String.fromCharCode(...digest)).replace(/=+$/, "")}` };
+}
+
+function sshIdempotency(fields: Map<string, string[]>, action: "add" | "remove"): string {
+  const value = field(fields, "idempotency_key");
+  if (!matchesEntire(value, new RegExp(`^web-ssh-${action}-[0-9a-f]{32}$`))) refuse("invalid_account_request", 400);
+  return value;
+}
+
 async function nativeRequest(context: AccountSettingsContext, request: Request, suffix: string, expectedStatus: number, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -239,6 +273,7 @@ async function nativeRequest(context: AccountSettingsContext, request: Request, 
 
 interface Account { number: string; principal: string; state: string; writes: boolean; identity: string; activeSessions: string }
 interface Token { number: string; state: string; label: string; scopes: string[]; refScope: string; expires: string | null }
+interface SshKey { number: string; publicKey: string; label: string; active: boolean }
 
 function accountRecord(body: Record<string, unknown>): Account {
   const number = decimal(body.account_number);
@@ -265,6 +300,20 @@ function tokenRecords(body: Record<string, unknown>, account: Account): Token[] 
   });
 }
 
+function sshKeyRecords(body: Record<string, unknown>, account: Account): SshKey[] {
+  if (decimal(body.account_number) !== account.number || body.principal_id !== account.principal
+      || !Array.isArray(body.ssh_keys) || body.ssh_keys.length > 4096) refuse("account_response_invalid", 502);
+  const numbers = new Set<string>();
+  return body.ssh_keys.map((entry: unknown) => {
+    if (!record(entry) || typeof entry.active !== "boolean" || typeof entry.public_key !== "string"
+        || !matchesEntire(entry.public_key, SSH_KEY)) refuse("account_response_invalid", 502);
+    const number = decimal(entry.key_id);
+    if (numbers.has(number)) refuse("account_response_invalid", 502);
+    numbers.add(number);
+    return { number, publicKey: entry.public_key, label: textField(entry.label, 128), active: entry.active };
+  });
+}
+
 function expiry(value: string | null, now: number): string {
   if (value === null) return "No expiry";
   const seconds = BigInt(value);
@@ -281,6 +330,23 @@ function createForm(): string {
   return `<section><h2>Create a personal access token</h2><p>Choose only the permissions this client needs. The default includes Git clone, fetch, and push, plus reading and publishing source through the API.</p><form method="post" action="/account/tokens" autocomplete="off"><input type="hidden" name="idempotency_key" value="web-pat-create-${randomHex()}"><label>Token label<input type="text" name="label" maxlength="128" placeholder="Laptop Git client" required></label><label>Expires after<select name="expires_in_days"><option value="1">1 day</option><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option></select></label><fieldset><legend>Permissions</legend>${choices}</fieldset><fieldset><legend>Limit ref writes</legend><label>Allowed refs<select name="ref_mode"><option value="exact" selected>One exact ref</option><option value="prefix">One ref namespace</option><option value="all">All refs</option><option value="none">No ref writes</option></select></label><label>Ref or namespace<input type="text" name="ref_target" value="refs/heads/main" maxlength="1020" spellcheck="false"></label><p class="muted">For one ref, use <code>refs/heads/main</code>. For a namespace, use a trailing slash, such as <code>refs/heads/work/</code>. Clear the ref field when choosing all refs or no ref writes. This ceiling restricts writes; it does not hide other readable refs.</p></fieldset><button type="submit">Create token</button></form></section>`;
 }
 
+function removeSshForm(number: string): string {
+  return `<form method="post" action="/account/ssh-keys/${escape(number)}/remove"><input type="hidden" name="idempotency_key" value="web-ssh-remove-${randomHex()}"><button type="submit">Remove key</button></form>`;
+}
+
+async function sshKeysPage(account: Account, keys: SshKey[]): Promise<Response> {
+  const rows: string[] = [];
+  // Keep fingerprint work sequential and bounded by the admitted response size.
+  for (const key of keys) {
+    const display = await sshDisplay(key.publicKey);
+    rows.push(`<tr><td><strong>${escape(key.label)}</strong><br><small>Key ${escape(key.number)}</small></td><td><code>${escape(display.fingerprint)}</code><details><summary>Public key</summary><code>${escape(display.publicLine)}</code></details></td><td>${key.active ? "Active" : "Removed"}</td><td>${key.active ? removeSshForm(key.number) : "Removed"}</td></tr>`);
+  }
+  const add = account.writes
+    ? `<section><h2>Add an SSH key</h2><p>Paste one Ed25519 public key from your <code>.pub</code> file. Keep the private key on your device.</p><form method="post" action="/account/ssh-keys" autocomplete="off"><input type="hidden" name="idempotency_key" value="web-ssh-add-${randomHex()}"><label>Key label<input type="text" name="label" maxlength="128" placeholder="Laptop" required></label><label>Public key<textarea name="public_key" rows="3" maxlength="2048" spellcheck="false" autocapitalize="off" required placeholder="ssh-ed25519 AAAA…"></textarea></label><button type="submit">Add key</button></form></section>`
+    : '<p class="notice">Your account currently prevents new SSH keys. Existing keys can still be removed.</p>';
+  return page("Your SSH keys", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><p>These keys authenticate SSH as your account on a server configured for account keys. Repository permissions and account restrictions still apply. Compare a fingerprint with <code>ssh-keygen -lf ~/.ssh/id_ed25519.pub</code>.</p>${keys.length ? `<div class="table-scroll"><table><thead><tr><th>Label</th><th>Fingerprint</th><th>Status</th><th>Action</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>` : "<p>You have no SSH keys.</p>"}${add}<p><a href="/account">Return to your account</a></p>`);
+}
+
 function accountPage(account: Account, tokens: Token[], now: number): Response {
   const rows = tokens.map((token) => `<tr><td><strong>${escape(token.label)}</strong><br><small>Token ${escape(token.number)}</small></td><td>${escape(token.state)}<br><small>${escape(expiry(token.expires, now))}</small></td><td class="scopes">${token.scopes.map(escape).join(", ")}<br><small>Ref writes: <code>${escape(token.refScope || "all")}</code></small></td><td>${token.state === "active" ? revokeForm(token.number) : "Revoked"}</td></tr>`).join("");
   return page("Your account", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><section><h2>Browser sessions</h2><p>Active sessions: ${escape(account.activeSessions)}. Sign out everywhere to end every browser session, including this one. Use the token controls below to revoke personal access tokens.</p><form method="post" action="/auth/logout-all"><button type="submit">Sign out everywhere</button></form></section><section><h2>Personal access tokens</h2><p>Tokens authenticate Git and API clients as your account, within their selected permissions. Existing token secrets cannot be retrieved.</p>${tokens.length ? `<div class="table-scroll"><table><thead><tr><th>Label</th><th>Status and expiry</th><th>Permissions</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>You have no personal access tokens.</p>"}</section>${account.writes ? createForm() : '<p class="notice">Your account currently prevents new tokens. Existing tokens can still be revoked.</p>'}`);
@@ -289,6 +355,7 @@ function accountPage(account: Account, tokens: Token[], now: number): Response {
 /** Injectable transport supports contract tests without storing credentials or faking fg authority. */
 export async function handleAccountSettings(request: Request, context: AccountSettingsContext): Promise<Response> {
   let mutationStarted = false;
+  let sshMutation = false;
   try {
     validateContext(context);
     const url = new URL(request.url);
@@ -297,9 +364,11 @@ export async function handleAccountSettings(request: Request, context: AccountSe
     const revoke = url.pathname.match(/^\/account\/tokens\/([1-9][0-9]{0,19})\/revoke$/);
     const read = url.pathname === "/account";
     const create = url.pathname === "/account/tokens";
-    if (!read && !create && !revoke) refuse("not_found", 404);
-    const method = read ? "GET" : "POST";
-    if (request.method !== method) return page("Method not allowed", "<p>Use the account page to manage tokens.</p>", 405, { allow: method });
+    const sshKeys = url.pathname === "/account/ssh-keys";
+    const removeSsh = url.pathname.match(/^\/account\/ssh-keys\/([1-9][0-9]{0,19})\/remove$/);
+    if (!read && !create && !revoke && !sshKeys && !removeSsh) refuse("not_found", 404);
+    const method = read || (sshKeys && request.method === "GET") ? "GET" : "POST";
+    if (request.method !== method) return page("Method not allowed", "<p>Use the account pages to manage your credentials.</p>", 405, { allow: sshKeys ? "GET, POST" : method });
     if (request.headers.has("authorization") || context.sessionToken === null || !matchesEntire(context.sessionToken, SESSION)) refuse("sign_in_required", 401);
     const now = context.now?.() ?? Math.floor(Date.now() / 1000);
     if (!Number.isSafeInteger(now) || now <= 0) refuse("account_configuration_unavailable", 503);
@@ -308,8 +377,42 @@ export async function handleAccountSettings(request: Request, context: AccountSe
       const account = accountRecord(accountBody);
       return accountPage(account, tokenRecords(tokensBody, account), now);
     }
+    if (sshKeys && request.method === "GET") {
+      const [accountBody, keysBody] = await Promise.all([nativeRequest(context, request, "", 200), nativeRequest(context, request, "/ssh-keys", 200)]);
+      const account = accountRecord(accountBody);
+      return await sshKeysPage(account, sshKeyRecords(keysBody, account));
+    }
     const fetchSite = request.headers.get("sec-fetch-site");
     if (request.headers.get("origin") !== context.publicOrigin || (fetchSite !== null && fetchSite !== "same-origin")) refuse("csrf_origin_denied", 403);
+    if (sshKeys) {
+      const fields = await formFields(request, new Set(["idempotency_key", "label", "public_key"]));
+      const label = field(fields, "label").trim();
+      if (!label || enc.encode(label).length > 128 || /[\x00-\x1f\x7f]/.test(label)) refuse("invalid_account_request", 400);
+      const publicKey = sshPublicKey(field(fields, "public_key"));
+      const body = { label, public_key: publicKey, idempotency_key: sshIdempotency(fields, "add") };
+      const account = accountRecord(await nativeRequest(context, request, "", 200));
+      if (!account.writes) refuse("account_operation_refused", 403);
+      mutationStarted = true; sshMutation = true;
+      const added = await nativeRequest(context, request, "/ssh-keys", 201, body);
+      if (decimal(added.account_number) !== account.number || added.public_key !== publicKey || added.label !== label
+          || typeof added.tx_id !== "string" || !matchesEntire(added.tx_id, TX_ID)) refuse("account_response_invalid", 502);
+      const number = decimal(added.key_id);
+      const display = await sshDisplay(publicKey);
+      return page("SSH key added", `<p>The account server confirmed your SSH key.</p><section><h2>${escape(label)}</h2><p>Key ${escape(number)} · <code>${escape(display.fingerprint)}</code></p><p><code>${escape(display.publicLine)}</code></p>${removeSshForm(number)}</section><p><a href="/account/ssh-keys">Return to your SSH keys</a></p>`, 201);
+    }
+    if (removeSsh) {
+      const number = removeSsh[1]!;
+      if (BigInt(number) > MAX_U64) refuse("invalid_account_request", 400);
+      const fields = await formFields(request, new Set(["idempotency_key"]));
+      const key = sshIdempotency(fields, "remove");
+      const account = accountRecord(await nativeRequest(context, request, "", 200));
+      mutationStarted = true; sshMutation = true;
+      const removed = await nativeRequest(context, request, `/ssh-keys/${number}/remove`, 200,
+        { reason: "removed from hosted account settings", idempotency_key: key });
+      if (removed.removed !== true || decimal(removed.account_number) !== account.number || decimal(removed.key_id) !== number
+          || typeof removed.tx_id !== "string" || !matchesEntire(removed.tx_id, TX_ID)) refuse("account_response_invalid", 502);
+      return page("SSH key removed", '<p>The account server confirmed this SSH key is removed.</p><p><a href="/account/ssh-keys">Return to your SSH keys</a></p>', 303, { location: "/account/ssh-keys" });
+    }
     if (create) {
       const fields = await formFields(request, new Set(["idempotency_key", "label", "scope", "expires_in_days", "ref_mode", "ref_target"]));
       const label = field(fields, "label").trim();
@@ -337,7 +440,8 @@ export async function handleAccountSettings(request: Request, context: AccountSe
     if (revoked.revoked !== true || decimal(revoked.account_number) !== account.number || decimal(revoked.number) !== number || typeof revoked.tx_id !== "string" || !matchesEntire(revoked.tx_id, TX_ID)) refuse("account_response_invalid", 502);
     return page("Token revoked", '<p>The account server confirmed this token is revoked.</p><p><a href="/account">Return to your token list</a></p>', 303, { location: "/account" });
   } catch (error) {
-    if (mutationStarted && (!(error instanceof SettingsRefusal) || error.code === "account_response_invalid")) return errorPage(new SettingsRefusal("account_operation_unconfirmed", 503));
+    if (mutationStarted && (!(error instanceof SettingsRefusal) || error.code === "account_response_invalid"
+        || error.code === "account_operation_unconfirmed")) return errorPage(new SettingsRefusal(sshMutation ? "ssh_operation_unconfirmed" : "account_operation_unconfirmed", 503));
     return errorPage(error);
   }
 }
