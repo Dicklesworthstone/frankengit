@@ -181,7 +181,8 @@ successful response is encoded as a decimal JSON string, including versions,
 sequences, account/session numbers, numeric external identities and timestamps.
 
 Identity lookup adds `account: null`, or an object containing
-`account_number`, `principal_id`, `version`, `next_session_id`, `kind`,
+`account_number`, `principal_id`, `version`, `next_session_id`, `active_sessions`,
+`session_limit`, `kind`,
 `lifecycle`, `principal_status`, `identity`, and `selected_session`.
 The identity object contains `kind: "external_numeric_id"`, `provider`,
 `external_id` and current display `login`. Account kind is `human` or
@@ -190,6 +191,16 @@ The identity object contains `kind: "external_numeric_id"`, `provider`,
 principal lifecycle stream means active, as in ordinary credential admission.
 A session still cannot bypass canonical account or principal lifecycle policy.
 An exhausted session-ID range returns `next_session_id: null`.
+
+`active_sessions` uses the exact canonical session-capacity rule at the signed
+query's `issued_at`: count non-revoked sessions whose `expires_at` is strictly
+later, including future-issued sessions. `session_limit` comes directly from
+`MAX_ACCOUNT_SESSIONS` (currently 128). Both fields are decimal strings. The
+broker checks capacity before journaling a new creation so an already-full
+account cannot strand the shared sender on a preflight quota refusal. Use a
+creation timestamp no earlier than the lookup timestamp; later expiry only
+makes this count conservative. Concurrent session creation or revocation
+changes the account version, preserving the exact-version conflict proof.
 
 The selected session is null if omitted or absent. If present, it contains only
 `session_id`, `issued_at`, `expires_at` and the boolean `revoked`.
@@ -246,6 +257,40 @@ sequence or equal sequence with a different frame hash is a conflict requiring
 reconciliation. Session metadata alone cannot prove which issuer won a race
 for a session ID. Credential expiry limits access power; it is not a
 transaction-abort certificate.
+
+The mutation endpoint can additionally return HTTP 409 with
+`outcome: "terminal_refused"` when admission has positively observed an actual
+`TerminalOutcome::Refused` for the exact request it derived. This response
+contains `refusal_cause: "terminal_intent_refused"`, the symbolic `refusal_code`
+(for example `EvidenceStale`), `tx_id`, `key_id`, decimal-string `sequence`,
+`intent_kind` and `message_sha256`. The last four fields bind the response to
+the complete journaled signed frame. A client must verify all of them before
+treating this as an abort certificate. No credential is returned. Ordinary
+validation errors, expiry, replay/reorder and transport errors retain the
+generic `outcome: "refused"`; they do not claim a canonical terminal refusal.
+Losing a terminal-refusal response does not strengthen a later unknown query.
+
+Account-version contention normally fails before sealing, so it needs a
+different, explicit proof. The hosted broker retains the expected account
+version from its original signed bytes. A single fresh lookup establishes
+that a pending frame cannot publish when all of the following hold together:
+
+- The repository incarnation, account number and principal still match the
+  journaled request and verified external identity.
+- This sender's canonical high-water is strictly less than the pending
+  sequence (null means no accepted sequence).
+- The canonical account version is strictly greater than the original
+  expected version.
+
+The high-water proves the frame has not committed at that basis. Account
+versions cannot decrease within an incarnation; a publication attempt against
+an earlier head must lose its authority CAS and revalidate the obsolete exact
+version. This fences in-flight attempts as well as future retries. An obsolete
+session creation can release its pending slot while retaining its allocated
+sender sequence. An obsolete session revocation must preserve the cleanup duty
+and prepare a new version-checked revocation if its selected session remains
+live. A changed incarnation, missing identity, equality of versions, or a
+higher sender high-water does not satisfy this proof.
 
 ## Supported operations
 

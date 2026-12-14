@@ -506,3 +506,214 @@ fn canonical_lookup_recovery_and_restart_never_mutate_or_return_credential_mater
         reopened.shutdown().unwrap();
     }
 }
+
+#[test]
+fn only_actual_refused_outcomes_map_to_terminal_receipts() {
+    use fgit_types::{
+        CANONICAL_CODEC_VERSION, DecisionSequence, DigestAlgorithmId, DigestBytes, RefusalRecordId,
+        RepositoryCommitId,
+    };
+    let algorithm = DigestAlgorithmId::try_new(1).unwrap();
+    let digest = DigestBytes::try_new(&[0x61; 32]).unwrap();
+    let tx_id = TxId::from_digest(algorithm, CANONICAL_CODEC_VERSION, digest);
+    let terminal = TerminalOutcome {
+        decision_sequence: DecisionSequence::FIRST,
+        outcome: DecisionOutcome::Refused {
+            code: RefusalCode::EvidenceStale,
+            refusal_record_id: RefusalRecordId::from_digest(
+                algorithm,
+                CANONICAL_CODEC_VERSION,
+                digest,
+            ),
+        },
+    };
+    assert_eq!(
+        map_admission_refusal(PlaneAdmissionRefusal::TerminalIntentRefused {
+            tx_id,
+            outcome: terminal
+        }),
+        PlaneChannelRefusal::TerminalIntentRefused {
+            tx_id,
+            code: RefusalCode::EvidenceStale
+        },
+    );
+    assert_eq!(
+        map_admission_refusal(PlaneAdmissionRefusal::IntentRefused(
+            RefusalCode::EvidenceStale
+        )),
+        PlaneChannelRefusal::IntentRefused {
+            code: RefusalCode::EvidenceStale
+        },
+    );
+    let committed = TerminalOutcome {
+        decision_sequence: DecisionSequence::FIRST,
+        outcome: DecisionOutcome::Committed {
+            repository_commit_id: RepositoryCommitId::from_digest(
+                algorithm,
+                CANONICAL_CODEC_VERSION,
+                digest,
+            ),
+        },
+    };
+    assert!(matches!(
+        map_admission_refusal(PlaneAdmissionRefusal::TerminalIntentRefused {
+            tx_id,
+            outcome: committed
+        }),
+        PlaneChannelRefusal::Unavailable { .. },
+    ));
+}
+
+#[test]
+fn one_basis_proves_a_stale_uncommitted_session_frame_can_never_publish() {
+    let scratch = Scratch::new();
+    let mut node = init(NodeConfig::new(scratch.0.clone(), TENANT, REPOSITORY));
+    let signing = DsseEd25519SigningKey::from_seed([0x33; 32]);
+    let ring = ring(&signing, true);
+    let key = PlaneCredentialKey::from_seed([0x66; 32]).unwrap();
+    let intent = StartAccountSessionIntent {
+        actor: ALICE,
+        account_number: AccountNumber::try_new(1).unwrap(),
+        expected_version: AggregateVersion::FIRST,
+        session_id: 1,
+        strength_tag: 3,
+        issued_at: NOW,
+        expires_at: NOW + 3600,
+        label: "contending sign-in".to_owned(),
+        credential_key_id: key.key_id(),
+    };
+    let message = PlaneMessage {
+        channel_version: 1,
+        tenant_id: TENANT,
+        repository_id: REPOSITORY,
+        key_id: SENDER.to_owned(),
+        sequence: 1,
+        issued_at: NOW - 1,
+        expires_at: NOW + 60,
+        intent_kind: "start_account_session".to_owned(),
+        intent_body: intent.encode().unwrap(),
+        staged_file: None,
+    };
+    let frame = message.sign_frame(&signing).unwrap();
+    direct(
+        &node,
+        1,
+        AccountAction::SetReadOnly {
+            changed_at: NOW,
+            reason: "concurrent change".to_owned(),
+        },
+        "query-concurrent-change",
+    );
+    let lookup_frame = query(
+        PlaneQueryKind::LookupAccountIdentity,
+        lookup(Some(1)).encode().unwrap(),
+    )
+    .sign_frame(&signing)
+    .unwrap();
+    for expected_version in [2, 3] {
+        let before = head(&node);
+        let request = node.request_context();
+        let result = node
+            .runtime()
+            .block_on(node.admit_plane_frame_with_credential_key_in(
+                &request,
+                &frame,
+                &ring,
+                None,
+                NOW,
+                AdmissionLimits::default(),
+                &key,
+            ));
+        assert!(matches!(
+            result,
+            Err(PlaneChannelRefusal::IntentRefused {
+                code: RefusalCode::EvidenceStale
+            })
+        ));
+        let snapshot = read(&node, &ring, &lookup_frame);
+        assert!(snapshot.contains(&format!("\"version\":\"{expected_version}\"")));
+        assert!(snapshot.contains("\"high_water\":null"));
+        assert!(snapshot.contains("\"selected_session\":null"));
+        assert_eq!(before, head(&node));
+        if expected_version == 2 {
+            direct(
+                &node,
+                2,
+                AccountAction::RestoreActive {
+                    changed_at: NOW + 1,
+                    reason: "another concurrent change".to_owned(),
+                },
+                "query-another-change",
+            );
+        }
+    }
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn lookup_session_capacity_matches_canonical_expiry_revocation_and_future_issue_rules() {
+    use fgit_forge::event::account::MAX_ACCOUNT_SESSIONS;
+    let scratch = Scratch::new();
+    let mut node = init(NodeConfig::new(scratch.0.clone(), TENANT, REPOSITORY));
+    for (id, issued_at, expires_at) in [
+        (1, NOW - 100, NOW - 1), // Expired exactly at the query timestamp.
+        (2, NOW - 10, NOW + 3600),
+        (3, NOW + 60, NOW + 3600), // Future-issued sessions still reserve a slot.
+        (4, NOW - 10, NOW + 3600),
+    ] {
+        direct(
+            &node,
+            id,
+            AccountAction::StartSession {
+                session_id: id,
+                token_sha256: sha256_digest(&id.to_be_bytes()),
+                strength_tag: 3,
+                issued_at,
+                expires_at,
+                label: format!("session-{id}"),
+            },
+            &format!("capacity-session-{id}"),
+        );
+    }
+    direct(
+        &node,
+        5,
+        AccountAction::EndSession {
+            session_id: 4,
+            reason: "retired".to_owned(),
+        },
+        "capacity-end-session",
+    );
+    let signing = DsseEd25519SigningKey::from_seed([0x33; 32]);
+    let mut ring = ring(&signing, true);
+    ring.keys[0].not_after = NOW + 7200;
+    let mut message = query(
+        PlaneQueryKind::LookupAccountIdentity,
+        lookup(Some(3)).encode().unwrap(),
+    );
+    let before = head(&node);
+    let response = read(&node, &ring, &message.sign_frame(&signing).unwrap());
+    assert!(response.contains("\"active_sessions\":\"2\""));
+    assert!(response.contains(&format!("\"session_limit\":\"{MAX_ACCOUNT_SESSIONS}\"")));
+    assert!(response.contains("\"session_id\":\"3\""));
+    assert_eq!(before, head(&node));
+    message.issued_at = NOW + 3600;
+    message.expires_at = NOW + 3660;
+    let request = node.request_context();
+    let expired = node
+        .runtime()
+        .block_on(node.query_plane_frame_in(
+            &request,
+            &message.sign_frame(&signing).unwrap(),
+            &ring,
+            NOW + 3600,
+        ))
+        .unwrap();
+    assert!(
+        expired
+            .response_json()
+            .contains("\"active_sessions\":\"0\"")
+    );
+    assert_eq!(before, head(&node));
+    node.shutdown().unwrap();
+}

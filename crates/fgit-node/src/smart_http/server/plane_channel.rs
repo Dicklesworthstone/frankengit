@@ -403,7 +403,12 @@ fn finish_refusal(
     started: Instant,
 ) -> Result<(), Status> {
     let cause = refusal.cause_code();
-    emit_plane_audit_log(BUILD_SHA, audit, "refused", Some(cause), started);
+    let outcome = if matches!(refusal, PlaneChannelRefusal::TerminalIntentRefused { .. }) {
+        "terminal_refused"
+    } else {
+        "refused"
+    };
+    emit_plane_audit_log(BUILD_SHA, audit, outcome, Some(cause), started);
     // Never disclose internal host filesystem paths or authority internals in HTTP JSON
     // responses for `Unavailable`; log details only to operator stderr.
     let public_error = match refusal {
@@ -413,12 +418,30 @@ fn finish_refusal(
         }
         other => other.to_string(),
     };
-    let body = format!(
-        "{{\"schema\":{},\"outcome\":\"refused\",\"refusal_cause\":{},\"error\":{}}}",
-        json_quote(PLANE_CHANNEL_RESPONSE_SCHEMA),
-        json_quote(cause),
-        json_quote(&public_error),
-    );
+    let body = match refusal {
+        PlaneChannelRefusal::TerminalIntentRefused { tx_id, code } => format!(
+            concat!(
+                "{{\"schema\":{},\"outcome\":\"terminal_refused\",\"refusal_cause\":{},",
+                "\"refusal_code\":{},\"tx_id\":{},\"key_id\":{},\"sequence\":{},",
+                "\"intent_kind\":{},\"message_sha256\":{},\"error\":{}}}"
+            ),
+            json_quote(PLANE_CHANNEL_RESPONSE_SCHEMA),
+            json_quote(cause),
+            json_quote(&format!("{code:?}")),
+            json_quote(&tx_id.to_string()),
+            json_quote(&audit.key_id),
+            json_quote(&audit.sequence.to_string()),
+            json_quote(&audit.intent_kind),
+            json_quote(&hex_32(&audit.message_sha256)),
+            json_quote(&public_error),
+        ),
+        _ => format!(
+            "{{\"schema\":{},\"outcome\":\"refused\",\"refusal_cause\":{},\"error\":{}}}",
+            json_quote(PLANE_CHANNEL_RESPONSE_SCHEMA),
+            json_quote(cause),
+            json_quote(&public_error),
+        ),
+    };
     let (code, line) = status_line_for(refusal.http_status_code());
     write_json_response(writer, version, code, line, &body).map_err(|_| Status::Unavailable)?;
     Ok(())
@@ -563,4 +586,91 @@ fn write_json_response(
         body
     )?;
     writer.flush()
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use fgit_types::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, RefusalCode, TxId};
+
+    fn tx_id() -> TxId {
+        TxId::from_digest(
+            DigestAlgorithmId::try_new(1).unwrap(),
+            CANONICAL_CODEC_VERSION,
+            DigestBytes::try_new(&[0x51; 32]).unwrap(),
+        )
+    }
+
+    fn response(refusal: &PlaneChannelRefusal) -> String {
+        let audit = PlaneAuditEnvelope {
+            key_id: "hosted".to_owned(),
+            sequence: 9_007_199_254_740_993,
+            intent_kind: "start_account_session".to_owned(),
+            message_sha256: [0x52; 32],
+            staged_bytes: 0,
+        };
+        let mut output = Vec::new();
+        finish_refusal(
+            &mut output,
+            HttpVersion::Http11,
+            &audit,
+            refusal,
+            Instant::now(),
+        )
+        .unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn terminal_receipt_binds_the_exact_frame_and_preserves_large_sequence() {
+        let output = response(&PlaneChannelRefusal::TerminalIntentRefused {
+            tx_id: tx_id(),
+            code: RefusalCode::EvidenceStale,
+        });
+        assert!(output.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(output.contains("Cache-Control: no-store\r\n"));
+        let body = output.split_once("\r\n\r\n").unwrap().1;
+        crate::account_export::format::parse_json(body.as_bytes()).unwrap();
+        for field in [
+            "\"outcome\":\"terminal_refused\"".to_owned(),
+            "\"refusal_cause\":\"terminal_intent_refused\"".to_owned(),
+            "\"refusal_code\":\"EvidenceStale\"".to_owned(),
+            "\"key_id\":\"hosted\"".to_owned(),
+            "\"sequence\":\"9007199254740993\"".to_owned(),
+            "\"intent_kind\":\"start_account_session\"".to_owned(),
+            format!("\"message_sha256\":{}", json_quote(&hex_32(&[0x52; 32]))),
+            format!("\"tx_id\":{}", json_quote(&tx_id().to_string())),
+        ] {
+            assert!(body.contains(&field), "missing {field}");
+        }
+        assert!(!body.contains("\"credential\""));
+    }
+
+    #[test]
+    fn preflight_replay_and_transport_refusals_never_claim_terminal_knowledge() {
+        for refusal in [
+            PlaneChannelRefusal::IntentRefused {
+                code: RefusalCode::EvidenceStale,
+            },
+            PlaneChannelRefusal::Replayed {
+                sequence: 1,
+                high_water: 1,
+            },
+            PlaneChannelRefusal::Expired {
+                now: 10,
+                expires_at: 9,
+            },
+            PlaneChannelRefusal::Unavailable {
+                detail: "/private/operator/path".to_owned(),
+            },
+        ] {
+            let output = response(&refusal);
+            let body = output.split_once("\r\n\r\n").unwrap().1;
+            assert!(body.contains("\"outcome\":\"refused\""));
+            assert!(!body.contains("terminal_refused"));
+            assert!(!body.contains("\"tx_id\""));
+            assert!(!body.contains("\"message_sha256\""));
+            assert!(!body.contains("/private/operator/path"));
+        }
+    }
 }

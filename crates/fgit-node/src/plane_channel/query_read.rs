@@ -4,7 +4,7 @@ use fgit_admission::merge::native::{
     accounts, plane_channel as admission_plane, principal_lifecycle,
 };
 use fgit_authority::key_recovery::RequestRecovery;
-use fgit_forge::event::account::{AccountIdentityKey, AccountSnapshot};
+use fgit_forge::event::account::{AccountIdentityKey, AccountSnapshot, MAX_ACCOUNT_SESSIONS};
 use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
 
 use crate::{LoopbackReceiveSession, NodeRequestContext, OneNode};
@@ -114,7 +114,12 @@ impl OneNode {
                         .map_err(unavailable)?;
                         let status = lifecycle
                             .map_or(PrincipalLifecycleStatus::Active, |snapshot| snapshot.status);
-                        account_json(&account, status, query.session_id)
+                        account_json(
+                            &account,
+                            status,
+                            query.session_id,
+                            verified.message.issued_at,
+                        )
                     }
                 };
                 format!("\"account\":{account}")
@@ -196,6 +201,7 @@ fn account_json(
     account: &AccountSnapshot,
     status: PrincipalLifecycleStatus,
     session_id: Option<u64>,
+    capacity_at: u64,
 ) -> String {
     let AccountIdentityKey::ExternalNumericId {
         provider,
@@ -222,6 +228,7 @@ fn account_json(
     format!(
         concat!(
             "{{\"account_number\":{},\"principal_id\":{},\"version\":{},\"next_session_id\":{},",
+            "\"active_sessions\":{},\"session_limit\":{},",
             "\"kind\":{},\"lifecycle\":{},\"principal_status\":{},",
             "\"identity\":{{\"kind\":\"external_numeric_id\",\"provider\":{},\"external_id\":{},\"login\":{}}},",
             "\"selected_session\":{}}}"
@@ -232,6 +239,11 @@ fn account_json(
         account
             .next_session_id()
             .map_or_else(|| "null".to_owned(), decimal),
+        // This is the canonical StartSession quota filter, including future-
+        // issued sessions. The signed query timestamp makes the count explicit
+        // and reproducible; current wall-clock reads cannot change this basis.
+        decimal(account.unexpired_session_count_at(capacity_at) as u64),
+        decimal(MAX_ACCOUNT_SESSIONS as u64),
         json_quote(account.kind.as_str()),
         json_quote(account.lifecycle.as_str()),
         json_quote(status.as_str()),

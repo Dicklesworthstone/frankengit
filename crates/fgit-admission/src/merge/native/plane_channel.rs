@@ -149,6 +149,12 @@ pub enum PlaneAdmissionRefusal {
     Reordered { sequence: u64, high_water: u64 },
     /// The underlying canonical intent was refused on the deciding basis.
     IntentRefused(RefusalCode),
+    /// An actual terminal decision for the exact derived sealed request.
+    /// Preflight validation refusals must never use this variant.
+    TerminalIntentRefused {
+        tx_id: TxId,
+        outcome: TerminalOutcome,
+    },
     /// Injected test/transport interruption between verification and publication.
     InterruptedBeforePublication,
     /// Underlying authority/storage admission failure.
@@ -649,11 +655,13 @@ where
         .await
         .map_err(AdmissionError::from)?
         {
-            Some(OutcomeLookup::Decided(TerminalOutcome {
-                outcome: fgit_types::DecisionOutcome::Refused { code, .. },
-                ..
-            })) => {
-                return Err(PlaneAdmissionRefusal::IntentRefused(code));
+            Some(OutcomeLookup::Decided(
+                outcome @ TerminalOutcome {
+                    outcome: fgit_types::DecisionOutcome::Refused { .. },
+                    ..
+                },
+            )) => {
+                return Err(PlaneAdmissionRefusal::TerminalIntentRefused { tx_id, outcome });
             }
             Some(OutcomeLookup::Decided(_)) => {
                 // Already committed at an earlier head; loop back so the high-water

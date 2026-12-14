@@ -375,6 +375,12 @@ pub enum PlaneChannelRefusal {
     IntentRefused {
         code: RefusalCode,
     },
+    /// Positive canonical terminal knowledge for this exact signed frame.
+    /// Validation failure or an unobserved outcome is not a terminal refusal.
+    TerminalIntentRefused {
+        tx_id: TxId,
+        code: RefusalCode,
+    },
     CredentialKeyUnavailable,
     CredentialKeyMismatch,
     InterruptedBeforePublication,
@@ -405,6 +411,7 @@ impl PlaneChannelRefusal {
             Self::Replayed { .. } => "replayed",
             Self::Reordered { .. } => "reordered",
             Self::IntentRefused { .. } => "intent_refused",
+            Self::TerminalIntentRefused { .. } => "terminal_intent_refused",
             Self::CredentialKeyUnavailable => "credential_key_unavailable",
             Self::CredentialKeyMismatch => "credential_key_mismatch",
             Self::InterruptedBeforePublication => "interrupted_before_publication",
@@ -432,6 +439,7 @@ impl PlaneChannelRefusal {
             Self::Replayed { .. }
             | Self::Reordered { .. }
             | Self::IntentRefused { .. }
+            | Self::TerminalIntentRefused { .. }
             | Self::CredentialKeyMismatch => 409,
             Self::InterruptedBeforePublication
             | Self::Unavailable { .. }
@@ -515,6 +523,9 @@ impl Display for PlaneChannelRefusal {
                 "reordered plane message sequence {sequence} < high_water {high_water}"
             ),
             Self::IntentRefused { code } => write!(f, "canonical intent refused: {code:?}"),
+            Self::TerminalIntentRefused { tx_id, code } => {
+                write!(f, "canonical intent terminally refused ({tx_id}): {code:?}")
+            }
             Self::CredentialKeyUnavailable => {
                 f.write_str("credential issuance requires a configured private core minting key")
             }
@@ -1343,7 +1354,7 @@ impl OneNode {
         match &outcome.outcome {
             fgit_types::DecisionOutcome::Committed { .. } => {}
             fgit_types::DecisionOutcome::Refused { code, .. } => {
-                return Err(PlaneChannelRefusal::IntentRefused { code: *code });
+                return Err(PlaneChannelRefusal::TerminalIntentRefused { tx_id, code: *code });
             }
         }
         if let admission_plane::PlaneCommand::AgentCredential(command) = &command {
@@ -1383,6 +1394,14 @@ fn map_admission_refusal(error: PlaneAdmissionRefusal) -> PlaneChannelRefusal {
             high_water,
         },
         PlaneAdmissionRefusal::IntentRefused(code) => PlaneChannelRefusal::IntentRefused { code },
+        PlaneAdmissionRefusal::TerminalIntentRefused { tx_id, outcome } => match outcome.outcome {
+            fgit_types::DecisionOutcome::Refused { code, .. } => {
+                PlaneChannelRefusal::TerminalIntentRefused { tx_id, code }
+            }
+            fgit_types::DecisionOutcome::Committed { .. } => PlaneChannelRefusal::Unavailable {
+                detail: "terminal refusal carried a committed outcome".to_owned(),
+            },
+        },
         PlaneAdmissionRefusal::InterruptedBeforePublication => {
             PlaneChannelRefusal::InterruptedBeforePublication
         }

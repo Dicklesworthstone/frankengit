@@ -760,33 +760,33 @@ fn concurrent_identical_credential_requests_disclose_only_the_winning_attempts_s
             let before = head(&node);
             let winner = Mutex::new(None);
             let request = node.request_context();
-            let result = node.runtime().block_on(
-                node.admit_plane_frame_with_credential_key_and_hook_in(
-                    &request,
-                    &frame,
-                    &ring,
-                    None,
-                    NOW,
-                    AdmissionLimits::default(),
-                    &key,
-                    &|| {
-                        // The outer attempt has already passed canonical
-                        // validation, sealed, and staged its complete batch.
-                        // Finish the exact duplicate on another runtime caller
-                        // before allowing the outer attempt to try its CAS.
-                        assert!(winner.lock().unwrap().is_none());
-                        let receipt = std::thread::scope(|scope| {
-                            scope
-                                .spawn(|| admit(&node, &ring, &key, &frame))
-                                .join()
-                                .expect("competing credential attempt finishes")
-                                .expect("competing credential attempt publishes")
-                        });
-                        *winner.lock().unwrap() = Some(receipt);
-                        Ok(())
-                    },
-                ),
-            );
+            let result =
+                node.runtime()
+                    .block_on(node.admit_plane_frame_with_credential_key_and_hook_in(
+                        &request,
+                        &frame,
+                        &ring,
+                        None,
+                        NOW,
+                        AdmissionLimits::default(),
+                        &key,
+                        &|| {
+                            // The outer attempt has already passed canonical
+                            // validation, sealed, and staged its complete batch.
+                            // Finish the exact duplicate on another runtime caller
+                            // before allowing the outer attempt to try its CAS.
+                            assert!(winner.lock().unwrap().is_none());
+                            let receipt = std::thread::scope(|scope| {
+                                scope
+                                    .spawn(|| admit(&node, &ring, &key, &frame))
+                                    .join()
+                                    .expect("competing credential attempt finishes")
+                                    .expect("competing credential attempt publishes")
+                            });
+                            *winner.lock().unwrap() = Some(receipt);
+                            Ok(())
+                        },
+                    ));
             let receipt = winner.into_inner().unwrap().expect("race hook fired");
             assert_eq!(
                 result.unwrap_err(),
