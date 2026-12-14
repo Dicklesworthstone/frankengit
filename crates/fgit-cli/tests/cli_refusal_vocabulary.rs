@@ -653,6 +653,19 @@ fn every_cli_refusal_variant() -> Vec<(&'static str, CliRefusal, Cause)> {
             CliRefusal::OwnerAssignment("missing --owner-actor".to_string()),
             Cause::Causeless,
         ),
+        (
+            "JointBudgetRecovery",
+            CliRefusal::JointBudgetRecovery(fgit_resource::JointBudgetRefusal::Closed),
+            Cause::CarriesSource,
+        ),
+        (
+            "JointBudgetRecoveryCleanup",
+            CliRefusal::JointBudgetRecoveryCleanup {
+                recovery: fgit_resource::JointBudgetRefusal::Closed,
+                cleanup: Box::new(NodeRefusal::EmptyStorageRoot),
+            },
+            Cause::CarriesSource,
+        ),
     ]
 }
 
@@ -775,5 +788,16 @@ fn the_other_cleanup_messages_name_both_failures() {
     assert!(
         file.contains("ORIGINAL") && file.contains("CLEANUP"),
         "ExportFileCleanup must render both failures, got {file:?}"
+    );
+
+    let joint_recovery = CliRefusal::JointBudgetRecoveryCleanup {
+        recovery: fgit_resource::JointBudgetRefusal::Closed,
+        cleanup: Box::new(NodeRefusal::EmptyStorageRoot),
+    }
+    .to_string();
+    assert!(
+        joint_recovery.contains(&fgit_resource::JointBudgetRefusal::Closed.to_string())
+            && joint_recovery.contains(&NodeRefusal::EmptyStorageRoot.to_string()),
+        "JointBudgetRecoveryCleanup must render both failures, got {joint_recovery:?}"
     );
 }
