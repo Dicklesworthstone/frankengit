@@ -367,3 +367,62 @@ test('a current authentication refusal clears visible private editor data', asyn
   assert.equal(h.client.connected, false); assert.equal(h.elements['change-title'].value, '');
   assert.equal(h.elements['change-body'].value, ''); assert.equal(h.elements['issue-content'].textContent, '');
 });
+
+
+async function savedScopedViewReceipt() {
+  const source = harness();
+  await source.client.connect(token);
+  const binding = { tenant: ids.tenant_id, repository: ids.repository_id,
+    principal: actor, incarnation: undecided.repository_incarnation };
+  await source.client.stage(1, null, 'append-comment', { body: 'saved scoped draft & 🦀' }, binding);
+  const request = source.client.pending, receipt = source.client.exportReceipt();
+  assert.equal(source.calls.length, 0);
+  return { binding, request, receipt };
+}
+async function restoreScopedViewReceipt(h, receipt) {
+  const bytes = new TextEncoder().encode(receipt);
+  h.elements['restore-receipt'].files = [{ size: bytes.length, async arrayBuffer() { return bytes.buffer; } }];
+  await h.elements['restore-receipt'].fire('change');
+}
+test('scoped receipt replacement credential requires explicit matching recovery before exact resend', async () => {
+  const { binding, request, receipt } = await savedScopedViewReceipt();
+  const replacement = 'd'.repeat(64);
+  const h = harness(call => json(call.method === 'GET' ? page()
+    : call.url.endsWith('/outcomes') ? undecided
+    : committed({ repository_incarnation: binding.incarnation })));
+  await h.connect(replacement); await restoreScopedViewReceipt(h, receipt);
+  assert.equal(h.calls.filter(call => call.method === 'POST').length, 0);
+  assert.equal(h.client.pending.key, request.key); assert.equal(h.client.pending.body, request.body);
+  assert.equal(h.client.recoveryRequired, true); assert.equal(h.elements['send-change'].disabled, true);
+  assert.equal(h.elements['check-outcome'].disabled, false);
+  assert.ok(h.elements['prepared-summary'].textContent.includes(binding.principal));
+  assert.ok(h.elements['prepared-summary'].textContent.includes(binding.incarnation));
+  h.elements['check-outcome'].fire('click'); await settled();
+  const lookup = h.calls.filter(call => call.method === 'POST');
+  assert.equal(lookup.length, 1); assert.ok(lookup[0].url.endsWith('/outcomes'));
+  assert.equal(lookup[0].body, undefined); assert.equal(lookup[0].headers['Idempotency-Key'], request.key);
+  assert.equal(lookup[0].headers.Authorization, 'Bearer ' + replacement);
+  assert.equal(h.client.recoveryRequired, false); assert.equal(h.elements['send-change'].disabled, false);
+  assert.equal(h.client.pending.body, request.body);
+  h.elements['send-change'].fire('click'); await settled();
+  const posts = h.calls.filter(call => call.method === 'POST');
+  assert.equal(posts.length, 2); assert.ok(posts[1].url.endsWith('/issues/1/append-comment'));
+  assert.equal(posts[1].body, request.body); assert.equal(posts[1].headers['Idempotency-Key'], request.key);
+  assert.equal(posts[1].headers.Authorization, 'Bearer ' + replacement);
+  assert.equal(h.client.pending, null); assert.equal(h.elements['send-change'].disabled, true);
+  assert.match(h.elements['issue-status'].textContent, /^Committed/);
+});
+test('scoped UI keeps resend disabled when absent outcome reports another principal or incarnation', async () => {
+  const { request, receipt } = await savedScopedViewReceipt();
+  for (const field of ['principal_id', 'repository_incarnation']) {
+    const h = harness(call => json(call.method === 'GET' ? page() : { ...undecided, [field]: 'f'.repeat(32) }));
+    await h.connect('d'.repeat(64)); await restoreScopedViewReceipt(h, receipt);
+    assert.equal(h.calls.filter(call => call.method === 'POST').length, 0);
+    h.elements['check-outcome'].fire('click'); await settled();
+    const posts = h.calls.filter(call => call.method === 'POST');
+    assert.equal(posts.length, 1); assert.ok(posts[0].url.endsWith('/outcomes')); assert.equal(posts[0].body, undefined);
+    assert.equal(h.client.pending.key, request.key); assert.equal(h.client.pending.body, request.body);
+    assert.equal(h.client.recoveryRequired, true); assert.equal(h.elements['send-change'].disabled, true);
+    assert.equal(h.elements['check-outcome'].disabled, false);
+  }
+});

@@ -94,7 +94,9 @@ fingerprint, but not the token. A random nonce plus a SHA-256 request commitment
 prevents a modified saved request from reusing the original key. This is not a
 signature or server authority proof. Restoring does not dispatch work, and an
 exported or restored request cannot be discarded as definitely unsent. Recovery
-requires the original token; operators must not reassign it to another principal.
+of legacy v1 receipts requires the original token; operators must not reassign it
+to another principal. Ordinary editor preparations remain v1 because issue read
+envelopes do not provide an authenticated principal and incarnation binding.
 Existing saved `comment` receipts retain their exact version, original route,
 body and key. Restoring or retrying them never converts them to `append-comment`.
 Existing saved `assign` and `unassign` receipts likewise keep their exact version,
@@ -118,9 +120,31 @@ editors while retaining an unresolved token-free request for recovery. No
 cookies, ambient credentials, redirects, external scripts or third-party
 requests are used. HTTPS is required except on trusted loopback origins.
 
+## Restore a scoped receipt after credential rotation
+
+The browser can also restore an already prepared `frankengit-issue-retry-v2`
+receipt. This profile is created by explicitly scoped issue preparation and
+commits to the expected tenant, repository, principal and repository incarnation.
+It retains the original form, key and credential fingerprint when a replacement
+token connects. The prepared summary displays the expected principal and
+incarnation; these are constraints, not a grant.
+
+After restoration or reconnection, **Retry identical change** stays disabled
+until **Check outcome** validates the saved identity. This applies even when
+the outcome reports an absent key or undecided transaction. A matching
+nonterminal result permits an explicit exact retry without claiming non-commit;
+a terminal result settles the original request without publication. An identity
+mismatch or failed send retains the request and requires recovery again.
+
+This flow does not upgrade saved v1 receipts or make fresh editor drafts v2.
+Milestone receipts retain their existing credential restriction. See the
+[HTTP identity contract](HTTP_ISSUE_API.md#prepare-issue-requests-for-credential-rotation)
+and [issue importer](GITHUB_ISSUE_IMPORT.md#prepare-for-credential-rotation) for
+explicit scoped preparation.
+
 ## Validation
 
-Run `node --test tests/browser/issues-native.test.mjs tests/browser/issues-assignees.test.mjs tests/browser/issues-view.test.mjs`.
+Run `node --test tests/browser/issues-native.test.mjs tests/browser/issues-assignees.test.mjs tests/browser/issues-credential-recovery.test.mjs tests/browser/issues-view.test.mjs`.
 These focused client/controller tests cover saved legacy request identity,
 additive intent preparation, typed terminal replies and response-loss recovery
 after a later removal. They use explicit DOM/fetch doubles and do not establish

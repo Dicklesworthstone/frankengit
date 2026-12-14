@@ -86,7 +86,7 @@ real bearer credentials; forwarded identity headers never authenticate.
 
 Use the repository URL reported in the CLI's `smart_http_listening` JSON record
 as `REPO_URL`. All requests require `Authorization: Bearer <token>`. No cookie
-identity, query-string token, or body-supplied principal is accepted.
+identity, query-string token, or body-supplied principal authenticates a request.
 
 Mutation routes are:
 
@@ -138,6 +138,9 @@ Concurrent additions can all commit when the resulting set fits the existing
 | `assign`, `unassign` | Required repeated `assignee`: 1–16 distinct 32-character lowercase hexadecimal principal IDs. |
 | `set-milestone` | Required positive `milestone` and `expected_milestone_version`, in addition to the issue's exact `expected_version`. |
 | `clear-milestone` | No fields besides the issue's exact `expected_version`. |
+
+Every issue action also accepts the paired identity constraints described below.
+They do not change an action's expected-version or content requirements.
 
 Milestone membership checks the selected open milestone at the same publication
 basis as the issue. Milestone lifecycle routes, same-snapshot progress counts and
@@ -196,6 +199,67 @@ Repeated labels are sorted into the canonical set; duplicate labels are rejected
 `clear_labels=true` cannot be combined with labels. Unknown fields, duplicate
 scalar fields, invalid UTF-8, NUL, and inapplicable fields are rejected instead of
 ignored. Existing title/body/label validation remains owned by `fgit-forge`.
+
+### Prepare issue requests for credential rotation
+
+A newly prepared issue mutation can bind its original intent to the expected
+native principal and repository incarnation by adding both form fields:
+
+```text
+expected_principal=<32 lowercase hexadecimal characters>
+expected_incarnation=<32 lowercase hexadecimal characters>
+```
+
+These are equality constraints on the authenticated session and selected node.
+They never select a principal, replace authentication, or grant permission. The
+server checks them before admission for every issue action, including additive
+comments, labels and assignees. The usual issue-write scope, policy and quota
+checks continue to apply. A credential reassigned to another principal between
+an outcome lookup and a retry therefore cannot publish the saved request.
+
+The pair is optional for compatibility, but supplying only one field returns
+`400 incomplete_issue_identity`. Malformed IDs return
+`400 invalid_principal_guard` or `400 invalid_incarnation_guard`; duplicate fields
+return `400 duplicate_field`. A valid pair that differs from the current principal
+or incarnation returns `409 issue_identity_changed`, with `outcome_unknown:false`
+and no transaction ID. These failures publish no canonical decision. They do not
+prove anything about an earlier request with the same key. Guarded terminal
+`issue_publication` replies include the actual `repository_incarnation` alongside
+the existing actual `principal_id`. Unguarded reply formatting stays unchanged.
+
+The shipped `IssueClient` accepts an explicit four-field binding when staging:
+
+```js
+await client.stage(number, expectedVersion, action, fields, {
+  tenant, repository, principal, incarnation,
+});
+const savedReceipt = client.exportReceipt();
+```
+
+All four IDs must be canonical 32-character lowercase hexadecimal strings.
+Preparation can happen offline: these values are constraints supplied by the
+operator, not a claim that the client has observed or authenticated them. The
+client appends `expected_principal` and `expected_incarnation` to the original
+form, and emits `frankengit-issue-retry-v2`. Its key digest uses a distinct v2
+domain and commits to all four IDs, the exact original form, destination, nonce
+and original credential fingerprint. The receipt contains no bearer secret.
+
+A replacement credential may restore a v2 receipt without changing that original
+fingerprint, form or key. Restoration and reconnection require a successful
+authenticated `recover()` before any explicit `send()`. Recovery validates the
+actual principal and incarnation even for `key_not_observed`, `seal_not_observed`
+or `undecided`: an absent result under another identity cannot permit a retry.
+A terminal result clears the pending request; a nonterminal result preserves it
+and permits an explicit retry of the saved request. It never proves non-commit or
+causes an automatic write. A failed or uncertain send requires recovery again.
+The server still decides the original transaction under the current grant.
+
+Legacy `frankengit-issue-retry-v1` receipts retain their exact body/key bytes and
+original-credential restriction. They cannot be upgraded in place: they lack the
+identity commitments required for replacement-credential recovery. Milestone,
+discussion and notification receipt profiles are unchanged by this issue-only
+extension. A fresh v2 receipt requires a newly prepared request; do not re-prepare
+an unresolved legacy request to evade its existing recovery responsibility.
 
 Example opening command (keep shell history and process visibility in mind when
 handling bearer credentials; a private curl header file avoids literal secrets

@@ -38,7 +38,7 @@ export function mountIssues(document, location, options = {}) {
       (byId('change-action').value === 'set-milestone' && !milestoneReady());
     byId('load-milestones').disabled = !client.connected || !milestones.connected || !matchesIssue(selectedIssue);
     byId('change-body').disabled = commentLocked();
-    byId('send-change').disabled = !pending || !client.connected || client.busy;
+    byId('send-change').disabled = !pending || !client.connected || client.busy || client.recoveryRequired;
     byId('check-outcome').disabled = !pending || !client.connected || client.busy;
     byId('save-receipt').disabled = !pending;
     byId('discard-change').disabled = !pending || pending.sent || pending.exported || client.busy;
@@ -48,7 +48,13 @@ export function mountIssues(document, location, options = {}) {
       `Idempotency-Key: ${pending.key}`,
       pending.sent ? 'Dispatched or restored: canonical outcome unresolved.' : pending.exported
         ? 'Receipt exported. Preserve this identity; other sessions may send it.' : 'Prepared locally. Nothing sent.',
-      client.connected ? visible(JSON.stringify(pending.fields, null, 2)) : 'Reconnect the original credential to inspect this private draft.',
+      ...(pending.binding?.principal ? [
+        `Expected principal: ${pending.binding.principal} · repository incarnation: ${pending.binding.incarnation}`,
+        client.recoveryRequired ? 'Check the canonical outcome with the expected identity before retrying.' : 'The saved identity constrains every retry.',
+      ] : []),
+      client.connected ? visible(JSON.stringify(pending.fields, null, 2)) : pending.binding?.principal
+        ? 'Connect a credential for the expected principal to recover this private draft.'
+        : 'Reconnect the original credential to inspect this private draft.',
     ].join('\n') : '';
   }
   function configureEditor() {
@@ -267,7 +273,9 @@ export function mountIssues(document, location, options = {}) {
       await Promise.all([client.connect(token), milestones.connect(token)]);
       if (current !== session) return;
       syncPending();
-      if (client.pending) status('Original credential connected. Resolve the retained exact request before starting another change.');
+      if (client.pending) status(client.recoveryRequired
+        ? 'Credential connected. Check the saved request outcome to verify its expected identity before retrying.'
+        : 'Original credential connected. Resolve the retained exact request before starting another change.');
       else await read(null);
     } catch (error) { if (current === session) { client.disconnect(); milestones.disconnect(); status(error.message); syncPending(); } }
   });
@@ -378,7 +386,9 @@ export function mountIssues(document, location, options = {}) {
       if (bytes.byteLength > MAX_RECEIPT_BYTES) throw new Error('Recovery receipt exceeds the byte limit.');
       await client.restoreReceipt(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
       if (current !== session) return;
-      syncPending(); status('Original request restored, not sent. Check its canonical outcome or retry the identical change.');
+      syncPending(); status(client.recoveryRequired
+        ? 'Original scoped request restored. Check its canonical outcome before retrying the identical change.'
+        : 'Original request restored, not sent. Check its canonical outcome or retry the identical change.');
     } catch (error) { if (current === session) status(error.message); }
   });
   document.defaultView?.addEventListener('pagehide', disconnect);
