@@ -18,7 +18,7 @@ fge_init atp-transfer-e2e
 fge_kind e2e-binary
 fge_context bead frankengit-root-doctrine-x2mv.4.88
 fge_context evidence_class e2e_binary_differential_atp_networked
-fge_context non_claim 'Drives live multi-process fg serve-atp and fg fetch-atp over loopback Asupersync TCP streams with a real TCP delay proxy and pinned stock git differential checks; does not claim WAN QUIC or public-internet TLS transport.'
+fge_context non_claim 'Loopback ATP over Asupersync TCP with a delay proxy. Git timings include oracle verification, sandbox startup and transcript capture. No WAN, QUIC, TLS or comparative speed claim.'
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
@@ -32,17 +32,19 @@ NDJSON="$WORK/campaign.ndjson"
 fge_run_timeout 420 campaign python3 "$E2E_ROOT/atp_transfer_campaign.py" \
   --fg "$FG_BIN" --summary "$SUMMARY" --ndjson "$NDJSON" || true
 fge_assert_exit ATP-E2E-002 0 "$FGE_LAST_EXIT" 'real fg binary offline + live networked ATP-Git campaign ran to completion'
+[[ "$FGE_LAST_EXIT" == 0 ]] || exit "$FGE_LAST_EXIT"
 fge_artifact "$SUMMARY"
 fge_artifact "$NDJSON"
 
 field() {
   python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d[sys.argv[2]][sys.argv[3]])' \
-    "$SUMMARY" "$1" "$2" 2>/dev/null || echo missing
+    "$SUMMARY" "$1" "$2" || echo missing
 }
 
 fge_phase assert
 idx=10
 for fmt in sha1 sha256; do
+  fge_context "${fmt}_git_pin" "$(field "$fmt" git_pin)"
   fge_context "${fmt}_offline_metrics" "std_inc_bytes=$(field "$fmt" std_inc_bytes) atp_total_bytes=$(field "$fmt" atp_total_bytes) std_wall_us=$(field "$fmt" std_wall_us) atp_wall_us=$(field "$fmt" atp_wall_us) bloom_missing=$(field "$fmt" bloom_missing_count)"
   fge_context "${fmt}_live_520_metrics" "git_inc_bytes=$(field "$fmt" bench_520_git_inc_bytes) std_inc_bytes=$(field "$fmt" bench_520_std_inc_bytes) atp_inv_bytes=$(field "$fmt" bench_520_atp_inv_bytes) atp_pkg_bytes=$(field "$fmt" bench_520_atp_pkg_bytes) atp_total_bytes=$(field "$fmt" bench_520_atp_total_bytes) beats_std=$(field "$fmt" bench_520_atp_beats_std_inc) beats_git=$(field "$fmt" bench_520_atp_beats_stock_git) loser_drain_us=$(field "$fmt" live_loser_drain_micros) git_wall_ms=$(field "$fmt" bench_520_git_wall_ms) std_wall_ms=$(field "$fmt" bench_520_std_wall_ms) atp_wall_ms=$(field "$fmt" bench_520_atp_wall_ms)"
 
@@ -81,7 +83,17 @@ for fmt in sha1 sha256; do
   idx=$((idx + 1))
 done
 
-fge_assert_cmd ATP-E2E-099 'step-level NDJSON benchmark log is non-empty and valid JSONL' \
-  python3 -c 'import json, sys; rows = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]; assert len(rows) >= 8' "$NDJSON"
+fge_assert_cmd ATP-E2E-099 'both formats recorded pinned Git and all four receiver comparisons with strict fsck' \
+  python3 -I -c 'import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+steps = {"stock_git_520_incremental", "fg_incremental_bundle_520", "fg_atp_networked_multipath_520_a",
+         "fg_atp_networked_520_b_aa_control", "fg_atp_live_cusum_eprocess_fallback_520"}
+assert len(rows) == 2 * len(steps)
+for fmt in ("sha1", "sha256"):
+    group = [row for row in rows if row["format"] == fmt]
+    assert {row["step"] for row in group} == steps
+    stock, = [row for row in group if row["step"] == "stock_git_520_incremental"]
+    assert stock["git_pin"] == "git-2.54.0" and stock["git_version"] == "git version 2.54.0"
+    assert all(row["sha256_object_parity"] and row["strict_fsck"] for row in group)' "$NDJSON"
 
 fge_phase teardown

@@ -42,6 +42,7 @@ import threading
 import time
 from pathlib import Path
 
+from oracle.git_capture import GitOracle
 from pull_request_smoke import TENANT, REPOSITORY, PRINCIPAL, fixture, document, require
 from full_bundle_smoke import invoke, decode_export
 
@@ -140,24 +141,12 @@ def children_cpu_ms() -> float:
     return (ru.ru_utime + ru.ru_stime) * 1000.0
 
 
-def run_git(args: list[str], cwd: Path | None = None, input_bytes: bytes | None = None) -> bytes:
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=str(cwd) if cwd else None,
-        input=input_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
+def git_inventory(oracle: GitOracle, repo: str) -> tuple[set[str], dict[str, str]]:
+    objects = oracle.git("rev-list", "--objects", "--all", "--no-object-names", cwd=repo)
+    refs = oracle.git("for-each-ref", "--format=%(refname) %(objectname)", cwd=repo)
+    return set(objects.decode("ascii").splitlines()), dict(
+        line.split(" ", 1) for line in refs.decode("ascii").splitlines()
     )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr.decode('utf-8', 'replace')}"
-        )
-    return proc.stdout
-
-
-def git_version_string() -> str:
-    return run_git(["--version"]).decode("utf-8", "replace").strip()
 
 
 def start_atp_server(
@@ -217,13 +206,13 @@ def verify_bundle_with_stock_git_fsck(
     binary: str,
     node_storage: Path,
     algorithm: str,
-    work_dir: Path,
+    oracle: GitOracle,
     label: str,
 ) -> tuple[bool, set[str], dict[str, str]]:
     """Exports node to a standard Git bundle, unbundles into a bare stock Git
     repo of the matching object-format, runs `git fsck --strict`, and returns
     (fsck_ok, set_of_all_object_oids, ref_map)."""
-    bundle_path = work_dir / f"{label}.bundle"
+    bundle_path = oracle.work / f"{label}.bundle"
     document(
         invoke(
             binary,
@@ -240,21 +229,11 @@ def verify_bundle_with_stock_git_fsck(
             ],
         )
     )
-    verify_bare = work_dir / f"{label}-verify.git"
-    run_git(["init", "--bare", f"--object-format={algorithm}", str(verify_bare)])
-    run_git(["fetch", str(bundle_path), "refs/heads/*:refs/heads/*"], cwd=verify_bare)
-    run_git(["fsck", "--strict", "--full"], cwd=verify_bare)
-    objs_raw = run_git(["rev-list", "--objects", "--all"], cwd=verify_bare).decode("ascii")
-    oids = {line.split()[0] for line in objs_raw.splitlines() if line.strip()}
-    refs_raw = run_git(["for-each-ref", "--format=%(refname) %(objectname)"], cwd=verify_bare).decode(
-        "ascii"
-    )
-    refs = {}
-    for line in refs_raw.splitlines():
-        if line.strip():
-            name, oid = line.split(" ", 1)
-            refs[name] = oid
-    return True, oids, refs
+    verify_bare = f"{label}-verify.git"
+    oracle.git("init", "--bare", f"--object-format={algorithm}", verify_bare)
+    oracle.git("fetch", f"../{bundle_path.name}", "refs/heads/*:refs/heads/*", cwd=verify_bare)
+    oracle.git("fsck", "--strict", "--full", cwd=verify_bare)
+    return True, *git_inventory(oracle, verify_bare)
 
 
 def build_520_commit_fast_import_stream(start_idx: int, end_idx: int, has_parent: bool) -> bytes:
@@ -653,7 +632,7 @@ def run_offline_v1_format(binary: str, algorithm: str) -> dict:
 
 
 def run_live_network_and_520_commit_benchmark(
-    binary: str, algorithm: str, ndjson_rows: list[dict]
+    binary: str, algorithm: str, ndjson_rows: list[dict], oracle: GitOracle
 ) -> dict:
     """Runs live two-process `fg serve-atp` + delay proxy + `fg fetch-atp` AND
     the 520-commit (420 shared base + 100 incremental) A/A-controlled benchmark
@@ -666,62 +645,67 @@ def run_live_network_and_520_commit_benchmark(
         wrong_token_file.write_text("wrong-token-value\n", encoding="ascii")
 
         # 1. Build a real 520-commit Git repository using pinned stock `git`.
-        git_repo = root / "corpus-520.git"
-        run_git(["init", "--bare", f"--object-format={algorithm}", str(git_repo)])
-        run_git(
-            ["fast-import", "--quiet"],
+        # Only Git repositories and exchanged bundles belong in /work. The
+        # server stores and credentials remain in the separate temporary root.
+        git_repo = "corpus-520.git"
+        oracle.git("init", "--bare", f"--object-format={algorithm}", git_repo)
+        oracle.git(
+            "fast-import", "--quiet",
             cwd=git_repo,
             input_bytes=build_520_commit_fast_import_stream(1, 420, has_parent=False),
         )
-        base_oid = run_git(["rev-parse", "refs/heads/main"], cwd=git_repo).decode("ascii").strip()
-        base_bundle = root / "base-420.bundle"
-        run_git(["bundle", "create", str(base_bundle), "refs/heads/main"], cwd=git_repo)
+        base_oid = oracle.git("rev-parse", "refs/heads/main", cwd=git_repo).decode("ascii").strip()
+        base_bundle = oracle.work / "base-420.bundle"
+        oracle.git("bundle", "create", f"../{base_bundle.name}", "refs/heads/main", cwd=git_repo)
 
         # Clone a stock git receiver seeded at commit 420 for live `git fetch` benchmark.
-        git_receiver = root / "stock-git-recv.git"
-        run_git(["init", "--bare", f"--object-format={algorithm}", str(git_receiver)])
-        run_git(["fetch", str(base_bundle), "refs/heads/main:refs/heads/main"], cwd=git_receiver)
+        git_receiver = "stock-git-recv.git"
+        oracle.git("init", "--bare", f"--object-format={algorithm}", git_receiver)
+        oracle.git("fetch", f"../{base_bundle.name}", "refs/heads/main:refs/heads/main", cwd=git_receiver)
 
         # Advance stock source repo by 100 more commits (421..520).
-        run_git(
-            ["fast-import", "--quiet"],
+        oracle.git(
+            "fast-import", "--quiet",
             cwd=git_repo,
             input_bytes=build_520_commit_fast_import_stream(421, 520, has_parent=True),
         )
-        head_oid = run_git(["rev-parse", "refs/heads/main"], cwd=git_repo).decode("ascii").strip()
-        full_bundle = root / "full-520.bundle"
-        run_git(["bundle", "create", str(full_bundle), "refs/heads/main"], cwd=git_repo)
-        git_inc_bundle = root / "git-inc-100.bundle"
+        head_oid = oracle.git("rev-parse", "refs/heads/main", cwd=git_repo).decode("ascii").strip()
+        full_bundle = oracle.work / "full-520.bundle"
+        oracle.git("bundle", "create", f"../{full_bundle.name}", "refs/heads/main", cwd=git_repo)
+        git_inc_bundle = oracle.work / "git-inc-100.bundle"
         t_git_0 = time.monotonic_ns()
         cpu_git_0 = children_cpu_ms()
-        run_git(
-            ["bundle", "create", str(git_inc_bundle), f"{base_oid}..refs/heads/main"],
+        oracle.git(
+            "bundle", "create", f"../{git_inc_bundle.name}", f"{base_oid}..refs/heads/main",
             cwd=git_repo,
         )
-        run_git(
-            ["fetch", "--quiet", str(git_repo), "refs/heads/main:refs/heads/main"],
+        oracle.git(
+            "fetch", "--quiet", f"../{git_repo}", "refs/heads/main:refs/heads/main",
             cwd=git_receiver,
         )
-        run_git(["fsck", "--strict", "--full"], cwd=git_receiver)
+        oracle.git("fsck", "--strict", "--full", cwd=git_receiver)
         git_wall_ms = round((time.monotonic_ns() - t_git_0) / 1_000_000.0, 3)
         git_cpu_ms = round(children_cpu_ms() - cpu_git_0, 3)
         git_inc_bytes = git_inc_bundle.stat().st_size
 
-        stock_objs_raw = run_git(["rev-list", "--objects", "--all"], cwd=git_repo).decode("ascii")
-        expected_all_oids = {line.split()[0] for line in stock_objs_raw.splitlines() if line.strip()}
-        expected_refs = {"refs/heads/main": head_oid}
+        expected_all_oids, expected_refs = git_inventory(oracle, git_repo)
+        require(expected_refs == {"refs/heads/main": head_oid}, "unexpected stock corpus refs")
+        stock_parity = git_inventory(oracle, git_receiver) == (expected_all_oids, expected_refs)
+        require(stock_parity, "stock fetch did not reproduce the source objects and refs")
 
         ndjson_rows.append(
             {
                 "step": "stock_git_520_incremental",
                 "format": algorithm,
-                "git_version": git_version_string(),
+                "git_version": oracle.git("version").decode("ascii").strip(),
+                "git_pin": oracle.pin,
+                "timing_scope": "bundle, fetch and fsck including oracle verification, sandbox and capture",
                 "wire_bytes": git_inc_bytes,
                 "wall_ms": git_wall_ms,
                 "cpu_ms": git_cpu_ms,
                 "loser_drain_ms": 0.0,
                 "cusum_verdict": "n/a",
-                "sha256_object_parity": True,
+                "sha256_object_parity": stock_parity,
                 "strict_fsck": True,
                 "total_objects": len(expected_all_oids),
             }
@@ -840,7 +824,7 @@ def run_live_network_and_520_commit_benchmark(
         std_inc_bytes_b = std_bundle_b.stat().st_size
         require(std_inc_bytes_a == std_inc_bytes_b, "520-commit IncrementalBundle A/A bytes mismatch")
         std_fsck_ok, std_oids, std_refs = verify_bundle_with_stock_git_fsck(
-            binary, recv_std, algorithm, root, f"std520-{algorithm}"
+            binary, recv_std, algorithm, oracle, f"std520-{algorithm}"
         )
         require(
             std_oids == expected_all_oids and std_refs == expected_refs,
@@ -942,7 +926,7 @@ def run_live_network_and_520_commit_benchmark(
             require(len(fetch_a_doc["telemetry_evidence_digest"]) == 64, "7-binding telemetry evidence digest missing")
 
             atp_fsck_ok, atp_oids, atp_refs = verify_bundle_with_stock_git_fsck(
-                binary, recv_atp_a, algorithm, root, f"atp520-{algorithm}"
+                binary, recv_atp_a, algorithm, oracle, f"atp520-{algorithm}"
             )
             atp_parity = atp_oids == expected_all_oids and atp_refs == expected_refs
             require(atp_parity, "520-commit networked ATP-Git must match stock git objects and refs byte-for-byte")
@@ -981,6 +965,11 @@ def run_live_network_and_520_commit_benchmark(
             atp_b_wall_ms = round((time.monotonic_ns() - t_atp_b) / 1_000_000.0, 3)
             atp_b_cpu_ms = round(children_cpu_ms() - cpu_atp_b, 3)
             require(fetch_b_doc["command_committed"] is True, "A/A run B must commit")
+            b_fsck_ok, b_oids, b_refs = verify_bundle_with_stock_git_fsck(
+                binary, recv_atp_b, algorithm, oracle, f"atp520-b-{algorithm}"
+            )
+            b_parity = b_oids == expected_all_oids and b_refs == expected_refs
+            require(b_parity, "A/A run B must reproduce the stock Git objects and refs")
             atp_aa_equal = (
                 fetch_a_doc["package_wire_bytes"] == fetch_b_doc["package_wire_bytes"]
                 and fetch_a_doc["inventory_wire_bytes"] == fetch_b_doc["inventory_wire_bytes"]
@@ -1024,8 +1013,8 @@ def run_live_network_and_520_commit_benchmark(
                     "cpu_ms": atp_b_cpu_ms,
                     "loser_drain_ms": 0.0,
                     "cusum_verdict": "clear",
-                    "sha256_object_parity": True,
-                    "strict_fsck": True,
+                    "sha256_object_parity": b_parity,
+                    "strict_fsck": b_fsck_ok,
                 }
             )
 
@@ -1091,7 +1080,7 @@ def run_live_network_and_520_commit_benchmark(
                 f"expected live CUSUM+e-process automatic fallback: {fb_net_doc}",
             )
             fb_fsck_ok, fb_oids, fb_refs = verify_bundle_with_stock_git_fsck(
-                binary, recv_fallback, algorithm, root, f"fb520-{algorithm}"
+                binary, recv_fallback, algorithm, oracle, f"fb520-{algorithm}"
             )
             fb_parity = fb_oids == expected_all_oids and fb_refs == expected_refs
             require(fb_parity, "live CUSUM fallback must match stock git objects and refs")
@@ -1157,9 +1146,10 @@ def main() -> None:
     ndjson_rows: list[dict] = []
     summary = {}
     for fmt in ("sha1", "sha256"):
+        oracle = GitOracle(f"atp-{fmt}")
         offline = run_offline_v1_format(args.fg, fmt)
-        live = run_live_network_and_520_commit_benchmark(args.fg, fmt, ndjson_rows)
-        summary[fmt] = {**offline, **live}
+        live = run_live_network_and_520_commit_benchmark(args.fg, fmt, ndjson_rows, oracle)
+        summary[fmt] = {**offline, **live, "git_pin": oracle.pin}
 
     Path(args.summary).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if args.ndjson:

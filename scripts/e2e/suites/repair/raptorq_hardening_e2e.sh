@@ -10,7 +10,7 @@
 #   4. Deterministic sorted manifest pagination across >4,096 (4,097) external-store targets.
 #
 # When FG_BIN is set to a compiled `fg` executable, runs as `e2e-binary` directly
-# against `$FG_BIN` (including pinned stock `git clone` parity when `git` is present).
+# against `$FG_BIN`, including a required sandboxed Git clone of the recovered bundle.
 # When FG_BIN is unset, runs as `cargo-test-wrapper` via offloaded `cargo test --locked`
 # (never sets RCH_CARGO_WRAPPER_BYPASS=1), executing the real compiled `fg` binary via
 # `fgit-cli --test raptorq_hardening_cli` plus the full `fgit-node` hardening tests.
@@ -54,13 +54,13 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import stat
 import subprocess
 import tempfile
 import time
 import zlib
 from pathlib import Path
+from oracle.git_capture import GitOracle
 
 TENANT = "11" * 16
 REPOSITORY = "22" * 16
@@ -104,7 +104,7 @@ def write_loose_object(git_dir: Path, alg: str, kind: str, payload: bytes) -> by
     return digest
 
 
-def build_mixed_git_repo(git_dir: Path, alg: str) -> None:
+def build_mixed_git_repo(git_dir: Path, alg: str) -> dict[str, bytes]:
     (git_dir / "objects").mkdir(parents=True, exist_ok=True)
     (git_dir / "refs" / "heads").mkdir(parents=True, exist_ok=True)
     if alg == "sha1":
@@ -141,6 +141,7 @@ def build_mixed_git_repo(git_dir: Path, alg: str) -> None:
     ).encode("utf-8")
     commit_oid = write_loose_object(git_dir, alg, "commit", commit)
     (git_dir / "refs" / "heads" / "main").write_text(f"{commit_oid.hex()}\n", encoding="utf-8")
+    return dict(entries)
 
 
 def unlink_all_files(root: Path) -> int:
@@ -155,6 +156,7 @@ def unlink_all_files(root: Path) -> int:
 
 
 def run_format(fg_bin: str, alg: str) -> dict:
+    oracle = GitOracle(f"raptorq-{alg}")
     with tempfile.TemporaryDirectory(prefix=f"fg-2zav1-{alg}-") as td:
         root = Path(td)
         git_src = root / "src.git"
@@ -164,7 +166,7 @@ def run_format(fg_bin: str, alg: str) -> dict:
         before_bundle = root / "before.bundle"
         after_bundle = root / "after.bundle"
 
-        build_mixed_git_repo(git_src, alg)
+        expected_blobs = build_mixed_git_repo(git_src, alg)
         run_fg(fg_bin, ["init", str(storage), TENANT, REPOSITORY, alg], 0, "fg init")
         run_fg(
             fg_bin,
@@ -286,18 +288,18 @@ def run_format(fg_bin: str, alg: str) -> dict:
         after_bytes = after_bundle.read_bytes()
         require(after_bytes == before_bytes, "post-recovery bundle diverged from baseline")
 
-        git_clone_verified = False
-        if shutil.which("git"):
-            clone_dir = root / "cloned"
-            clone_proc = subprocess.run(
-                ["git", "clone", str(after_bundle), str(clone_dir)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            require(clone_proc.returncode == 0, f"git clone of recovered bundle failed: {clone_proc.stderr}")
-            require((clone_dir / "large_1m.bin").stat().st_size == 1024 * 1024, "cloned 1 MiB blob size mismatch")
-            git_clone_verified = True
+        # Only the recovered export crosses into the file-only oracle.
+        (oracle.work / "after.bundle").write_bytes(after_bytes)
+        oracle.git("clone", "--branch", "main", "after.bundle", "cloned")
+        oracle.git("fsck", "--strict", "--full", cwd="cloned")
+        tip = oracle.git("rev-parse", "HEAD", cwd="cloned")
+        require(tip == (git_src / "refs/heads/main").read_bytes(), "recovered clone tip differs")
+        clone_dir = oracle.work / "cloned"
+        require((clone_dir / "large_1m.bin").stat().st_size == 1024 * 1024, "cloned 1 MiB blob size mismatch")
+        for name, expected in expected_blobs.items():
+            data = (clone_dir / name).read_bytes()
+            actual = hashlib.new(alg, f"blob {len(data)}\0".encode("ascii") + data).digest()
+            require(actual == expected, f"recovered clone blob differs: {name}")
 
         # Revoke epoch 1 -> subsequent repair MUST refuse; erase epoch 1 -> purges secret
         run_fg(fg_bin, ["repair", "revoke-key", str(key_file), "--epoch", "1"], 0, "revoke epoch 1")
@@ -325,7 +327,9 @@ def run_format(fg_bin: str, alg: str) -> dict:
             "repair_ms": repair_ms,
             "bundle_sha256": hashlib.sha256(after_bytes).hexdigest(),
             "bundle_identical": True,
-            "git_clone_verified": git_clone_verified,
+            "git_pin": oracle.pin,
+            "git_clone_verified": True,
+            "git_clone_blobs": len(expected_blobs),
             "revoked_refused": True,
             "erased_purged": True,
         }
@@ -345,9 +349,11 @@ if __name__ == "__main__":
 PYEOF
 
   fge_phase action
-  fge_run_timeout 300 direct-campaign python3 "${driver}" --fg "${FG_BIN}" --summary "${summary}" || true
+  fge_run_timeout 300 direct-campaign env PYTHONPATH="${REPOSITORY_ROOT}/scripts/e2e" \
+    python3 "${driver}" --fg "${FG_BIN}" --summary "${summary}" || true
   fge_assert_exit 'FG-2ZAV1-E2E-002' 0 "${FGE_LAST_EXIT}" \
     'direct real-binary RaptorQ hardening campaign passed across SHA-1 and SHA-256'
+  [[ "$FGE_LAST_EXIT" == 0 ]] || exit "$FGE_LAST_EXIT"
 
   fge_phase assert
   fge_assert_file 'FG-2ZAV1-E2E-003' "${summary}" 'structured NDJSON receipt file exists'
@@ -363,6 +369,11 @@ PYEOF
     fge_assert_contains 'FG-2ZAV1-E2E-009' "${body}" '"erased_purged": true' 'erased key material purge verified'
     fge_assert_not_contains 'FG-2ZAV1-E2E-010' "${body}" '/tmp/' 'receipt redacts temporary paths'
     fge_assert_not_contains 'FG-2ZAV1-E2E-011' "${body}" '/data/' 'receipt redacts host storage paths'
+    fge_assert_cmd 'FG-2ZAV1-E2E-012' 'sandboxed Git cloned both recovered tips and all twelve fixture blobs' \
+      python3 -I -c 'import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert sorted(r["format"] for r in rows) == ["sha1", "sha256"]
+assert all(r["git_pin"] == "git-2.54.0" and r["git_clone_verified"] and r["git_clone_blobs"] == 12 for r in rows)' "${summary}"
   fi
   fge_phase teardown
 }

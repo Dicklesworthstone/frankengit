@@ -27,6 +27,8 @@ if [ -z "$CHROME" ] || [ -z "$NODE" ]; then
   exit 0
 fi
 fge_context browser "$("$CHROME" --version 2>&1 | head -1)"
+fge_context git_version "$(git --version)"
+fge_context git_role 'Host Git client for fixture creation and HTTP clone readback'
 
 fge_phase action
 WORK="$(fge_tempdir browser-pages)"

@@ -16,7 +16,7 @@
 # 5. a clone killed mid-transfer leaves the server serving the next clone;
 # 6. the same node served over `fg serve-http` returns the identical refs and
 #    the identical object set (HTTP-vs-SSH differential).
-# The pinned OpenSSH and git client versions are recorded in the NDJSON.
+# The NDJSON records the installed OpenSSH and Git clients for this interop run.
 #
 # FG_E2E_SSH_DELTA_BASE_BYTES sizes the incompressible base content (default
 # 4 MB), split into files of at most 8 MB so no blob reaches the default
@@ -39,7 +39,8 @@ fge_context crate fgit-ssh
 fge_context evidence_class e2e_binary_stock_client
 fge_context openssh_version "$(ssh -V 2>&1 | head -1)"
 fge_context git_version "$(git --version)"
-fge_context non_claim 'Stock OpenSSH and git against one local fg serve-ssh with one worker, then fg serve-http on the same node; not a throughput, multi-client or hostile-network claim.'
+fge_context non_claim 'Host Git and OpenSSH interoperability with one local fg serve-ssh worker and fg serve-http on the same node. No oracle, throughput, multi-client or hostile-network claim.'
+export GIT_HTTP_USER_AGENT='frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)'
 
 TENANT="11111111111111111111111111111111"
 REPOID="22222222222222222222222222222222"
