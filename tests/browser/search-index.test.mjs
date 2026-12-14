@@ -85,6 +85,29 @@ test('a known conflict retires the indexed cursor even if the operation timer in
   assert.equal(cancelled, true); assert.equal(f.calls.length, 2);
   assert.equal(c.state.result, null); assert.equal(c.canContinueIndexed, false);
 });
+for (const framing of ['declared', 'streamed', 'encoded']) {
+  for (const size of [4096, 4097]) test(`indexed conflict keeps HTTP 409 with ${size} decoded bytes (${framing})`, async t => {
+    const f = fixture(), c = await connect(f);
+    t.after(() => c.disconnect());
+    await c.search(input());
+    const detail = JSON.stringify({ error: 'source_index_stale', detail: 'private server message' }).padEnd(size);
+    const headers = { 'Content-Type': 'application/json' };
+    if (framing === 'declared') headers['Content-Length'] = String(size);
+    // Fetch supplies decoded bytes even when Content-Length is still compressed.
+    if (framing === 'encoded') Object.assign(headers, { 'Content-Encoding': 'gzip', 'Content-Length': '120' });
+    f.config.fail = () => new Response(detail, { status: 409, headers });
+    await assert.rejects(c.nextIndexed(), error => {
+      assert.equal(error.status, 409);
+      assert.equal(error.code, size === 4096 ? 'source_index_stale' : undefined);
+      assert.equal(error.message.includes('byte limit'), size > 4096);
+      assert.doesNotMatch(error.message, /private server message/);
+      return true;
+    });
+    assert.equal(c.state.result, null);
+    assert.equal(c.canContinueIndexed, false);
+    assert.equal(f.calls.length, 2);
+  });
+}
 for (const status of [401, 403, 404, 409, 413, 429, 503]) {
   test(`indexed continuation HTTP ${status} only permits explicit retry for quota or service interruption`, async () => {
     const f = fixture(), c = await connect(f), first = await c.search(input());

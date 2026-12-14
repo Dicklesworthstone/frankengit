@@ -374,6 +374,9 @@ export function responseDeadline(controller, timeoutMs) {
     controller.signal.throwIfAborted();
   };
 }
+class ResponseByteLimit extends Error {
+  constructor() { super('Response exceeds the browser byte limit.'); }
+}
 export async function readBytes(response, signal, maximum, check = () => signal.throwIfAborted()) {
   integer(maximum, 'response byte limit');
   const declared = response.headers.get('Content-Length');
@@ -386,7 +389,7 @@ export async function readBytes(response, signal, maximum, check = () => signal.
   const encoded = (response.headers.get('Content-Encoding') ?? '').split(',')
     .some(coding => coding.trim() !== '' && coding.trim().toLowerCase() !== 'identity');
   if (declared !== null && (!/^(0|[1-9][0-9]*)$/.test(declared) ||
-      (!encoded && BigInt(declared) > BigInt(maximum)))) { cancelBody(response.body); fail('Response exceeds the browser byte limit.'); }
+      (!encoded && BigInt(declared) > BigInt(maximum)))) { cancelBody(response.body); throw new ResponseByteLimit(); }
   if (!response.body) fail('Missing response body.');
   const reader = response.body.getReader(), chunks = []; let size = 0;
   const cancel = () => cancelBody(reader);
@@ -396,7 +399,7 @@ export async function readBytes(response, signal, maximum, check = () => signal.
       check(); const next = await reader.read(); check();
       if (next.done) break;
       size += next.value.byteLength;
-      if (size > maximum) fail('Response exceeds the browser byte limit.');
+      if (size > maximum) throw new ResponseByteLimit();
       chunks.push(next.value);
     }
     if (!encoded && declared !== null && BigInt(declared) !== BigInt(size)) fail('Truncated or inconsistent HTTP response length.');
@@ -415,7 +418,7 @@ export async function readJsonRecords(response, signal, maximum, onRecord, check
   const encoded = (response.headers.get('Content-Encoding') ?? '').split(',')
     .some(coding => coding.trim() !== '' && coding.trim().toLowerCase() !== 'identity');
   if (declared !== null && (!/^(0|[1-9][0-9]*)$/.test(declared) ||
-      (!encoded && BigInt(declared) > BigInt(maximum)))) { cancelBody(response.body); fail('Response exceeds the browser byte limit.'); }
+      (!encoded && BigInt(declared) > BigInt(maximum)))) { cancelBody(response.body); throw new ResponseByteLimit(); }
   if (!response.body) fail('Missing response body.');
   const reader = response.body.getReader();
   let size = 0, count = 0, pending = 0;
@@ -436,7 +439,7 @@ export async function readJsonRecords(response, signal, maximum, onRecord, check
       if (next.done) break;
       if (!(next.value instanceof Uint8Array)) fail('Invalid progressive response bytes.');
       size += next.value.byteLength;
-      if (size > maximum) fail('Response exceeds the browser byte limit.');
+      if (size > maximum) throw new ResponseByteLimit();
       let start = 0;
       while (start < next.value.length) {
         if (count >= 2) fail('Unexpected extra progressive record.');
@@ -809,6 +812,9 @@ export class Transport {
             check(); detail = json(bytes); check();
           } catch (cause) {
             if (epoch !== this.#epoch) throw cause;
+            // Preserve the local limit diagnosis alongside the known 409.
+            // A stream or JSON decoder error can include remote text.
+            if (cause instanceof ResponseByteLimit) error.message += ' ' + cause.message;
             throw error;
           }
           if (epoch !== this.#epoch) fail('Connection superseded.');
