@@ -429,9 +429,16 @@ fn collect_public_head(
         if deadline.expired() {
             return Err(Status::Timeout);
         }
-        let (ownership, access) = super::access::read_live_access_context(profile, deadline)?;
+        let (ownership, access, owner_account) =
+            super::access::read_live_access_and_owner_context(profile, deadline)?;
+        // Edge publication must stop at the close decision, before storage or
+        // derived pages are purged. ReadOnly still permits public discovery;
+        // Closing retains authorized recovery reads without public listing.
         if effective_visibility(ownership.as_ref(), access.as_ref())
             != Some(RepositoryVisibility::Public)
+            || owner_account.as_ref().is_some_and(|owner| {
+                owner.lifecycle.is_closing() || owner.lifecycle.is_deleted()
+            })
         {
             continue;
         }

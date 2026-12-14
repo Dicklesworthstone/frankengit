@@ -19,7 +19,10 @@
   },
   "vars": {
     // The Cloudflare Tunnel hostname in front of `fg serve-http`, and the repository's route on it.
-    // FORGE_TOKEN, the read-only credential, is a secret: `wrangler secret put FORGE_TOKEN`.
+    // FORGE_TOKEN authenticates visibility probes only. Visitor content uses its own credential
+    // or fg's public-anonymous read grant. Store the token with `wrangler secret put FORGE_TOKEN`.
+    // Optional FORGE_REPOSITORIES is a secret JSON mapping slug to
+    // {origin, route, repositoryId, token}; see README.md. Never put tokens in vars.
     "FORGE_ORIGIN": "https://forge-origin.frankengit.com",
     "FORGE_ROUTE": "/e79c073a577afa74a9a32a54ad79531c.git",
   },

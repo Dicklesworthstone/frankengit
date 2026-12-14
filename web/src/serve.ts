@@ -60,6 +60,8 @@ const env = {
   FORGE_ORIGIN: process.env.FORGE_ORIGIN ?? "",
   FORGE_ROUTE: process.env.FORGE_ROUTE ?? "",
   FORGE_TOKEN: process.env.FORGE_TOKEN ?? "",
+  FORGE_REPOSITORY_ID: process.env.FORGE_REPOSITORY_ID,
+  FORGE_REPOSITORIES: process.env.FORGE_REPOSITORIES,
 };
 
 // The server sends pulls.css and search/search.css with browser.css in front (see browser/pulls.rs).

@@ -327,7 +327,7 @@ pub(super) fn read_live_access_context(
 /// Read live `(ownership, access, owner_account)` snapshots for
 /// `profile.config.repository_id` at one authenticated `PublicationBasis` from
 /// `profile.identity_lanes()`.
-fn read_live_access_and_owner_context(
+pub(super) fn read_live_access_and_owner_context(
     profile: &Profile,
     transport_deadline: &GitDaemonSessionDeadline,
 ) -> Result<
