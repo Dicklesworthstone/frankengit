@@ -2,19 +2,21 @@
 
 The signed plane channel accepts account creation, attribution updates, session
 creation and termination, personal access token (PAT) creation and revocation,
-and SSH key changes through the node's ordinary canonical commands. A successful
-operation publishes the account or token transition and the sender's sequence
+SSH key changes, and sponsored agent-credential creation and revocation through
+the node's ordinary canonical commands. A successful operation publishes the
+account, token, or agent-credential transition and the sender's sequence
 high-water mark in **one repository authority publication**. A transport
 acknowledgement therefore refers to the same durable decision as the change.
 
 For credential creation, `fg` generates the secret and returns it only after
 confirming canonical publication. The plane supplies neither a secret nor a
-chosen secret digest. The request types `StartAccountSessionIntent` and
-`CreateAccountTokenIntent` implement this boundary; the generic
+chosen secret digest. The request types `StartAccountSessionIntent`,
+`CreateAccountTokenIntent`, and `CreateAgentCredentialIntent` implement this
+boundary; the generic
 `AccountPlaneIntent` codec continues to refuse `AccountAction::StartSession`.
 
-This implements the account/session/PAT portion of `frankengit-epic-zy8q.68`.
-Signed-plane agent-credential creation remains follow-up work. The existing
+This implements the native account/session/PAT and sponsored-agent intent
+surface of `frankengit-epic-zy8q.68`. The existing
 `revoke_agent_credential` operation retains its original body and behavior.
 Hosted signup and sign-in, OAuth/email flows, and browser cookie handling in
 `.27` remain separate work; issuing a canonical session does not implement
@@ -30,7 +32,7 @@ The listener uses the operator's `--plane-keys-file` configuration; the signed
 channel is intended for the loopback product-plane boundary. Grant each pinned
 plane key only the intent kinds its sender needs.
 
-Session and PAT creation additionally require
+Session, PAT, and sponsored-agent credential creation additionally require
 `--plane-credential-key-file <private-file>`. This flag requires
 `--plane-keys-file`; its seed is a separate, node-owned secret, independent of
 the plane's Ed25519 signing keys. Session termination, PAT revocation, and the
@@ -38,10 +40,12 @@ other non-secret operations do not load or require this minting key. See
 [Minting-key preparation](#minting-key-preparation) for the exact format.
 
 The pinned key file's final column is the comma-separated capability list.
-Include `start_account_session`, `create_account_token`, and/or
-`revoke_account_token` only for senders authorized to request those operations.
+Include `start_account_session`, `create_account_token`,
+`revoke_account_token`, `create_agent_credential`, and/or
+`revoke_agent_credential` only for senders authorized to request those operations.
 Each is an independent capability; granting session creation does not grant
-PAT creation or revocation. A key's validity window, signature, and intent
+PAT creation, agent creation, or revocation. A key's validity window, signature,
+and intent
 grant are checked before its intent body is decoded. The minting-key
 fingerprint in a body is not a sender key ID or an authorization grant.
 
@@ -64,6 +68,17 @@ creation retains the account domain's recovery behavior: read-only and closing
 accounts may start sessions, but deleted accounts may not. Those sessions do
 not restore write access denied by account lifecycle.
 
+Agent issuance requires the named account's principal to equal `actor` and the
+account to be active. An administrator cannot select somebody else's account
+as sponsor. Ordinary agent-credential admission also enforces current
+administrator policy, the actual repository incarnation, sponsor lifecycle,
+the configured active-credential cap, and historical anti-delegation rules on
+each deciding publication basis. The sponsor kind comes from the account:
+human accounts produce `Human` sponsorship and organization accounts produce
+`Service` sponsorship. Neither sponsor kind nor grant root is supplied by the
+plane. Agent principals cannot sponsor themselves or other agents through this
+operation.
+
 Serialize sends for each `key_id`. Sequence numbers are positive and strictly
 increasing for that sender. Equality with the persisted high-water mark is a
 replay; a lower number is reordered. Gaps are allowed, but the channel does not
@@ -82,6 +97,8 @@ queue or reorder messages on behalf of the sender.
 | `remove_account_ssh_key` | `AccountAction::RemoveSshKey` | Current positive account version |
 | `create_account_token` | `PrincipalTokenAction::Create`, with node-minted secret digest | Implicit `NewStream` for the exact positive token number |
 | `revoke_account_token` | `PrincipalTokenAction::Revoke` | Current positive token version |
+| `create_agent_credential` | `AgentCredentialAction::issuance`, preserving the exact operation and optional source ceiling | Implicit `NewStream` for the node-derived credential ID |
+| `revoke_agent_credential` | Existing `AgentCredentialAction::revocation`, retaining the original grant and source ceiling | Current positive credential version; unchanged body |
 
 Attribution updates change the display login, not an external identity's
 provider or numeric ID. Two distinct external identities can share a login.
@@ -93,8 +110,10 @@ make it available to a different account.
 
 The outer signed frame remains the version 1 format documented in
 [`plane_channel.rs`](../crates/fgit-node/src/plane_channel.rs). This document
-defines `intent_body` for the nine account/session/PAT kinds. None of these
-operations consumes a staged file; including one refuses the request.
+defines `intent_body` for the ten account/session/PAT/agent-creation kinds and
+restates the unchanged agent-revocation body. The ten former kinds do not
+consume a staged file; including one refuses the request. The existing
+agent-revocation staged-file behavior is unchanged.
 
 All integers are unsigned and big-endian. Fixed byte arrays are copied exactly.
 A `string` is a two-byte unsigned **byte length**, followed by exactly that many
@@ -197,6 +216,103 @@ digest in this body.
 The fixed part, including the reason's two-byte length, is 42 bytes. Revocation
 does not accept or need the minting-key fingerprint. It returns no credential.
 
+### `create_agent_credential`
+
+`CreateAgentCredentialIntent` encodes these fields in exactly this order:
+
+| Field | Size | Meaning |
+| --- | --- | --- |
+| `actor` | 16 bytes | Nonzero requesting principal; must be the canonical account's sponsor principal |
+| `account_number` | 8 bytes | Positive existing sponsor account number |
+| `agent_principal` | 16 bytes | Nonzero agent principal, distinct from the sponsor |
+| `expected_incarnation` | 16 bytes | Nonzero canonical repository incarnation ID; must equal the node's current incarnation |
+| `issued_at` | 8 bytes | Positive Unix epoch seconds for the grant |
+| `expires_at` | 8 bytes | Grant expiry, strictly after `issued_at` and no more than 30 days later |
+| `operations` | 4 bytes | Nonzero `u32` bitmask from the existing 22-operation vocabulary below |
+| `has_source_scope` | 1 byte | Exactly `0` or `1`; must agree with the requested operations |
+| `source_ref_scope` | `string`, only for tag `1` | Canonically ordered finite reference selectors |
+| `source_path_count` | 2 bytes, only for tag `1` | Positive count of native-byte path prefixes, at most 64 |
+| `source_path_prefixes` | Repeated `u16` byte length plus that many raw bytes, only for tag `1` | Canonically ordered, unique native path prefixes |
+| `credential_key_id` | 32 bytes | Nonzero public commitment to the configured minting key |
+
+An unscoped body is exactly 109 bytes. A scoped body adds four bytes for the
+ref-text length and path count, the ref text, and two length bytes plus payload
+for each path. The entire body is still limited to 2,048 bytes. Path prefixes
+are **raw native bytes**, not UTF-8 strings, JSON escapes, or hexadecimal text;
+non-UTF-8 path bytes retain their exact meaning.
+
+The body has no expected aggregate version: the node derives a fresh credential
+ID from the minted token and admits a new credential stream. It also has no
+credential ID, chosen digest, sponsor-kind field, tenant/repository override,
+or grant root. Tenant and repository come from the authenticated outer frame
+and node; the expected incarnation is checked against canonical configuration.
+
+The `operations` field preserves every existing operation bit. Each permission
+is independent; a write bit does not imply its corresponding read bit. Zero
+and unknown bits refuse the request.
+
+| Bit | Canonical constant | Bit | Canonical constant |
+| --- | --- | --- | --- |
+| 0 | `ISSUES_READ` | 11 | `MILESTONES_WRITE` |
+| 1 | `ISSUES_WRITE` | 12 | `SOURCE_PUBLISH` |
+| 2 | `PULLS_READ` | 13 | `SOURCE_VERIFIED_READ` |
+| 3 | `PULLS_WRITE` | 14 | `PULLS_DIFF_READ` |
+| 4 | `DISCUSSIONS_READ` | 15 | `PULLS_FEEDBACK_READ` |
+| 5 | `DISCUSSIONS_WRITE` | 16 | `SOURCE_BRANCH_CREATE` |
+| 6 | `OUTCOMES_READ` | 17 | `PULLS_CHECK_EVIDENCE_READ` |
+| 7 | `SOURCE_READ` | 18 | `RELEASES_READ` |
+| 8 | `SOURCE_HISTORY_READ` | 19 | `RELEASES_WRITE` |
+| 9 | `SOURCE_CANDIDATES` | 20 | `ATTACHMENTS_READ` |
+| 10 | `MILESTONES_READ` | 21 | `ATTACHMENTS_WRITE` |
+
+The source of truth is
+[`event/agent_credential.rs`](../crates/fgit-forge/src/event/agent_credential.rs).
+The known mask is `(1 << 22) - 1`; the transport does not narrow it to metadata
+operations or to the legacy 16-bit subset. Existing canonical action encodings
+remain unchanged; `AgentCredentialAction::issuance` selects the appropriate
+canonical action for the grant.
+
+#### Exact source ceiling
+
+`has_source_scope` must be `1` if and only if `SOURCE_PUBLISH` or
+`SOURCE_BRANCH_CREATE` is set. Those operations require the immutable
+`SourcePublicationScope`; other operation combinations must use tag `0`.
+
+The reference text is a comma-separated, lexicographically sorted, unique
+list of `exact:<lowercase-hex-native-ref>` and/or
+`prefix:<lowercase-hex-native-namespace>` selectors. An exact selector names
+a valid full `refs/...` reference. A prefix selector ends in a slash and names
+a valid namespace root. `all`, `none`, an empty string, malformed selectors,
+and noncanonical order refuse. For example,
+`exact:726566732f68656164732f6167656e74` selects exactly `refs/heads/agent`.
+The existing `RefWriteScope` bounds of 64 selectors and 4,096 total decoded
+reference bytes also apply, subject to the smaller transport body limit.
+
+Path prefixes must be sorted by their raw bytes with no duplicates. Matching
+is by path component: `src` allows `src` and `src/lib.rs`, but not
+`src-other/lib.rs`. A single zero-length prefix explicitly permits the whole
+tree; it cannot be combined with another prefix. NUL bytes, empty path
+components, `.` or `..` components, and case-insensitive `.git` components
+refuse. The canonical domain allows at most 64 prefixes and 4,096 total path
+bytes; this channel's 2,048-byte body bound remains stricter. These rules come
+from
+[`agent_credential/source_scope.rs`](../crates/fgit-forge/src/event/agent_credential/source_scope.rs).
+
+The ceiling constrains the existing native publication and branch-creation
+paths. It does not authorize arbitrary Git push, force updates, review
+decisions, merges, or administration. All ordinary policy, predecessor,
+visibility, and current credential checks still apply, and the host must
+establish and enforce its sponsored `IntentRun` before acting.
+
+### `revoke_agent_credential` (unchanged)
+
+The original `RevokeAgentCredentialIntent` remains exactly 56 bytes:
+`actor[16] || credential_id[32] || expected_version:u64`, with a nonzero
+credential ID and positive exact version. It carries no account number,
+minting-key ID, secret, or replacement scope. The node reads the original
+canonical grant and source ceiling and retains them in the revocation event.
+It returns no credential and does not require the minting key.
+
 ## Bounds and canonical validation
 
 The transport retains the existing hard limits:
@@ -205,15 +321,17 @@ The transport retains the existing hard limits:
 | --- | --- |
 | Unsigned canonical message | 4,096 bytes |
 | Signed frame | 4,160 bytes, including the 64-byte Ed25519 signature |
-| Any account/session/PAT intent body | 2,048 bytes |
+| Any account/session/PAT/agent-creation intent body | 2,048 bytes |
 | Message validity window | 1 through 300 seconds, half-open `[issued_at, expires_at)` |
 | Sender key ID and intent-kind names | 64 bytes each, restricted to the channel's ASCII identifier grammar |
 
-The channel reuses `AccountCommand::proposed_event()` and
-`PrincipalTokenCommand::proposed_event()` for canonical field validation. The
+The channel reuses `AccountCommand::proposed_event()`,
+`PrincipalTokenCommand::proposed_event()`, and the canonical agent grant/event
+validators for field validation. The
 sources of truth are
 [`event/account.rs`](../crates/fgit-forge/src/event/account.rs) and
-[`event/principal_token.rs`](../crates/fgit-forge/src/event/principal_token.rs).
+[`event/principal_token.rs`](../crates/fgit-forge/src/event/principal_token.rs),
+plus the agent-credential sources linked above.
 Its existing constraints include positive account, session, and SSH-key IDs;
 a nonzero created principal; validated Ed25519 public keys; and these UTF-8 byte
 limits:
@@ -237,6 +355,26 @@ canonical bound of 128 unexpired, unrevoked sessions counted at the proposed
 session's `issued_at`. Duplicate session IDs and secret digests are refused.
 PAT admission also rejects duplicate secret digests, including revoked tokens.
 These operations use the same records and validators as the ordinary APIs.
+
+Agent grants have a maximum 30-day lifetime. The canonical registry retains
+its existing 256-credential bound, including historical revoked records.
+Where an active-agent cap is configured, admission counts that sponsor's
+canonical, non-revoked credentials whose expiry is after the **current node
+host time**, on the deciding basis, before allowing one more. A future-dated
+new grant cannot move this cutoff forward to exclude still-unexpired grants.
+The node supplies the host clock; only clockless generic projections use the
+proposed issuance time as a fallback. A concurrent publication causes this check to run again
+on the new basis; a cached usage counter is never the deciding count. An
+exceeded cap refuses with `QuotaExceeded`; a configured quota-store failure
+is unavailable rather than permission to issue. With no capacity store
+configured, the existing unconfigured-cap behavior remains.
+
+Revocation retains its ordinary actor and administrator checks while remaining
+available when the sponsor is read-only, closing, deleted, or at capacity.
+Successful issuance and revocation refresh the derived usage counter on a
+best-effort basis after canonical commit. Failure to refresh that projection
+does not hide or undo a committed result, consume a second sequence, or mint
+another secret.
 
 ## Minting-key preparation
 
@@ -312,15 +450,20 @@ repository, and canonical repository-incarnation IDs and the exact received
 signed-frame digest:
 
 ```text
-prefix = "fg_ses_" for a session, or "fg_pat_" for a PAT
+prefix = "fg_ses_" for a session, "fg_pat_" for a PAT, or "fgagent_" for an agent
 message_sha256 = SHA256(full_signed_frame)
 material = b"frankengit/plane-credential/mint/v1\0"
            || tenant_id[16] || repository_id[16]
            || canonical_repository_incarnation_id[16]
-           || message_sha256[32] || prefix[7]
+           || message_sha256[32] || ASCII(prefix)
 token = prefix || lowercase_hex(HMAC_SHA256(seed, material))
 canonical_digest = SHA256(ASCII(token))
 ```
+
+The final prefix is seven bytes for sessions and PATs, eight bytes for agents.
+It has no length prefix or terminator. The agent credential ID is the same
+32-byte SHA-256 digest of the complete `fgagent_...` token; its response spelling
+is 64 lowercase hexadecimal characters. The plane does not choose this ID.
 
 The same authenticated frame and seed therefore reproduce the same candidate
 after an interrupted, already-sealed attempt. A different sender, sequence,
@@ -328,7 +471,8 @@ body, signed validity window, signature, repository incarnation, or credential
 kind changes the derivation context. Determinism does not grant permission to
 issue: the
 ordinary canonical admission path must still accept and publish the command.
-Only `canonical_digest` enters the account or token event. The raw token is not
+Only `canonical_digest` enters the account or token event; agent credentials
+use it as their canonical credential ID. The raw token is not
 stored in canonical state or included in audit/Debug output.
 
 ## Successful credential response
@@ -339,7 +483,7 @@ Successful admission returns HTTP `200` with schema
 and `idempotency_key`. Here `message_sha256` hashes the **full signed frame**;
 it is not the intent-body digest. These operations have `staged_bytes: 0`.
 
-Session or PAT creation adds a `credential` object after canonical commit.
+Session, PAT, or agent creation adds a `credential` object after canonical commit.
 The token strings below are placeholders for the returned 64 lowercase hex
 digits; numbers are illustrative:
 
@@ -366,6 +510,24 @@ digits; numbers are illustrative:
 }
 ```
 
+```json
+{
+  "kind": "agent_credential",
+  "account_number": 7,
+  "principal_id": "11111111111111111111111111111111",
+  "agent_principal_id": "22222222222222222222222222222222",
+  "credential_id": "<64 lowercase hex digest characters>",
+  "issued_at": 1750000000,
+  "expires_at": 1750003600,
+  "token": "fgagent_<64 lowercase hex digits>"
+}
+```
+
+For agent responses, `principal_id` identifies the sponsoring account's
+principal and `agent_principal_id` identifies the agent that will act. They
+are deliberately distinct. Preserve the returned `credential_id` for
+revocation and grant inspection.
+
 Read the one-time secret from `credential.token` and handle it as a credential,
 without logging or caching the response. The HTTP response carries
 `Cache-Control: no-store`; Rust receipt Debug output redacts the token. A
@@ -379,17 +541,24 @@ Git Basic-auth password, subject to its scopes, ref ceiling, expiry, canonical
 account state, repository access, and the listener's enabled endpoints. The
 signed-plane response does not set a browser cookie.
 
+An agent token uses the existing sponsored-agent authentication path. Its
+operation mask and immutable source ceiling remain in canonical state, so
+the returned bearer cannot widen its own authority. The host must still
+construct the sponsored `IntentRun` for requested work, recheck live
+revocation and incarnation, and enforce the existing route and operation
+profile. Issuance alone does not create a run or grant generic Git access.
+
 ## Publication, refusal, and retry
 
-The sender high-water stream and the account or token stream are prepared together from
-one selected repository authority head. Admission publishes both through the
+The sender high-water stream and the account, token, or agent-credential stream
+are prepared together from one selected repository authority head. Admission publishes both through the
 same RCR/CAS transition. The idempotency identity is derived from the signed
 sender key ID, sequence, and **intent-body digest**, available to callers through
 `derive_plane_idempotency_key(key_id, sequence, intent_body)`. The sealed
 transaction additionally binds the full frame and proposed canonical event.
 
-A refused account or token transition does not advance its stream, repository
-authority head, or sender high-water mark. A sender may correct the command and
+A refused account, token, or agent-credential transition does not advance its
+stream, repository authority head, or sender high-water mark. A sender may correct the command and
 use the same sequence while the signed validity window permits it. For
 example, an expected-version conflict can be corrected after reading the
 current account version.
@@ -414,6 +583,12 @@ token using its known identifier and create a replacement with a new identifier
 and a later sender sequence. The caller cannot retrieve a lost secret from
 canonical state.
 
+For an agent credential, the request did not supply the credential ID. If its
+successful response was lost, recover the committed ID from the canonical
+agent registry or committed event, revoke that ID, and submit a new issuance
+with a later sequence. A new signed issuance produces a new credential ID;
+retrying the old committed frame cannot disclose the lost bearer.
+
 Missing minting-key configuration returns `credential_key_unavailable` (HTTP
 `503`); an unreadable or malformed configured file returns `channel_unavailable`
 (`503`); a fingerprint mismatch returns `credential_key_mismatch` (`409`).
@@ -426,6 +601,9 @@ authentication check. Ending all sessions does the same for every active
 session on that account. PAT revocation likewise takes effect on the next
 canonical token authentication. Removing an SSH key changes the canonical
 account state consumed by the live SSH authorizer.
+Agent revocation retains the full original grant and source ceiling, prevents
+new authentication, and prevents an already authenticated agent from publishing
+new work when canonical admission rechecks its credential.
 
 ## Verification coverage
 
@@ -463,6 +641,19 @@ lifecycle refusal, replay after restart, and interruption followed by an exact
 retry with one canonical effect. These tests also exercise token lifecycle
 checks through ordinary admission without relying on the account wrapper.
 
-This coverage does not complete agent-credential creation in `.68`, hosted
-signup/sign-in and cookies in `.27`, SSO, or the broader browser and Git
-transport acceptance matrix.
+[`agent_issuance.rs`](../crates/fgit-node/src/plane_channel/agent_issuance.rs)
+adds independent scoped and unscoped wire vectors, exact operation-bit
+preservation, native path bytes, ordering and bounds, required source ceilings,
+and refusal of caller-supplied secret data.
+[`agent_issuance_tests.rs`](../crates/fgit-node/src/plane_channel/agent_issuance_tests.rs)
+exercises persisted issuance in both Git object formats, real agent metadata
+work, live revocation of in-flight work, sponsor/admin/incarnation refusal,
+account lifecycle, replay after restart, canonical source-ceiling checks, and
+capacity refusal with permitted twins. The implementation reuses the ordinary
+agent-credential validator rather than creating a separate plane authority.
+
+This native intent surface does not complete the hosted account-settings
+product flow, signup/sign-in and cookies in `.27`, SSO, or the broader browser
+and Git transport acceptance matrix. The existence of these tests does not
+claim a particular build or deployment has passed them; verification remains
+bound to the revision actually tested.

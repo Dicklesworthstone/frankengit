@@ -67,10 +67,10 @@ pub use identity_records::{
 };
 pub mod plane_channel;
 pub use plane_channel::{
-    CreateAccountTokenIntent, IssuedPlaneCredential, PLANE_CHANNEL_LOG_SCHEMA,
-    PLANE_CHANNEL_RESPONSE_SCHEMA, PLANE_MESSAGE_PAYLOAD_TYPE, PinnedPlaneKey,
-    PlaneAdmissionReceipt, PlaneChannelConfig, PlaneChannelRefusal, PlaneCredentialKey,
-    PlaneIntentKind, PlaneKeyRing, PlaneMessage, RevokeAccountTokenIntent,
+    CreateAccountTokenIntent, CreateAgentCredentialIntent, IssuedPlaneCredential,
+    PLANE_CHANNEL_LOG_SCHEMA, PLANE_CHANNEL_RESPONSE_SCHEMA, PLANE_MESSAGE_PAYLOAD_TYPE,
+    PinnedPlaneKey, PlaneAdmissionReceipt, PlaneChannelConfig, PlaneChannelRefusal,
+    PlaneCredentialKey, PlaneIntentKind, PlaneKeyRing, PlaneMessage, RevokeAccountTokenIntent,
     RevokeAgentCredentialIntent, StagedFileRef, StartAccountSessionIntent, VerifiedPlaneIntent,
     VerifiedPlaneMessage, derive_plane_idempotency_key, verify_signed_frame,
 };

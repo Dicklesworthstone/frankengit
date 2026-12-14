@@ -6,6 +6,7 @@ use fgit_crypto::sha256_digest;
 use fgit_forge::event::account::{AccountAction, AccountCommand};
 use fgit_forge::event::principal_token::{PrincipalTokenAction, PrincipalTokenCommand};
 use fgit_forge::{AccountNumber, ExpectedVersion, PrincipalTokenNumber};
+use fgit_identity::agent::AgentCredentialId;
 use fgit_types::{PrincipalId, RefusalCode};
 
 use super::{
@@ -33,6 +34,15 @@ pub enum IssuedPlaneCredential {
         expires_at: Option<u64>,
         token: String,
     },
+    AgentCredential {
+        account_number: AccountNumber,
+        principal: PrincipalId,
+        credential_id: AgentCredentialId,
+        agent: PrincipalId,
+        issued_at: u64,
+        expires_at: u64,
+        token: String,
+    },
 }
 
 impl IssuedPlaneCredential {
@@ -40,12 +50,32 @@ impl IssuedPlaneCredential {
     #[must_use]
     pub fn token(&self) -> &str {
         match self {
-            Self::AccountSession { token, .. } | Self::PersonalAccessToken { token, .. } => token,
+            Self::AccountSession { token, .. }
+            | Self::PersonalAccessToken { token, .. }
+            | Self::AgentCredential { token, .. } => token,
         }
     }
 
     pub(crate) fn response_json(&self) -> String {
         match self {
+            Self::AgentCredential {
+                account_number,
+                principal,
+                credential_id,
+                agent,
+                issued_at,
+                expires_at,
+                token,
+            } => format!(
+                "{{\"kind\":\"agent_credential\",\"account_number\":{},\"principal_id\":{},\"credential_id\":{},\"agent_principal_id\":{},\"issued_at\":{},\"expires_at\":{},\"token\":{}}}",
+                account_number.get(),
+                json_quote(&principal.to_string()),
+                json_quote(&credential_id.to_string()),
+                json_quote(&agent.to_string()),
+                issued_at,
+                expires_at,
+                json_quote(token),
+            ),
             Self::AccountSession {
                 account_number,
                 principal,
@@ -83,6 +113,22 @@ impl IssuedPlaneCredential {
 impl fmt::Debug for IssuedPlaneCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AgentCredential {
+                account_number,
+                principal,
+                credential_id,
+                agent,
+                expires_at,
+                ..
+            } => f
+                .debug_struct("AgentCredential")
+                .field("account_number", account_number)
+                .field("principal", principal)
+                .field("credential_id", credential_id)
+                .field("agent", agent)
+                .field("expires_at", expires_at)
+                .field("token", &"[REDACTED]")
+                .finish(),
             Self::AccountSession {
                 account_number,
                 principal,
@@ -134,6 +180,10 @@ impl OneNode {
     ) -> Result<(PrincipalId, PlaneCommand, Option<IssuedPlaneCredential>), PlaneChannelRefusal>
     {
         match &verified.intent {
+            VerifiedPlaneIntent::CreateAgentCredential(intent) => {
+                self.prepare_plane_agent_credential_in(request, verified, intent, credential_key)
+                    .await
+            }
             VerifiedPlaneIntent::StartAccountSession(intent) => {
                 let key = credential_key.ok_or(PlaneChannelRefusal::CredentialKeyUnavailable)?;
                 let token = key.mint(

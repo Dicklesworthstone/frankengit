@@ -168,7 +168,9 @@ pub(super) fn serve(
     // sender has been authorized for a credential-creating intent.
     let credential_key = if matches!(
         &verified.intent,
-        VerifiedPlaneIntent::StartAccountSession(_) | VerifiedPlaneIntent::CreateAccountToken(_)
+        VerifiedPlaneIntent::StartAccountSession(_)
+            | VerifiedPlaneIntent::CreateAccountToken(_)
+            | VerifiedPlaneIntent::CreateAgentCredential(_)
     ) {
         let Some(path) = plane_cfg.credential_key_file.as_deref() else {
             return finish_refusal(

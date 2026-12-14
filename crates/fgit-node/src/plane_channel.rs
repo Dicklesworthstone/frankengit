@@ -52,6 +52,10 @@
 #[cfg(test)]
 mod account_tests;
 mod accounts;
+mod agent_issuance;
+#[cfg(test)]
+mod agent_issuance_tests;
+mod agent_preparation;
 mod credential_key;
 #[cfg(test)]
 mod credential_tests;
@@ -87,6 +91,7 @@ use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
 use crate::{LoopbackReceiveSession, NodeRequestContext, OneNode};
 
 pub use accounts::AccountPlaneIntent;
+pub use agent_issuance::CreateAgentCredentialIntent;
 pub use credential_key::PlaneCredentialKey;
 pub use credentials::{
     CreateAccountTokenIntent, RevokeAccountTokenIntent, StartAccountSessionIntent,
@@ -126,6 +131,7 @@ pub enum PlaneIntentKind {
     RemoveAccountSshKey,
     CreateAccountToken,
     RevokeAccountToken,
+    CreateAgentCredential,
 
     /// Revoke an active canonical sponsored agent credential through the exact
     /// same admission path as `fg agent-credential revoke`.
@@ -145,6 +151,7 @@ impl PlaneIntentKind {
             Self::RemoveAccountSshKey => "remove_account_ssh_key",
             Self::CreateAccountToken => "create_account_token",
             Self::RevokeAccountToken => "revoke_account_token",
+            Self::CreateAgentCredential => "create_agent_credential",
             Self::RevokeAgentCredential => "revoke_agent_credential",
         }
     }
@@ -161,6 +168,7 @@ impl PlaneIntentKind {
             "remove_account_ssh_key" => Some(Self::RemoveAccountSshKey),
             "create_account_token" => Some(Self::CreateAccountToken),
             "revoke_account_token" => Some(Self::RevokeAccountToken),
+            "create_agent_credential" => Some(Self::CreateAgentCredential),
             "revoke_agent_credential" => Some(Self::RevokeAgentCredential),
             _ => None,
         }
@@ -254,6 +262,7 @@ pub enum VerifiedPlaneIntent {
     StartAccountSession(StartAccountSessionIntent),
     CreateAccountToken(CreateAccountTokenIntent),
     RevokeAccountToken(RevokeAccountTokenIntent),
+    CreateAgentCredential(CreateAgentCredentialIntent),
     RevokeAgentCredential(RevokeAgentCredentialIntent),
 }
 
@@ -947,6 +956,9 @@ pub fn verify_signed_frame(
 
     // Parse intent body ONLY after authentication, window, capability, and staged checks pass.
     let intent = match intent_kind {
+        PlaneIntentKind::CreateAgentCredential => VerifiedPlaneIntent::CreateAgentCredential(
+            CreateAgentCredentialIntent::decode(&message.intent_body)?,
+        ),
         PlaneIntentKind::StartAccountSession => VerifiedPlaneIntent::StartAccountSession(
             StartAccountSessionIntent::decode(&message.intent_body)?,
         ),
@@ -1227,6 +1239,7 @@ impl OneNode {
             ),
             VerifiedPlaneIntent::StartAccountSession(_)
             | VerifiedPlaneIntent::CreateAccountToken(_)
+            | VerifiedPlaneIntent::CreateAgentCredential(_)
             | VerifiedPlaneIntent::RevokeAccountToken(_) => {
                 self.prepare_plane_credential_in(request, &verified, credential_key)
                     .await?
@@ -1301,6 +1314,12 @@ impl OneNode {
             fgit_types::DecisionOutcome::Refused { code, .. } => {
                 return Err(PlaneChannelRefusal::IntentRefused { code: *code });
             }
+        }
+        if let admission_plane::PlaneCommand::AgentCredential(command) = &command {
+            // This ledger is a usage projection, never the deciding authority.
+            // Failure to refresh it cannot hide an already committed outcome.
+            self.refresh_plane_agent_capacity_in(request, command.action.grant().sponsor)
+                .await;
         }
         Ok(PlaneAdmissionReceipt {
             key_id: verified.message.key_id,

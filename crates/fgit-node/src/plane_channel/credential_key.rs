@@ -1,4 +1,4 @@
-//! Node-owned, restart-stable minting for signed-plane session and PAT intents.
+//! Node-owned, restart-stable minting for signed-plane credential intents.
 //!
 //! A credential's canonical digest participates in its transaction seal. Minting
 //! fresh randomness on a retry would therefore change the sealed request. This
@@ -123,7 +123,8 @@ impl PlaneCredentialKey {
     /// prevents a recreated repository with the same tenant, repository and key
     /// from reissuing an old bearer secret. The HMAC input is exactly the mint
     /// domain, tenant (16 bytes), repository (16), incarnation (16), signed-frame
-    /// SHA-256 (32), and the closed seven-byte credential prefix, in that order.
+    /// SHA-256 (32), and the closed credential prefix (`fg_ses_`, `fg_pat_`, or
+    /// `fgagent_`, respectively seven, seven, or eight bytes), in that order.
     pub(crate) fn mint(
         &self,
         verified: &VerifiedPlaneMessage,
@@ -134,7 +135,7 @@ impl PlaneCredentialKey {
         if !verify_mac(&self.key_id(), expected_key_id) {
             return Err(PlaneChannelRefusal::CredentialKeyMismatch);
         }
-        if !matches!(prefix, "fg_ses_" | "fg_pat_") {
+        if !matches!(prefix, "fg_ses_" | "fg_pat_" | "fgagent_") {
             return Err(PlaneChannelRefusal::MalformedMessage {
                 detail: "unsupported plane credential kind".to_owned(),
             });

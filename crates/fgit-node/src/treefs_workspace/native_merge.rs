@@ -789,6 +789,29 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for NodeNativeMergeProjection<
         crate::agent_credentials::epoch_seconds()
     }
 
+    fn check_agent_credential_capacity(
+        &self,
+        sponsor: fgit_types::PrincipalId,
+        active_count: u64,
+    ) -> Result<(), ProjectionFailure> {
+        let store = self.node.open_capacity_quota_store().map_err(|_| {
+            ProjectionFailure::Unavailable(RefusalCode::DurabilityProfileUnavailable)
+        })?;
+        let Some(store) = store else {
+            return Ok(());
+        };
+        store
+            .check_agent_credential_cap(sponsor, active_count)
+            .map_err(|error| match error {
+                crate::capacity_quota::CapacityQuotaError::Refused(_) => {
+                    ProjectionFailure::Refuse(RefusalCode::QuotaExceeded)
+                }
+                crate::capacity_quota::CapacityQuotaError::Io(_) => {
+                    ProjectionFailure::Unavailable(RefusalCode::DurabilityProfileUnavailable)
+                }
+            })
+    }
+
     fn validate_default_branch_target_async<'a>(
         &'a self,
         authority: &'a FsqliteAuthorityStore,
