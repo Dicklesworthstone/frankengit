@@ -398,6 +398,11 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
         (Some(id_root), Some(id_tenant), Some(id_repo)) => {
             let id_tenant = TenantId::from_hex(id_tenant)
                 .map_err(|_| "invalid --identity-tenant".to_owned())?;
+            if id_tenant != tenant {
+                return Err(format!(
+                    "--identity-tenant {id_tenant} must match repository tenant {tenant}"
+                ));
+            }
             let id_repo = RepositoryId::from_hex(id_repo)
                 .map_err(|_| "invalid --identity-repository".to_owned())?;
             let id_format = match flags.get("--identity-object-format").copied() {
@@ -1047,6 +1052,22 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains("must be provided")
+        );
+
+        // --identity-tenant disagreeing with the repository tenant MUST refuse at parse time.
+        let mismatched_id_flags = [
+            "--identity-storage-root",
+            "/tmp/id-root",
+            "--identity-tenant",
+            &"22".repeat(16),
+            "--identity-repository",
+            &"99".repeat(16),
+        ];
+        assert!(
+            parse(&with_inline_key(&mismatched_id_flags))
+                .err()
+                .unwrap()
+                .contains("must match repository tenant")
         );
 
         // --identity-* WITH an inline/file deploy key wraps it in CanonicalDeployKeyAuthorizer

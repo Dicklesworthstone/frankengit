@@ -610,8 +610,9 @@ fn repository(format: GitHashAlgorithm) -> (Scratch, Record) {
     let scratch = Scratch::new();
     let mut record = record();
     record.root = scratch.0.join("repository");
-    record.keys = scratch.0.join("deploy-keys");
-    private_write(&record.keys, deploy_keys().as_bytes());
+    let keys_path = scratch.0.join("deploy-keys");
+    private_write(&keys_path, deploy_keys().as_bytes());
+    record.keys = Some(keys_path);
     let (node, _) = OneNode::init(
         NodeConfig::new(record.root.clone(), record.tenant, record.repository)
             .with_object_format(format),
@@ -651,7 +652,9 @@ fn real_route_open_preserves_native_format_identity_and_requires_both_write_swit
             // node tests independently prove this switch refuses SSH receive.
             let description = format!("{route:?}");
             assert!(description.contains(&format!("allow_receive: {}", global && per_route)));
-            assert!(!description.contains(record.keys.to_str().unwrap()));
+            if let Some(keys_path) = &record.keys {
+                assert!(!description.contains(keys_path.to_str().unwrap()));
+            }
             node.shutdown().unwrap();
         }
     }
@@ -699,12 +702,13 @@ fn private_scoped_keys_are_required_before_repository_open() {
     let scratch = Scratch::new();
     let mut record = record();
     record.root = scratch.0.join("must-not-be-created");
-    record.keys = scratch.0.join("deploy-keys");
+    let keys_path = scratch.0.join("deploy-keys");
+    record.keys = Some(keys_path.clone());
     let args = arguments(&[]);
     let options = parse(&args).unwrap();
-    private_write(&record.keys, deploy_keys().as_bytes());
+    private_write(&keys_path, deploy_keys().as_bytes());
     let source =
-        FileDeployKeyAuthorizer::try_new(record.keys.clone(), REPOSITORY, REPOSITORY).unwrap();
+        FileDeployKeyAuthorizer::try_new(keys_path.clone(), REPOSITORY, REPOSITORY).unwrap();
     let key = SigningKey::from_bytes(&[0x61; 32])
         .verifying_key()
         .to_bytes();
@@ -723,7 +727,7 @@ fn private_scoped_keys_are_required_before_repository_open() {
         b"bad first row\n".to_vec(),
         format!("{}bad final row\n", deploy_keys()).into_bytes(),
     ] {
-        fs::write(&record.keys, malformed).unwrap();
+        fs::write(&keys_path, malformed).unwrap();
         let error = open_route(&record, configuration(&record, &options, 1).unwrap(), true)
             .err()
             .expect("malformed credential source was accepted");
@@ -733,8 +737,8 @@ fn private_scoped_keys_are_required_before_repository_open() {
             "credential failure opened repository state"
         );
     }
-    fs::write(&record.keys, deploy_keys()).unwrap();
-    fs::set_permissions(&record.keys, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&keys_path, deploy_keys()).unwrap();
+    fs::set_permissions(&keys_path, fs::Permissions::from_mode(0o644)).unwrap();
     let error = open_route(&record, configuration(&record, &options, 1).unwrap(), true)
         .err()
         .unwrap();
@@ -889,4 +893,155 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
         "unexpected: {contradict}"
     );
     drop(scratch);
+}
+
+#[test]
+fn catalog_v2_parses_per_route_identity_and_enforces_tenant_and_canonical_key_rules() {
+    let other_tenant = TenantId::from_bytes([0x77; 16]);
+    let id_repo = RepositoryId::from_bytes([0x88; 16]);
+    let mut v2_row = fields().to_vec();
+    v2_row[5] = "-".into();
+    v2_row.extend([
+        "/srv/frankengit/identity-a".into(),
+        TENANT.to_string(),
+        id_repo.to_string(),
+        "sha1".into(),
+    ]);
+    let mut inherited_row = fields().to_vec();
+    inherited_row[0] = "team/second.git".into();
+    inherited_row[1] = "/srv/frankengit/second".into();
+    inherited_row[3] = RepositoryId::from_bytes([0x23; 16]).to_string();
+    inherited_row[5] = "-".into();
+    inherited_row.extend(["-".into(), "-".into(), "-".into(), "-".into()]);
+
+    let v2_bytes = format!(
+        "{HEADER_V2}\n{}\n{}\n",
+        v2_row.join(" "),
+        inherited_row.join(" ")
+    );
+    let parsed = parse_catalog(v2_bytes.as_bytes()).unwrap();
+    assert_eq!(parsed.version, CatalogVersion::V2);
+    assert_eq!(parsed.records.len(), 2);
+    assert!(parsed.records[0].keys.is_none());
+    let id_cfg = parsed.records[0]
+        .identity
+        .as_ref()
+        .expect("v2 row 0 identity");
+    assert_eq!(
+        id_cfg.storage_root,
+        PathBuf::from("/srv/frankengit/identity-a")
+    );
+    assert_eq!(id_cfg.tenant_id, TENANT);
+    assert_eq!(id_cfg.repository_id, id_repo);
+    assert_eq!(id_cfg.object_format, GitHashAlgorithm::Sha1);
+    assert!(parsed.records[1].identity.is_none());
+
+    // Refusals: unknown v3 header, wrong column count, mixed '-', bad format, cross-tenant.
+    assert!(
+        parse_catalog(format!("frankengit-ssh-repositories-v3\n{}\n", v2_row.join(" ")).as_bytes())
+            .is_err()
+    );
+    let mut short_v2 = v2_row.clone();
+    short_v2.pop();
+    assert!(parse_catalog(format!("{HEADER_V2}\n{}\n", short_v2.join(" ")).as_bytes()).is_err());
+    let mut mixed_v2 = v2_row.clone();
+    mixed_v2[11] = "-".into();
+    assert!(
+        parse_catalog(format!("{HEADER_V2}\n{}\n", mixed_v2.join(" ")).as_bytes())
+            .unwrap_err()
+            .contains("either all be '-' or all be specified")
+    );
+    let mut bad_fmt_v2 = v2_row.clone();
+    bad_fmt_v2[11] = "md5".into();
+    assert!(
+        parse_catalog(format!("{HEADER_V2}\n{}\n", bad_fmt_v2.join(" ")).as_bytes())
+            .unwrap_err()
+            .contains("expected sha1 or sha256")
+    );
+    let mut cross_tenant_v2 = v2_row.clone();
+    cross_tenant_v2[9] = other_tenant.to_string();
+    assert!(
+        parse_catalog(format!("{HEADER_V2}\n{}\n", cross_tenant_v2.join(" ")).as_bytes())
+            .unwrap_err()
+            .contains("must match route tenant")
+    );
+
+    // Live multi-route preparation: two routes of TENANT share one identity directory,
+    // use pure canonical '-' deploy-keys (zero deploy-key files), and refuse cross-tenant
+    // or --unowned-repositories contradictions.
+    let (scratch, mut rec_a) = repository(GitHashAlgorithm::Sha1);
+    let id_dir = scratch.0.join("shared-identity");
+    fs::DirBuilder::new().mode(0o700).create(&id_dir).unwrap();
+    let (id_node, _) = OneNode::init(
+        NodeConfig::new(id_dir.clone(), TENANT, id_repo).with_object_format(GitHashAlgorithm::Sha1),
+    )
+    .unwrap();
+    id_node.shutdown().unwrap();
+
+    let repo_b_dir = scratch.0.join("repository-b");
+    let repo_b_id = RepositoryId::from_bytes([0x24; 16]);
+    let (repo_b_node, _) = OneNode::init(
+        NodeConfig::new(repo_b_dir.clone(), TENANT, repo_b_id)
+            .with_object_format(GitHashAlgorithm::Sha256),
+    )
+    .unwrap();
+    let repo_b_inc = repo_b_node.repository_incarnation_id();
+    repo_b_node.shutdown().unwrap();
+
+    let shared_id_cfg =
+        IdentityAuthorityConfig::new(id_dir.clone(), TENANT, id_repo, GitHashAlgorithm::Sha1);
+    rec_a.keys = None;
+    rec_a.identity = Some(shared_id_cfg.clone());
+    let mut rec_b = rec_a.clone();
+    rec_b.route = "team/second.git".into();
+    rec_b.root = repo_b_dir;
+    rec_b.repository = repo_b_id;
+    rec_b.incarnation = repo_b_inc;
+
+    let mut both = vec![rec_a.clone(), rec_b];
+    resolve_roots(&mut both).expect("same-tenant shared identity dir must resolve cleanly");
+
+    let args = arguments(&[]);
+    let options = parse(&args).unwrap();
+    let cfg_a = configuration(&both[0], &options, 2).unwrap();
+
+    // Permitted twin: pure canonical '-' keys with matching-tenant v2 identity opens cleanly.
+    let (opened_a, _) = open_route_with_identity(&both[0], cfg_a.clone(), true, false, None, false)
+        .expect("canonical-only v2 route with matching identity must open");
+    opened_a.shutdown().unwrap();
+
+    // Refusal 1: --unowned-repositories combined with per-route identity authority refuses.
+    assert!(
+        open_route_with_identity(&both[0], cfg_a.clone(), true, false, None, true)
+            .err()
+            .unwrap()
+            .contains("cannot be combined with --unowned-repositories")
+    );
+
+    // Refusal 2: '-' keys in standalone --unowned-repositories without --canonical-deploy-keys refuses.
+    let mut unowned_no_keys = both[0].clone();
+    unowned_no_keys.identity = None;
+    assert!(
+        open_route_with_identity(&unowned_no_keys, cfg_a.clone(), true, false, None, true)
+            .err()
+            .unwrap()
+            .contains("omits deploy-keys file ('-') without canonical authorization")
+    );
+
+    // Refusal 3: global identity authority whose tenant disagrees with route tenant refuses.
+    let wrong_global_id =
+        IdentityAuthorityConfig::new(id_dir, other_tenant, id_repo, GitHashAlgorithm::Sha1);
+    assert!(
+        open_route_with_identity(
+            &unowned_no_keys,
+            cfg_a,
+            true,
+            false,
+            Some(&wrong_global_id),
+            false,
+        )
+        .err()
+        .unwrap()
+        .contains("does not match route")
+    );
 }

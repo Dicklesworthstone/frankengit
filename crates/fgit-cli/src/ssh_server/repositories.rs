@@ -15,9 +15,10 @@ use fgit_node::{
     MAX_SSH_REPOSITORY_ROUTES, NodeConfig, OneNode, SshRepositoryRoute, SshServerLimits,
     SshServerReceipt,
 };
-use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
+use fgit_types::{GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId};
 
 const HEADER: &str = "frankengit-ssh-repositories-v1";
+const HEADER_V2: &str = "frankengit-ssh-repositories-v2";
 const MAX_TABLE_BYTES: usize = 256 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
@@ -32,18 +33,39 @@ pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>]
   [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
 
-The private table begins with frankengit-ssh-repositories-v1 and has eight fields:
-  <tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id>
-  <expected-incarnation> <absolute-deploy-keys-file> <read-only|read-write> <absolute-lfs-root|->
+The private table begins with frankengit-ssh-repositories-v1 (8 fields) or
+frankengit-ssh-repositories-v2 (12 fields):
+  v1: <tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id>
+      <expected-incarnation> <absolute-deploy-keys-file|-> <read-only|read-write> <absolute-lfs-root|->
+  v2: <v1 fields> <identity-storage-root|-> <identity-tenant|-> <identity-repository|-> <sha1|sha256|->
 Each record occupies one line. Paths cannot contain whitespace. At most 64
 nonoverlapping repositories are accepted; every incarnation is mandatory.
-Writes require --allow-receive, read-write in the table, and a key's write grant.
-The final field requires LFS payload custody, or '-' leaves that policy disabled.
-Pass --identity-storage-root/--identity-tenant/--identity-repository when
-repositories are owned in a separate identity authority, or pass
---unowned-repositories to explicitly assert all served repositories are unowned.
-Routing is fixed until restart; deploy-key files are reloaded at each command.
-See docs/MULTI_REPOSITORY_SSH.md.";
+'-' in the deploy-keys column enables pure canonical account/org/deploy-key auth
+without a static file (requires canonical auth via identity authority, local
+ownership, or --canonical-deploy-keys). Per-route identity tenants must match
+the route tenant. Writes require --allow-receive, read-write in the table, and a
+key's write grant. See docs/MULTI_REPOSITORY_SSH.md.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CatalogVersion {
+    V1,
+    V2,
+}
+
+impl CatalogVersion {
+    const fn routing_label(self) -> &'static str {
+        match self {
+            Self::V1 => "explicit-v1",
+            Self::V2 => "explicit-v2",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ParsedCatalog {
+    version: CatalogVersion,
+    records: Vec<Record>,
+}
 
 #[derive(Clone, Debug)]
 struct Record {
@@ -52,9 +74,10 @@ struct Record {
     tenant: TenantId,
     repository: RepositoryId,
     incarnation: RepositoryIncarnationId,
-    keys: PathBuf,
+    keys: Option<PathBuf>,
     receive: bool,
     lfs: Option<PathBuf>,
+    identity: Option<IdentityAuthorityConfig>,
 }
 
 struct Options<'a> {
@@ -79,12 +102,62 @@ fn absolute_path(value: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(value))
 }
 
-fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
+fn parse_v2_identity_fields(
+    route: &str,
+    tenant: TenantId,
+    id_root: &str,
+    id_tenant: &str,
+    id_repo: &str,
+    id_format: &str,
+) -> Result<Option<IdentityAuthorityConfig>, String> {
+    if [id_root, id_tenant, id_repo, id_format]
+        .iter()
+        .all(|field| *field == "-")
+    {
+        return Ok(None);
+    }
+    if [id_root, id_tenant, id_repo, id_format]
+        .iter()
+        .any(|field| *field == "-")
+    {
+        return Err(
+            "SSH repository table v2 identity fields must either all be '-' or all be specified"
+                .into(),
+        );
+    }
+    let storage_root = absolute_path(id_root)?;
+    let parsed_tenant =
+        TenantId::from_hex(id_tenant).map_err(|_| "invalid route identity tenant ID")?;
+    if parsed_tenant != tenant {
+        return Err(format!(
+            "SSH route {route} identity tenant {parsed_tenant} must match route tenant {tenant}"
+        ));
+    }
+    let parsed_repo =
+        RepositoryId::from_hex(id_repo).map_err(|_| "invalid route identity repository ID")?;
+    let object_format = match id_format {
+        "sha1" => GitHashAlgorithm::Sha1,
+        "sha256" => GitHashAlgorithm::Sha256,
+        other => {
+            return Err(format!(
+                "invalid route identity object format {other:?}; expected sha1 or sha256"
+            ));
+        }
+    };
+    Ok(Some(IdentityAuthorityConfig::new(
+        storage_root,
+        parsed_tenant,
+        parsed_repo,
+        object_format,
+    )))
+}
+
+fn parse_catalog(bytes: &[u8]) -> Result<ParsedCatalog, String> {
     if bytes.len() > MAX_TABLE_BYTES {
         return Err("SSH repository table exceeds 256 KiB".into());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "SSH repository table must be UTF-8")?;
-    let mut header = false;
+    let mut version: Option<CatalogVersion> = None;
     let mut result = Vec::new();
     let mut paths = BTreeSet::new();
     let mut identities = BTreeSet::new();
@@ -96,17 +169,35 @@ fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if !header {
-            if line != HEADER {
-                return Err("SSH repository table requires its v1 header".into());
-            }
-            header = true;
+        let Some(active_version) = version else {
+            version = Some(match line {
+                HEADER => CatalogVersion::V1,
+                HEADER_V2 => CatalogVersion::V2,
+                _ => return Err("SSH repository table requires its v1 or v2 header".into()),
+            });
             continue;
-        }
+        };
         if result.len() >= MAX_SSH_REPOSITORY_ROUTES {
             return Err("SSH repository table exceeds 64 routes".into());
         }
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let (base_fields, v2_identity_fields): (&[&str], Option<[&str; 4]>) = match active_version {
+            CatalogVersion::V1 => {
+                if fields.len() != 8 {
+                    return Err("SSH repository table rows require exactly eight fields".into());
+                }
+                (&fields[..8], None)
+            }
+            CatalogVersion::V2 => {
+                if fields.len() != 12 {
+                    return Err("SSH repository table v2 rows require exactly twelve fields".into());
+                }
+                (
+                    &fields[..8],
+                    Some([fields[8], fields[9], fields[10], fields[11]]),
+                )
+            }
+        };
         let [
             route,
             root,
@@ -116,20 +207,36 @@ fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
             keys,
             mode,
             lfs,
-        ] = fields.as_slice()
+        ] = base_fields
         else {
-            return Err("SSH repository table rows require exactly eight fields".into());
+            return Err("SSH repository table rows require eight base fields".into());
         };
         SshRepositoryRoute::validate_path(route).map_err(|error| error.to_string())?;
+        let parsed_tenant = TenantId::from_hex(tenant).map_err(|_| "invalid route tenant ID")?;
+        let identity = match v2_identity_fields {
+            Some([id_root, id_tenant, id_repo, id_format]) => parse_v2_identity_fields(
+                route,
+                parsed_tenant,
+                id_root,
+                id_tenant,
+                id_repo,
+                id_format,
+            )?,
+            None => None,
+        };
         let record = Record {
             route: (*route).to_owned(),
             root: absolute_path(root)?,
-            tenant: TenantId::from_hex(tenant).map_err(|_| "invalid route tenant ID")?,
+            tenant: parsed_tenant,
             repository: RepositoryId::from_hex(repository)
                 .map_err(|_| "invalid route repository ID")?,
             incarnation: RepositoryIncarnationId::from_hex(incarnation)
                 .map_err(|_| "invalid route incarnation ID")?,
-            keys: absolute_path(keys)?,
+            keys: if *keys == "-" {
+                None
+            } else {
+                Some(absolute_path(keys)?)
+            },
             receive: match *mode {
                 "read-only" => false,
                 "read-write" => true,
@@ -140,6 +247,7 @@ fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
             } else {
                 Some(absolute_path(lfs)?)
             },
+            identity,
         };
         if !paths.insert(record.route.clone()) {
             return Err("duplicate SSH route path".into());
@@ -149,10 +257,21 @@ fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
         }
         result.push(record);
     }
-    if !header || result.is_empty() {
+    let Some(version) = version else {
+        return Err("SSH repository table requires 1..64 routes".into());
+    };
+    if result.is_empty() {
         return Err("SSH repository table requires 1..64 routes".into());
     }
-    Ok(result)
+    Ok(ParsedCatalog {
+        version,
+        records: result,
+    })
+}
+
+#[cfg(test)]
+fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
+    parse_catalog(bytes).map(|catalog| catalog.records)
 }
 
 fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
@@ -290,7 +409,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
 }
 
 #[cfg(unix)]
-fn read_table(path: &Path) -> Result<Vec<Record>, String> {
+fn read_table_catalog(path: &Path) -> Result<ParsedCatalog, String> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
@@ -343,11 +462,17 @@ fn read_table(path: &Path) -> Result<Vec<Record>, String> {
     {
         return Err("SSH repository table changed while reading".into());
     }
-    records(&bytes)
+    parse_catalog(&bytes)
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+fn read_table(path: &Path) -> Result<Vec<Record>, String> {
+    read_table_catalog(path).map(|catalog| catalog.records)
 }
 
 #[cfg(not(unix))]
-fn read_table(_path: &Path) -> Result<Vec<Record>, String> {
+fn read_table_catalog(_path: &Path) -> Result<ParsedCatalog, String> {
     Err("multi-repository SSH requires the Unix private-file profile".into())
 }
 
@@ -369,6 +494,16 @@ fn resolve_roots(records: &mut [Record]) -> Result<(), String> {
         }
         record.root = root.clone();
         roots.push(root);
+        if let Some(id_cfg) = &mut record.identity {
+            let id_root = id_cfg
+                .storage_root
+                .canonicalize()
+                .map_err(|error| format!("cannot resolve route identity root: {error}"))?;
+            if !id_root.is_dir() {
+                return Err("SSH route identity root must be an existing directory".into());
+            }
+            id_cfg.storage_root = id_root;
+        }
     }
     Ok(())
 }
@@ -415,11 +550,39 @@ fn open_route_with_identity(
     identity: Option<&IdentityAuthorityConfig>,
     unowned_repositories: bool,
 ) -> Result<(OneNode, SshRepositoryRoute), String> {
-    let file_authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = Arc::new(
-        FileDeployKeyAuthorizer::try_new(record.keys.clone(), record.repository, record.repository)
+    if unowned_repositories && record.identity.is_some() {
+        return Err(format!(
+            "route {} defines per-route identity authority and cannot be combined with --unowned-repositories",
+            record.route
+        ));
+    }
+    let effective_identity = record.identity.as_ref().or(identity);
+    if let Some(id_cfg) = effective_identity
+        && id_cfg.tenant_id != record.tenant
+    {
+        return Err(format!(
+            "identity tenant {} does not match route {} tenant {}",
+            id_cfg.tenant_id, record.route, record.tenant
+        ));
+    }
+    if record.keys.is_none() && unowned_repositories && !canonical_deploy_keys {
+        return Err(format!(
+            "route {} omits deploy-keys file ('-') without canonical authorization (--canonical-deploy-keys, identity authority, or local canonical ownership)",
+            record.route
+        ));
+    }
+    let file_authorizer: Option<Arc<dyn fgit_ssh::SshCommandAuthorizer>> = match &record.keys {
+        Some(keys_path) => Some(Arc::new(
+            FileDeployKeyAuthorizer::try_new(
+                keys_path.clone(),
+                record.repository,
+                record.repository,
+            )
             .map_err(|error| format!("invalid route deploy keys: {error}"))?,
-    );
-    let config = match identity {
+        )),
+        None => None,
+    };
+    let config = match effective_identity {
         Some(id_cfg) => config.with_identity_authority(id_cfg.clone()),
         None => config,
     };
@@ -438,17 +601,22 @@ fn open_route_with_identity(
         let has_local_owner = super::validate_ssh_ownership_posture(
             &node,
             record.repository,
-            identity.is_some(),
+            effective_identity.is_some(),
             unowned_repositories,
         )?;
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
-            if canonical_deploy_keys || identity.is_some() || has_local_owner {
+            if canonical_deploy_keys || effective_identity.is_some() || has_local_owner {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_node(
                     &node,
-                    Some(file_authorizer),
+                    file_authorizer,
                 ))
+            } else if let Some(file_auth) = file_authorizer {
+                file_auth
             } else {
-                file_authorizer
+                return Err(format!(
+                    "route {} omits deploy-keys file ('-') without canonical authorization",
+                    record.route
+                ));
             };
         SshRepositoryRoute::try_new(
             record.route.clone(),
@@ -471,7 +639,9 @@ fn open_route_with_identity(
 
 pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
     let options = parse(arguments)?;
-    let mut records = read_table(&options.table)?;
+    let catalog = read_table_catalog(&options.table)?;
+    let catalog_version = catalog.version;
+    let mut records = catalog.records;
     resolve_roots(&mut records)?;
     let configurations = records
         .iter()
@@ -553,8 +723,8 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         let address = listener.local_addr().map_err(|error| error.to_string())?;
         let control = stop.as_ref().map(crate::service_stop::StopControl::new);
         let mut out = io::stdout().lock();
-        writeln!(out, "{{\"type\":\"ssh_listening\",\"schema_version\":1,\"address\":\"{address}\",\"routing\":\"explicit-v1\",\"repositories\":{},\"allow_receive\":{},\"lifetime\":\"{}\"}}",
-            routes.len(), options.receive, if control.is_some() { "continuous" } else { "bounded" })
+        writeln!(out, "{{\"type\":\"ssh_listening\",\"schema_version\":1,\"address\":\"{address}\",\"routing\":\"{}\",\"repositories\":{},\"allow_receive\":{},\"lifetime\":\"{}\"}}",
+            catalog_version.routing_label(), routes.len(), options.receive, if control.is_some() { "continuous" } else { "bounded" })
             .and_then(|()| out.flush()).map_err(|error| format!("cannot report SSH readiness: {error}"))?;
         drop(out);
         let receipt = if let Some(control) = control {

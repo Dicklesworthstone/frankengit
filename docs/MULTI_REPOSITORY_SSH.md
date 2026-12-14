@@ -19,17 +19,40 @@ each line to 16 KiB, and the catalog to 64 repositories. Blank lines and full-li
 `#` comments are accepted. Trailing comments and quoted/escaped path fields are
 not part of this format; fields cannot contain whitespace.
 
-The first noncomment line is the format header:
+The first noncomment line is the format header (`v1` or `v2`):
 
 ```text
 frankengit-ssh-repositories-v1
 ```
 
-Each subsequent noncomment line has exactly eight whitespace-separated fields:
+or:
 
 ```text
-<tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id> <expected-incarnation> <absolute-deploy-keys-file> <read-only|read-write> <absolute-lfs-root|->
+frankengit-ssh-repositories-v2
 ```
+
+In `v1`, each subsequent noncomment line has exactly eight whitespace-separated fields:
+
+```text
+<tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id> <expected-incarnation> <absolute-deploy-keys-file|-> <read-only|read-write> <absolute-lfs-root|->
+```
+
+In `v2`, each subsequent noncomment line has exactly twelve whitespace-separated fields, appending four per-route canonical identity-authority fields so one listener can serve multiple isolated tenants against their respective canonical account/organisation SSH key registries:
+
+```text
+<tenant/repository.git> <absolute-storage-root> <tenant-id> <repository-id> <expected-incarnation> <absolute-deploy-keys-file|-> <read-only|read-write> <absolute-lfs-root|-> <identity-storage-root|-> <identity-tenant|-> <identity-repository|-> <sha1|sha256|->
+```
+
+The sixth field accepts either an absolute private deploy-key file path or `-`
+to disable static file keys and authorize exclusively against canonical account,
+organisation-member, and canonical deploy keys (which requires canonical
+authorization via per-route or global identity authority, local canonical
+ownership, or `--canonical-deploy-keys`). In `v2`, the final four identity
+fields must either all be `-` (inheriting global `--identity-*` or local
+ownership) or all be specified, and `<identity-tenant>` must match the route's
+`<tenant-id>` — cross-tenant identity bindings fail closed at startup and inside
+`CanonicalDeployKeyAuthorizer` / `SshRepositoryRoute`. Multiple routes belonging
+to the same tenant may reference the same canonical identity storage root.
 
 All three IDs use their canonical 32-character lowercase hex encoding. Inspect
 each repository locally before configuring its route:
@@ -110,7 +133,26 @@ authorization. An unknown route, an unauthorized key, a denied service and an
 unavailable authorization source produce the same command refusal, without
 repository data. This is response uniformity, not constant-time route secrecy.
 
-Each deploy-key file supports the existing legacy and
+When canonical account/organisation authorization is active (via `v2` per-route
+identity authority, global `--identity-*`, or local canonical ownership), every
+SSH Git command reauthenticates the live canonical `RepositoryAuthorityHead`
+with zero credential caching across commands:
+
+- Human repository owners and explicit `write` collaborators gain read+write;
+  `read` collaborators gain read-only.
+- For repositories owned by a canonical `AccountKind::Organisation` account,
+  members of the unambiguously matched canonical `Organisation` (matched by
+  immutable `OperatorHandle` slug or unique `Owner` principal membership, never
+  by mutable external login) inherit live SSH access according to their role:
+  `Owner` and `Maintainer` gain read+write (subject to the owning organisation
+  account's `ReadOnly`/`Closing`/`Deleted` lifecycle), and `Member` gains
+  read-only unless upgraded by an explicit collaborator write grant.
+- Removing an account SSH key, removing an organisation member, setting an
+  owning account `ReadOnly`, or deprovisioning a principal takes effect on the
+  very next SSH command without restarting the listener; revoked account keys
+  never fall back to deploy-key files.
+
+Each optional deploy-key file supports the existing legacy and
 [v2 ref-write ceiling](SSH_REF_WRITE_SCOPES.md) formats. It is fully reread at
 each command. Atomically replacing that file changes the principal, read/write
 service grants and ref ceiling for later commands without restarting the
@@ -160,32 +202,42 @@ then all route pools close and the anchor shuts down. Accepted pushes may still
 commit while draining. A lost response or timeout never proves non-commit.
 
 Readiness emits `ssh_listening` with `schema_version: 1`, the bound `address`,
-`routing: "explicit-v1"`, the repository count, `allow_receive`, and
-`lifetime: "bounded" | "continuous"`. It does not emit catalog paths, keys or
-identity triples. Continuous completion emits the existing `ssh_drained`
-transport counters. These counters are not canonical transaction receipts.
+`routing: "explicit-v1"` (for `v1` tables) or `"explicit-v2"` (for `v2` tables),
+the repository count, `allow_receive`, and `lifetime: "bounded" | "continuous"`.
+It does not emit catalog paths, keys or identity triples. Continuous completion
+emits the existing `ssh_drained` transport counters. These counters are not
+canonical transaction receipts.
 
 ## Focused verification and remaining scope
 
 The test sources cover exact route selection, legacy single-repository
-compatibility, live grant replacement, principal/ref-ceiling propagation,
-catalog and file bounds, canonical-root ambiguity, incarnation replacement,
-deadline checks and pool retirement. The native encrypted TCP test serves two
-tenants with the same repository ID, different Git hash formats and different
-keys. It pushes the same ref name independently, checks isolated advertisements,
-compares denied/missing route behavior, and reopens both repositories to verify
-their persisted refs and blob contents. This is an in-repository encrypted
-client test, not an upstream Git/OpenSSH differential qualification.
+compatibility, canonical account/organisation/role SSH key authorization, live
+SSH key/org-member/deprovisioning revocation, cross-tenant identity-authority
+refusal, `v1`/`v2` catalog and file bounds, canonical-root ambiguity,
+incarnation replacement, deadline checks, and pool retirement.
+
+1. Native encrypted TCP transport integration (`ssh_repository_routes`) and
+   canonical org/tenant authorization integration (`ssh_org_key_auth`):
 
 ```sh
 cargo test --locked -p fgit-ssh --test ssh_session_security
-cargo test --locked -p fgit-node --test ssh_repository_routes -- --test-threads=1
+cargo test --locked -p fgit-node --test ssh_repository_routes --test ssh_org_key_auth -- --test-threads=1
 cargo test --locked -p fgit-node --lib ssh::routing::tests -- --test-threads=1
-cargo test --locked -p fgit-cli --test git_server_options ssh_server::repositories::tests -- --test-threads=1
+cargo test --locked -p fgit-cli --bin fg ssh_server -- --test-threads=1
 ```
 
-This delivers the explicit deployment-routing part of NB-08
-(`frankengit-root-doctrine-x2mv.1.3`). Canonical account/organization/team SSH-key
-administration, automatic repository discovery, hosted tenant lifecycle and
-complete external-client qualification remain separate work. The broader bead
-is not closed by this catalog implementation.
+2. Real-binary stock `git` + OpenSSH multi-repository E2E suite
+   (`scripts/e2e/suites/transport/ssh_multi_repo_routing.sh`): drives one
+   prebuilt `fg serve-ssh --repositories-file` (`v2` table with `-` pure
+   canonical keys) across two distinct tenants and three repositories (including
+   shared `RepositoryId` across tenants and both SHA-1 and SHA-256) using real
+   `ssh-keygen`, `ssh`, and stock `git clone`/`fetch`/`ls-remote`/`push`,
+   verifying org Owner/Maintainer/Member roles, outsider zero-disclosure
+   uniformity against absent routes, cross-tenant isolation, live revocation
+   without restart, and startup guards.
+
+Per the v1 ruling on `frankengit-b5ph`, repository and tenant names are
+immutable in v1, so explicit catalog routing against pinned canonical
+incarnations requires no separate tenant routing head in v1. Dynamic
+repository discovery and mutable rename/transfer routing remain explicitly
+deferred beyond v1.
