@@ -53,6 +53,7 @@ See docs/MULTI_REPOSITORY_SSH.md for the bounded, incarnation-pinned route table
 
 enum SshAuthorizerConfig {
     Static(Arc<dyn SshCommandAuthorizer>),
+    Guarded(Arc<dyn SshCommandAuthorizer>),
     Canonical {
         fallback: Option<Arc<dyn SshCommandAuthorizer>>,
     },
@@ -62,6 +63,9 @@ impl SshAuthorizerConfig {
     fn bind(self, node: &OneNode) -> Arc<dyn SshCommandAuthorizer> {
         match self {
             Self::Static(auth) => auth,
+            Self::Guarded(auth) => {
+                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(node, auth))
+            }
             Self::Canonical { fallback } => {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_node(node, fallback))
             }
@@ -77,6 +81,7 @@ impl SshAuthorizerConfig {
     ) -> Result<PrincipalId, fgit_ssh::AuthRefusal> {
         match self {
             Self::Static(auth)
+            | Self::Guarded(auth)
             | Self::Canonical {
                 fallback: Some(auth),
             } => auth.authorize_command(authenticated_key, repository_id, service),
@@ -323,16 +328,16 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
             None
         };
 
-    // Configured identity must govern file and inline keys too. Keep explicit
-    // credential selection, with the supplied key source behind live checks.
-    let authorizer = if canonical_deploy_keys
-        || (identity.is_some() && explicit_authorizer.is_some())
-    {
+    let authorizer = if canonical_deploy_keys {
         SshAuthorizerConfig::Canonical {
             fallback: explicit_authorizer,
         }
     } else if let Some(auth) = explicit_authorizer {
-        SshAuthorizerConfig::Static(auth)
+        if identity.is_some() {
+            SshAuthorizerConfig::Guarded(auth)
+        } else {
+            SshAuthorizerConfig::Static(auth)
+        }
     } else {
         return Err(
             "either --deploy-key, --deploy-keys-file, or --canonical-deploy-keys must be provided"

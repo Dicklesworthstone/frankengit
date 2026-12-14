@@ -22,12 +22,17 @@ format option, duplicate assertions and combining the assertion with any
 identity option refuse startup. Existing invocations with neither choice must
 be updated. The assertion grants no key access and does not enable writes.
 
-With an identity authority configured, canonical account and deploy-key checks
-wrap file-backed and inline credentials as well as explicitly selected canonical
-credentials. Every command checks current ownership and lifecycle: read-only or
-closing owners cannot receive pushes, and deleted owners cannot serve reads.
-An unavailable identity authority refuses authorization; it never selects the
-standalone profile. Supplied fallback key files remain live and scope-limited.
+With an identity authority configured, every selected credential source passes
+live owner-lifecycle checks: read-only or closing owners cannot receive pushes,
+and deleted owners cannot serve reads. An unavailable identity authority refuses
+authorization; it never selects the standalone profile.
+
+Without `--canonical-deploy-keys`, a supplied file or inline key remains the
+only credential source. Canonical key registrations cannot admit an unlisted
+key, change its principal, or widen its service scopes or ref-write ceiling.
+With `--canonical-deploy-keys`, the canonical account/deploy-key chain runs
+first and the supplied file or inline source is its explicit fallback. A removed
+account key or revoked canonical deploy key never falls through to that fallback.
 
 ## Operator interface
 

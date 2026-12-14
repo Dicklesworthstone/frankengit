@@ -416,10 +416,15 @@ fn open_route_with_identity(
         node.bring_into_service(generation)
             .map_err(|error| error.to_string())?;
         let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> =
-            if canonical_deploy_keys || identity.is_some() {
+            if canonical_deploy_keys {
                 Arc::new(CanonicalDeployKeyAuthorizer::for_node(
                     &node,
                     Some(file_authorizer),
+                ))
+            } else if identity.is_some() {
+                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(
+                    &node,
+                    file_authorizer,
                 ))
             } else {
                 file_authorizer

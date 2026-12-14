@@ -313,6 +313,34 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
             .unwrap();
         assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
 
+        // Both keys have canonical write grants. Explicit sources select only
+        // key 1, so key 2 must remain refused and narrower file scopes must win.
+        for (key_id, seed) in [(1, 1), (2, 2)] {
+            let account = identity
+                .runtime()
+                .block_on(identity.read_account_in(&request, AccountNumber::FIRST))
+                .unwrap()
+                .unwrap();
+            let (_, terminal) = identity
+                .runtime()
+                .block_on(identity.admit_account_durable_in(
+                    &request,
+                    &session(&format!("ssh-canonical-key-{key_id}")),
+                    &AccountCommand {
+                        number: AccountNumber::FIRST,
+                        expected_version: ExpectedVersion::Exactly(account.version),
+                        action: AccountAction::AddSshKey {
+                            key_id,
+                            public_key: key(seed),
+                            label: format!("canonical-key-{key_id}"),
+                        },
+                    },
+                    AdmissionLimits::default(),
+                ))
+                .unwrap();
+            assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        }
+
         let (repository, _) = OneNode::init(
             NodeConfig::new(repository_root.clone(), tenant, REPOSITORY)
                 .with_object_format(format)
@@ -377,13 +405,51 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                         })),
                     );
                 }
-                assert_eq!(
-                    authorizer.authorize_command(&key(9), REPOSITORY, SshGitService::ReceivePack),
-                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
-                );
+                for unknown in [key(2), key(9)] {
+                    assert_eq!(
+                        authorizer.authorize_command(
+                            &unknown,
+                            REPOSITORY,
+                            SshGitService::ReceivePack,
+                        ),
+                        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+                    );
+                }
             }
         };
         assert_commands(true);
+        let canonical = SshAuthorizerConfig::Canonical { fallback: None }.bind(&services[0].0);
+        assert_eq!(
+            canonical.authorize_command(&key(2), REPOSITORY, SshGitService::ReceivePack),
+            Ok(PRINCIPAL),
+        );
+        fixture.replace(&row(1, PRINCIPAL, "read"));
+        assert_eq!(
+            services[1].1.authorize_command(
+                &key(1),
+                REPOSITORY,
+                SshGitService::ReceivePack,
+            ),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                requested: DeployKeyScope::Write,
+            })),
+        );
+        assert_eq!(
+            canonical.authorize_command(&key(1), REPOSITORY, SshGitService::ReceivePack),
+            Ok(PRINCIPAL),
+        );
+        let selected_principal = PrincipalId::from_bytes([0x77; 16]);
+        fixture.replace(&row(1, selected_principal, "read,write"));
+        assert_eq!(
+            services[1].1.authorize_command(
+                &key(1),
+                REPOSITORY,
+                SshGitService::ReceivePack,
+            ),
+            Ok(selected_principal),
+        );
+        fixture.replace(&row(1, PRINCIPAL, "read,write"));
+        drop(canonical);
         let (_, terminal) = identity
             .runtime()
             .block_on(identity.set_account_read_only_in(
