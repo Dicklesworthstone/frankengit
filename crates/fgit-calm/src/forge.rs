@@ -50,6 +50,8 @@ pub enum ForgeOperation {
     RepositoryAccessChange,
     ExternalSubjectLinkChange,
     PrincipalLifecycleChange,
+    EvidenceExchangePolicyChange,
+    ForeignEvidenceImport,
     NotificationPreferenceChange,
     ReviewProtection,
     MergeQueueChange,
@@ -128,6 +130,8 @@ pub const fn forge_admission_rule(operation: ForgeOperation) -> ForgeAdmissionRu
         | ForgeOperation::RepositoryAccessChange
         | ForgeOperation::ExternalSubjectLinkChange
         | ForgeOperation::PrincipalLifecycleChange
+        | ForgeOperation::EvidenceExchangePolicyChange
+        | ForgeOperation::ForeignEvidenceImport
         | ForgeOperation::NotificationPreferenceChange
         | ForgeOperation::ReviewProtection
         | ForgeOperation::MergeQueueChange
@@ -183,6 +187,8 @@ mod tests {
             ForgeOperation::RepositoryAccessChange,
             ForgeOperation::ExternalSubjectLinkChange,
             ForgeOperation::PrincipalLifecycleChange,
+            ForgeOperation::EvidenceExchangePolicyChange,
+            ForgeOperation::ForeignEvidenceImport,
             ForgeOperation::NotificationPreferenceChange,
             ForgeOperation::ReviewProtection,
             ForgeOperation::MergeQueueChange,

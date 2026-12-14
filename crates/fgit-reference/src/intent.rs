@@ -279,6 +279,14 @@ pub enum ForgeEventKind {
     PrincipalLifecycleChanged {
         lifecycle: ForgeEntityId,
     },
+    /// Canonical foreign-evidence trust policy and branch tightening rules.
+    EvidenceExchangePolicyChanged {
+        policy: ForgeEntityId,
+    },
+    /// Canonical verified foreign evidence record imported under local policy.
+    ForeignEvidenceImported {
+        evidence: ForgeEntityId,
+    },
 }
 
 impl ForgeEventKind {
@@ -309,6 +317,8 @@ impl ForgeEventKind {
             | Self::RepositoryAccessChanged { .. }
             | Self::ExternalSubjectLinkChanged { .. }
             | Self::PrincipalLifecycleChanged { .. }
+            | Self::EvidenceExchangePolicyChanged { .. }
+            | Self::ForeignEvidenceImported { .. }
             | Self::ReviewProtectionChanged { .. }
             | Self::WorkflowCheckObserved { .. }
             | Self::PullRequestCommented { .. }
@@ -347,6 +357,8 @@ impl ForgeEventKind {
             Self::RepositoryAccessChanged { access } => *access,
             Self::ExternalSubjectLinkChanged { link } => *link,
             Self::PrincipalLifecycleChanged { lifecycle } => *lifecycle,
+            Self::EvidenceExchangePolicyChanged { policy } => *policy,
+            Self::ForeignEvidenceImported { evidence } => *evidence,
         }
     }
 }

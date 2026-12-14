@@ -38,6 +38,7 @@ pub mod discussions;
 pub mod dispatch;
 mod event_history;
 pub use event_history::VerifiedAggregateHistory;
+pub mod evidence_exchange;
 pub mod external_subject_link;
 pub mod feed;
 pub mod history;

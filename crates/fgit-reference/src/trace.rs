@@ -412,6 +412,14 @@ fn write_forge_event(out: &mut Encoder, event: &ForgeEventKind) -> Result<(), Co
             out.write_raw_byte(27);
             write_slug(out, "ForgeEntityId", lifecycle.label())?;
         }
+        ForgeEventKind::EvidenceExchangePolicyChanged { policy } => {
+            out.write_raw_byte(28);
+            write_slug(out, "ForgeEntityId", policy.label())?;
+        }
+        ForgeEventKind::ForeignEvidenceImported { evidence } => {
+            out.write_raw_byte(29);
+            write_slug(out, "ForgeEntityId", evidence.label())?;
+        }
         ForgeEventKind::PullRequestReviewed { review, target } => {
             out.write_raw_byte(5);
             write_slug(out, "ForgeEntityId", review.label())?;
@@ -526,6 +534,12 @@ fn read_forge_event(input: &mut Decoder<'_>) -> Result<ForgeEventKind, CodecRefu
         }),
         27 => Ok(ForgeEventKind::PrincipalLifecycleChanged {
             lifecycle: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        28 => Ok(ForgeEventKind::EvidenceExchangePolicyChanged {
+            policy: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
+        }),
+        29 => Ok(ForgeEventKind::ForeignEvidenceImported {
+            evidence: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),
         }),
         8 => Ok(ForgeEventKind::WorkflowCheckObserved {
             check: ForgeEntityId::new(read_slug(input, "ForgeEntityId")?),

@@ -62,6 +62,8 @@ pub(super) fn require_subscription(
             ForgeEventPayload::ReleaseChangedNative(_) => "release",
             ForgeEventPayload::AttachmentChangedNative(_) => "attachment",
             ForgeEventPayload::ReviewProtectionChanged(_) => "review_protection",
+            ForgeEventPayload::EvidenceExchangePolicyChangedNative(_) => "review_protection",
+            ForgeEventPayload::ForeignEvidenceImportedNative(_) => "workflow_check",
             ForgeEventPayload::MergeQueueChangedNative(_) => "merge_queue",
             ForgeEventPayload::WorkflowCheckObservedNative(_) => "workflow_check",
             ForgeEventPayload::CandidateWorkflowCheckObservedNative(_) => {

@@ -142,6 +142,15 @@ pub fn prepare_event(
                 fgit_forge::AggregateId::PrincipalLifecycle(_)
             )
         }
+        ForgeEventPayload::EvidenceExchangePolicyChangedNative(_) => {
+            matches!(
+                event.aggregate,
+                fgit_forge::AggregateId::EvidenceExchangePolicy
+            )
+        }
+        ForgeEventPayload::ForeignEvidenceImportedNative(_) => {
+            matches!(event.aggregate, fgit_forge::AggregateId::ForeignEvidence(_))
+        }
         ForgeEventPayload::PlaneChannelSequenceAdvancedNative(_) => {
             matches!(event.aggregate, fgit_forge::AggregateId::PlaneChannelKey(_))
         }
@@ -415,6 +424,43 @@ pub fn prepare_event(
             super::native::principal_lifecycle::verify_event_seal(context, event, attempt)?;
             (
                 ForgeEventKind::PrincipalLifecycleChanged { lifecycle: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::EvidenceExchangePolicyChangedNative(change) => {
+            change
+                .policy
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if change.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::evidence_exchange::verify_policy_event_seal(context, event, attempt)?;
+            (
+                ForgeEventKind::EvidenceExchangePolicyChanged { policy: entity },
+                Vec::new(),
+                None,
+            )
+        }
+        ForgeEventPayload::ForeignEvidenceImportedNative(record) => {
+            record
+                .validate()
+                .map_err(|_| RefusalCode::EvidenceInvalid)?;
+            if record.actor != context.principal_id
+                || !attempt.request.ref_commands().is_empty()
+                || !closure.objects.is_empty()
+            {
+                return Err(RefusalCode::EvidenceInvalid);
+            }
+            super::native::evidence_exchange::verify_foreign_evidence_seal(
+                context, event, attempt,
+            )?;
+            (
+                ForgeEventKind::ForeignEvidenceImported { evidence: entity },
                 Vec::new(),
                 None,
             )

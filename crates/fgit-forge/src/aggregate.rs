@@ -217,6 +217,10 @@ pub enum AggregateId {
     ExternalSubjectLink(fgit_types::PrincipalId),
     /// Canonical principal deprovisioning receipt and membership-only reactivation stream.
     PrincipalLifecycle(fgit_types::PrincipalId),
+    /// One repository-scoped foreign-evidence trust policy and branch tightening stream.
+    EvidenceExchangePolicy,
+    /// One immutable verified foreign evidence record imported via `fgit-exchange`.
+    ForeignEvidence(crate::event::evidence_exchange::ForeignEvidenceId),
     /// Independent repository discussion and its exact-version conversation.
     Discussion(DiscussionNumber),
     /// Self-owned delivery mode and read prefix for one issue.
@@ -285,6 +289,10 @@ pub(crate) const AGGREGATE_KIND_REPOSITORY_ACCESS: u32 = 23;
 pub(crate) const AGGREGATE_KIND_EXTERNAL_SUBJECT_LINK: u32 = 24;
 /// Canonical principal lifecycle (deprovision/reactivation) aggregate; established encodings unchanged.
 pub(crate) const AGGREGATE_KIND_PRINCIPAL_LIFECYCLE: u32 = 25;
+/// Canonical foreign-evidence exchange policy aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_EVIDENCE_EXCHANGE_POLICY: u32 = 26;
+/// Canonical verified foreign-evidence record aggregate; established encodings unchanged.
+pub(crate) const AGGREGATE_KIND_FOREIGN_EVIDENCE: u32 = 27;
 impl From<AccountNumber> for AggregateId {
     fn from(number: AccountNumber) -> Self {
         Self::Account(number)
@@ -380,6 +388,8 @@ impl fmt::Display for AggregateId {
             Self::PrincipalLifecycle(principal) => {
                 write!(formatter, "principal-lifecycle/{principal}")
             }
+            Self::EvidenceExchangePolicy => formatter.write_str("evidence-exchange-policy"),
+            Self::ForeignEvidence(id) => fmt::Display::fmt(id, formatter),
             Self::Discussion(number) => write!(formatter, "discussion/{number}"),
             Self::NotificationPreference { principal, issue } => {
                 write!(formatter, "notify/{principal}/{issue}")

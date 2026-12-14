@@ -27,6 +27,7 @@ fgit-codec.workspace = true
 fgit-compaction.workspace = true
 fgit-crypto.workspace = true
 fgit-evidence.workspace = true
+fgit-exchange.workspace = true
 fgit-forge.workspace = true
 fgit-identity.workspace = true
 fgit-node.workspace = true

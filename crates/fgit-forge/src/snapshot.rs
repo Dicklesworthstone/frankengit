@@ -496,6 +496,8 @@ pub fn apply_forge_event_to_prs(
             | ForgeEventPayload::RepositoryAccessChangedNative(_)
             | ForgeEventPayload::ExternalSubjectLinkChangedNative(_)
             | ForgeEventPayload::PrincipalLifecycleChangedNative(_)
+            | ForgeEventPayload::EvidenceExchangePolicyChangedNative(_)
+            | ForgeEventPayload::ForeignEvidenceImportedNative(_)
             | ForgeEventPayload::DiscussionChangedNative(_)
             | ForgeEventPayload::NotificationPreferenceChangedNative(_)
             | ForgeEventPayload::PullRequestReviewedNative(_)

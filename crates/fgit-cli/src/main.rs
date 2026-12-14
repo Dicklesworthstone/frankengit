@@ -13,6 +13,7 @@ mod commit_replay;
 mod discussions;
 mod estimate_command;
 mod events;
+mod evidence_commands;
 mod fsck;
 mod graph;
 mod guarded_git_server;
@@ -817,6 +818,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .is_some_and(|argument| argument == "protection")
     {
         return match protection::run(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("fg: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "evidence")
+    {
+        return match evidence_commands::run(&arguments[1..]) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("fg: {error}");

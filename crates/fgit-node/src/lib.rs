@@ -54,11 +54,18 @@ pub mod agent_journal;
 pub mod agent_publication;
 pub mod atp_transfer;
 pub mod bounded_file;
+pub mod evidence_exchange;
 pub use account_records::{
     AccountOperationRefusal, AuthenticatedAccountSession, CreateAccountAgentCredentialRequest,
     CreateAccountTokenRequest, IdentityAuthorityConfig, IssuedAccountAgentCredential,
     IssuedAccountToken, generate_account_session_token, valid_account_session_token,
     validate_agent_credential_lifetime, write_private_derived_file_atomic,
+};
+pub use evidence_exchange::{
+    EvidenceExchangeNodeRefusal, ExportEvidencePackRequest, ExportedEvidencePack,
+    ImportForeignEvidenceRequest, ImportedForeignEvidenceReceipt, LocalDirectoryArtifactResolver,
+    PortableEvidencePack, UpstreamEvidenceSource, derive_origin_signing_key,
+    generate_origin_root_secret_bytes,
 };
 mod identity_records;
 pub use identity_records::{

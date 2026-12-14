@@ -59,7 +59,7 @@ fn live(cancelled: &(impl Fn() -> bool + Sync)) -> Result<(), AdmissionError> {
         Ok(())
     }
 }
-fn infrastructure(error: AdmissionError) -> ProjectionFailure {
+pub(super) fn infrastructure(error: AdmissionError) -> ProjectionFailure {
     error.into_projection_unavailable(RefusalCode::AuthorityReceiptInvalid)
 }
 
@@ -420,6 +420,8 @@ where
             }
         }
     }
+    super::evidence_exchange::verify_direct_refs_at(store, cx, basis, &effects.refs, cancelled)
+        .await?;
     live(cancelled).map_err(infrastructure)?;
     Ok(Some((selected, actor_teams)))
 }
@@ -1506,6 +1508,14 @@ where
         )
         .await?;
     }
+    super::evidence_exchange::verify_branch_foreign_evidence_at(
+        store,
+        cx,
+        basis,
+        &merge.target_ref,
+        cancelled,
+    )
+    .await?;
     live(cancelled).map_err(infrastructure)
 }
 

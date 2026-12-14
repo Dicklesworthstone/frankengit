@@ -134,6 +134,12 @@ pub const fn classify_event(
             ForgeEventPayload::PrincipalLifecycleChangedNative(_) => {
                 ForgeOperation::PrincipalLifecycleChange
             }
+            ForgeEventPayload::EvidenceExchangePolicyChangedNative(_) => {
+                ForgeOperation::EvidenceExchangePolicyChange
+            }
+            ForgeEventPayload::ForeignEvidenceImportedNative(_) => {
+                ForgeOperation::ForeignEvidenceImport
+            }
             ForgeEventPayload::DiscussionChangedNative(_) => ForgeOperation::DiscussionChange,
             ForgeEventPayload::NotificationPreferenceChangedNative(_) => {
                 ForgeOperation::NotificationPreferenceChange
