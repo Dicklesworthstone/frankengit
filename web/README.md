@@ -40,12 +40,15 @@ Run everything through [`scripts/site.sh`](scripts/site.sh):
 
 ## The live forge
 
-The Worker sends every request under `/forge/frankengit.git/` to `FORGE_ORIGIN` + `FORGE_ROUTE`. In production that origin is a Cloudflare Tunnel to `fg serve-http` listening on loopback.
+The Worker routes `/forge/<slug>.git/` to an exact configured origin, route and repository ID. The legacy `FORGE_ORIGIN` + `FORGE_ROUTE` settings configure the `frankengit` slug. In production the origin is a Cloudflare Tunnel to `fg serve-http` listening on loopback.
 
-- It forwards a short list of request headers and replaces any `Authorization` header with the `FORGE_TOKEN` secret. That token's credential row grants only read scopes, so a push through the site is refused with 403.
-- For pages, it adds one line at the top and fills the interface's token field with a placeholder, so visitors are not asked for a credential. It also pins the dark theme to match the site and points the interface's "All repositories" link at the lobby. The forge's own HTML, scripts and stylesheet are otherwise unchanged.
-- `/forge/_status` reads the forge's Git ref advertisement with the same token. The lobby uses it to show whether the forge is up and which commit `main` is at.
-- If the forge is not configured or not answering, browsers get the lobby page with status 503 and Git clients get a plain-text 503.
+- An explicit `Authorization` header reaches fg unchanged, including a stock Git client's Basic credentials and canonical personal access tokens. Invalid or revoked credentials are never retried with the operator's identity. This allows fg to enforce the caller's current collaborator grants and write scopes.
+- Without an explicit header, an exact `__Host-frankengit-session=fg_ses_<64 lowercase hex>` cookie becomes a Bearer session. Other cookies are not forwarded. Malformed or duplicate session cookies refuse; cookie-authenticated mutations require the request's actual same-origin `Origin`. The Worker does not issue sessions. The current native profile accepts sessions on account self-management routes and deliberately refuses them on generic Git/forge routes; those routes still require a supported personal access token for authenticated access. Hosted sign-in and any broader session grant remain separate work.
+- Anonymous access requires a fresh authenticated `GET <route>/api/v1/visibility` answer that matches the configured route and repository ID, reports controlled public visibility, and names an active or read-only owner. The `FORGE_TOKEN` secret is used only for that bounded probe. Content is then requested **without** an operator credential, through fg's native public-read authorization, and visibility is checked again before returning the response. Closing, deleted, uncontrolled, missing and unverifiable repositories refuse.
+- `/forge/_status` (optionally `?repository=<slug>`) follows the same public visibility checks and reads the Git advertisement anonymously. Ref counts and the main tip are omitted on refusal. Visibility replies are bounded to 8 KiB and six seconds; advertisements to 4 MiB and six seconds.
+- Every repository response uses `Cache-Control: no-store` and varies on Authorization and Cookie. Origin requests also bypass caches. Private and missing Git routes have the same 401 response and Basic/Bearer challenges, so Git can request credentials without learning whether a private route exists. An origin failure during a forwarded operation returns 503; it does not establish that a write was uncommitted.
+
+The native interface retains the dark theme, a public-pages link, and visible controls for the caller's scoped token. It no longer inserts a fake token or connects automatically. Access decisions remain inside fg; the Worker grants no repository authority.
 
 Configuration:
 
@@ -53,9 +56,13 @@ Configuration:
 | --- | --- | --- |
 | `FORGE_ORIGIN` | `vars` in `wrangler.jsonc` | Public origin of the tunnel, for example `https://forge-origin.example.com` |
 | `FORGE_ROUTE` | `vars` in `wrangler.jsonc` | `/<repository-id>.git`, the route `fg serve-http` prints at startup |
-| `FORGE_TOKEN` | secret (`wrangler secret put FORGE_TOKEN`) | The 64-character read token. Never commit it |
+| `FORGE_REPOSITORY_ID` | optional variable | Exact 32-character lowercase hexadecimal repository ID; otherwise derived from the final `/<id>.git` route component |
+| `FORGE_TOKEN` | secret (`wrangler secret put FORGE_TOKEN`) | Credential for authenticated visibility probes only. Explicit caller authentication works without this secret; anonymous publication fails closed without it |
+| `FORGE_REPOSITORIES` | optional secret JSON | Map from slug to `{origin, route, repositoryId, token}`. Origin and token can inherit the common settings. A present map replaces legacy routing; unknown or malformed entries refuse |
 
-`fg serve-http` must be started with `--trusted-origin https://frankengit.com`. Source reads are POST requests, and the server refuses a POST whose `Origin` names another site. Its credentials file format and scopes are described by `fg serve-http --help` and [`docs/HTTP_REF_WRITE_SCOPES.md`](../docs/HTTP_REF_WRITE_SCOPES.md).
+For several repositories, set `FORGE_REPOSITORIES` using `wrangler secret put FORGE_REPOSITORIES`. Keep any per-repository tokens in that secret rather than in checked-in Worker variables. Generated pages use the same trusted slug mapping; neither a visitor URL nor a KV record may select an origin or credential.
+
+`fg serve-http` must be started with `--trusted-origin https://frankengit.com` (the corresponding local origin for a local preview). Source reads are POST requests, and the server refuses a POST whose `Origin` names another site. Its credentials file format and scopes are described by `fg serve-http --help` and [`docs/HTTP_REF_WRITE_SCOPES.md`](../docs/HTTP_REF_WRITE_SCOPES.md). Canonical ownership and public visibility must be installed before anonymous edge access; a legacy uncontrolled repository is not presumed public.
 
 To try the proxy locally against a forge on this machine:
 

@@ -18,7 +18,7 @@
   font-weight: 650;
   text-decoration: none;
 }
-.fg-site a::before {
+.fg-site .fg-site-home::before {
   content: "";
   width: 0.42rem;
   height: 0.42rem;
@@ -29,16 +29,8 @@
 .fg-site a:hover {
   color: #ff8a3d;
 }
-/* The site supplies the credential, so the field that would hold it is not shown. */
-.fg-filled {
-  display: none !important;
-}
 @media (max-width: 720px) {
-  .fg-site span {
-    display: none;
-  }
-  .fg-site::after {
-    content: "Live forge, read-only";
-    margin-left: auto;
+  .fg-site .fg-site-note {
+    flex-basis: 100%;
   }
 }
