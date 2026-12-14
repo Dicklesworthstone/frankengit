@@ -1168,13 +1168,32 @@ An agent or CI job opens:
 - explicit staged, visible, and durable output epochs.
 
 The reference interface is a direct Rust API. The implemented Linux sparse-directory
-adapter supports ordinary trusted tools. Its bounded source cache uses verified
-reflinks on supporting filesystems, with distinct job inodes and private-copy
-fallback. Trusted workflows reuse this cache across jobs and report actual
-seeded, cloned and copied bytes. These logical counters do not establish the
-1,000-workspace physical-allocation target. FrankenFS/FUSE remains an architectural
-adapter path. Export produces exact Git objects plus a proposed repository
-transaction; a workspace gains no publication authority from a local file.
+adapter supports ordinary trusted local tools under `openat2` confinement. Its
+invocation-owned source cache supports verified `FICLONE` reflinks on supporting
+filesystems (`prefer-reflink`, `require-reflink`) and, under `reflink-or-hardlink` /
+`require-hardlink`, falls back on non-reflink filesystems to mode-segregated
+read-only (`0400`/`0500`) hardlinks into a private content-addressed cache with
+atomic copy-on-write on first write (`copy_up_for_write`, `write_file`, and
+pre-spawn copy-up of declared writable outputs). Measured at `0091e2732` with the
+prebuilt `fg` debug binary (`scripts/e2e/suites/treefs/shared_host_materialization.sh`,
+12/12 assertions) on Linux `ext4` (no `FICLONE`, hardlink + copy-on-write active)
+for **1,000 simultaneously live workspaces over one 100 MiB (102-file) committed
+tree** where every workspace performs a unique copy-on-write edit: total
+inode-deduplicated physical allocation across all 1,000 live workspaces plus the
+CAS cache is **113,057,792 bytes (~107.8 MiB) file blocks** (**121,262,080 bytes /
+~115.6 MiB** including directories), or **8,192 bytes (8 KiB) file blocks /
+16,384 bytes (16 KiB) total per additional workspace**, versus **104,869,888 bytes
+(~100.0 MiB) file blocks / 104,878,080 bytes total per workspace** measured in
+private copy mode on the same tree and filesystem (projected ~97.7 GiB for 1,000
+copy-mode workspaces); additional workspace creation measured **40.9 ms p50 /
+50.8 ms p95 / 42.0 ms mean** versus **1,181.0 ms mean** in copy mode, with 0
+leaked entries on close and verified isolation against symlink, hardlink-alias,
+and same-UID tamper attacks. *Non-claims:* this measures one local Linux `ext4`
+host with a trusted same-UID profile and 1,000 live workspaces (not "a million
+workspaces", not multi-tenant hostile-process isolation, and not a reflink-FS
+extent measurement); FrankenFS/FUSE remains an architectural adapter path. Export
+produces exact Git objects plus a proposed repository transaction; a workspace
+gains no publication authority from a local file.
 
 See [`docs/GIT_TREE_FS.md`](docs/GIT_TREE_FS.md).
 
