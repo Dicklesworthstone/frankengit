@@ -283,19 +283,34 @@ impl RefinementPipeline {
                 .then_with(|| left.candidate_id.cmp(&right.candidate_id))
                 .then_with(|| left.blob_id.cmp(&right.blob_id))
         });
-        // Reject conflicting duplicate candidate_ids with mismatched blob_ids
-        // (mixed source), and keep the best-ranked entry for identical duplicates.
-        let mut seen_blobs: BTreeMap<Vec<u8>, fgit_types::GitOid> = BTreeMap::new();
-        let mut deduped_initial = Vec::with_capacity(authorized_initial.len());
+        // Keep the best-ranked occurrence. The lexical frame digest does not
+        // include the graph or feature bindings, but they do affect refinement.
+        // Never let arrival order choose between contradictory bindings at a tie.
+        let mut positions: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut deduped_initial: Vec<InitialCandidate> =
+            Vec::with_capacity(authorized_initial.len());
         let mut conflicting_source = false;
+        let mut conflicting_annotations = false;
         for candidate in authorized_initial {
-            if let Some(&existing_blob) = seen_blobs.get(&candidate.candidate_id) {
-                if existing_blob != candidate.blob_id {
+            if let Some(&index) = positions.get(&candidate.candidate_id) {
+                let best = &mut deduped_initial[index];
+                if best.blob_id != candidate.blob_id {
                     conflicting_source = true;
+                } else if best.initial_rank == candidate.initial_rank
+                    && best.initial_score_q16 == candidate.initial_score_q16
+                {
+                    if best.graph_node != candidate.graph_node {
+                        best.graph_node = None;
+                        conflicting_annotations = true;
+                    }
+                    if best.semantic_features != candidate.semantic_features {
+                        best.semantic_features = None;
+                        conflicting_annotations = true;
+                    }
                 }
                 continue;
             }
-            seen_blobs.insert(candidate.candidate_id.clone(), candidate.blob_id);
+            positions.insert(candidate.candidate_id.clone(), deduped_initial.len());
             deduped_initial.push(candidate);
         }
         // Reassign contiguous 1-based ranks strictly over authorized items so
@@ -364,12 +379,17 @@ impl RefinementPipeline {
             );
         }
 
-        if conflicting_source {
+        if conflicting_source || conflicting_annotations {
+            let detail = if conflicting_source {
+                "duplicate candidate_id carried conflicting blob_ids"
+            } else {
+                "tied candidate_id carried conflicting refinement annotations"
+            };
             return fail(
                 &mut stream,
                 RefinementFailureReason::MixedGeneration {
                     channel: "initial",
-                    detail: "duplicate candidate_id carried conflicting blob_ids".into(),
+                    detail: detail.into(),
                 },
                 None,
                 work_units,

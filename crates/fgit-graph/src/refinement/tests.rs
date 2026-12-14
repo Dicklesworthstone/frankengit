@@ -379,6 +379,58 @@ fn deterministic_graph_and_semantic_refinement_explains_every_rank_change_and_is
             exec_reversed.stream.terminal()
         );
 
+        // A repeat must not affect either frame. A lower-ranked occurrence
+        // cannot replace the winning annotation, even when it arrives first.
+        for lower_rank in [false, true] {
+            let mut duplicate = base_candidates[0].clone();
+            if lower_rank {
+                duplicate.initial_rank += 1;
+                duplicate.graph_node = None;
+                duplicate.semantic_features = None;
+            }
+            let mut repeated = base_candidates.clone();
+            repeated.insert(0, duplicate);
+            let (exec, _) = run(&repeated);
+            assert_eq!(exec.stream.initial(), exec_forward.stream.initial());
+            assert_eq!(exec.stream.terminal(), exec_forward.stream.terminal());
+        }
+
+        // Neither order supplies a unique refinement for this lexical hit.
+        // Keep its exact score, rank, blob and any unambiguous annotation.
+        for graph_conflict in [true, false] {
+            let mut duplicate = base_candidates[0].clone();
+            let mut expected = base_candidates.clone();
+            if graph_conflict {
+                duplicate.graph_node = base_candidates[1].graph_node;
+                expected[0].graph_node = None;
+            } else {
+                duplicate.semantic_features = base_candidates[1].semantic_features.clone();
+                expected[0].semantic_features = None;
+            }
+            let mut tied = base_candidates.clone();
+            tied.push(duplicate);
+            let (forward, first_cache) = run(&tied);
+            tied.reverse();
+            let (reverse, second_cache) = run(&tied);
+            assert_eq!(forward.stream.initial(), reverse.stream.initial());
+            assert_eq!(forward.stream.terminal(), reverse.stream.terminal());
+            let initial = forward.stream.initial().unwrap();
+            assert_eq!(initial.candidates, expected);
+            assert_eq!(
+                initial.frame_digest,
+                exec_forward.stream.initial().unwrap().frame_digest
+            );
+            assert!(matches!(
+                forward.stream.terminal(),
+                Some(RefinementTerminal::RefinementFailed(f))
+                    if f.initial_preserved && f.drained && f.initial_frame_digest == initial.frame_digest
+                        && matches!(f.reason, RefinementFailureReason::MixedGeneration { channel: "initial", .. })
+            ));
+            for unused in [first_cache, second_cache] {
+                assert_eq!(unused.stats(), CacheStats::default());
+            }
+        }
+
         let Some(RefinementTerminal::Refined(refined)) = exec_forward.stream.terminal() else {
             panic!(
                 "expected Refined terminal, got {:?}",
