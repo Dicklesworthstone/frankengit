@@ -36,9 +36,16 @@
           "properties": {
             "reference": {
               "type": "string",
-              "description": "Full visible native ref, such as refs/heads/main.",
+              "description": "Full visible UTF-8 ref. Supply exactly one of reference or reference_hex.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full visible ref as exact lowercase hex bytes, including non-UTF-8 names. Mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
             },
             "terms_hex": {
               "type": "array",
@@ -177,7 +184,7 @@
               "x-classification": "system_metadata"
             }
           },
-          "required": ["reference", "terms_hex"],
+          "required": ["terms_hex"],
           "additionalProperties": false
         }
       },
@@ -4901,9 +4908,16 @@
             },
             "reference": {
               "type": "string",
-              "description": "Full visible ref (e.g. refs/heads/main).",
+              "description": "Full visible UTF-8 ref. Supply exactly one of reference or reference_hex.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full visible ref as exact lowercase hex bytes, including non-UTF-8 names. Mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
             },
             "terms_hex": {
               "type": "array",
@@ -4957,7 +4971,7 @@
               "maxLength": 64
             }
           },
-          "required": ["reference", "terms_hex"],
+          "required": ["terms_hex"],
           "additionalProperties": false
         }
       },
@@ -5099,9 +5113,16 @@
             },
             "reference": {
               "type": "string",
-              "description": "Full visible ref (e.g. refs/heads/main).",
+              "description": "Full visible UTF-8 ref. Supply exactly one of reference or reference_hex.",
               "x-classification": "selector_position",
-              "maxLength": 4096
+              "maxLength": 1024
+            },
+            "reference_hex": {
+              "type": "string",
+              "description": "Full visible ref as exact lowercase hex bytes, including non-UTF-8 names. Mutually exclusive with reference.",
+              "x-classification": "selector_position",
+              "maxLength": 2048,
+              "pattern": "^(?:[0-9a-f]{2})+$"
             },
             "terms_hex": {
               "type": "array",
@@ -5144,7 +5165,7 @@
               "x-classification": "selector_position"
             }
           },
-          "required": ["reference", "terms_hex"],
+          "required": ["terms_hex"],
           "additionalProperties": false
         }
       },

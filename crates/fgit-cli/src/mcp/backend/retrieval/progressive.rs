@@ -31,11 +31,7 @@ pub(super) fn schema(ordinary: Value) -> Value {
     progressive.insert("properties".into(), Value::Object(properties));
     progressive.insert(
         "required".into(),
-        Value::Array(vec![
-            text("operation"),
-            text("reference"),
-            text("terms_hex"),
-        ]),
+        Value::Array(vec![text("operation"), text("terms_hex")]),
     );
     object([
         ("type", text("object")),
