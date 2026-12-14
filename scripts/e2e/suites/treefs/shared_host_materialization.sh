@@ -175,12 +175,12 @@ const bigImport = runFg([
   "--json",
 ]);
 const bigImportJson = parseJsonLine(bigImport.stdout, "big import");
-assert.equal(bigImportJson.outcome, "committed", "100 MiB source import must commit");
+assert.equal(bigImportJson.state, "committed", "100 MiB source import must commit");
 summary.checks.big_import = {
   ok: true,
   blob_count: BLOB_COUNT,
   blob_size_bytes: BLOB_SIZE,
-  outcome: bigImportJson.outcome,
+  state: bigImportJson.state,
 };
 
 // ---------------------------------------------------------------------------
@@ -272,7 +272,7 @@ const smallImport = runFg([
   path.join(smallGitDir, ".git"),
   "--json",
 ]);
-assert.equal(parseJsonLine(smallImport.stdout, "small import").outcome, "committed");
+assert.equal(parseJsonLine(smallImport.stdout, "small import").state, "committed");
 
 // 3a. Parallel fg workspace run-batch --shared-inputs reflink-or-hardlink (4 jobs)
 const batchParent = mkPrivateDir("batch-parent");
