@@ -317,6 +317,7 @@ pub use upload_visibility::{
     VisibleProjectionCacheStats, VisibleProjectionPersistenceStats,
 };
 pub mod notification_delivery;
+pub mod org_impact;
 mod verified_reads;
 pub mod webhook;
 

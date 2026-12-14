@@ -6,6 +6,9 @@
 //! file on disk changes timing only; canonical queries fall back to the exact
 //! object walk.
 
+#[path = "graph_org_impact.rs"]
+mod org_impact;
+
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -27,6 +30,9 @@ const USAGE: &str = "usage:
       --left <oid> --right <oid> [--object-format sha1|sha256] [--verify-oracle] [--skip-index]
   fg graph ancestry verify <storage-root> <tenant-id> <repository-id> --trusted-local
       [--object-format sha1|sha256]
+  fg graph org-impact <identity-storage-root> <tenant-id> <identity-repository-id> --trusted-local
+      --org <1..> --principal <32hex> --repo <repo-id>[=<storage-dir>][:<sha1|sha256>] ...
+      (--seed <node-spec> | --checkpoint-in <path>) [options]
 
 Maintains and verifies the derived GRAPH-001 commit ancestry index bound to the
 current authenticated RepositoryAuthorityHead. Refuses refs/replace/* and Git
@@ -65,9 +71,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(0);
     }
+    if args[0] == "org-impact" {
+        return org_impact::run(&args[1..]);
+    }
     if args[0] != "ancestry" {
         return Err(format!(
-            "unknown graph subcommand `{}`; expected `ancestry`\n{USAGE}",
+            "unknown graph subcommand `{}`; expected `ancestry` or `org-impact`\n{USAGE}",
             args[0]
         ));
     }
