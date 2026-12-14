@@ -1,0 +1,19 @@
+[package]
+name = "fgit-porcelain"
+version = "0.0.1"
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish = false
+description = "Pure-Rust Git client porcelain crate family: index, worktree, clone/fetch/push, config, hooks, and git CLI compatibility."
+
+[dependencies]
+fgit-crypto.workspace = true
+fgit-deflate.workspace = true
+fgit-git-object.workspace = true
+fgit-pack.workspace = true
+fgit-types.workspace = true
+fgit-wire.workspace = true
+
+[lints]
+workspace = true

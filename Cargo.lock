@@ -983,6 +983,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fgit-porcelain"
+version = "0.0.1"
+dependencies = [
+ "fgit-crypto",
+ "fgit-deflate",
+ "fgit-git-object",
+ "fgit-pack",
+ "fgit-types",
+ "fgit-wire",
+]
+
+[[package]]
 name = "fgit-projection"
 version = "0.0.1"
 dependencies = [

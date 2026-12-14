@@ -1,0 +1,914 @@
+//! Worktree and local repository porcelain operations (`init`, `open`, `add`,
+//! `rm --cached`, `commit`, `status --porcelain=v1`, `checkout`, `rev-parse`,
+//! `ls-files`, `branch`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use fgit_git_object::{AcceptanceProfile, ObjectType, ParsedObject, parse_object_body};
+use fgit_types::{GitHashAlgorithm, GitOid, RefName};
+
+use crate::PorcelainError;
+use crate::config::GitConfig;
+use crate::hooks::{HookContext, HookKind, HookPolicy, HookRunner};
+use crate::index::{GitIndex, IndexEntry, IndexMode};
+use crate::object_store::{ObjectStore, oid_from_hex_bytes};
+use crate::path::RepoPath;
+use crate::refs::{ExpectedOldOid, HeadTarget, RefStore, parse_ref_name};
+
+const MAX_WORKTREE_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Git author or committer identity timestamp line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Signature {
+    pub name: String,
+    pub email: String,
+    pub timestamp_secs: i64,
+    pub tz_offset: String,
+}
+
+impl Signature {
+    /// Creates a signature with an explicit Unix timestamp and `+HHMM`/`-HHMM` timezone.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        email: impl Into<String>,
+        timestamp_secs: i64,
+        tz_offset: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            email: email.into(),
+            timestamp_secs,
+            tz_offset: tz_offset.into(),
+        }
+    }
+
+    /// Validates that identity fields cannot inject raw commit headers or break Git fsck.
+    pub fn validate(&self) -> Result<(), PorcelainError> {
+        let bad_char = |s: &str| {
+            s.bytes()
+                .any(|b| matches!(b, 0 | b'\n' | b'\r' | b'<' | b'>'))
+        };
+        if self.name.trim().is_empty() || bad_char(&self.name) {
+            return Err(PorcelainError::InvalidArguments {
+                detail: "invalid signature name (empty or contains forbidden control/angle bytes)"
+                    .to_owned(),
+            });
+        }
+        if bad_char(&self.email) {
+            return Err(PorcelainError::InvalidArguments {
+                detail: "invalid signature email (contains forbidden control/angle bytes)"
+                    .to_owned(),
+            });
+        }
+        let tz = self.tz_offset.as_bytes();
+        if tz.len() != 5 || !matches!(tz[0], b'+' | b'-') || !tz[1..].iter().all(u8::is_ascii_digit)
+        {
+            return Err(PorcelainError::InvalidArguments {
+                detail: format!(
+                    "invalid signature timezone offset '{}' (expected +HHMM or -HHMM)",
+                    self.tz_offset
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Formats the canonical Git commit header identity line (`Name <email> <ts> <tz>`).
+    #[must_use]
+    pub fn format_git_line(&self) -> String {
+        format!(
+            "{} <{}> {} {}",
+            self.name, self.email, self.timestamp_secs, self.tz_offset
+        )
+    }
+}
+
+/// Single-column status code matching `git status --porcelain=v1`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StatusCode {
+    Unmodified,
+    Added,
+    Modified,
+    Deleted,
+    Untracked,
+}
+
+impl StatusCode {
+    /// Single ASCII character used by `git status --porcelain=v1`.
+    #[must_use]
+    pub const fn porcelain_char(self) -> char {
+        match self {
+            Self::Unmodified => ' ',
+            Self::Added => 'A',
+            Self::Modified => 'M',
+            Self::Deleted => 'D',
+            Self::Untracked => '?',
+        }
+    }
+}
+
+/// One line in `git status --porcelain=v1` output.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct StatusEntry {
+    pub path: RepoPath,
+    pub staged: StatusCode,
+    pub unstaged: StatusCode,
+}
+
+impl StatusEntry {
+    /// Formats this entry as `XY <path>` (without trailing newline).
+    #[must_use]
+    pub fn format_porcelain_line(&self) -> String {
+        format!(
+            "{}{} {}",
+            self.staged.porcelain_char(),
+            self.unstaged.porcelain_char(),
+            self.path
+        )
+    }
+}
+
+/// Handle to a local Git repository (worktree + `.git`, or bare `.git`).
+#[derive(Clone, Debug)]
+pub struct Repository {
+    git_dir: PathBuf,
+    worktree: Option<PathBuf>,
+    format: GitHashAlgorithm,
+    hooks: HookRunner,
+}
+
+impl Repository {
+    /// Initializes a new non-bare Git repository at `worktree_dir`.
+    pub fn init(
+        worktree_dir: &Path,
+        format: GitHashAlgorithm,
+        initial_branch: &str,
+    ) -> Result<Self, PorcelainError> {
+        let head_ref = parse_ref_name(&format!("refs/heads/{initial_branch}"))?;
+        let git_dir = worktree_dir.join(".git");
+        init_git_dir(&git_dir, false, format, &head_ref)?;
+        Ok(Self {
+            git_dir,
+            worktree: Some(worktree_dir.to_path_buf()),
+            format,
+            hooks: HookRunner::default(),
+        })
+    }
+
+    /// Initializes a new bare Git repository at `git_dir`.
+    pub fn init_bare(
+        git_dir: &Path,
+        format: GitHashAlgorithm,
+        initial_branch: &str,
+    ) -> Result<Self, PorcelainError> {
+        let head_ref = parse_ref_name(&format!("refs/heads/{initial_branch}"))?;
+        init_git_dir(git_dir, true, format, &head_ref)?;
+        Ok(Self {
+            git_dir: git_dir.to_path_buf(),
+            worktree: None,
+            format,
+            hooks: HookRunner::default(),
+        })
+    }
+
+    /// Opens an existing bare or non-bare Git repository at `path`.
+    pub fn open(path: &Path) -> Result<Self, PorcelainError> {
+        let dot_git = path.join(".git");
+        let (git_dir, default_worktree) = if dot_git.is_dir() && dot_git.join("HEAD").is_file() {
+            (dot_git, Some(path.to_path_buf()))
+        } else if path.join("HEAD").is_file() && path.join("objects").is_dir() {
+            (path.to_path_buf(), None)
+        } else {
+            return Err(PorcelainError::NotARepository {
+                path: path.display().to_string(),
+            });
+        };
+
+        let config = GitConfig::load(&git_dir.join("config"))?;
+        let is_bare = config.get_bool("core.bare")?.unwrap_or(false);
+        let worktree = if is_bare { None } else { default_worktree };
+        let format = match config.get_string("extensions.objectformat")? {
+            Some("sha256") => GitHashAlgorithm::Sha256,
+            Some("sha1") | None => GitHashAlgorithm::Sha1,
+            Some(other) => {
+                return Err(PorcelainError::InvalidConfig {
+                    detail: format!("unsupported extensions.objectformat '{other}'"),
+                });
+            }
+        };
+
+        Ok(Self {
+            git_dir,
+            worktree,
+            format,
+            hooks: HookRunner::default(),
+        })
+    }
+
+    /// Opens a repository with explicit `--git-dir` and optional `--work-tree`.
+    pub fn open_explicit(git_dir: &Path, worktree: Option<&Path>) -> Result<Self, PorcelainError> {
+        if !git_dir.join("HEAD").is_file() {
+            return Err(PorcelainError::NotARepository {
+                path: git_dir.display().to_string(),
+            });
+        }
+        let config = GitConfig::load(&git_dir.join("config"))?;
+        let format = match config.get_string("extensions.objectformat")? {
+            Some("sha256") => GitHashAlgorithm::Sha256,
+            Some("sha1") | None => GitHashAlgorithm::Sha1,
+            Some(other) => {
+                return Err(PorcelainError::InvalidConfig {
+                    detail: format!("unsupported extensions.objectformat '{other}'"),
+                });
+            }
+        };
+        Ok(Self {
+            git_dir: git_dir.to_path_buf(),
+            worktree: worktree.map(Path::to_path_buf),
+            format,
+            hooks: HookRunner::default(),
+        })
+    }
+
+    /// Attaches an explicit [`HookPolicy`] to this repository handle.
+    #[must_use]
+    pub fn with_hook_policy(mut self, policy: HookPolicy) -> Self {
+        self.hooks = HookRunner::new(policy);
+        self
+    }
+
+    /// Returns the `.git` metadata directory path.
+    #[must_use]
+    pub fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    /// Returns the worktree root if this repository is non-bare.
+    #[must_use]
+    pub fn worktree(&self) -> Option<&Path> {
+        self.worktree.as_deref()
+    }
+
+    /// Returns the repository hash algorithm (`Sha1` or `Sha256`).
+    #[must_use]
+    pub const fn format(&self) -> GitHashAlgorithm {
+        self.format
+    }
+
+    /// Returns a handle to this repository's loose/packed object store.
+    #[must_use]
+    pub fn objects(&self) -> ObjectStore {
+        ObjectStore::new(&self.git_dir, self.format)
+    }
+
+    /// Returns a handle to this repository's reference store.
+    #[must_use]
+    pub fn refs(&self) -> RefStore {
+        RefStore::new(&self.git_dir, self.format)
+    }
+
+    /// Returns this repository's hook runner.
+    #[must_use]
+    pub const fn hooks(&self) -> &HookRunner {
+        &self.hooks
+    }
+
+    /// Loads this repository's `.git/config`.
+    pub fn load_config(&self) -> Result<GitConfig, PorcelainError> {
+        GitConfig::load(&self.git_dir.join("config"))
+    }
+
+    /// Saves this repository's `.git/config` atomically.
+    pub fn save_config(&self, config: &GitConfig) -> Result<(), PorcelainError> {
+        config.save_atomic(&self.git_dir.join("config"))
+    }
+
+    /// Loads this repository's `.git/index` (`DIRC`) or returns an empty index.
+    pub fn load_index(&self) -> Result<GitIndex, PorcelainError> {
+        GitIndex::load_or_empty(&self.git_dir, self.format)
+    }
+
+    /// Stages a worktree file into `.git/objects` and `.git/index` (`git add`).
+    pub fn add_path(&self, rel: &RepoPath) -> Result<GitOid, PorcelainError> {
+        let wt = self.require_worktree()?;
+        rel.verify_no_symlink_prefix(wt)?;
+        let full = rel.join_under(wt);
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|err| PorcelainError::io("stat worktree file for add", &err))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(PorcelainError::InvalidPath {
+                path: rel.as_str().to_owned(),
+                reason: "only regular files can be staged via add_path",
+            });
+        }
+        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if file_len > MAX_WORKTREE_FILE_BYTES {
+            return Err(PorcelainError::ResourceLimit {
+                resource: "worktree_file_bytes",
+                limit: MAX_WORKTREE_FILE_BYTES,
+                observed: file_len,
+            });
+        }
+        let body = fs::read(&full).map_err(|err| PorcelainError::io("read worktree file", &err))?;
+        let oid = self.objects().write_object(ObjectType::Blob, &body)?;
+        let mode = host_file_mode(&meta);
+        let entry = IndexEntry::new_statless(
+            rel.clone(),
+            oid,
+            mode,
+            u32::try_from(body.len()).unwrap_or(u32::MAX),
+        );
+        #[cfg(unix)]
+        let entry = entry.with_host_metadata(&meta);
+
+        let mut index = self.load_index()?;
+        index.upsert(entry)?;
+        index.save_atomic(&self.git_dir)?;
+        Ok(oid)
+    }
+
+    /// Removes a path from `.git/index` without deleting the worktree file (`git rm --cached`).
+    pub fn remove_cached(&self, rel: &RepoPath) -> Result<bool, PorcelainError> {
+        let mut index = self.load_index()?;
+        let removed = index.remove(rel);
+        if removed {
+            index.save_atomic(&self.git_dir)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes a path from `.git/index` AND deletes it from the worktree (`git rm`).
+    pub fn remove_path(&self, rel: &RepoPath) -> Result<bool, PorcelainError> {
+        let wt = self.require_worktree()?;
+        rel.verify_no_symlink_prefix(wt)?;
+        let removed = self.remove_cached(rel)?;
+        let full = rel.join_under(wt);
+        if full.is_file() {
+            fs::remove_file(&full)
+                .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+        }
+        Ok(removed)
+    }
+
+    /// Creates a commit from the current `.git/index`, executes `PreCommit` and
+    /// `CommitMsg` hooks under policy, and atomically updates `HEAD` via CAS.
+    pub fn commit(
+        &self,
+        message: &str,
+        author: &Signature,
+        committer: &Signature,
+        allow_empty: bool,
+    ) -> Result<GitOid, PorcelainError> {
+        author.validate()?;
+        committer.validate()?;
+
+        self.hooks.execute(&HookContext {
+            kind: HookKind::PreCommit,
+            git_dir: self.git_dir.clone(),
+            worktree: self.worktree.clone(),
+            args: Vec::new(),
+            stdin_lines: Vec::new(),
+        })?;
+
+        let msg_path = self.git_dir.join("COMMIT_EDITMSG");
+        fs::write(&msg_path, message.as_bytes())
+            .map_err(|err| PorcelainError::io("write COMMIT_EDITMSG", &err))?;
+        self.hooks.execute(&HookContext {
+            kind: HookKind::CommitMsg,
+            git_dir: self.git_dir.clone(),
+            worktree: self.worktree.clone(),
+            args: vec![msg_path.display().to_string()],
+            stdin_lines: Vec::new(),
+        })?;
+        let final_msg = fs::read_to_string(&msg_path)
+            .map_err(|err| PorcelainError::io("read COMMIT_EDITMSG", &err))?;
+
+        let index = self.load_index()?;
+        let store = self.objects();
+        let tree_oid = index.write_tree(&store)?;
+        let refs = self.refs();
+        let head_target = refs.read_head()?;
+        let parent_oid = refs.resolve_head()?;
+
+        if !allow_empty {
+            match parent_oid {
+                Some(parent) => {
+                    let parent_tree = self.commit_tree_oid(&parent)?;
+                    if parent_tree == tree_oid {
+                        return Err(PorcelainError::NothingToCommit);
+                    }
+                }
+                None if index.entries().is_empty() => {
+                    return Err(PorcelainError::NothingToCommit);
+                }
+                None => {}
+            }
+        }
+
+        let mut body = String::new();
+        body.push_str(&format!("tree {tree_oid}\n"));
+        if let Some(parent) = parent_oid {
+            body.push_str(&format!("parent {parent}\n"));
+        }
+        body.push_str(&format!("author {}\n", author.format_git_line()));
+        body.push_str(&format!("committer {}\n\n", committer.format_git_line()));
+        body.push_str(&final_msg);
+        if !final_msg.ends_with('\n') {
+            body.push('\n');
+        }
+
+        parse_object_body(
+            ObjectType::Commit,
+            body.as_bytes(),
+            AcceptanceProfile::StrictCreate,
+            &store.parse_limits(),
+        )
+        .map_err(|err| PorcelainError::CorruptObject {
+            detail: format!("refusing invalid commit object body: {err}"),
+        })?;
+
+        let commit_oid = store.write_object(ObjectType::Commit, body.as_bytes())?;
+        let expected = parent_oid.map_or(ExpectedOldOid::MustNotExist, ExpectedOldOid::Exact);
+        match head_target {
+            HeadTarget::Symbolic(ref_name) => {
+                refs.update_ref_cas(&ref_name, expected, commit_oid)?
+            }
+            HeadTarget::Detached(_) => refs.write_detached_head(commit_oid)?,
+        }
+        Ok(commit_oid)
+    }
+
+    /// Computes exact `git status --porcelain=v1` entries comparing HEAD,
+    /// `.git/index`, and the host worktree.
+    pub fn status(&self) -> Result<Vec<StatusEntry>, PorcelainError> {
+        let wt = self.require_worktree()?;
+        let store = self.objects();
+        let index = self.load_index()?;
+
+        let head_entries: BTreeMap<RepoPath, (IndexMode, GitOid)> =
+            if let Some(head_commit) = self.refs().resolve_head()? {
+                let tree_oid = self.commit_tree_oid(&head_commit)?;
+                let head_idx = GitIndex::from_tree(&store, &tree_oid)?;
+                head_idx
+                    .entries()
+                    .iter()
+                    .map(|e| (e.path.clone(), (e.mode, e.oid)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+
+        let index_entries: BTreeMap<RepoPath, &IndexEntry> = index
+            .entries()
+            .iter()
+            .filter(|e| e.stage == 0)
+            .map(|e| (e.path.clone(), e))
+            .collect();
+
+        let mut worktree_files: BTreeMap<RepoPath, (IndexMode, GitOid)> = BTreeMap::new();
+        scan_worktree_files(wt, wt, &store, &mut worktree_files)?;
+
+        let mut tracked_paths: BTreeSet<RepoPath> = BTreeSet::new();
+        for p in head_entries.keys() {
+            tracked_paths.insert(p.clone());
+        }
+        for p in index_entries.keys() {
+            tracked_paths.insert(p.clone());
+        }
+
+        let mut out = Vec::new();
+        for path in tracked_paths {
+            let in_head = head_entries.get(&path);
+            let in_index = index_entries.get(&path);
+            let in_wt = worktree_files.get(&path);
+
+            let staged = match (in_head, in_index) {
+                (None, Some(_)) => StatusCode::Added,
+                (Some(_), None) => StatusCode::Deleted,
+                (Some(&(hm, hoid)), Some(ie)) if hm != ie.mode || hoid != ie.oid => {
+                    StatusCode::Modified
+                }
+                _ => StatusCode::Unmodified,
+            };
+
+            let unstaged = match (in_index, in_wt) {
+                (Some(_), None) => StatusCode::Deleted,
+                (Some(ie), Some(&(wm, woid))) if wm != ie.mode || woid != ie.oid => {
+                    StatusCode::Modified
+                }
+                _ => StatusCode::Unmodified,
+            };
+
+            if staged != StatusCode::Unmodified || unstaged != StatusCode::Unmodified {
+                out.push(StatusEntry {
+                    path: path.clone(),
+                    staged,
+                    unstaged,
+                });
+            }
+            // Git emits BOTH `D  <path>` and `?? <path>` when a tracked file is
+            // removed from the index (`rm --cached`) while remaining on disk.
+            if in_head.is_some() && in_index.is_none() && in_wt.is_some() {
+                out.push(StatusEntry {
+                    path,
+                    staged: StatusCode::Untracked,
+                    unstaged: StatusCode::Untracked,
+                });
+            }
+        }
+
+        for path in worktree_files.keys() {
+            if !index_entries.contains_key(path) && !head_entries.contains_key(path) {
+                out.push(StatusEntry {
+                    path: path.clone(),
+                    staged: StatusCode::Untracked,
+                    unstaged: StatusCode::Untracked,
+                });
+            }
+        }
+
+        out.sort_by(|a, b| {
+            let a_untracked = a.staged == StatusCode::Untracked;
+            let b_untracked = b.staged == StatusCode::Untracked;
+            a_untracked
+                .cmp(&b_untracked)
+                .then_with(|| a.path.as_bytes().cmp(b.path.as_bytes()))
+        });
+        Ok(out)
+    }
+
+    /// Formats `status()` in exact `git status --porcelain=v1` wire text.
+    pub fn status_porcelain_v1(&self) -> Result<String, PorcelainError> {
+        let entries = self.status()?;
+        let mut out = String::new();
+        for entry in entries {
+            out.push_str(&entry.format_porcelain_line());
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    /// Materializes `tree_oid` cleanly into the worktree and updates `.git/index`
+    /// with live host file metadata.
+    pub fn checkout_tree(&self, tree_oid: &GitOid) -> Result<(), PorcelainError> {
+        let wt = self.require_worktree()?;
+        let store = self.objects();
+        let old_index = self.load_index()?;
+        let target_index = GitIndex::from_tree(&store, tree_oid)?;
+
+        let new_paths: BTreeSet<&RepoPath> =
+            target_index.entries().iter().map(|e| &e.path).collect();
+        for old_entry in old_index.entries() {
+            if !new_paths.contains(&old_entry.path) {
+                old_entry.path.verify_no_symlink_prefix(wt)?;
+                let old_path = old_entry.path.join_under(wt);
+                if old_path.is_file() {
+                    fs::remove_file(&old_path)
+                        .map_err(|err| PorcelainError::io("remove old tracked file", &err))?;
+                    prune_empty_parents(&old_path, wt);
+                }
+            }
+        }
+
+        let mut updated_index = GitIndex::new(self.format);
+        for entry in target_index.entries() {
+            entry.path.verify_no_symlink_prefix(wt)?;
+            let dest = entry.path.join_under(wt);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| PorcelainError::io("create worktree parent dir", &err))?;
+            }
+            if entry.mode == IndexMode::Gitlink {
+                fs::create_dir_all(&dest)
+                    .map_err(|err| PorcelainError::io("create gitlink dir", &err))?;
+                updated_index.upsert(entry.clone())?;
+                continue;
+            }
+            if entry.mode == IndexMode::Symlink {
+                return Err(PorcelainError::InvalidPath {
+                    path: entry.path.as_str().to_owned(),
+                    reason: "symlink checkout is unsupported",
+                });
+            }
+            let (kind, body) = store.read_object(&entry.oid)?;
+            if kind != ObjectType::Blob {
+                return Err(PorcelainError::CorruptObject {
+                    detail: format!("tree entry {} does not point to a blob", entry.path),
+                });
+            }
+            fs::write(&dest, &body)
+                .map_err(|err| PorcelainError::io("materialize worktree blob", &err))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perm = if entry.mode == IndexMode::Executable {
+                    0o755
+                } else {
+                    0o644
+                };
+                fs::set_permissions(&dest, fs::Permissions::from_mode(perm))
+                    .map_err(|err| PorcelainError::io("set worktree file permissions", &err))?;
+            }
+            let meta = fs::symlink_metadata(&dest)
+                .map_err(|err| PorcelainError::io("stat materialized file", &err))?;
+            #[cfg(unix)]
+            let refreshed = entry.clone().with_host_metadata(&meta);
+            #[cfg(not(unix))]
+            let refreshed = entry.clone();
+            updated_index.upsert(refreshed)?;
+        }
+
+        updated_index.save_atomic(&self.git_dir)?;
+        Ok(())
+    }
+
+    /// Switches `HEAD` to a branch name, full ref, or commit OID and checks out its tree.
+    pub fn checkout(&self, target: &str) -> Result<GitOid, PorcelainError> {
+        let prev = self.refs().resolve_head()?;
+        let (head_target, oid, branch_flag) = if let Some(branch_ref) =
+            parse_ref_name(&format!("refs/heads/{target}")).ok()
+            && let Some(oid) = self.refs().resolve_ref(&branch_ref)?
+        {
+            (HeadTarget::Symbolic(branch_ref), oid, "1")
+        } else {
+            let oid = self.rev_parse(target)?;
+            (HeadTarget::Detached(oid), oid, "0")
+        };
+
+        let tree_oid = self.commit_tree_oid(&oid)?;
+        self.checkout_tree(&tree_oid)?;
+        match head_target {
+            HeadTarget::Symbolic(ref_name) => self.refs().write_symbolic_head(&ref_name)?,
+            HeadTarget::Detached(oid) => self.refs().write_detached_head(oid)?,
+        }
+        self.hooks.execute(&HookContext {
+            kind: HookKind::PostCheckout,
+            git_dir: self.git_dir.clone(),
+            worktree: self.worktree.clone(),
+            args: vec![
+                prev.map_or_else(|| zero_hex(self.format), |o| o.to_string()),
+                oid.to_string(),
+                branch_flag.to_owned(),
+            ],
+            stdin_lines: Vec::new(),
+        })?;
+        Ok(oid)
+    }
+
+    /// Creates a branch at the current `HEAD` commit (fails if it already exists).
+    pub fn create_branch(&self, name: &str) -> Result<GitOid, PorcelainError> {
+        let oid = self
+            .refs()
+            .resolve_head()?
+            .ok_or_else(|| PorcelainError::RefNotFound {
+                reference: "HEAD".to_owned(),
+            })?;
+        let ref_name = parse_ref_name(&format!("refs/heads/{name}"))?;
+        self.refs()
+            .update_ref_cas(&ref_name, ExpectedOldOid::MustNotExist, oid)?;
+        Ok(oid)
+    }
+
+    /// Resolves `HEAD`, full refs (`refs/...`), short branch/remote refs, or exact hex OIDs.
+    pub fn rev_parse(&self, spec: &str) -> Result<GitOid, PorcelainError> {
+        if spec == "HEAD" {
+            return self
+                .refs()
+                .resolve_head()?
+                .ok_or_else(|| PorcelainError::RefNotFound {
+                    reference: "HEAD".to_owned(),
+                });
+        }
+        if let Ok(full_ref) = parse_ref_name(spec)
+            && let Some(oid) = self.refs().resolve_ref(&full_ref)?
+        {
+            return Ok(oid);
+        }
+        for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+            if let Ok(candidate) = parse_ref_name(&format!("{prefix}{spec}"))
+                && let Some(oid) = self.refs().resolve_ref(&candidate)?
+            {
+                return Ok(oid);
+            }
+        }
+        if let Ok(oid) = GitOid::from_hex(self.format, spec)
+            && self.objects().has_object(&oid)?
+        {
+            return Ok(oid);
+        }
+        Err(PorcelainError::RefNotFound {
+            reference: spec.to_owned(),
+        })
+    }
+
+    /// Returns whether `ancestor` is reachable from `descendant` via parent links.
+    pub fn is_ancestor(
+        &self,
+        ancestor: &GitOid,
+        descendant: &GitOid,
+    ) -> Result<bool, PorcelainError> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let store = self.objects();
+        let limits = store.parse_limits();
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(*descendant);
+        queue.push_back(*descendant);
+        while let Some(cur) = queue.pop_front() {
+            let (kind, body) = store.read_object(&cur)?;
+            if kind != ObjectType::Commit {
+                continue;
+            }
+            let ParsedObject::Commit(commit) = parse_object_body(
+                ObjectType::Commit,
+                &body,
+                AcceptanceProfile::GitCompatibleImport,
+                &limits,
+            )
+            .map_err(|err| PorcelainError::CorruptObject {
+                detail: format!("failed parsing commit {cur}: {err}"),
+            })?
+            else {
+                continue;
+            };
+            for parent_hex in commit.parent_references() {
+                let p = oid_from_hex_bytes(self.format, parent_hex)?;
+                if p == *ancestor {
+                    return Ok(true);
+                }
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reads the root tree OID of a commit object.
+    pub fn commit_tree_oid(&self, commit_oid: &GitOid) -> Result<GitOid, PorcelainError> {
+        let store = self.objects();
+        let (kind, body) = store.read_object(commit_oid)?;
+        if kind != ObjectType::Commit {
+            return Err(PorcelainError::CorruptObject {
+                detail: format!("expected commit for {commit_oid}, observed {kind:?}"),
+            });
+        }
+        let ParsedObject::Commit(commit) = parse_object_body(
+            ObjectType::Commit,
+            &body,
+            AcceptanceProfile::GitCompatibleImport,
+            &store.parse_limits(),
+        )
+        .map_err(|err| PorcelainError::CorruptObject {
+            detail: format!("failed parsing commit {commit_oid}: {err}"),
+        })?
+        else {
+            return Err(PorcelainError::CorruptObject {
+                detail: "expected commit body".to_owned(),
+            });
+        };
+        let tree_hex = commit
+            .tree_reference()
+            .ok_or_else(|| PorcelainError::CorruptObject {
+                detail: format!("commit {commit_oid} missing tree header"),
+            })?;
+        oid_from_hex_bytes(self.format, tree_hex)
+    }
+
+    fn require_worktree(&self) -> Result<&Path, PorcelainError> {
+        self.worktree
+            .as_deref()
+            .ok_or(PorcelainError::BareRepository)
+    }
+}
+
+fn init_git_dir(
+    git_dir: &Path,
+    bare: bool,
+    format: GitHashAlgorithm,
+    head_ref: &RefName,
+) -> Result<(), PorcelainError> {
+    fs::create_dir_all(git_dir.join("refs").join("heads"))
+        .map_err(|err| PorcelainError::io("create refs/heads", &err))?;
+    fs::create_dir_all(git_dir.join("refs").join("tags"))
+        .map_err(|err| PorcelainError::io("create refs/tags", &err))?;
+    fs::create_dir_all(git_dir.join("hooks"))
+        .map_err(|err| PorcelainError::io("create hooks dir", &err))?;
+    ObjectStore::new(git_dir, format).ensure_layout()?;
+
+    let refs = RefStore::new(git_dir, format);
+    if !git_dir.join("HEAD").exists() {
+        refs.write_symbolic_head(head_ref)?;
+    }
+
+    let config_path = git_dir.join("config");
+    if !config_path.exists() {
+        let mut cfg = GitConfig::new();
+        match format {
+            GitHashAlgorithm::Sha1 => {
+                cfg.set("core.repositoryformatversion", "0")?;
+                cfg.set("core.filemode", "true")?;
+                cfg.set("core.bare", if bare { "true" } else { "false" })?;
+            }
+            GitHashAlgorithm::Sha256 => {
+                cfg.set("core.repositoryformatversion", "1")?;
+                cfg.set("core.filemode", "true")?;
+                cfg.set("core.bare", if bare { "true" } else { "false" })?;
+                cfg.set("extensions.objectformat", "sha256")?;
+            }
+        }
+        cfg.save_atomic(&config_path)?;
+    }
+    Ok(())
+}
+
+fn scan_worktree_files(
+    root: &Path,
+    dir: &Path,
+    store: &ObjectStore,
+    out: &mut BTreeMap<RepoPath, (IndexMode, GitOid)>,
+) -> Result<(), PorcelainError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|err| PorcelainError::io("read worktree dir", &err))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| PorcelainError::io("iter worktree dir", &err))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| PorcelainError::io("stat worktree entry", &err))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            scan_worktree_files(root, &path, store, out)?;
+        } else if meta.file_type().is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| PorcelainError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: "worktree file outside root",
+                })?;
+            let rel_str = rel.to_str().ok_or_else(|| PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "non-UTF8 worktree path",
+            })?;
+            let repo_path = RepoPath::try_new(rel_str)?;
+            let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            if file_len > MAX_WORKTREE_FILE_BYTES {
+                return Err(PorcelainError::ResourceLimit {
+                    resource: "worktree_file_bytes",
+                    limit: MAX_WORKTREE_FILE_BYTES,
+                    observed: file_len,
+                });
+            }
+            let body =
+                fs::read(&path).map_err(|err| PorcelainError::io("read worktree file", &err))?;
+            let oid = store.hash_object(ObjectType::Blob, &body);
+            let mode = host_file_mode(&meta);
+            out.insert(repo_path, (mode, oid));
+        }
+    }
+    Ok(())
+}
+
+fn host_file_mode(meta: &fs::Metadata) -> IndexMode {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return IndexMode::Executable;
+        }
+    }
+    IndexMode::Regular
+}
+
+fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
+    let mut cur = file_path.parent();
+    while let Some(dir) = cur {
+        if dir == stop_at {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+fn zero_hex(format: GitHashAlgorithm) -> String {
+    "0".repeat(format.digest_len() * 2)
+}
