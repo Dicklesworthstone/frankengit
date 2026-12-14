@@ -7,6 +7,12 @@
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
   "preview_urls": false,
+  // One durable sender per tenant/repository/key. OAuth state and pending signed bytes
+  // survive worker eviction; fg remains the only account/session authority.
+  "durable_objects": {
+    "bindings": [{ "name": "HOSTED_SIGNIN", "class_name": "HostedSignInBroker" }],
+  },
+  "migrations": [{ "tag": "hosted-signin-v1", "new_sqlite_classes": ["HostedSignInBroker"] }],
   "routes": [
     { "pattern": "frankengit.com", "custom_domain": true },
     { "pattern": "www.frankengit.com", "custom_domain": true },
@@ -18,6 +24,7 @@
     "not_found_handling": "404-page",
   },
   "vars": {
+    "AUTH_PUBLIC_ORIGIN": "https://frankengit.com",
     // The Cloudflare Tunnel hostname in front of `fg serve-http`, and the repository's route on it.
     // FORGE_TOKEN authenticates visibility probes only. Visitor content uses its own credential
     // or fg's public-anonymous read grant. Store the token with `wrangler secret put FORGE_TOKEN`.

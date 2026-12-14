@@ -1,0 +1,358 @@
+/** Hosted forms are clients of fg's session-bound account API, never account authority. */
+import { AuthRefusal, loadAuthConfig, type HostedAuthEnvironment } from "./config.ts";
+import { parsePlaneJson } from "./plane.ts";
+import { readSessionCookie } from "./routes.ts";
+
+export interface AccountSettingsContext {
+  publicOrigin: string;
+  nativeOrigin: string;
+  accountRoute: string;
+  sessionToken: string | null;
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  /** Unix seconds; injectable only by the caller, never supplied by a browser form. */
+  now?: () => number;
+}
+
+const SCHEMA = "frankengit.account-api.v1";
+const SESSION = /^fg_ses_[0-9a-f]{64}$/;
+const PAT = /^fg_pat_[0-9a-f]{64}$/;
+const ID = /^[0-9a-f]{32}$/;
+const TX_ID = /^frankengit\/ref-txn\/v2\/v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\/alg:[1-9][0-9]{0,4}\/[0-9a-f]{64}$/;
+const MAX_U64 = (1n << 64n) - 1n;
+const MAX_FORM_BYTES = 8192;
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+const enc = new TextEncoder();
+const SCOPE_OPTIONS = [
+  ["read", "Git clone and fetch", true],
+  ["receive", "Git push", true],
+  ["source-read", "Read source through the API", true],
+  ["source-publish", "Publish source through the API", true],
+  ["source-history-read", "Read source history", false],
+  ["source-candidates", "Prepare source changes", false],
+  ["source-branch-create", "Create branches through the API", false],
+  ["outcomes-read", "Read your operation outcomes", false],
+  ["lfs-read", "Download Git LFS objects", false],
+  ["lfs-write", "Upload Git LFS objects", false],
+] as const;
+const SCOPES = new Set<string>(SCOPE_OPTIONS.map(([scope]) => scope));
+
+class SettingsRefusal extends Error {
+  readonly code: string;
+  readonly status: number;
+  constructor(code: string, status: number) { super(code); this.code = code; this.status = status; }
+}
+
+function refuse(code: string, status: number): never { throw new SettingsRefusal(code, status); }
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function matchesEntire(value: string, pattern: RegExp): boolean { return value.match(pattern)?.[0] === value; }
+function decimal(value: unknown, positive = true): string {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/.test(value) || BigInt(value) > MAX_U64 || BigInt(value).toString() !== value || (positive && value === "0")) refuse("account_response_invalid", 502);
+  return value;
+}
+function textField(value: unknown, maximum: number): string {
+  if (typeof value !== "string" || enc.encode(value).length > maximum) refuse("account_response_invalid", 502);
+  return value;
+}
+function escape(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
+}
+function randomHex(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function page(title: string, content: string, status = 200, extraHeaders?: Record<string, string>): Response {
+  const nonce = randomHex();
+  const headers = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "cdn-cache-control": "no-store",
+    "cloudflare-cdn-cache-control": "no-store",
+    vary: "Authorization, Cookie",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "cross-origin-opener-policy": "same-origin",
+    "cross-origin-resource-policy": "same-origin",
+    "content-security-policy": `default-src 'none'; script-src 'none'; style-src 'nonce-${nonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+    ...extraHeaders,
+  });
+  return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)} · frankengit</title><style nonce="${nonce}">
+body{font:16px/1.5 system-ui,sans-serif;margin:0;color:#182332;background:#f5f7fa}main{max-width:960px;margin:auto;padding:32px 20px 64px}nav{display:flex;gap:24px;align-items:center;margin-bottom:28px}a{color:#1458b0}h1,h2{line-height:1.2}section,.notice{background:white;border:1px solid #cbd4df;border-radius:8px;padding:20px;margin:20px 0}label{display:block;margin:12px 0}input:not([type=checkbox]):not([type=hidden]),select,textarea{box-sizing:border-box;display:block;max-width:100%;padding:9px;font:inherit;border:1px solid #6b7e95;border-radius:4px}input[type=text],textarea{width:100%}textarea{font:14px/1.5 monospace;overflow-wrap:anywhere}fieldset{border:1px solid #cbd4df;margin:18px 0;padding:12px}button{font:inherit;padding:9px 16px;background:#154c8b;color:white;border:0;border-radius:4px;cursor:pointer}button:disabled{opacity:.5;cursor:default}small,.muted{color:#43566d}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:12px 8px;border-bottom:1px solid #cbd4df;vertical-align:top;overflow-wrap:anywhere}code{overflow-wrap:anywhere}.table-scroll{overflow-x:auto}.scopes{font-size:14px;max-width:260px}.notice{border-left:5px solid #a86600}.inline{display:inline}nav .inline{margin-left:auto}
+</style></head><body><main><nav><a href="/">frankengit</a><a href="/account">Account</a><form class="inline" method="post" action="/auth/logout"><button type="submit">Sign out</button></form></nav><h1>${escape(title)}</h1>${content}</main></body></html>`, { status, headers });
+}
+
+const SAFE_ERRORS: Record<string, string> = {
+  sign_in_required: "Sign in to manage your personal access tokens. Your session may have expired or been revoked.",
+  csrf_origin_denied: "Submit this form from this site's account page.",
+  invalid_account_request: "The form is invalid. Return to your account page and check its label, permissions, expiry, and ref selection.",
+  request_too_large: "This form exceeds the allowed size.",
+  account_unavailable: "The account server is temporarily unavailable.",
+  account_response_invalid: "The account server returned an unusable response.",
+  account_operation_unconfirmed: "The account server did not confirm this request. Check your token list and revoke any token you did not save before creating another. A request can commit even when its response is lost.",
+  account_operation_refused: "The account server refused this request. Your current account state, permissions, or a concurrent change may prevent it.",
+  account_rate_limited: "The account server's current limit prevents this request. Try again later.",
+  account_configuration_unavailable: "Account settings are not configured for this deployment.",
+  method_not_allowed: "This page does not support that request method.",
+  not_found: "This account page does not exist.",
+};
+
+function errorPage(error: unknown): Response {
+  const refusal = error instanceof SettingsRefusal ? error : error instanceof AuthRefusal && error.status === 401
+    ? new SettingsRefusal("sign_in_required", 401) : new SettingsRefusal("account_unavailable", 503);
+  const message = SAFE_ERRORS[refusal.code] ?? SAFE_ERRORS.account_unavailable!;
+  return page("Account request could not be completed", `<p class="notice">${escape(message)}</p><p><a href="/account">Check your token list</a> · <a href="/signin">Sign in</a></p>`, refusal.status);
+}
+
+function validateContext(context: AccountSettingsContext): void {
+  try {
+    const publicUrl = new URL(context.publicOrigin);
+    const nativeUrl = new URL(context.nativeOrigin);
+    if (publicUrl.protocol !== "https:" || publicUrl.origin !== context.publicOrigin || publicUrl.username || publicUrl.password || publicUrl.pathname !== "/" || publicUrl.search || publicUrl.hash) throw new Error();
+    if (nativeUrl.origin !== context.nativeOrigin || nativeUrl.username || nativeUrl.password || nativeUrl.pathname !== "/" || nativeUrl.search || nativeUrl.hash || (nativeUrl.protocol !== "https:" && !(nativeUrl.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(nativeUrl.hostname)))) throw new Error();
+    if (!/^\/[A-Za-z0-9._/-]+$/.test(context.accountRoute) || context.accountRoute.split("/").slice(1).some((part) => !part || part === "." || part === "..")) throw new Error();
+  } catch { refuse("account_configuration_unavailable", 503); }
+}
+
+/** Both form and response bounds apply while streaming, not after an unbounded text(). */
+async function boundedText(body: ReadableStream<Uint8Array> | null, length: string | null, maximum: number, signal: AbortSignal, oversized: () => never): Promise<string> {
+  if (length !== null && (!/^[0-9]+$/.test(length) || Number(length) > maximum)) {
+    await body?.cancel().catch(() => {}); oversized();
+  }
+  if (!body) return "";
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const abort = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maximum) oversized();
+      chunks.push(value);
+    }
+    if (signal.aborted) throw new Error("aborted");
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally { signal.removeEventListener("abort", abort); reader.releaseLock(); }
+}
+
+async function formFields(request: Request, allowed: Set<string>): Promise<Map<string, string[]>> {
+  if (!/^application\/x-www-form-urlencoded(?:\s*;\s*charset=utf-8)?$/i.test(request.headers.get("content-type") ?? "") || request.headers.has("content-encoding")) refuse("invalid_account_request", 400);
+  let raw: string;
+  try { raw = await boundedText(request.body, request.headers.get("content-length"), MAX_FORM_BYTES, request.signal, () => refuse("request_too_large", 413)); }
+  catch (error) { if (error instanceof SettingsRefusal) throw error; refuse("invalid_account_request", 400); }
+  const pairs = raw.split("&");
+  if (!raw || pairs.length > 64) refuse("invalid_account_request", 400);
+  const fields = new Map<string, string[]>();
+  for (const pair of pairs) {
+    const at = pair.indexOf("=");
+    if (at < 0) refuse("invalid_account_request", 400);
+    let name: string;
+    let value: string;
+    try { name = decodeURIComponent(pair.slice(0, at).replace(/\+/g, " ")); value = decodeURIComponent(pair.slice(at + 1).replace(/\+/g, " ")); }
+    catch { refuse("invalid_account_request", 400); }
+    if (!allowed.has(name)) refuse("invalid_account_request", 400);
+    const values = fields.get(name) ?? [];
+    values.push(value);
+    if (name !== "scope" && values.length > 1) refuse("invalid_account_request", 400);
+    fields.set(name, values);
+  }
+  return fields;
+}
+
+function field(fields: Map<string, string[]>, key: string): string {
+  const value = fields.get(key)?.[0];
+  if (value === undefined) refuse("invalid_account_request", 400);
+  return value;
+}
+
+function idempotency(fields: Map<string, string[]>, action: "create" | "revoke"): string {
+  const value = field(fields, "idempotency_key");
+  if (!matchesEntire(value, new RegExp(`^web-pat-${action}-[0-9a-f]{32}$`))) refuse("invalid_account_request", 400);
+  return value;
+}
+
+function refScope(mode: string, target: string): string {
+  if (mode === "all" || mode === "none") {
+    if (target) refuse("invalid_account_request", 400);
+    return mode;
+  }
+  if (mode !== "exact" && mode !== "prefix") refuse("invalid_account_request", 400);
+  const ref = mode === "prefix" && target.endsWith("/") ? target.slice(0, -1) : target;
+  if (!ref.startsWith("refs/") || enc.encode(target).length > 1020 || (mode === "prefix" && !target.endsWith("/")) || /[\x00-\x20\x7f~^:?*\[\\]/.test(ref) || ref.includes("..") || ref.includes("@{") || ref.endsWith(".") || ref.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock"))) refuse("invalid_account_request", 400);
+  const hex = Array.from(enc.encode(target), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${mode}:${hex}`;
+}
+
+async function nativeRequest(context: AccountSettingsContext, request: Request, suffix: string, expectedStatus: number, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  request.signal.addEventListener("abort", abort, { once: true });
+  if (request.signal.aborted) abort();
+  const timer = setTimeout(abort, 15_000);
+  const mutation = body !== undefined;
+  try {
+    const headers = new Headers({
+      authorization: `Bearer ${context.sessionToken}`,
+      accept: "application/json",
+      "cache-control": "no-store",
+      "user-agent": "frankengit-account-settings (+https://github.com/Dicklesworthstone/frankengit)",
+    });
+    if (mutation) { headers.set("content-type", "application/json"); headers.set("origin", context.publicOrigin); }
+    const response = await (context.fetch ?? fetch)(`${context.nativeOrigin}${context.accountRoute}/api/v1/account${suffix}`, {
+      method: mutation ? "POST" : "GET", headers,
+      body: mutation ? JSON.stringify(body) : undefined,
+      redirect: "manual", cache: "no-store", signal: controller.signal,
+    });
+    if (response.status !== expectedStatus) {
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 401) refuse("sign_in_required", 401);
+      if ([400, 403, 404, 409].includes(response.status)) refuse("account_operation_refused", response.status);
+      if (response.status === 429 || response.status === 413) refuse("account_rate_limited", 429);
+      refuse(mutation ? "account_operation_unconfirmed" : "account_unavailable", 503);
+    }
+    if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) {
+      await response.body?.cancel().catch(() => {}); refuse("account_response_invalid", 502);
+    }
+    const raw = await boundedText(response.body, response.headers.get("content-length"), MAX_RESPONSE_BYTES, controller.signal, () => refuse("account_response_invalid", 502));
+    const value = parsePlaneJson(raw);
+    if (!record(value) || value.schema !== SCHEMA) refuse("account_response_invalid", 502);
+    return value;
+  } catch (error) {
+    // A failed or malformed mutation response can follow a canonical commit. It
+    // must never cause a second request, claim non-commit, or expose an unbound token.
+    if (mutation && (!(error instanceof SettingsRefusal) || error.code === "account_response_invalid")) refuse("account_operation_unconfirmed", 503);
+    if (error instanceof SettingsRefusal) throw error;
+    refuse("account_unavailable", 503);
+  } finally { clearTimeout(timer); request.signal.removeEventListener("abort", abort); }
+}
+
+interface Account { number: string; principal: string; state: string; writes: boolean; identity: string }
+interface Token { number: string; state: string; label: string; scopes: string[]; refScope: string; expires: string | null }
+
+function accountRecord(body: Record<string, unknown>): Account {
+  const number = decimal(body.account_number);
+  if (typeof body.principal_id !== "string" || !matchesEntire(body.principal_id, ID) || /^0+$/.test(body.principal_id) || !["active", "read_only", "closing", "deleted"].includes(String(body.state)) || typeof body.writes_permitted !== "boolean" || !record(body.identity)) refuse("account_response_invalid", 502);
+  let identity: string;
+  const source = body.identity;
+  if (source.kind === "external_numeric_id") identity = `${textField(source.provider, 64)}: ${textField(source.login, 256)} (${decimal(source.external_id)})`;
+  else if (source.kind === "verified_email") identity = textField(source.email, 512);
+  else if (source.kind === "operator_handle") identity = textField(source.handle, 256);
+  else refuse("account_response_invalid", 502);
+  return { number, principal: body.principal_id, state: String(body.state), writes: body.writes_permitted && body.state === "active", identity };
+}
+
+function tokenRecords(body: Record<string, unknown>, account: Account): Token[] {
+  if (decimal(body.account_number) !== account.number || body.principal_id !== account.principal || !Array.isArray(body.tokens) || body.tokens.length > 4096) refuse("account_response_invalid", 502);
+  const numbers = new Set<string>();
+  return body.tokens.map((entry: unknown) => {
+    if (!record(entry) || !["active", "revoked"].includes(String(entry.state)) || !Array.isArray(entry.scopes) || entry.scopes.length > 36 || entry.scopes.some((scope: unknown) => typeof scope !== "string" || !/^[a-z][a-z-]{0,63}$/.test(scope))) refuse("account_response_invalid", 502);
+    const number = decimal(entry.number);
+    if (numbers.has(number)) refuse("account_response_invalid", 502);
+    numbers.add(number);
+    return { number, state: String(entry.state), label: textField(entry.label, 128), scopes: entry.scopes as string[], refScope: textField(entry.ref_scope, 2048), expires: entry.expires_at === null ? null : decimal(entry.expires_at, false) };
+  });
+}
+
+function expiry(value: string | null, now: number): string {
+  if (value === null) return "No expiry";
+  const seconds = BigInt(value);
+  if (seconds > 8_640_000_000_000n) return `Unix seconds ${value}`;
+  return `${new Date(Number(seconds) * 1000).toISOString().replace(".000Z", " UTC")}${seconds <= BigInt(now) ? " (expired)" : ""}`;
+}
+
+function revokeForm(number: string): string {
+  return `<form method="post" action="/account/tokens/${escape(number)}/revoke"><input type="hidden" name="idempotency_key" value="web-pat-revoke-${randomHex()}"><button type="submit">Revoke</button></form>`;
+}
+
+function createForm(): string {
+  const choices = SCOPE_OPTIONS.map(([scope, description, checked]) => `<label><input type="checkbox" name="scope" value="${scope}"${checked ? " checked" : ""}> ${escape(description)} <small>(${scope})</small></label>`).join("");
+  return `<section><h2>Create a personal access token</h2><p>Choose only the permissions this client needs. The default includes Git clone, fetch, and push, plus reading and publishing source through the API.</p><form method="post" action="/account/tokens" autocomplete="off"><input type="hidden" name="idempotency_key" value="web-pat-create-${randomHex()}"><label>Token label<input type="text" name="label" maxlength="128" placeholder="Laptop Git client" required></label><label>Expires after<select name="expires_in_days"><option value="1">1 day</option><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option></select></label><fieldset><legend>Permissions</legend>${choices}</fieldset><fieldset><legend>Limit ref writes</legend><label>Allowed refs<select name="ref_mode"><option value="exact" selected>One exact ref</option><option value="prefix">One ref namespace</option><option value="all">All refs</option><option value="none">No ref writes</option></select></label><label>Ref or namespace<input type="text" name="ref_target" value="refs/heads/main" maxlength="1020" spellcheck="false"></label><p class="muted">For one ref, use <code>refs/heads/main</code>. For a namespace, use a trailing slash, such as <code>refs/heads/work/</code>. Clear the ref field when choosing all refs or no ref writes. This ceiling restricts writes; it does not hide other readable refs.</p></fieldset><button type="submit">Create token</button></form></section>`;
+}
+
+function accountPage(account: Account, tokens: Token[], now: number): Response {
+  const rows = tokens.map((token) => `<tr><td><strong>${escape(token.label)}</strong><br><small>Token ${escape(token.number)}</small></td><td>${escape(token.state)}<br><small>${escape(expiry(token.expires, now))}</small></td><td class="scopes">${token.scopes.map(escape).join(", ")}<br><small>Ref writes: <code>${escape(token.refScope || "all")}</code></small></td><td>${token.state === "active" ? revokeForm(token.number) : "Revoked"}</td></tr>`).join("");
+  return page("Your account", `<p>${escape(account.identity)} · Account ${escape(account.number)} · ${escape(account.state)}</p><section><h2>Personal access tokens</h2><p>Tokens authenticate Git and API clients as your account, within their selected permissions. Existing token secrets cannot be retrieved.</p>${tokens.length ? `<div class="table-scroll"><table><thead><tr><th>Label</th><th>Status and expiry</th><th>Permissions</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>You have no personal access tokens.</p>"}</section>${account.writes ? createForm() : '<p class="notice">Your account currently prevents new tokens. Existing tokens can still be revoked.</p>'}`);
+}
+
+/** Injectable transport supports contract tests without storing credentials or faking fg authority. */
+export async function handleAccountSettings(request: Request, context: AccountSettingsContext): Promise<Response> {
+  let mutationStarted = false;
+  try {
+    validateContext(context);
+    const url = new URL(request.url);
+    if (url.origin !== context.publicOrigin) refuse("csrf_origin_denied", 403);
+    if (url.search || url.hash) refuse("invalid_account_request", 400);
+    const revoke = url.pathname.match(/^\/account\/tokens\/([1-9][0-9]{0,19})\/revoke$/);
+    const read = url.pathname === "/account";
+    const create = url.pathname === "/account/tokens";
+    if (!read && !create && !revoke) refuse("not_found", 404);
+    const method = read ? "GET" : "POST";
+    if (request.method !== method) return page("Method not allowed", "<p>Use the account page to manage tokens.</p>", 405, { allow: method });
+    if (request.headers.has("authorization") || context.sessionToken === null || !matchesEntire(context.sessionToken, SESSION)) refuse("sign_in_required", 401);
+    const now = context.now?.() ?? Math.floor(Date.now() / 1000);
+    if (!Number.isSafeInteger(now) || now <= 0) refuse("account_configuration_unavailable", 503);
+    if (read) {
+      const [accountBody, tokensBody] = await Promise.all([nativeRequest(context, request, "", 200), nativeRequest(context, request, "/tokens", 200)]);
+      const account = accountRecord(accountBody);
+      return accountPage(account, tokenRecords(tokensBody, account), now);
+    }
+    const fetchSite = request.headers.get("sec-fetch-site");
+    if (request.headers.get("origin") !== context.publicOrigin || (fetchSite !== null && fetchSite !== "same-origin")) refuse("csrf_origin_denied", 403);
+    if (create) {
+      const fields = await formFields(request, new Set(["idempotency_key", "label", "scope", "expires_in_days", "ref_mode", "ref_target"]));
+      const label = field(fields, "label").trim();
+      const scopes = fields.get("scope") ?? [];
+      const days = field(fields, "expires_in_days");
+      if (!label || enc.encode(label).length > 128 || /[\x00-\x1f\x7f]/.test(label) || !["1", "7", "30", "90"].includes(days) || scopes.length === 0 || scopes.length > SCOPE_OPTIONS.length || new Set(scopes).size !== scopes.length || scopes.some((scope) => !SCOPES.has(scope))) refuse("invalid_account_request", 400);
+      const expires = now + Number(days) * 86400;
+      if (!Number.isSafeInteger(expires)) refuse("account_configuration_unavailable", 503);
+      const body = { label, scopes: [...scopes].sort(), expires_at: expires, ref_scope: refScope(field(fields, "ref_mode"), field(fields, "ref_target")), idempotency_key: idempotency(fields, "create") };
+      const account = accountRecord(await nativeRequest(context, request, "", 200));
+      if (!account.writes) refuse("account_operation_refused", 403);
+      mutationStarted = true;
+      const issued = await nativeRequest(context, request, "/tokens", 201, body);
+      if (decimal(issued.account_number) !== account.number || issued.principal_id !== account.principal || typeof issued.token !== "string" || !matchesEntire(issued.token, PAT) || issued.label !== label || !Array.isArray(issued.scopes) || JSON.stringify(issued.scopes) !== JSON.stringify(body.scopes) || typeof issued.tx_id !== "string" || !matchesEntire(issued.tx_id, TX_ID)) refuse("account_response_invalid", 502);
+      const number = decimal(issued.number);
+      return page("Your new personal access token", `<p class="notice">Copy this token now. This response is its only display; the token list cannot recover it. If you lose it, revoke it and create another.</p><section><h2>${escape(label)}</h2><label for="issued-token">Personal access token</label><textarea id="issued-token" readonly rows="3" autocomplete="off" autocapitalize="off" spellcheck="false">${escape(issued.token)}</textarea><p>Token ${escape(number)} · Expires ${escape(expiry(String(expires), now))}</p><p>Permissions: ${body.scopes.map(escape).join(", ")}</p><p>For Git over HTTPS, use your repository's clone URL. Enter this token when Git asks for a password; keep it out of the URL. Git clone and fetch require <code>read</code>; push requires <code>receive</code> and a matching ref write ceiling.</p>${revokeForm(number)}</section><p><a href="/account">Return to your token list</a></p>`, 201);
+    }
+    const number = revoke![1]!;
+    if (BigInt(number) > MAX_U64) refuse("invalid_account_request", 400);
+    const fields = await formFields(request, new Set(["idempotency_key"]));
+    const key = idempotency(fields, "revoke");
+    const account = accountRecord(await nativeRequest(context, request, "", 200));
+    mutationStarted = true;
+    const revoked = await nativeRequest(context, request, `/tokens/${number}/revoke`, 200, { reason: "revoked from hosted account settings", idempotency_key: key });
+    if (revoked.revoked !== true || decimal(revoked.account_number) !== account.number || decimal(revoked.number) !== number || typeof revoked.tx_id !== "string" || !matchesEntire(revoked.tx_id, TX_ID)) refuse("account_response_invalid", 502);
+    return page("Token revoked", '<p>The account server confirmed this token is revoked.</p><p><a href="/account">Return to your token list</a></p>', 303, { location: "/account" });
+  } catch (error) {
+    if (mutationStarted && (!(error instanceof SettingsRefusal) || error.code === "account_response_invalid")) return errorPage(new SettingsRefusal("account_operation_unconfirmed", 503));
+    return errorPage(error);
+  }
+}
+
+/** Root worker calls this before the generic forge proxy. Unknown paths stay unclaimed. */
+export async function settingsRoutes(request: Request, env: HostedAuthEnvironment): Promise<Response | null> {
+  const path = new URL(request.url).pathname;
+  if (path !== "/account" && !path.startsWith("/account/")) return null;
+  try {
+    const config = loadAuthConfig(env);
+    if (new URL(request.url).origin !== config.publicOrigin) refuse("csrf_origin_denied", 403);
+    return handleAccountSettings(request, {
+      publicOrigin: config.publicOrigin, nativeOrigin: config.forgeOrigin, accountRoute: config.forgeRoute,
+      sessionToken: readSessionCookie(request),
+    });
+  } catch (error) {
+    return errorPage(error instanceof AuthRefusal && error.status !== 401 ? new SettingsRefusal("account_configuration_unavailable", 503) : error);
+  }
+}

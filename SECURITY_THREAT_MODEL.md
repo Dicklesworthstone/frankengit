@@ -571,6 +571,27 @@ object envelopes (`VERIFY_SPEC.md` §12).
 - new or downgraded authentication factors trigger notification events and a policy-configurable high-impact-action cooldown;
 - maintainer-account anomaly evidence (new factor, new geography class, dormant-account reactivation) can tighten required review through deterministic policy, never loosen it.
 
+The hosted GitHub path in `web/src/auth/` resolves a verified provider's numeric ID against
+canonical fg account state. It requests `user:email`, checks S256 PKCE and browser-bound,
+single-use state, discards provider tokens, and records single-factor strength rather than
+assuming the provider performed MFA. Its SQLite Durable Object stores callback custody and
+exact pending signed messages, never account authority or issued credentials. Cookie-bearing
+mutations require the exact public Origin; account and secret-bearing replies are not cached.
+
+The plane query domain has explicit per-key capabilities, separate from mutation capabilities;
+legacy key files authorize no reads. Lookup and recovery bind one canonical head and disclose
+neither secret material nor token hashes. Only the attempt that actually wins credential
+publication may return its secret. A lost native response is reconciled by exact sender/frame
+identity; the hosted broker revokes an undelivered committed session before another sign-in
+proceeds, even when the principal is temporarily deprovisioned. Credential delivery rechecks
+the original incarnation and exact live session. Exact terminal-refusal receipts and a
+same-basis monotone account-version/sender fence can discharge obsolete pending work without
+guessing non-commit. Unprovable refusals stay unknown and retain custody until resolved or the
+session lifetime ends. A browser response lost after the verified native reply cannot recover
+the one-time secret; that session remains bounded by its canonical expiry.
+These controls require native integration verification before a hosted rollout; the recorded
+provider and disk-reopen tests do not establish live-provider or Cloudflare-runtime behavior.
+
 ### 7.6 Agent prompt injection and tool abuse
 
 **Threats**

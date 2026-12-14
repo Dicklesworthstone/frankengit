@@ -10,6 +10,9 @@
 // - Everything else is the static site in ./out.
 import { viewer } from "./src/viewer/route.ts";
 import { configuredRepository, readPublicRepositoryVisibility } from "./src/visibility.ts";
+import { authRoutes } from "./src/auth/routes.ts";
+import { settingsRoutes } from "./src/auth/settings.ts";
+export { HostedSignInBroker } from "./src/auth/broker.ts";
 
 const SITE = "frankengit.com";
 const SESSION_COOKIE = "__Host-frankengit-session";
@@ -41,6 +44,8 @@ export default {
       url.hostname = SITE;
       return Response.redirect(url.href, 308);
     }
+    const account = await authRoutes(request, env) ?? await settingsRoutes(request, env);
+    if (account) return account;
     if (url.pathname === "/forge/_status") return status(request, env, url);
     const repository = url.pathname.match(/^\/forge\/([^/]+)\.git(?=\/|$)/);
     if (repository) return forge(request, env, url, repository[1], repository[0]);
