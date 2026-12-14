@@ -28,6 +28,9 @@
 
 use std::future::Future;
 
+#[path = "async_seal_admission/hidden_ref_policy.rs"]
+mod hidden_ref_policy;
+
 use fgit_authority::{
     AdmissionInstant, AdmissionReceiptBody, AsyncAuthorityStore, AuthenticatedHead,
     AuthorityFailure, AuthorityLimits, AuthorityStore, AuthorityVersionToken, CasOutcome,
