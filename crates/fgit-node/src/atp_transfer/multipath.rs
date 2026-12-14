@@ -678,7 +678,7 @@ mod tests {
     fn dummy_head() -> RepositoryAuthorityHeadId {
         let digest = DigestBytes::try_new(&[0x11; 32]).expect("sha256 digest");
         RepositoryAuthorityHeadId::from_digest(
-            DigestAlgorithmId::SHA256,
+            DigestAlgorithmId::try_new(1).expect("alg"),
             CANONICAL_CODEC_VERSION,
             digest,
         )
