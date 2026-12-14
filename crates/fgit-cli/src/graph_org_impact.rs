@@ -9,7 +9,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use fgit_forge::aggregate::OrganisationNumber;
@@ -900,15 +900,42 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path)
+    let link_meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot stat checkpoint file {}: {e}", path.display()))?;
+    if !link_meta.file_type().is_file() {
+        return Err(format!(
+            "checkpoint path {} must be a regular file",
+            path.display()
+        ));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| format!("cannot open checkpoint file {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat open checkpoint file {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "checkpoint path {} must be a regular file",
+            path.display()
+        ));
+    }
     if meta.len() > MAX_CHECKPOINT_FILE_BYTES {
         return Err(format!(
             "checkpoint file {} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes",
             path.display()
         ));
     }
-    fs::read(path).map_err(|e| format!("cannot read checkpoint file {}: {e}", path.display()))
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::io::Read::take(file, MAX_CHECKPOINT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read checkpoint file {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_CHECKPOINT_FILE_BYTES {
+        return Err(format!(
+            "checkpoint file {} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(buf)
 }
 
 fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {

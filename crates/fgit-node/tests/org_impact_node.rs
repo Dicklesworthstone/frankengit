@@ -1087,3 +1087,287 @@ fn live_onenode_checkpoint_resume_and_real_invalidations() {
         );
     }
 }
+
+#[test]
+fn live_onenode_respects_canonical_head_target_and_blocks_closing_principal() {
+    let org = LiveOrgFixture::build("head-target-and-closing-principal", true);
+
+    // Initialize an extra consumer repository whose canonical HEAD is
+    // `refs/heads/trunk` while also containing a decoy `refs/heads/main`
+    // without `.frankengit/dependencies.json`. `org_impact` MUST resolve
+    // `head_target` (`refs/heads/trunk`) rather than hardcoding `main`.
+    let trunk_repo = RepositoryId::from_bytes([0x98; 16]);
+    let trunk_storage = org._scratch.0.join("fg-trunk-consumer");
+    let trunk_ref = RefName::try_new(b"refs/heads/trunk").unwrap();
+    let trunk_src = org._scratch.0.join("src-trunk.git");
+    init_bare_git_dir(&trunk_src, GitHashAlgorithm::Sha1);
+
+    let main_blob = write_blob(&trunk_src, GitHashAlgorithm::Sha1, b"decoy main\n");
+    let main_tree = write_tree(
+        &trunk_src,
+        GitHashAlgorithm::Sha1,
+        vec![("100644", "README.md".to_owned(), main_blob)],
+    );
+    let decoy_main_commit = write_commit(
+        &trunk_src,
+        GitHashAlgorithm::Sha1,
+        main_tree,
+        &[],
+        "decoy main without dependencies",
+        10,
+    );
+    write_ref(&trunk_src, "refs/heads/main", decoy_main_commit);
+
+    let dep_json = format!(
+        "{{\"schema_version\":1,\"package\":\"trunk-consumer\",\"dependencies\":[{{\"kind\":\"artifact\",\"upstream_repo\":\"{PRODUCER_REPO}\",\"artifact_name\":\"libcore.pkg\",\"artifact_sha256\":\"{}\"}}]}}\n",
+        hex_32(&org.v2_sha256),
+    );
+    let dep_blob = write_blob(&trunk_src, GitHashAlgorithm::Sha1, dep_json.as_bytes());
+    let fg_dir_tree = write_tree(
+        &trunk_src,
+        GitHashAlgorithm::Sha1,
+        vec![("100644", "dependencies.json".to_owned(), dep_blob)],
+    );
+    let trunk_tree = write_tree(
+        &trunk_src,
+        GitHashAlgorithm::Sha1,
+        vec![("40000", ".frankengit".to_owned(), fg_dir_tree)],
+    );
+    let trunk_commit = write_commit(
+        &trunk_src,
+        GitHashAlgorithm::Sha1,
+        trunk_tree,
+        &[],
+        "trunk declares libcore v2 dependency",
+        20,
+    );
+    write_ref(&trunk_src, "refs/heads/trunk", trunk_commit);
+
+    {
+        let (mut trunk_node, _) = OneNode::init(
+            NodeConfig::new(trunk_storage.clone(), TENANT, trunk_repo)
+                .with_object_format(GitHashAlgorithm::Sha1)
+                .with_initial_branch(trunk_ref)
+                .with_persistent_graph_ancestry(true)
+                .with_worker_threads(2),
+        )
+        .expect("create trunk node");
+        trunk_node
+            .bring_into_service_at_current_head()
+            .expect("bring trunk node into service");
+        let req = trunk_node.request_context();
+        let imp = trunk_node
+            .runtime()
+            .block_on(trunk_node.import_loose_git_directory_durable_in(
+                &req,
+                &trunk_src,
+                OWNER,
+                b"imp-trunk-1",
+            ))
+            .expect("import trunk repo");
+        assert!(
+            imp.commands
+                .iter()
+                .all(|cmd| matches!(cmd.terminal.outcome, DecisionOutcome::Committed { .. }))
+        );
+        trunk_node
+            .runtime()
+            .block_on(trunk_node.build_graph_ancestry_index_in(&req))
+            .expect("build GRAPH-001 on trunk repo");
+        trunk_node.shutdown().expect("shutdown trunk node");
+    }
+
+    // Assign trunk_repo to OWNER and make it Public in the canonical identity store.
+    {
+        let id_node = open_serving_node(
+            org.identity_storage.clone(),
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let ireq = id_node.request_context();
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.assign_repository_owner_in(
+                &ireq,
+                &op_session(OWNER, "assign-trunk"),
+                trunk_repo,
+                AccountNumber::try_new(1).unwrap(),
+                "/acme/trunk-consumer.git".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .expect("assign trunk repo");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.set_repository_visibility_in(
+                &ireq,
+                &op_session(OWNER, "public-trunk"),
+                trunk_repo,
+                RepositoryVisibility::Public,
+                None,
+                AdmissionLimits::default(),
+            ))
+            .expect("set trunk public");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        id_node.shutdown().expect("shutdown identity node");
+    }
+
+    let mut cfg = org.config_for(ANALYST);
+    cfg.repositories.push(OrgRepoSpec {
+        repository_id: trunk_repo,
+        storage_root: trunk_storage,
+        object_format: GitHashAlgorithm::Sha1,
+    });
+
+    let seed_v2 = ImpactNodeKey::SourceCommit {
+        repo: PRODUCER_REPO,
+        oid: org.producer_v2_commit,
+    };
+
+    // 1. Canonical `head_target` (`refs/heads/trunk`) wins over decoy `refs/heads/main`.
+    let out = execute_org_impact_from_storage(
+        &cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect("query with trunk consumer");
+    let NodeOrgImpactOutcome::Completed {
+        outcome: OrgImpactExecutionOutcome::Explained(report),
+        bound_repositories,
+        ..
+    } = out
+    else {
+        panic!("expected Completed Explained report");
+    };
+    let trunk_binding = bound_repositories
+        .iter()
+        .find(|b| b.repository_id == trunk_repo)
+        .expect("trunk repo must be bound");
+    assert_eq!(
+        trunk_binding.head_oid, trunk_commit,
+        "org_impact must bind canonical head_target (refs/heads/trunk), not decoy refs/heads/main"
+    );
+    assert!(
+        report.ordered_paths.iter().any(|p| p.nodes.iter().any(|n| {
+            matches!(
+                n,
+                ImpactNodeKey::PackageDependency {
+                    repo,
+                    package_name,
+                    ..
+                } if *repo == trunk_repo && package_name == "trunk-consumer"
+            )
+        })),
+        "trunk-consumer dependency declared on refs/heads/trunk must be discovered"
+    );
+
+    // 2. Capture a paused checkpoint before closing ANALYST's account.
+    let paused = execute_org_impact_from_storage(
+        &cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: Some(1),
+        },
+    )
+    .expect("pause before principal close");
+    let NodeOrgImpactOutcome::Paused { bundle, .. } = paused else {
+        panic!("expected Paused");
+    };
+    let cp_bytes = bundle.encode_bytes().expect("encode checkpoint bundle");
+
+    // 3. Transition ANALYST (AccountNumber(2)) to Closing via canonical account close.
+    {
+        let id_node = open_serving_node(
+            org.identity_storage.clone(),
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let ireq = id_node.request_context();
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.request_account_close_in(
+                &ireq,
+                &op_session(OWNER, "close-analyst-account"),
+                AccountNumber::try_new(2).unwrap(),
+                1_797_000_000,
+                1_797_086_400,
+                86_400,
+                "deprovisioning analyst".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .expect("request analyst account close");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        id_node.shutdown().expect("shutdown identity node");
+    }
+
+    // 4. Pre-close checkpoint MUST fail closed with PolicySnapshotChanged.
+    let resume_err = resume_org_impact_from_storage(&cfg, &cp_bytes, 1024).unwrap_err();
+    assert!(
+        matches!(
+            resume_err,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::SnapshotInvalidated(
+                InvalidationReason::PolicySnapshotChanged { .. }
+            ))
+        ),
+        "expected PolicySnapshotChanged after requesting principal entered Closing, got {resume_err:?}"
+    );
+
+    // 5. Fresh query by Closing principal MUST deny all repos fail-closed with zero leaks
+    //    (empty authorized snapshot vector refused before any repository inspection).
+    let closed_err = execute_org_impact_from_storage(
+        &cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect_err("closed principal query must fail closed with EmptySnapshotVector");
+    assert!(
+        matches!(
+            closed_err,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::EmptySnapshotVector)
+        ),
+        "expected EmptySnapshotVector for Closing principal, got {closed_err:?}"
+    );
+
+    // 6. Paired permitted twin: Active OWNER on the exact same live storage still succeeds.
+    let mut owner_cfg = org.config_for(OWNER);
+    owner_cfg.repositories.push(OrgRepoSpec {
+        repository_id: trunk_repo,
+        storage_root: cfg
+            .repositories
+            .iter()
+            .find(|r| r.repository_id == trunk_repo)
+            .expect("trunk spec")
+            .storage_root
+            .clone(),
+        object_format: GitHashAlgorithm::Sha1,
+    });
+    let owner_out = execute_org_impact_from_storage(
+        &owner_cfg,
+        &NodeOrgImpactQuery {
+            seed: seed_v2,
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect("Active OWNER still queries the live org");
+    let NodeOrgImpactOutcome::Completed {
+        outcome: OrgImpactExecutionOutcome::Explained(_),
+        bound_repositories,
+        ..
+    } = owner_out
+    else {
+        panic!("expected Completed Explained for Active OWNER");
+    };
+    assert!(
+        bound_repositories
+            .iter()
+            .any(|b| b.repository_id == trunk_repo && b.head_oid == trunk_commit)
+    );
+}

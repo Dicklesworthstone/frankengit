@@ -565,13 +565,27 @@ fn evaluate_canonical_authorization(
             membership_epoch = membership_epoch.saturating_add(team.version.get());
         }
 
-        let is_org_member = org.members.contains_key(&config.principal);
+        let principal_account = identity_node
+            .runtime()
+            .block_on(identity_node.read_account_by_principal_in(&req, config.principal))
+            .map_err(|err| {
+                NodeOrgImpactRefusal::Authority(format!(
+                    "read requesting principal account for {}: {err}",
+                    config.principal
+                ))
+            })?;
+        let principal_account_allows_read = principal_account
+            .as_ref()
+            .is_none_or(|account| account_lifecycle_allows_read(&account.lifecycle));
+        let is_active_org_member =
+            org.members.contains_key(&config.principal) && principal_account_allows_read;
 
         // Policy snapshot & epoch incorporate ONLY canonical ownership/access
         // records for repositories this principal is authorized to read.
         // Denied repositories contribute ZERO bytes, guaranteeing zero-leak
         // authorization non-interference while still invalidating checkpoints
-        // whenever any previously authorized repo is revoked or mutated.
+        // whenever any previously authorized repo is revoked or mutated, or
+        // when the requesting principal's account transitions to Closing/Deleted.
         let mut policy_hasher = Sha256Hasher::new();
         DigestHasher::update(
             &mut policy_hasher,
@@ -583,12 +597,12 @@ fn evaluate_canonical_authorization(
             &config.organisation_number.get().to_be_bytes(),
         );
         DigestHasher::update(&mut policy_hasher, config.principal.as_bytes());
-        DigestHasher::update(&mut policy_hasher, &[u8::from(is_org_member)]);
+        DigestHasher::update(&mut policy_hasher, &[u8::from(is_active_org_member)]);
 
         let mut policy_epoch_raw: u64 = 1;
         let mut authorized_repos = BTreeSet::new();
 
-        if is_org_member {
+        if is_active_org_member {
             for &repo_id in unique_specs.keys() {
                 let (ownership, access, owner_account) = identity_node
                     .runtime()
@@ -758,16 +772,31 @@ fn inspect_authorized_repository(
             session_is_live: None,
         };
 
+        let hidden_refs = &materialized.snapshot().hidden_refs;
+        let visible_refs: BTreeMap<RefName, GitOid> = materialized
+            .snapshot()
+            .refs
+            .iter()
+            .filter(|(name, _)| !hidden_refs.hides(name.as_bytes()))
+            .map(|(name, &oid)| (name.clone(), oid))
+            .collect();
+        let head_target = materialized
+            .snapshot()
+            .head_target
+            .as_ref()
+            .filter(|name| !hidden_refs.hides(name.as_bytes()));
+
         let head_oid = resolve_primary_head_commit(
             &source,
             spec.object_format,
-            &materialized.snapshot().refs,
+            head_target,
+            &visible_refs,
             closure,
             &parse_limits,
         )?
         .ok_or_else(|| {
             NodeOrgImpactRefusal::Authority(format!(
-                "repository {} has no canonical branch commit ref",
+                "repository {} has no visible canonical branch commit ref",
                 spec.repository_id
             ))
         })?;
@@ -869,7 +898,7 @@ fn inspect_authorized_repository(
 
         let mut latest_by_asset_name: BTreeMap<String, (Digest, ImpactNodeKey)> = BTreeMap::new();
         for release in &releases {
-            let Some(&tag_target) = materialized.snapshot().refs.get(&release.tag_name) else {
+            let Some(&tag_target) = visible_refs.get(&release.tag_name) else {
                 continue;
             };
             let Some(release_commit_oid) = peel_ref_to_commit(
@@ -1035,10 +1064,17 @@ fn inspect_authorized_repository(
 fn resolve_primary_head_commit(
     source: &VerifiedFabricPackSource<'_>,
     format: GitHashAlgorithm,
+    head_target: Option<&RefName>,
     refs: &BTreeMap<RefName, GitOid>,
     closure: &BTreeSet<GitOid>,
     parse_limits: &ParseLimits,
 ) -> Result<Option<GitOid>, NodeOrgImpactRefusal> {
+    if let Some(target_ref) = head_target
+        && let Some(&target) = refs.get(target_ref)
+        && let Some(commit) = peel_ref_to_commit(source, format, target, closure, parse_limits)?
+    {
+        return Ok(Some(commit));
+    }
     for preferred in ["refs/heads/main", "refs/heads/master"] {
         if let Ok(name) = RefName::try_new(preferred.as_bytes())
             && let Some(&target) = refs.get(&name)
