@@ -359,7 +359,7 @@ fn setup_two_nodes(
 fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_import() {
     let dir = TempDir::new("ac1-tighten");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_graph, root_secret, origin) =
+    let (upstream, downstream, down_base, down_cand, local_graph, _root_secret, origin) =
         setup_two_nodes(&dir);
 
     // Local required check passes on downstream ci-candidate.
