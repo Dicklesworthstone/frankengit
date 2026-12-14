@@ -245,12 +245,18 @@ ssh -N -L 8080:127.0.0.1:8080 admin@<vm-host>
 
 `fg serve-ssh` provides pure-Rust Ed25519 SSH transport encryption directly on
 a non-loopback address and authenticates canonical deploy keys live from the
-repository head (`fg deploy-key create|rotate|revoke` + `--canonical-deploy-keys`):
+repository head (`fg deploy-key create|rotate|revoke` + `--canonical-deploy-keys`).
+Configure the authority that owns the installed accounts; when it is the same
+repository, repeat its storage root and IDs. Add `--identity-object-format sha256`
+if that authority uses SHA-256. The identity settings also enforce owner lifecycle
+for file-backed and inline keys:
 
 ```bash
 sudo -u frankengit /usr/local/bin/fg serve-ssh \
   /var/lib/frankengit/<tenant>-<repo> <tenant> <repo> 0.0.0.0:2222 \
   --host-key-file /etc/frankengit/ssh_host_ed25519_key \
+  --identity-storage-root /var/lib/frankengit/<identity-tenant>-<identity-repo> \
+  --identity-tenant <identity-tenant> --identity-repository <identity-repo> \
   --canonical-deploy-keys --allow-receive --continuous --stop-file /run/frankengit/ssh-stop
 ```
 

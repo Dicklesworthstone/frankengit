@@ -420,6 +420,7 @@ async function main() {
     FG_BIN,
     [
       "serve-ssh", storage, TENANT, REPO, "127.0.0.1:0",
+      "--unowned-repositories",
       "--host-key-file", hostKeyFile,
       "--canonical-deploy-keys",
       "--allow-receive",

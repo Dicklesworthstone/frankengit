@@ -116,7 +116,7 @@ SSH_NAME=''
 for attempt in 0 1 2 3 4 5 6 7; do
   port=$(( 24000 + (($$ + attempt * 131) % 20000) ))
   fge_spawn "serve-ssh-$port" bash -c 'bin=$1 store=$2 tenant=$3 repo=$4 port=$5 key=$6 keys=$7 out=$8; shift 8
-    exec "$bin" serve-ssh "$store" "$tenant" "$repo" "127.0.0.1:$port" --host-key-file "$key" --deploy-keys-file "$keys" --allow-receive --max-sessions 64 --max-in-flight 1 "$@" >"$out/serve.out" 2>"$out/serve.err"' \
+    exec "$bin" serve-ssh --unowned-repositories "$store" "$tenant" "$repo" "127.0.0.1:$port" --host-key-file "$key" --deploy-keys-file "$keys" --allow-receive --max-sessions 64 --max-in-flight 1 "$@" >"$out/serve.out" 2>"$out/serve.err"' \
     _ "$FG_BIN" "$STORAGE" "$TENANT" "$REPOID" "$port" "$WORK/host_key.hex" "$WORK/deploy_keys.txt" "$WORK" "${ENVELOPE[@]}"
   sleep 1
   if kill -0 "$FGE_LAST_PID" 2>/dev/null; then

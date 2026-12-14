@@ -23,6 +23,7 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 
 pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   --repositories-file <absolute-private-file> --host-key-file <path>
+  (--identity-storage-root <path> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256] | --unowned-repositories)
   [--allow-receive] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
@@ -58,6 +59,7 @@ struct Options<'a> {
     host: &'a Path,
     receive: bool,
     canonical_deploy_keys: bool,
+    identity: Option<IdentityAuthorityConfig>,
     limits: SshServerLimits,
     stop: Option<PathBuf>,
     flags: BTreeMap<&'a str, &'a str>,
@@ -180,7 +182,10 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
             "--allow-receive" | "--continuous" | "--canonical-deploy-keys" => {
                 return Err(format!("duplicate {name}"));
             }
-            value if crate::guarded_git_server::UPLOAD_PACK_FEATURE_FLAGS.contains(&value) => {
+            value
+                if value == super::identity::UNOWNED_FLAG
+                    || crate::guarded_git_server::UPLOAD_PACK_FEATURE_FLAGS.contains(&value) =>
+            {
                 if flags.insert(name, "").is_some() {
                     return Err(format!("duplicate {name}"));
                 }
@@ -221,6 +226,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     let [listen] = positional.as_slice() else {
         return Err(USAGE.into());
     };
+    let identity = super::identity::parse(&flags)?;
     let table = absolute_path(
         flags
             .get("--repositories-file")
@@ -257,6 +263,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         host,
         receive,
         canonical_deploy_keys,
+        identity,
         limits,
         stop,
         flags,
@@ -451,44 +458,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         .map(|path| crate::service_stop::StopFile::arm(path))
         .transpose()
         .map_err(|error| format!("cannot arm SSH stop control: {error}"))?;
-    let identity = match (
-        options.flags.get("--identity-storage-root"),
-        options.flags.get("--identity-tenant"),
-        options.flags.get("--identity-repository"),
-    ) {
-        (Some(id_root), Some(id_tenant), Some(id_repo)) => {
-            let id_tenant = TenantId::from_hex(id_tenant)
-                .map_err(|_| "invalid --identity-tenant".to_owned())?;
-            let id_repo = RepositoryId::from_hex(id_repo)
-                .map_err(|_| "invalid --identity-repository".to_owned())?;
-            let id_format = match options.flags.get("--identity-object-format").copied() {
-                None | Some("sha1") => fgit_types::GitHashAlgorithm::Sha1,
-                Some("sha256") => fgit_types::GitHashAlgorithm::Sha256,
-                Some(other) => return Err(format!("invalid --identity-object-format {other:?}")),
-            };
-            Some(IdentityAuthorityConfig::new(
-                PathBuf::from(*id_root),
-                id_tenant,
-                id_repo,
-                id_format,
-            ))
-        }
-        (None, None, None) => {
-            if options.flags.contains_key("--identity-object-format") {
-                return Err(
-                    "--identity-object-format requires --identity-storage-root, --identity-tenant and --identity-repository"
-                        .into(),
-                );
-            }
-            None
-        }
-        _ => {
-            return Err(
-                "--identity-storage-root, --identity-tenant and --identity-repository must be supplied together"
-                    .into(),
-            );
-        }
-    };
+    let identity = options.identity.as_ref();
     let mut configurations = configurations.into_iter();
     let first = configurations
         .next()
@@ -498,7 +468,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         first,
         options.receive,
         options.canonical_deploy_keys,
-        identity.as_ref(),
+        identity,
     )?;
     let serving: Result<(std::net::SocketAddr, SshServerReceipt), String> = (|| {
         let mut routes = vec![first_route];
@@ -508,7 +478,7 @@ pub(super) fn run(arguments: &[String]) -> Result<CliOutcome, String> {
                 config,
                 options.receive,
                 options.canonical_deploy_keys,
-                identity.as_ref(),
+                identity,
             )?;
             node.shutdown()
                 .map_err(|error| format!("route startup shutdown failed: {error}"))?;

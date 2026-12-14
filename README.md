@@ -265,7 +265,13 @@ clone, fetch and push:
   no repository, and a failed credential-source check refuses the complete
   listing. The home links to enabled source browsers and keeps credentials in
   memory only.
-- `fg serve-ssh` uses ed25519 deploy keys and per-session key exchange. Its
+- `fg serve-ssh` uses ed25519 deploy keys and per-session key exchange. Both
+  single-repository and routed service require the complete `--identity-*`
+  authority bundle, or an explicit `--unowned-repositories` assertion for a
+  standalone deployment. Configured identity checks govern canonical, file and
+  inline keys, including owner lifecycle. See
+  [SSH ownership configuration](docs/GIT_SERVICE_LIFETIME.md#ssh-repository-ownership).
+  Its
   private `--deploy-keys-file` is reloaded before each Git command, so key
   revocation, rotation and scope changes take effect without restarting the
   listener. The [v2 deploy-key format](docs/SSH_REF_WRITE_SCOPES.md) adds exact-ref

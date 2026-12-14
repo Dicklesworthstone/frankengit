@@ -87,6 +87,7 @@ fn arguments(extra: &[&str]) -> Vec<String> {
         "/operator/repositories",
         "--host-key-file",
         "/operator/host-key",
+        "--unowned-repositories",
     ]
     .into_iter()
     .chain(extra.iter().copied())
@@ -264,6 +265,53 @@ fn exact_table_line_and_route_limits_have_one_byte_or_record_refused_twins() {
         MAX_SSH_REPOSITORY_ROUTES,
     );
     assert!(records(&table(&rows)).unwrap_err().contains("64 routes"));
+}
+
+#[test]
+fn routed_ownership_uses_the_same_explicit_contract_before_catalog_io() {
+    let mut base = arguments(&[]);
+    base.retain(|value| value != "--unowned-repositories");
+    assert_eq!(
+        parse(&base).err().unwrap(),
+        super::super::identity::REQUIRED
+    );
+    for format in ["sha1", "sha256"] {
+        let mut configured = base.clone();
+        configured.extend(
+            [
+                "--identity-storage-root",
+                "/operator/identity",
+                "--identity-tenant",
+                "11111111111111111111111111111111",
+                "--identity-repository",
+                "22222222222222222222222222222222",
+                "--identity-object-format",
+                format,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let parsed = parse(&configured).unwrap();
+        assert_eq!(
+            parsed.identity.as_ref().unwrap().object_format.as_str(),
+            format
+        );
+        configured.push("--unowned-repositories".into());
+        assert!(
+            parse(&configured)
+                .err()
+                .unwrap()
+                .contains("cannot be combined")
+        );
+    }
+    for extra in [
+        vec!["--unowned-repositories"],
+        vec!["--identity-object-format", "sha1"],
+        vec!["--identity-storage-root", "/operator/identity"],
+    ] {
+        assert!(parse(&arguments(&extra)).is_err(), "{extra:?}");
+    }
+    assert!(parse(&arguments(&[])).unwrap().identity.is_none());
 }
 
 #[test]

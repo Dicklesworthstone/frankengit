@@ -58,6 +58,7 @@ impl Fixture {
             "127.0.0.1:0",
             "--host-key-file",
             self.host.to_str().unwrap(),
+            "--unowned-repositories",
         ]
         .into_iter()
         .chain(credential_flags.iter().copied())
@@ -245,4 +246,177 @@ fn host_key_reader_refuses_symlinks_and_oversized_files() {
     std::os::unix::fs::symlink(&fixture.host, &link).unwrap();
     let link_err = read_host_key(&link).unwrap_err();
     assert!(link_err.contains("symlink"), "unexpected: {link_err}");
+}
+
+#[test]
+fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
+    use fgit_admission::AdmissionLimits;
+    use fgit_authority::IdempotencyKey;
+    use fgit_forge::aggregate::{AccountNumber, ExpectedVersion};
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
+    use fgit_node::LoopbackReceiveSession;
+    use fgit_types::{DecisionOutcome, GitHashAlgorithm};
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = Fixture::new();
+        fixture.replace(&row(1, PRINCIPAL, "read,write"));
+        let tenant = TenantId::from_bytes([0x11; 16]);
+        let identity_repository = RepositoryId::from_bytes([0x66; 16]);
+        let identity_root = fixture.root.join("identity");
+        let repository_root = fixture.root.join("repository");
+        let (mut identity, _) = OneNode::init(
+            NodeConfig::new(identity_root.clone(), tenant, identity_repository)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .unwrap();
+        identity.bring_into_service_at_current_head().unwrap();
+        let request = identity.request_context();
+        let session = |label: &str| {
+            LoopbackReceiveSession::authenticated(
+                PRINCIPAL,
+                IdempotencyKey::new(label.as_bytes().to_vec()).unwrap(),
+            )
+        };
+        let (_, terminal) = identity
+            .runtime()
+            .block_on(identity.admit_account_durable_in(
+                &request,
+                &session("ssh-owner-create"),
+                &AccountCommand {
+                    number: AccountNumber::FIRST,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal: PRINCIPAL,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: "owner".to_owned(),
+                        },
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        let (_, terminal) = identity
+            .runtime()
+            .block_on(identity.assign_repository_owner_in(
+                &request,
+                &session("ssh-owner-assign"),
+                REPOSITORY,
+                AccountNumber::FIRST,
+                "/owner/repository.git".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+
+        let (repository, _) = OneNode::init(
+            NodeConfig::new(repository_root.clone(), tenant, REPOSITORY)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .unwrap();
+        repository.shutdown().unwrap();
+        let tenant_hex = tenant.to_string();
+        let identity_repository_hex = identity_repository.to_string();
+        let identity_flags = [
+            "--identity-storage-root",
+            identity_root.to_str().unwrap(),
+            "--identity-tenant",
+            tenant_hex.as_str(),
+            "--identity-repository",
+            identity_repository_hex.as_str(),
+            "--identity-object-format",
+            format.as_str(),
+        ];
+        let inline = fixture.arguments(
+            &[
+                "--deploy-key",
+                &hex(&key(1)),
+                "--principal",
+                &PRINCIPAL.to_string(),
+                "--scopes",
+                "read,write",
+            ],
+            &identity_flags,
+        );
+        let file = fixture.file_arguments(&identity_flags);
+        let mut services = Vec::new();
+        for mut arguments in [inline, file] {
+            arguments.retain(|argument| argument != "--unowned-repositories");
+            arguments[1] = repository_root.to_str().unwrap().to_owned();
+            assert!(
+                arguments.iter().all(|argument| argument != "--canonical-deploy-keys")
+            );
+            let prepared = parse(&arguments).unwrap();
+            let mut repository =
+                OneNode::open_existing(prepared.configuration.with_worker_threads(2)).unwrap();
+            repository.bring_into_service_at_current_head().unwrap();
+            // Exercise the same binding used by run(), not the parser test shortcut.
+            let authorizer = prepared.authorizer.bind(&repository);
+            services.push((repository, authorizer));
+        }
+        let assert_commands = |writable: bool| {
+            for (_, authorizer) in &services {
+                assert_eq!(
+                    authorizer.authorize_command(&key(1), REPOSITORY, SshGitService::UploadPack),
+                    Ok(PRINCIPAL),
+                );
+                let write =
+                    authorizer.authorize_command(&key(1), REPOSITORY, SshGitService::ReceivePack);
+                if writable {
+                    assert_eq!(write, Ok(PRINCIPAL));
+                } else {
+                    assert_eq!(
+                        write,
+                        Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                            requested: DeployKeyScope::Write,
+                        })),
+                    );
+                }
+                assert_eq!(
+                    authorizer.authorize_command(&key(9), REPOSITORY, SshGitService::ReceivePack),
+                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+                );
+            }
+        };
+        assert_commands(true);
+        let (_, terminal) = identity
+            .runtime()
+            .block_on(identity.set_account_read_only_in(
+                &request,
+                &session("ssh-owner-read-only"),
+                AccountNumber::FIRST,
+                1,
+                "operator read-only".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert_commands(false);
+        let (_, terminal) = identity
+            .runtime()
+            .block_on(identity.request_account_close_in(
+                &request,
+                &session("ssh-owner-close"),
+                AccountNumber::FIRST,
+                2,
+                3,
+                1,
+                "owner closing".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert_commands(false);
+        for (repository, authorizer) in services {
+            drop(authorizer);
+            repository.shutdown().unwrap();
+        }
+        drop(request);
+        identity.shutdown().unwrap();
+    }
 }

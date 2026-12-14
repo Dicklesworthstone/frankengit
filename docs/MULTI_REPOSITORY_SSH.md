@@ -74,10 +74,17 @@ startup before listener bind. A valid first row cannot hide a later failure.
 fg serve-ssh 127.0.0.1:2222 \
   --repositories-file /etc/frankengit/repositories \
   --host-key-file /etc/frankengit/ssh-host-key \
+  --identity-storage-root "$IDENTITY_STORAGE" \
+  --identity-tenant "$IDENTITY_TENANT" --identity-repository "$IDENTITY_REPOSITORY" \
   --allow-receive \
   --max-in-flight 8 \
   --continuous --stop-file /run/frankengit/ssh.stop
 ```
+
+The identity options select the authority that records account ownership for all
+routes. For an explicitly unowned standalone catalog, replace the identity
+options with `--unowned-repositories`. Neither choice is implicit; see
+[SSH repository ownership](GIT_SERVICE_LIFETIME.md#ssh-repository-ownership).
 
 The host-key file uses the existing single-repository SSH host-key format.
 Use the existing [service lifetime controls](GIT_SERVICE_LIFETIME.md) for stop

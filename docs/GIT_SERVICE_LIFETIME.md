@@ -1,5 +1,34 @@
 # Continuous raw Git and SSH service
 
+## SSH repository ownership
+
+Both forms of `fg serve-ssh` require an explicit ownership configuration before
+opening host keys, repository catalogs, stop controls or a listener:
+
+- For account-owned repositories, supply `--identity-storage-root`,
+  `--identity-tenant` and `--identity-repository` together. These identify the
+  authority that records repository ownership and account lifecycle. If it uses
+  SHA-256, also pass `--identity-object-format sha256`; the default is SHA-1.
+  When accounts live in the served repository itself, use that repository's
+  storage root and IDs for these three options.
+- For a standalone deployment with no canonical account owners, explicitly pass
+  `--unowned-repositories` instead. This is the operator's assertion about
+  **every** served route. The CLI cannot infer external ownership from a
+  repository directory. Do not use this assertion for an owned repository;
+  configure its identity authority before serving it or assigning an owner.
+
+The two choices are mutually exclusive. Partial identity options, an isolated
+format option, duplicate assertions and combining the assertion with any
+identity option refuse startup. Existing invocations with neither choice must
+be updated. The assertion grants no key access and does not enable writes.
+
+With an identity authority configured, canonical account and deploy-key checks
+wrap file-backed and inline credentials as well as explicitly selected canonical
+credentials. Every command checks current ownership and lifecycle: read-only or
+closing owners cannot receive pushes, and deleted owners cannot serve reads.
+An unavailable identity authority refuses authorization; it never selects the
+standalone profile. Supplied fallback key files remain live and scope-limited.
+
 ## Operator interface
 
 Both native Git transports can remain available across an arbitrary number of
@@ -12,6 +41,8 @@ fg serve "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:9418 \
 fg serve-ssh "$STORAGE" "$TENANT" "$REPOSITORY" 127.0.0.1:2222 \
   --host-key-file /run/frankengit/host-key \
   --deploy-keys-file /run/frankengit/deploy-keys \
+  --identity-storage-root "$IDENTITY_STORAGE" \
+  --identity-tenant "$IDENTITY_TENANT" --identity-repository "$IDENTITY_REPOSITORY" \
   --continuous --stop-file /run/frankengit/ssh.stop --max-in-flight 4
 ```
 

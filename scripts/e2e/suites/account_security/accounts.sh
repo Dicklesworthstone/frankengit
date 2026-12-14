@@ -652,6 +652,9 @@ async function main() {
     FG_BIN,
     [
       "serve-ssh", storage, TENANT, REPO, "127.0.0.1:0",
+      "--identity-storage-root", storage,
+      "--identity-tenant", TENANT,
+      "--identity-repository", REPO,
       "--host-key-file", hostKeyPath,
       "--canonical-deploy-keys", "--allow-receive",
       "--continuous", "--stop-file", sshStop,

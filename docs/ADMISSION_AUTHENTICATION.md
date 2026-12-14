@@ -84,7 +84,12 @@ all other repository truth (`frankengit-root-doctrine-x2mv.4.13`):
   small-order points). `fg serve-ssh --canonical-deploy-keys` evaluates every
   command against the current authenticated head via `CanonicalDeployKeyAuthorizer`
   and `fgit_identity::deploy_key::DeployKeyBinding`; a revoked canonical key
-  never falls back to file-backed or static key tables.
+  never falls back to file-backed or static key tables. Both SSH CLI forms
+  require an identity-authority bundle or an explicit `--unowned-repositories`
+  assertion. When identity is configured, file-backed and inline credentials
+  also pass through the live canonical authorizer, so an owner lifecycle change
+  cannot be bypassed by selecting a different credential source. See
+  [SSH repository ownership](GIT_SERVICE_LIFETIME.md#ssh-repository-ownership).
 - **Organisations and teams (`fg org ...`, `fg team ...`)**: commit to
   `AggregateId::Organisation` and `AggregateId::Team` streams and produce
   canonical `<org-slug>/<team-slug>` labels for `actor.teams` policies.
