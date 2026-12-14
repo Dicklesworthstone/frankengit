@@ -611,6 +611,26 @@ function initialCandidates(r, q, provenance, check) {
   return { selected, generation, checkpoint, candidates, evidence, labelled, retained, symbol, symbolSourceBytes, priority };
 }
 
+// The lexical channels describe the same checked inventory. Count it once,
+// separately from the Rust declaration inventory and the result page limits.
+function previewCoverage(r, symbol, check) {
+  const omissions = (rows = []) => {
+    const by_reason = {};
+    for (const { reason } of rows) {
+      check();
+      by_reason[reason] = (by_reason[reason] ?? 0) + 1;
+    }
+    return { omitted_files: rows.length, by_reason };
+  };
+  const truncated_channels = ['content', 'path'].filter(channel => !r[channel].complete);
+  const symbols = { state: symbol.state };
+  if (symbol.state === 'available') {
+    Object.assign(symbols, omissions(symbol.omissions));
+    if (!symbol.complete) truncated_channels.push('symbol');
+  } else if (symbol.reason) symbols.reason = symbol.reason;
+  return { lexical: omissions(r.content.omissions), symbols, truncated_channels };
+}
+
 function preview(r, q, check) {
   const provenance = initialProvenance(r, fail, check);
   const { selected, generation, checkpoint, candidates, labelled, symbol, priority } = initialCandidates(r, q, provenance, check);
@@ -627,7 +647,7 @@ function preview(r, q, check) {
     ...(provenance ? { index_source: provenance.mode, current_source: provenance.current,
       index_sources: { lexical: provenance.lexical, symbols: provenance.symbols } } : {}),
     selection: RANKING_PROFILE, retrieval_complete: r.complete, candidate_files: candidates.size,
-    hits, source_material_untrusted: true, authority_verified: false };
+    coverage: previewCoverage(r, symbol, check), hits, source_material_untrusted: true, authority_verified: false };
 }
 
 export function validate(reply, input, check = () => {}) {

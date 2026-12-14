@@ -11,7 +11,7 @@ import { continueCapture } from '../../scripts/operator/source_context_continue.
 import { publishBundle, loadBundle } from '../../scripts/operator/source_context_export.mjs';
 import { peer, TOKEN, withReadLabels, input } from './source_context_fixtures.mjs';
 import { symbolInput } from './source_context_symbols_fixtures.mjs';
-import { nativeRanked, PROFILE, hex } from './source_context_ranking_fixtures.mjs';
+import { nativeRanked, PROFILE, hex, CORPUS, rank } from './source_context_ranking_fixtures.mjs';
 import { withRevalidatedSources } from './source_context_revalidated_fixtures.mjs';
 
 const mode = 'current-native-v1';
@@ -95,6 +95,58 @@ test('preview keeps declaration and path byte domains distinct and supports an e
     assert.equal(hit.first_match.position_domain, domain);
     assert.equal(hit.first_match.byte_offset, offset);
     assert.equal(hit.first_match.authorization_label, response.files[0].authorization_labels[0]);
+  }
+});
+
+test('an empty preview distinguishes no hits from missing lexical and symbol coverage before refusal', async t => {
+  const q = symbolInput('sha1', { terms: ['none'], symbols: { name: 'Missing' }, selection: PROFILE });
+  const base = nativeRanked(q), r = base.retrieval;
+  const read = async (response, code) => {
+    const p = await peer(t, (_req, res) => { res.writeHead(200, headers); res.end(initial(response) + failure); });
+    let preview;
+    await assert.rejects(acquire(p.endpoint, TOKEN, q, { onInitial: value => { preview = value; } }), { code });
+    return preview;
+  };
+  const full = await read(withReadLabels(base), 'context_refinement_failed');
+  assert.equal(full.retrieval_complete, true);
+  assert.equal(full.coverage.lexical.omitted_files, 0);
+  assert.equal(full.coverage.symbols.state, 'available');
+  assert.equal(full.coverage.symbols.omitted_files, 0);
+  const omitted = { path_hex: hex('gap.rs'), blob: 'f'.repeat(40), source_bytes: 100, reason: 'file_bytes', limit: 50 };
+  for (const channel of [r.content, r.path]) Object.assign(channel, {
+    schema_version: 2, index_profile: 'ascii-word-postings-omissions-v1', coverage_complete: false,
+    omitted_files: 1, omitted_source_bytes: 100, omissions: [{ ...omitted }],
+  });
+  Object.assign(r.symbols.result, { schema_version: 2, index_profile: 'rust-declaration-omissions-v1',
+    coverage_complete: false, coverage_scope: 'recorded-rust-files', omitted_files: 1, omitted_source_bytes: 100,
+    omissions: [{ ...omitted, byte_offset: 41, reason: 'invalid_utf8', limit: null }] });
+  const response = withReadLabels(rank(base, q, CORPUS));
+  const partial = await read(response, 'context_refinement_failed');
+  assert.deepEqual(partial.hits, full.hits);
+  assert.equal(partial.retrieval_complete, false);
+  assert.deepEqual(partial.coverage.lexical, { omitted_files: 1, by_reason: { file_bytes: 1 } });
+  assert.deepEqual(partial.coverage.symbols, { state: 'available', omitted_files: 1, by_reason: { invalid_utf8: 1 } });
+  assert.deepEqual(partial.coverage.truncated_channels, []);
+  assert.ok(!JSON.stringify(partial).includes(omitted.path_hex));
+  response.retrieval.path.omissions[0].blob = 'e'.repeat(40);
+  // The provenance join compares both inventories before candidate selection.
+  assert.equal(await read(response, 'context_provenance_source_changed'), undefined);
+});
+
+test('a stale optional symbol index is distinct from channel limits and the preview cutoff', async t => {
+  const q = symbolInput('sha256', { symbols: { name: 'Recover', match: 'prefix', policy: 'optional' },
+    selection: PROFILE, limits: { max_results_per_channel: 1 } });
+  for (const stale of [false, true]) {
+    const response = withReadLabels(nativeRanked(q, undefined, undefined, stale ? 'stale' : null));
+    const p = await peer(t, (_req, res) => { res.writeHead(200, headers); res.end(initial(response) + refined(response)); });
+    let preview;
+    const { summary } = await acquire(p.endpoint, TOKEN, q, { onInitial: value => { preview = value; } });
+    assert.equal(summary.complete, false);
+    assert.equal(preview.candidate_files, preview.hits.length);
+    assert.equal(preview.coverage.lexical.omitted_files, 0);
+    assert.deepEqual(preview.coverage.truncated_channels, stale ? ['content'] : ['content', 'symbol']);
+    assert.deepEqual(preview.coverage.symbols, stale ? { state: 'unavailable', reason: 'stale' }
+      : { state: 'available', omitted_files: 0, by_reason: {} });
   }
 });
 

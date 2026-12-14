@@ -127,7 +127,13 @@ whole hits from the ranked prefix. Each hit gives the raw path in hex, blob,
 integer score, contributions and first match with its byte domain and opaque
 label. `omitted_preview_files` counts all candidates absent from this preview.
 The hits are untrusted data. They carry no source excerpts or authority.
-`retrieval_complete` describes retrieval alone.
+`retrieval_complete` describes retrieval alone. Check `coverage` even when
+there are no hits. Its `lexical` and available `symbols` entries count omitted
+files by reason. The content and path channels share one lexical inventory.
+A file can be absent from both indexes, so keep the two counts separate.
+An unavailable optional symbol index carries its reason. The
+`truncated_channels` list identifies result limits independently of the file
+selection and preview caps.
 
 Wait for the second line and process exit before using a bundle.
 

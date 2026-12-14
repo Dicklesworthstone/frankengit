@@ -309,6 +309,8 @@ async function remoteUnicode(p, expected, { current = false, ranked = false }) {
     assert.deepEqual(stages.map(s => s.phase), ['Initial', 'Refined']);
     const [early, done] = stages;
     assert.equal(early.exported, false); assert.equal(early.retrieval_complete, false);
+    assert.deepEqual(early.coverage, { lexical: { omitted_files: 1, by_reason: { file_bytes: 1 } },
+      symbols: { state: 'not_requested' }, truncated_channels: [] });
     assert.deepEqual(early.source, receipt.source);
     assert.deepEqual(early.lexical_checkpoint, receipt.lexical_checkpoint);
     assert.deepEqual(early.hits.map(h => [h.path_hex, h.blob, h.first_match.byte_offset, h.first_match.byte_length]),
