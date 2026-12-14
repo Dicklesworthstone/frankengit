@@ -1,27 +1,37 @@
-//! Opt-in ATP-Git offline transfer CLI (`fg bundle atp-*`).
+//! Opt-in ATP-Git offline (`fg bundle atp-*`) and live networked Asupersync TCP
+//! (`fg serve-atp`, `fg fetch-atp`, `fg bundle atp-sync`) CLI commands
+//! (`frankengit-root-doctrine-x2mv.4.88`).
 //!
-//! Wires `fgit-atp-git`'s conservative whole-object have/delta/dedupe transfer,
-//! deterministic receipts, `fgit-statistics` fallback gating, trust-scoped cache,
-//! and exact repair rounds onto `OneNode` through create-only files and ordinary
-//! basis-bound atomic admission. Standard Git transfer remains the reference.
+//! Wires `fgit-atp-git`'s inventory, planning, real multi-endpoint path racing,
+//! live `fgit-statistics` CUSUM/e-process telemetry & fallback gating, durable
+//! node-custody effect broker, trust-scoped cache, compact thin-delta segments,
+//! and exact repair rounds onto `OneNode` through ordinary basis-bound atomic
+//! admission. Standard Git transfer remains the semantic reference.
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
+use asupersync::sync::Notify;
 use fgit_admission::{AdmissionLimits, MAX_ADMISSION_COMMANDS};
-use fgit_atp_git::TransferPlanKind;
+use fgit_atp_git::{PathId, TransferPlanKind};
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
+use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+use fgit_node::atp_transfer::network::{AtpBearerToken, AtpTcpServerConfig};
+use fgit_node::atp_transfer::telemetry::AtpTelemetrySample;
 use fgit_node::atp_transfer::wire::MAX_ATP_WIRE_BYTES;
 use fgit_node::atp_transfer::{
     AtpAdaptiveInput, AtpExportQuery, AtpImportOutcome, AtpImportQuery, AtpInventoryMode,
-    default_atp_transfer_limits,
+    AtpRemoteFetchQuery, default_atp_transfer_limits,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_statistics::{FallbackTrigger, PolicyGate};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId,
-    TenantId, TxId,
+    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId, TxId,
 };
 use fgit_wire::visibility::RefVisibility;
 
@@ -31,21 +41,37 @@ use super::{
     write_terminal_receipt,
 };
 
-pub(super) const USAGE: &str = "usage: fg bundle atp-inventory <storage> <tenant> <repository> <new-inventory-file>
-  --trusted-local [--object-format sha1|sha256] [--bloom-bits <N>]
+pub(super) const USAGE: &str =
+    "usage: fg bundle atp-inventory <storage> <tenant> <repository> <new-inventory-file>
+  --trusted-local [--object-format sha1|sha256] [--bloom-bits <N> | --compact [--iblt-cells <N>]]
 usage: fg bundle atp-export <storage> <tenant> <repository> <new-package-file>
   --trusted-local [--object-format sha1|sha256] [--inventory <inventory-file>]
-  [--ref <refs/name>...] [--fallback-trigger <evidence-gap|support-failure|regime-alarm|numeric-bound|stale-window>]
-  [--no-compression]
+  [--ref <refs/name>...] [--compact-v2] [--no-compression]
+  [--fallback-trigger <evidence-gap|support-failure|regime-alarm|numeric-bound|stale-window>]
+  [--telemetry-sample <overhead_ppm:0|1>...]
 usage: fg bundle atp-repair <storage> <tenant> <repository> <new-repair-file>
   --trusted-local [--object-format sha1|sha256] --oid <object-oid>...
 usage: fg bundle atp-import <storage> <tenant> <repository> <package-file>
   --trusted-local --principal <id> (--idempotency-key <key>|--key-stdin)
   --allow-ref-updates --expect <refs/name=old-oid|refs/name=absent>...
   [--repair <repair-file>...] [--object-format sha1|sha256]
+usage: fg serve-atp <storage> <tenant> <repository>
+  --trusted-local --listen <ip:port> --token-file <path>
+  [--object-format sha1|sha256] [--ready-file <path>]
+  [--max-sessions <N>] [--session-timeout-secs <N>]
+usage: fg fetch-atp <storage> <tenant> <repository>
+  (alias: fg bundle atp-sync <storage> <tenant> <repository>)
+  --trusted-local --remote <ip:port>... --token-file <path>
+  --principal <id> (--idempotency-key <key>|--key-stdin) --allow-ref-updates
+  [--expect <refs/name=old-oid|refs/name=absent>...] [--ref <refs/name>...]
+  [--inventory-mode compact|iblt|exact|bloom] [--iblt-cells <N>] [--bloom-bits <N>]
+  [--no-compact-v2] [--no-compression] [--object-format sha1|sha256]
+  [--fallback-trigger <evidence-gap|support-failure|regime-alarm|numeric-bound|stale-window>]
+  [--telemetry-sample <overhead_ppm:0|1>...] [--probe-timeout-ms <N>]
+  [--transfer-timeout-secs <N>]
 
-ATP-Git conservative transfer is opt-in, bounded, replayable, and semantically
-identical to standard Git transfer. Existing output files are never replaced.
+ATP-Git transfer is opt-in, bounded, replayable, and semantically identical to
+standard Git transfer. Existing output files are never replaced.
 Exit 0: ok/committed; 3: canonical refusal; 4: exact repair required; 2: error.";
 
 enum CommandKind {
@@ -65,13 +91,49 @@ struct AtpOptions {
     principal: Option<PrincipalId>,
     key: Option<Key>,
     bloom_bits: Option<u32>,
+    compact_inventory: bool,
+    iblt_cells: Option<usize>,
+    prefer_compact_v2: bool,
     inventory_path: Option<PathBuf>,
     references: Vec<RefName>,
     fallback_trigger: Option<FallbackTrigger>,
+    telemetry_samples: Vec<AtpTelemetrySample>,
     no_compression: bool,
     oids: Vec<GitOid>,
     expectations: Vec<(RefName, Option<GitOid>)>,
     repair_paths: Vec<PathBuf>,
+}
+
+struct ServeAtpOptions {
+    storage: PathBuf,
+    tenant: TenantId,
+    repository: RepositoryId,
+    format: GitHashAlgorithm,
+    listen: SocketAddr,
+    token_file: PathBuf,
+    ready_file: Option<PathBuf>,
+    max_sessions: Option<usize>,
+    session_timeout: Duration,
+}
+
+struct FetchAtpOptions {
+    storage: PathBuf,
+    tenant: TenantId,
+    repository: RepositoryId,
+    format: GitHashAlgorithm,
+    remotes: Vec<SocketAddr>,
+    token_file: PathBuf,
+    principal: PrincipalId,
+    key: Key,
+    references: Vec<RefName>,
+    expectations: Option<Vec<(RefName, Option<GitOid>)>>,
+    inventory_mode: AtpInventoryMode,
+    prefer_compact_v2: bool,
+    allow_compression: bool,
+    fallback_trigger: Option<FallbackTrigger>,
+    telemetry_samples: Vec<AtpTelemetrySample>,
+    probe_timeout: Duration,
+    transfer_timeout: Duration,
 }
 
 fn parse_fallback_trigger(value: &str) -> Result<FallbackTrigger, String> {
@@ -85,6 +147,45 @@ fn parse_fallback_trigger(value: &str) -> Result<FallbackTrigger, String> {
             "unknown --fallback-trigger '{value}'; expected evidence-gap, support-failure, regime-alarm, numeric-bound, or stale-window"
         )),
     }
+}
+
+fn parse_telemetry_sample(value: &str, sequence: u64) -> Result<AtpTelemetrySample, String> {
+    let (ppm_str, fault_str) = value
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --telemetry-sample '{value}'; expected <ppm>:<0|1>"))?;
+    let overhead_ppm: i64 = ppm_str
+        .parse()
+        .map_err(|_| format!("invalid ppm integer in --telemetry-sample '{value}'"))?;
+    let fault_observed = match fault_str {
+        "0" | "false" => false,
+        "1" | "true" => true,
+        _ => {
+            return Err(format!(
+                "invalid fault flag in --telemetry-sample '{value}'; expected 0 or 1"
+            ));
+        }
+    };
+    Ok(AtpTelemetrySample {
+        sequence,
+        overhead_ppm,
+        fault_observed,
+    })
+}
+
+fn parse_ref(text: &str) -> Result<RefName, String> {
+    let name = RefName::try_new(text.as_bytes()).map_err(|e| e.to_string())?;
+    if !name.as_bytes().starts_with(b"refs/") {
+        return Err("references must start with refs/".into());
+    }
+    Ok(name)
+}
+
+fn parse_oid(format: GitHashAlgorithm, text: &str) -> Result<GitOid, String> {
+    let oid = GitOid::from_hex(format, text).map_err(|e| e.to_string())?;
+    if oid.is_zero() {
+        return Err("zero OID is not valid; use absent for missing refs".into());
+    }
+    Ok(oid)
 }
 
 fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
@@ -111,9 +212,13 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
     let mut principal = None;
     let mut key = None;
     let mut bloom_bits = None;
+    let mut compact_inventory = false;
+    let mut iblt_cells = None;
+    let mut prefer_compact_v2 = false;
     let mut inventory_path = None;
     let mut raw_refs = Vec::new();
     let mut fallback_trigger = None;
+    let mut telemetry_samples = Vec::new();
     let mut no_compression = false;
     let mut raw_oids = Vec::new();
     let mut allow_ref_updates = false;
@@ -143,6 +248,18 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
                     return Err("duplicate --no-compression".into());
                 }
                 no_compression = true;
+            }
+            "--compact" => {
+                if compact_inventory {
+                    return Err("duplicate --compact".into());
+                }
+                compact_inventory = true;
+            }
+            "--compact-v2" => {
+                if prefer_compact_v2 {
+                    return Err("duplicate --compact-v2".into());
+                }
+                prefer_compact_v2 = true;
             }
             _ => {
                 let value = args
@@ -177,6 +294,12 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
                             .map_err(|_| "invalid --bloom-bits integer".to_owned())?;
                         set_once(&mut bloom_bits, parsed, flag)?;
                     }
+                    "--iblt-cells" => {
+                        let parsed: usize = value
+                            .parse()
+                            .map_err(|_| "invalid --iblt-cells integer".to_owned())?;
+                        set_once(&mut iblt_cells, parsed, flag)?;
+                    }
                     "--inventory" => {
                         if value.is_empty() {
                             return Err("inventory path must be nonempty".into());
@@ -191,6 +314,13 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
                     }
                     "--fallback-trigger" => {
                         set_once(&mut fallback_trigger, parse_fallback_trigger(value)?, flag)?;
+                    }
+                    "--telemetry-sample" => {
+                        if telemetry_samples.len() >= 1024 {
+                            return Err("too many --telemetry-sample values".into());
+                        }
+                        let seq = (telemetry_samples.len() + 1) as u64;
+                        telemetry_samples.push(parse_telemetry_sample(value, seq)?);
                     }
                     "--oid" => {
                         if raw_oids.len() == MAX_ADMISSION_COMMANDS {
@@ -220,20 +350,6 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
         return Err("--trusted-local is required for repository disclosure or mutation".into());
     }
     let format = format.unwrap_or(GitHashAlgorithm::Sha1);
-    let parse_oid = |text: &str| -> Result<GitOid, String> {
-        let oid = GitOid::from_hex(format, text).map_err(|e| e.to_string())?;
-        if oid.is_zero() {
-            return Err("zero OID is not valid; use absent for missing refs".into());
-        }
-        Ok(oid)
-    };
-    let parse_ref = |text: &str| -> Result<RefName, String> {
-        let name = RefName::try_new(text.as_bytes()).map_err(|e| e.to_string())?;
-        if !name.as_bytes().starts_with(b"refs/") {
-            return Err("references must start with refs/".into());
-        }
-        Ok(name)
-    };
 
     let mut references = Vec::with_capacity(raw_refs.len());
     let mut seen_refs = BTreeSet::new();
@@ -248,7 +364,7 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
     let mut oids = Vec::with_capacity(raw_oids.len());
     let mut seen_oids = BTreeSet::new();
     for raw in &raw_oids {
-        let oid = parse_oid(raw)?;
+        let oid = parse_oid(format, raw)?;
         if !seen_oids.insert(oid) {
             return Err("duplicate --oid value".into());
         }
@@ -268,7 +384,7 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
         let old = if old_str == "absent" {
             None
         } else {
-            Some(parse_oid(old_str)?)
+            Some(parse_oid(format, old_str)?)
         };
         expectations.push((name, old));
     }
@@ -280,14 +396,17 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
                 || inventory_path.is_some()
                 || !references.is_empty()
                 || fallback_trigger.is_some()
+                || !telemetry_samples.is_empty()
+                || prefer_compact_v2
                 || no_compression
                 || !oids.is_empty()
                 || allow_ref_updates
                 || !expectations.is_empty()
                 || !repair_paths.is_empty()
+                || (bloom_bits.is_some() && (compact_inventory || iblt_cells.is_some()))
             {
                 return Err(
-                    "atp-inventory only accepts --trusted-local, --object-format, and --bloom-bits"
+                    "atp-inventory only accepts --trusted-local, --object-format, and --bloom-bits OR --compact [--iblt-cells]"
                         .into(),
                 );
             }
@@ -296,6 +415,8 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
             if principal.is_some()
                 || key.is_some()
                 || bloom_bits.is_some()
+                || compact_inventory
+                || iblt_cells.is_some()
                 || !oids.is_empty()
                 || allow_ref_updates
                 || !expectations.is_empty()
@@ -309,9 +430,13 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
                 || principal.is_some()
                 || key.is_some()
                 || bloom_bits.is_some()
+                || compact_inventory
+                || iblt_cells.is_some()
+                || prefer_compact_v2
                 || inventory_path.is_some()
                 || !references.is_empty()
                 || fallback_trigger.is_some()
+                || !telemetry_samples.is_empty()
                 || no_compression
                 || allow_ref_updates
                 || !expectations.is_empty()
@@ -326,9 +451,13 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
                 || !allow_ref_updates
                 || expectations.is_empty()
                 || bloom_bits.is_some()
+                || compact_inventory
+                || iblt_cells.is_some()
+                || prefer_compact_v2
                 || inventory_path.is_some()
                 || !references.is_empty()
                 || fallback_trigger.is_some()
+                || !telemetry_samples.is_empty()
                 || no_compression
                 || !oids.is_empty()
             {
@@ -350,9 +479,13 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
         principal,
         key,
         bloom_bits,
+        compact_inventory,
+        iblt_cells,
+        prefer_compact_v2,
         inventory_path,
         references,
         fallback_trigger,
+        telemetry_samples,
         no_compression,
         oids,
         expectations,
@@ -360,10 +493,363 @@ fn parse_atp(args: &[String]) -> Result<AtpOptions, String> {
     })
 }
 
+fn parse_serve_atp(args: &[String]) -> Result<ServeAtpOptions, String> {
+    if args.len() < 3 || !arguments_fit(args, 64 * 1024) {
+        return Err(USAGE.into());
+    }
+    if args[0].is_empty() {
+        return Err("storage path must be nonempty".into());
+    }
+    let storage = PathBuf::from(&args[0]);
+    let tenant = TenantId::from_hex(&args[1]).map_err(|e| e.to_string())?;
+    let repository = RepositoryId::from_hex(&args[2]).map_err(|e| e.to_string())?;
+
+    let mut trusted = false;
+    let mut format = None;
+    let mut listen: Option<SocketAddr> = None;
+    let mut token_file: Option<PathBuf> = None;
+    let mut ready_file: Option<PathBuf> = None;
+    let mut max_sessions: Option<usize> = None;
+    let mut session_timeout_secs: Option<u64> = None;
+
+    let mut cursor = 3;
+    while cursor < args.len() {
+        let flag = args[cursor].as_str();
+        cursor += 1;
+        if flag == "--trusted-local" {
+            if trusted {
+                return Err("duplicate --trusted-local".into());
+            }
+            trusted = true;
+            continue;
+        }
+        let value = args
+            .get(cursor)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        cursor += 1;
+        match flag {
+            "--object-format" => set_once(
+                &mut format,
+                match value.as_str() {
+                    "sha1" => GitHashAlgorithm::Sha1,
+                    "sha256" => GitHashAlgorithm::Sha256,
+                    _ => return Err("object format must be sha1 or sha256".into()),
+                },
+                flag,
+            )?,
+            "--listen" => {
+                let addr: SocketAddr = value
+                    .parse()
+                    .map_err(|_| format!("invalid --listen socket address '{value}'"))?;
+                set_once(&mut listen, addr, flag)?;
+            }
+            "--token-file" => {
+                if value.is_empty() {
+                    return Err("--token-file must be nonempty".into());
+                }
+                set_once(&mut token_file, PathBuf::from(value), flag)?;
+            }
+            "--ready-file" => {
+                if value.is_empty() {
+                    return Err("--ready-file must be nonempty".into());
+                }
+                set_once(&mut ready_file, PathBuf::from(value), flag)?;
+            }
+            "--max-sessions" => {
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| "invalid --max-sessions integer".to_owned())?;
+                if n == 0 {
+                    return Err("--max-sessions must be >= 1".into());
+                }
+                set_once(&mut max_sessions, n, flag)?;
+            }
+            "--session-timeout-secs" => {
+                let s: u64 = value
+                    .parse()
+                    .map_err(|_| "invalid --session-timeout-secs integer".to_owned())?;
+                if s == 0 || s > 3600 {
+                    return Err("--session-timeout-secs must be in 1..=3600".into());
+                }
+                set_once(&mut session_timeout_secs, s, flag)?;
+            }
+            _ => return Err(format!("unknown serve-atp option {flag}")),
+        }
+    }
+
+    if !trusted {
+        return Err("--trusted-local is required for serve-atp".into());
+    }
+    let listen = listen.ok_or_else(|| "missing --listen <ip:port>".to_owned())?;
+    let token_file = token_file.ok_or_else(|| "missing --token-file <path>".to_owned())?;
+
+    Ok(ServeAtpOptions {
+        storage,
+        tenant,
+        repository,
+        format: format.unwrap_or(GitHashAlgorithm::Sha1),
+        listen,
+        token_file,
+        ready_file,
+        max_sessions,
+        session_timeout: Duration::from_secs(session_timeout_secs.unwrap_or(30)),
+    })
+}
+
+fn parse_fetch_atp(args: &[String]) -> Result<FetchAtpOptions, String> {
+    if args.len() < 3 || !arguments_fit(args, 64 * 1024) {
+        return Err(USAGE.into());
+    }
+    if args[0].is_empty() {
+        return Err("storage path must be nonempty".into());
+    }
+    let storage = PathBuf::from(&args[0]);
+    let tenant = TenantId::from_hex(&args[1]).map_err(|e| e.to_string())?;
+    let repository = RepositoryId::from_hex(&args[2]).map_err(|e| e.to_string())?;
+
+    let mut trusted = false;
+    let mut format = None;
+    let mut remotes: Vec<SocketAddr> = Vec::new();
+    let mut token_file: Option<PathBuf> = None;
+    let mut principal: Option<PrincipalId> = None;
+    let mut key: Option<Key> = None;
+    let mut allow_ref_updates = false;
+    let mut raw_refs = Vec::new();
+    let mut raw_expects = Vec::new();
+    let mut inv_mode_str: Option<String> = None;
+    let mut iblt_cells: Option<usize> = None;
+    let mut bloom_bits: Option<u32> = None;
+    let mut no_compact_v2 = false;
+    let mut no_compression = false;
+    let mut fallback_trigger = None;
+    let mut telemetry_samples = Vec::new();
+    let mut probe_timeout_ms: Option<u64> = None;
+    let mut transfer_timeout_secs: Option<u64> = None;
+
+    let mut cursor = 3;
+    while cursor < args.len() {
+        let flag = args[cursor].as_str();
+        cursor += 1;
+        match flag {
+            "--trusted-local" => {
+                if trusted {
+                    return Err("duplicate --trusted-local".into());
+                }
+                trusted = true;
+            }
+            "--key-stdin" => set_once(&mut key, Key::Stdin, flag)?,
+            "--allow-ref-updates" => {
+                if allow_ref_updates {
+                    return Err("duplicate --allow-ref-updates".into());
+                }
+                allow_ref_updates = true;
+            }
+            "--no-compact-v2" => {
+                if no_compact_v2 {
+                    return Err("duplicate --no-compact-v2".into());
+                }
+                no_compact_v2 = true;
+            }
+            "--no-compression" => {
+                if no_compression {
+                    return Err("duplicate --no-compression".into());
+                }
+                no_compression = true;
+            }
+            _ => {
+                let value = args
+                    .get(cursor)
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                cursor += 1;
+                match flag {
+                    "--object-format" => set_once(
+                        &mut format,
+                        match value.as_str() {
+                            "sha1" => GitHashAlgorithm::Sha1,
+                            "sha256" => GitHashAlgorithm::Sha256,
+                            _ => return Err("object format must be sha1 or sha256".into()),
+                        },
+                        flag,
+                    )?,
+                    "--remote" => {
+                        if remotes.len() >= 16 {
+                            return Err("at most 16 --remote endpoints are supported".into());
+                        }
+                        let addr: SocketAddr = value
+                            .parse()
+                            .map_err(|_| format!("invalid --remote address '{value}'"))?;
+                        remotes.push(addr);
+                    }
+                    "--token-file" => {
+                        if value.is_empty() {
+                            return Err("--token-file must be nonempty".into());
+                        }
+                        set_once(&mut token_file, PathBuf::from(value), flag)?;
+                    }
+                    "--principal" => set_once(
+                        &mut principal,
+                        PrincipalId::from_hex(value).map_err(|e| e.to_string())?,
+                        flag,
+                    )?,
+                    "--idempotency-key" => {
+                        let bytes = value.as_bytes();
+                        if bytes.is_empty() || bytes.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+                            return Err("key must contain 1..256 bytes".into());
+                        }
+                        set_once(&mut key, Key::Bytes(bytes.to_vec()), flag)?;
+                    }
+                    "--ref" => {
+                        if raw_refs.len() == MAX_ADMISSION_COMMANDS {
+                            return Err("too many --ref values".into());
+                        }
+                        raw_refs.push(value.clone());
+                    }
+                    "--expect" => {
+                        if raw_expects.len() == MAX_ADMISSION_COMMANDS {
+                            return Err("too many --expect values".into());
+                        }
+                        raw_expects.push(value.clone());
+                    }
+                    "--inventory-mode" => {
+                        set_once(&mut inv_mode_str, value.clone(), flag)?;
+                    }
+                    "--iblt-cells" => {
+                        let n: usize = value
+                            .parse()
+                            .map_err(|_| "invalid --iblt-cells integer".to_owned())?;
+                        set_once(&mut iblt_cells, n, flag)?;
+                    }
+                    "--bloom-bits" => {
+                        let n: u32 = value
+                            .parse()
+                            .map_err(|_| "invalid --bloom-bits integer".to_owned())?;
+                        set_once(&mut bloom_bits, n, flag)?;
+                    }
+                    "--fallback-trigger" => {
+                        set_once(&mut fallback_trigger, parse_fallback_trigger(value)?, flag)?;
+                    }
+                    "--telemetry-sample" => {
+                        if telemetry_samples.len() >= 1024 {
+                            return Err("too many --telemetry-sample values".into());
+                        }
+                        let seq = (telemetry_samples.len() + 1) as u64;
+                        telemetry_samples.push(parse_telemetry_sample(value, seq)?);
+                    }
+                    "--probe-timeout-ms" => {
+                        let ms: u64 = value
+                            .parse()
+                            .map_err(|_| "invalid --probe-timeout-ms integer".to_owned())?;
+                        if ms == 0 || ms > 600_000 {
+                            return Err("--probe-timeout-ms must be in 1..=600000".into());
+                        }
+                        set_once(&mut probe_timeout_ms, ms, flag)?;
+                    }
+                    "--transfer-timeout-secs" => {
+                        let s: u64 = value
+                            .parse()
+                            .map_err(|_| "invalid --transfer-timeout-secs integer".to_owned())?;
+                        if s == 0 || s > 3600 {
+                            return Err("--transfer-timeout-secs must be in 1..=3600".into());
+                        }
+                        set_once(&mut transfer_timeout_secs, s, flag)?;
+                    }
+                    _ => return Err(format!("unknown fetch-atp option {flag}")),
+                }
+            }
+        }
+    }
+
+    if !trusted {
+        return Err("--trusted-local is required for fetch-atp".into());
+    }
+    if remotes.is_empty() {
+        return Err("at least one --remote <ip:port> is required".into());
+    }
+    let token_file = token_file.ok_or_else(|| "missing --token-file <path>".to_owned())?;
+    let principal = principal.ok_or_else(|| "missing --principal <id>".to_owned())?;
+    let key = key.ok_or_else(|| "missing --idempotency-key or --key-stdin".to_owned())?;
+    if !allow_ref_updates {
+        return Err("--allow-ref-updates is required for fetch-atp".into());
+    }
+
+    let format = format.unwrap_or(GitHashAlgorithm::Sha1);
+    let mut references = Vec::with_capacity(raw_refs.len());
+    let mut seen_refs = BTreeSet::new();
+    for raw in &raw_refs {
+        let r = parse_ref(raw)?;
+        if !seen_refs.insert(r.clone()) {
+            return Err("duplicate --ref value".into());
+        }
+        references.push(r);
+    }
+
+    let expectations = if raw_expects.is_empty() {
+        None
+    } else {
+        let mut parsed = Vec::with_capacity(raw_expects.len());
+        let mut seen = BTreeSet::new();
+        for raw in &raw_expects {
+            let (name_str, old_str) = raw.split_once('=').ok_or_else(|| {
+                "expectation must be refs/name=old-oid or refs/name=absent".to_owned()
+            })?;
+            let name = parse_ref(name_str)?;
+            if !seen.insert(name.clone()) {
+                return Err("duplicate --expect reference".into());
+            }
+            let old = if old_str == "absent" {
+                None
+            } else {
+                Some(parse_oid(format, old_str)?)
+            };
+            parsed.push((name, old));
+        }
+        Some(parsed)
+    };
+
+    let inventory_mode = match inv_mode_str.as_deref().unwrap_or("compact") {
+        "compact" => AtpInventoryMode::CompactSegment { iblt_cells },
+        "iblt" => AtpInventoryMode::CompactSegment {
+            iblt_cells: Some(iblt_cells.unwrap_or(256)),
+        },
+        "exact" => AtpInventoryMode::ExactObjects,
+        "bloom" => AtpInventoryMode::ProbabilisticBloom {
+            bit_count: bloom_bits.unwrap_or(1024),
+        },
+        other => {
+            return Err(format!(
+                "unknown --inventory-mode '{other}'; expected compact, iblt, exact, or bloom"
+            ));
+        }
+    };
+
+    Ok(FetchAtpOptions {
+        storage,
+        tenant,
+        repository,
+        format,
+        remotes,
+        token_file,
+        principal,
+        key,
+        references,
+        expectations,
+        inventory_mode,
+        prefer_compact_v2: !no_compact_v2,
+        allow_compression: !no_compression,
+        fallback_trigger,
+        telemetry_samples,
+        probe_timeout: Duration::from_millis(probe_timeout_ms.unwrap_or(10_000)),
+        transfer_timeout: Duration::from_secs(transfer_timeout_secs.unwrap_or(60)),
+    })
+}
+
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
     if args.len() == 2 && args[1] == "--help" {
         writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(0);
+    }
+    if args.first().is_some_and(|a| a == "atp-sync") {
+        return run_fetch_atp(&args[1..]);
     }
     let options = parse_atp(args)?;
     match options.kind {
@@ -374,22 +860,225 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     }
 }
 
-fn open_node(options: &AtpOptions) -> Result<OneNode, String> {
+/// Top-level `fg serve-atp` entrypoint.
+pub(crate) fn run_serve_atp(args: &[String]) -> Result<u8, String> {
+    if args == ["--help"] {
+        writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    let options = parse_serve_atp(args)?;
+    let token = AtpBearerToken::from_file(&options.token_file).map_err(|e| e.to_string())?;
+    let node = open_node_parts(
+        &options.storage,
+        options.tenant,
+        options.repository,
+        options.format,
+    )?;
+    let mut cfg = AtpTcpServerConfig::new(options.listen, token);
+    cfg.ready_file = options.ready_file;
+    cfg.max_sessions = options.max_sessions;
+    cfg.session_timeout = options.session_timeout;
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(Notify::new());
+    let stats =
+        node.runtime()
+            .block_on(node.serve_atp_tcp_in(cfg, shutdown, shutdown_notify, None));
+    let close = node.shutdown().err().map(|e| e.to_string());
+    let stats = stats.map_err(|e| e.to_string())?;
+    let line = format!(
+        "{{\"schema\":\"frankengit.cli.atp_serve.v1\",\"listen\":{},\"accepted_connections\":{},\"probe_requests\":{},\"export_requests\":{},\"repair_requests\":{},\"fallback_requests\":{},\"unauthorized_rejections\":{},\"bytes_sent\":{},\"bytes_received\":{},\"node_closed\":{}}}",
+        quote(&stats.local_addr.to_string()),
+        stats.accepted_connections,
+        stats.probe_requests,
+        stats.export_requests,
+        stats.repair_requests,
+        stats.fallback_requests,
+        stats.unauthorized_rejections,
+        stats.bytes_sent,
+        stats.bytes_received,
+        close.is_none(),
+    );
+    writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+    if let Some(error) = close {
+        return Err(error);
+    }
+    Ok(0)
+}
+
+/// Top-level `fg fetch-atp` (and `fg bundle atp-sync`) entrypoint.
+pub(crate) fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
+    if args == ["--help"] {
+        writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
+    let options = parse_fetch_atp(args)?;
+    let token = AtpBearerToken::from_file(&options.token_file).map_err(|e| e.to_string())?;
+    let key = IdempotencyKey::new(key_bytes(&options.key, &mut std::io::stdin().lock())?)
+        .map_err(|e| e.to_string())?;
+    let session = LoopbackReceiveSession::authenticated(options.principal, key);
+
+    let endpoints: Vec<AtpRemoteEndpoint> = options
+        .remotes
+        .iter()
+        .enumerate()
+        .map(|(idx, &addr)| {
+            AtpRemoteEndpoint::direct_tcp(
+                PathId::new((idx + 1) as u32),
+                addr,
+                token.clone(),
+                u16::try_from(idx + 1).unwrap_or(u16::MAX),
+                format!("remote-{}", idx + 1),
+            )
+        })
+        .collect();
+
+    let mut gate = PolicyGate::all_clear();
+    if let Some(trigger) = options.fallback_trigger {
+        gate.set(trigger);
+    }
+    let mut query = AtpRemoteFetchQuery::new(endpoints);
+    query.references = options.references;
+    query.inventory_mode = options.inventory_mode;
+    query.prefer_compact_v2 = options.prefer_compact_v2;
+    query.allow_compression = options.allow_compression;
+    query.adaptive_gate = gate;
+    query.extra_telemetry_samples = options.telemetry_samples;
+    query.probe_timeout = options.probe_timeout;
+    query.transfer_timeout = options.transfer_timeout;
+    query.expectations_override = options.expectations;
+
+    let node = open_node_parts(
+        &options.storage,
+        options.tenant,
+        options.repository,
+        options.format,
+    )?;
+    let request = fgit_cli::command_request_context(&node);
+    let outcome = node
+        .runtime()
+        .block_on(node.fetch_atp_remote_in(&request, &session, query));
+    let close = node.shutdown().err().map(|e| e.to_string());
+    let outcome = outcome.map_err(|e| e.to_string())?;
+
+    let command = outcome
+        .admission
+        .commands
+        .first()
+        .ok_or_else(|| "missing admission outcome".to_owned())?;
+    let tx_id: TxId = command.tx_id;
+    let terminal: &TerminalOutcome = &command.terminal;
+    let committed = matches!(terminal.outcome, DecisionOutcome::Committed { .. });
+    let r = &outcome.receipt;
+    let t = &outcome.telemetry;
+    let started_json = join_u32_json(
+        outcome
+            .race_report
+            .receipt
+            .started()
+            .iter()
+            .map(|p| p.get()),
+    );
+    let drained_json = join_u32_json(
+        outcome
+            .race_report
+            .receipt
+            .drained_losers()
+            .iter()
+            .map(|p| p.get()),
+    );
+    let winning_path_json = outcome
+        .race_report
+        .receipt
+        .winner()
+        .map_or_else(|| "null".to_owned(), |p| p.get().to_string());
+    let fallback_label = r
+        .controller_fallback
+        .map_or_else(|| "none".to_owned(), |f| format!("{f:?}"));
+
+    let line = format!(
+        "{{\"schema\":\"frankengit.cli.atp_fetch.v1\",\"tx_id\":{},\"decision_sequence\":{},\"command_committed\":{},\"outcome\":{},\"source_head\":{},\"reference_count\":{},\"staged_objects\":{},\"reused_objects\":{},\"closure_objects\":{},\"plan_kind\":{},\"winning_path\":{},\"started_paths\":[{}],\"drained_loser_paths\":[{}],\"winning_rtt_micros\":{},\"loser_drain_micros\":{},\"losers_quiescent\":{},\"cusum_high\":{},\"cusum_low\":{},\"cusum_alarmed\":{},\"e_process_wealth_ppm\":{},\"e_process_alarmed\":{},\"controller_fallback\":{},\"used_pack_fallback\":{},\"telemetry_samples\":{},\"telemetry_evidence_digest\":{},\"inventory_wire_bytes\":{},\"package_wire_bytes\":{},\"wire_bytes\":{},\"repair_rounds\":{},\"recovered_abandoned_effects\":{},\"replayed_from_persisted_receipt\":{},\"settled_effects\":{},\"cache_hits\":{},\"cache_writes\":{},\"node_closed\":{}}}",
+        quote(&tx_id.to_string()),
+        terminal.decision_sequence.get(),
+        committed,
+        quote(&describe(tx_id, terminal)),
+        quote(&r.source_head.to_string()),
+        r.reference_count,
+        r.staged().len(),
+        r.reused_verified().len(),
+        r.closure().len(),
+        quote(r.plan_kind_label()),
+        winning_path_json,
+        started_json,
+        drained_json,
+        r.winning_rtt_micros,
+        r.loser_drain_micros,
+        r.losers_quiescent,
+        t.cusum_high,
+        t.cusum_low,
+        t.cusum_alarmed,
+        t.e_process_wealth_ppm,
+        t.e_process_alarmed,
+        quote(&fallback_label),
+        outcome.used_pack_fallback,
+        t.samples_observed,
+        quote(&hex_bytes(&t.evidence_digest)),
+        outcome.inventory_wire_bytes,
+        outcome.package_wire_bytes,
+        outcome.total_wire_bytes,
+        outcome.repair_rounds,
+        outcome.recovered_abandoned_effects,
+        r.replayed_from_persisted_receipt,
+        r.settled_effects(),
+        r.cache_hits,
+        r.cache_writes,
+        close.is_none(),
+    );
+    write_terminal_receipt(&mut std::io::stdout().lock(), &line, tx_id, terminal)?;
+    if let Some(error) = close {
+        return Err(format!(
+            "{}; node close failed: {error}",
+            describe(tx_id, terminal)
+        ));
+    }
+    Ok(if committed { 0 } else { 3 })
+}
+
+fn open_node_parts(
+    storage: &PathBuf,
+    tenant: TenantId,
+    repository: RepositoryId,
+    format: GitHashAlgorithm,
+) -> Result<OneNode, String> {
     let mut node = OneNode::open_existing(
-        NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
-            .with_object_format(options.format),
+        NodeConfig::new(storage.clone(), tenant, repository).with_object_format(format),
     )
     .map_err(|e| e.to_string())?;
-    node.bring_into_service_at_current_head().map(|_| ())
+    node.bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|e| e.to_string())?;
     Ok(node)
 }
 
+fn open_node(options: &AtpOptions) -> Result<OneNode, String> {
+    open_node_parts(
+        &options.storage,
+        options.tenant,
+        options.repository,
+        options.format,
+    )
+}
+
 fn run_inventory(options: &AtpOptions) -> Result<u8, String> {
     require_absent(&options.path)?;
-    let mode = match options.bloom_bits {
-        Some(bit_count) => AtpInventoryMode::ProbabilisticBloom { bit_count },
-        None => AtpInventoryMode::ExactObjects,
+    let mode = if options.compact_inventory || options.iblt_cells.is_some() {
+        AtpInventoryMode::CompactSegment {
+            iblt_cells: options.iblt_cells,
+        }
+    } else if let Some(bit_count) = options.bloom_bits {
+        AtpInventoryMode::ProbabilisticBloom { bit_count }
+    } else {
+        AtpInventoryMode::ExactObjects
     };
     let node = open_node(options)?;
     let request = fgit_cli::command_request_context(&node);
@@ -410,6 +1099,10 @@ fn run_inventory(options: &AtpOptions) -> Result<u8, String> {
         AtpInventoryMode::ProbabilisticBloom { bit_count } => {
             format!("probabilistic_bloom:{bit_count}")
         }
+        AtpInventoryMode::CompactSegment { iblt_cells: None } => "compact_segment".to_owned(),
+        AtpInventoryMode::CompactSegment {
+            iblt_cells: Some(cells),
+        } => format!("compact_segment_iblt:{cells}"),
     };
     let line = format!(
         "{{\"schema\":\"frankengit.cli.atp_inventory.v1\",\"authority_head\":{},\"visible_object_count\":{},\"mode\":{},\"wire_bytes\":{},\"output\":{}}}",
@@ -442,6 +1135,8 @@ fn run_export(options: &AtpOptions) -> Result<u8, String> {
             regime_samples_ppm: Vec::new(),
             enable_compression: !options.no_compression,
         },
+        prefer_compact_v2: options.prefer_compact_v2,
+        telemetry_samples: options.telemetry_samples.clone(),
         limits: default_atp_transfer_limits(),
         ..AtpExportQuery::default()
     };
@@ -459,13 +1154,21 @@ fn run_export(options: &AtpOptions) -> Result<u8, String> {
         return Err(error);
     }
     let r = &output.receipt;
-    let plan_kind = plan_kind_label(r.plan.plan_kind());
+    let plan_kind = if r.compact_v2 {
+        if r.payload_count == 0 {
+            "already_in_sync"
+        } else {
+            "compact_delta_segment"
+        }
+    } else {
+        plan_kind_label(r.plan.plan_kind())
+    };
     let fallback_label = r
         .controller_fallback
         .map(|f| format!("{:?}", f.trigger()))
         .unwrap_or_else(|| "none".to_owned());
     let line = format!(
-        "{{\"schema\":\"frankengit.cli.atp_export.v1\",\"source_head\":{},\"reference_count\":{},\"manifest_object_count\":{},\"payload_count\":{},\"compressed_payload_count\":{},\"total_logical_bytes\":{},\"wire_bytes\":{},\"plan_kind\":{},\"controller_fallback\":{},\"settled_effects\":{},\"cache_hits\":{},\"manifest_digest\":{},\"output\":{}}}",
+        "{{\"schema\":\"frankengit.cli.atp_export.v1\",\"source_head\":{},\"reference_count\":{},\"manifest_object_count\":{},\"payload_count\":{},\"compressed_payload_count\":{},\"total_logical_bytes\":{},\"wire_bytes\":{},\"compact_v2\":{},\"plan_kind\":{},\"controller_fallback\":{},\"cusum_high\":{},\"cusum_alarmed\":{},\"e_process_wealth_ppm\":{},\"e_process_alarmed\":{},\"telemetry_samples\":{},\"telemetry_evidence_digest\":{},\"settled_effects\":{},\"cache_hits\":{},\"manifest_digest\":{},\"output\":{}}}",
         quote(&r.source_head.to_string()),
         r.reference_count,
         r.manifest_object_count,
@@ -473,8 +1176,15 @@ fn run_export(options: &AtpOptions) -> Result<u8, String> {
         r.compressed_payload_count,
         r.total_logical_bytes,
         r.wire_bytes_len,
+        r.compact_v2,
         quote(plan_kind),
         quote(&fallback_label),
+        r.telemetry.cusum_high,
+        r.telemetry.cusum_alarmed,
+        r.telemetry.e_process_wealth_ppm,
+        r.telemetry.e_process_alarmed,
+        r.telemetry.samples_observed,
+        quote(&hex_bytes(&r.telemetry.evidence_digest)),
         r.actor.settled_effects(),
         r.cache_hits,
         quote(&hex_bytes(&r.manifest_digest)),
@@ -574,19 +1284,22 @@ fn run_import(options: &AtpOptions) -> Result<u8, String> {
             let terminal: &TerminalOutcome = &command.terminal;
             let committed = matches!(terminal.outcome, DecisionOutcome::Committed { .. });
             let line = format!(
-                "{{\"schema\":\"frankengit.cli.atp_import.v1\",\"repair_required\":false,\"tx_id\":{},\"decision_sequence\":{},\"command_committed\":{},\"outcome\":{},\"source_head\":{},\"reference_count\":{},\"staged_objects\":{},\"reused_objects\":{},\"closure_objects\":{},\"plan_kind\":{},\"wire_bytes\":{},\"settled_effects\":{},\"cache_hits\":{},\"cache_writes\":{},\"node_closed\":{}}}",
+                "{{\"schema\":\"frankengit.cli.atp_import.v1\",\"repair_required\":false,\"tx_id\":{},\"decision_sequence\":{},\"command_committed\":{},\"outcome\":{},\"source_head\":{},\"reference_count\":{},\"staged_objects\":{},\"reused_objects\":{},\"closure_objects\":{},\"plan_kind\":{},\"wire_bytes\":{},\"winning_rtt_micros\":{},\"loser_drain_micros\":{},\"replayed_from_persisted_receipt\":{},\"settled_effects\":{},\"cache_hits\":{},\"cache_writes\":{},\"node_closed\":{}}}",
                 quote(&tx_id.to_string()),
                 terminal.decision_sequence.get(),
                 committed,
                 quote(&describe(tx_id, terminal)),
                 quote(&receipt.source_head.to_string()),
                 receipt.reference_count,
-                receipt.reconstruction.staged().len(),
-                receipt.reconstruction.reused_verified().len(),
-                receipt.reconstruction.closure().len(),
-                quote(plan_kind_label(receipt.plan.plan_kind())),
+                receipt.staged().len(),
+                receipt.reused_verified().len(),
+                receipt.closure().len(),
+                quote(receipt.plan_kind_label()),
                 receipt.wire_bytes_len,
-                receipt.actor.settled_effects(),
+                receipt.winning_rtt_micros,
+                receipt.loser_drain_micros,
+                receipt.replayed_from_persisted_receipt,
+                receipt.settled_effects(),
                 receipt.cache_hits,
                 receipt.cache_writes,
                 close.is_none(),
@@ -610,6 +1323,10 @@ const fn plan_kind_label(kind: TransferPlanKind) -> &'static str {
         TransferPlanKind::UniqueContentDelta => "unique_content_delta",
         TransferPlanKind::FullClosureFallback(_) => "full_closure_fallback",
     }
+}
+
+fn join_u32_json(iter: impl Iterator<Item = u32>) -> String {
+    iter.map(|v| v.to_string()).collect::<Vec<_>>().join(",")
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -643,6 +1360,21 @@ mod tests {
         let inv = parse_atp(&base).expect("valid inventory options");
         assert_eq!(inv.bloom_bits, Some(256));
 
+        let compact_inv = vec![
+            "atp-inventory".to_owned(),
+            "/tmp/storage".to_owned(),
+            tenant.clone(),
+            repo.clone(),
+            "/tmp/inv2.atp".to_owned(),
+            "--trusted-local".to_owned(),
+            "--compact".to_owned(),
+            "--iblt-cells".to_owned(),
+            "128".to_owned(),
+        ];
+        let parsed_compact = parse_atp(&compact_inv).expect("valid compact inventory options");
+        assert!(parsed_compact.compact_inventory);
+        assert_eq!(parsed_compact.iblt_cells, Some(128));
+
         let mut no_trust = base.clone();
         no_trust.retain(|arg| arg != "--trusted-local");
         assert!(parse_atp(&no_trust).is_err());
@@ -654,26 +1386,32 @@ mod tests {
             repo.clone(),
             "/tmp/pkg.atp".to_owned(),
             "--trusted-local".to_owned(),
+            "--compact-v2".to_owned(),
             "--fallback-trigger".to_owned(),
             "regime-alarm".to_owned(),
+            "--telemetry-sample".to_owned(),
+            "900000:1".to_owned(),
             "--no-compression".to_owned(),
         ];
         let parsed_export = parse_atp(&export).expect("valid export options");
+        assert!(parsed_export.prefer_compact_v2);
         assert_eq!(
             parsed_export.fallback_trigger,
             Some(FallbackTrigger::RegimeAlarm)
         );
+        assert_eq!(parsed_export.telemetry_samples.len(), 1);
+        assert!(parsed_export.telemetry_samples[0].fault_observed);
         assert!(parsed_export.no_compression);
 
         let import = vec![
             "atp-import".to_owned(),
             "/tmp/storage".to_owned(),
-            tenant,
-            repo,
+            tenant.clone(),
+            repo.clone(),
             "/tmp/pkg.atp".to_owned(),
             "--trusted-local".to_owned(),
             "--principal".to_owned(),
-            principal,
+            principal.clone(),
             "--idempotency-key".to_owned(),
             "retry-key-1".to_owned(),
             "--allow-ref-updates".to_owned(),
@@ -683,5 +1421,50 @@ mod tests {
         let parsed_import = parse_atp(&import).expect("valid import options");
         assert_eq!(parsed_import.expectations.len(), 1);
         assert!(parsed_import.expectations[0].1.is_none());
+
+        let serve = vec![
+            "/tmp/storage".to_owned(),
+            tenant.clone(),
+            repo.clone(),
+            "--trusted-local".to_owned(),
+            "--listen".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--token-file".to_owned(),
+            "/tmp/tok".to_owned(),
+            "--max-sessions".to_owned(),
+            "4".to_owned(),
+        ];
+        let parsed_serve = parse_serve_atp(&serve).expect("valid serve-atp options");
+        assert_eq!(parsed_serve.max_sessions, Some(4));
+
+        let fetch = vec![
+            "/tmp/storage".to_owned(),
+            tenant,
+            repo,
+            "--trusted-local".to_owned(),
+            "--remote".to_owned(),
+            "127.0.0.1:19001".to_owned(),
+            "--remote".to_owned(),
+            "127.0.0.1:19002".to_owned(),
+            "--token-file".to_owned(),
+            "/tmp/tok".to_owned(),
+            "--principal".to_owned(),
+            principal,
+            "--idempotency-key".to_owned(),
+            "fetch-1".to_owned(),
+            "--allow-ref-updates".to_owned(),
+            "--inventory-mode".to_owned(),
+            "iblt".to_owned(),
+            "--iblt-cells".to_owned(),
+            "256".to_owned(),
+        ];
+        let parsed_fetch = parse_fetch_atp(&fetch).expect("valid fetch-atp options");
+        assert_eq!(parsed_fetch.remotes.len(), 2);
+        assert_eq!(
+            parsed_fetch.inventory_mode,
+            AtpInventoryMode::CompactSegment {
+                iblt_cells: Some(256)
+            }
+        );
     }
 }

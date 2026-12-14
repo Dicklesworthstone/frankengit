@@ -10,9 +10,7 @@ use super::merge_apply::preparation::{publish_new_bundle, require_absent};
 use super::publication_support::{describe, quote, read_bundle, set_once, write_terminal_receipt};
 use fgit_authority::{IdempotencyKey, MAX_IDEMPOTENCY_KEY_BYTES, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId,
-};
+use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
@@ -151,6 +149,14 @@ fn key_bytes(key: &Key, input: &mut impl Read) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
+pub fn run_serve_atp(args: &[String]) -> Result<u8, String> {
+    atp::run_serve_atp(args)
+}
+
+pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
+    atp::run_fetch_atp(args)
+}
+
 pub fn run(args: &[String]) -> Result<u8, String> {
     if args.first().is_some_and(|arg| arg == "import")
         && (stream_import::requested(args)
@@ -173,7 +179,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     if args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            "atp-inventory" | "atp-export" | "atp-repair" | "atp-import"
+            "atp-inventory" | "atp-export" | "atp-repair" | "atp-import" | "atp-sync"
         )
     }) {
         return atp::run(args);
@@ -242,7 +248,8 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         ),
     }
     let operation = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         if let (Some(bytes), Some(session)) = (&bytes, &session) {

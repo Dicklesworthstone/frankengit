@@ -20,12 +20,16 @@ use fgit_types::{
     RefName, RepositoryAuthorityHeadId, RepositoryId,
 };
 
+use super::reconcile::{CompactSegmentInventory, IbltSummary, MAX_BASIS_TIPS};
+
 pub const MAX_ATP_WIRE_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_ATP_REFS: usize = 4096;
 pub const MAX_ATP_REF_NAME_BYTES: usize = 4096;
 
 const INVENTORY_MAGIC: &[u8; 8] = b"FGATPI01";
+const COMPACT_INVENTORY_MAGIC: &[u8; 8] = b"FGATPI02";
 const PACKAGE_MAGIC: &[u8; 8] = b"FGATPP01";
+const COMPACT_PACKAGE_MAGIC: &[u8; 8] = b"FGATPP02";
 const REPAIR_MAGIC: &[u8; 8] = b"FGATPR01";
 const CHECKSUM_BYTES: usize = 32;
 
@@ -59,6 +63,7 @@ pub enum AtpWireError {
     DeflateFailed,
     InflateFailed,
     CorruptPayloadEncoding,
+    MissingThinBase(GitOid),
     Atp(String),
 }
 
@@ -91,6 +96,9 @@ impl std::fmt::Display for AtpWireError {
                     "decoded payload length disagrees with declared logical size"
                 )
             }
+            Self::MissingThinBase(oid) => {
+                write!(f, "thin delta references absent local base object {oid}")
+            }
             Self::Atp(detail) => write!(f, "ATP wire invariant rejected: {detail}"),
         }
     }
@@ -98,7 +106,7 @@ impl std::fmt::Display for AtpWireError {
 
 impl std::error::Error for AtpWireError {}
 
-/// Decoded receiver inventory summary sent to the source before ATP-Git export.
+/// Decoded receiver inventory summary sent to the source before ATP-Git export (v1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireInventoryEnvelope {
     pub repository_id: RepositoryId,
@@ -106,6 +114,46 @@ pub struct WireInventoryEnvelope {
     pub receiver_peer: PeerIdentity,
     pub authority_head: RepositoryAuthorityHeadId,
     pub have: HaveSummary,
+}
+
+/// Compact v2 receiver inventory (`FGATPI02`) carrying basis tips, closure
+/// commitment digest, and optional bounded IBLT for 1-RTT set reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireCompactInventory {
+    pub repository_id: RepositoryId,
+    pub object_format: GitHashAlgorithm,
+    pub receiver_peer: PeerIdentity,
+    pub authority_head: RepositoryAuthorityHeadId,
+    pub inventory: CompactSegmentInventory,
+}
+
+/// Unified decoded receiver inventory (v1 `FGATPI01` or compact v2 `FGATPI02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireDecodedInventory {
+    V1(WireInventoryEnvelope),
+    V2(WireCompactInventory),
+}
+
+/// Compact v2 delta-segment transfer package (`FGATPP02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireCompactTransferPackage {
+    pub repository_id: RepositoryId,
+    pub object_format: GitHashAlgorithm,
+    pub source_peer: PeerIdentity,
+    pub source_head: RepositoryAuthorityHeadId,
+    pub controller_fallback: Option<FallbackTrigger>,
+    pub total_closure_objects: u32,
+    pub advertised_refs: Vec<(RefName, GitOid)>,
+    pub segment_compressed: bool,
+    pub segment_uncompressed_len: u32,
+    pub segment_bytes: Vec<u8>,
+}
+
+/// Unified decoded transfer package (v1 `FGATPP01` or compact v2 `FGATPP02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WireDecodedPackage {
+    V1(WireTransferPackage),
+    V2(WireCompactTransferPackage),
 }
 
 /// One wire-encoded object descriptor inside an ATP transfer package.
@@ -286,6 +334,236 @@ pub fn decode_inventory(
         authority_head,
         have,
     })
+}
+
+pub fn encode_compact_inventory(envelope: &WireCompactInventory) -> Result<Vec<u8>, AtpWireError> {
+    if envelope.inventory.basis_tips.len() > MAX_BASIS_TIPS {
+        return Err(AtpWireError::LimitExceeded("basis tips"));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(COMPACT_INVENTORY_MAGIC);
+    out.extend_from_slice(envelope.repository_id.as_bytes());
+    out.push(encode_format(envelope.object_format));
+    out.extend_from_slice(envelope.receiver_peer.as_bytes());
+    write_head_id(&mut out, envelope.authority_head);
+    out.extend_from_slice(&envelope.inventory.closure_digest);
+    out.extend_from_slice(&envelope.inventory.visible_object_count.to_be_bytes());
+    write_u32(
+        &mut out,
+        envelope.inventory.basis_tips.len(),
+        "basis tip count",
+    )?;
+    for tip in &envelope.inventory.basis_tips {
+        if tip.algorithm() != envelope.object_format {
+            return Err(AtpWireError::InvalidFormat(encode_format(tip.algorithm())));
+        }
+        out.extend_from_slice(tip.as_bytes());
+    }
+    match &envelope.inventory.iblt {
+        None => out.push(0),
+        Some(iblt) => {
+            if iblt.format() != envelope.object_format {
+                return Err(AtpWireError::InvalidFormat(encode_format(iblt.format())));
+            }
+            let encoded = iblt.encode_compact()?;
+            out.push(1);
+            write_u32(&mut out, encoded.len(), "iblt bytes")?;
+            out.extend_from_slice(&encoded);
+        }
+    }
+    finalize_envelope(out)
+}
+
+pub fn decode_compact_inventory(bytes: &[u8]) -> Result<WireCompactInventory, AtpWireError> {
+    let body = verify_envelope(bytes, COMPACT_INVENTORY_MAGIC, MAX_ATP_WIRE_BYTES)?;
+    let mut cursor = Cursor::new(body);
+    let repository_id = RepositoryId::from_bytes(cursor.read_array::<16>()?);
+    let object_format = decode_format(cursor.read_u8()?)?;
+    let receiver_peer = PeerIdentity::from_bytes(cursor.read_array::<32>()?);
+    let authority_head = read_head_id(&mut cursor)?;
+    let closure_digest = cursor.read_array::<32>()?;
+    let visible_object_count = cursor.read_u32()?;
+    let tip_count = usize::try_from(cursor.read_u32()?)
+        .map_err(|_| AtpWireError::LimitExceeded("basis tips"))?;
+    if tip_count > MAX_BASIS_TIPS {
+        return Err(AtpWireError::LimitExceeded("basis tips"));
+    }
+    let mut basis_tips = Vec::new();
+    basis_tips
+        .try_reserve_exact(tip_count)
+        .map_err(|_| AtpWireError::LimitExceeded("basis tips allocation"))?;
+    for _ in 0..tip_count {
+        basis_tips.push(read_oid(&mut cursor, object_format)?);
+    }
+    if basis_tips.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(AtpWireError::InvalidObjectOrder);
+    }
+    let iblt = match cursor.read_u8()? {
+        0 => None,
+        1 => {
+            let iblt_len = usize::try_from(cursor.read_u32()?)
+                .map_err(|_| AtpWireError::LimitExceeded("iblt len"))?;
+            if iblt_len > 512 * 1024 {
+                return Err(AtpWireError::LimitExceeded("iblt wire bytes"));
+            }
+            let raw = cursor.read_slice(iblt_len)?;
+            Some(IbltSummary::decode_compact(object_format, raw)?)
+        }
+        other => return Err(AtpWireError::InvalidTag("compact_iblt_flag", other)),
+    };
+    cursor.finish()?;
+    Ok(WireCompactInventory {
+        repository_id,
+        object_format,
+        receiver_peer,
+        authority_head,
+        inventory: CompactSegmentInventory {
+            basis_tips,
+            closure_digest,
+            visible_object_count,
+            iblt,
+        },
+    })
+}
+
+pub fn decode_any_inventory(
+    bytes: &[u8],
+    limits: TransferLimits,
+) -> Result<WireDecodedInventory, AtpWireError> {
+    if bytes.len() < 8 {
+        return Err(AtpWireError::Truncated);
+    }
+    if &bytes[..8] == COMPACT_INVENTORY_MAGIC {
+        return Ok(WireDecodedInventory::V2(decode_compact_inventory(bytes)?));
+    }
+    Ok(WireDecodedInventory::V1(decode_inventory(bytes, limits)?))
+}
+
+pub fn encode_compact_transfer_package(
+    package: &WireCompactTransferPackage,
+) -> Result<Vec<u8>, AtpWireError> {
+    let mut out = Vec::new();
+    out.extend_from_slice(COMPACT_PACKAGE_MAGIC);
+    out.extend_from_slice(package.repository_id.as_bytes());
+    out.push(encode_format(package.object_format));
+    out.extend_from_slice(package.source_peer.as_bytes());
+    write_head_id(&mut out, package.source_head);
+    out.push(encode_fallback_trigger(package.controller_fallback));
+    out.push(u8::from(package.segment_compressed));
+    write_wire_uvarint(&mut out, u64::from(package.total_closure_objects));
+    write_wire_uvarint(&mut out, package.advertised_refs.len() as u64);
+    for (name, target) in &package.advertised_refs {
+        let raw_name = name.as_bytes();
+        write_wire_uvarint(&mut out, raw_name.len() as u64);
+        out.extend_from_slice(raw_name);
+        if target.algorithm() != package.object_format {
+            return Err(AtpWireError::InvalidFormat(encode_format(
+                target.algorithm(),
+            )));
+        }
+        out.extend_from_slice(target.as_bytes());
+    }
+    write_wire_uvarint(&mut out, u64::from(package.segment_uncompressed_len));
+    write_wire_uvarint(&mut out, package.segment_bytes.len() as u64);
+    out.extend_from_slice(&package.segment_bytes);
+    finalize_envelope(out)
+}
+
+pub fn decode_compact_transfer_package(
+    bytes: &[u8],
+    limits: TransferLimits,
+) -> Result<WireCompactTransferPackage, AtpWireError> {
+    let body = verify_envelope(bytes, COMPACT_PACKAGE_MAGIC, MAX_ATP_WIRE_BYTES)?;
+    let mut cursor = Cursor::new(body);
+    let repository_id = RepositoryId::from_bytes(cursor.read_array::<16>()?);
+    let object_format = decode_format(cursor.read_u8()?)?;
+    let source_peer = PeerIdentity::from_bytes(cursor.read_array::<32>()?);
+    let source_head = read_head_id(&mut cursor)?;
+    let controller_fallback = decode_fallback_trigger(cursor.read_u8()?)?;
+    let segment_compressed = match cursor.read_u8()? {
+        0 => false,
+        1 => true,
+        other => return Err(AtpWireError::InvalidTag("segment_compressed", other)),
+    };
+    let total_closure_objects = u32::try_from(cursor.read_uvarint()?)
+        .map_err(|_| AtpWireError::LimitExceeded("closure objects"))?;
+    if total_closure_objects > limits.max_objects() {
+        return Err(AtpWireError::LimitExceeded("closure object count"));
+    }
+    let ref_count =
+        usize::try_from(cursor.read_uvarint()?).map_err(|_| AtpWireError::LimitExceeded("refs"))?;
+    if ref_count > MAX_ATP_REFS {
+        return Err(AtpWireError::LimitExceeded("advertised ref count"));
+    }
+    let mut advertised_refs = Vec::new();
+    advertised_refs
+        .try_reserve_exact(ref_count)
+        .map_err(|_| AtpWireError::LimitExceeded("refs allocation"))?;
+    let mut seen_refs = BTreeSet::new();
+    for _ in 0..ref_count {
+        let name_len = usize::try_from(cursor.read_uvarint()?)
+            .map_err(|_| AtpWireError::LimitExceeded("ref name"))?;
+        if name_len == 0 || name_len > MAX_ATP_REF_NAME_BYTES {
+            return Err(AtpWireError::InvalidRefName);
+        }
+        let raw_name = cursor.read_slice(name_len)?;
+        let name = RefName::try_new(raw_name).map_err(|_| AtpWireError::InvalidRefName)?;
+        if !seen_refs.insert(name.clone()) {
+            return Err(AtpWireError::InvalidObjectOrder);
+        }
+        let target = read_oid(&mut cursor, object_format)?;
+        if target.is_zero() {
+            return Err(AtpWireError::InvalidObjectOrder);
+        }
+        advertised_refs.push((name, target));
+    }
+    if advertised_refs
+        .windows(2)
+        .any(|pair| pair[0].0.as_bytes() >= pair[1].0.as_bytes())
+    {
+        return Err(AtpWireError::InvalidObjectOrder);
+    }
+    let segment_uncompressed_len = u32::try_from(cursor.read_uvarint()?)
+        .map_err(|_| AtpWireError::LimitExceeded("segment uncompressed len"))?;
+    if u64::from(segment_uncompressed_len) > limits.max_total_reconstruction_bytes() {
+        return Err(AtpWireError::LimitExceeded("segment reconstruction budget"));
+    }
+    let seg_len = usize::try_from(cursor.read_uvarint()?)
+        .map_err(|_| AtpWireError::LimitExceeded("segment wire len"))?;
+    if seg_len > MAX_ATP_WIRE_BYTES {
+        return Err(AtpWireError::LimitExceeded("segment wire len"));
+    }
+    let segment_bytes = cursor.read_slice(seg_len)?.to_vec();
+    cursor.finish()?;
+    Ok(WireCompactTransferPackage {
+        repository_id,
+        object_format,
+        source_peer,
+        source_head,
+        controller_fallback,
+        total_closure_objects,
+        advertised_refs,
+        segment_compressed,
+        segment_uncompressed_len,
+        segment_bytes,
+    })
+}
+
+pub fn decode_any_transfer_package(
+    bytes: &[u8],
+    limits: TransferLimits,
+) -> Result<WireDecodedPackage, AtpWireError> {
+    if bytes.len() < 8 {
+        return Err(AtpWireError::Truncated);
+    }
+    if &bytes[..8] == COMPACT_PACKAGE_MAGIC {
+        return Ok(WireDecodedPackage::V2(decode_compact_transfer_package(
+            bytes, limits,
+        )?));
+    }
+    Ok(WireDecodedPackage::V1(decode_transfer_package(
+        bytes, limits,
+    )?))
 }
 
 pub fn encode_transfer_package(package: &WireTransferPackage) -> Result<Vec<u8>, AtpWireError> {
@@ -768,10 +1046,40 @@ impl<'a> Cursor<'a> {
         Ok(u64::from_be_bytes(self.read_array::<8>()?))
     }
 
+    fn read_uvarint(&mut self) -> Result<u64, AtpWireError> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let byte = self.read_u8()?;
+            value |= u64::from(byte & 0x7F)
+                .checked_shl(shift)
+                .ok_or(AtpWireError::LimitExceeded("varint overflow"))?;
+            if (byte & 0x80) == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+        Err(AtpWireError::LimitExceeded("varint too long"))
+    }
+
     fn finish(self) -> Result<(), AtpWireError> {
         if self.offset != self.bytes.len() {
             return Err(AtpWireError::TrailingBytes);
         }
         Ok(())
+    }
+}
+
+fn write_wire_uvarint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
     }
 }

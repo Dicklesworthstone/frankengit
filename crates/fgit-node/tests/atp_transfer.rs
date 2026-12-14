@@ -491,7 +491,7 @@ fn atp_transfer_matches_standard_bundle_objects_and_refs_across_corpus() {
             panic!("exact inventory incremental import must commit without repair");
         };
         assert!(
-            !receipt.reconstruction.reused_verified().is_empty(),
+            !receipt.reused_verified().is_empty(),
             "receiver must reuse its authenticated visible base objects"
         );
         assert_eq!(
@@ -1340,4 +1340,947 @@ fn atp_refusals_and_permitted_twins_enforce_cache_integrity_graph_and_authority_
     source.shutdown().expect("shutdown source");
     receiver.shutdown().expect("shutdown receiver");
     receiver_clean.shutdown().expect("shutdown receiver_clean");
+}
+
+fn spawn_live_atp_server(
+    storage_dir: PathBuf,
+    format: GitHashAlgorithm,
+    token: &str,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<asupersync::sync::Notify>,
+    std::thread::JoinHandle<fgit_node::atp_transfer::network::AtpTcpServerStats>,
+) {
+    use fgit_node::atp_transfer::network::{AtpBearerToken, AtpTcpServerConfig};
+    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shutdown_notify = std::sync::Arc::new(asupersync::sync::Notify::new());
+    let (bound_tx, bound_rx) = std::sync::mpsc::channel();
+    let sd = std::sync::Arc::clone(&shutdown);
+    let sn = std::sync::Arc::clone(&shutdown_notify);
+    let tok = AtpBearerToken::new(token).expect("valid token");
+    let handle = std::thread::spawn(move || {
+        let mut node = OneNode::open_existing(
+            NodeConfig::new(storage_dir, TENANT, REPO)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .expect("open server node");
+        node.bring_into_service_at_current_head()
+            .expect("bring server into service");
+        let cfg = AtpTcpServerConfig::new("127.0.0.1:0".parse().expect("loopback"), tok);
+        let stats = node
+            .runtime()
+            .block_on(node.serve_atp_tcp_in(cfg, sd, sn, Some(bound_tx)))
+            .expect("serve ATP TCP cleanly");
+        node.shutdown().expect("shutdown server node");
+        stats
+    });
+    let addr = bound_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("server bound address");
+    (addr, shutdown, shutdown_notify, handle)
+}
+
+fn spawn_delay_tcp_proxy(
+    target: std::net::SocketAddr,
+    delay: std::time::Duration,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind delay proxy");
+    listener.set_nonblocking(true).expect("nonblocking proxy");
+    let proxy_addr = listener.local_addr().expect("proxy addr");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop_c = std::sync::Arc::clone(&stop);
+    let acc_c = std::sync::Arc::clone(&accepted);
+    let handle = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut client, _)) => {
+                    acc_c.fetch_add(1, Ordering::SeqCst);
+                    let stop_w = std::sync::Arc::clone(&stop_c);
+                    workers.push(std::thread::spawn(move || {
+                        let start = Instant::now();
+                        while !stop_w.load(Ordering::SeqCst) && start.elapsed() < delay {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        if stop_w.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Ok(mut upstream) = std::net::TcpStream::connect_timeout(
+                            &target,
+                            std::time::Duration::from_secs(2),
+                        ) else {
+                            return;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = upstream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let Ok(mut c_read) = client.try_clone() else {
+                            return;
+                        };
+                        let Ok(mut u_write) = upstream.try_clone() else {
+                            return;
+                        };
+                        let pump = std::thread::spawn(move || {
+                            let mut buf = [0_u8; 8192];
+                            while let Ok(n) = c_read.read(&mut buf) {
+                                if n == 0 || u_write.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = u_write.shutdown(std::net::Shutdown::Write);
+                        });
+                        let mut buf = [0_u8; 8192];
+                        while let Ok(n) = upstream.read(&mut buf) {
+                            if n == 0 || client.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = client.shutdown(std::net::Shutdown::Write);
+                        let _ = pump.join();
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+    (proxy_addr, stop, accepted, handle)
+}
+
+fn spawn_counting_listener() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<AtomicUsize>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind counting listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking counting");
+    let addr = listener.local_addr().expect("counting addr");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let stop_c = std::sync::Arc::clone(&stop);
+    let count_c = std::sync::Arc::clone(&count);
+    let handle = std::thread::spawn(move || {
+        while !stop_c.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    count_c.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (addr, stop, count, handle)
+}
+
+fn build_shared_history_git_dirs(
+    root: &Path,
+    format: GitHashAlgorithm,
+    base_commits: usize,
+    extra_commits: usize,
+) -> (PathBuf, PathBuf, GitOid, GitOid) {
+    let base_dir = root.join(format!("git-base-{format:?}"));
+    let full_dir = root.join(format!("git-full-{format:?}"));
+    init_bare_git_dir(&base_dir, format);
+    init_bare_git_dir(&full_dir, format);
+
+    let mut files: Vec<(String, Vec<String>)> = (0..6)
+        .map(|i| {
+            let mut lines = vec![
+                format!("// module {i}"),
+                format!("pub const ID_{i}: u64 = {};", 100 + i),
+            ];
+            for j in 0..32 {
+                lines.push(format!(
+                    "pub fn f_{i}_{j}(v: u64) -> u64 {{ v.wrapping_mul({}).wrapping_add({}) }}",
+                    31 + i + j,
+                    j * 7
+                ));
+            }
+            (format!("src_mod_{i}.rs"), lines)
+        })
+        .collect();
+
+    let mut parent: Option<GitOid> = None;
+    let mut base_tip = None;
+    for step in 1..=(base_commits + extra_commits) {
+        let f_idx = step % files.len();
+        let l_idx = 2 + (step % 32);
+        files[f_idx].1[l_idx] = format!(
+            "pub fn f_{f_idx}_{}(v: u64) -> u64 {{ v.wrapping_mul({}).wrapping_add({}) }} // step {step}",
+            l_idx - 2,
+            31 + step,
+            step * 11
+        );
+        let mut entries = Vec::with_capacity(files.len());
+        for (name, lines) in &files {
+            let body = format!("{}\n", lines.join("\n"));
+            let oid = write_loose_object(
+                &full_dir,
+                format,
+                GitObjectKind::Blob,
+                "blob",
+                body.as_bytes(),
+            );
+            if step <= base_commits {
+                let _ = write_loose_object(
+                    &base_dir,
+                    format,
+                    GitObjectKind::Blob,
+                    "blob",
+                    body.as_bytes(),
+                );
+            }
+            entries.push(("100644", name.clone(), oid));
+        }
+        let tree = write_tree(&full_dir, format, entries.clone());
+        let parents: Vec<GitOid> = parent.into_iter().collect();
+        let commit = write_commit(
+            &full_dir,
+            format,
+            tree,
+            &parents,
+            &format!("commit {step}"),
+            1_760_000_000 + step as u64 * 60,
+        );
+        if step <= base_commits {
+            let _ = write_tree(&base_dir, format, entries);
+            let _ = write_commit(
+                &base_dir,
+                format,
+                tree,
+                &parents,
+                &format!("commit {step}"),
+                1_760_000_000 + step as u64 * 60,
+            );
+            if step == base_commits {
+                base_tip = Some(commit);
+                fs::write(base_dir.join("refs/heads/main"), format!("{commit}\n"))
+                    .expect("write base main");
+            }
+        }
+        parent = Some(commit);
+    }
+    let head_tip = parent.expect("head commit");
+    fs::write(full_dir.join("refs/heads/main"), format!("{head_tip}\n")).expect("write full main");
+    (base_dir, full_dir, base_tip.expect("base tip"), head_tip)
+}
+
+#[test]
+fn networked_atp_multipath_race_drains_slow_loser_and_matches_stock_git_sha1_and_sha256() {
+    use fgit_atp_git::{AtpRefusal, PathAdmission, PathId, TransferAbortReason};
+    use fgit_node::atp_transfer::AtpRemoteFetchQuery;
+    use fgit_node::atp_transfer::broker::PersistedEffectState;
+    use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+    use fgit_node::atp_transfer::network::{AtpBearerToken, AtpNetError};
+
+    let scratch = Scratch::new("live-multipath");
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fmt_dir = scratch.0.join(format!("{format:?}"));
+        let (base_dir, full_dir, base_tip, _head_tip) =
+            build_shared_history_git_dirs(&fmt_dir, format, 12, 8);
+
+        let src_a_dir = fmt_dir.join("src-a");
+        let src_b_dir = fmt_dir.join("src-b");
+        {
+            let node_a = open_fresh_node(&fmt_dir, "src-a", format);
+            import_git_dir_into_node(&node_a, &full_dir, b"seed-src-a");
+            node_a.shutdown().expect("close src-a");
+            let node_b = open_fresh_node(&fmt_dir, "src-b", format);
+            import_git_dir_into_node(&node_b, &full_dir, b"seed-src-b");
+            node_b.shutdown().expect("close src-b");
+        }
+        let expected_snapshot = {
+            let mut n = OneNode::open_existing(
+                NodeConfig::new(src_b_dir.clone(), TENANT, REPO).with_object_format(format),
+            )
+            .expect("open snapshot node");
+            n.bring_into_service_at_current_head().expect("serve");
+            let snap = snapshot_refs_and_objects(&n);
+            n.shutdown().expect("close snapshot");
+            snap
+        };
+
+        let receiver = open_fresh_node(&fmt_dir, "receiver", format);
+        import_git_dir_into_node(&receiver, &base_dir, b"seed-recv");
+        let before_recv = snapshot_refs_and_objects(&receiver);
+
+        let (addr_a, sd_a, sn_a, srv_a_handle) =
+            spawn_live_atp_server(src_a_dir, format, "secret-token-488");
+        let (addr_b, sd_b, sn_b, srv_b_handle) =
+            spawn_live_atp_server(src_b_dir, format, "secret-token-488");
+        let (proxy_a_addr, stop_proxy, _proxy_hits, proxy_handle) =
+            spawn_delay_tcp_proxy(addr_a, std::time::Duration::from_millis(350));
+        let (denied_addr, stop_denied, denied_hits, denied_handle) = spawn_counting_listener();
+
+        // Refusal twin 1: wrong bearer token fails closed with Unauthorized and zero mutation.
+        let wrong_ep = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(1),
+            addr_b,
+            AtpBearerToken::new("wrong-token").expect("tok"),
+            1,
+            "wrong-auth",
+        );
+        let unauth_err = receiver
+            .runtime()
+            .block_on(receiver.fetch_atp_remote_in(
+                &receiver.request_context(),
+                &session("unauth-twin"),
+                AtpRemoteFetchQuery::new(vec![wrong_ep]),
+            ))
+            .expect_err("wrong bearer token must refuse");
+        assert!(matches!(
+            unauth_err,
+            AtpTransferRefusal::Network(AtpNetError::Unauthorized)
+        ));
+        assert_eq!(snapshot_refs_and_objects(&receiver), before_recv);
+
+        // Refusal twin 2: policy-denied endpoint opens ZERO sockets and returns NoEligiblePath.
+        let mut denied_ep = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(9),
+            denied_addr,
+            AtpBearerToken::new("secret-token-488").expect("tok"),
+            1,
+            "privacy-denied",
+        );
+        denied_ep.admission = PathAdmission::PrivacyScopeDenied;
+        let denied_err = receiver
+            .runtime()
+            .block_on(receiver.fetch_atp_remote_in(
+                &receiver.request_context(),
+                &session("denied-twin"),
+                AtpRemoteFetchQuery::new(vec![denied_ep.clone()]),
+            ))
+            .expect_err("all policy-denied paths must refuse");
+        assert!(matches!(
+            denied_err,
+            AtpTransferRefusal::Atp(AtpRefusal::NoEligiblePath)
+        ));
+        assert_eq!(
+            denied_hits.load(Ordering::SeqCst),
+            0,
+            "policy-denied endpoint must NEVER open a TCP socket"
+        );
+
+        // Permitted multipath race: Path 1 (350ms delayed proxy) vs Path 2 (fast direct) + Path 3 (denied).
+        let tok = AtpBearerToken::new("secret-token-488").expect("tok");
+        let ep_slow = AtpRemoteEndpoint::direct_tcp(
+            PathId::new(1),
+            proxy_a_addr,
+            tok.clone(),
+            1,
+            "slow-proxy",
+        );
+        let ep_fast = AtpRemoteEndpoint::direct_tcp(PathId::new(2), addr_b, tok, 2, "fast-direct");
+        let mut ep_denied = denied_ep;
+        ep_denied.path_id = PathId::new(3);
+        let mut fetch_query = AtpRemoteFetchQuery::new(vec![ep_slow, ep_fast, ep_denied]);
+        fetch_query.inventory_mode = AtpInventoryMode::CompactSegment {
+            iblt_cells: Some(256),
+        };
+        let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+        fetch_query.expectations_override = Some(vec![(main_ref, Some(base_tip))]);
+
+        let outcome = receiver
+            .runtime()
+            .block_on(receiver.fetch_atp_remote_in(
+                &receiver.request_context(),
+                &session("live-multipath-win"),
+                fetch_query,
+            ))
+            .expect("live multipath fetch must commit");
+
+        assert!(matches!(
+            outcome.admission.commands[0].terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        assert_eq!(
+            outcome.race_report.receipt.winner(),
+            Some(PathId::new(2)),
+            "fast direct path-2 must beat 350ms delayed path-1 ({format:?})"
+        );
+        assert_eq!(
+            outcome.race_report.receipt.started(),
+            &[PathId::new(1), PathId::new(2)]
+        );
+        assert_eq!(
+            outcome.race_report.receipt.policy_rejected(),
+            &[PathId::new(3)]
+        );
+        assert_eq!(
+            outcome.race_report.receipt.drained_losers(),
+            &[PathId::new(1)]
+        );
+        assert!(outcome.race_report.losers_quiescent);
+        assert!(
+            outcome.race_report.loser_drain_micros < 250_000,
+            "slow loser must cancel and drain promptly before 350ms proxy delay (got {}us)",
+            outcome.race_report.loser_drain_micros
+        );
+        assert_eq!(
+            denied_hits.load(Ordering::SeqCst),
+            0,
+            "policy-rejected path-3 must never open a socket"
+        );
+        assert!(!outcome.used_pack_fallback);
+        assert!(!outcome.telemetry.cusum_alarmed);
+        assert!(!outcome.telemetry.e_process_alarmed);
+        assert!(outcome.telemetry.samples_observed >= 1);
+
+        // Durable broker must have persisted Path 1 as Aborted(RaceLoser) and Path 2 as Acknowledged.
+        let broker = receiver.open_atp_broker().expect("open durable broker");
+        let has_race_loser = broker.effects().values().any(|r| {
+            matches!(
+                r.state,
+                PersistedEffectState::Aborted(TransferAbortReason::RaceLoser)
+            )
+        });
+        let has_acked = broker
+            .effects()
+            .values()
+            .any(|r| matches!(r.state, PersistedEffectState::Acknowledged(_)));
+        assert!(
+            has_race_loser,
+            "durable broker must persist RaceLoser abort"
+        );
+        assert!(has_acked, "durable broker must persist Acknowledged winner");
+
+        assert_eq!(
+            snapshot_refs_and_objects(&receiver),
+            expected_snapshot,
+            "live networked multipath ATP-Git must match source byte-for-byte ({format:?})"
+        );
+
+        stop_proxy.store(true, Ordering::SeqCst);
+        stop_denied.store(true, Ordering::SeqCst);
+        sd_a.store(true, Ordering::SeqCst);
+        sn_a.notify_waiters();
+        sd_b.store(true, Ordering::SeqCst);
+        sn_b.notify_waiters();
+        let _ = proxy_handle.join();
+        let _ = denied_handle.join();
+        let _ = srv_a_handle.join();
+        let stats_b = srv_b_handle.join().expect("join server b");
+        assert_eq!(stats_b.unauthorized_rejections, 1);
+        assert!(stats_b.probe_requests >= 1 && stats_b.export_requests >= 1);
+        receiver.shutdown().expect("shutdown receiver");
+    }
+}
+
+#[test]
+fn live_cusum_and_eprocess_regime_drift_triggers_automatic_deterministic_fallback() {
+    use fgit_atp_git::PathId;
+    use fgit_node::atp_transfer::AtpRemoteFetchQuery;
+    use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+    use fgit_node::atp_transfer::network::AtpBearerToken;
+    use fgit_node::atp_transfer::telemetry::AtpTelemetrySample;
+    use fgit_statistics::PolicySelection;
+
+    let scratch = Scratch::new("live-cusum-eprocess");
+    let format = GitHashAlgorithm::Sha256;
+    let (base_dir, full_dir, base_tip, _head_tip) =
+        build_shared_history_git_dirs(&scratch.0, format, 6, 4);
+
+    let src_dir = scratch.0.join("src");
+    let expected_snapshot = {
+        let src = open_fresh_node(&scratch.0, "src", format);
+        import_git_dir_into_node(&src, &full_dir, b"seed-src");
+        let snap = snapshot_refs_and_objects(&src);
+        src.shutdown().expect("close src");
+        snap
+    };
+
+    let (addr, sd, sn, srv_handle) = spawn_live_atp_server(src_dir, format, "cusum-token");
+    let tok = AtpBearerToken::new("cusum-token").expect("tok");
+    let ep = AtpRemoteEndpoint::direct_tcp(PathId::new(1), addr, tok, 1, "primary");
+    let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+
+    // Healthy permitted twin: low overhead, zero faults -> adaptive candidate stays active.
+    let healthy_recv = open_fresh_node(&scratch.0, "recv-healthy", format);
+    import_git_dir_into_node(&healthy_recv, &base_dir, b"seed-healthy");
+    let mut healthy_query = AtpRemoteFetchQuery::new(vec![ep.clone()]);
+    healthy_query.expectations_override = Some(vec![(main_ref.clone(), Some(base_tip))]);
+    let healthy_out = healthy_recv
+        .runtime()
+        .block_on(healthy_recv.fetch_atp_remote_in(
+            &healthy_recv.request_context(),
+            &session("healthy-twin"),
+            healthy_query,
+        ))
+        .expect("healthy fetch commits");
+    assert!(!healthy_out.used_pack_fallback);
+    assert!(!healthy_out.telemetry.cusum_alarmed);
+    assert!(!healthy_out.telemetry.e_process_alarmed);
+    assert_eq!(healthy_out.telemetry.selection, PolicySelection::Candidate);
+    assert_eq!(snapshot_refs_and_objects(&healthy_recv), expected_snapshot);
+
+    // Regime-drift fault injection: elevated overhead + faults alarm BOTH Cusum & EProcess
+    // and automatically route to deterministic PackFallback with full 7-binding evidence!
+    let drift_recv = open_fresh_node(&scratch.0, "recv-drift", format);
+    import_git_dir_into_node(&drift_recv, &base_dir, b"seed-drift");
+    let mut drift_query = AtpRemoteFetchQuery::new(vec![ep]);
+    drift_query.expectations_override = Some(vec![(main_ref, Some(base_tip))]);
+    drift_query.extra_telemetry_samples = (1..=4)
+        .map(|seq| AtpTelemetrySample {
+            sequence: seq,
+            overhead_ppm: 950_000,
+            fault_observed: true,
+        })
+        .collect();
+    let drift_out = drift_recv
+        .runtime()
+        .block_on(drift_recv.fetch_atp_remote_in(
+            &drift_recv.request_context(),
+            &session("drift-fallback"),
+            drift_query,
+        ))
+        .expect("fallback fetch must still commit cleanly");
+    assert!(
+        drift_out.telemetry.cusum_alarmed,
+        "CUSUM must alarm on regime drift"
+    );
+    assert!(
+        drift_out.telemetry.e_process_alarmed,
+        "anytime-valid e-process must alarm on sustained faults (wealth={})",
+        drift_out.telemetry.e_process_wealth_ppm
+    );
+    assert!(drift_out.telemetry.e_process_wealth_ppm >= 20_000_000);
+    assert_eq!(
+        drift_out.telemetry.selection,
+        PolicySelection::Fallback(FallbackTrigger::RegimeAlarm)
+    );
+    assert!(
+        drift_out.used_pack_fallback,
+        "regime alarm must automatically invoke PackFallback RPC"
+    );
+    assert_eq!(
+        drift_out.receipt.controller_fallback,
+        Some(FallbackTrigger::RegimeAlarm)
+    );
+    assert_ne!(drift_out.telemetry.evidence_digest, [0_u8; 32]);
+    assert_eq!(
+        drift_out.telemetry.evidence.population.as_str(),
+        "atp-git-live-transfer"
+    );
+    assert_eq!(snapshot_refs_and_objects(&drift_recv), expected_snapshot);
+
+    sd.store(true, Ordering::SeqCst);
+    sn.notify_waiters();
+    let stats = srv_handle.join().expect("join server");
+    assert_eq!(stats.fallback_requests, 1);
+    healthy_recv.shutdown().expect("shutdown healthy");
+    drift_recv.shutdown().expect("shutdown drift");
+}
+
+#[test]
+fn durable_broker_crash_recovery_and_authentic_receipt_replay_across_restart() {
+    use fgit_atp_git::{
+        PathId, TransferAbortReason, TransferCapability, TransferEffectBroker,
+        TransferEffectIntent, TransferEffectKey, TransferEffectKind, TransferInputRoot,
+    };
+    use fgit_node::atp_transfer::AtpRemoteFetchQuery;
+    use fgit_node::atp_transfer::broker::PersistedEffectState;
+    use fgit_node::atp_transfer::multipath::AtpRemoteEndpoint;
+    use fgit_node::atp_transfer::network::AtpBearerToken;
+
+    let scratch = Scratch::new("broker-crash-replay");
+    let format = GitHashAlgorithm::Sha1;
+    let (base_dir, full_dir, base_tip, _head_tip) =
+        build_shared_history_git_dirs(&scratch.0, format, 5, 4);
+
+    let src_dir = scratch.0.join("src");
+    {
+        let src = open_fresh_node(&scratch.0, "src", format);
+        import_git_dir_into_node(&src, &full_dir, b"seed-src");
+        src.shutdown().expect("close src");
+    }
+
+    let recv_dir = scratch.0.join("recv");
+    let orphan_key = TransferEffectKey::from_bytes([0xAB; 32]);
+    {
+        let recv = open_fresh_node(&scratch.0, "recv", format);
+        import_git_dir_into_node(&recv, &base_dir, b"seed-recv");
+        // Simulate mid-transfer crash leaving an uncommitted Reserved effect on disk!
+        let mut broker = recv.open_atp_broker().expect("open broker");
+        broker
+            .reserve(&TransferEffectIntent::new(
+                orphan_key,
+                TransferEffectKind::PieceRequest,
+                TransferCapability::Repository(REPO),
+                TransferInputRoot::from_bytes([0xCD; 32]),
+                4096,
+                b"simulated-crash-orphan".to_vec(),
+            ))
+            .expect("persist uncommitted reservation");
+        recv.shutdown().expect("simulate process stop after crash");
+    }
+
+    let (addr, sd, sn, srv_handle) = spawn_live_atp_server(src_dir, format, "replay-tok");
+    let tok = AtpBearerToken::new("replay-tok").expect("tok");
+    let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+
+    // Restart 1: recovers the abandoned reservation AND completes the transfer!
+    let (orig_tx, orig_seq, orig_receipt) = {
+        let mut recv1 = OneNode::open_existing(
+            NodeConfig::new(recv_dir.clone(), TENANT, REPO)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .expect("reopen recv1");
+        recv1.bring_into_service_at_current_head().expect("serve1");
+
+        let ep = AtpRemoteEndpoint::direct_tcp(PathId::new(7), addr, tok.clone(), 1, "srv-7");
+        let mut q = AtpRemoteFetchQuery::new(vec![ep]);
+        q.expectations_override = Some(vec![(main_ref.clone(), Some(base_tip))]);
+        let out = recv1
+            .runtime()
+            .block_on(recv1.fetch_atp_remote_in(
+                &recv1.request_context(),
+                &session("durable-idemp-key"),
+                q,
+            ))
+            .expect("first fetch after crash recovery commits");
+
+        assert_eq!(
+            out.recovered_abandoned_effects, 1,
+            "restart must recover the 1 abandoned Reserved effect"
+        );
+        let broker = recv1.open_atp_broker().expect("inspect broker");
+        assert_eq!(
+            broker.effects().get(&orphan_key).map(|r| &r.state),
+            Some(&PersistedEffectState::Aborted(
+                TransferAbortReason::Cancelled
+            )),
+            "abandoned reservation must be durably marked Aborted(Cancelled)"
+        );
+        assert!(!out.receipt.replayed_from_persisted_receipt);
+        assert_eq!(out.receipt.path_race.winner(), Some(PathId::new(7)));
+        assert!(!out.receipt.staged().is_empty());
+        assert!(!out.receipt.reused_verified().is_empty());
+
+        let tx = out.admission.commands[0].tx_id;
+        let seq = out.admission.commands[0].terminal.decision_sequence;
+        let receipt = out.receipt;
+        recv1.shutdown().expect("shutdown recv1");
+        (tx, seq, receipt)
+    };
+
+    // Restart 2: brand-new OneNode instance retries with identical IdempotencyKey & expectations.
+    // Must return the EXACT persisted original receipt (PathId(7), real RTT, exact staged/reused OIDs)!
+    {
+        let mut recv2 = OneNode::open_existing(
+            NodeConfig::new(recv_dir, TENANT, REPO)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .expect("reopen recv2");
+        recv2.bring_into_service_at_current_head().expect("serve2");
+
+        let ep = AtpRemoteEndpoint::direct_tcp(PathId::new(99), addr, tok, 1, "srv-99");
+        let mut q = AtpRemoteFetchQuery::new(vec![ep.clone()]);
+        q.expectations_override = Some(vec![(main_ref.clone(), Some(base_tip))]);
+        let replay = recv2
+            .runtime()
+            .block_on(recv2.fetch_atp_remote_in(
+                &recv2.request_context(),
+                &session("durable-idemp-key"),
+                q,
+            ))
+            .expect("idempotent replay across restart succeeds");
+
+        assert_eq!(replay.admission.commands[0].tx_id, orig_tx);
+        assert_eq!(
+            replay.admission.commands[0].terminal.decision_sequence,
+            orig_seq
+        );
+        assert!(
+            replay.receipt.replayed_from_persisted_receipt,
+            "replay must load authentic receipt from PersistentTransferEffectBroker"
+        );
+        assert_eq!(
+            replay.receipt.path_race.winner(),
+            Some(PathId::new(7)),
+            "persisted receipt must preserve original winning PathId(7), not fabricate PathId(1) or PathId(99)"
+        );
+        assert_eq!(
+            replay.receipt.winning_rtt_micros,
+            orig_receipt.winning_rtt_micros
+        );
+        assert_eq!(replay.receipt.staged(), orig_receipt.staged());
+        assert_eq!(
+            replay.receipt.reused_verified(),
+            orig_receipt.reused_verified()
+        );
+        assert_eq!(replay.receipt.closure(), orig_receipt.closure());
+        assert_eq!(replay.receipt.manifest_digest, orig_receipt.manifest_digest);
+        assert_eq!(
+            replay.receipt.telemetry_evidence_digest,
+            orig_receipt.telemetry_evidence_digest
+        );
+
+        // Refusal twin: reusing the SAME idempotency key with DIFFERENT semantics fails closed!
+        let mut bad_q = AtpRemoteFetchQuery::new(vec![ep]);
+        bad_q.expectations_override = Some(vec![(main_ref, None)]);
+        assert!(
+            recv2
+                .runtime()
+                .block_on(recv2.fetch_atp_remote_in(
+                    &recv2.request_context(),
+                    &session("durable-idemp-key"),
+                    bad_q,
+                ))
+                .is_err(),
+            "idempotency key reuse with altered expectations must fail closed"
+        );
+        recv2.shutdown().expect("shutdown recv2");
+    }
+
+    sd.store(true, Ordering::SeqCst);
+    sn.notify_waiters();
+    let _ = srv_handle.join();
+}
+
+#[test]
+fn compact_iblt_segment_reconciliation_beats_v1_and_handles_divergent_histories() {
+    use fgit_node::atp_transfer::reconcile::IbltSummary;
+    use fgit_node::atp_transfer::wire::{
+        decode_compact_transfer_package, encode_compact_transfer_package,
+    };
+
+    // 1. IBLT 1-RTT exact peeling across SHA-1 and SHA-256 + graceful overflow fallback.
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let mut left = IbltSummary::empty(format, 64).expect("left iblt");
+        let mut right = IbltSummary::empty(format, 64).expect("right iblt");
+        let mut expected_only_left = BTreeSet::new();
+        let mut expected_only_right = BTreeSet::new();
+        for i in 0..40u32 {
+            let oid = git_object_id(
+                format,
+                GitObjectKind::Blob,
+                format!("shared-{i}").as_bytes(),
+            );
+            left.insert(oid).expect("insert shared L");
+            right.insert(oid).expect("insert shared R");
+        }
+        for i in 0..10u32 {
+            let oid = git_object_id(
+                format,
+                GitObjectKind::Blob,
+                format!("only-l-{i}").as_bytes(),
+            );
+            left.insert(oid).expect("insert L");
+            expected_only_left.insert(oid);
+        }
+        for i in 0..7u32 {
+            let oid = git_object_id(
+                format,
+                GitObjectKind::Blob,
+                format!("only-r-{i}").as_bytes(),
+            );
+            right.insert(oid).expect("insert R");
+            expected_only_right.insert(oid);
+        }
+        let encoded = right.encode_compact().expect("encode compact iblt");
+        let decoded = IbltSummary::decode_compact(format, &encoded).expect("decode compact iblt");
+        let peel = left.subtract_and_peel(&decoded).expect("peel iblt");
+        assert!(
+            peel.complete,
+            "64-cell IBLT must peel 17-item diff completely ({format:?})"
+        );
+        assert_eq!(peel.only_left, expected_only_left);
+        assert_eq!(peel.only_right, expected_only_right);
+
+        // Overflow twin: tiny 4-cell IBLT with 20 diffs reports complete == false cleanly.
+        let mut tiny_l = IbltSummary::empty(format, 4).expect("tiny L");
+        let tiny_r = IbltSummary::empty(format, 4).expect("tiny R");
+        for i in 0..20u32 {
+            let oid = git_object_id(format, GitObjectKind::Blob, format!("over-{i}").as_bytes());
+            tiny_l.insert(oid).expect("insert");
+        }
+        let overflow = tiny_l.subtract_and_peel(&tiny_r).expect("peel overflow");
+        assert!(
+            !overflow.complete,
+            "saturated tiny IBLT must report incomplete cleanly"
+        );
+    }
+
+    // 2. 60-commit shared-history wire-byte comparison: compact v2 vs v1 vs IncrementalBundle.
+    let scratch = Scratch::new("compact-v2-wire");
+    let format = GitHashAlgorithm::Sha1;
+    let (base_dir, full_dir, base_tip, _head_tip) =
+        build_shared_history_git_dirs(&scratch.0, format, 40, 20);
+
+    let source = open_fresh_node(&scratch.0, "source", format);
+    import_git_dir_into_node(&source, &full_dir, b"seed-src");
+    let recv_v1 = open_fresh_node(&scratch.0, "recv-v1", format);
+    import_git_dir_into_node(&recv_v1, &base_dir, b"seed-v1");
+    let recv_v2 = open_fresh_node(&scratch.0, "recv-v2", format);
+    import_git_dir_into_node(&recv_v2, &base_dir, b"seed-v2");
+
+    let main_ref = RefName::try_new(b"refs/heads/main").expect("ref");
+
+    // Standard IncrementalBundle baseline.
+    let (_std_head, std_inc) = source
+        .runtime()
+        .block_on(source.export_incremental_git_bundle_in(
+            &source.request_context(),
+            std::slice::from_ref(&main_ref),
+            &[base_tip],
+            &RefVisibility::new(),
+            None,
+        ))
+        .expect("export incremental bundle");
+
+    // Old v1 exact-object ATP export.
+    let inv_v1 = recv_v1
+        .runtime()
+        .block_on(recv_v1.atp_have_summary_in(
+            &recv_v1.request_context(),
+            &RefVisibility::new(),
+            AtpInventoryMode::ExactObjects,
+            None,
+        ))
+        .expect("v1 inv");
+    let exp_v1 = source
+        .runtime()
+        .block_on(source.export_atp_transfer_in(
+            &source.request_context(),
+            &RefVisibility::new(),
+            AtpExportQuery {
+                references: vec![main_ref.clone()],
+                receiver_inventory: Some(inv_v1.wire_bytes.clone()),
+                prefer_compact_v2: false,
+                ..AtpExportQuery::default()
+            },
+        ))
+        .expect("v1 export");
+
+    // New compact v2 (`FGATPI02` + `FGATPP02`) ATP export.
+    let inv_v2 = recv_v2
+        .runtime()
+        .block_on(recv_v2.atp_have_summary_in(
+            &recv_v2.request_context(),
+            &RefVisibility::new(),
+            AtpInventoryMode::CompactSegment { iblt_cells: None },
+            None,
+        ))
+        .expect("v2 inv");
+    let exp_v2 = source
+        .runtime()
+        .block_on(source.export_atp_transfer_in(
+            &source.request_context(),
+            &RefVisibility::new(),
+            AtpExportQuery {
+                references: vec![main_ref.clone()],
+                receiver_inventory: Some(inv_v2.wire_bytes.clone()),
+                prefer_compact_v2: true,
+                ..AtpExportQuery::default()
+            },
+        ))
+        .expect("v2 export");
+
+    assert!(exp_v2.receipt.compact_v2);
+    let stats_v2 = exp_v2.receipt.compact_stats.expect("compact segment stats");
+    assert!(
+        stats_v2.delta_records > 0,
+        "compact v2 must delta-compress shared-history edits (stats={stats_v2:?})"
+    );
+    let total_v1 = inv_v1.wire_bytes.len() + exp_v1.package_bytes.len();
+    let total_v2 = inv_v2.wire_bytes.len() + exp_v2.package_bytes.len();
+    assert!(
+        total_v2 < total_v1,
+        "compact v2 ({total_v2} B) must dramatically beat v1 ({total_v1} B)"
+    );
+    assert!(
+        total_v2 < std_inc.bytes().len(),
+        "compact v2 total ({total_v2} B = {} inv + {} pkg) must beat IncrementalBundle ({} B) on 60-commit shared history",
+        inv_v2.wire_bytes.len(),
+        exp_v2.package_bytes.len(),
+        std_inc.bytes().len()
+    );
+
+    // Refusal twin: tampered FGATPP02 checksum fails closed.
+    let mut bad_bytes = exp_v2.package_bytes.clone();
+    bad_bytes[16] ^= 0x55;
+    assert!(matches!(
+        recv_v2
+            .runtime()
+            .block_on(recv_v2.import_atp_transfer_durable_in(
+                &recv_v2.request_context(),
+                &session("tamper-v2"),
+                &bad_bytes,
+                &[(main_ref.clone(), Some(base_tip))],
+                AtpImportQuery::default(),
+                AdmissionLimits::default(),
+            )),
+        Err(AtpTransferRefusal::Wire(AtpWireError::ChecksumMismatch))
+    ));
+
+    // Refusal twin: forged FGATPP02 with valid checksum but empty segment -> IncompleteObjectGraph!
+    let mut forged =
+        decode_compact_transfer_package(&exp_v2.package_bytes, default_atp_transfer_limits())
+            .expect("decode v2");
+    forged.segment_compressed = false;
+    forged.segment_uncompressed_len = 4;
+    forged.segment_bytes = 0u32.to_be_bytes().to_vec();
+    let forged_bytes = encode_compact_transfer_package(&forged).expect("re-encode forged");
+    assert!(matches!(
+        recv_v2
+            .runtime()
+            .block_on(recv_v2.import_atp_transfer_durable_in(
+                &recv_v2.request_context(),
+                &session("forged-empty-v2"),
+                &forged_bytes,
+                &[(main_ref.clone(), Some(base_tip))],
+                AtpImportQuery::default(),
+                AdmissionLimits::default(),
+            )),
+        Err(AtpTransferRefusal::IncompleteObjectGraph { .. })
+    ));
+
+    // Permitted twin: untampered FGATPP02 commits cleanly with byte-exact parity!
+    let AtpImportOutcome::Committed { receipt, .. } = recv_v2
+        .runtime()
+        .block_on(recv_v2.import_atp_transfer_durable_in(
+            &recv_v2.request_context(),
+            &session("valid-v2"),
+            &exp_v2.package_bytes,
+            &[(main_ref, Some(base_tip))],
+            AtpImportQuery::default(),
+            AdmissionLimits::default(),
+        ))
+        .expect("import compact v2")
+    else {
+        panic!("expected committed v2 import");
+    };
+    assert_eq!(receipt.plan_kind_label(), "compact_delta_segment");
+    assert_eq!(
+        snapshot_refs_and_objects(&recv_v2),
+        snapshot_refs_and_objects(&source),
+        "compact v2 import must match source byte-for-byte"
+    );
+
+    source.shutdown().expect("shutdown source");
+    recv_v1.shutdown().expect("shutdown recv_v1");
+    recv_v2.shutdown().expect("shutdown recv_v2");
 }

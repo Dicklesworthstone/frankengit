@@ -711,6 +711,36 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
     }
     if arguments
         .first()
+        .is_some_and(|argument| argument == "serve-atp")
+    {
+        return match bundle::run_serve_atp(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"atp_serve_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "fetch-atp")
+    {
+        return match bundle::run_fetch_atp(&arguments[1..]) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!(
+                    "{{\"type\":\"atp_fetch_error\",\"schema_version\":1,\"error\":{}}}",
+                    publication_support::quote(&error)
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
         .is_some_and(|argument| argument == "bundle")
     {
         return match bundle::run(&arguments[1..]) {
