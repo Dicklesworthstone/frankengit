@@ -10,6 +10,15 @@ import { isCredentialToken, MAX_CREDENTIAL_TOKEN_BYTES } from '../operator/crede
 const exact = (v, keys) => v !== null && typeof v === 'object' && !Array.isArray(v) &&
   Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 const fail = code => { throw operatorError(code); };
+// Offline constraints on a NEW issue request, never a credential or principal
+// selection. Both values become original native form bytes in the scoped profile.
+export function issuePreparationScope(raw) {
+  if (raw.principal === undefined && raw.incarnation === undefined) return {};
+  if (![raw.principal, raw.incarnation].every(value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value))) {
+    fail('issue_operator_expected_identity');
+  }
+  return { principal: raw.principal, incarnation: raw.incarnation };
+}
 // Shared connection validation; each entrypoint checks its own closed grammar.
 export function issueConnectionOptions(raw, entity = 'issue') {
   if (!['issue', 'milestone', 'discussion'].includes(entity)) fail('issue_operator_profile');
@@ -72,17 +81,22 @@ function options(raw) {
   } else if (['number', 'expectedVersion', 'fields'].some(k => raw[k] !== undefined)) fail('issue_operator_recovery_is_exact');
   return o;
 }
-function checkedBinding(value, o) {
-  if (!exact(value, ['tenant', 'repository']) || value.tenant !== o.tenant || value.repository !== o.repository) fail('issue_operator_repository_mismatch');
+function checkedBinding(value, o, scoped = false) {
+  if (!exact(value, ['tenant', 'repository', ...(scoped ? ['principal', 'incarnation'] : [])]) ||
+      value.tenant !== o.tenant || value.repository !== o.repository) fail('issue_operator_repository_mismatch');
+  if (scoped) issuePreparationScope(value);
 }
 function readRecord(bytes, o) {
   let v;
   try { v = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)); }
   catch { fail('issue_operator_invalid_record'); }
+  const scoped = entity === 'issue' && v?.schema === 'frankengit-issue-operator-v2';
   if (!exact(v, ['schema', 'href', 'tenant', 'repository', 'receipt']) ||
-      v.schema !== schema || v.href !== o.href || v.tenant !== o.tenant || v.repository !== o.repository ||
+      v.schema !== (scoped ? 'frankengit-issue-operator-v2' : schema) ||
+      v.receipt?.schema !== `frankengit-${entity}-retry-v${scoped ? 2 : 1}` ||
+      v.href !== o.href || v.tenant !== o.tenant || v.repository !== o.repository ||
       !Buffer.from(JSON.stringify(v) + '\n').equals(bytes)) fail('issue_operator_record_mismatch');
-  checkedBinding(v.receipt?.request?.binding, o);
+  checkedBinding(v.receipt?.request?.binding, o, scoped);
   return JSON.stringify(v.receipt);
 }
 async function run(raw) {

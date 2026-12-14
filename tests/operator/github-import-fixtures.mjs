@@ -28,7 +28,8 @@ export async function sourceCapture(numbers = [3, 5]) {
     return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
   } });
 }
-export async function fixture(t, { before = async () => false, after = async () => false, prepare = true, numbers = [3, 5] } = {}) {
+export async function fixture(t, { before = async () => false, after = async () => false, prepare = true,
+  numbers = [3, 5], prepareScope = {}, credentials = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fg-github-import-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const tokenFile = join(dir, 'native-token'), captureFile = join(dir, 'source.json'), workdir = join(dir, 'migration');
@@ -40,7 +41,11 @@ export async function fixture(t, { before = async () => false, after = async () 
   const server = createServer(async (request, reply) => {
     try {
       let body = ''; for await (const chunk of request) body += chunk;
-      assert.equal(request.headers.authorization, `Bearer ${token}`);
+      let authenticated = { principal: actor, incarnation: 'f'.repeat(32) };
+      if (credentials) {
+        authenticated = credentials.get(request.headers.authorization?.replace(/^Bearer /, ''));
+        if (!authenticated) { send(reply, { error: 'unauthorized' }, 401); return; }
+      } else assert.equal(request.headers.authorization, `Bearer ${token}`);
       const call = { method: request.method, url: new URL(request.url, 'http://local'), body,
         key: request.headers['idempotency-key'], request, reply }; calls.push(call);
       if (await before(call, { rows, outcomes, send })) return;
@@ -54,8 +59,8 @@ export async function fixture(t, { before = async () => false, after = async () 
         return;
       }
       if (call.url.pathname.endsWith('/outcomes')) {
-        assert.equal(body, ''); const saved = outcomes.get(call.key);
-        send(reply, { ...binding, type: 'transaction_outcome', repository_incarnation: 'f'.repeat(32), principal_id: actor,
+        assert.equal(body, ''); const saved = authenticated.principal === actor ? outcomes.get(call.key) : null;
+        send(reply, { ...binding, type: 'transaction_outcome', repository_incarnation: authenticated.incarnation, principal_id: authenticated.principal,
           selector: 'transaction', command_index: null, read_only: true, request_reexecuted: false,
           absence_proves_non_commit: false, session_completeness_established: false,
           state: saved?.outcome ?? 'key_not_observed', terminal: Boolean(saved),
@@ -66,11 +71,15 @@ export async function fixture(t, { before = async () => false, after = async () 
         return;
       }
       assert.ok(match?.[2], call.url.pathname);
+      const form = new URLSearchParams(body), scoped = form.has('expected_principal') || form.has('expected_incarnation');
+      if (scoped && (form.get('expected_principal') !== authenticated.principal || form.get('expected_incarnation') !== authenticated.incarnation)) {
+        send(reply, { error: 'issue_identity_changed' }, 409); return;
+      }
       if (outcomes.has(call.key)) {
         const saved = outcomes.get(call.key); assert.equal(saved._body, body);
         send(reply, saved, saved.outcome === 'committed' ? 200 : 409); return;
       }
-      const number = Number(match[1]), action = match[2], form = new URLSearchParams(body);
+      const number = Number(match[1]), action = match[2];
       const version = Number(form.get('expected_version')), old = rows.get(number), current = old?.issue.version ?? 0;
       const index = calls.filter(c => /\/(open|comment|close)$/.test(c.url.pathname) && outcomes.has(c.key)).length;
       // Find the real native request in the journal and check its sync/identity
@@ -85,6 +94,7 @@ export async function fixture(t, { before = async () => false, after = async () 
       assert.ok(found, `receipt before mutation ${index}`);
       const valid = current === version && ((action === 'open') === (version === 0));
       const terminal = { ...binding, type: 'issue_publication', number, expected_version: version, action,
+        ...(scoped ? { repository_incarnation: authenticated.incarnation } : {}),
         principal_id: actor, tx_id: `tx-${++sequence}`, decision_sequence: sequence,
         outcome: valid ? 'committed' : 'refused', repository_commit_id: valid ? `rcr-${sequence}` : null,
         refusal_record_id: valid ? null : `refusal-${sequence}`, refusal_code: valid ? null : 'EvidenceStale', delivery_acknowledged: null, _body: body };
@@ -104,7 +114,7 @@ export async function fixture(t, { before = async () => false, after = async () 
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   t.after(() => { assert.deepEqual(errors, [], 'contract peer errors'); });
   const common = { workdir, href: `http://127.0.0.1:${server.address().port}/repo.git/ui/issues/`, tenant, repository, tokenFile };
-  const prepared = prepare ? await prepareGithubIssueImport({ ...common, captureFile, offset: 100 }) : null;
+  const prepared = prepare ? await prepareGithubIssueImport({ ...common, ...prepareScope, captureFile, offset: 100 }) : null;
   const run = extra => runGithubIssueImport({ ...common, confirm: prepared?.plan_sha256, operation: 'run', ...extra });
   const file = (index, kind) => join(workdir, `step-${String(index).padStart(6, '0')}.${kind}.json`);
   return { dir, common, prepared, captureFile, workdir, calls, rows, outcomes, run, file };

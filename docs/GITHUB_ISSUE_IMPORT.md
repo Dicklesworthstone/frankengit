@@ -178,7 +178,8 @@ selected disjoint batches.
 
 ## Prepare a destination plan
 
-The destination token file contains exactly 64 lowercase hexadecimal characters,
+The destination token file contains either 64 lowercase hexadecimal characters
+or the admitted `fgagent_` prefix followed by 64 lowercase hexadecimal characters,
 optionally followed by one newline. Its principal needs independent issue-read,
 issue-write and outcome-read grants, and the corresponding server endpoints must
 be enabled. Native permission checks happen on the server, not during preparation.
@@ -206,6 +207,36 @@ run without a complete valid manifest. Preparation never overwrites that directo
 The original source package can disappear after successful preparation; restart
 uses the exact retained copy, not GitHub or the original capture path.
 
+### Prepare for credential rotation
+
+Add both `--principal-id ORIGINAL_PRINCIPAL_HEX` and
+`--repository-incarnation ORIGINAL_INCARNATION_HEX` to **prepare** to select the
+new scoped profile. Each value is exactly 32 lowercase hexadecimal characters.
+They are independently selected destination constraints, not a grant or a claim
+that offline preparation authenticated the caller. The native API checks the
+current authenticated principal and repository incarnation before admission.
+
+This creates `frankengit-github-issue-import-v2` custody containing
+`frankengit-issue-operator-v2` records and `frankengit-issue-retry-v2` receipts.
+Every original form includes `expected_principal` and `expected_incarnation`;
+the v2 key commits the four destination IDs, original credential fingerprint,
+route and exact command bytes. The manifest pins the same scope and all original
+requests. Preparation remains offline.
+
+For this profile, a replacement credential for the **same principal and
+incarnation** may use the unchanged `run` or `status` command and original plan
+pin. Every restored request first queries its original outcome. Even an absent
+outcome must match the saved principal and incarnation, and absence never proves
+non-commit. An uncertain started request still requires explicit
+`--retry-unresolved` before one exact resend. A terminal request is recovered
+without replay. No request, key, fingerprint, expected version or plan is rewritten.
+
+Omitting the pair preserves the original v1 profile, which requires its original
+credential. The pair is accepted only during preparation; an existing plan cannot
+be upgraded or retargeted on restart. Whole-plan preflight verifies every saved
+receipt's key/body commitment with the shipped client before any destination
+network request, including requests in later steps.
+
 ## Publish and resume
 
 ```sh
@@ -217,7 +248,8 @@ node scripts/import_github_issues.mjs run \
 ```
 
 Supply the destination independently on every invocation. It must equal the
-prepared URL and scope. The original destination token fingerprint must match.
+prepared URL and scope. Legacy plans require the original destination token
+fingerprint; scoped v2 plans allow the replacement credential described above.
 Source GitHub credentials are never used for destination publication.
 HTTPS is mandatory except for explicit trusted-loopback HTTP.
 
@@ -303,13 +335,11 @@ This trusted-local POSIX profile is not a hostile same-UID sandbox or a hardware
 power-loss proof. Blocking filesystem operations can delay cancellation and
 cleanup beyond the nominal deadline. Do not modify files inside an active job.
 
-Credential rotation for this issue importer is not supported: keep the original
-native token/grants available for outcome recovery. Token-to-principal mapping
-and the destination repository incarnation must remain stable. The current native
-issue read/publication schema binds tenant/repository but does not carry an
-incarnation, so this client does not claim safe replay across repository
-re-creation or credential reassignment. The separate PR/protection recovery
-clients' rotated-credential capabilities do not imply that support here.
+Legacy v1 plans retain their original credential restriction and require stable
+token-to-principal mapping and repository incarnation. Scoped v2 plans refuse
+principal reassignment and repository re-creation, including when the original
+key has not been observed. The replacement credential still needs the current
+native grants; possession of an old plan never bypasses revocation or policy.
 
 Exit codes: 0 for successful capture/inspection/preparation or all planned steps
 observed committed; 1 for a bounded prefix, not-started or unresolved original;

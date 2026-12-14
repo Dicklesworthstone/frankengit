@@ -60,7 +60,7 @@ directory below a stable private parent:
 node scripts/migrate_github_issues.mjs prepare \
   --workdir /srv/migration/prepared \
   --sources /srv/migration/input/sources.json --sources-sha256 "$SOURCES_SHA256" \
-  --url https://forge.example/repository/ \
+  --url https://forge.example/repository/ui/issues/ \
   --tenant 11111111111111111111111111111111 \
   --repository 22222222222222222222222222222222 \
   --token-file /srv/operator/token --timeout-ms 300000
@@ -73,10 +73,26 @@ independently as `MIGRATION_SHA256`. Interrupted preparation leaves its custody
 for inspection; the command never deletes it or repeats preparation into the
 same destination. A partial preparation is not a runnable migration.
 
+To permit a later credential replacement, add paired
+`--principal-id ORIGINAL_PRINCIPAL_HEX --repository-incarnation ORIGINAL_INCARNATION_HEX`
+to `prepare`. Both IDs are exactly 32 lowercase hexadecimal characters. They are
+offline constraints that the destination checks against its authenticated caller
+and current incarnation; they do not select a principal or grant access.
+
+This produces `frankengit-github-issue-migration-v2`, whose complete child set uses
+`frankengit-github-issue-import-v2`. The root and every child pin the same principal
+and incarnation; every issue request carries those original native preconditions.
+With the original plan pin and unchanged directory, `run`, `status` and `inspect`
+accept a replacement credential. Sending still requires an original-key outcome
+lookup matching all saved identities, including for an absent key. A started
+uncertain request still needs `--retry-unresolved`; a known terminal is never
+replayed. Preparation without the pair retains v1 custody and requires the
+original credential. No restart option can add or replace these constraints.
+
 ```sh
 node scripts/migrate_github_issues.mjs inspect \
   --workdir /srv/migration/prepared --confirm "$MIGRATION_SHA256" \
-  --url https://forge.example/repository/ \
+  --url https://forge.example/repository/ui/issues/ \
   --tenant 11111111111111111111111111111111 \
   --repository 22222222222222222222222222222222 \
   --token-file /srv/operator/token
@@ -85,7 +101,8 @@ node scripts/migrate_github_issues.mjs inspect \
 `inspect` revalidates retained sources and all original child requests without
 network access. It is not remote `status` and cannot prove a canonical outcome.
 The original external source files are no longer needed after complete
-preparation; the migration's owned copies and original credential remain needed.
+preparation; the migration's owned copies and an appropriate credential remain
+needed. Scoped plans may use the replacement credential described above.
 Preparation and inspection each have a maximum 300-second deadline. A completed
 preparation followed by an output failure preserves the returned original plan
 identity in error output where possible and never triggers a second preparation.
@@ -93,21 +110,21 @@ identity in error output where possible and never triggers a second preparation.
 ## Run and recover
 
 Retain the complete private migration directory and the independently retained
-SHA-256 of its `migration.json`. Use the same native destination, repository and
-original credential used during preparation. The token file stays outside the
+SHA-256 of its `migration.json`. Use the same native destination and repository,
+with the original credential or a permitted scoped-plan replacement. The token file stays outside the
 migration directory. Example paths and IDs below must be replaced with the
 selected deployment and the actual returned migration pin.
 
 ```sh
 node scripts/migrate_github_issues.mjs run \
   --workdir /srv/migration/prepared --confirm "$MIGRATION_SHA256" \
-  --url https://forge.example/repository/ \
+  --url https://forge.example/repository/ui/issues/ \
   --tenant 11111111111111111111111111111111 \
   --repository 22222222222222222222222222222222 \
   --token-file /srv/operator/token --max-mutations 100 --timeout-ms 300000
 ```
 
-Every batch, captured population, original request and credential binding is
+Every batch, captured population, original request, key commitment and credential binding is
 validated by the existing full-plan inspector before the first outcome query or
 mutation. Execution then proceeds in exact inventory batch order. Each child
 retains its original independent plan pin, request bytes, keys and expected
@@ -121,7 +138,7 @@ A started but uncertain request stops automatic progress. Read all batches first
 ```sh
 node scripts/migrate_github_issues.mjs status \
   --workdir /srv/migration/prepared --confirm "$MIGRATION_SHA256" \
-  --url https://forge.example/repository/ \
+  --url https://forge.example/repository/ui/issues/ \
   --tenant 11111111111111111111111111111111 \
   --repository 22222222222222222222222222222222 \
   --token-file /srv/operator/token

@@ -11,12 +11,13 @@ import { parseNativeMilestoneMap, partitionNativeIssueArchiveWithMilestones,
   parseNativeMilestoneCapture, nativeMilestoneImportSteps } from './native-milestone-source.mjs';
 import { prepareNativeMilestoneImport, inspectPreparedNativeMilestoneImport, runNativeMilestoneImport } from './native-milestone-import.mjs';
 import { createIssueMigrationExecutor } from './issue-migration-execute.mjs';
-import { issueConnectionOptions } from './forge-issue-operator.mjs';
+import { issueConnectionOptions, issuePreparationScope } from './forge-issue-operator.mjs';
 import { operatorError, operatorPath, privateRecordPath, absentRecord, readPrivateOperatorFile,
   readSynchronizedOperatorRecord, saveOperatorRecord, recordDigest } from './forge-operator-io.mjs';
 
 const SCHEMA = 'frankengit-native-issue-migration-v1';
 const MILESTONE_SCHEMA = 'frankengit-native-issue-migration-v2';
+const SCOPED_SCHEMA = 'frankengit-native-issue-migration-v3';
 const L = Object.freeze({ batches: 128, steps: 10000, captureBytes: 64 * 1024 * 1024, requestBytes: 128 * 1024 * 1024 });
 const encode = value => Buffer.from(JSON.stringify(value) + '\n');
 const same = (a, b) => encode(a).equals(encode(b));
@@ -35,11 +36,13 @@ function integer(n, min, max, label) {
 function pin(value) { if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) fail('pin'); return value; }
 function options(raw, prepare) {
   const required = ['workdir', 'href', 'tenant', 'repository', 'tokenFile'];
-  const extra = prepare ? ['archiveDir', 'archiveSha256', 'milestoneMapFile', 'offset', 'maxSteps', 'maxCaptureBytes', 'maxRequestBytes'] : ['confirm'];
+  const extra = prepare ? ['archiveDir', 'archiveSha256', 'milestoneMapFile', 'offset', 'maxSteps', 'maxCaptureBytes', 'maxRequestBytes', 'principal', 'incarnation'] : ['confirm'];
   fields(raw, [...required, 'timeoutMs', 'signal', 'onProgress', ...extra], [...required, ...(prepare ? ['archiveDir', 'archiveSha256'] : ['confirm'])]);
   const o = issueConnectionOptions({ ...raw, timeoutMs: raw.timeoutMs ?? 300000 });
   o.workdir = operatorPath(raw.workdir);
   if (prepare) {
+    Object.assign(o, issuePreparationScope(raw));
+    if (o.principal !== undefined && raw.milestoneMapFile !== undefined) fail('scoped_milestone_migration_unsupported');
     o.archiveDir = operatorPath(raw.archiveDir); o.archiveSha256 = pin(raw.archiveSha256);
     if (raw.milestoneMapFile !== undefined) o.milestoneMapFile = operatorPath(raw.milestoneMapFile);
     o.offset = integer(raw.offset ?? 0, 0, Number.MAX_SAFE_INTEGER, 'offset');
@@ -77,12 +80,13 @@ function connection(o, life) {
 function child(o, life, n, confirm) {
   return { ...connection(o, life), workdir: batchPath(o.workdir, n), confirm };
 }
-function checkChild(result, source, row, offset) {
+function checkChild(result, source, row, offset, scope = {}) {
   const milestone = row.kind === 'milestone';
   if (result.type !== `native_${milestone ? 'milestone' : 'issue'}_import_verified` || result.plan_sha256 !== row.plan_sha256 ||
       result.source_sha256 !== row.capture_sha256 || result.offset !== (milestone ? 0 : offset) || result.steps !== row.steps ||
       result.request_bytes !== row.request_bytes || !same(result.source, source) ||
-      (milestone ? result.phase !== row.phase || !same(result.milestones, row.milestones) : !same(result.issues, row.issues))) fail('child_mismatch');
+      (milestone ? result.phase !== row.phase || !same(result.milestones, row.milestones) : !same(result.issues, row.issues)) ||
+      ['principal', 'incarnation'].some(key => result[key] !== scope[key])) fail('child_mismatch');
 }
 function importer(row) {
   return row.kind === 'milestone'
@@ -108,6 +112,7 @@ export async function prepareNativeIssueMigration(raw) {
       timeoutMs: life.remaining(), signal: life.signal });
     life.check();
     const v2 = view.archive.schema_version === 2;
+    if (v2 && o.principal !== undefined) fail('scoped_milestone_migration_unsupported');
     if (v2 !== (o.milestoneMapFile !== undefined)) fail(v2 ? 'milestone_map_required' : 'milestone_map_requires_v2_archive');
     let mappings;
     if (v2) {
@@ -130,7 +135,7 @@ export async function prepareNativeIssueMigration(raw) {
       const remaining = o.maxRequestBytes - requestBytes;
       if (remaining < 1) fail('request_budget');
       const adapter = importer(part);
-      const preparedChild = await adapter.prepare({ ...connection(o, life),
+      const preparedChild = await adapter.prepare({ ...connection(o, life), ...issuePreparationScope(o),
         workdir: batchPath(o.workdir, n), captureFile, offset: part.kind === 'milestone' ? 0 : o.offset,
         maxRequestBytes: Math.min(remaining, 16 * 1024 * 1024) });
       const verified = await adapter.inspect(child(o, life, n, preparedChild.plan_sha256));
@@ -138,7 +143,7 @@ export async function prepareNativeIssueMigration(raw) {
         capture_sha256: part.sha256, plan_sha256: preparedChild.plan_sha256,
         steps: part.steps, request_bytes: verified.request_bytes,
         ...(part.kind === 'milestone' ? { milestones: part.milestones } : { issues: part.issues }) };
-      checkChild(verified, source, row, o.offset); batches.push(row); requestBytes += row.request_bytes; prepared++;
+      checkChild(verified, source, row, o.offset, o); batches.push(row); requestBytes += row.request_bytes; prepared++;
       notify(o.onProgress, { phase: 'batch_prepared', batch: n, steps: part.steps,
         ...(v2 ? { kind: part.kind, batch_phase: part.phase } : {}) });
       life.check(); await directory(o.workdir, identity);
@@ -148,9 +153,10 @@ export async function prepareNativeIssueMigration(raw) {
       life.check(); await directory(o.workdir, identity);
       const retained = await readPrivateOperatorFile(capturePath(o.workdir, row.batch), 1024 * 1024, life.check);
       if (recordDigest(retained) !== row.capture_sha256) fail('capture_mismatch');
-      checkChild(await importer(row).inspect(child(o, life, row.batch, row.plan_sha256)), source, row, o.offset);
+      checkChild(await importer(row).inspect(child(o, life, row.batch, row.plan_sha256)), source, row, o.offset, o);
     }
-    const manifest = { schema: v2 ? MILESTONE_SCHEMA : SCHEMA, href: o.href, tenant: o.tenant, repository: o.repository, source,
+    const manifest = { schema: o.principal !== undefined ? SCOPED_SCHEMA : v2 ? MILESTONE_SCHEMA : SCHEMA,
+      href: o.href, tenant: o.tenant, repository: o.repository, ...issuePreparationScope(o), source,
       offset: o.offset, issue_count: view.archive.issues, comment_count: view.records.reduce((n, r) => n + r.comments.length, 0),
       ...(v2 ? { milestone_count: view.archive.milestones, milestone_map: mappings } : {}),
       capture_bytes: bytes, request_bytes: requestBytes, step_count: steps, batches };
@@ -159,6 +165,7 @@ export async function prepareNativeIssueMigration(raw) {
     life.check(); await directory(o.workdir, identity);
     await saveOperatorRecord(join(o.workdir, 'migration.json'), encoded, life.check);
     return { type: 'native_issue_migration_prepared', plan_sha256: expectedPin, workdir: o.workdir,
+      ...(o.principal === undefined ? {} : { schema_version: 3, ...issuePreparationScope(o) }),
       archive_sha256: o.archiveSha256, issues: manifest.issue_count, comments: manifest.comment_count,
       ...(v2 ? { schema_version: 2, milestones: manifest.milestone_count, milestone_map: mappings } : {}),
       batches: batches.length, steps, offset: o.offset, network_accessed: false, mutation_submitted: false,
@@ -178,10 +185,12 @@ export async function inspectNativeIssueMigration(raw) {
     const bytes = await readSynchronizedOperatorRecord(join(o.workdir, 'migration.json'), 256 * 1024, life.check);
     if (recordDigest(bytes) !== o.confirm) fail('pin_mismatch');
     const m = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
-    const v2 = m.schema === MILESTONE_SCHEMA;
+    const v2 = m.schema === MILESTONE_SCHEMA, scoped = m.schema === SCOPED_SCHEMA;
     fields(m, ['schema', 'href', 'tenant', 'repository', 'source', 'offset', 'issue_count', 'comment_count',
+      ...(scoped ? ['principal', 'incarnation'] : []),
       ...(v2 ? ['milestone_count', 'milestone_map'] : []), 'capture_bytes', 'request_bytes', 'step_count', 'batches']);
-    if (!encode(m).equals(bytes) || (!v2 && m.schema !== SCHEMA) || m.href !== o.href || m.tenant !== o.tenant || m.repository !== o.repository) fail('root_mismatch');
+    if (!encode(m).equals(bytes) || (!v2 && !scoped && m.schema !== SCHEMA) || m.href !== o.href || m.tenant !== o.tenant || m.repository !== o.repository) fail('root_mismatch');
+    if (scoped) issuePreparationScope(m);
     integer(m.offset, 0, Number.MAX_SAFE_INTEGER, 'offset'); integer(m.issue_count, v2 ? 0 : 1, 4096, 'issues');
     if (v2) {
       integer(m.milestone_count, 0, 4096, 'milestones');
@@ -239,7 +248,7 @@ export async function inspectNativeIssueMigration(raw) {
       }
       captured += rawCapture.length; requests += row.request_bytes; steps += row.steps;
       if (captured > m.capture_bytes || requests > m.request_bytes || steps > m.step_count || issues > m.issue_count || comments > m.comment_count) fail('totals');
-      checkChild(await importer(row).inspect(child(o, life, row.batch, row.plan_sha256)), m.source, row, m.offset);
+      checkChild(await importer(row).inspect(child(o, life, row.batch, row.plan_sha256)), m.source, row, m.offset, m);
     }
     if (captured !== m.capture_bytes || requests !== m.request_bytes || steps !== m.step_count || issues !== m.issue_count || comments !== m.comment_count) fail('totals');
     if (v2) {
@@ -249,6 +258,7 @@ export async function inspectNativeIssueMigration(raw) {
     }
     life.check(); await directory(o.workdir, identity);
     return { type: 'native_issue_migration_verified', plan_sha256: o.confirm, source: m.source, offset: m.offset,
+      ...(scoped ? { schema_version: 3, principal: m.principal, incarnation: m.incarnation } : {}),
       issues, comments, steps, batches: m.batches, request_bytes: requests, network_accessed: false,
       ...(v2 ? { schema_version: 2, milestones: m.milestone_count, milestone_map: m.milestone_map } : {}),
       mutation_submitted: false, canonical_restore: false, atomic_migration: false };
