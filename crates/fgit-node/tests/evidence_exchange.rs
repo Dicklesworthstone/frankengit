@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
 
 //! Two-node real integration tests for portable foreign evidence exchange
 //! (`frankengit-root-doctrine-x2mv.4.68`, plan §34.8).
@@ -12,6 +13,7 @@
 //!   near-identical permitted twin.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,7 +22,7 @@ use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_claim::ClaimRank;
 use fgit_crypto::{
     DetachedSignature, GitObjectKind, IdentityDomain, KeyEpoch, KeyLifecycle, RootSecret,
-    git_object_id, sha256_digest,
+    git_object_id,
 };
 use fgit_evidence::ReplayCompleteness;
 use fgit_exchange::{OriginDescriptor, OriginSigner, OriginSigningKey, TrustDomain};
@@ -37,6 +39,8 @@ use fgit_node::{
     LoopbackReceiveSession, NodeConfig, OneNode, PortableEvidencePack, UpstreamEvidenceSource,
     derive_origin_signing_key,
 };
+use fgit_runner::coordinator::CheckRunStatus;
+use fgit_runner::workflow::WorkflowLimits;
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId, RefName, RefusalCode,
     RepositoryId, TenantId,
@@ -114,6 +118,7 @@ fn seed_commit_on_ref(
     principal: PrincipalId,
     key: &str,
     blob_bytes: &[u8],
+    workflow_job: Option<&str>,
     commit_msg: &str,
     ref_name: &str,
     parent: Option<GitOid>,
@@ -130,6 +135,20 @@ fn seed_commit_on_ref(
     let mut tree_body = Vec::new();
     tree_body.extend_from_slice(b"100644 README.md\0");
     tree_body.extend_from_slice(blob.as_bytes());
+    if let Some(job_name) = workflow_job {
+        let workflow_bytes = format!(
+            "name: checks\non: push\njobs:\n  {job_name}:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: printf 'check:{job_name}:ok\\n'\n"
+        );
+        let wf_blob = write_loose_object(
+            loose.path(),
+            GitObjectKind::Blob,
+            "blob",
+            workflow_bytes.as_bytes(),
+        );
+        // Canonical Git tree order: "README.md" (0x52) < "workflow.yml" (0x77).
+        tree_body.extend_from_slice(b"100644 workflow.yml\0");
+        tree_body.extend_from_slice(wf_blob.as_bytes());
+    }
     let tree = write_loose_object(loose.path(), GitObjectKind::Tree, "tree", &tree_body);
     let parent_line = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
     let commit_body = format!(
@@ -170,33 +189,71 @@ fn init_node(path: &Path, repo: RepositoryId) -> OneNode {
     node
 }
 
-fn record_workflow_check(
+fn execute_trusted_workflow_check(
+    node: &OneNode,
+    runs_dir: &Path,
+    source_ref: &RefName,
+    source_commit: GitOid,
+    nonce: [u8; 16],
+) -> WorkflowCheckRecord {
+    fs::create_dir_all(runs_dir).unwrap();
+    fs::set_permissions(runs_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let req = node.request_context();
+    let run = node
+        .runtime()
+        .block_on(node.run_trusted_workflow_in(
+            &req,
+            source_ref,
+            b"workflow.yml",
+            nonce,
+            runs_dir,
+            &[b"workflow.yml".to_vec()],
+            (None, Some(source_commit)),
+            WorkflowLimits {
+                total_output_bytes: 8192,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let mut journal = run.open_check_journal(None, &|| true).unwrap();
+    let history = journal
+        .read_history(None, None, 128, 1024 * 1024, &|| true)
+        .unwrap();
+    for entry in history.entries() {
+        for (index, fact) in entry.batch().facts().iter().enumerate() {
+            if fact.status == CheckRunStatus::Completed {
+                let evidence = journal
+                    .read_evidence(fact.receipt_commitment.unwrap())
+                    .unwrap();
+                let record = OneNode::workflow_check_record_from_batch(
+                    source_ref.clone(),
+                    entry.batch(),
+                    index,
+                    &evidence,
+                    &|| true,
+                )
+                .unwrap();
+                assert_eq!(record.conclusion, WorkflowCheckConclusion::Success);
+                return record;
+            }
+        }
+    }
+    panic!("real trusted workflow execution must produce a completed check record");
+}
+
+fn admit_workflow_check(
     node: &OneNode,
     actor: PrincipalId,
     key: &str,
-    source_ref: RefName,
-    source_commit: GitOid,
-    graph_root: [u8; 32],
-    job: &str,
-    evidence: &[u8],
+    record: &WorkflowCheckRecord,
 ) {
-    let record = WorkflowCheckRecord {
-        source_ref,
-        source_commit,
-        run_id: sha256_digest(format!("run:{key}").as_bytes()),
-        attempt_id: sha256_digest(format!("attempt:{key}").as_bytes()),
-        graph_root,
-        job: job.to_owned(),
-        conclusion: WorkflowCheckConclusion::Success,
-        evidence: evidence.to_vec(),
-    };
     let req = node.request_context();
     let (_, out) = node
         .runtime()
         .block_on(node.admit_trusted_workflow_check_in(
             &req,
             &op_session(actor, key),
-            &record,
+            record,
             AdmissionLimits::default(),
         ))
         .unwrap();
@@ -270,7 +327,7 @@ fn setup_two_nodes(
     OneNode,
     GitOid,
     GitOid,
-    [u8; 32],
+    WorkflowCheckRecord,
     RootSecret,
     OriginDescriptor,
 ) {
@@ -282,34 +339,31 @@ fn setup_two_nodes(
     let upstream = init_node(&up_path, UPSTREAM_REPO);
     let downstream = init_node(&down_path, DOWNSTREAM_REPO);
 
-    // Upstream node commits a release commit and records a real canonical workflow check.
+    // Upstream node commits a release commit and executes a real trusted workflow check.
     let up_commit = seed_commit_on_ref(
         &upstream,
         ADMIN,
         "up-seed-1",
         b"dep-core v1.2.3\n",
+        Some("dep-tests"),
         "release v1.2.3",
         "refs/heads/main",
         None,
     );
-    let up_graph = sha256_digest(b"upstream-ci-graph-v1");
-    record_workflow_check(
-        &upstream,
-        UPSTREAM_CI,
-        "up-check-1",
-        branch("main"),
-        up_commit,
-        up_graph,
-        "dep-tests",
-        b"upstream test receipt: 412/412 tests passed at dep-core v1.2.3\n",
-    );
+    let up_runs = dir.path().join("up-runs");
+    let up_check =
+        execute_trusted_workflow_check(&upstream, &up_runs, &branch("main"), up_commit, [0x11; 16]);
+    admit_workflow_check(&upstream, UPSTREAM_CI, "up-check-1", &up_check);
 
-    // Downstream node seeds main and ci-candidate branches, protects main with local-ci.
+    // Downstream node seeds main and ci-candidate branches, executes local-ci to learn its
+    // canonical graph_root (WITHOUT admitting it yet so AC2c can prove non-bypass before
+    // local admission), and protects main with RequiredWorkflowCheck.
     let down_base = seed_commit_on_ref(
         &downstream,
         ADMIN,
         "down-seed-base",
         b"consumer v1\n",
+        None,
         "base commit",
         "refs/heads/main",
         None,
@@ -319,17 +373,25 @@ fn setup_two_nodes(
         ADMIN,
         "down-seed-cand",
         b"consumer v2 bump dep-core 1.2.3\n",
+        Some("local-ci"),
         "bump dep-core to 1.2.3",
         "refs/heads/ci-candidate",
         Some(down_base),
     );
-    let local_graph = sha256_digest(b"local-ci-graph-v1");
+    let down_runs = dir.path().join("down-runs");
+    let local_check = execute_trusted_workflow_check(
+        &downstream,
+        &down_runs,
+        &branch("ci-candidate"),
+        down_cand,
+        [0x22; 16],
+    );
     install_branch_protection(
         &downstream,
         RequiredWorkflowCheck {
             source_ref: branch("ci-candidate"),
             publisher: LOCAL_CI,
-            graph_root: local_graph,
+            graph_root: local_check.graph_root,
             job: "local-ci".into(),
         },
         "down-prot-1",
@@ -349,7 +411,7 @@ fn setup_two_nodes(
         downstream,
         down_base,
         down_cand,
-        local_graph,
+        local_check,
         root_secret,
         origin,
     )
@@ -359,20 +421,11 @@ fn setup_two_nodes(
 fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_import() {
     let dir = TempDir::new("ac1-tighten");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_graph, _root_secret, origin) =
+    let (upstream, downstream, down_base, down_cand, local_check, _root_secret, origin) =
         setup_two_nodes(&dir);
 
     // Local required check passes on downstream ci-candidate.
-    record_workflow_check(
-        &downstream,
-        LOCAL_CI,
-        "down-local-ci-pass",
-        branch("ci-candidate"),
-        down_cand,
-        local_graph,
-        "local-ci",
-        b"local ci green\n",
-    );
+    admit_workflow_check(&downstream, LOCAL_CI, "down-local-ci-pass", &local_check);
 
     // Install canonical EvidenceExchangePolicy adding an upstream tightening requirement on main.
     let foreign_req = BranchForeignEvidenceRequirement {
@@ -514,19 +567,10 @@ fn ac1_real_upstream_node_pack_tightens_protected_branch_and_permits_after_impor
 fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin() {
     let dir = TempDir::new("ac2a-forged");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_graph, _, origin) =
+    let (upstream, downstream, down_base, down_cand, local_check, _, origin) =
         setup_two_nodes(&dir);
 
-    record_workflow_check(
-        &downstream,
-        LOCAL_CI,
-        "down-local-ci-pass",
-        branch("ci-candidate"),
-        down_cand,
-        local_graph,
-        "local-ci",
-        b"local ci green\n",
-    );
+    admit_workflow_check(&downstream, LOCAL_CI, "down-local-ci-pass", &local_check);
 
     let foreign_req = BranchForeignEvidenceRequirement {
         branch: branch("main"),
@@ -833,19 +877,10 @@ fn ac2a_forged_pack_and_untrusted_or_revoked_origin_refused_with_permitted_twin(
 fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_permitted_twin() {
     let dir = TempDir::new("ac2b-downgrade");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_graph, _, origin) =
+    let (upstream, downstream, down_base, down_cand, local_check, _, origin) =
         setup_two_nodes(&dir);
 
-    record_workflow_check(
-        &downstream,
-        LOCAL_CI,
-        "down-local-ci-pass",
-        branch("ci-candidate"),
-        down_cand,
-        local_graph,
-        "local-ci",
-        b"local ci green\n",
-    );
+    admit_workflow_check(&downstream, LOCAL_CI, "down-local-ci-pass", &local_check);
 
     let foreign_req = BranchForeignEvidenceRequirement {
         branch: branch("main"),
@@ -1097,7 +1132,7 @@ fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_perm
 fn ac2c_foreign_pack_cannot_satisfy_local_required_check_with_permitted_twin() {
     let dir = TempDir::new("ac2c-no-bypass");
     let artifact_dir = dir.path().join("artifacts");
-    let (upstream, downstream, down_base, down_cand, local_graph, _, origin) =
+    let (upstream, downstream, down_base, down_cand, local_check, _, origin) =
         setup_two_nodes(&dir);
 
     // Note: DO NOT record local-ci yet!
@@ -1218,16 +1253,12 @@ fn ac2c_foreign_pack_cannot_satisfy_local_required_check_with_permitted_twin() {
         "foreign pack (even Invariant + matching job name) must NEVER satisfy local required check; got {still_refused:?}"
     );
 
-    // 3. Permitted twin: run & record local-ci -> NOW both local check AND foreign tightening pass!
-    record_workflow_check(
+    // 3. Permitted twin: admit local-ci -> NOW both local check AND foreign tightening pass!
+    admit_workflow_check(
         &downstream,
         LOCAL_CI,
         "down-local-ci-now-green",
-        branch("ci-candidate"),
-        down_cand,
-        local_graph,
-        "local-ci",
-        b"local ci green\n",
+        &local_check,
     );
     let admitted = try_advance_main(&downstream, down_base, down_cand, "push-with-both-checks");
     assert!(
