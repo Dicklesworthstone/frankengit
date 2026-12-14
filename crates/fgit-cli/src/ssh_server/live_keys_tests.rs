@@ -384,7 +384,7 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 OneNode::open_existing(prepared.configuration.with_worker_threads(2)).unwrap();
             repository.bring_into_service_at_current_head().unwrap();
             // Exercise the same binding used by run(), not the parser test shortcut.
-            let authorizer = prepared.authorizer.bind(&repository);
+            let authorizer = prepared.authorizer.bind(&repository).unwrap();
             services.push((repository, authorizer));
         }
         let assert_commands = |writable: bool| {
@@ -418,7 +418,12 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
             }
         };
         assert_commands(true);
-        let canonical = SshAuthorizerConfig::Canonical { fallback: None }.bind(&services[0].0);
+        let canonical = SshAuthorizerConfig::Canonical {
+            fallback: None,
+            require_unowned: false,
+        }
+        .bind(&services[0].0)
+        .unwrap();
         assert_eq!(
             canonical.authorize_command(&key(2), REPOSITORY, SshGitService::ReceivePack),
             Ok(PRINCIPAL),
@@ -456,7 +461,7 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 &request,
                 &session("ssh-owner-read-only"),
                 AccountNumber::FIRST,
-                1,
+                3,
                 "operator read-only".to_owned(),
                 AdmissionLimits::default(),
             ))
@@ -469,7 +474,7 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
                 &request,
                 &session("ssh-owner-close"),
                 AccountNumber::FIRST,
-                2,
+                4,
                 3,
                 1,
                 "owner closing".to_owned(),
@@ -484,5 +489,384 @@ fn identity_authority_guards_inline_and_file_keys_without_canonical_flag() {
         }
         drop(request);
         identity.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn unowned_guard_pins_repository_even_when_its_inner_source_allows_other_routes() {
+    use fgit_types::GitHashAlgorithm;
+    use std::sync::atomic::AtomicUsize;
+
+    struct PermissiveSource(AtomicUsize);
+    impl SshCommandAuthorizer for PermissiveSource {
+        fn authorize_repository_command(
+            &self,
+            authenticated_key: &[u8; 32],
+            command: &fgit_ssh::command::SshGitCommand,
+        ) -> Result<fgit_ssh::SshCommandGrant, AuthRefusal> {
+            if command.service() == SshGitService::ReceivePack {
+                return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                    requested: DeployKeyScope::Write,
+                }));
+            }
+            self.authorize_command(authenticated_key, REPOSITORY, command.service())
+                .map(fgit_ssh::SshCommandGrant::unrestricted)
+        }
+
+        fn authorize_command(
+            &self,
+            _: &[u8; 32],
+            _: RepositoryId,
+            _: SshGitService,
+        ) -> Result<PrincipalId, AuthRefusal> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(PRINCIPAL)
+        }
+    }
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = Fixture::new();
+        let (mut node, _) = OneNode::init(
+            NodeConfig::new(
+                fixture.root.join("repository"),
+                TenantId::from_bytes([0x11; 16]),
+                REPOSITORY,
+            )
+            .with_object_format(format)
+            .with_worker_threads(2),
+        )
+        .unwrap();
+        node.bring_into_service_at_current_head().unwrap();
+        let source = Arc::new(PermissiveSource(AtomicUsize::new(0)));
+        let guard = UnownedRepositoryAuthorizer::try_for_node(&node, source.clone()).unwrap();
+        assert_eq!(
+            guard.authorize_command(
+                &key(1),
+                RepositoryId::from_bytes([0x77; 16]),
+                SshGitService::UploadPack,
+            ),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+        );
+        assert_eq!(source.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            guard.authorize_command(&key(1), REPOSITORY, SshGitService::UploadPack),
+            Ok(PRINCIPAL),
+        );
+        assert_eq!(source.0.load(Ordering::Relaxed), 1);
+        for path in [REPOSITORY.to_string(), format!("{REPOSITORY}.git")] {
+            let command =
+                fgit_ssh::command::SshGitCommand::parse(&format!("git-upload-pack '/{path}'"))
+                    .unwrap();
+            assert_eq!(
+                guard
+                    .authorize_repository_command(&key(1), &command)
+                    .unwrap()
+                    .principal(),
+                PRINCIPAL,
+            );
+            let command =
+                fgit_ssh::command::SshGitCommand::parse(&format!("git-receive-pack '{path}'"))
+                    .unwrap();
+            assert!(matches!(
+                guard.authorize_repository_command(&key(1), &command),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                    requested: DeployKeyScope::Write,
+                })),
+            ));
+        }
+        let alias_digest = sha256_digest(format!("{REPOSITORY}.git").as_bytes());
+        let mut alias = [0_u8; 16];
+        alias.copy_from_slice(&alias_digest[..16]);
+        assert_eq!(
+            guard.authorize_command(
+                &key(1),
+                RepositoryId::from_bytes(alias),
+                SshGitService::UploadPack
+            ),
+            Ok(PRINCIPAL),
+        );
+        let foreign = fgit_ssh::command::SshGitCommand::parse(
+            "git-upload-pack '77777777777777777777777777777777.git'",
+        )
+        .unwrap();
+        let calls = source.0.load(Ordering::Relaxed);
+        assert!(matches!(
+            guard.authorize_repository_command(&key(1), &foreign),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+        ));
+        assert_eq!(source.0.load(Ordering::Relaxed), calls);
+        drop(guard);
+        node.shutdown().unwrap();
+    }
+}
+
+fn assign_local_owner(node: &OneNode) {
+    use fgit_admission::AdmissionLimits;
+    use fgit_authority::IdempotencyKey;
+    use fgit_forge::aggregate::{AccountNumber, ExpectedVersion};
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
+    use fgit_node::LoopbackReceiveSession;
+    use fgit_types::DecisionOutcome;
+
+    let request = node.request_context();
+    let session = |label: &str| {
+        LoopbackReceiveSession::authenticated(
+            PRINCIPAL,
+            IdempotencyKey::new(label.as_bytes().to_vec()).unwrap(),
+        )
+    };
+    let (_, terminal) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &request,
+            &session("unowned-profile-account"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: PRINCIPAL,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "local-owner".to_owned(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, terminal) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &request,
+            &session("unowned-profile-owner"),
+            REPOSITORY,
+            AccountNumber::FIRST,
+            "/owner/repository.git".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+}
+
+#[test]
+fn unowned_profile_rechecks_local_ownership_without_widening_keys_or_ref_scopes() {
+    use fgit_admission::AdmissionLimits;
+    use fgit_authority::IdempotencyKey;
+    use fgit_forge::aggregate::{DeployKeyNumber, ExpectedVersion};
+    use fgit_forge::event::deploy_key::{
+        DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE, DeployKeyAction, DeployKeyCommand,
+    };
+    use fgit_node::{IdentityAuthorityConfig, LoopbackReceiveSession};
+    use fgit_types::{DecisionOutcome, GitHashAlgorithm};
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = Fixture::new();
+        fixture.replace(&format!(
+            "frankengit-ssh-deploy-keys-v2\n{} {PRINCIPAL} read,write prefix:{}\n",
+            hex(&key(2)),
+            hex(b"refs/heads/allowed/"),
+        ));
+        let tenant = TenantId::from_bytes([0x11; 16]);
+        let root = fixture.root.join("repository");
+        let configuration = NodeConfig::new(root.clone(), tenant, REPOSITORY)
+            .with_object_format(format)
+            .with_worker_threads(2);
+        let (mut node, _) = OneNode::init(configuration.clone()).unwrap();
+        node.bring_into_service_at_current_head().unwrap();
+        let request = node.request_context();
+        let (_, terminal) = node
+            .runtime()
+            .block_on(node.admit_deploy_key_durable_in(
+                &request,
+                &LoopbackReceiveSession::authenticated(
+                    PRINCIPAL,
+                    IdempotencyKey::new(b"unowned-profile-deploy-key".to_vec()).unwrap(),
+                ),
+                &DeployKeyCommand {
+                    number: DeployKeyNumber::try_new(1).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: DeployKeyAction::Create {
+                        principal: PRINCIPAL,
+                        public_key: key(3),
+                        scope_bits: DEPLOY_KEY_SCOPE_READ | DEPLOY_KEY_SCOPE_WRITE,
+                        ref_scope_spec: String::new(),
+                        label: "canonical".to_owned(),
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        drop(request);
+
+        let mut sources = [
+            fixture.arguments(
+                &[
+                    "--deploy-key",
+                    &hex(&key(1)),
+                    "--principal",
+                    &PRINCIPAL.to_string(),
+                    "--scopes",
+                    "read,write",
+                ],
+                &[],
+            ),
+            fixture.file_arguments(&[]),
+            fixture.arguments(&["--canonical-deploy-keys"], &[]),
+        ];
+        for arguments in &mut sources {
+            arguments[1] = root.to_str().unwrap().to_owned();
+        }
+        let services: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(index, arguments)| {
+                let prepared = parse(arguments).unwrap();
+                (index as u8 + 1, prepared.authorizer.bind(&node).unwrap())
+            })
+            .collect();
+        for (seed, authorizer) in &services {
+            assert_eq!(
+                authorizer.authorize_command(&key(*seed), REPOSITORY, SshGitService::UploadPack),
+                Ok(PRINCIPAL),
+            );
+            let grant = authorizer
+                .authorize_command_grant(&key(*seed), REPOSITORY, SshGitService::ReceivePack)
+                .unwrap();
+            assert_eq!(grant.principal(), PRINCIPAL);
+            assert_eq!(grant.ref_write_scope().is_some(), *seed == 2);
+            if let Some(scope) = grant.ref_write_scope() {
+                assert!(scope.permits(b"refs/heads/allowed/topic"));
+                assert!(!scope.permits(b"refs/heads/allowed-other/topic"));
+                assert!(!scope.permits(b"refs/heads/main"));
+            }
+            if *seed != 3 {
+                assert_eq!(
+                    authorizer.authorize_command(&key(3), REPOSITORY, SshGitService::UploadPack),
+                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+                    "an explicit key source must not gain canonical credentials",
+                );
+            }
+            assert_eq!(
+                authorizer.authorize_command(&key(9), REPOSITORY, SshGitService::UploadPack),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+            );
+        }
+
+        // Existing pooled authorizers must see the next canonical ownership
+        // decision. An Active owner is already incompatible with this profile.
+        assign_local_owner(&node);
+        for _ in 0..4 {
+            for (seed, authorizer) in &services {
+                for service in [SshGitService::UploadPack, SshGitService::ReceivePack] {
+                    assert!(matches!(
+                        authorizer.authorize_command_grant(&key(*seed), REPOSITORY, service),
+                        Err(AuthRefusal::AuthorizationSourceUnavailable),
+                    ));
+                }
+            }
+        }
+        for arguments in &sources {
+            assert!(matches!(
+                parse(arguments).unwrap().authorizer.bind(&node),
+                Err(AuthRefusal::AuthorizationSourceUnavailable),
+            ));
+        }
+        drop(services);
+
+        // The corresponding identity configuration remains usable for the
+        // very same owned authority and credentials.
+        let mut owned = OneNode::open_existing(configuration.with_identity_authority(
+            IdentityAuthorityConfig::new(root.clone(), tenant, REPOSITORY, format),
+        ))
+        .unwrap();
+        owned.bring_into_service_at_current_head().unwrap();
+        for (index, mut arguments) in sources.into_iter().enumerate() {
+            arguments.retain(|argument| argument != "--unowned-repositories");
+            arguments.extend([
+                "--identity-storage-root".to_owned(),
+                root.to_str().unwrap().to_owned(),
+                "--identity-tenant".to_owned(),
+                tenant.to_string(),
+                "--identity-repository".to_owned(),
+                REPOSITORY.to_string(),
+                "--identity-object-format".to_owned(),
+                format.as_str().to_owned(),
+            ]);
+            let authorizer = parse(&arguments).unwrap().authorizer.bind(&owned).unwrap();
+            let grant = authorizer
+                .authorize_command_grant(
+                    &key(index as u8 + 1),
+                    REPOSITORY,
+                    SshGitService::ReceivePack,
+                )
+                .unwrap();
+            assert_eq!(grant.principal(), PRINCIPAL);
+            assert_eq!(grant.ref_write_scope().is_some(), index == 1);
+            if let Some(scope) = grant.ref_write_scope() {
+                assert!(scope.permits(b"refs/heads/allowed/topic"));
+                assert!(!scope.permits(b"refs/heads/main"));
+            }
+            drop(authorizer);
+        }
+        owned.shutdown().unwrap();
+        node.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn unowned_profile_refuses_an_unavailable_ownership_source_and_recovers() {
+    use fgit_types::GitHashAlgorithm;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let fixture = Fixture::new();
+        let root = fixture.root.join("repository");
+        let unavailable = fixture.root.join("unavailable");
+        let (mut node, _) = OneNode::init(
+            NodeConfig::new(root.clone(), TenantId::from_bytes([0x11; 16]), REPOSITORY)
+                .with_object_format(format)
+                .with_worker_threads(2),
+        )
+        .unwrap();
+        node.bring_into_service_at_current_head().unwrap();
+        let mut arguments = fixture.arguments(
+            &[
+                "--deploy-key",
+                &hex(&key(1)),
+                "--principal",
+                &PRINCIPAL.to_string(),
+                "--scopes",
+                "read,write",
+            ],
+            &[],
+        );
+        arguments[1] = root.to_str().unwrap().to_owned();
+        let authorizer = parse(&arguments).unwrap().authorizer.bind(&node).unwrap();
+        fs::rename(&root, &unavailable).unwrap();
+        for _ in 0..4 {
+            assert_eq!(
+                authorizer.authorize_command(&key(1), REPOSITORY, SshGitService::UploadPack),
+                Err(AuthRefusal::AuthorizationSourceUnavailable),
+            );
+        }
+        fs::rename(&unavailable, &root).unwrap();
+        assert_eq!(
+            authorizer.authorize_command(&key(1), REPOSITORY, SshGitService::UploadPack),
+            Ok(PRINCIPAL),
+        );
+        drop(authorizer);
+        node.shutdown().unwrap();
     }
 }

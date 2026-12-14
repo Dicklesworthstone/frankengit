@@ -17,7 +17,7 @@ use fgit_crypto::sha256_digest;
 use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyScope};
 use fgit_node::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, NodeConfig, OneNode,
-    RepositoryResolutionInput, SshServerLimits, SshServerReceipt,
+    RepositoryResolutionInput, SshServerLimits, SshServerReceipt, UnownedRepositoryAuthorizer,
 };
 use fgit_ssh::{SigningKey, SshCommandAuthorizer, StaticDeployKeyAuthorizer};
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
@@ -56,19 +56,32 @@ enum SshAuthorizerConfig {
     Guarded(Arc<dyn SshCommandAuthorizer>),
     Canonical {
         fallback: Option<Arc<dyn SshCommandAuthorizer>>,
+        require_unowned: bool,
     },
 }
 
 impl SshAuthorizerConfig {
-    fn bind(self, node: &OneNode) -> Arc<dyn SshCommandAuthorizer> {
-        match self {
-            Self::Static(auth) => auth,
-            Self::Guarded(auth) => {
-                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(node, auth))
-            }
-            Self::Canonical { fallback } => {
-                Arc::new(CanonicalDeployKeyAuthorizer::for_node(node, fallback))
-            }
+    fn bind(self, node: &OneNode) -> Result<Arc<dyn SshCommandAuthorizer>, fgit_ssh::AuthRefusal> {
+        let (authorizer, require_unowned): (Arc<dyn SshCommandAuthorizer>, bool) = match self {
+            Self::Static(auth) => (auth, true),
+            Self::Guarded(auth) => (
+                Arc::new(CanonicalDeployKeyAuthorizer::for_explicit_source(node, auth)),
+                false,
+            ),
+            Self::Canonical {
+                fallback,
+                require_unowned,
+            } => (
+                Arc::new(CanonicalDeployKeyAuthorizer::for_node(node, fallback)),
+                require_unowned,
+            ),
+        };
+        if require_unowned {
+            Ok(Arc::new(UnownedRepositoryAuthorizer::try_for_node(
+                node, authorizer,
+            )?))
+        } else {
+            Ok(authorizer)
         }
     }
 
@@ -84,8 +97,9 @@ impl SshAuthorizerConfig {
             | Self::Guarded(auth)
             | Self::Canonical {
                 fallback: Some(auth),
+                ..
             } => auth.authorize_command(authenticated_key, repository_id, service),
-            Self::Canonical { fallback: None } => Err(fgit_ssh::AuthRefusal::DeployKey(
+            Self::Canonical { fallback: None, .. } => Err(fgit_ssh::AuthRefusal::DeployKey(
                 fgit_identity::deploy_key::DeployKeyRefusal::NoBindingForKey,
             )),
         }
@@ -331,6 +345,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
     let authorizer = if canonical_deploy_keys {
         SshAuthorizerConfig::Canonical {
             fallback: explicit_authorizer,
+            require_unowned: identity.is_none(),
         }
     } else if let Some(auth) = explicit_authorizer {
         if identity.is_some() {
@@ -395,8 +410,6 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
         .map(|path| crate::service_stop::StopFile::arm(path))
         .transpose()
         .map_err(|error| format!("cannot arm SSH stop control: {error}"))?;
-    let listener = TcpListener::bind(&prepared.listen).map_err(|e| e.to_string())?;
-    let listen_address = listener.local_addr().map_err(|e| e.to_string())?;
     let mut node = OneNode::open_existing(prepared.configuration).map_err(|e| e.to_string())?;
 
     let serving: Result<SshServerReceipt, String> = (|| {
@@ -408,7 +421,12 @@ pub fn run(arguments: &[String]) -> Result<CliOutcome, String> {
             .map_err(|e| e.to_string())?;
         node.bring_into_service(selected.receipt().generation())
             .map_err(|e| e.to_string())?;
-        let authorizer = prepared.authorizer.bind(&node);
+        let authorizer = prepared
+            .authorizer
+            .bind(&node)
+            .map_err(|error| format!("SSH ownership assertion refused: {error}"))?;
+        let listener = TcpListener::bind(&prepared.listen).map_err(|e| e.to_string())?;
+        let listen_address = listener.local_addr().map_err(|e| e.to_string())?;
 
         let control = stop.as_ref().map(crate::service_stop::StopControl::new);
         let mut out = io::stdout().lock();

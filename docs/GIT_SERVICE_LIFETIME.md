@@ -22,6 +22,15 @@ format option, duplicate assertions and combining the assertion with any
 identity option refuse startup. Existing invocations with neither choice must
 be updated. The assertion grants no key access and does not enable writes.
 
+The unowned profile also authenticates the served repository's own ownership
+records before listening and before every authorized Git command. A local owner
+record or an unreadable ownership source refuses access for inline, file-backed
+and canonical credentials. Assigning a local owner therefore invalidates the
+running unowned profile for subsequent commands; configure the identity authority
+before continuing service. File ref-write ceilings remain intact. This local
+check cannot discover ownership recorded only in another authority, so the
+operator's assertion about external ownership remains necessary.
+
 With an identity authority configured, every selected credential source passes
 live owner-lifecycle checks: read-only or closing owners cannot receive pushes,
 and deleted owners cannot serve reads. An unavailable identity authority refuses

@@ -13,7 +13,7 @@ use fgit_cli::CliOutcome;
 use fgit_node::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, IdentityAuthorityConfig,
     MAX_SSH_REPOSITORY_ROUTES, NodeConfig, OneNode, SshRepositoryRoute, SshServerLimits,
-    SshServerReceipt,
+    SshServerReceipt, UnownedRepositoryAuthorizer,
 };
 use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
 
@@ -477,6 +477,14 @@ fn open_route_with_identity(
             } else {
                 file_authorizer.ok_or_else(|| MISSING_KEY_SOURCE.to_owned())?
             };
+        let authorizer: Arc<dyn fgit_ssh::SshCommandAuthorizer> = if identity.is_none() {
+            Arc::new(
+                UnownedRepositoryAuthorizer::try_for_node(&node, authorizer)
+                    .map_err(|error| format!("SSH ownership assertion refused: {error}"))?,
+            )
+        } else {
+            authorizer
+        };
         SshRepositoryRoute::try_new(
             record.route.clone(),
             &node,

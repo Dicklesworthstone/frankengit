@@ -326,7 +326,7 @@ pub mod webhook;
 pub use ssh::{
     CanonicalDeployKeyAuthorizer, FileDeployKeyAuthorizer, FileDeployKeyRefusal,
     MAX_SSH_REPOSITORY_ROUTES, NodeSshRefusal, SshRepositoryRoute, SshServerLimits,
-    SshServerReceipt,
+    SshServerReceipt, UnownedRepositoryAuthorizer,
 };
 pub use webhook::{DeadLetterQueue, WebhookDeliveryDestination};
 
