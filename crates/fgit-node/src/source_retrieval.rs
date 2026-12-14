@@ -449,24 +449,8 @@ fn check_joined_files(
     for hit in paths {
         visit(hit)?;
     }
+    check_symbol_bytes(symbols, |name| lexical_file(content, path, name), live)?;
     if let SymbolChannel::Available(symbols) = symbols {
-        for row in &symbols.matches {
-            live()?;
-            let at = &row.location;
-            if let Some((blob, size)) = lexical_file(content, path, &at.path)
-                && (at.blob != blob
-                    || at
-                        .byte_offset
-                        .checked_add(at.match_length)
-                        .is_none_or(|end| end > size)
-                    || at
-                        .excerpt_offset
-                        .checked_add(at.excerpt.len())
-                        .is_none_or(|end| end > size))
-            {
-                return Err(RetrievalError::MixedSource);
-            }
-        }
         for row in &symbols.omissions {
             live()?;
             if let Some((blob, size)) = lexical_file(content, path, &row.path)
@@ -474,6 +458,56 @@ fn check_joined_files(
             {
                 return Err(RetrievalError::MixedSource);
             }
+        }
+    }
+    Ok(())
+}
+
+// Rows are ordered by raw path, then declaration offset. Count each file
+// once, even when the same blob appears at several paths. Before a full
+// length is known, the furthest returned byte is a lower bound.
+fn check_symbol_bytes(
+    channel: &SymbolChannel,
+    mut known: impl FnMut(&[u8]) -> Option<(GitOid, usize)>,
+    live: &mut impl FnMut() -> Result<(), RetrievalError>,
+) -> Result<(), RetrievalError> {
+    let SymbolChannel::Available(symbols) = channel else {
+        return Ok(());
+    };
+    let mut remaining = symbols.indexed_source_bytes;
+    let mut previous = None;
+    let mut extent = 0;
+    for row in &symbols.matches {
+        live()?;
+        let at = &row.location;
+        let name = at.path.as_slice();
+        if previous != Some(name) {
+            previous = Some(name);
+            extent = 0;
+        }
+        let end = at
+            .excerpt_offset
+            .checked_add(at.excerpt.len())
+            .ok_or(RetrievalError::MixedSource)?;
+        if at
+            .byte_offset
+            .checked_add(at.match_length)
+            .is_none_or(|n| n > end)
+        {
+            return Err(RetrievalError::MixedSource);
+        }
+        let size = match known(name) {
+            Some((blob, size)) if blob != at.blob || end > size => {
+                return Err(RetrievalError::MixedSource);
+            }
+            Some((_, size)) => size,
+            None => end,
+        };
+        if size > extent {
+            remaining = remaining
+                .checked_sub(size - extent)
+                .ok_or(RetrievalError::MixedGeneration)?;
+            extent = size;
         }
     }
     Ok(())

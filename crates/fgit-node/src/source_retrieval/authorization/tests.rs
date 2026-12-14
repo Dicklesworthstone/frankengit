@@ -235,6 +235,56 @@ fn lexical_union_counts_overlaps_once_and_requires_one_path_order_in_both_modes(
 }
 
 #[test]
+fn declaration_budget_counts_distinct_files_and_tightens_after_hydration() {
+    use crate::source_retrieval::context::{Assembly, ContextLimits, InitialContext, Plan};
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let (read, original) = fixture(format);
+        let mut report = original.clone();
+        let SymbolChannel::Available(symbols) = &mut report.symbols else {
+            panic!("missing fixture symbols")
+        };
+        let mut second = symbols.matches[0].clone();
+        second.location.path = b"src/Z.rs".to_vec();
+        symbols.matches.push(second);
+        symbols.indexed_files = 2;
+        symbols.indexed_declarations = 2;
+        symbols.tables_read = 2;
+        symbols.indexed_source_bytes = 26;
+        bind(&read, &mut report, 4096, &mut || Ok(())).unwrap();
+        if let SymbolChannel::Available(symbols) = &mut report.symbols {
+            symbols.indexed_source_bytes -= 1;
+        }
+        assert!(matches!(
+            bind(&read, &mut report, 4096, &mut || Ok(())),
+            Err(RetrievalError::MixedGeneration)
+        ));
+
+        for declared in [12, 13] {
+            let mut report = original.clone();
+            report.content.results.hits.clear();
+            report.path.results.hits.clear();
+            if let SymbolChannel::Available(symbols) = &mut report.symbols {
+                symbols.matches[0].location.excerpt.truncate(12);
+                symbols.indexed_source_bytes = declared;
+            }
+            report.authorization = bind(&read, &mut report, 4096, &mut || Ok(())).unwrap();
+            let limits = ContextLimits::default();
+            let plan = Plan::new(&report, limits, &|| false).unwrap();
+            let mut assembly = Assembly::default();
+            assembly
+                .observe(&plan.files[0], b"struct Thing;", limits, &|| false)
+                .unwrap();
+            let result = InitialContext::finish(report, &plan, assembly, 13, &mut || Ok(()));
+            if declared == 12 {
+                assert!(matches!(result, Err(RetrievalError::MixedGeneration)));
+            } else {
+                assert_eq!(result.unwrap().source_bytes_read(), 13);
+            }
+        }
+    }
+}
+
+#[test]
 fn omitted_file_metadata_survives_symbol_selection_without_becoming_a_hit() {
     use crate::source_retrieval::context::{Assembly, ContextLimits, Plan};
     use fgit_graph::lexical::{LexicalOmission, LexicalOmissionReason};

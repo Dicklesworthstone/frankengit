@@ -447,6 +447,7 @@ impl InitialContext {
         for file in &assembly.files {
             file.validate_lineage(&retrieval, live)?;
         }
+        assembly.check_symbol_bytes((&retrieval).into(), live)?;
         Ok(Self {
             retrieval,
             files: assembly.files,
@@ -861,6 +862,25 @@ pub(crate) struct Assembly {
     windows: usize,
 }
 impl Assembly {
+    fn check_symbol_bytes(
+        &self,
+        report: ReportRows<'_>,
+        live: &mut impl FnMut() -> Result<(), RetrievalError>,
+    ) -> Result<(), RetrievalError> {
+        // Both ranking modes hydrate the selected paths in raw path order.
+        super::check_symbol_bytes(
+            report.symbols,
+            |name| {
+                self.files
+                    .binary_search_by(|file| file.path().cmp(name))
+                    .ok()
+                    .map(|i| (self.files[i].blob(), self.files[i].source_bytes()))
+                    .or_else(|| super::lexical_file(report.content, report.path, name))
+            },
+            live,
+        )
+    }
+
     pub(crate) fn observe(
         &mut self,
         file: &PlannedFile,

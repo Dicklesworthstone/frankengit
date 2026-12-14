@@ -70,6 +70,7 @@ impl RevalidatedInitialContext {
         for file in &assembly.files {
             file.validate_revalidated_lineage(&retrieval, live)?;
         }
+        assembly.check_symbol_bytes((&retrieval).into(), live)?;
         live()?;
         Ok(Self {
             retrieval,
