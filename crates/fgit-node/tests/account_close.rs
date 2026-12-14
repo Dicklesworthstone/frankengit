@@ -2170,8 +2170,10 @@ fn single_node_local_ownership_deploy_keys_honor_owner_lifecycle() {
     // Covers the single-node layout (account, repository ownership, canonical
     // deploy key, and fallback static deploy key all stored on REPO_A's own
     // node without external `IdentityAuthorityConfig`), closing Z2 coverage.
-    let dir = TempDir::new("single-node-deploy-key-lifecycle").unwrap();
-    let mut node = init_serving_node(dir.path(), REPO_A);
+    let dir = TempDir::new("single-node-deploy-key-lifecycle");
+    let (mut node, _) =
+        OneNode::init(NodeConfig::new(dir.path().to_path_buf(), TENANT, REPO_A)).unwrap();
+    node.bring_into_service_at_current_head().unwrap();
     let req = node.request_context();
 
     // 1. Create owner Account #1 (Alice) and assign local ownership of REPO_A.
@@ -2223,8 +2225,8 @@ fn single_node_local_ownership_deploy_keys_honor_owner_lifecycle() {
                 action: DeployKeyAction::Create {
                     principal: ALICE,
                     public_key: canonical_key_pub,
-                    scopes: DEPLOY_KEY_SCOPE_ALL,
-                    ref_write_scope: None,
+                    scope_bits: DEPLOY_KEY_SCOPE_READ | DEPLOY_KEY_SCOPE_WRITE,
+                    ref_scope_spec: String::new(),
                     label: "single-node-canonical-dk".into(),
                 },
             },
@@ -2360,6 +2362,54 @@ fn single_node_local_ownership_deploy_keys_honor_owner_lifecycle() {
         ssh_authorizer
             .authorize_command_grant(&fallback_key_pub, REPO_A, SshGitService::ReceivePack)
             .is_ok()
+    );
+
+    // Move local owner -> Closing: ReceivePack MUST refuse again while UploadPack stays permitted.
+    let (_, out) = node
+        .runtime()
+        .block_on(node.request_account_close_in(
+            &req,
+            &op_session(ADMIN, "local-request-close"),
+            AccountNumber::FIRST,
+            now + 2,
+            now + 2 + 86_400,
+            86_400,
+            "single-node closing".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    assert_eq!(
+        ssh_authorizer.authorize_command_grant(
+            &canonical_key_pub,
+            REPO_A,
+            SshGitService::ReceivePack
+        ),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+            requested: DeployKeyScope::Write,
+        }))
+    );
+    assert_eq!(
+        ssh_authorizer.authorize_command_grant(
+            &fallback_key_pub,
+            REPO_A,
+            SshGitService::ReceivePack
+        ),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+            requested: DeployKeyScope::Write,
+        }))
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&canonical_key_pub, REPO_A, SshGitService::UploadPack)
+            .is_ok(),
+        "single-node canonical deploy-key read must remain permitted while Closing"
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&fallback_key_pub, REPO_A, SshGitService::UploadPack)
+            .is_ok(),
+        "single-node fallback deploy-key read must remain permitted while Closing"
     );
 
     drop(ssh_authorizer);
