@@ -113,7 +113,7 @@ function active(value, signal, late = () => {}) {
     if (signal.aborted) abort();
   });
 }
-async function readJson(response, signal) {
+async function readJson(response, signal, check) {
   if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) refuse('Activity requires a JSON response.');
   const length = response.headers.get('Content-Length');
   if (length !== null && (!/^(0|[1-9][0-9]*)$/.test(length) || length.length > 10 || Number(length) > ACTIVITY_LIMITS.reply)) refuse('Activity response exceeds its byte limit.');
@@ -121,8 +121,9 @@ async function readJson(response, signal) {
   const reader = response.body.getReader(), chunks = []; let size = 0, complete = false;
   try {
     while (true) {
+      check();
       const { done, value } = await active(reader.read(), signal);
-      signal.throwIfAborted();
+      check();
       if (done) break;
       if (!(value instanceof Uint8Array) || size + value.byteLength > ACTIVITY_LIMITS.reply) refuse('Activity response exceeds its byte limit.');
       size += value.byteLength; chunks.push(value);
@@ -177,8 +178,14 @@ export class ActivityClient {
     if (!this.connected) refuse('Connect a credential with a selected activity read grant first.');
     activityCursor(after); pageLimit(limit); waitLimit(waitMs);
     this.cancel(); const generation = this.#generation, controller = new AbortController(); this.#active = controller;
-    const timer = setTimeout(() => controller.abort(new DOMException('Activity read timed out.', 'TimeoutError')), this.#timeout);
-    const check = () => { controller.signal.throwIfAborted(); if (generation !== this.#generation || !this.connected) refuse('Activity read superseded.'); };
+    const deadline = performance.now() + this.#timeout;
+    const expire = () => controller.abort(new DOMException('Activity read timed out.', 'TimeoutError'));
+    const timer = setTimeout(expire, this.#timeout);
+    const check = () => {
+      if (performance.now() >= deadline) expire();
+      controller.signal.throwIfAborted();
+      if (generation !== this.#generation || !this.connected) refuse('Activity read superseded.');
+    };
     const url = new URL(this.#root); url.searchParams.set('after', after); url.searchParams.set('limit', String(limit));
     if (this.#profile !== 'issues-pulls-v1') url.searchParams.set('profile', this.#profile);
     if (expectedHead !== null) url.searchParams.set('expected_head', expectedHead);
@@ -189,16 +196,18 @@ export class ActivityClient {
       response = await active(this.#fetch(url, { method: 'GET', signal: controller.signal, redirect: 'error', credentials: 'omit',
         mode: 'same-origin', cache: 'no-store', referrerPolicy: 'no-referrer',
         headers: { Authorization: `Bearer ${this.#token}`, Accept: 'application/json' } }), controller.signal, discard);
-      check();
+      controller.signal.throwIfAborted();
       if (response.redirected || (response.url && response.url !== url.href)) refuse('Activity redirect refused.');
       if (response.status !== 200) throw httpError(response.status);
-      const raw = await readJson(response, controller.signal); check();
+      check();
+      const raw = await readJson(response, controller.signal, check); check();
       if (raw?.disclosure_profile !== this.#profile) {
         const error = new Error('Activity disclosure profile changed. Reconnect explicitly.'); error.clearActivity = true; throw error;
       }
       const page = activityPage(raw, { after, limit, expectedHead, previous: this.#scope }); check();
-      this.#scope = Object.fromEntries([...scopeFields(this.#profile), 'disclosure_profile', 'source_head'].map(name => [name, page[name]]));
-      this.#page = page; this.#pageLimit = limit; return clone(page);
+      const scope = Object.fromEntries([...scopeFields(this.#profile), 'disclosure_profile', 'source_head'].map(name => [name, page[name]]));
+      const result = clone(page); check();
+      this.#scope = scope; this.#page = page; this.#pageLimit = limit; return result;
     } catch (error) {
       if (generation === this.#generation && (error.status === 401 || error.status === 403 || error.clearActivity)) this.disconnect();
       throw error;

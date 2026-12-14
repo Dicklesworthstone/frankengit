@@ -70,6 +70,21 @@ for (const reason of ['TimeoutError', 'AbortError', 403, 409]) {
     }
   });
 }
+test('a known conflict retires the indexed cursor even if the operation timer interrupts its diagnostic', async t => {
+  const f = fixture(), c = await connect(f), reading = deferred();
+  t.after(() => c.disconnect());
+  await c.search(input());
+  let cancelled = false;
+  f.config.fail = () => new Response(new ReadableStream({
+    pull() { reading.resolve(); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const refused = assert.rejects(c.nextIndexed(), { status: 409 });
+  await reading.promise; t.mock.timers.tick(30_000); await refused;
+  assert.equal(cancelled, true); assert.equal(f.calls.length, 2);
+  assert.equal(c.state.result, null); assert.equal(c.canContinueIndexed, false);
+});
 for (const status of [401, 403, 404, 409, 413, 429, 503]) {
   test(`indexed continuation HTTP ${status} only permits explicit retry for quota or service interruption`, async () => {
     const f = fixture(), c = await connect(f), first = await c.search(input());

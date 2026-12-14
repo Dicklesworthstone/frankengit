@@ -1,6 +1,6 @@
 // Exact commands and terminal decisions. Transport errors never prove rollback.
 import { keys, record, integer, principal, opaque, text, oid, binding, subject, SUBJECT_FIELDS, metadataCommand,
-  matchSubject, form, utf8, fail, hex, format, commandReference, reference, unhex, snapshot, rootFor, readBytes, apiError, pullLabels } from './pulls-core.mjs';
+  matchSubject, form, utf8, fail, hex, format, commandReference, reference, unhex, snapshot, rootFor, readBytes, responseDeadline, apiError, pullLabels } from './pulls-core.mjs';
 import { BUNDLE_LIMIT, multipart, checkedBundle, digest, mergeMethod } from './pulls-candidate.mjs';
 import { sourceCommentAnchor, sourceCommentFields } from './pulls-comments.mjs';
 export const RECEIPT_LIMIT = 24 * 1024 * 1024;
@@ -738,6 +738,7 @@ export class ProtectionClient {
       : kind === 'send' && this.#dismissalOnly ? `pulls/${intent.number}/reviews/dismiss`
       : `protection${expectedHead === null ? '' : `?${new URLSearchParams({ expected_head: snapshot(expectedHead) })}`}`;
     const url = new URL(path, this.#root.api), controller = new AbortController(); this.#controller = controller;
+    const check = responseDeadline(controller, this.#timeout);
     const timer = setTimeout(() => controller.abort(), this.#timeout);
     const headers = { Authorization: `Bearer ${this.#token}`, Accept: 'application/json' };
     if (!reading) headers['Idempotency-Key'] = intent.key;
@@ -750,11 +751,14 @@ export class ProtectionClient {
       controller.signal.throwIfAborted(); this.#check(epoch);
       if (response.redirected || (response.url && response.url !== url.href)) fail('Protection redirect refused.');
       if (response.status !== 200 && !(kind === 'send' && response.status === 409)) throw apiError(response.status);
+      check();
       if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) fail('Expected protection JSON.');
       const maximum = kind === 'reviews' ? 4 * 1024 * 1024 : kind === 'read' ? 1024 * 1024
         : this.#dismissalOnly && kind === 'send' ? 256 * 1024 : 32 * 1024;
-      const bytes = await readBytes(response, controller.signal, maximum);
-      this.#check(epoch); return { reply: this.#dismissalOnly ? reviewDismissalJson(bytes) : protectionJson(bytes), status: response.status };
+      const bytes = await readBytes(response, controller.signal, maximum, check);
+      check(); this.#check(epoch);
+      const reply = this.#dismissalOnly ? reviewDismissalJson(bytes) : protectionJson(bytes);
+      check(); return { reply, status: response.status };
     } catch (error) { if (epoch === this.#epoch && error.status === 401) this.disconnect(); throw error; }
     finally {
       clearTimeout(timer); this.#controller = null;

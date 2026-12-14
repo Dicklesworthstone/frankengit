@@ -386,7 +386,7 @@ function cancelBody(body) {
   if (body) void body.cancel().catch(() => {});
 }
 
-export async function readJson(response, signal, maximum = MAX_REPLY_BYTES) {
+export async function readJson(response, signal, maximum = MAX_REPLY_BYTES, check = () => signal?.throwIfAborted()) {
   if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '') || !response.body) {
     cancelBody(response.body); fail('Expected a bounded JSON API reply.');
   }
@@ -396,9 +396,9 @@ export async function readJson(response, signal, maximum = MAX_REPLY_BYTES) {
   const chunks = []; let size = 0;
   try {
     while (true) {
-      signal?.throwIfAborted();
+      check();
       const next = await reader.read();
-      signal?.throwIfAborted();
+      check();
       if (next.done) break;
       size += next.value.byteLength;
       if (size > maximum) fail('API reply exceeds the browser byte limit.');
@@ -502,6 +502,12 @@ export class IssueClient {
     const epoch = this.#epoch;
     const controller = new AbortController(); this.#controllers.add(controller);
     if (view) this.#readControllers.add(controller);
+    const deadline = performance.now() + this.#timeout;
+    const check = () => {
+      if (performance.now() >= deadline) controller.abort();
+      controller.signal.throwIfAborted();
+      if (epoch !== this.#epoch) fail('Connection superseded.');
+    };
     const timer = setTimeout(() => controller.abort(), this.#timeout);
     const headers = { Authorization: `Bearer ${this.#token}`, Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = 'application/x-www-form-urlencoded';
@@ -521,8 +527,9 @@ export class IssueClient {
       // Generic 404s, lists and mutations must never become empty observations.
       if (terminalReply ? ![200, 409].includes(response.status)
         : historyReply ? ![200, 404].includes(response.status) : !response.ok) throw httpError(response.status);
-      const result = await readJson(response, controller.signal, maximum);
-      if (epoch !== this.#epoch) fail('Connection superseded.');
+      check();
+      const result = await readJson(response, controller.signal, maximum, check);
+      check();
       return terminalReply || historyReply ? { reply: result, status: response.status } : result;
     } catch (error) {
       if (epoch === this.#epoch && error.status === 401) this.disconnect();

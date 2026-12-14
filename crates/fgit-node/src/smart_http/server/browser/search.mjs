@@ -100,8 +100,10 @@ export class CodeSearch {
       // A transport interruption can arrive after the deadline but before
       // the timer runs. Decide once, before retiring a continuation. A real
       // server refusal or invalid page still carries its own outcome.
-      const timedOut = expired || error?.name === 'TimeoutError' ||
-        (error?.name === 'AbortError' && performance.now() >= deadline);
+      // A 409 is known at the headers even if the timer interrupted its
+      // optional diagnostic. Retrying the old cursor would reuse stale state.
+      const timedOut = error?.status === undefined && (expired || error?.name === 'TimeoutError' ||
+        (error?.name === 'AbortError' && performance.now() >= deadline));
       if (generation === this.#generation) {
         if (!this.connected) this.disconnect();
         else if (search && this.#result?.progressive?.phase === 'Initial') {

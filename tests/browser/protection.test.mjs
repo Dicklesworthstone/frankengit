@@ -232,6 +232,16 @@ test('tampered receipt command, version, principal, endpoint and unknown fields 
   const b = harness(); await b.client.connect(TOKEN, ADMIN);
   await assert.rejects(b.client.restoreReceipt('x'.repeat(PROTECTION_RECEIPT_LIMIT + 1)), /oversized/);
 });
+test('an overdue protection revocation still disconnects and keeps the request', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const h = harness({ timeoutMs: 10, respond: call => {
+    if (call.method === 'POST') { now += 10; return response({}, 401); }
+  } });
+  await h.ready(); await h.client.stage(policy()); const key = h.client.pending.intent.key;
+  await assert.rejects(h.client.send(), { status: 401, outcomeUnknown: true });
+  assert.equal(h.client.connected, false); assert.equal(h.client.pending.intent.key, key);
+});
 test('revocation disconnects without losing the original pending command', async () => {
   const h = harness({ respond: call => call.method === 'POST' ? response({}, 401) : null });
   await h.ready(); await h.client.stage(policy()); const key = h.client.pending.intent.key;
@@ -259,6 +269,19 @@ test('response framing and bounded stream failures cannot masquerade as publicat
     const h = harness({ respond: call => call.method === 'POST' ? reply() : null });
     await h.ready(); await h.client.stage(policy()); await assert.rejects(h.client.send()); assert.ok(h.client.pending);
   }
+});
+test('an overdue protection response cannot settle the original policy change', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const h = harness({ timeoutMs: 10, respond: call => {
+    if (call.method === 'POST') now += call.url.pathname.endsWith('/outcomes') ? 9 : 10;
+  } });
+  await h.ready(); await h.client.stage(policy()); const intent = h.client.pending.intent;
+  await assert.rejects(h.client.send(), { name: 'AbortError', outcomeUnknown: true });
+  assert.deepEqual(h.client.pending.intent, intent); assert.equal(h.calls.length, 2);
+  assert.equal((await h.client.recover()).outcome, 'committed'); assert.equal(h.client.pending, null);
+  assert.equal(h.calls.length, 3); assert.equal(h.calls[2].body, undefined);
+  for (const call of h.calls.slice(1)) assert.equal(call.headers['Idempotency-Key'], intent.key);
 });
 test('silent response body observes deadline and cancellation without erasing a pending request', async () => {
   let cancelled = false;

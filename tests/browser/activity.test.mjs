@@ -97,6 +97,20 @@ test('events before the requested cursor and pages larger than the limit refuse'
   assert.throws(() => activityPage(page(), { after: '2:0' }));
   assert.throws(() => activityPage(page({ events: [event(), event('2:0')], resume_after: '2:0' }), { limit: 1 }));
 });
+test('copying a page for delivery cannot commit a late cursor', async t => {
+  let now = 0, copies = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { client } = fixture([response(page()), response(page({ events: [event('2:0')], resume_after: '2:0' }))], { timeoutMs: 10 });
+  await client.open();
+  const clone = structuredClone;
+  t.mock.method(globalThis, 'structuredClone', value => {
+    const result = clone(value);
+    if (value?.resume_after === '2:0' && ++copies === 2) now += 10;
+    return result;
+  });
+  await assert.rejects(client.refresh(), { name: 'TimeoutError' });
+  assert.equal(client.page.resume_after, '1:0');
+});
 test('snapshot movement keeps the last success recoverable and never retries automatically', async () => {
   const first = page({ next_after: '1:0', has_more: true, complete: false });
   const { client, requests } = fixture([response(first), new Response('', { status: 409 }), response(page({ events: [event('2:0')], resume_after: '2:0' }))]);
@@ -119,6 +133,13 @@ for (const field of ['tenant_id', 'repository_id', 'repository_incarnation', 'ob
     assert.equal(client.connected, false); assert.equal(client.page, null);
   });
 }
+test('a current HTTP refusal still retires the activity page when the timer is overdue', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const { client } = fixture([response(page()), () => { now += 10; return new Response(null, { status: 403 }); }], { timeoutMs: 10 });
+  await client.open(); await assert.rejects(client.refresh(), { status: 403 });
+  assert.equal(client.connected, false); assert.equal(client.page, null);
+});
 for (const status of [401, 403, 404, 413, 429, 503]) {
   test(`HTTP ${status} is a refusal, not an empty feed`, async () => {
     const { client, requests } = fixture([response(page()), new Response('private diagnostics', { status })]);
@@ -184,6 +205,28 @@ test('invalid input does not dispatch, and reconnect discards old observations',
 });
 
 for (const profile of ['issues-pulls-v1', 'collaboration-v2']) {
+  test(profile + ' keeps the pinned page when headers and body together consume the deadline', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const first = page({ disclosure_profile: profile, next_after: '1:0', has_more: true, complete: false,
+      ...(profile === 'collaboration-v2' ? { discussions_read: true, reviews_read: false } : {}) });
+    const tail = { ...first, events: [event('2:0')], resume_after: '2:0', next_after: null, has_more: false, complete: true };
+    const delayed = elapsed => () => {
+      now += 6;
+      return new Response(new ReadableStream({ pull(controller) {
+        now += elapsed; controller.enqueue(new TextEncoder().encode(JSON.stringify(tail))); controller.close();
+      } }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'application/json' } });
+    };
+    const { client, requests } = fixture([response(first), delayed(4), delayed(3)], { timeoutMs: 10 });
+    client.connect(token, { profile }); await client.open();
+    await assert.rejects(client.next(), { name: 'TimeoutError' });
+    assert.deepEqual(client.page, first); assert.equal(requests.length, 2);
+    assert.equal(requests[1].init.signal.aborted, true);
+    assert.deepEqual(await client.next(), tail);
+    assert.equal(requests[2].url.href, requests[1].url.href);
+    assert.equal(requests[2].url.searchParams.get('after'), '1:0');
+    assert.equal(requests[2].url.searchParams.get('expected_head'), head);
+  });
   test(`${profile}: explicit bounded waiting preserves default URLs and the original deadline`, async () => {
     const raw = profile === 'collaboration-v2' ? page({ disclosure_profile: profile,
       issues_read: false, pulls_read: false, discussions_read: false, reviews_read: true })

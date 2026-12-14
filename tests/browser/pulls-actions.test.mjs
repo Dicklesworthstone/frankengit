@@ -169,6 +169,25 @@ test('restoring the wrong credential cannot reassign a pending transaction to an
   client.disconnect(); await assert.rejects(client.connect('d'.repeat(64))); assert.ok(client.pending);
   const other = new PullClient(options(() => { throw new Error('unused'); })); await other.connect('d'.repeat(64)); await assert.rejects(other.restoreReceipt(saved));
 });
+test('decoding a valid PR publication at the deadline leaves its original key recoverable', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const parse = JSON.parse;
+  t.mock.method(JSON, 'parse', (...args) => {
+    const value = parse(...args);
+    if (value?.type === 'pull_request_publication') now += 30_000;
+    return value;
+  });
+  const { client, calls } = await clientWith((url, options, owner) => url.pathname.endsWith('/outcomes')
+    ? json(recovered({ terminal: true, state: 'committed', decision: { kind: 'committed', decision_sequence: 2, repository_commit_id: 'rcr-1' } }))
+    : json(terminal(owner.pending)));
+  await client.stageMetadata(1, 'close', metadata()); const key = client.pending.key;
+  await assert.rejects(client.send(), { name: 'AbortError', outcomeUnknown: true });
+  assert.equal(client.pending.key, key); assert.equal(calls.length, 2);
+  assert.equal((await client.recover()).outcome, 'committed'); assert.equal(client.pending, null);
+  assert.equal(calls.length, 3); assert.equal(calls[2].body, undefined);
+  for (const call of calls.slice(1)) assert.equal(call.headers['Idempotency-Key'], key);
+});
 test('absence and undecided recovery never settle a write; only an exact terminal result does', async () => {
   for (const state of ['key_not_observed', 'seal_not_observed', 'undecided']) {
     const { client } = await clientWith(() => json(recovered({ state, transaction: state === 'undecided' ? recovered().transaction : null })));

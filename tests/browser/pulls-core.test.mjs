@@ -139,6 +139,45 @@ test('stream byte limits and declared length mismatches reject before JSON valid
     await assert.rejects(readBytes(new Response(body, { headers }), new AbortController().signal, maximum));
   }
 });
+test('an expired search diagnostic stops reading without masking the known conflict', async t => {
+  let now = 0, cancelled = false;
+  t.mock.method(performance, 'now', () => now);
+  const transport = new Transport({ ...options(() => new Response(new ReadableStream({
+    pull(controller) { now += 10; controller.enqueue(new TextEncoder().encode('{}')); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }), { status: 409, headers: { 'Content-Type': 'application/json' } })),
+    href: 'https://forge.example/team/repo.git/ui/search/', pageSuffix: '/ui/search/', timeoutMs: 10 });
+  await transport.connect(token);
+  await assert.rejects(transport.request('source/search-index', { method: 'POST', body: '' }), { status: 409 });
+  assert.equal(cancelled, true);
+});
+test('a busy body reader stops before requesting another chunk at the deadline', async t => {
+  let now = 0, reads = 0, cancelled = false;
+  t.mock.method(performance, 'now', () => now);
+  const transport = new Transport({ ...options(() => new Response(new ReadableStream({
+    pull(controller) {
+      if (++reads === 1) { now += 10; controller.enqueue(new TextEncoder().encode('{}')); }
+      else controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'application/json' } })), timeoutMs: 10 });
+  await transport.connect(token);
+  await assert.rejects(transport.request('pulls'), { name: 'AbortError' });
+  assert.equal(reads, 1); assert.equal(cancelled, true);
+});
+test('progressive delivery counts time in the first callback before dispatching the next record', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const transport = new Transport({ ...options(() => new Response('{}\n{}\n', { headers: { 'Content-Type': 'application/x-ndjson' } })),
+    href: 'https://forge.example/team/repo.git/ui/search/', pageSuffix: '/ui/search/', timeoutMs: 10 });
+  await transport.connect(token);
+  const indices = [];
+  const request = elapsed => transport.request('source/search-progressive', { method: 'POST', body: '',
+    onRecord: async (_, index) => { indices.push(index); if (index === 0) now += elapsed; } });
+  await assert.rejects(request(10), { name: 'AbortError' });
+  assert.deepEqual(indices, [0]);
+  await request(9); assert.deepEqual(indices, [0, 0, 1]);
+});
 test('transport timeout covers delayed body reads', async () => {
   const t = new Transport({ ...options(() => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{')); } }), { headers: { 'Content-Type': 'application/json' } })), timeoutMs: 10 });
   await t.connect(token); await assert.rejects(t.request('pulls'));

@@ -365,7 +365,16 @@ export function rootFor(href, suffix = '/ui/pulls/') {
 function cancelBody(body) {
   if (body) void body.cancel().catch(() => {});
 }
-export async function readBytes(response, signal, maximum) {
+// A queued timer can lose to a chain of ready reads or synchronous decoding.
+// Keep the timer for idle I/O and check the same budget throughout delivery.
+export function responseDeadline(controller, timeoutMs) {
+  const deadline = performance.now() + timeoutMs;
+  return () => {
+    if (performance.now() >= deadline) controller.abort();
+    controller.signal.throwIfAborted();
+  };
+}
+export async function readBytes(response, signal, maximum, check = () => signal.throwIfAborted()) {
   integer(maximum, 'response byte limit');
   const declared = response.headers.get('Content-Length');
   // Fetch exposes decoded bytes while retaining the encoded representation's
@@ -384,7 +393,7 @@ export async function readBytes(response, signal, maximum) {
   signal.addEventListener('abort', cancel, { once: true });
   try {
     while (true) {
-      signal.throwIfAborted(); const next = await reader.read(); signal.throwIfAborted();
+      check(); const next = await reader.read(); check();
       if (next.done) break;
       size += next.value.byteLength;
       if (size > maximum) fail('Response exceeds the browser byte limit.');
@@ -399,7 +408,7 @@ export async function readBytes(response, signal, maximum) {
 // Deliver each complete native progress record before waiting for the next.
 // A terminal record is provisional until EOF validates framing and total bytes.
 // The caller must not install refined state until this function returns.
-export async function readJsonRecords(response, signal, maximum, onRecord) {
+export async function readJsonRecords(response, signal, maximum, onRecord, check = () => signal.throwIfAborted()) {
   integer(maximum, 'progressive response byte limit', 1, REPLY_LIMIT);
   if (typeof onRecord !== 'function') fail('A progressive record consumer is required.');
   const declared = response.headers.get('Content-Length');
@@ -423,7 +432,7 @@ export async function readJsonRecords(response, signal, maximum, onRecord) {
   signal.addEventListener('abort', cancel, { once: true });
   try {
     while (true) {
-      signal.throwIfAborted(); const next = await reader.read(); signal.throwIfAborted();
+      check(); const next = await reader.read(); check();
       if (next.done) break;
       if (!(next.value instanceof Uint8Array)) fail('Invalid progressive response bytes.');
       size += next.value.byteLength;
@@ -446,10 +455,10 @@ export async function readJsonRecords(response, signal, maximum, onRecord) {
             if (signal.aborted) abort();
           });
           await Promise.race([Promise.resolve().then(() => {
-            signal.throwIfAborted(); return onRecord(row, count);
+            check(); return onRecord(row, count);
           }), cancelled]);
         } finally { signal.removeEventListener('abort', abort); }
-        signal.throwIfAborted(); count += 1; start = end + 1;
+        check(); count += 1; start = end + 1;
       }
     }
     if (!encoded && declared !== null && BigInt(declared) !== BigInt(size)) fail('Truncated or inconsistent HTTP response length.');
@@ -772,6 +781,7 @@ export class Transport {
     if (!allowed || url.origin !== this.root.origin || !url.pathname.startsWith(`${this.root.route}/api/v1/`)) fail('Invalid API route.');
     requirePublicationEnvelope(path, method, body, key, read);
     const epoch = this.#epoch, controller = new AbortController(); this.#all.add(controller); if (read) this.#reads.add(controller);
+    const check = responseDeadline(controller, this.#timeout);
     const timer = setTimeout(() => controller.abort(), this.#timeout);
     const headers = { Authorization: `Bearer ${this.#token}`, Accept: streaming ? 'application/x-ndjson' : this.#artifacts && binary ? 'application/octet-stream' : this.#transfers && binary ? 'application/x-git-bundle' : binary ? 'multipart/mixed, application/json' : 'application/json' };
     if (body !== undefined) headers['Content-Type'] = contentType;
@@ -790,9 +800,18 @@ export class Transport {
         // render server prose, accept an error as a result, or broaden statuses.
         if (this.#search && ['source/search-index', 'source/search-symbols-index', 'source/search-initial', 'source/context-initial', 'source/search-progressive'].includes(path) && response.status === 409
             && /^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) {
-          const bytes = await readBytes(response, controller.signal, 4096);
+          // Even if the optional diagnostic times out, the known conflict
+          // must retire the continuation. A timeout alone permits a retry.
+          let detail;
+          try {
+            check();
+            const bytes = await readBytes(response, controller.signal, 4096, check);
+            check(); detail = json(bytes); check();
+          } catch (cause) {
+            if (epoch !== this.#epoch) throw cause;
+            throw error;
+          }
           if (epoch !== this.#epoch) fail('Connection superseded.');
-          let detail; try { detail = json(bytes); } catch { /* Keep the HTTP refusal. */ }
           const codes = ['source/search-initial', 'source/context-initial', 'source/search-progressive'].includes(path)
             ? ['source_index_uninitialized', 'source_index_stale', 'symbol_index_uninitialized', 'symbol_index_stale', 'index_checkpoint_unavailable', 'source_snapshot_mismatch', 'index_generation_mismatch']
             : path === 'source/search-symbols-index'
@@ -802,6 +821,7 @@ export class Transport {
         }
         throw error;
       }
+      check();
       const type = response.headers.get('Content-Type') ?? '';
       if (streaming) {
         if (!/^application\/x-ndjson(?:\s*;|$)/i.test(type)) fail('Expected a progressive NDJSON API response.');
@@ -815,15 +835,17 @@ export class Transport {
           if (epoch !== this.#epoch) fail('Connection superseded.');
           await onRecord(row, index);
           if (epoch !== this.#epoch) fail('Connection superseded.');
-        });
+        }, check);
       } else {
-        const bytes = await readBytes(response, controller.signal, maximum);
+        const bytes = await readBytes(response, controller.signal, maximum, check);
+        check();
         value = binary ? bytes : json(bytes);
       }
       if (epoch !== this.#epoch) fail('Connection superseded.');
       if (recovery && principal(record(value).principal_id) !== recovery.principal) fail('Recovery credential does not identify the selected original principal. Outcome remains unknown.');
-      return { status: response.status, type, value,
+      const result = { status: response.status, type, value,
         ...(capturedHeaders.length ? { headers: Object.fromEntries(capturedHeaders.map(name => [name, response.headers.get(name)])) } : {}) };
+      check(); return result;
     } catch (error) { if (epoch === this.#epoch && (error.status === 401 || (this.#artifacts && error.status === 403))) this.disconnect(); throw error; }
     finally {
       clearTimeout(timer); this.#all.delete(controller); this.#reads.delete(controller);

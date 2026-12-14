@@ -180,6 +180,14 @@ test('outcome lookup is bodyless, key-preserving, and absence never means rollba
     assert.equal(call.headers['Idempotency-Key'], key); assert.match(call.url, /\/outcomes$/);
   }
 });
+test('a current issue revocation still disconnects when the timer is overdue', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const client = await staged(() => { now += 30_000; return json({}, 401); });
+  const key = client.pending.key;
+  await assert.rejects(client.send(), { status: 401, outcomeUnknown: true });
+  assert.equal(client.connected, false); assert.equal(client.pending.key, key);
+});
 test('disconnect and late unauthorized response cannot erase pending work or new credentials', async () => {
   let resolve;
   const client = await staged(() => new Promise(r => { resolve = r; }));
@@ -258,6 +266,25 @@ test('the original versioned comment receipt remains byte-identical after append
   original.request.body = 'body=Legacy%0A%252F';
   const changed = fresh(() => assert.fail('dispatched')); await changed.connect(token);
   await assert.rejects(changed.restoreReceipt(JSON.stringify(original)));
+});
+test('an overdue issue publication retains the original key for a bodyless outcome lookup', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const calls = [];
+  const client = await staged((url, options) => {
+    calls.push(options);
+    if (!url.pathname.endsWith('/outcomes')) { now += 30_000; return json(terminal); }
+    return json({ ...ids, type: 'transaction_outcome', repository_incarnation: 'inc', principal_id: 'actor',
+      selector: 'transaction', command_index: null, state: 'committed', terminal: true, transaction: { tx_id: 'tx' },
+      decision: { kind: 'committed', decision_sequence: 2, repository_commit_id: 'rcr' },
+      read_only: true, request_reexecuted: false, absence_proves_non_commit: false, session_completeness_established: false });
+  });
+  const key = client.pending.key;
+  await assert.rejects(client.send(), { name: 'AbortError', outcomeUnknown: true });
+  assert.equal(client.pending.key, key); assert.equal(client.pending.sent, true); assert.equal(calls.length, 1);
+  assert.equal((await client.recover()).outcome, 'committed'); assert.equal(client.pending, null);
+  assert.equal(calls.length, 2); assert.equal(calls[1].body, undefined);
+  for (const call of calls) assert.equal(call.headers['Idempotency-Key'], key);
 });
 test('append outcome lookup preserves unknown responsibility and canonical recovery settles it', async () => {
   let settled = false; const calls = [];
