@@ -10,6 +10,43 @@ async function opened(f, options = { first_parent: true, limit: 1 }) {
 }
 
 for (const algorithm of ['sha1', 'sha256']) {
+  test(algorithm + ': a split merge can continue only through its verified first parent', async () => {
+    const f = fixture(algorithm), side = commit(f.base.tree, [], 'side\n', algorithm);
+    const merge = commit(f.tip.tree, [f.base.object_id, side.object_id], 'merge\n', algorithm);
+    f.records[0] = merge; f.common.source_commit = merge.object_id;
+    f.config.mutate = page => { page.next_cursor = page.next_cursor.replace(f.tip.object_id, merge.object_id); };
+    const { c, first } = await opened(f);
+    const next = { first_parent: true, cursor: first.nextCursor, limit: 1 };
+    // Both roots have valid hashes and identical metadata and edge counts.
+    assert.equal(side.body_hex.length, f.base.body_hex.length);
+    first.commits[0].parents.reverse();
+    first.metadataBytes++;
+    f.config.mutate = page => { page.commits[0] = side; };
+    await assert.rejects(c.log(next), /first-parent/i);
+    await assert.rejects(c.commitChanges(side.object_id), /current history page/);
+    assert.equal(f.calls.length, 2);
+    f.config.mutate = null;
+    const root = await c.log(next);
+    assert.equal(root.commits[0].id, f.base.object_id);
+    assert.equal(root.visitedParentEdges, 2); assert.equal(root.rootReached, true);
+    assert.deepEqual((await c.log({ ...next, limit: 10 })).commits, root.commits);
+  });
+  for (const fault of ['empty', 'metadata', 'parent headers']) {
+    test(algorithm + ': refuse an inconsistent first-parent continuation with changed ' + fault, async () => {
+      const f = fixture(algorithm), { c, first } = await opened(f);
+      const next = { first_parent: true, cursor: first.nextCursor, limit: 1 };
+      f.config.mutate = page => {
+        if (fault === 'empty') {
+          page.commits = []; page.visited_commits = 1; page.metadata_bytes = first.metadataBytes;
+        } else if (fault === 'metadata') page.metadata_bytes++;
+        else page.visited_parent_edges++;
+      };
+      await assert.rejects(c.log(next), /first-parent/i);
+      assert.equal(f.calls.length, 2); assert.equal(c.selection.tip, f.tip.object_id);
+      f.config.mutate = null;
+      assert.equal((await c.log(next)).commits[0].id, f.base.object_id);
+    });
+  }
   test(`${algorithm}: first-parent pages retain native identity and never infer a history total`, async () => {
     const f = fixture(algorithm), { c, first } = await opened(f);
     assert.equal(first.commits[0].id, f.tip.object_id); assert.equal(first.rootReached, false);
@@ -45,6 +82,51 @@ for (const algorithm of ['sha1', 'sha256']) {
     assert.ok(!first.commits.some(row => row.id === side));
   });
 }
+
+test('cancelled delivery never advances the verified prefix, and replay preserves cumulative work', async t => {
+  const f = fixture(), clone = structuredClone;
+  const middle = commit(f.tip.tree, [f.base.object_id], 'middle', f.algorithm);
+  const merge = commit(f.tip.tree, [middle.object_id, f.base.object_id], 'merge', f.algorithm);
+  f.records.splice(0, 1, merge, middle); f.common.source_commit = merge.object_id;
+  f.config.mutate = page => {
+    if (page.next_cursor) page.next_cursor = page.next_cursor.replace(f.tip.object_id, merge.object_id);
+  };
+  const { c, first } = await opened(f);
+  const next = { first_parent: true, cursor: first.nextCursor, limit: 1 };
+  let interrupted;
+  t.mock.method(globalThis, 'structuredClone', value => {
+    const out = clone(value);
+    if (value?.after === 1 && value.nextCursor && !interrupted) { interrupted = value.nextCursor; c.cancel(); }
+    return out;
+  });
+  await assert.rejects(c.log(next), { name: 'AbortError' });
+  assert.ok(interrupted);
+  await assert.rejects(c.log({ ...next, cursor: interrupted }), /first-parent/i);
+  assert.equal(f.calls.length, 2);
+  const second = await c.log(next);
+  assert.equal(second.nextCursor, interrupted);
+  const third = await c.log({ ...next, cursor: second.nextCursor });
+  assert.equal(third.visitedCommits, 3); assert.equal(third.visitedParentEdges, 3);
+  assert.equal(third.metadataBytes, f.records.reduce((n, row) => n + row.body_hex.length / 2, 0));
+  const replay = await c.log({ ...next, limit: 2 });
+  assert.equal(replay.metadataBytes, third.metadataBytes);
+  assert.deepEqual(replay.commits.map(row => row.id), [middle.object_id, f.base.object_id]);
+});
+
+test('the browser refuses skipped first-parent offsets and resets its prefix on reopen', async () => {
+  const f = fixture(), { c, first } = await opened(f);
+  const next = { first_parent: true, cursor: first.nextCursor };
+  await assert.rejects(c.log({ ...next, cursor: first.nextCursor.replace(/\/1$/, '/2') }), /first-parent/i);
+  assert.equal(f.calls.length, 1);
+  await c.log({ path_hex: f.path });
+  assert.equal((await c.log(next)).commits[0].id, f.base.object_id);
+  await c.open(f.ref, f.algorithm);
+  await assert.rejects(c.log(next), /first-parent/i);
+  assert.equal(f.calls.length, 4);
+  const restarted = await c.log({ first_parent: true, limit: 1 });
+  assert.equal(restarted.nextCursor, first.nextCursor);
+  assert.equal((await c.log(next)).commits[0].id, f.base.object_id);
+});
 
 test('first-parent cursors cannot be retargeted, aliased, or used with another history profile', async () => {
   const f = fixture(), { c, first } = await opened(f), count = f.calls.length, cursor = first.nextCursor;

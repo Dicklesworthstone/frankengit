@@ -163,6 +163,21 @@ test('a new comparison cancels and fences the older request', async () => {
   await h.client.comparisonFile('before', hex('src/file.txt')); assert.equal(h.calls.at(-1).form.get('at_commit'), h.f.base);
 });
 
+test('an expired comparison copy installs neither a readable comparison nor a before-tip pin', async t => {
+  const h = harness(), cloneResult = structuredClone;
+  await h.open(); let now = 0, expired = false;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'structuredClone', value => {
+    const result = cloneResult(value);
+    if (value?.beforeTree && !expired) { now += 30_000; expired = true; }
+    return result;
+  });
+  await assert.rejects(h.client.compare(h.f.beforeRef), { name: 'AbortError' });
+  await assert.rejects(h.client.comparisonFile('before', hex('src/file.txt')), /complete reference comparison/);
+  assert.equal(h.calls.length, 2);
+  await h.client.compare(h.f.beforeRef);
+  assert.equal(h.calls.at(-1).form.has('expected_before'), false);
+});
 test('stream deadlines and declared reply limits bound the new endpoint', async () => {
   for (const mode of ['timeout', 'oversize']) {
     const h = harness(fixture(), call => !call.url.endsWith('/diff') ? null : mode === 'timeout'

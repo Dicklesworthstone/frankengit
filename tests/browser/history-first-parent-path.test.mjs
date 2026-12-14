@@ -24,6 +24,21 @@ function sparse(algorithm = 'sha1', path = '66696c65') {
 }
 
 for (const algorithm of ['sha1', 'sha256']) {
+  test(algorithm + ': a path page matching every scanned position must follow the first parent', async () => {
+    const f = fixture(algorithm), side = commit(f.base.tree, [], 'side\n', algorithm);
+    const merge = commit(f.tip.tree, [f.base.object_id, side.object_id], 'merge\n', algorithm);
+    f.records[0] = merge; f.common.source_commit = merge.object_id;
+    const options = query(f, { limit: 2 });
+    const { first } = await opened(f, options);
+    assert.equal(first.scannedCommits, 2); assert.equal(first.commits.length, 2);
+    assert.equal(first.commits[1].id, f.base.object_id);
+    f.config.mutate = page => { page.commits[1] = side; };
+    await assert.rejects(opened(f, options), /first-parent/i);
+    f.config.mutate = page => { page.visited_parent_edges++; };
+    await assert.rejects(opened(f, options), /first-parent/i);
+    f.config.mutate = page => { page.metadata_bytes++; };
+    await assert.rejects(opened(f, options), /first-parent/i);
+  });
   test(`${algorithm}: recent path opens directly without a full-DAG request and returns sparse matches below the tip`, async () => {
     const { f, tip, change } = sparse(algorithm, '6469722fff');
     f.config.respond = call => call.form.get('first_parent') === 'true' && call.form.get('path_hex') === f.path ? json(f.log(call.form)) : json({}, 413);

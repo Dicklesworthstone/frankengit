@@ -58,6 +58,9 @@ function httpError(status) {
   error.status = status; return error;
 }
 export class HistoryClient {
+  // One small boundary per issued offset, bounded by HISTORY_LIMITS.commits.
+  // Only unfiltered first-parent pages expose a contiguous chain.
+  #firstParentPrefixes = new Map();
   #root; #fetch; #crypto; #timeout; #token = ''; #generation = 0; #active = null; #selection = null; #scope = null; #blame = null; #comparison = null; #beforePin = null; #logCommits = new Map(); #changeReport = null;
   // WebIDL fetch refuses any receiver but the global (Chrome: "Illegal invocation"),
   // so the stored fetch is always invoked as a plain call, never as a method of this client.
@@ -75,8 +78,11 @@ export class HistoryClient {
     this.#token = token;
   }
   cancel() { this.#generation++; this.#active?.abort(); this.#active = null; this.#blame = null; }
-  disconnect() { this.cancel(); this.#changeReport = null; this.#logCommits.clear(); this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null; }
-  async #run(work) {
+  disconnect() {
+    this.cancel(); this.#changeReport = null; this.#logCommits.clear(); this.#firstParentPrefixes.clear();
+    this.#token = ''; this.#selection = null; this.#scope = null; this.#comparison = null; this.#beforePin = null;
+  }
+  async #run(work, install) {
     if (!this.connected) fail('Connect a source-read credential first.');
     this.cancel(); const generation = this.#generation, controller = new AbortController(); this.#active = controller;
     const deadline = performance.now() + this.#timeout;
@@ -86,11 +92,17 @@ export class HistoryClient {
       controller.signal.throwIfAborted();
       if (generation !== this.#generation || !this.connected) fail('History read superseded.');
     };
-    try { const value = await work(controller.signal, check); check(); return copy(value); }
-    catch (error) { if (generation === this.#generation && error.status === 401) this.disconnect(); throw error; }
+    try {
+      const value = await work(controller.signal, check); check();
+      // A large result can cross the deadline while being copied. Only the
+      // private, validated value may become the basis of a later request.
+      const output = copy(value); check();
+      install?.(value);
+      return output;
+    } catch (error) { if (generation === this.#generation && error.status === 401) this.disconnect(); throw error; }
     finally { clearTimeout(timer); if (this.#active === controller) this.#active = null; }
   }
-  async #request(endpoint, fields, signal, maximum = HISTORY_LIMITS.reply) {
+  async #request(endpoint, fields, signal, check, maximum = HISTORY_LIMITS.reply) {
     if (!ENDPOINTS.has(endpoint)) fail('Unsupported read-only history endpoint.');
     const url = new URL(endpoint, this.#root.api), response = await this.#fetch(url, {
       method: 'POST', body: form(fields), signal, redirect: 'error', credentials: 'omit', mode: 'same-origin', cache: 'no-store',
@@ -100,8 +112,10 @@ export class HistoryClient {
       signal.throwIfAborted();
       if (response.redirected || (response.url && response.url !== url.href)) fail('History redirect refused.');
       if (response.status !== 200) throw httpError(response.status);
+      check();
       if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '')) fail('History requires a JSON response.');
-      return json(await readBytes(response, signal, maximum));
+      const body = await readBytes(response, signal, maximum, check); check();
+      return json(body);
     // Stream cleanup can return a non-settling promise. It must not hide a
     // refusal or keep a cancelled read alive beyond the owned deadline.
     } finally { if (response.body && !response.body.locked) void response.body.cancel().catch(() => {}); }
@@ -116,36 +130,45 @@ export class HistoryClient {
   #rememberLog(page) {
     this.#changeReport = null;
     this.#logCommits = new Map(page.commits.map(({ id, tree, parents }) => [id, { id, tree, parents }]));
-    return page;
+    if (page.first_parent && page.path_hex === undefined && page.message_contains_hex === undefined && page.nextCursor !== null) {
+      this.#firstParentPrefixes.set(page.visitedCommits, { next: page.commits.at(-1).parents[0],
+        metadataBytes: page.metadataBytes, visitedParentEdges: page.visitedParentEdges });
+    }
   }
   async open(ref, algorithm, options = {}) {
     this.#changeReport = null;
     this.#logCommits.clear();
+    this.#firstParentPrefixes.clear();
     this.#selection = null; this.#comparison = null; this.#beforePin = null;
     return this.#run(async (signal, check) => {
       keys(options, ['first_parent', 'limit', 'path_hex', 'message_contains_hex', 'scan_limit']);
       if ((Object.hasOwn(options, 'path_hex') || Object.hasOwn(options, 'message_contains_hex')) && options.first_parent !== true) fail('Opening with a filter requires explicit first-parent history.');
       const request = { ref: fullRef(ref), object_format: format(algorithm) }, query = logOptions(options);
-      const raw = await this.#request('log', { ...referenceField('ref', request.ref), object_format: request.object_format, ...logFields(query) }, signal); check();
+      const raw = await this.#request('log', { ...referenceField('ref', request.ref), object_format: request.object_format, ...logFields(query) }, signal, check); check();
       const page = await historyPage(query)(raw, request, null, query, this.#crypto, check); check();
       if (this.#scope && Object.keys(page.selection.scope).some(key => page.selection.scope[key] !== this.#scope[key])) fail('Repository incarnation changed. Reconnect explicitly.');
-      this.#scope = page.selection.scope; this.#selection = page.selection; return this.#rememberLog(page);
+      return page;
+    }, page => {
+      this.#scope = page.selection.scope; this.#selection = page.selection; this.#rememberLog(page);
     });
   }
   async log(options = {}) {
     const selection = this.#base(), query = logOptions(options);
     return this.#run(async (signal, check) => {
+      let prefix = null;
       if (query.first_parent && query.cursor !== null) {
         if (query.message_contains_hex !== undefined) await firstParentMessageCursor(query.cursor, selection, query.message_contains_hex, this.#crypto);
         else if (query.path_hex !== undefined) firstParentPathCursor(query.cursor, selection, query.path_hex);
-        else firstParentCursor(query.cursor, selection);
+        else {
+          prefix = this.#firstParentPrefixes.get(firstParentCursor(query.cursor, selection));
+          if (!prefix) fail('Restart first-parent history from the selected tip before using this cursor.');
+        }
         check();
       }
       const fields = { ...this.#fields(selection), ...logFields(query) };
-      const raw = await this.#request('log', fields, signal); check();
-      const page = await historyPage(query)(raw, selection, selection, query, this.#crypto, check); check();
-      return this.#rememberLog(page);
-    });
+      const raw = await this.#request('log', fields, signal, check); check();
+      return historyPage(query)(raw, selection, selection, query, this.#crypto, check, prefix);
+    }, page => this.#rememberLog(page));
   }
   async commitChanges(commitId, parentId = null) {
     const selection = this.#base(), commit = this.#logCommits.get(oid(commitId, selection.object_format));
@@ -157,9 +180,8 @@ export class HistoryClient {
     return this.#run(async (signal, check) => {
       const read = query => this.#historical(selection, query, signal, check);
       const raw = await commitChangeReport(selection, commit, parent, parentTree, read, this.#crypto, check);
-      check(); this.#changeReport = raw;
       return { raw, changes: raw.changes };
-    });
+    }, result => { this.#changeReport = result.raw; });
   }
   async commitPatch(commit, parent, path) {
     const report = this.#changeReport;
@@ -185,10 +207,11 @@ export class HistoryClient {
         expected_head: selection.head, expected_after: selection.tip, mode: query.mode, context_lines: 3,
         path_prefix_hex: query.path_prefixes_hex, ...COMPARISON_LIMITS };
       if (query.expected_before !== null) fields.expected_before = query.expected_before;
-      const raw = await this.#request('diff', fields, signal); check();
-      const result = comparisonPage(raw, selection, query, check); check();
+      const raw = await this.#request('diff', fields, signal, check); check();
+      return comparisonPage(raw, selection, query, check);
+    }, result => {
       this.#beforePin = { hex: referenceHex(query.before_ref), tip: result.before };
-      this.#comparison = copy(result); return result;
+      this.#comparison = result;
     });
   }
   // File reads use that side's authorized ref, not an arbitrary OID lookup.
@@ -220,10 +243,9 @@ export class HistoryClient {
     return this.#run(async (signal, check) => {
       const fields = { ...this.#fields(selection), path_hex: query.path_hex, line_start: query.first };
       if (query.end !== null) fields.line_end = query.end;
-      const raw = await this.#request('blame', fields, signal); check();
-      const result = await blamePage(raw, selection, query, this.#crypto, check); check();
-      this.#blame = copy(result); return result;
-    });
+      const raw = await this.#request('blame', fields, signal, check); check();
+      return blamePage(raw, selection, query, this.#crypto, check);
+    }, result => { this.#blame = result; });
   }
   async historical(kind, commit, path = null, options = {}) {
     const selection = this.#base();
@@ -243,7 +265,7 @@ export class HistoryClient {
     if (query.path_hex !== null) fields.path_hex = query.path_hex;
     if (query.kind === 'tree' && query.after !== null) fields.after_hex = query.after;
     if (query.kind === 'blob') fields.offset = query.offset;
-    const raw = await this.#request(`historical-${query.kind}`, fields, signal, maximum); check();
+    const raw = await this.#request(`historical-${query.kind}`, fields, signal, check, maximum); check();
     return historicalPage(raw, selection, query, this.#crypto, check);
   }
   // Explicit full-file acquisition from an already inspected historical entry.

@@ -161,6 +161,17 @@ test('first-parent history opens directly and retains its profile and cursor aft
   await one(h.get('paging'), 'Restart first-parent pages').fire('click');
   assert.equal(h.f.calls.at(-1).form.has('cursor'), false); assert.equal(h.f.calls.at(-1).form.get('first_parent'), 'true');
 });
+test('a truncated first-parent continuation clears the view and offers no raw download', async () => {
+  const h = harness(); h.get('mode').value = 'first-parent'; h.get('limit').value = '1'; await h.connect();
+  const next = one(h.get('paging'), 'Next first-parent page');
+  h.f.config.mutate = page => {
+    page.commits = []; page.visited_commits = 1; page.metadata_bytes = h.f.tip.body_hex.length / 2;
+  };
+  await next.fire('click');
+  assert.equal(h.f.calls.length, 2); assert.match(h.get('status').textContent, /first-parent/i);
+  assert.equal(h.get('content').textContent, ''); assert.equal(h.get('paging').textContent, '');
+  assert.equal(h.get('download').disabled, true); assert.equal(h.client.selection.tip, h.f.tip.object_id);
+});
 test('first-parent accepts exact-path history and all parents retains its original profile', async () => {
   const h = harness(); h.get('mode').value = 'first-parent'; await h.connect();
   h.get('path').value = 'file'; const before = h.f.calls.length; await h.get('query').fire('submit');

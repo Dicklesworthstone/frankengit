@@ -35,6 +35,23 @@ for (const algorithm of ['sha1', 'sha256']) {
   });
 }
 
+test('an expired changed-path result cannot select a patch for download', async t => {
+  const f = fixture(), c = client(f), clone = structuredClone;
+  await c.open(f.ref, f.algorithm);
+  let now = 0, expired = false;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'structuredClone', value => {
+    const output = clone(value);
+    if (value?.raw?.type === 'browser_commit_changed_paths' && !expired) { now += 30_000; expired = true; }
+    return output;
+  });
+  await assert.rejects(c.commitChanges(f.tip.object_id, f.base.object_id), { name: 'AbortError' });
+  const count = f.calls.length;
+  await assert.rejects(c.commitPatch(f.tip.object_id, f.base.object_id, f.path), /current commit and parent/);
+  assert.equal(f.calls.length, count);
+  assert.equal((await c.commitChanges(f.tip.object_id, f.base.object_id)).changes.length, 1);
+});
+
 function mergeFixture() {
   const f = fixture(), trees = new Map();
   const modes = { file: '100644', executable: '100755', directory: '40000', symlink: '120000', gitlink: '160000' };

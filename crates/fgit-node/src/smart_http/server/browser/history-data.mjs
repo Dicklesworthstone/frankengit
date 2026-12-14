@@ -160,7 +160,7 @@ export async function firstParentMessagePage(reply, request, previous, query, cr
     commits, scannedCommits: scanned, visitedCommits: visited, rootReached: reply.root_reached,
     stopReason: reason, nextCursor: reply.next_cursor, raw: reply };
 }
-export async function firstParentPage(reply, request, previous, query, crypto, check) {
+export async function firstParentPage(reply, request, previous, query, crypto, check, prefix = null) {
   const selection = selected(reply, request, previous);
   const after = query.cursor === null ? 0 : firstParentCursor(query.cursor, selection), { limit } = query;
   if (reply.type !== 'source_first_parent_log' || reply.profile !== 'first-parent-prefix-v1' ||
@@ -175,7 +175,12 @@ export async function firstParentPage(reply, request, previous, query, crypto, c
   integer(reply.metadata_bytes, 'visited metadata bytes', 1, HISTORY_LIMITS.metadata);
   const next = reply.root_reached ? null : `fgfp1/${selection.head}/${referenceHex(selection.ref)}/${selection.object_format}/${selection.tip}/${end}`;
   if (reply.next_cursor !== next) fail('Invalid first-parent continuation.');
-  const seen = new Set(), commits = []; let metadata = 0, edges = 0;
+  // The previous page names the next commit, even at a merge boundary.
+  if (after && !prefix) fail('Missing first-parent history prefix.');
+  if (!reply.commits.length) fail('First-parent continuation ended before the expected commit.');
+  const expected = prefix?.next ?? selection.tip;
+  const seen = new Set(), commits = [];
+  let metadata = prefix?.metadataBytes ?? 0, edges = prefix?.visitedParentEdges ?? 0;
   for (const row of reply.commits) {
     check();
     if (typeof row?.body_hex !== 'string' || (metadata += row.body_hex.length / 2) > reply.metadata_bytes) fail('First-parent metadata accounting mismatch.');
@@ -185,8 +190,8 @@ export async function firstParentPage(reply, request, previous, query, crypto, c
         (commits.length && commits.at(-1).parents[0] !== commit.id)) fail('Invalid stored first-parent chain.');
     seen.add(commit.id); commits.push(commit);
   }
-  if ((after === 0 && (commits[0]?.id !== selection.tip || metadata !== reply.metadata_bytes || edges !== reply.visited_parent_edges)) ||
-      (commits.length && (commits.at(-1).parents.length === 0) !== reply.root_reached)) fail('First-parent tip or root boundary changed.');
+  if (commits[0].id !== expected || (commits.at(-1).parents.length === 0) !== reply.root_reached) fail('First-parent chain boundary changed.');
+  if (metadata !== reply.metadata_bytes || edges !== reply.visited_parent_edges) fail('First-parent prefix accounting mismatch.');
   check(); return { selection, first_parent: true, commits, after, limit, rootReached: reply.root_reached,
     visitedCommits: reply.visited_commits, visitedParentEdges: reply.visited_parent_edges,
     metadataBytes: reply.metadata_bytes, nextCursor: reply.next_cursor, raw: reply };
@@ -233,7 +238,14 @@ export async function firstParentPathPage(reply, request, previous, query, crypt
   }
   // Filtering can omit the selected tip, intervening commits and the root.
   // Native hashes verify returned bytes; they do not prove omitted path history.
-  if (after === 0 && commits.length === scanned && commits[0]?.id !== selection.tip) fail('First-parent path tip changed.');
+  if (commits.length && commits.length === scanned) {
+    if (!after && commits[0].id !== selection.tip) fail('First-parent path tip changed.');
+    if (commits.some((row, i) => i > 0 && commits[i - 1].parents[0] !== row.id) ||
+        (commits.at(-1).parents.length === 0) !== reply.root_reached) fail('Invalid first-parent path chain.');
+    // Only a complete tip-to-root page has neither a skipped prefix nor a
+    // charged lookahead outside the returned records.
+    if (!after && reply.root_reached && (metadata !== reply.metadata_bytes || edges !== reply.visited_parent_edges)) fail('First-parent path accounting mismatch.');
+  }
   check(); return { selection, first_parent: true, path_hex, commits, after, limit, rootReached: reply.root_reached,
     scannedCommits: scanned, visitedCommits: visited, visitedParentEdges: reply.visited_parent_edges,
     metadataBytes: reply.metadata_bytes, treeEntries: reply.tree_entries, cachedBytes: reply.cached_bytes,

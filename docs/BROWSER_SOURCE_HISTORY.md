@@ -97,6 +97,15 @@ share the existing 4,096-commit, 16,384-parent-header and 4 MiB metadata budgets
 older pages can still refuse. **Restart first-parent pages** starts again at the
 same pinned tip; selecting a new head requires an explicit reopen.
 
+For unfiltered recent history, use a cursor returned by the current browser
+selection. The client remembers the expected first parent, cumulative parent
+count and metadata byte count at each returned offset. It checks the next
+page against those values, including when a merge ends the preceding page.
+You can retry an earlier cursor with a different page size. Reopening or
+disconnecting clears the saved offsets. To resume from an offset the browser
+has never seen, start at the tip and follow the returned pages. The native
+HTTP, CLI and MCP cursor format is unchanged.
+
 Exact-path filtering is also available in the recent profile, as described
 below. Existing blame, historical-file and
 comparison tools keep their own traversal limits and all-parent semantics;
@@ -145,9 +154,11 @@ tip and chain position. **Next first-parent path page** and **Restart first-pare
 path pages** preserve the applied path and page size even after form edits.
 The client refuses a changed cursor binding before networking and requires the
 response's exact continuation and accounting. It checks every returned native
-commit hash and original tree/parent headers. These checks do not independently
-prove the omitted ancestry or path comparison; the authenticated native reader
-owns that traversal.
+commit hash and original tree/parent headers. When every scanned position
+matches, the returned commits must also form a continuous first-parent chain.
+The authenticated native reader still owns the path comparison and the
+traversal of omitted commits. The browser cannot prove those steps from
+the returned rows alone.
 
 The same 4,096-commit, 16,384-parent-header and 4 MiB metadata ceilings cover
 skipped, evaluated and lookahead work. Path comparison additionally retains the
@@ -156,7 +167,7 @@ native 100,000-tree-entry and 32 MiB cache limits. Cursor text is bounded to
 Sparse changes or deep continuations can exhaust those budgets before filling
 a page. The client presents the refusal and clears previous output; it does
 not display a partial page or silently select another snapshot. Message search
-remains incompatible with first-parent history.
+and exact-path filtering cannot be combined in one request.
 
 The client recomputes each returned commit's native SHA-1/SHA-256 identity and
 checks its tree/parent summary against the exact body. Arbitrary message and
@@ -195,8 +206,11 @@ unread complete file. Bounds are checked before retaining derived records.
 
 All requests are exact same-origin POST reads, without cookies or redirects.
 HTTPS is mandatory outside trusted loopback. A new view or explicit cancel
-aborts obsolete work; generation checks continue through asynchronous native
-hashing. Disconnect clears the token, selected scope, and retained blame.
+aborts obsolete work. The read deadline covers body reads, native hashing
+and copying the result for delivery. The client checks cancellation and
+elapsed time before making a new page, comparison, change report or blame
+available for follow-up reads. Disconnect clears the token, selected scope
+and retained blame.
 Read failures never become empty success, mutations, or rollback assertions.
 
 ## Verification boundary

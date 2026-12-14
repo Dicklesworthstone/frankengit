@@ -193,6 +193,46 @@ test('new reads and explicit cancellation prevent late provenance from being ret
   const reading = c.log(), cancelled = assert.rejects(reading); c.cancel(); next.resolve(json({})); await cancelled;
   assert.equal(c.selection.tip, f.tip.object_id);
 });
+for (const operation of ['open', 'log', 'blame']) {
+  test('crossing the deadline during delivery of ' + operation + ' installs no new history state', async t => {
+    const f = fixture(), c = client(f), clone = structuredClone;
+    c.connect(token);
+    const options = { first_parent: true, limit: 1 };
+    if (operation !== 'open') options.cursor = (await c.open(f.ref, f.algorithm, options)).nextCursor;
+    const read = () => operation === 'open' ? c.open(f.ref, f.algorithm, options)
+      : operation === 'log' ? c.log(options) : c.blame(f.path);
+    let now = 0, expired = false;
+    t.mock.method(performance, 'now', () => now);
+    t.mock.method(globalThis, 'structuredClone', value => {
+      const output = clone(value);
+      if (!expired && value?.selection && value.raw) { now += 30_000; expired = true; }
+      return output;
+    });
+    await assert.rejects(read(), { name: 'AbortError' });
+    assert.equal(expired, true);
+    const count = f.calls.length;
+    if (operation === 'open') assert.equal(c.selection, null);
+    if (operation === 'log') await assert.rejects(c.commitChanges(f.base.object_id), /current history page/);
+    if (operation === 'blame') await assert.rejects(c.origin(0), /verified blame/);
+    assert.equal(f.calls.length, count);
+    const retry = await read();
+    assert.equal(retry.selection.tip, f.tip.object_id); assert.equal(f.calls.length, count + 1);
+  });
+}
+test('a busy history response stops reading as soon as the shared deadline expires', async t => {
+  let now = 0, reads = 0, cancelled = false;
+  t.mock.method(performance, 'now', () => now);
+  const f = fixture(), c = client(f); c.connect(token);
+  f.config.respond = call => new Response(new ReadableStream({
+    pull(controller) {
+      if (++reads === 1) { now += 30_000; controller.enqueue(bytes(JSON.stringify(f.log(call.form)))); }
+      else controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 }), { headers: { 'Content-Type': 'application/json' } });
+  await assert.rejects(c.open(f.ref, f.algorithm), { name: 'AbortError' });
+  assert.equal(reads, 1); assert.equal(cancelled, true); assert.equal(c.selection, null);
+});
 test('cancellation during native hashing cannot retain a stale first page', async () => {
   const f = fixture(), stalled = deferred(); let started;
   const signal = new Promise(done => { started = done; });
