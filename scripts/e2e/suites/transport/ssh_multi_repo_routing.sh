@@ -513,7 +513,12 @@ async function main() {
       "--key-id", "1",
       "--reason", "live rotation test",
     ]);
-    assert.ok(rmBobKey.stdout.includes("committed"), rmBobKey.stdout);
+    assert.equal(rmBobKey.stdout.trim(), "account_command");
+    const bobKeysList = parseJsonLine(
+      runFg(["account", "ssh-key", "list", idARoot, TENANT_A, ID_REPO_A, "--trusted-local", "--account", "3"]).stdout,
+      "bob ssh-key list after remove"
+    );
+    assert.equal(bobKeysList.ssh_keys[0].active, false);
     const bobAfterRevoke = runCmd("git", ["ls-remote", url("acme/core.git")], {
       env: sshEnvFor(keys.bob),
       allowFail: true,
