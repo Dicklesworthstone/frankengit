@@ -17,8 +17,12 @@ use std::path::{Path, PathBuf};
 use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::evidence::AdmissionAuthentication;
 use fgit_admission::merge::native::{accounts, repository_access, repository_ownership};
-use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
-use fgit_authority::{IdempotencyKey, OutcomeLookup, TerminalOutcome};
+use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits, PublicationBasis};
+use fgit_authority::{
+    AsyncAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup, TerminalOutcome,
+    authority_head_identity,
+};
+use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_crypto::{VerifyingKey, sha256_digest, verify_mac};
 use fgit_forge::aggregate::{
     AccountNumber, AggregateVersion, ExpectedVersion, PrincipalTokenNumber,
@@ -1254,6 +1258,112 @@ impl OneNode {
             RevocationEvidence::Live,
         )?;
         Ok(SshCommandGrant::new(principal, None))
+    }
+
+    /// Enforces the owning account's canonical lifecycle for SSH repository
+    /// deploy keys (canonical or file-based) against canonical ownership and
+    /// account state on this authority node (`frankengit-epic-zy8q.40`).
+    ///
+    /// - Unowned standalone repositories (`read_repository_ownership_in == None`)
+    ///   are permitted unchanged.
+    /// - Owned repositories whose owning account is missing or `Deleted` fail
+    ///   closed with `DeployKeyRefusal::Revoked` on every SSH service.
+    /// - Owned repositories whose owning account is `ReadOnly` or `Closing`
+    ///   (`!permits_writes()`) refuse `SshGitService::ReceivePack` with
+    ///   `DeployKeyRefusal::ScopeNotGranted { requested: DeployKeyScope::Write }`
+    ///   while permitting `SshGitService::UploadPack` (clone/fetch).
+    pub async fn enforce_repository_owner_ssh_lifecycle_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+        service: SshGitService,
+    ) -> Result<(), AuthRefusal> {
+        let Some(owner) = self
+            .read_repository_ownership_in(request, repository_id)
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
+        else {
+            return Ok(());
+        };
+        let owner_account = self
+            .read_account_in(request, owner.owner_account)
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        enforce_owner_account_ssh_lifecycle(owner_account.as_ref(), service)
+    }
+
+    /// Enforces the owning account's canonical SSH lifecycle against this node's
+    /// configured external `IdentityAuthorityConfig` store, if any, in addition
+    /// to any local ownership record (`frankengit-epic-zy8q.40`).
+    pub(crate) async fn enforce_configured_identity_owner_ssh_lifecycle_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+        service: SshGitService,
+    ) -> Result<(), AuthRefusal> {
+        let Some(id_cfg) = self.service_config.identity_authority() else {
+            return Ok(());
+        };
+        let id_node_cfg = id_cfg.to_node_config();
+        let id_db_path = crate::authority_database_path(&id_cfg.storage_root)
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        let id_head_key = crate::head_key(id_cfg.repository_id)
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        let mut id_store = FsqliteAuthorityStore::open(
+            request.authority(),
+            id_db_path,
+            id_node_cfg.store_instance,
+            id_node_cfg.authority_limits,
+        )
+        .await
+        .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        let outcome = async {
+            let HeadRead::Present(receipt) =
+                AsyncAuthorityStore::read_head(&id_store, request.authority(), &id_head_key)
+                    .await
+                    .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
+            else {
+                return Err(AuthRefusal::AuthorizationSourceUnavailable);
+            };
+            let current = AsyncAuthorityStore::authenticate_head_receipt(
+                &id_store,
+                request.authority(),
+                &receipt,
+            )
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+            let current_body = current
+                .body()
+                .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+            let current_head_id = authority_head_identity(&current_body)
+                .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+            let basis = PublicationBasis::new(current_head_id, current_body);
+            let Some(owner) = repository_ownership::read_snapshot_at(
+                &id_store,
+                request.authority(),
+                &basis,
+                repository_id,
+                &|| checkpoint(request).is_err(),
+            )
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
+            else {
+                return Ok(());
+            };
+            let owner_account = accounts::read_snapshot_at(
+                &id_store,
+                request.authority(),
+                &basis,
+                owner.owner_account,
+                &|| checkpoint(request).is_err(),
+            )
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+            enforce_owner_account_ssh_lifecycle(owner_account.as_ref(), service)
+        }
+        .await;
+        let _ = id_store.close(request.authority()).await;
+        outcome
     }
 
     /// Admit an immutable canonical repository-ownership assignment once.
@@ -2557,6 +2667,24 @@ fn check_account_writable_for_repo_access(
             Err(RepositoryAccessRefusal::AccountDeleted(account.number))
         }
     }
+}
+
+fn enforce_owner_account_ssh_lifecycle(
+    owner_account: Option<&AccountSnapshot>,
+    service: SshGitService,
+) -> Result<(), AuthRefusal> {
+    let Some(account) = owner_account else {
+        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+    };
+    if account.lifecycle.is_deleted() {
+        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+    }
+    if service == SshGitService::ReceivePack && !account.lifecycle.permits_writes() {
+        return Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+            requested: DeployKeyScope::Write,
+        }));
+    }
+    Ok(())
 }
 
 fn resolve_expected_access_version(

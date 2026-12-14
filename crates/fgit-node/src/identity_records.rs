@@ -454,8 +454,40 @@ impl OneNode {
 
     /// Authorize an SSH Git command live against canonical deploy keys at the
     /// current authenticated `RepositoryAuthorityHead` using
-    /// `fgit_identity::deploy_key::DeployKeyBinding`.
+    /// `fgit_identity::deploy_key::DeployKeyBinding`, enforcing the owning
+    /// account's canonical `ReadOnly`/`Closing`/`Deleted` lifecycle both locally
+    /// and against any configured shared `IdentityAuthorityConfig`.
     pub async fn authorize_canonical_deploy_key_in(
+        &self,
+        request: &NodeRequestContext,
+        public_key: &[u8; 32],
+        repository_id: RepositoryId,
+        route_repository_id: RepositoryId,
+        service: SshGitService,
+    ) -> Result<SshCommandGrant, AuthRefusal> {
+        let grant = self
+            .authorize_canonical_deploy_key_local_in(
+                request,
+                public_key,
+                repository_id,
+                route_repository_id,
+                service,
+            )
+            .await?;
+        self.enforce_configured_identity_owner_ssh_lifecycle_in(
+            request,
+            self.repository_id,
+            service,
+        )
+        .await?;
+        Ok(grant)
+    }
+
+    /// Authorize an SSH Git command against repository-local canonical deploy
+    /// keys plus any local repository-ownership lifecycle record, leaving
+    /// separate pooled `identity_lanes` enforcement to
+    /// `CanonicalDeployKeyAuthorizer`.
+    pub(crate) async fn authorize_canonical_deploy_key_local_in(
         &self,
         request: &NodeRequestContext,
         public_key: &[u8; 32],
@@ -510,6 +542,10 @@ impl OneNode {
             requested_scope,
             RevocationEvidence::Live,
         )?;
+        // Enforce owning account lifecycle AFTER key verification so unknown or
+        // revoked keys never gain an existence oracle on private repositories.
+        self.enforce_repository_owner_ssh_lifecycle_in(request, self.repository_id, service)
+            .await?;
         let ref_write_scope = if snap.ref_scope_spec.is_empty() {
             None
         } else {

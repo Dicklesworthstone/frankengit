@@ -16,22 +16,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
-use fgit_crypto::{DsseEd25519SigningKey, GitObjectKind, git_object_id, sha256_digest};
+use fgit_crypto::{
+    DsseEd25519SigningKey, GitObjectKind, VerifyingKey, git_object_id, sha256_digest,
+};
 use fgit_forge::aggregate::{
-    AccountNumber, AttachmentNumber, DiscussionNumber, ExpectedVersion, IssueNumber,
-    PullRequestNumber, ReleaseNumber,
+    AccountNumber, AttachmentNumber, DeployKeyNumber, DiscussionNumber, ExpectedVersion,
+    IssueNumber, PullRequestNumber, ReleaseNumber,
 };
 use fgit_forge::event::account::{
     AccountAction, AccountCommand, AccountIdentityKey, AccountKind, AccountLifecycleState,
 };
 use fgit_forge::event::attachment::AttachmentTarget;
+use fgit_forge::event::deploy_key::{
+    DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE, DeployKeyAction, DeployKeyCommand,
+};
 use fgit_forge::event::discussion::{DiscussionAction, DiscussionCommand};
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
 use fgit_forge::event::protection::{ProtectionCommand, ReviewProtection};
 use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
 use fgit_forge::event::release::ReleaseAssetMeta;
 use fgit_forge::event::repository_access::RepositoryVisibility;
-use fgit_identity::deploy_key::{DeployKeyRefusal, DeployKeyScope};
+use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyRefusal, DeployKeyScope};
 use fgit_node::account_close::{
     AccountDeletionCrashPoint, AccountDeletionOptions, AccountDeletionRefusal,
     HttpCredentialRegenTarget, REPOSITORY_DELETION_TOMBSTONE_FILE, SshKeyRegenTarget,
@@ -51,9 +56,9 @@ use fgit_node::releases_attachments::{
 };
 use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
 use fgit_node::storage_maintenance::NodeGcOptions;
-use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
-use fgit_ssh::AuthRefusal;
+use fgit_node::{CanonicalDeployKeyAuthorizer, LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_ssh::command::SshGitService;
+use fgit_ssh::{AuthRefusal, SshCommandAuthorizer, StaticDeployKeyAuthorizer};
 use fgit_types::{
     DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
 };
@@ -712,6 +717,56 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
     id_open.bring_into_service_at_current_head().unwrap();
     repo_open.bring_into_service_at_current_head().unwrap();
     let id_cfg = IdentityAuthorityConfig::for_node(&id_open);
+
+    // Register a write-scoped canonical deploy key on REPO_A and configure a
+    // file/static fallback write-scoped deploy key wrapped in
+    // CanonicalDeployKeyAuthorizer (matching production `fg serve-ssh`).
+    let deploy_key_pub = test_pubkey(0x63);
+    let static_deploy_key_pub = test_pubkey(0x64);
+    let unknown_ssh_key = test_pubkey(0x65);
+    {
+        let repo_req = repo_open.request_context();
+        let dk_cmd = DeployKeyCommand {
+            number: DeployKeyNumber::try_new(1).unwrap(),
+            expected_version: ExpectedVersion::NewStream,
+            action: DeployKeyAction::Create {
+                principal: ALICE,
+                public_key: deploy_key_pub,
+                scope_bits: DEPLOY_KEY_SCOPE_READ | DEPLOY_KEY_SCOPE_WRITE,
+                ref_scope_spec: String::new(),
+                label: "ci-write-deploy-key".to_owned(),
+            },
+        };
+        let (_, dk_out) = repo_open
+            .runtime()
+            .block_on(repo_open.admit_deploy_key_durable_in(
+                &repo_req,
+                &op_session(ADMIN, "repo-a-deploy-key-1"),
+                &dk_cmd,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(dk_out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    let mut repo_ssh_open = OneNode::open_existing(
+        NodeConfig::new(fx.repo_storage.clone(), TENANT, REPO_A)
+            .with_identity_authority(id_cfg.clone()),
+    )
+    .unwrap();
+    repo_ssh_open.bring_into_service_at_current_head().unwrap();
+    let static_fallback: Arc<dyn SshCommandAuthorizer> =
+        Arc::new(StaticDeployKeyAuthorizer::new(vec![
+            DeployKeyBinding::register(
+                REPO_A,
+                ALICE,
+                VerifyingKey::from_bytes(static_deploy_key_pub),
+                &[DeployKeyScope::Read, DeployKeyScope::Write],
+            )
+            .unwrap(),
+        ]));
+    let ssh_authorizer =
+        CanonicalDeployKeyAuthorizer::for_node(&repo_ssh_open, Some(static_fallback));
+
     let route = HttpRepositoryRoute::try_new_canonical(
         ROUTE_A.into(),
         &repo_open,
@@ -754,6 +809,7 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
         active_iss.body
     );
     let id_req = id_open.request_context();
+    let repo_ssh_req = repo_ssh_open.request_context();
     assert!(
         id_open
             .runtime()
@@ -766,6 +822,31 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
             ))
             .is_ok(),
         "SSH receive must succeed while Active"
+    );
+    assert!(
+        repo_ssh_open
+            .runtime()
+            .block_on(repo_ssh_open.authorize_canonical_deploy_key_in(
+                &repo_ssh_req,
+                &deploy_key_pub,
+                REPO_A,
+                REPO_A,
+                SshGitService::ReceivePack,
+            ))
+            .is_ok(),
+        "direct canonical deploy-key receive-pack must succeed while Active"
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&deploy_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok(),
+        "CanonicalDeployKeyAuthorizer deploy-key receive-pack must succeed while Active"
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&static_deploy_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok(),
+        "fallback file/static deploy-key receive-pack must succeed while Active"
     );
 
     // Move Account #1 -> ReadOnly.
@@ -943,6 +1024,101 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
                     ))
                     .is_ok(),
                 "{tag} SSH upload-pack (clone/fetch) must still succeed"
+            );
+
+            // 8b. SSH canonical deploy key (direct AND via CanonicalDeployKeyAuthorizer)
+            //     plus fallback file/static deploy key: ReceivePack refused, UploadPack permitted!
+            let direct_dk_recv =
+                repo_ssh_open
+                    .runtime()
+                    .block_on(repo_ssh_open.authorize_canonical_deploy_key_in(
+                        &repo_ssh_req,
+                        &deploy_key_pub,
+                        REPO_A,
+                        REPO_A,
+                        SshGitService::ReceivePack,
+                    ));
+            assert!(
+                matches!(
+                    direct_dk_recv,
+                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                        requested: DeployKeyScope::Write
+                    }))
+                ),
+                "{tag} direct canonical deploy-key receive-pack must be refused: {direct_dk_recv:?}"
+            );
+            assert!(
+                repo_ssh_open
+                    .runtime()
+                    .block_on(repo_ssh_open.authorize_canonical_deploy_key_in(
+                        &repo_ssh_req,
+                        &deploy_key_pub,
+                        REPO_A,
+                        REPO_A,
+                        SshGitService::UploadPack,
+                    ))
+                    .is_ok(),
+                "{tag} direct canonical deploy-key upload-pack must remain permitted"
+            );
+
+            let auth_dk_recv = ssh_authorizer.authorize_command_grant(
+                &deploy_key_pub,
+                REPO_A,
+                SshGitService::ReceivePack,
+            );
+            assert!(
+                matches!(
+                    auth_dk_recv,
+                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                        requested: DeployKeyScope::Write
+                    }))
+                ),
+                "{tag} CanonicalDeployKeyAuthorizer deploy-key receive-pack must be refused: {auth_dk_recv:?}"
+            );
+            assert!(
+                ssh_authorizer
+                    .authorize_command_grant(&deploy_key_pub, REPO_A, SshGitService::UploadPack)
+                    .is_ok(),
+                "{tag} CanonicalDeployKeyAuthorizer deploy-key upload-pack must remain permitted"
+            );
+
+            let fallback_dk_recv = ssh_authorizer.authorize_command_grant(
+                &static_deploy_key_pub,
+                REPO_A,
+                SshGitService::ReceivePack,
+            );
+            assert!(
+                matches!(
+                    fallback_dk_recv,
+                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                        requested: DeployKeyScope::Write
+                    }))
+                ),
+                "{tag} fallback file/static deploy-key receive-pack must be refused: {fallback_dk_recv:?}"
+            );
+            assert!(
+                ssh_authorizer
+                    .authorize_command_grant(
+                        &static_deploy_key_pub,
+                        REPO_A,
+                        SshGitService::UploadPack,
+                    )
+                    .is_ok(),
+                "{tag} fallback file/static deploy-key upload-pack must remain permitted"
+            );
+
+            // Unknown key still receives NoBindingForKey (zero private-repo existence oracle).
+            let unknown_res = ssh_authorizer.authorize_command_grant(
+                &unknown_ssh_key,
+                REPO_A,
+                SshGitService::ReceivePack,
+            );
+            assert!(
+                matches!(
+                    unknown_res,
+                    Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
+                ),
+                "{tag} unknown SSH key must receive NoBindingForKey: {unknown_res:?}"
             );
 
             // 9. Direct node writes refused with typed AccountReadOnly / AccountClosing.
@@ -1193,10 +1369,38 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
         "restored issue write: {}",
         restored_iss.body
     );
+    assert!(
+        repo_ssh_open
+            .runtime()
+            .block_on(repo_ssh_open.authorize_canonical_deploy_key_in(
+                &repo_ssh_req,
+                &deploy_key_pub,
+                REPO_A,
+                REPO_A,
+                SshGitService::ReceivePack,
+            ))
+            .is_ok(),
+        "direct canonical deploy-key receive-pack must succeed again after Active restore"
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&deploy_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok(),
+        "CanonicalDeployKeyAuthorizer deploy-key receive-pack must succeed again after Active restore"
+    );
+    assert!(
+        ssh_authorizer
+            .authorize_command_grant(&static_deploy_key_pub, REPO_A, SshGitService::ReceivePack)
+            .is_ok(),
+        "fallback deploy-key receive-pack must succeed again after Active restore"
+    );
 
     stop.store(true, Ordering::Release);
     let _ = TcpStream::connect(addr);
     let _ = srv_handle.join();
+    drop(ssh_authorizer);
+    drop(repo_ssh_req);
+    let _ = repo_ssh_open.shutdown();
     drop(id_req);
     let _ = id_open.shutdown();
 }

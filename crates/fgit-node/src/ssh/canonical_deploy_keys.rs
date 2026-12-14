@@ -134,7 +134,7 @@ impl CanonicalDeployKeyAuthorizer {
         let request = node.request_context();
         let outcome = node
             .runtime()
-            .block_on(node.authorize_canonical_deploy_key_in(
+            .block_on(node.authorize_canonical_deploy_key_local_in(
                 &request,
                 authenticated_key,
                 repository_id,
@@ -149,6 +149,32 @@ impl CanonicalDeployKeyAuthorizer {
         };
         if let Err(error) = cleanup {
             eprintln!("SSH canonical authorizer cleanup failed: {error}");
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
+        outcome
+    }
+
+    fn check_owner_lifecycle(&self, service: SshGitService) -> Result<(), AuthRefusal> {
+        let lanes = self.identity_lanes.as_ref().unwrap_or(&self.lanes);
+        let node = lanes
+            .lease()
+            .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
+        let request = node.request_context();
+        let outcome = node
+            .runtime()
+            .block_on(node.enforce_repository_owner_ssh_lifecycle_in(
+                &request,
+                self.repository_id,
+                service,
+            ));
+        drop(request);
+        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
+            lanes.restore(node)
+        } else {
+            node.shutdown()
+        };
+        if let Err(error) = cleanup {
+            eprintln!("SSH canonical owner-lifecycle cleanup failed: {error}");
             return Err(AuthRefusal::AuthorizationSourceUnavailable);
         }
         outcome
@@ -196,12 +222,27 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
             Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)) => {}
             Err(other) => return Err(other),
         }
-        // 2. Check repository-local canonical deploy keys.
+        // 2. Check repository-local canonical deploy keys, enforcing the owning
+        //    account's canonical lifecycle against pooled `identity_lanes` when
+        //    identity state lives in a separate authority store.
         match self.check_deploy_keys(authenticated_key, repository_id, service) {
-            Ok(grant) => Ok(grant),
+            Ok(grant) => {
+                if self.identity_lanes.is_some() {
+                    self.check_owner_lifecycle(service)?;
+                }
+                Ok(grant)
+            }
             Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)) => {
                 if let Some(fallback) = &self.fallback {
-                    fallback.authorize_command_grant(authenticated_key, repository_id, service)
+                    let grant = fallback.authorize_command_grant(
+                        authenticated_key,
+                        repository_id,
+                        service,
+                    )?;
+                    // File-based / static deploy keys for an owned repository
+                    // must also honor the owner's ReadOnly/Closing/Deleted state.
+                    self.check_owner_lifecycle(service)?;
+                    Ok(grant)
                 } else {
                     Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
                 }
