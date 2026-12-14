@@ -4,43 +4,89 @@
 # (bead: frankengit-fos-ucr-13-d7z; downstream consumer: frankenos/fos-e2i7z).
 #
 # Runs:
-# 1. Focused unit & integration tests on `fgit-porcelain` (or accepts prebuilt
+# 1. Verifies the repository's pinned, sandboxed upstream Git oracle via
+#    `scripts/e2e/oracle/oracle.sh verify <pin>` (default pin: `git-2.54.0`).
+#    Fails closed with a typed refusal (exit 69 on unavailable, never falling
+#    back to ambient `git` on PATH).
+# 2. Focused unit & integration tests on `fgit-porcelain` (or accepts prebuilt
 #    `UCR13_CONSUMER_BIN` + `UCR13_SKIP_CARGO_TEST=1` when tests already ran).
-# 2. Exported-boundary consumer fixture (`examples/ucr13_consumer.rs`) across
-#    BOTH SHA-1 and SHA-256 repositories: clone -> index mutation -> commit ->
-#    concurrent remote advance -> stale expected ref rejection -> fetch -> push.
-# 3. Differential oracle checks against pinned upstream `git` on the exact
-#    worktree, `.git/index`, and bare remote written by `fgit-porcelain`:
-#    - `git status --porcelain=v1 -uall` byte-for-byte parity
-#    - `git ls-files --stage` byte-for-byte parity
-#    - `git rev-parse HEAD` & `refs/remotes/origin/main` & remote `refs/heads/*`
-#    - `git fsck --strict` on both client and bare remote
-# 4. Failing control (`--failing-control`) proving digest mismatch exits != 0.
+# 3. Exported-boundary consumer fixture (`examples/ucr13_consumer.rs`) across
+#    BOTH SHA-1 and SHA-256 repositories inside the oracle's run workspace:
+#    clone -> index mutation -> commit -> concurrent remote advance -> stale
+#    expected ref rejection -> fetch -> push.
+# 4. Differential oracle checks exclusively through `oracle.sh run <pin> ...`
+#    (Bubblewrap sandboxed pinned Git) on the exact worktree, `.git/index`, and
+#    bare remote written by `fgit-porcelain`:
+#    - `status --porcelain=v1 -uall` byte-for-byte parity
+#    - `ls-files --stage` byte-for-byte parity
+#    - `rev-parse HEAD`, `refs/remotes/origin/main`, and bare remote `refs/heads/*`
+#    - `fsck --strict` on both client and bare remote
+# 5. Failing control (`--failing-control`) proving digest mismatch exits != 0.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 cd "$REPO_ROOT"
 
+ORACLE="$REPO_ROOT/scripts/e2e/oracle/oracle.sh"
+PIN_ID="${FGIT_ORACLE_PIN:-git-2.54.0}"
+
+if [ ! -x "$ORACLE" ]; then
+  echo "UCR13_ORACLE_UNAVAILABLE: pinned oracle script missing or non-executable: $ORACLE" >&2
+  exit 69
+fi
+
+set +e
+VERIFY_OUT="$("$ORACLE" verify "$PIN_ID" 2>&1)"
+VERIFY_STATUS=$?
+set -e
+printf '%s\n' "$VERIFY_OUT" >&2
+if [ "$VERIFY_STATUS" -eq 69 ]; then
+  echo "UCR13_ORACLE_UNAVAILABLE: pinned oracle $PIN_ID is unavailable (refusing ambient git fallback)" >&2
+  exit 69
+fi
+if [ "$VERIFY_STATUS" -ne 0 ] || ! printf '%s\n' "$VERIFY_OUT" | grep -q 'FGIT_ORACLE_OK'; then
+  echo "UCR13_ORACLE_REFUSED: pinned oracle $PIN_ID failed verification (exit=$VERIFY_STATUS)" >&2
+  if [ "$VERIFY_STATUS" -ne 0 ]; then
+    exit "$VERIFY_STATUS"
+  fi
+  exit 64
+fi
+
+ORACLE_RUN_DIR=""
+cleanup() {
+  if [ -n "$ORACLE_RUN_DIR" ] && [ -d "$ORACLE_RUN_DIR" ]; then
+    rm -rf "$ORACLE_RUN_DIR"
+  fi
+}
+trap cleanup EXIT
+
+set +e
+ORACLE_RUN_DIR="$("$ORACLE" create-run "$PIN_ID" fgit-porcelain-ucr13)"
+CREATE_STATUS=$?
+set -e
+if [ "$CREATE_STATUS" -ne 0 ] || [ -z "$ORACLE_RUN_DIR" ] || [ ! -d "$ORACLE_RUN_DIR/work" ]; then
+  echo "UCR13_ORACLE_REFUSED: failed to create pinned oracle run directory (exit=$CREATE_STATUS)" >&2
+  exit "${CREATE_STATUS:-64}"
+fi
+
+WORK_ROOT="$ORACLE_RUN_DIR/work"
+PINNED_GIT_VERSION="$("$ORACLE" run "$PIN_ID" "$ORACLE_RUN_DIR" . -- version)"
+PINNED_GIT_VERSION="${PINNED_GIT_VERSION//$'\r'/}"
+
 REVISION="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 TARGET_TRIPLE="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}' || echo unknown)"
-GIT_VERSION="$(git --version 2>/dev/null || echo unknown)"
 FEATURES="default"
 FIXTURE_FILE="crates/fgit-porcelain/examples/ucr13_consumer.rs"
 FIXTURE_DIGEST="$(sha256sum "$FIXTURE_FILE" | awk '{print $1}')"
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/frankengit-targets/fgit_porcelain_ucr13}"
 export CARGO_TARGET_DIR
 
-WORK_ROOT="$(mktemp -d -t fgit-ucr13-e2e-XXXXXX)"
-cleanup() {
-  rm -rf "$WORK_ROOT"
-}
-trap cleanup EXIT
-
 echo "=== UCR-13 Qualification Run (frankengit-fos-ucr-13-d7z) ==="
 echo "revision=$REVISION"
 echo "target=$TARGET_TRIPLE"
-echo "pinned_git=$GIT_VERSION"
+echo "oracle_pin=$PIN_ID"
+echo "pinned_git=$PINNED_GIT_VERSION"
 echo "features=$FEATURES"
 echo "fixture_file=$FIXTURE_FILE"
 echo "fixture_sha256=$FIXTURE_DIGEST"
@@ -78,12 +124,18 @@ if [ ! -x "$CONSUMER_BIN" ]; then
 fi
 CONSUMER_DIGEST="$(sha256sum "$CONSUMER_BIN" | awk '{print $1}')"
 
+oracle_git() {
+  local rel_workdir="$1"
+  shift
+  "$ORACLE" run "$PIN_ID" "$ORACLE_RUN_DIR" "$rel_workdir" -- "$@"
+}
+
 DIFF_PASSED=0
 run_differential_case() {
   local label="$1"
   local extra_flag="$2"
   local case_dir="$WORK_ROOT/$label"
-  echo "--- [3/4:$label] Running exported consumer + pinned git differential check ---"
+  echo "--- [3/4:$label] Running exported consumer + pinned oracle ($PIN_ID) differential check ---"
   set +e
   if [ -n "$extra_flag" ]; then
     POS_OUT="$("$CONSUMER_BIN" --workdir "$case_dir" "$extra_flag" 2>&1)"
@@ -113,43 +165,47 @@ run_differential_case() {
     exit 1
   fi
 
-  local client_dir="$case_dir/client"
-  local remote_dir="$case_dir/remote.git"
+  local client_rel="$label/client"
+  local remote_rel="$label/remote.git"
 
-  # 1. Pinned git status --porcelain=v1 -uall MUST equal fgit-porcelain byte-for-byte.
-  git -C "$client_dir" status --porcelain=v1 -uall > "$case_dir/git_status.txt"
+  # 1. Pinned oracle status --porcelain=v1 -uall MUST equal fgit-porcelain byte-for-byte.
+  oracle_git "$client_rel" status --porcelain=v1 -uall > "$case_dir/git_status.txt"
   if ! diff -u "$case_dir/porcelain_status.txt" "$case_dir/git_status.txt"; then
-    echo "ERROR: status --porcelain=v1 divergence vs pinned git ($label)" >&2
+    echo "ERROR: status --porcelain=v1 divergence vs pinned oracle $PIN_ID ($label)" >&2
     exit 1
   fi
   DIFF_PASSED=$((DIFF_PASSED + 1))
 
-  # 2. Pinned git ls-files --stage MUST equal fgit-porcelain DIRC index byte-for-byte.
-  git -C "$client_dir" ls-files --stage > "$case_dir/git_ls_files.txt"
+  # 2. Pinned oracle ls-files --stage MUST equal fgit-porcelain DIRC index byte-for-byte.
+  oracle_git "$client_rel" ls-files --stage > "$case_dir/git_ls_files.txt"
   if ! diff -u "$case_dir/porcelain_ls_files.txt" "$case_dir/git_ls_files.txt"; then
-    echo "ERROR: ls-files --stage divergence vs pinned git ($label)" >&2
+    echo "ERROR: ls-files --stage divergence vs pinned oracle $PIN_ID ($label)" >&2
     exit 1
   fi
   DIFF_PASSED=$((DIFF_PASSED + 1))
 
-  # 3. Pinned git rev-parse HEAD & refs/remotes/origin/main & bare remote refs match exactly.
+  # 3. Pinned oracle rev-parse HEAD & refs/remotes/origin/main & bare remote refs match exactly.
   local git_head git_origin_main git_remote_main git_remote_topic
-  git_head="$(git -C "$client_dir" rev-parse HEAD)"
-  git_origin_main="$(git -C "$client_dir" rev-parse refs/remotes/origin/main)"
-  git_remote_main="$(git -C "$remote_dir" rev-parse refs/heads/main)"
-  git_remote_topic="$(git -C "$remote_dir" rev-parse refs/heads/client-topic)"
+  git_head="$(oracle_git "$client_rel" rev-parse HEAD)"
+  git_head="${git_head//$'\r'/}"
+  git_origin_main="$(oracle_git "$client_rel" rev-parse refs/remotes/origin/main)"
+  git_origin_main="${git_origin_main//$'\r'/}"
+  git_remote_main="$(oracle_git "$remote_rel" rev-parse refs/heads/main)"
+  git_remote_main="${git_remote_main//$'\r'/}"
+  git_remote_topic="$(oracle_git "$remote_rel" rev-parse refs/heads/client-topic)"
+  git_remote_topic="${git_remote_topic//$'\r'/}"
   if [ "$git_head" != "$c_client" ] \
     || [ "$git_origin_main" != "$c_peer" ] \
     || [ "$git_remote_main" != "$c_peer" ] \
     || [ "$git_remote_topic" != "$c_client" ]; then
-    echo "ERROR: ref mismatch vs pinned git ($label): head=$git_head origin_main=$git_origin_main remote_main=$git_remote_main remote_topic=$git_remote_topic" >&2
+    echo "ERROR: ref mismatch vs pinned oracle $PIN_ID ($label): head=$git_head origin_main=$git_origin_main remote_main=$git_remote_main remote_topic=$git_remote_topic" >&2
     exit 1
   fi
   DIFF_PASSED=$((DIFF_PASSED + 1))
 
-  # 4. Pinned git fsck --strict passes on BOTH client and bare remote.
-  git -C "$client_dir" fsck --strict
-  git -C "$remote_dir" fsck --strict
+  # 4. Pinned oracle fsck --strict passes on BOTH client and bare remote.
+  oracle_git "$client_rel" fsck --strict
+  oracle_git "$remote_rel" fsck --strict
   DIFF_PASSED=$((DIFF_PASSED + 2))
 
   echo "diff_case_${label}_digest=$fixture_digest"
@@ -176,7 +232,8 @@ TOTAL_CASES=$((FOCUSED_PASSED + DIFF_PASSED + 3))
 echo "=== UCR-13 Qualification Summary ==="
 echo "revision=$REVISION"
 echo "target=$TARGET_TRIPLE"
-echo "pinned_git=$GIT_VERSION"
+echo "oracle_pin=$PIN_ID"
+echo "pinned_git=$PINNED_GIT_VERSION"
 echo "features=$FEATURES"
 echo "fixture_sha256=$FIXTURE_DIGEST"
 echo "consumer_binary_sha256=$CONSUMER_DIGEST"
