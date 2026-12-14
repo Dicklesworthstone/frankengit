@@ -97,6 +97,14 @@ outcome after later branch or policy changes. See the
 [default-branch guide](docs/NATIVE_DEFAULT_BRANCH.md) for the trusted-local CLI,
 raw-byte names, recovery and supported authenticated layouts.
 
+`fg reflog <storage-root> <tenant-id> <repository-id> --trusted-local --ref refs/heads/topic`
+shows native canonical creation, movement and deletion of one exact reference,
+including a deleted branch's former tips. Each row names its original decision,
+transaction and RCR; pages retain one authority snapshot and current hidden-ref
+policy. Use `fg reflog --help` and the
+[reference safety history guide](docs/REFERENCE_SAFETY_HISTORY.md) for pagination,
+raw ref names, bounds and the supported native read scope.
+
 Remote administrators can inspect and select the same canonical default at
 `/ui/default-branch/` or `/api/v1/default-branch`. Writes require the explicit
 `--enable-default-branch-admin` flag, a `default-branch-write` credential and an

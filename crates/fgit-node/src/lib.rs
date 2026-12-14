@@ -141,6 +141,7 @@ pub use node_lanes::{
 pub use object_publication::AuthorityShutdownBlocked;
 pub mod outcome_checkpoint;
 mod outcome_collection;
+pub mod ref_history;
 pub mod source_retrieval;
 pub mod storage_maintenance;
 mod treefs_workspace;
