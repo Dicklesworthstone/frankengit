@@ -52,6 +52,13 @@
 #[cfg(test)]
 mod account_tests;
 mod accounts;
+mod credential_key;
+#[cfg(test)]
+mod credential_tests;
+mod credentials;
+#[cfg(all(test, unix))]
+mod http_credential_tests;
+mod issuance;
 pub mod keyring;
 pub mod staging;
 #[cfg(test)]
@@ -80,6 +87,11 @@ use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
 use crate::{LoopbackReceiveSession, NodeRequestContext, OneNode};
 
 pub use accounts::AccountPlaneIntent;
+pub use credential_key::PlaneCredentialKey;
+pub use credentials::{
+    CreateAccountTokenIntent, RevokeAccountTokenIntent, StartAccountSessionIntent,
+};
+pub use issuance::IssuedPlaneCredential;
 pub use keyring::{PinnedPlaneKey, PlaneKeyRing};
 pub use staging::{MAX_STAGED_PATH_BYTES, VerifiedStagedFile, verify_staged_file};
 
@@ -107,10 +119,13 @@ const MAGIC: &[u8; 8] = b"FGPLN001";
 pub enum PlaneIntentKind {
     CreateAccount,
     UpdateAccountAttribution,
+    StartAccountSession,
     EndAccountSession,
     EndAllAccountSessions,
     AddAccountSshKey,
     RemoveAccountSshKey,
+    CreateAccountToken,
+    RevokeAccountToken,
 
     /// Revoke an active canonical sponsored agent credential through the exact
     /// same admission path as `fg agent-credential revoke`.
@@ -123,10 +138,13 @@ impl PlaneIntentKind {
         match self {
             Self::CreateAccount => "create_account",
             Self::UpdateAccountAttribution => "update_account_attribution",
+            Self::StartAccountSession => "start_account_session",
             Self::EndAccountSession => "end_account_session",
             Self::EndAllAccountSessions => "end_all_account_sessions",
             Self::AddAccountSshKey => "add_account_ssh_key",
             Self::RemoveAccountSshKey => "remove_account_ssh_key",
+            Self::CreateAccountToken => "create_account_token",
+            Self::RevokeAccountToken => "revoke_account_token",
             Self::RevokeAgentCredential => "revoke_agent_credential",
         }
     }
@@ -136,10 +154,13 @@ impl PlaneIntentKind {
         match name {
             "create_account" => Some(Self::CreateAccount),
             "update_account_attribution" => Some(Self::UpdateAccountAttribution),
+            "start_account_session" => Some(Self::StartAccountSession),
             "end_account_session" => Some(Self::EndAccountSession),
             "end_all_account_sessions" => Some(Self::EndAllAccountSessions),
             "add_account_ssh_key" => Some(Self::AddAccountSshKey),
             "remove_account_ssh_key" => Some(Self::RemoveAccountSshKey),
+            "create_account_token" => Some(Self::CreateAccountToken),
+            "revoke_account_token" => Some(Self::RevokeAccountToken),
             "revoke_agent_credential" => Some(Self::RevokeAgentCredential),
             _ => None,
         }
@@ -230,6 +251,9 @@ impl RevokeAgentCredentialIntent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VerifiedPlaneIntent {
     Account(AccountPlaneIntent),
+    StartAccountSession(StartAccountSessionIntent),
+    CreateAccountToken(CreateAccountTokenIntent),
+    RevokeAccountToken(RevokeAccountTokenIntent),
     RevokeAgentCredential(RevokeAgentCredentialIntent),
 }
 
@@ -250,6 +274,9 @@ pub struct VerifiedPlaneMessage {
 pub struct PlaneChannelConfig {
     pub keys_file: PathBuf,
     pub staging_root: Option<PathBuf>,
+    /// Private core-side key for restart-stable credential minting. Non-secret
+    /// account operations remain available when no minting key is configured.
+    pub credential_key_file: Option<PathBuf>,
 }
 
 /// Result of admitting one accepted plane message into canonical authority state.
@@ -263,6 +290,9 @@ pub struct PlaneAdmissionReceipt {
     pub tx_id: TxId,
     pub idempotency_key: IdempotencyKey,
     pub outcome: TerminalOutcome,
+    /// Present only after this request confirms a credential's canonical commit.
+    /// Debug and audit output redact the secret; replay never returns it again.
+    pub credential: Option<IssuedPlaneCredential>,
 }
 
 /// Closed typed refusal vocabulary for the signed plane channel.
@@ -319,6 +349,8 @@ pub enum PlaneChannelRefusal {
     IntentRefused {
         code: RefusalCode,
     },
+    CredentialKeyUnavailable,
+    CredentialKeyMismatch,
     InterruptedBeforePublication,
     Unavailable {
         detail: String,
@@ -345,6 +377,8 @@ impl PlaneChannelRefusal {
             Self::Replayed { .. } => "replayed",
             Self::Reordered { .. } => "reordered",
             Self::IntentRefused { .. } => "intent_refused",
+            Self::CredentialKeyUnavailable => "credential_key_unavailable",
+            Self::CredentialKeyMismatch => "credential_key_mismatch",
             Self::InterruptedBeforePublication => "interrupted_before_publication",
             Self::Unavailable { .. } => "channel_unavailable",
         }
@@ -365,8 +399,13 @@ impl PlaneChannelRefusal {
             Self::StagedFileMissing { .. }
             | Self::StagedLengthMismatch { .. }
             | Self::StagedDigestMismatch { .. } => 422,
-            Self::Replayed { .. } | Self::Reordered { .. } | Self::IntentRefused { .. } => 409,
-            Self::InterruptedBeforePublication | Self::Unavailable { .. } => 503,
+            Self::Replayed { .. }
+            | Self::Reordered { .. }
+            | Self::IntentRefused { .. }
+            | Self::CredentialKeyMismatch => 409,
+            Self::InterruptedBeforePublication
+            | Self::Unavailable { .. }
+            | Self::CredentialKeyUnavailable => 503,
         }
     }
 }
@@ -436,6 +475,12 @@ impl Display for PlaneChannelRefusal {
                 "reordered plane message sequence {sequence} < high_water {high_water}"
             ),
             Self::IntentRefused { code } => write!(f, "canonical intent refused: {code:?}"),
+            Self::CredentialKeyUnavailable => {
+                f.write_str("credential issuance requires a configured private core minting key")
+            }
+            Self::CredentialKeyMismatch => {
+                f.write_str("credential intent names a different core minting key")
+            }
             Self::InterruptedBeforePublication => {
                 f.write_str("plane admission interrupted before canonical publication")
             }
@@ -902,6 +947,15 @@ pub fn verify_signed_frame(
 
     // Parse intent body ONLY after authentication, window, capability, and staged checks pass.
     let intent = match intent_kind {
+        PlaneIntentKind::StartAccountSession => VerifiedPlaneIntent::StartAccountSession(
+            StartAccountSessionIntent::decode(&message.intent_body)?,
+        ),
+        PlaneIntentKind::CreateAccountToken => VerifiedPlaneIntent::CreateAccountToken(
+            CreateAccountTokenIntent::decode(&message.intent_body)?,
+        ),
+        PlaneIntentKind::RevokeAccountToken => VerifiedPlaneIntent::RevokeAccountToken(
+            RevokeAccountTokenIntent::decode(&message.intent_body)?,
+        ),
         PlaneIntentKind::RevokeAgentCredential => VerifiedPlaneIntent::RevokeAgentCredential(
             RevokeAgentCredentialIntent::decode(&message.intent_body)?,
         ),
@@ -1023,8 +1077,78 @@ impl OneNode {
         verified: VerifiedPlaneMessage,
         limits: AdmissionLimits,
     ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal> {
-        self.admit_verified_plane_message_with_hook_in(request, verified, limits, &|| Ok(()))
+        self.admit_verified_plane_message_with_hook_in(request, verified, limits, None, &|| Ok(()))
             .await
+    }
+
+    /// Admit a signed credential-issuance request using an explicit private core
+    /// key. The same key and exact frame reproduce the same sealed command after
+    /// an interrupted pre-publication attempt; the sender never chooses a secret.
+    pub async fn admit_plane_frame_with_credential_key_in(
+        &self,
+        request: &NodeRequestContext,
+        raw_frame: &[u8],
+        keyring: &PlaneKeyRing,
+        staging_root: Option<&Path>,
+        now_epoch_secs: u64,
+        limits: AdmissionLimits,
+        credential_key: &PlaneCredentialKey,
+    ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal> {
+        self.admit_plane_frame_with_credential_key_and_hook_in(
+            request,
+            raw_frame,
+            keyring,
+            staging_root,
+            now_epoch_secs,
+            limits,
+            credential_key,
+            &|| Ok(()),
+        )
+        .await
+    }
+
+    /// HTTP ingress calls this only after verifying the signed frame and sender
+    /// capability. Secret release still waits for canonical publication.
+    pub async fn admit_verified_plane_message_with_credential_key_in(
+        &self,
+        request: &NodeRequestContext,
+        verified: VerifiedPlaneMessage,
+        limits: AdmissionLimits,
+        credential_key: &PlaneCredentialKey,
+    ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal> {
+        self.admit_verified_plane_message_with_hook_in(
+            request,
+            verified,
+            limits,
+            Some(credential_key),
+            &|| Ok(()),
+        )
+        .await
+    }
+
+    pub(crate) async fn admit_plane_frame_with_credential_key_and_hook_in<F>(
+        &self,
+        request: &NodeRequestContext,
+        raw_frame: &[u8],
+        keyring: &PlaneKeyRing,
+        staging_root: Option<&Path>,
+        now_epoch_secs: u64,
+        limits: AdmissionLimits,
+        credential_key: &PlaneCredentialKey,
+        before_publish: &F,
+    ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal>
+    where
+        F: Fn() -> Result<(), ()> + Sync,
+    {
+        let verified = verify_signed_frame(raw_frame, keyring, staging_root, now_epoch_secs)?;
+        self.admit_verified_plane_message_with_hook_in(
+            request,
+            verified,
+            limits,
+            Some(credential_key),
+            before_publish,
+        )
+        .await
     }
 
     pub(crate) async fn admit_plane_frame_with_hook_in<F>(
@@ -1041,8 +1165,14 @@ impl OneNode {
         F: Fn() -> Result<(), ()> + Sync,
     {
         let verified = verify_signed_frame(raw_frame, keyring, staging_root, now_epoch_secs)?;
-        self.admit_verified_plane_message_with_hook_in(request, verified, limits, before_publish)
-            .await
+        self.admit_verified_plane_message_with_hook_in(
+            request,
+            verified,
+            limits,
+            None,
+            before_publish,
+        )
+        .await
     }
 
     async fn admit_verified_plane_message_with_hook_in<F>(
@@ -1050,6 +1180,7 @@ impl OneNode {
         request: &NodeRequestContext,
         verified: VerifiedPlaneMessage,
         limits: AdmissionLimits,
+        credential_key: Option<&PlaneCredentialKey>,
         before_publish: &F,
     ) -> Result<PlaneAdmissionReceipt, PlaneChannelRefusal>
     where
@@ -1088,11 +1219,18 @@ impl OneNode {
             staged_file_sha256: verified.staged_file.as_ref().map(|s| s.sha256),
             staged_file_bytes: verified.staged_file.as_ref().map(|s| s.byte_length),
         };
-        let (actor, command) = match verified.intent {
+        let (actor, command, credential) = match &verified.intent {
             VerifiedPlaneIntent::Account(intent) => (
                 intent.actor,
-                admission_plane::PlaneCommand::Account(intent.command),
+                admission_plane::PlaneCommand::Account(intent.command.clone()),
+                None,
             ),
+            VerifiedPlaneIntent::StartAccountSession(_)
+            | VerifiedPlaneIntent::CreateAccountToken(_)
+            | VerifiedPlaneIntent::RevokeAccountToken(_) => {
+                self.prepare_plane_credential_in(request, &verified, credential_key)
+                    .await?
+            }
             VerifiedPlaneIntent::RevokeAgentCredential(revoke) => {
                 let current_state = self
                     .read_agent_credential_in(request, revoke.credential_id)
@@ -1113,6 +1251,7 @@ impl OneNode {
                             current_state.source_scope,
                         ),
                     }),
+                    None,
                 )
             }
         };
@@ -1157,6 +1296,12 @@ impl OneNode {
         ))
         .await
         .map_err(map_admission_refusal)?;
+        match &outcome.outcome {
+            fgit_types::DecisionOutcome::Committed { .. } => {}
+            fgit_types::DecisionOutcome::Refused { code, .. } => {
+                return Err(PlaneChannelRefusal::IntentRefused { code: *code });
+            }
+        }
         Ok(PlaneAdmissionReceipt {
             key_id: verified.message.key_id,
             sequence: verified.message.sequence,
@@ -1166,6 +1311,7 @@ impl OneNode {
             tx_id,
             idempotency_key: verified.idempotency_key,
             outcome,
+            credential,
         })
     }
 }
