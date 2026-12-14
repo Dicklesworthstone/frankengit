@@ -22,6 +22,7 @@ mod default_branch;
 mod discovery;
 mod discussions;
 mod events;
+mod graph_views;
 mod issues;
 #[cfg(unix)]
 mod lfs;
@@ -2090,6 +2091,7 @@ fn serve_connection_with_routes_and_metrics(
     let mut native_mutation = false;
     let mut protection_api = false;
     let mut default_branch_api = false;
+    let mut graph_views_api = false;
     let mut pull_api = false;
     let mut milestone_api = false;
     let mut discussion_api = false;
@@ -2206,6 +2208,7 @@ fn serve_connection_with_routes_and_metrics(
             .is_some_and(|path| path.contains("/api/v1/outcomes"));
         protection_api = protection::is_route(envelope.target);
         default_branch_api = default_branch::is_route(envelope.target);
+        graph_views_api = graph_views::is_route(envelope.target);
         queue_api = queues::is_route(envelope.target);
         discussion_api = discussions::is_route(envelope.target);
         source_api = envelope
@@ -2225,6 +2228,7 @@ fn serve_connection_with_routes_and_metrics(
             .is_some_and(|path| path.contains("/api/v1/milestones"));
         native = protection_api
             || default_branch_api
+            || graph_views_api
             || queue_api
             || discussion_api
             || source_api
@@ -2472,30 +2476,44 @@ fn serve_connection_with_routes_and_metrics(
                 writer.preserve_request_deadline = true;
             }
         }
-        let protection_request = if default_branch_request.is_none() && protection_api {
-            Some(protection::Request::parse(&envelope).map_err(|error| {
+        let graph_view_request = if default_branch_request.is_none() && graph_views_api {
+            writer.preserve_request_deadline = true;
+            Some(graph_views::Request::parse(&envelope).map_err(|error| {
                 api_error = Some(error);
                 error.status
             })?)
         } else {
             None
         };
-        if let Some(request) = &protection_request {
-            native_mutation = request.is_mutation();
-        }
-        let queue_request =
-            if default_branch_request.is_none() && protection_request.is_none() && queue_api {
-                Some(queues::Request::parse(&envelope).map_err(|error| {
+        let protection_request =
+            if default_branch_request.is_none() && graph_view_request.is_none() && protection_api {
+                Some(protection::Request::parse(&envelope).map_err(|error| {
                     api_error = Some(error);
                     error.status
                 })?)
             } else {
                 None
             };
+        if let Some(request) = &protection_request {
+            native_mutation = request.is_mutation();
+        }
+        let queue_request = if default_branch_request.is_none()
+            && graph_view_request.is_none()
+            && protection_request.is_none()
+            && queue_api
+        {
+            Some(queues::Request::parse(&envelope).map_err(|error| {
+                api_error = Some(error);
+                error.status
+            })?)
+        } else {
+            None
+        };
         if let Some(request) = &queue_request {
             native_mutation = request.is_mutation();
         }
         let source_request = if default_branch_request.is_none()
+            && graph_view_request.is_none()
             && protection_request.is_none()
             && queue_request.is_none()
             && source_api
@@ -2516,6 +2534,7 @@ fn serve_connection_with_routes_and_metrics(
             }
         }
         let pull_request = if default_branch_request.is_none()
+            && graph_view_request.is_none()
             && protection_request.is_none()
             && queue_request.is_none()
             && source_request.is_none()
@@ -2534,6 +2553,7 @@ fn serve_connection_with_routes_and_metrics(
             }
         }
         let discussion_request = if default_branch_request.is_none()
+            && graph_view_request.is_none()
             && protection_request.is_none()
             && queue_request.is_none()
             && source_request.is_none()
@@ -2551,6 +2571,7 @@ fn serve_connection_with_routes_and_metrics(
             native_mutation = request.is_mutation();
         }
         let issue_request = if default_branch_request.is_none()
+            && graph_view_request.is_none()
             && protection_request.is_none()
             && queue_request.is_none()
             && source_request.is_none()
@@ -2568,6 +2589,7 @@ fn serve_connection_with_routes_and_metrics(
             native_mutation = request.is_mutation();
         }
         let git_request = if default_branch_request.is_none()
+            && graph_view_request.is_none()
             && protection_request.is_none()
             && queue_request.is_none()
             && source_request.is_none()
@@ -2592,6 +2614,12 @@ fn serve_connection_with_routes_and_metrics(
                 api_error = Some(error);
                 error.status
             })?
+        } else if let Some(request) = &graph_view_request {
+            graph_views::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
+                .map_err(|error| {
+                    api_error = Some(error);
+                    error.status
+                })?
         } else if let Some(request) = &protection_request {
             protection::authenticate(request, &envelope, &bytes[..envelope.consumed], profile)
                 .map_err(|error| {
@@ -2653,6 +2681,7 @@ fn serve_connection_with_routes_and_metrics(
             .filter(|request| super::may_be_receive_probe(request.body))
             .map(|_| profile.quota.as_ref());
         if (default_branch_request.is_some()
+            || graph_view_request.is_some()
             || protection_request.is_some()
             || queue_request.is_some()
             || source_request.is_some()
@@ -2764,6 +2793,21 @@ fn serve_connection_with_routes_and_metrics(
                     envelope.body,
                     &mut body,
                     profile.http,
+                    profile.maximum_response_bytes,
+                    &admission_deadline,
+                )
+                .map_err(|error| {
+                    api_error = Some(error);
+                    error.status
+                })?;
+                reply
+                    .send(&mut writer, version)
+                    .map_err(|_| Status::Unavailable)?;
+            } else if let Some(request) = &graph_view_request {
+                let reply = graph_views::execute(
+                    &node,
+                    request,
+                    &session,
                     profile.maximum_response_bytes,
                     &admission_deadline,
                 )

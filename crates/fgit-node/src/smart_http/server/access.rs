@@ -144,6 +144,12 @@ fn classify_route_policy(envelope: &Envelope<'_>, repository_route: &[u8]) -> Ro
             allow_anonymous_on_public: true,
         };
     }
+    if suffix.starts_with("/api/v1/graph/views/") {
+        return RoutePolicy {
+            requirement: AccessRequirement::Read,
+            allow_anonymous_on_public: false,
+        };
+    }
     if suffix == "/api/v1/outcomes" || suffix.starts_with("/api/v1/outcomes/") {
         return RoutePolicy {
             requirement: AccessRequirement::Read,
