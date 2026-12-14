@@ -2230,7 +2230,7 @@ impl OneNode {
                     );
                     Ok((repair_payloads_by_oid, reconstructed_by_oid, digest))
                 })();
-                let (repair_payloads_by_oid, reconstructed_by_oid, computed_digest) =
+                let (mut repair_payloads_by_oid, mut reconstructed_by_oid, computed_digest) =
                     match v2_decode_step {
                         Ok(v) => v,
                         Err(err) => {
