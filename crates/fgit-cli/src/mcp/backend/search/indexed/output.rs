@@ -1,5 +1,7 @@
 //! Validate the native document boundary and preserve exact decimal counters.
 //! Native readers/renderers own object, source, generation and span validation.
+mod ranked;
+
 use super::*;
 use fgit_node::source_retrieval::current_index::{LexicalChannel, LexicalTokenProfile};
 use fgit_types::GitHashAlgorithm;
@@ -235,11 +237,20 @@ pub(super) fn decode(
         return Err(invalid());
     };
     check_scope(fields, scope)?;
-    if required_text(fields, "type")? != query.mode.result_type()
+    if required_text(fields, "type")?
+        != if query.ranked {
+            "source_search_index_ranked"
+        } else {
+            query.mode.result_type()
+        }
         || required_text(fields, "profile")?
-            != match query.mode {
-                input::Mode::Exact => query.query.token_profile().as_str(),
-                input::Mode::Revalidated => query.mode.profile(),
+            != if query.ranked {
+                "source-lexical-coverage-rarity-v1"
+            } else {
+                match query.mode {
+                    input::Mode::Exact => query.query.token_profile().as_str(),
+                    input::Mode::Revalidated => query.mode.profile(),
+                }
             }
         || fields.get("read_only") != Some(&Value::Bool(true))
         || fields.get("transaction_created") != Some(&Value::Bool(false))
@@ -331,6 +342,7 @@ pub(super) fn decode(
     counter(fields, "payload_bytes_read", false, query.max_payload_bytes)?;
     counter(fields, "generation_bytes_read", false, u64::MAX)?;
     counter(fields, "work_units", false, query.max_work)?;
+    let mut ranking = ranked::Ranking::read(fields, query, indexed)?;
     let Some(Value::Array(hits)) = fields.get_mut("hits") else {
         return Err(invalid());
     };
@@ -346,8 +358,11 @@ pub(super) fn decode(
         let id = counter(row, "document_id", strings, u64::MAX)?;
         let path = required_text(row, "path_hex")?.to_owned();
         let raw_path = unhex(&path, 4096).map_err(|_| invalid())?;
-        if id <= previous
-            || path <= previous_path
+        if id == 0
+            || raw_path.is_empty()
+            || (!query.ranked && (id <= previous || path <= previous_path))
+            || (!query.ranked
+                && (row.contains_key("matched_terms") || row.contains_key("rarity_q16")))
             || (!query.query.prefixes().is_empty()
                 && !query.query.prefixes().iter().any(|prefix| {
                     raw_path == *prefix
@@ -368,16 +383,27 @@ pub(super) fn decode(
         let Some(Value::Array(spans)) = row.get_mut("spans") else {
             return Err(invalid());
         };
-        if spans.len() != query.query.terms().len() {
+        if spans.is_empty()
+            || spans.len() > query.query.terms().len()
+            || (!query.ranked && spans.len() != query.query.terms().len())
+        {
             return Err(invalid());
         }
-        for (index, span) in spans.iter_mut().enumerate() {
+        let mut query_indices = Vec::with_capacity(spans.len());
+        for (position, span) in spans.iter_mut().enumerate() {
             let Value::Object(span) = span else {
                 return Err(invalid());
             };
-            if counter(span, "query_index", false, 31)? != index as u64 {
+            let index = counter(span, "query_index", false, 31)? as usize;
+            if index >= query.query.terms().len()
+                || (!query.ranked && index != position)
+                || query_indices
+                    .last()
+                    .is_some_and(|previous| *previous >= index)
+            {
                 return Err(invalid());
             }
+            query_indices.push(index);
             let offset = counter(span, "byte_offset", false, 8 * 1024 * 1024)?;
             let length = counter(
                 span,
@@ -396,8 +422,13 @@ pub(super) fn decode(
                 return Err(invalid());
             }
         }
+        if let Some(ranking) = &mut ranking {
+            ranking.hit(row, id, &raw_path, &query_indices)?;
+        }
     }
-    if (complete && next.is_some())
+    if let Some(ranking) = ranking {
+        ranking.finish(returned, query.limit, complete, next)?;
+    } else if (complete && next.is_some())
         || (!complete && (returned != query.limit || next != Some(previous)))
     {
         return Err(invalid());

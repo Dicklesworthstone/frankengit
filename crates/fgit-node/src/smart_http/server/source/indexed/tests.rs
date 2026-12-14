@@ -7,6 +7,8 @@ use fgit_types::{
     RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryId, RepositoryIncarnationId,
     SchemaFamily, SchemaId, TenantId,
 };
+#[path = "tests/ranked_rows.rs"]
+mod ranked_rows;
 #[test]
 fn byte_exact_reference_forms_preserve_both_lexical_source_modes() {
     for source in ["exact", "revalidated"] {

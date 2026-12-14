@@ -1,6 +1,7 @@
 //! Read-only persisted lexical search. Builds are a trusted-local operation;
 //! an HTTP query cannot stage a payload or acquire generation-write authority.
 mod current;
+mod ranked;
 use current::SourceMode;
 
 use super::super::issues::{
@@ -18,6 +19,7 @@ use crate::{
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalChannel, LexicalError, LexicalQuery,
     LexicalQueryLimits, LexicalReadLimits, LexicalSource, LexicalTokenProfile, MAX_WORK,
+    RankedLexicalReport,
 };
 use fgit_graph::{GenerationActivation, GenerationAuthorityError, GraphGenerationId};
 use fgit_treefs::TreePath;
@@ -93,6 +95,7 @@ pub(super) fn read_route<'a>(
 #[derive(Debug)]
 struct Command {
     source_mode: SourceMode,
+    ranked: bool,
     selection: Selection,
     generation: Option<GenerationActivation>,
     minimum: Option<GenerationActivation>,
@@ -223,6 +226,7 @@ fn command_fields(
             | "ref_hex"
             | "object_format"
             | "source_mode"
+            | "ranked"
             | "expected_head"
             | "expected_commit"
             | "channel"
@@ -245,6 +249,17 @@ fn command_fields(
         return Err(ApiError::bad("object_format_mismatch"));
     }
     let source_mode = SourceMode::parse(fields.remove("source_mode").as_deref())?;
+    let ranked = match fields.remove("ranked").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        _ => return Err(ApiError::bad("invalid_ranked_selector")),
+    };
+    if ranked && source_mode != SourceMode::Revalidated {
+        return Err(ApiError::bad("unsupported_ranked_source_mode"));
+    }
+    if ranked && fields.contains_key("after") {
+        return Err(ApiError::bad("unsupported_ranked_continuation"));
+    }
     let reference = required_reference(&mut fields, "ref", "ref_hex", "missing_index_field")?;
     let expected_head = fields
         .remove("expected_head")
@@ -308,6 +323,7 @@ fn command_fields(
     };
     Ok(Command {
         source_mode,
+        ranked,
         selection: Selection {
             reference,
             expected_head,
@@ -420,8 +436,11 @@ fn run(
     maximum: u64,
     live: &mut impl FnMut() -> bool,
 ) -> Result<JsonReply, ApiError> {
-    // Explicit selection, never a fallback after a failed strict read. Both
-    // modes use the same authenticated source owner, deadline and request budget.
+    // Explicit selection, never a fallback after a failed strict read. Every
+    // profile retains the same source owner, deadline and request budget.
+    if command.ranked {
+        return ranked::execute(node, context, command, maximum, live);
+    }
     if command.source_mode == SourceMode::Revalidated {
         return current::execute(node, context, command, maximum, live);
     }
@@ -619,6 +638,7 @@ pub(super) fn render_initial(
 ) -> Result<String, ApiError> {
     let command = Command {
         source_mode: SourceMode::Exact,
+        ranked: false,
         selection: Selection {
             reference: report.source.reference.clone(),
             expected_head: Some(report.source.source_head),
@@ -674,6 +694,42 @@ fn render_at_labeled(
     maximum: usize,
     live: &mut impl FnMut() -> bool,
 ) -> Result<String, ApiError> {
+    render_profile(
+        node,
+        command,
+        RenderReport::Conjunction { report, labels },
+        source,
+        maximum,
+        live,
+    )
+}
+
+enum RenderReport<'a> {
+    Conjunction {
+        report: &'a IndexedLexicalReport,
+        labels: Option<&'a [[u8; 32]]>,
+    },
+    Ranked(&'a RankedLexicalReport),
+}
+
+fn render_profile(
+    node: &OneNode,
+    command: &Command,
+    presentation: RenderReport<'_>,
+    source: &LexicalSource,
+    maximum: usize,
+    live: &mut impl FnMut() -> bool,
+) -> Result<String, ApiError> {
+    let (report, labels, ranking) = match presentation {
+        RenderReport::Conjunction { report, labels } => (report, labels, None),
+        RenderReport::Ranked(ranking) => (&ranking.index, None, Some(ranking)),
+    };
+    if command.ranked != ranking.is_some()
+        || (command.ranked
+            && (command.source_mode != SourceMode::Revalidated || command.after.is_some()))
+    {
+        return Err(ApiError::unavailable());
+    }
     check(live)?;
     current::validate_sources(command.source_mode, &report.source, source)?;
     if source.namespace.tenant != node.tenant_id
@@ -704,9 +760,11 @@ fn render_at_labeled(
     {
         return Err(ApiError::unavailable());
     }
-    let hits = match labels {
-        Some(labels) => rows_labeled(command, report, Some(labels), maximum, live)?,
-        None => rows(command, report, maximum, live)?,
+    let hits = match (ranking, labels) {
+        (Some(ranking), None) => ranked::rows(command, ranking, maximum, live)?,
+        (None, Some(labels)) => rows_labeled(command, report, Some(labels), maximum, live)?,
+        (None, None) => rows(command, report, maximum, live)?,
+        (Some(_), Some(_)) => return Err(ApiError::unavailable()),
     };
     let mut out = String::new();
     append(
@@ -722,9 +780,13 @@ fn render_at_labeled(
                 "\"indexed_documents\":{},\"indexed_source_bytes\":{},\"non_regular_entries\":{},",
                 "\"segments_read\":{},\"payload_bytes_read\":{},\"generation_bytes_read\":{},\"work_units\":{},"
             ),
-            quote(match command.source_mode {
-                SourceMode::Exact => "source_search_index",
-                SourceMode::Revalidated => "source_search_index_current",
+            quote(if ranking.is_some() {
+                "source_search_index_ranked"
+            } else {
+                match command.source_mode {
+                    SourceMode::Exact => "source_search_index",
+                    SourceMode::Revalidated => "source_search_index_current",
+                }
             }),
             match (command.query.token_profile(), report.coverage_complete) {
                 (LexicalTokenProfile::AsciiWordV1, true) => 1,
@@ -732,9 +794,13 @@ fn render_at_labeled(
                 (LexicalTokenProfile::UnicodeWordV1, true) => 3,
                 (LexicalTokenProfile::UnicodeWordV1, false) => 4,
             },
-            quote(match command.source_mode {
-                SourceMode::Exact => command.query.token_profile().as_str(),
-                SourceMode::Revalidated => crate::source_retrieval::current_index::PROFILE,
+            quote(if ranking.is_some() {
+                fgit_graph::lexical::RANKED_PROFILE
+            } else {
+                match command.source_mode {
+                    SourceMode::Exact => command.query.token_profile().as_str(),
+                    SourceMode::Revalidated => crate::source_retrieval::current_index::PROFILE,
+                }
             }),
             quote(&node.tenant_id.to_string()),
             quote(&node.repository_id.to_string()),
@@ -780,6 +846,9 @@ fn render_at_labeled(
         ),
         maximum,
     )?;
+    if let Some(ranking) = ranking {
+        ranked::append_metadata(&mut out, ranking, maximum, live)?;
+    }
     if command.query.token_profile() == LexicalTokenProfile::UnicodeWordV1 {
         append(
             &mut out,

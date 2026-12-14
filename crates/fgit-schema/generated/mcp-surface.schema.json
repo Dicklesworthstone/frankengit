@@ -5507,7 +5507,7 @@
     },
     "frankengit_source_search_index": {
       "title": "frankengit_source_search_index",
-      "description": "Page all matching documents in a persisted native content or path index under a source-read grant. Sponsored calls require a current canonical source-read credential. Continuation requires the original source head, commit and exact index identity/number. Current-source mode preserves original index provenance; exact mode is explicit. Completeness describes the page sequence, while coverage separately identifies omitted source files. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
+      "description": "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in revalidated mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
       "type": "object",
       "properties": {
         "parameters": {
@@ -5521,7 +5521,7 @@
             },
             "terms_hex": {
               "type": "array",
-              "description": "1..32 complete word tokens encoded as lowercase hex, at most 128 decoded input bytes each. ASCII by default; Unicode requires token_profile. Lowercased, sorted and deduplicated native conjunction; no substring, regex or semantic interpretation.",
+              "description": "1..32 complete word tokens encoded as lowercase hex, at most 128 decoded input bytes each. ASCII by default; Unicode requires token_profile. Lowercased, sorted and deduplicated conjunction by default; ranked:true explicitly selects ANY-term coverage/rarity order. No substring, regex or semantic interpretation.",
               "x-classification": "untrusted_content",
               "maxLength": 16384
             },
@@ -5544,6 +5544,11 @@
               "x-classification": "selector_position",
               "maxLength": 7,
               "pattern": "^(content|path)$"
+            },
+            "ranked": {
+              "type": "boolean",
+              "description": "False by default. True selects bounded ANY-term coverage/rarity top-k over the complete indexed query scope. Requires revalidated source_mode and forbids after; repeat with original source and exact index pins and a larger limit for more results.",
+              "x-classification": "selector_position"
             },
             "token_profile": {
               "type": "string",
@@ -5593,14 +5598,14 @@
             },
             "after": {
               "type": "string",
-              "description": "Positive canonical decimal u64 document cursor from next_after. Requires original expected_head, expected_commit, index_token and index_number; repeat query, mode and channel unchanged.",
+              "description": "Positive canonical decimal u64 document cursor from next_after. Requires original expected_head, expected_commit, index_token and index_number; repeat query, mode and channel unchanged. Unsupported with ranked:true.",
               "x-classification": "selector_position",
               "maxLength": 20,
               "pattern": "^[1-9][0-9]*$"
             },
             "limit": {
               "type": "integer",
-              "description": "Page size from 1 through 100 inclusive; default 20. An incomplete page always contains the requested count and a next_after cursor.",
+              "description": "Page size or ranked top-k from 1 through 100 inclusive; default 20. Default AND pages continue with next_after; ranked top-k has no cursor and can be repeated with exact pins and a larger limit.",
               "x-classification": "selector_position"
             },
             "max_work": {
