@@ -476,18 +476,29 @@ async function main() {
   const repoPath = new URL(repoUrl).pathname;
 
   try {
-    // 5a0. Unauthenticated malformed revoke/remove paths must return 404/400 and NEVER abort release fg!
+    // 5a0. Malformed revoke/remove paths must never abort release fg:
+    // unauthenticated requests to a default-private owned repo return
+    // non-disclosing 401 (frankengit-epic-zy8q.28), while owner-authenticated
+    // requests observe the exact 404/400 parser statuses.
     for (const [badSuffix, expectedCode] of [
       ["/api/v1/account/tokens/revoke", 404],
       ["/api/v1/account/tokens//revoke", 400],
       ["/api/v1/account/ssh-keys/remove", 404],
       ["/api/v1/account/ssh-keys//remove", 400],
     ]) {
-      const badRes = await httpRequest(`${repoUrl}${badSuffix}`, "POST");
+      const unauthBadRes = await httpRequest(`${repoUrl}${badSuffix}`, "POST");
       assert.equal(
-        badRes.status,
+        unauthBadRes.status,
+        401,
+        `unauthenticated malformed ${badSuffix} on private owned repo must return non-disclosing 401: ${unauthBadRes.body}`
+      );
+      const authBadRes = await httpRequest(`${repoUrl}${badSuffix}`, "POST", {
+        Authorization: `Bearer ${sesObj.token}`,
+      });
+      assert.equal(
+        authBadRes.status,
         expectedCode,
-        `malformed unauthenticated ${badSuffix} must return ${expectedCode}: ${badRes.body}`
+        `owner-authenticated malformed ${badSuffix} must return ${expectedCode}: ${authBadRes.body}`
       );
     }
     const aliveRes = await httpRequest(`${repoUrl}/api/v1/account`, "GET");
