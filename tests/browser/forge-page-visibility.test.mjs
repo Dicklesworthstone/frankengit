@@ -1,0 +1,240 @@
+// Actual viewer and visibility modules, with a controlled fg response and persisted KV bytes.
+// This qualifies the edge disclosure boundary, not a Cloudflare deployment or hosted sign-in.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { gzipSync } from 'node:zlib';
+
+const web = new URL('../../web/', import.meta.url);
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (context.parentURL?.startsWith(web.href) && /^\.\.?\//.test(specifier) && !/\.[a-z0-9]+$/i.test(specifier)) {
+      const candidate = new URL(`${specifier}.ts`, context.parentURL);
+      if (existsSync(candidate)) return nextResolve(candidate.href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { viewer } = await import('../../web/src/viewer/route.ts');
+const { configuredRepository, readPublicRepositoryVisibility, repositoryUnavailable } = await import('../../web/src/visibility.ts');
+const { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } = await import('../../web/src/viewer/keys.ts');
+const { CSS_PATH } = await import('../../web/src/viewer/shell.ts');
+
+const ID = '1234567890abcdef1234567890abcdef';
+const ROUTE = `/${ID}.git`;
+const ORIGIN = 'https://forge.example.test';
+const TOKEN = 'visibility-probe-only';
+const OID = 'a'.repeat(40);
+const BLOB = 'b'.repeat(40);
+const BINDING = { origin: ORIGIN, route: ROUTE, repositoryId: ID };
+const SCOPE = repositoryScope('demo', ID);
+const bytes = (text, gzip = true) => Uint8Array.from(gzip ? gzipSync(text) : Buffer.from(text)).buffer;
+const result = async response => ({ status: response.status, headers: [...response.headers], body: await response.text() });
+
+async function fixture(t) {
+  const state = { visibility: 'public', account_state: 'active', controlled: true, status: 200, probes: 0, reads: 0 };
+  const chrome = {
+    repository: BINDING, slug: 'demo', owner: 'sample-owner', name: 'Sample Repository', description: 'public fixture',
+    branch: 'main', tip: OID, generatedAt: '2026-12-13T00:00:00Z',
+    counts: { commits: 1, branches: 1, tags: 0, files: 1, issuesOpen: 0, issuesClosed: 0, pullsOpen: 0, pullsClosed: 0 },
+  };
+  const values = new Map([
+    [await pageKey(SCOPE, ''), { value: bytes('<h1>Persisted source content</h1>'), metadata: { t: 'Code', b: 'code' } }],
+    [await pageKey(SCOPE, `commit/${OID}`), { value: bytes('<h1>Persisted commit content</h1>'), metadata: { t: 'Commit', b: 'commits' } }],
+    [rawKey(SCOPE, BLOB), { value: bytes('Persisted raw content', false), metadata: { b: 0 } }],
+    [filesKey(SCOPE), { value: bytes('["private-after-revocation.txt"]'), metadata: null }],
+  ]);
+  const pages = {
+    async get(key) {
+      state.reads++;
+      if (key === chromeKey('demo')) return chrome;
+      if (key === idsKey(SCOPE, 'aa')) return [OID];
+      return null;
+    },
+    async getWithMetadata(key) {
+      state.reads++;
+      state.onContentRead?.();
+      return values.get(key) ?? { value: null, metadata: null };
+    },
+  };
+  const env = { PAGES: pages, FORGE_ORIGIN: ORIGIN, FORGE_TOKEN: TOKEN, FORGE_REPOSITORIES: { demo: { route: ROUTE, repositoryId: ID } } };
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    state.probes++;
+    assert.equal(String(input), `${ORIGIN}${ROUTE}/api/v1/visibility`);
+    assert.equal(new Headers(init.headers).get('authorization'), `Bearer ${TOKEN}`);
+    assert.equal(init.redirect, 'manual');
+    assert.equal(init.cache, 'no-store');
+    if (state.failure) throw new Error('unavailable');
+    return Response.json(state.body ?? {
+      type: 'repository_visibility', schema_version: 1, repository_id: ID, route: ROUTE,
+      visibility: state.visibility, version: 3, controlled: state.controlled, account_state: state.account_state, deletion_date: null,
+    }, { status: state.status });
+  });
+  const request = async (path = '/forge/demo/', init) => {
+    const req = new Request(`https://frankengit.com${path}`, init);
+    return viewer(req, env, new URL(req.url));
+  };
+  return { state, env, chrome, values, request };
+}
+
+test('every generated repository response rechecks visibility and forbids browser caching', async t => {
+  const f = await fixture(t);
+  const paths = [
+    ['/forge/demo/', 200], [`/forge/demo/commit/${OID}`, 200], [`/forge/demo/raw/${BLOB}/note.txt`, 200],
+    ['/forge/demo/_files.json', 200], ['/forge/demo/commit/aaaa', 302], ['/forge/demo/branches', 308],
+    ['/forge/demo', 308], ['/forge/demo/no-such-page', 404], ['/forge/demo/tree/other/missing/', 404],
+  ];
+  for (const [path, status] of paths) {
+    const probes = f.state.probes;
+    const response = await f.request(path);
+    assert.equal(response.status, status, path);
+    assert.equal(response.headers.get('cache-control'), 'no-store', path);
+    assert.equal(f.state.probes - probes, 2, `live permits bracket KV reads: ${path}`);
+  }
+  assert.equal((await f.request('/forge/demo/', { method: 'POST' })).status, 405);
+  const head = await f.request('/forge/demo/', { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+});
+
+test('public to private revocation blocks every old URL with KV intact, matching an absent repository', async t => {
+  const f = await fixture(t);
+  assert.match(await (await f.request()).text(), /Persisted source content/);
+  const stored = f.values.size;
+  f.state.visibility = 'private';
+  const reads = f.state.reads;
+  const absent = await result(await f.request('/forge/absent/'));
+  for (const path of ['/forge/demo/', `/forge/demo/commit/${OID}`, `/forge/demo/raw/${BLOB}/note.txt`, '/forge/demo/_files.json', '/forge/demo/commit/aaaa', '/forge/demo/branches', '/forge/demo']) {
+    assert.deepEqual(await result(await f.request(path)), absent, path);
+  }
+  assert.equal(f.state.reads, reads, 'private repository must not even read its generated frame');
+  assert.equal(f.values.size, stored, 'revocation requires no KV cleanup');
+  assert.equal(absent.status, 404);
+  assert.equal(absent.body, 'Not found\n');
+  f.state.visibility = 'public';
+  assert.match(await (await f.request()).text(), /Persisted source content/, 'permitted twin still uses the same generated page');
+});
+
+test('owner lifecycle, missing authority, bad replies, and outages deny before KV reads', async t => {
+  const f = await fixture(t);
+  const denied = await result(repositoryUnavailable(new Request('https://frankengit.com/forge/absent/')));
+  for (const patch of [
+    { account_state: 'closing' }, { account_state: 'deleted' }, { account_state: null }, { controlled: false },
+    { status: 404 }, { status: 401 }, { status: 500 }, { failure: true }, { body: {} },
+  ]) {
+    Object.assign(f.state, { account_state: 'active', controlled: true, status: 200, failure: false, body: undefined }, patch);
+    assert.deepEqual(await result(await f.request()), denied, JSON.stringify(patch));
+  }
+  assert.equal(f.state.reads, 0);
+  Object.assign(f.state, { account_state: 'read_only', controlled: true, status: 200, failure: false, body: undefined });
+  assert.equal((await f.request()).status, 200, 'read-only owner retains public reads');
+});
+
+test('a privacy change during the KV read refuses already loaded content', async t => {
+  const f = await fixture(t);
+  f.state.onContentRead = () => { f.state.visibility = 'private'; };
+  const response = await f.request();
+  assert.equal(response.status, 404);
+  assert.equal(await response.text(), 'Not found\n');
+  assert.equal(f.state.probes, 2);
+  assert.equal(f.state.reads, 2);
+});
+
+test('old or mismatched page provenance never becomes authority when a slug is rebound', async t => {
+  const f = await fixture(t);
+  for (const repository of [undefined, { ...BINDING, repositoryId: 'f'.repeat(32) }, { ...BINDING, route: '/old.git' }]) {
+    f.chrome.repository = repository;
+    const before = f.state.reads;
+    const response = await f.request();
+    assert.equal(response.status, 404);
+    assert.equal(await response.text(), 'Not found\n');
+    assert.equal(f.state.reads - before, 1, 'never read mismatched content');
+  }
+  f.chrome.repository = { ...BINDING, origin: 'http://127.0.0.1:8092' };
+  const loopback = await f.request();
+  assert.equal(loopback.status, 200, 'same canonical repository reached through loopback and a TLS proxy');
+  assert.match(await loopback.text(), /Persisted source content/);
+});
+
+test('only shared viewer assets retain immutable cache headers', async t => {
+  const f = await fixture(t);
+  f.state.visibility = 'private';
+  const response = await f.request(CSS_PATH);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /immutable/);
+  assert.equal(f.state.probes, 0);
+  assert.equal(f.state.reads, 0);
+});
+
+test('legacy unscoped payloads never acquire authority through a new repository frame', async t => {
+  const f = await fixture(t);
+  f.values.clear();
+  f.values.set(await pageKey('demo', ''), { value: bytes('Legacy private page'), metadata: { t: 'Legacy', b: 'code' } });
+  f.values.set(await pageKey('demo', `commit/${OID}`), { value: bytes('Legacy private commit'), metadata: { t: 'Legacy', b: 'commits' } });
+  f.values.set(rawKey('demo', BLOB), { value: bytes('Legacy private raw', false), metadata: null });
+  f.values.set(filesKey('demo'), { value: bytes('["Legacy private filename"]'), metadata: null });
+  for (const path of ['/forge/demo/', `/forge/demo/commit/${OID}`, `/forge/demo/raw/${BLOB}/note.txt`, '/forge/demo/_files.json']) {
+    const response = await f.request(path);
+    assert.equal(response.status, 404, path);
+    assert.doesNotMatch(await response.text(), /Legacy private/);
+  }
+});
+
+test('rebound slug cannot serve the previous repository payload through its new public frame', async t => {
+  const f = await fixture(t);
+  const nextId = 'f'.repeat(32);
+  f.env.FORGE_REPOSITORIES.demo.repositoryId = nextId;
+  f.chrome.repository = { ...BINDING, repositoryId: nextId };
+  f.state.body = {
+    type: 'repository_visibility', schema_version: 1, repository_id: nextId, route: ROUTE,
+    visibility: 'public', version: 4, controlled: true, account_state: 'active', deletion_date: null,
+  };
+  for (const path of ['/forge/demo/', `/forge/demo/commit/${OID}`, `/forge/demo/raw/${BLOB}/note.txt`, '/forge/demo/_files.json', '/forge/demo/commit/aaaa']) {
+    const response = await f.request(path);
+    assert.equal(response.status, 404, path);
+    assert.doesNotMatch(await response.text(), /Persisted (source|commit|raw) content|private-after-revocation/);
+  }
+  f.values.set(await pageKey(repositoryScope('demo', nextId), ''), { value: bytes('New repository public page'), metadata: { t: 'Code', b: 'code' } });
+  const allowed = await f.request();
+  assert.equal(allowed.status, 200);
+  assert.match(await allowed.text(), /New repository public page/);
+});
+
+test('trusted mapping rejects normalization and incomplete entries without legacy fallback', () => {
+  const legacy = { FORGE_ORIGIN: ORIGIN, FORGE_ROUTE: ROUTE, FORGE_TOKEN: TOKEN };
+  assert.deepEqual(configuredRepository(legacy, 'frankengit'), { ...BINDING, token: TOKEN });
+  assert.equal(configuredRepository({ ...legacy, FORGE_REPOSITORIES: '{}' }, 'frankengit'), null);
+  assert.equal(configuredRepository({ ...legacy, FORGE_REPOSITORIES: '{bad json' }, 'frankengit'), null);
+  assert.equal(configuredRepository({ ...legacy, FORGE_REPOSITORIES: { frankengit: {} } }, 'frankengit'), null);
+  assert.equal(configuredRepository({ ...legacy, FORGE_TOKEN: undefined }, 'frankengit').token, '');
+  for (const route of ['/a/../repo.git', '/a/%2f/repo.git', '//repo.git', '/repo.git/', '/repo.git?x=1', '/a\\repo.git']) {
+    assert.equal(configuredRepository({ ...legacy, FORGE_ROUTE: route, FORGE_REPOSITORY_ID: ID }, 'frankengit'), null, route);
+  }
+  for (const origin of ['ftp://example.test', 'https://user:pass@example.test', `${ORIGIN}/prefix`, `${ORIGIN}?x=1`]) {
+    assert.equal(configuredRepository({ ...legacy, FORGE_ORIGIN: origin }, 'frankengit'), null, origin);
+  }
+});
+
+test('visibility parser requires exact identity and complete canonical lifecycle fields', async () => {
+  const valid = { type: 'repository_visibility', schema_version: 1, repository_id: ID, route: ROUTE, visibility: 'public', version: 0, controlled: true, account_state: 'active', deletion_date: null };
+  const read = body => readPublicRepositoryVisibility(BINDING, TOKEN, { fetch: async () => Response.json(body) });
+  assert.deepEqual(await read(valid), valid);
+  for (const patch of [
+    { type: 'public_repository_catalog' }, { schema_version: 2 }, { repository_id: 'f'.repeat(32) }, { route: '/other.git' },
+    { visibility: 'private' }, { controlled: false }, { account_state: null }, { account_state: 'closing' },
+    { deletion_date: 123 }, { deletion_date: undefined }, { version: -1 }, { version: '1' },
+  ]) assert.equal(await read({ ...valid, ...patch }), null, JSON.stringify(patch));
+  assert.equal(await readPublicRepositoryVisibility(BINDING, TOKEN, { fetch: async () => new Response('x'.repeat(8193)) }), null);
+  assert.equal(await readPublicRepositoryVisibility(BINDING, TOKEN, { fetch: async () => Response.redirect('https://different.example.test') }), null);
+  assert.equal(await readPublicRepositoryVisibility(BINDING, '', { fetch: async () => { throw new Error('must not fetch'); } }), null);
+});
+
+test('a stalled visibility response body is cancelled at the deadline', async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+  const start = Date.now();
+  assert.equal(await readPublicRepositoryVisibility(BINDING, TOKEN, { fetch: async () => response, timeoutMs: 20 }), null);
+  assert.equal(cancelled, true);
+  assert.ok(Date.now() - start < 2000);
+});

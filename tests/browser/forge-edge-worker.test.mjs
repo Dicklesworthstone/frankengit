@@ -67,6 +67,7 @@ function fixture(t, options = {}) {
     const call = { url, headers, method, body: init.body, redirect: init.redirect, cache: init.cache };
     calls.push(call);
     if (url.pathname === `${ROUTE}/api/v1/visibility`) {
+      state.beforeVisibility?.();
       if (state.visibilityError) throw new Error('origin unavailable');
       const body = state.visibilityBody ?? {
         type: 'repository_visibility', schema_version: 1, repository_id: ID,
@@ -269,6 +270,24 @@ test('a repository made private after the visibility probe receives no privilege
   assert.equal(f.payloadCalls()[0].headers.get('authorization'), null);
 });
 
+test('a successful anonymous payload is discarded when the second visibility probe reports private', async t => {
+  const f = fixture(t);
+  let probes = 0;
+  f.state.beforeVisibility = () => {
+    if (++probes === 2) f.state.visibility = 'private';
+  };
+  const response = await f.send();
+  assert.equal(response.status, 401);
+  assert.equal(await response.text(), 'Repository unavailable.\n');
+  privateCache(response);
+  assert.equal(probes, 2);
+  assert.equal(f.payloadCalls().length, 1);
+  assert.equal(f.payloadCalls()[0].headers.get('authorization'), null);
+  assert.deepEqual(f.calls.map(call => call.url.pathname), [
+    `${ROUTE}/api/v1/visibility`, `${ROUTE}/api/v1/source/tree`, `${ROUTE}/api/v1/visibility`,
+  ]);
+});
+
 test('the public status reads current public refs without borrowing either visitor or operator credentials', async t => {
   const f = fixture(t);
   const response = await f.send('/forge/_status', { headers: { authorization: `Bearer ${PAT}`, cookie: `${COOKIE}=${SESSION}` } });
@@ -301,6 +320,25 @@ test('status discards refused refs if visibility changes before its anonymous ad
   assert.equal(Object.hasOwn(body, 'branches'), false);
   assert.equal(Object.hasOwn(body, 'main'), false);
   assert.equal(f.payloadCalls()[0].headers.get('authorization'), null);
+});
+
+test('status discards a valid advertisement when the second visibility probe reports a closing owner', async t => {
+  const f = fixture(t);
+  let probes = 0;
+  f.state.beforeVisibility = () => {
+    if (++probes === 2) f.state.account_state = 'closing';
+  };
+  const response = await f.send('/forge/_status');
+  const body = await response.json();
+  assert.equal(body.up, false);
+  for (const field of ['branches', 'tags', 'main']) assert.equal(Object.hasOwn(body, field), false);
+  privateCache(response);
+  assert.equal(probes, 2);
+  assert.equal(f.payloadCalls().length, 1);
+  assert.equal(f.payloadCalls()[0].headers.get('authorization'), null);
+  assert.deepEqual(f.calls.map(call => call.url.pathname), [
+    `${ROUTE}/api/v1/visibility`, `${ROUTE}/info/refs`, `${ROUTE}/api/v1/visibility`,
+  ]);
 });
 
 test('cookie-authenticated cross-site mutations refuse before contacting a repository', async t => {

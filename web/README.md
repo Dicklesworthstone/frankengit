@@ -74,6 +74,16 @@ FORGE_ORIGIN=http://127.0.0.1:8091 FORGE_ROUTE=/<repository-id>.git FORGE_TOKEN=
 
 Setting `FORGE_UI_DIR` to `../crates/fgit-node/src/smart_http/server/browser` makes the local server use the interface's HTML, CSS and scripts from the working tree instead of those compiled into the running `fg`, so interface changes show up without a rebuild.
 
+## Generated repository pages
+
+`src/viewer/generate.ts` publishes public repository pages to Workers KV, or to a directory with `--local`. Its configuration must identify the exact source route and canonical repository ID. The ID is derived from a final `/<id>.git` route component; an alias route requires an explicit `repositoryId`. The source can use loopback while the Worker uses a tunnel, provided both select the same repository ID and exact route.
+
+The generator verifies current public visibility before creating its output or state directories, before each publication batch and retry, after each batch, and before publishing the final page frame. Its token file supplies the visibility probe credential only. Git advertisements, source data, issues and pulls are read anonymously through fg's native authorization. If the repository becomes private, its owner closes or deletes the account, the probe fails, or a native source endpoint is missing, generation stops. A configured legacy Git mirror is not used as a fallback because it cannot establish current publication authority.
+
+Every generated page request checks live canonical visibility before reading KV and again before returning content. This includes raw files, commit pages, file indexes, abbreviated-commit redirects and error pages. Repository responses are never shared-cacheable. Only the common versioned viewer scripts and styles retain immutable caching.
+
+**Migration:** regenerate each repository after deploying these controls. Old page frames without repository provenance are refused. Derived page, raw-file and index keys now include the canonical repository ID; old keys are not read or promoted. This also prevents reassigning a slug from exposing the prior repository's cached content. The generator publishes the new frame after its content batches complete. Existing KV data is left in place, but its presence does not authorize disclosure.
+
 ## Copy rules
 
 The site follows the same claim rules as the rest of the repository ([`AGENTS.md`](../AGENTS.md) §10). Numbers come from `src/data.ts` or link to the document that records them. Open work is described as open; [the reality check](../docs/REALITY_CHECK_AND_BRIDGE_PLAN.md) is the reference. The licence is `LicenseRef-MIT-OpenAI-Anthropic-Rider` ([decision record](../docs/LICENSING_DECISION.md)), so the site says "source-available" and never "open source".

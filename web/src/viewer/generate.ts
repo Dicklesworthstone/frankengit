@@ -8,14 +8,12 @@
  * The config (kept outside the repository; it names a credential file) is:
  *   { "slug", "owner", "name", "description", "upstream"?, "forge": "http://127.0.0.1:8092/<id>.git",
  *     "tokenFile": "<read-only token file>", "state": "<state dir>",
- *     "namespaceId": "<KV namespace>", "cloneUrl"?, "liveUi"? }
+ *     "namespaceId": "<KV namespace>", "repositoryId"?, "cloneUrl"?, "liveUi"? }
  *
- * No bare Git mirror or stock `git` subprocess is needed or invoked against any forge with the
- * native Forge Source API (`POST /api/v1/source/{whole-tree,blobs,last-changes,commit-range,commit-diff,commit-diffs}`).
- * If a legacy live forge returns HTTP 404 on `/api/v1/source/whole-tree` AND the config explicitly
- * provides `mirror` AND `--no-mirror-fallback` is not passed, emits a loud non-silent warning and
- * delegates to `./legacy-mirror.ts` until that forge is redeployed (frankengit-br5r). Commit pages
- * and raw blobs are immutable and rendered once; other pages are re-rendered and re-uploaded only
+ * The credential is used only to verify current public visibility, before any output and before
+ * each publication batch. Source reads are anonymous so a privacy change cannot be bypassed by
+ * the generator's credential. The native Forge Source API is required; missing endpoints never
+ * fall back to a Git mirror. Commit pages and raw blobs are rendered once; other pages are re-rendered and re-uploaded only
  * when their bytes change. Nothing is deleted: a page whose source disappeared is reported, not
  * removed.
  */
@@ -28,7 +26,6 @@ import {
   commitRange,
   detectObjectFormat,
   type Forge,
-  ForgeHttpError,
   forgeLastChanges,
   issues as forgeIssues,
   pullDiff,
@@ -39,7 +36,7 @@ import {
   type TreeEntry,
   wholeTree,
 } from "./forge";
-import { chromeKey, filesKey, idsKey, pageKey, rawKey } from "./keys";
+import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
 import {
   blob,
   COMMITS_PER_PAGE,
@@ -63,7 +60,8 @@ import {
 } from "./pages";
 import type { FileDiff } from "./render";
 import type { Chrome } from "./shell";
-import { Store } from "./store";
+import { generationRepository, publicPageStore } from "./publication";
+import { requirePublicRepository } from "../visibility";
 
 /** Bump when a renderer change should re-render pages whose inputs did not change. */
 const RENDER_VERSION = 5;
@@ -77,6 +75,8 @@ interface Config {
   description: string;
   upstream?: string;
   forge: string;
+  /** Required for an alias route that does not end in /<repository id>.git. */
+  repositoryId?: string;
   tokenFile: string;
   /** Legacy optional field ignored by the native Forge Source API generator. */
   mirror?: string;
@@ -111,7 +111,6 @@ if (!configPath) {
 }
 const cfg: Config = JSON.parse(readFileSync(configPath, "utf8"));
 const local = flag("--local");
-const noMirrorFallback = args.includes("--no-mirror-fallback");
 const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
 
@@ -119,9 +118,12 @@ const requestCounts = new Map<string, number>();
 let totalRequests = 0;
 let quotaRetries = 0;
 let transportResets = 0;
+const repository = generationRepository(cfg.forge, cfg.repositoryId);
+const scope = repositoryScope(cfg.slug, repository.repositoryId);
+const visibilityToken = readFileSync(cfg.tokenFile, "utf8").trim();
 const forge: Forge = {
-  url: cfg.forge,
-  token: readFileSync(cfg.tokenFile, "utf8").trim(),
+  url: repository.origin + repository.route,
+  token: "",
   onRequest(path, outcome, retried) {
     totalRequests++;
     const bucket = path.replace(/^\/api\/v1\/(issues|pulls)\/\d+(\/comments|\/diff)?$/, "/api/v1/$1/:n$2");
@@ -130,7 +132,9 @@ const forge: Forge = {
     else if (retried) quotaRetries++;
   },
 };
-const store = new Store(
+const store = await publicPageStore(
+  repository,
+  visibilityToken,
   cfg.state,
   local ? { kind: "dir", dir: resolve(local) } : { kind: "kv", namespaceId: cfg.namespaceId, cwd: resolve(import.meta.dir, "../..") },
   RENDER_VERSION,
@@ -141,7 +145,7 @@ const base = `/forge/${cfg.slug}`;
 async function putPage(page: string, f: Fragment, source?: string) {
   const metadata: Record<string, string> = { t: f.title.slice(0, 300), b: f.tab };
   if (f.description) metadata.d = f.description.slice(0, 300);
-  await store.put({ key: await pageKey(cfg.slug, page), value: Bun.gzipSync(f.html, { level: 9 }), metadata, source });
+  await store.put({ key: await pageKey(scope, page), value: Bun.gzipSync(f.html, { level: 9 }), metadata, source });
 }
 
 /* ---------------------------------------------------------------- read everything */
@@ -154,33 +158,11 @@ const tipRefName = `refs/heads/${branch}`;
 const advertisedTip = ad.refs.get(tipRefName);
 if (!advertisedTip) throw new Error(`the forge advertises no ${tipRefName}`);
 
-let legacyBundle: Awaited<ReturnType<typeof import("./legacy-mirror").loadLegacyMirror>> | undefined;
-
-let treeData: Awaited<ReturnType<typeof wholeTree>> | undefined;
-try {
-  treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
-} catch (err) {
-  if (err instanceof ForgeHttpError && err.status === 404) {
-    if (noMirrorFallback || !cfg.mirror) {
-      throw new Error(
-        `forge returned 404 on /api/v1/source/whole-tree (predates frankengit-sbmj) and ${
-          noMirrorFallback ? "--no-mirror-fallback was requested" : "no legacy mirror is configured"
-        }`,
-      );
-    }
-    const notice = `COMPATIBILITY FALLBACK (frankengit-br5r): forge returned 404 on /api/v1/source/whole-tree (predates frankengit-sbmj); using explicitly configured legacy mirror until fg is redeployed. Pass --no-mirror-fallback to refuse.`;
-    console.error(notice);
-    step(notice);
-    const { loadLegacyMirror } = await import("./legacy-mirror");
-    legacyBundle = await loadLegacyMirror(cfg.mirror, ad, branch, step);
-  } else {
-    throw err;
-  }
-}
+const treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
 
 let entries: TreeEntry[];
 let chrome: Chrome;
-try {
+{
   let snapshotHead: string | null = null;
   let refs: Ref[];
   let tipRef: Ref;
@@ -189,16 +171,12 @@ try {
   let order: string[];
   let last: Map<string, string>;
 
-  if (treeData) {
+  {
     snapshotHead = treeData.snapshotToken;
     entries = treeData.entries;
     refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
     tipRef = refs.find((r) => r.name === tipRefName)!;
     step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
-  } else {
-    refs = legacyBundle!.refs;
-    tipRef = legacyBundle!.tipRef;
-    entries = legacyBundle!.entries;
   }
 
   const byPath = new Map(entries.map((e) => [e.path, e]));
@@ -211,7 +189,7 @@ try {
   const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
   for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-  if (treeData) {
+  {
     step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead!.slice(0, 20)}…)`);
     commits = new Map<string, Commit>();
     const defaultRange = await commitRange(forge, {
@@ -263,10 +241,6 @@ try {
     });
     if (!last.has("")) last.set("", tipRef.commit);
     step(`last change found for ${last.size} paths`);
-  } else {
-    commits = legacyBundle!.commits;
-    order = legacyBundle!.order;
-    last = legacyBundle!.last;
   }
 
   const [issueData, pullData] = await Promise.all([forgeIssues(forge), forgePulls(forge)]);
@@ -306,6 +280,7 @@ try {
   pullCounts.closed = pullData.pulls.length - pullCounts.open;
 
   chrome = {
+    repository,
     slug: cfg.slug,
     owner: cfg.owner,
     name: cfg.name,
@@ -357,11 +332,7 @@ try {
       if (r) uniqueReadmeEntries.set(r.path, r);
     }
 
-    if (legacyBundle) {
-      for (const r of uniqueReadmeEntries.values()) {
-        prefetchedBlobs.set(r.path, await legacyBundle.readBlob(r));
-      }
-    } else if (uniqueReadmeEntries.size > 0) {
+    if (uniqueReadmeEntries.size > 0) {
       const fetched = await readBlobs(forge, {
         ref: tipRef.name,
         paths: [...uniqueReadmeEntries.keys()],
@@ -400,9 +371,9 @@ try {
     for (const e of entries) {
       if (e.type !== "blob") continue;
       const source = `${RENDER_VERSION}:${e.oid}:${last.get(e.path) ?? ""}:${branch}:${raw.has(e.oid)}:${commits.get(last.get(e.path) ?? "")?.subject ?? ""}`;
-      const key = await pageKey(cfg.slug, `blob/${e.path}`);
+      const key = await pageKey(scope, `blob/${e.path}`);
       const needPage = !store.current(key, source);
-      const needRaw = raw.has(e.oid) && !store.current(rawKey(cfg.slug, e.oid), "raw");
+      const needRaw = raw.has(e.oid) && !store.current(rawKey(scope, e.oid), "raw");
       if (!needPage && !needRaw) continue;
       // Blobs exceeding both RAW_MAX (10 MiB) and MAX_INLINE_TEXT (1.5 MiB) never publish a raw
       // copy or inline text and may exceed source/blob's per-object read ceiling.
@@ -419,7 +390,7 @@ try {
 
     const writeBlobItem = async (item: PendingBlob, data: Uint8Array | null) => {
       if (item.needRaw && data !== null) {
-        await store.put({ key: rawKey(cfg.slug, item.entry.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
+        await store.put({ key: rawKey(scope, item.entry.oid), value: data, metadata: { b: isBinary(data) ? 1 : 0 }, source: "raw" });
         raws++;
       }
       if (item.needPage) {
@@ -429,13 +400,7 @@ try {
       }
     };
 
-    if (legacyBundle) {
-      for (const item of pending) {
-        const cached = prefetchedBlobs.get(item.entry.path);
-        const data = cached !== undefined ? cached : await legacyBundle.readBlob(item.entry);
-        await writeBlobItem(item, data);
-      }
-    } else {
+    {
       const BATCH_MAX_PATHS = 256;
       const BATCH_TARGET_BYTES = 4 * 1024 * 1024;
       let idx = 0;
@@ -478,7 +443,7 @@ try {
   }
 
   await store.put({
-    key: filesKey(cfg.slug),
+    key: filesKey(scope),
     value: Bun.gzipSync(JSON.stringify(entries.filter((e) => e.type === "blob").map((e) => e.path))),
   });
 
@@ -494,7 +459,7 @@ try {
       if (list) list.push(id);
       else buckets.set(key, [id]);
     }
-    for (const [prefix, ids] of buckets) await store.put({ key: idsKey(cfg.slug, prefix), value: new TextEncoder().encode(JSON.stringify(ids)) });
+    for (const [prefix, ids] of buckets) await store.put({ key: idsKey(scope, prefix), value: new TextEncoder().encode(JSON.stringify(ids)) });
     step(`${buckets.size} abbreviated-id lists`);
   }
 
@@ -511,18 +476,12 @@ try {
     const todo: string[] = [];
     for (const oid of commits.keys()) {
       const source = `${RENDER_VERSION}:commit`;
-      if (!store.current(await pageKey(cfg.slug, `commit/${oid}`), source)) todo.push(oid);
+      if (!store.current(await pageKey(scope, `commit/${oid}`), source)) todo.push(oid);
     }
     step(`${todo.length} commit pages to render (${commits.size - todo.length} unchanged)`);
     let n = 0;
     let oversized = 0;
-    if (legacyBundle) {
-      const res = await legacyBundle.readCommitDiffs(todo, async (commit, files) => {
-        await putPage(`commit/${commit.oid}`, commitPage(repo, commit, files), `${RENDER_VERSION}:commit`);
-        if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
-      });
-      oversized = res.oversized;
-    } else {
+    {
       const COMMIT_BATCH = 128;
       let idx = 0;
       while (idx < todo.length) {
@@ -609,11 +568,7 @@ try {
     let prCommits: Commit[] = [];
     let files: FileDiff[] | undefined;
     if (d) {
-      if (legacyBundle) {
-        const prData = await legacyBundle.readPullCommitsAndDiff(h, commits);
-        prCommits = prData.prCommits;
-        files = prData.files;
-      } else {
+      {
         const stopSet = new Set<string>([d.target_tip]);
         if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
         if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
@@ -648,15 +603,16 @@ try {
     await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
   }
   step(`${pullData.pulls.length} pull request pages`);
-} finally {
-  legacyBundle?.close();
 }
 
+// Publish the frame/provenance last, after every content batch and a fresh visibility decision.
+await store.flush();
+await requirePublicRepository(repository, visibilityToken);
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
 
-const stale = store.keys().filter((k) => k.startsWith(`p:${cfg.slug}:tree/`) || k.startsWith(`p:${cfg.slug}:blob/`));
-const live = new Set(await Promise.all(entries.map((e) => pageKey(cfg.slug, `${e.type === "tree" ? "tree" : "blob"}/${e.path}`))));
+const stale = store.keys().filter((k) => k.startsWith(`p:${scope}:tree/`) || k.startsWith(`p:${scope}:blob/`));
+const live = new Set(await Promise.all(entries.map((e) => pageKey(scope, `${e.type === "tree" ? "tree" : "blob"}/${e.path}`))));
 const gone = stale.filter((k) => !live.has(k));
 const breakdown = [...requestCounts.entries()]
   .sort((a, b) => b[1] - a[1])

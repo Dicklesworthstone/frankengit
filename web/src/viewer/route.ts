@@ -2,15 +2,16 @@
 // one page fragment, puts it in the shared frame (shell.ts) with the repository's frame data,
 // and answers. worker.js calls this before the static assets; anything it does not recognise
 // falls through to them.
-import { chromeKey, filesKey, idsKey, type PageMeta, pageKey, rawKey, SLUG } from "./keys";
+import { chromeKey, filesKey, idsKey, type PageMeta, pageKey, rawKey, repositoryScope, SLUG } from "./keys";
 import { type Chrome, CSS_PATH, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
+import { configuredRepository, readPublicRepositoryVisibility, repositoryBinding, repositoryUnavailable, type RepositoryEnvironment } from "../visibility";
 
 interface KV {
   get(key: string, options: { type: "json"; cacheTtl?: number }): Promise<unknown>;
   getWithMetadata(key: string, options: { type: "arrayBuffer"; cacheTtl?: number }): Promise<{ value: ArrayBuffer | null; metadata: unknown }>;
 }
 
-export interface ViewerEnv {
+export interface ViewerEnv extends RepositoryEnvironment {
   PAGES?: KV;
 }
 
@@ -137,7 +138,11 @@ function respond(request: Request, body: string | ArrayBuffer | null, status: nu
 
 function missing(request: Request, chrome: Chrome, why: string) {
   const fragment = `<div class="box"><div class="note"><h1 class="h2">Not found</h1><p>${esc(why)}</p><p><a href="/forge/${chrome.slug}/">Back to ${esc(chrome.name)}</a></p></div></div>`;
-  return respond(request, page({ chrome, title: "Not found", tab: "code", fragment }), 404, htmlHeaders("public, max-age=60"));
+  return respond(request, page({ chrome, title: "Not found", tab: "code", fragment }), 404, htmlHeaders("no-store"));
+}
+
+function redirect(url: string, status: number) {
+  return new Response(null, { status, headers: { location: url, "cache-control": "no-store" } });
 }
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -166,30 +171,50 @@ export async function viewer(request: Request, env: ViewerEnv, url: URL): Promis
   const path = url.pathname;
   if (path.startsWith("/forge/_v/")) return asset(request, path);
   const m = path.match(/^\/forge\/([^/]+)(\/.*)?$/);
-  if (!m || !SLUG.test(m[1]!) || !env.PAGES) return undefined;
+  if (!m || !SLUG.test(m[1]!)) return undefined;
   const slug = m[1]!;
-  const chrome = (await env.PAGES.get(chromeKey(slug), { type: "json", cacheTtl: KV_TTL_MUTABLE })) as Chrome | null;
-  if (!chrome) return undefined;
-  const base = `/forge/${slug}`;
-  if (m[2] === undefined) return Response.redirect(new URL(`${base}/${url.search}`, url).href, 308);
-  if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed\n", { status: 405, headers: { allow: "GET, HEAD" } });
+  const binding = configuredRepository(env, slug);
+  if (!binding || !env.PAGES || !(await readPublicRepositoryVisibility(binding, binding.token, { signal: request.signal }))) return repositoryUnavailable(request);
+  try {
+    const chrome = (await env.PAGES.get(chromeKey(slug), { type: "json", cacheTtl: KV_TTL_MUTABLE })) as Chrome | null;
+    const source = repositoryBinding(chrome?.repository);
+    // Provenance cannot authorize a page. It only prevents a reconfigured slug from serving
+    // stale bytes generated for another repository after the live authorization succeeds.
+    // The generator may reach this exact route over loopback while the Worker uses a TLS proxy;
+    // the canonical repository ID and route must match, not their transport origins.
+    if (!chrome || chrome.slug !== slug || !source || source.route !== binding.route || source.repositoryId !== binding.repositoryId) return repositoryUnavailable(request);
+    const response = await generatedResponse(request, env.PAGES, url, m[2], slug, chrome, repositoryScope(slug, binding.repositoryId));
+    // A privacy change while KV was being read must not release the bytes already fetched.
+    if (!(await readPublicRepositoryVisibility(binding, binding.token, { signal: request.signal }))) return repositoryUnavailable(request);
+    response.headers.set("cache-control", "no-store");
+    response.headers.set("vary", "Authorization, Cookie");
+    return response;
+  } catch {
+    return repositoryUnavailable(request);
+  }
+}
 
-  const route = parse(m[2].slice(1), url.searchParams, chrome, base);
+async function generatedResponse(request: Request, pages: KV, url: URL, suffix: string | undefined, slug: string, chrome: Chrome, scope: string): Promise<Response> {
+  const base = `/forge/${slug}`;
+  if (suffix === undefined) return redirect(new URL(`${base}/${url.search}`, url).href, 308);
+  if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed\n", { status: 405, headers: { allow: "GET, HEAD", "cache-control": "no-store" } });
+
+  const route = parse(suffix.slice(1), url.searchParams, chrome, base);
   switch (route.kind) {
     case "redirect":
-      return Response.redirect(new URL(route.to + url.search, url).href, 308);
+      return redirect(new URL(route.to + url.search, url).href, 308);
     case "missing":
       return missing(request, chrome, route.why);
     case "files": {
-      const { value } = await env.PAGES.getWithMetadata(filesKey(slug), { type: "arrayBuffer", cacheTtl: KV_TTL_MUTABLE });
+      const { value } = await pages.getWithMetadata(filesKey(scope), { type: "arrayBuffer", cacheTtl: KV_TTL_MUTABLE });
       if (!value) return missing(request, chrome, "The file list is not available.");
-      return respond(request, await gunzip(value), 200, { "content-type": "application/json", "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" });
+      return respond(request, await gunzip(value), 200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
     }
     case "abbreviated": {
       // The redirect is temporary: a prefix that names one commit today may name two tomorrow.
-      const ids = (await env.PAGES.get(idsKey(slug, route.prefix.slice(0, 2)), { type: "json", cacheTtl: KV_TTL_MUTABLE })) as string[] | null;
+      const ids = (await pages.get(idsKey(scope, route.prefix.slice(0, 2)), { type: "json", cacheTtl: KV_TTL_MUTABLE })) as string[] | null;
       const hits = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id.startsWith(route.prefix) && OID.test(id)) : [];
-      if (hits.length === 1) return Response.redirect(new URL(`${base}/commit/${hits[0]}`, url).href, 302);
+      if (hits.length === 1) return redirect(new URL(`${base}/commit/${hits[0]}`, url).href, 302);
       return missing(
         request,
         chrome,
@@ -199,22 +224,22 @@ export async function viewer(request: Request, env: ViewerEnv, url: URL): Promis
       );
     }
     case "raw": {
-      const { value, metadata } = await env.PAGES.getWithMetadata(rawKey(slug, route.oid), { type: "arrayBuffer", cacheTtl: KV_TTL_IMMUTABLE });
+      const { value, metadata } = await pages.getWithMetadata(rawKey(scope, route.oid), { type: "arrayBuffer", cacheTtl: KV_TTL_IMMUTABLE });
       if (!value) return missing(request, chrome, "No raw copy of that blob is published: blobs over 10 MiB and blobs not at the default branch are not.");
       const ext = route.name.includes(".") ? route.name.slice(route.name.lastIndexOf(".") + 1).toLowerCase() : "";
       const binary = (metadata as { b?: number } | null)?.b === 1;
       const type = IMAGE_TYPES[ext] ?? (binary ? "application/octet-stream" : "text/plain; charset=utf-8");
       return respond(request, value, 200, {
         "content-type": type,
-        "cache-control": IMMUTABLE,
+        "cache-control": "no-store",
         "content-security-policy": "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
         "x-content-type-options": "nosniff",
         "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(route.name)}`,
       });
     }
     case "page": {
-      const key = await pageKey(slug, route.page);
-      const { value, metadata } = await env.PAGES.getWithMetadata(key, { type: "arrayBuffer", cacheTtl: route.immutable ? KV_TTL_IMMUTABLE : KV_TTL_MUTABLE });
+      const key = await pageKey(scope, route.page);
+      const { value, metadata } = await pages.getWithMetadata(key, { type: "arrayBuffer", cacheTtl: route.immutable ? KV_TTL_IMMUTABLE : KV_TTL_MUTABLE });
       if (!value) {
         const why = route.page.startsWith("commit/")
           ? "No commit with that id is reachable from this repository's branches and tags."
@@ -225,7 +250,7 @@ export async function viewer(request: Request, env: ViewerEnv, url: URL): Promis
       }
       const meta = (metadata ?? { t: chrome.name, b: "code" }) as PageMeta;
       const html = page({ chrome, title: meta.t, tab: meta.b as Tab, fragment: await gunzip(value), description: meta.d });
-      return respond(request, html, 200, htmlHeaders(route.immutable ? "public, max-age=3600" : "public, max-age=60"));
+      return respond(request, html, 200, htmlHeaders("no-store"));
     }
   }
 }

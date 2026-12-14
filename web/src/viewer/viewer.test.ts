@@ -3,7 +3,7 @@
 // bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -733,7 +733,7 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
-  test("generate.ts uses the native Forge Source API primarily and gates legacy 404 compatibility explicitly", () => {
+  test("generate.ts requires the native Forge Source API and cannot import the legacy mirror", () => {
     const genSource = readFileSync(resolve(import.meta.dir, "./generate.ts"), "utf8");
     expect(genSource).not.toContain('from "./git"');
     expect(genSource).not.toContain("new Git(");
@@ -744,17 +744,22 @@ describe("native Forge Source API viewer client", () => {
     expect(genSource).toContain("commitDiffs(");
     expect(genSource).toContain("readBlobs(");
     expect(genSource).toContain("--no-mirror-fallback");
-    expect(genSource).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
-    expect(genSource).toContain('await import("./legacy-mirror")');
+    expect(genSource).not.toContain("COMPATIBILITY FALLBACK");
+    expect(genSource).not.toContain('import("./legacy-mirror")');
+    expect(genSource).toContain("publicPageStore(");
   });
 
-  test("generate.ts end-to-end: native API with 413 adaptation, 404 refusal with --no-mirror-fallback, and explicit 404 compatibility fallback", async () => {
+  test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
+    let visibility: "public" | "private" | "unavailable" = "public";
+    const repositoryId = "1234567890abcdef1234567890abcdef";
+    let dataReads = 0;
+    let credentialOnDataRequest = false;
     let sawAdaptiveHalving = false;
 
-    // Create a tiny real bare git repository ONLY to exercise the explicit 404 compatibility path.
+    // A valid mirror is a trap: a missing native source API must refuse even when Git could read it.
     const workRepo = join(dir, "work");
     const bareMirror = join(dir, "mirror.git");
     const gitEnv = {
@@ -787,6 +792,20 @@ describe("native Forge Source API viewer client", () => {
       async fetch(req) {
         const u = new URL(req.url);
         const p = u.pathname.replace(/^\/repo\.git/, "");
+        if (p === "/api/v1/visibility") {
+          if (req.headers.get("authorization") !== "Bearer test-read-token") return new Response("unauthorized probe", { status: 401 });
+          if (visibility === "unavailable") return new Response("not found", { status: 404 });
+          return Response.json({
+            type: "repository_visibility", schema_version: 1, repository_id: repositoryId, route: "/repo.git",
+            visibility, version: 1, controlled: true, account_state: "active", deletion_date: null,
+          });
+        }
+        dataReads++;
+        if (req.headers.has("authorization")) {
+          credentialOnDataRequest = true;
+          return new Response("credential used for source data", { status: 500 });
+        }
+        if (visibility !== "public") return new Response("unauthenticated", { status: 401 });
         if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
           const adBody =
             pkt("# service=git-upload-pack\n") +
@@ -942,6 +961,7 @@ describe("native Forge Source API viewer client", () => {
           name: "demo",
           description: "demo",
           forge: `http://127.0.0.1:${server.port}/repo.git`,
+          repositoryId,
           tokenFile,
           mirror: "/nonexistent/must-not-be-read.git",
           state: join(dir, "state-native"),
@@ -955,8 +975,16 @@ describe("native Forge Source API viewer client", () => {
       expect(r1.stdout).toContain("/api/v1/source/commit-diffs=");
       expect(r1.stderr).not.toContain("COMPATIBILITY FALLBACK");
       expect(existsSync(nativeOut)).toBe(true);
+      expect(credentialOnDataRequest).toBe(false);
+      const chromeName = createHash("sha256").update("c:demo").digest("hex");
+      const frame = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      expect(frame.repository).toEqual({ origin: `http://127.0.0.1:${server.port}`, route: "/repo.git", repositoryId });
+      for (const file of readdirSync(nativeOut).filter((name) => name.endsWith(".json"))) {
+        const storedKey = JSON.parse(readFileSync(join(nativeOut, file), "utf8")).key as string;
+        if (storedKey !== "c:demo") expect(storedKey).toContain(`:demo:${repositoryId}:`);
+      }
 
-      // 2. Legacy forge (404) with --no-mirror-fallback: refuses closed.
+      // 2. A missing native endpoint refuses, including with the compatibility CLI flag.
       mode = "legacy404";
       const legacyCfg = join(dir, "legacy.json");
       writeFileSync(
@@ -967,6 +995,7 @@ describe("native Forge Source API viewer client", () => {
           name: "demo",
           description: "demo",
           forge: `http://127.0.0.1:${server.port}/repo.git`,
+          repositoryId,
           tokenFile,
           mirror: bareMirror,
           state: join(dir, "state-legacy-refused"),
@@ -975,15 +1004,35 @@ describe("native Forge Source API viewer client", () => {
       );
       const r2 = await runGen(["--config", legacyCfg, "--local", join(dir, "out-refused"), "--no-mirror-fallback"]);
       expect(r2.exitCode).not.toBe(0);
-      expect(r2.stderr).toContain("--no-mirror-fallback");
+      expect(r2.stderr).toContain("/api/v1/source/whole-tree: 404");
+      expect(readdirSync(join(dir, "out-refused"))).toEqual([]);
 
-      // 3. Legacy forge (404) with explicit mirror configured (without --no-mirror-fallback):
-      // emits loud COMPATIBILITY FALLBACK notice and generates pages cleanly.
+      // 3. Even a usable explicit mirror cannot turn missing authority into a generated page.
       const legacyOut = join(dir, "out-legacy");
       const r3 = await runGen(["--config", legacyCfg, "--local", legacyOut]);
-      expect(r3.exitCode).toBe(0);
-      expect(r3.stderr).toContain("COMPATIBILITY FALLBACK (frankengit-br5r)");
-      expect(existsSync(legacyOut)).toBe(true);
+      expect(r3.exitCode).not.toBe(0);
+      expect(r3.stderr).toContain("/api/v1/source/whole-tree: 404");
+      expect(r3.stderr).not.toContain("COMPATIBILITY FALLBACK");
+      expect(readdirSync(legacyOut)).toEqual([]);
+
+      // 4. Private and missing visibility stop before creating output or reading source data.
+      for (const refusal of ["private", "unavailable"] as const) {
+        visibility = refusal;
+        const readsBefore = dataReads;
+        const refusedConfig = join(dir, `${refusal}.json`);
+        const refusedOutput = join(dir, `out-${refusal}`);
+        const refusedState = join(dir, `state-${refusal}`);
+        writeFileSync(refusedConfig, JSON.stringify({
+          ...JSON.parse(readFileSync(nativeCfg, "utf8")), state: refusedState, mirror: bareMirror,
+        }));
+        const refused = await runGen(["--config", refusedConfig, "--local", refusedOutput]);
+        expect(refused.exitCode).not.toBe(0);
+        expect(refused.stderr).toContain("Refusing generated pages");
+        expect(existsSync(refusedOutput)).toBe(false);
+        expect(existsSync(refusedState)).toBe(false);
+        expect(dataReads).toBe(readsBefore);
+      }
+      expect(credentialOnDataRequest).toBe(false);
     } finally {
       server.stop(true);
       rmSync(dir, { recursive: true, force: true });

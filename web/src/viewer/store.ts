@@ -31,20 +31,27 @@ const digest = (e: Entry) => {
 const BATCH_KEYS = 5000;
 const BATCH_BYTES = 60 * 1024 * 1024;
 
+export type StoreTarget = { kind: "kv"; namespaceId: string; cwd: string } | { kind: "dir"; dir: string };
+
 export class Store {
   private manifest: Manifest;
   private pending: Entry[] = [];
   private pendingBytes = 0;
   private readonly manifestPath: string;
+  private readonly target: StoreTarget;
+  private readonly beforeWrite?: () => Promise<unknown>;
   readonly written: string[] = [];
   skipped = 0;
   unchanged = 0;
 
   constructor(
     stateDir: string,
-    private readonly target: { kind: "kv"; namespaceId: string; cwd: string } | { kind: "dir"; dir: string },
+    target: StoreTarget,
     version: number,
+    beforeWrite?: () => Promise<unknown>,
   ) {
+    this.target = target;
+    this.beforeWrite = beforeWrite;
     mkdirSync(stateDir, { recursive: true });
     this.manifestPath = join(stateDir, target.kind === "kv" ? `manifest-${target.namespaceId}.json` : "manifest-local.json");
     const loaded: Manifest | undefined = existsSync(this.manifestPath) ? JSON.parse(readFileSync(this.manifestPath, "utf8")) : undefined;
@@ -93,6 +100,9 @@ export class Store {
         size += cost;
       }
       await this.write(batch);
+      // An upload may have raced a privacy change. Do not record it as a completed publication
+      // or advance to the final frame unless fg still permits the repository afterwards.
+      await this.beforeWrite?.();
       for (const e of batch) {
         this.manifest.entries[e.key] = { h: (e as Entry & { h: string }).h, ...(e.source ? { s: e.source } : {}) };
         this.written.push(e.key);
@@ -104,6 +114,7 @@ export class Store {
 
   private async write(batch: Entry[]) {
     if (this.target.kind === "dir") {
+      await this.beforeWrite?.();
       for (const e of batch) {
         const name = createHash("sha256").update(e.key).digest("hex");
         writeFileSync(join(this.target.dir, name), e.value);
@@ -115,6 +126,8 @@ export class Store {
     // The project's pinned wrangler (package.json), not whichever one a PATH lookup finds.
     const wrangler = join(this.target.cwd, "node_modules", ".bin", "wrangler");
     for (let attempt = 1; ; attempt++) {
+      // Recheck on retries too: a failed upload must not retain an old visibility permit.
+      await this.beforeWrite?.();
       const p = Bun.spawn([wrangler, "kv", "bulk", "put", "/dev/stdin", "--namespace-id", this.target.namespaceId, "--remote"], {
         cwd: this.target.cwd,
         stdin: new TextEncoder().encode(body),
