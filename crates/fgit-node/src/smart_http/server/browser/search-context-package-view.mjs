@@ -3,21 +3,23 @@
 import { copy, hex, integer, unhex, utf8 } from './pulls-core.mjs';
 import { filePageCount } from './search-data.mjs';
 import { MEMBERSHIP_LIMITS } from './search-context-membership.mjs';
+import { describeMatches } from './search-context-verify.mjs';
 import { SOURCE_PACKAGE_BYTES, SOURCE_PACKAGE_LIMITS, sourcePackageLimits,
-  contextPackageCost, readSourcePackage, encodeSourcePackage } from './search-context-package.mjs';
+  contextPackageCost, readSourcePackage, encodeContextPackage } from './search-context-package.mjs';
 
 export function mountContextPackage(document, result, { acquire, run, current, idle, cancelRead,
   display, cryptoImpl = globalThis.crypto, urlApi = globalThis.URL, timeoutMs = 30000 }) {
   integer(timeoutMs, 'package deadline', 1, 300000);
   // This view receives the client's validated result, not an imported package.
   // Capture its exact selection now; do not keep caller-owned arrays over awaits.
-  const basis = copy({ query: { mode: result.query.mode, maxFileBytes: result.query.maxFileBytes },
-    scope: { format: result.scope.format }, pin: { commit: result.pin.commit },
-    context: { files: result.context.files.map(({ pathHex, blob, sourceBytes }) => ({ pathHex, blob, sourceBytes })) } });
+  const basis = copy({ query: { mode: result.query.mode, maxFileBytes: result.query.maxFileBytes, tokenProfile: result.query.tokenProfile },
+    scope: { format: result.scope.format }, pin: { commit: result.pin.commit, tree: result.pin.tree },
+    context: result.context, content: result.content, path: result.path, symbols: result.symbols });
   const node = (tag, text = '') => { const el = document.createElement(tag); el.textContent = text; return el; };
   const section = node('section'); section.id = 'context-package';
   section.append(node('h3', 'Save complete selected source for offline verification'),
     node('p', 'Package the selected full file bodies together with the original commit and complete needed parent trees. An independently obtained commit ID is required. This is not a repository backup, authority receipt, freshness claim, search-completeness proof or permission to execute source.'),
+    node('p', 'Both options check the current search excerpts and match locations against the packaged files. You can skip the separate full-file read.'),
     node('p', 'Acquire performs additional pinned reads, including private full source bodies, commit messages and sibling tree names. No unrelated subtree bodies are read. Nothing is fetched, downloaded, extracted or executed automatically.'));
   const field = (id, label, value, type = 'text') => {
     const wrapper = node('label', label), el = node('input'); el.id = `context-package-${id}`; el.type = type;
@@ -110,17 +112,20 @@ export function mountContextPackage(document, result, { acquire, run, current, i
         } else { value = (await acquire(expected.commit, limits)).package; check(); }
         // Verify even an acquisition host's returned object. Never trust a saved
         // success flag, serialized sibling, or caller-owned bytes after an await.
-        const encoded = await encodeSourcePackage(value, expected, cryptoImpl, check, limits); check();
-        if (encoded.verified.files.some((row, i) => row.sourceBytes !== basis.context.files[i].sourceBytes)) throw new Error('Selected source size changed.');
+        const encoded = await encodeContextPackage(value, basis, expected.commit, cryptoImpl, check, limits); check();
         const sha256 = hex(new Uint8Array(await cryptoImpl.subtle.digest('SHA-256', utf8.encode(encoded.serialized)))); check();
-        return { serialized: encoded.serialized, verified: encoded.verified, expected, sha256 };
+        return { ...encoded, expected, sha256 };
       });
-      guard(); chosen = { ...answer, signature: stamp };
+      guard();
       const verified = answer.verified;
       output.textContent = `Commit ${verified.commit}\nRoot tree ${verified.rootTree}\nPackage SHA-256 ${answer.sha256}\n` +
         `${verified.files.length} complete selected files; ${verified.logicalSourceBytes} logical bytes; ${verified.uniqueSourceBytes} unique blob bytes.\n` +
-        verified.files.map(row => `${display(unhex(row.pathHex, 4096))}: ${row.kind} ${row.blob} (${row.sourceBytes} bytes)`).join('\n');
-      status.textContent = 'Complete selected source and path/mode/blob membership verified under the independently supplied commit. Download explicitly below. Current authority, freshness, signatures and search coverage remain unverified.';
+        verified.files.flatMap((row, i) => [
+          `${display(unhex(row.pathHex, 4096))}: ${row.kind} ${row.blob} (${row.sourceBytes} bytes)`,
+          ...describeMatches(basis, answer.locations[i], display)
+        ]).join('\n');
+      chosen = { serialized: answer.serialized, expected: answer.expected, signature: stamp };
+      status.textContent = 'Verified the selected files, path/mode/blob membership, excerpts and match locations under the independently supplied commit. Downloads omit search details. Current authority, freshness, signatures, search coverage and declaration semantics remain unverified.';
     } catch {
       if (!disposed && serial === generation) { chosen = null; output.textContent = ''; status.textContent = 'Source package acquisition or verification failed or was canceled. No successful subset, replacement root or automatic retry was selected.'; }
     } finally {

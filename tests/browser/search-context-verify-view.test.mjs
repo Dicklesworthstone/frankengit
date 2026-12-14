@@ -7,7 +7,7 @@ import { verifyContextFiles, mountContextVerification, contextVerificationSummar
 import { fixture, check, copy, hex } from './search-context-fixtures.mjs';
 import { mountContextPackage } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-package-view.mjs';
 import { mountContextMembership } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-membership.mjs';
-import { basis, definitions, repository } from './search-context-package-fixture.mjs';
+import { basis, definitions, repository, packageFor, expectedFor } from './search-context-package-fixture.mjs';
 class Element {
   children = []; handlers = new Map(); textContent = ''; disabled = false; checked = false; value = '';
   constructor(tag) { this.tag = tag; }
@@ -38,6 +38,65 @@ function make() {
   return { f, result, host, panel, get, consent, calls, downloads, revoked };
 }
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+function packageView(format, change = () => {}) {
+  const f = fixture(format), paths = [hex('src/thing.rs')];
+  const repo = repository(format, [{ path: 'src/thing.rs', data: f.bytes }]);
+  const result = { ...f.retrieval, pin: basis(repo, paths).pin, context: check(f) };
+  result.query.maxFileBytes = 8388608;
+  Object.assign(result.symbols.result.hits[0], { line: 1, column: 12 });
+  change(result);
+  const value = packageFor(repo, paths), downloads = [], revoked = [], reads = [];
+  const panel = mountContextPackage({ createElement: tag => new Element(tag) }, result, {
+    current: () => true, idle: () => true, run: action => action(() => {}), cryptoImpl: webcrypto,
+    acquire: async commit => { reads.push(commit); return { package: copy(value) }; },
+    display: bytes => Buffer.from(bytes).toString(),
+    urlApi: { createObjectURL: blob => { downloads.push(blob); return 'blob:private'; }, revokeObjectURL: url => revoked.push(url) },
+  });
+  const get = field => panel.element.find('context-package-' + field);
+  get('commit').value = repo.commit;
+  async function start(local, saved = value) {
+    if (local) {
+      const file = new Blob([JSON.stringify(saved)]);
+      get('file').files = [file]; await get('file').fire('change');
+    }
+    get('consent').checked = true; await get('consent').fire('change');
+    await (local ? panel.inspect : panel.submit).click();
+  }
+  return { panel, get, result, value, downloads, revoked, reads, start, expected: expectedFor(repo, paths) };
+}
+for (const format of ['sha1', 'sha256']) {
+  test(`package acquisition and local replay check the same selected matches (${format})`, async () => {
+    const s = packageView(format);
+    s.result.symbols.result.hits[0].column = 1; // caller mutation after mounting
+    await s.start(false);
+    const text = s.get('result').textContent;
+    assert.match(text, /Content “thing” · line 1, byte column 12 · bytes \[11, 16\)/);
+    assert.match(text, /Path “thing” · path bytes \[4, 9\)/);
+    assert.match(text, /Declaration · line 1, byte column 12/);
+    await s.panel.download.click(); await s.panel.selectionDownload.click();
+    assert.deepEqual(JSON.parse(await s.downloads[0].text()), s.value);
+    assert.deepEqual(JSON.parse(await s.downloads[1].text()), s.expected);
+    const corrupt = copy(s.value); corrupt.blobs[0].bytesHex = 'ff' + corrupt.blobs[0].bytesHex.slice(2);
+    await s.start(true, corrupt);
+    assert.equal(s.revoked.length, 2); assert.equal(s.get('result').textContent, '');
+    assert.ok(s.panel.download.disabled && s.panel.selectionDownload.disabled);
+    await s.start(true); assert.equal(s.get('result').textContent, text);
+    assert.equal(s.panel.download.disabled, false); assert.deepEqual(s.reads, [s.expected.commit]);
+    s.panel.dispose();
+  });
+  test(`package membership alone never certifies incorrect declaration positions (${format})`, async () => {
+    const s = packageView(format, r => { r.symbols.result.hits[0].column++; });
+    for (const local of [false, true]) {
+      await s.start(local);
+      assert.match(s.get('status').textContent, /failed/);
+      assert.equal(s.get('result').textContent, '');
+      assert.ok(s.panel.download.disabled && s.panel.selectionDownload.disabled);
+      await s.panel.download.click(); await s.panel.selectionDownload.click();
+    }
+    assert.equal(s.downloads.length, 0); assert.deepEqual(s.reads, [s.expected.commit]);
+    s.panel.dispose();
+  });
+}
 test('both panels show the exact read count for a mixed selection before consent', () => {
   const { result } = make(), page = 1024 * 1024;
   const sizes = [0, 65537, page, page + 1];

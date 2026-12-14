@@ -8,6 +8,23 @@ and complete file bodies in one bounded, credential-free artifact.
 This is a selected-source consumer for FG-032 and plan section 27, not a complete
 Context Packet, repository backup, forge export or authorization mechanism.
 
+## Check search matches with a package
+
+On `/ui/search/`, keep the combined Initial result with source excerpts open.
+Supply the independently obtained commit ID in **Save complete selected source
+for offline verification** and confirm the limits. Acquire the package, or
+choose an existing package and press **Verify saved source package locally**.
+Both actions check the selected files against the commit and then reproduce
+the current result's excerpts, first complete words and declaration locations.
+The package panel displays [byte locations](BROWSER_CONTEXT_VERIFICATION.md)
+under each file. You can skip the separate full-file verification read.
+
+Checking a saved package makes no repository requests. It needs the current
+search result for comparison. The package cannot supply that result or choose
+the commit to trust. Changing the query clears the comparison. A mismatch in
+even the final file leaves both downloads disabled. Neither download contains
+the query, search locations or a reusable claim about a search.
+
 ## Offline verification
 
 Run the checked-in verifier without contacting a server:
@@ -68,6 +85,14 @@ fresh verification result. `verifySourcePackage` validates an object;
 `encodeSourcePackage` takes an owned snapshot, verifies it again, and serializes
 that exact snapshot. No saved success flag can replace verification. Caller
 mutation while asynchronous hashing yields cannot change the checked input.
+
+The search page uses `encodeContextPackage(value, result, independentCommit,
+crypto, check, limits)` for the final check before either download. It compares
+the selected root tree, ordered paths, blobs and sizes with the retained Initial
+result. It reuses the private, hash-checked bodies for each path's witnesses,
+including different paths sharing one blob. The returned `locations` are local
+to this comparison. The serialized package and standalone verifier output stay
+unchanged. The CLI checks Git membership and file bytes without a search result.
 
 ## Format, limits and disclosure
 

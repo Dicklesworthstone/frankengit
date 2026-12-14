@@ -6,6 +6,12 @@ full-file byte count and page count, set the verification ceilings, explicitly
 consent, and press **Verify complete selected context**. Merely displaying a
 result or downloading its original context report performs no verification read.
 
+If you already have a [selected-source package](SELECTED_SOURCE_PACKAGES.md)
+and an independently obtained commit ID, the package panel can check these
+same excerpts and locations locally. Acquiring a package also performs the
+comparison using its own complete file bodies. Neither action requires this
+separate verification read or generates a receipt for requests it did not make.
+
 This is the byte-verification consumer of FG-032 and plan section 27. It does not
 complete the broader Context Packet, agent-control, search, or authority work.
 

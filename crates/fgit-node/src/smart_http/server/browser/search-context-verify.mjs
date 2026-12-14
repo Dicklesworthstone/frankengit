@@ -350,6 +350,38 @@ function matchLocations(entry, positions) {
   return locations;
 }
 
+// Both readers supply the complete, privately owned body after its native
+// hash has been checked. Validate path-specific witnesses even for aliases.
+async function verifyMatches(entry, actual, check) {
+  for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, EXCERPT_BYTES), check);
+  const content = entry.content[0];
+  const positions = content ? await verifyFileWordSpans(actual, content.query, content.hit.spans, check) : [];
+  for (const { hit, query } of entry.pathHits) verifyWordSpans(entry.path, query, hit.spans, check);
+  if (entry.symbols.length) await declarations(actual, entry.symbols, check);
+  check();
+  return matchLocations(entry, positions);
+}
+
+// Capture the bounded selection before the package verifier yields to WebCrypto.
+// The returned check only compares witnesses. It cannot establish membership
+// or claim that any pinned page requests were made during local replay.
+export function preparePackageMatches(result, check) {
+  const plan = structuredClone(prepare(result, {}, check));
+  const tree = result.pin.tree;
+  return async (verified, blobs) => {
+    check();
+    if (verified.rootTree !== tree || verified.files.length !== plan.files.length) reject('selected tree or inventory changed.');
+    const locations = [];
+    for (const [i, entry] of plan.files.entries()) {
+      const file = verified.files[i], actual = blobs.get(entry.file.blob);
+      if (file.pathHex !== entry.file.pathHex || file.blob !== entry.file.blob ||
+          actual?.length !== entry.file.sourceBytes) reject('selected path, blob or size changed.');
+      locations.push(await verifyMatches(entry, actual, check));
+    }
+    check(); return locations;
+  };
+}
+
 // No partial success escapes. One full file is held at a time; its hash is
 // computed once even when many channels or declarations reference that file.
 // readFile(file, chargeRequest) must return the pinned full regular file and
@@ -380,14 +412,8 @@ export async function verifyContextFiles(result, readFile, crypto, check = () =>
     const id = Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
     if (id !== entry.file.blob) reject('complete native blob hash mismatch.');
     const actual = framed.subarray(header.length);
-    for (const excerpt of entry.file.excerpts) equalRange(actual, excerpt.offset, bytes(excerpt.bytesHex, EXCERPT_BYTES), check);
-    const content = entry.content[0];
-    const positions = content ? await verifyFileWordSpans(actual, content.query, content.hit.spans, check) : [];
-    for (const { hit, query } of entry.pathHits) verifyWordSpans(entry.path, query, hit.spans, check);
-    if (entry.symbols.length) await declarations(actual, entry.symbols, check);
-    check();
-    verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length,
-      locations: matchLocations(entry, positions),
+    const locations = await verifyMatches(entry, actual, check);
+    verified.push({ pathHex: entry.file.pathHex, blob: id, kind, sourceBytes: actual.length, locations,
       excerptBytes: entry.file.excerpts.reduce((n, e) => n + e.bytesHex.length / 2, 0),
       lexicalDocuments: entry.content.length + entry.pathHits.length, declarations: entry.symbols.length });
   }
@@ -436,15 +462,17 @@ export function contextVerificationSummary(result, receipt) {
     searchCoverageVerified: false, declarationSemanticsVerified: false, completeSelectedContext: true,
     sourceBytesRead: plan.sourceBytes, requests: plan.requests, excerptBytesVerified: plan.excerptBytes, limits: plan.limits, files };
 }
-export function mountContextVerification(document, result, { verify, current, display, urlApi = globalThis.URL }) {
-  const node = (tag, text = '') => { const value = document.createElement(tag); value.textContent = text; return value; };
-  function describeMatch({ channel, queryIndex, offset, length, line, column }) {
+export function describeMatches(result, locations, display) {
+  return locations.map(({ channel, queryIndex, offset, length, line, column }) => {
     const range = `[${offset}, ${offset + length})`;
     const term = channel === 'symbol' ? '' : display(bytes(result[channel].query.termsHex[queryIndex], 384));
     if (channel === 'path') return `  Path “${term}” · path bytes ${range}`;
     const label = channel === 'content' ? `Content “${term}”` : 'Declaration';
     return `  ${label} · line ${line}, byte column ${column} · bytes ${range}`;
-  }
+  });
+}
+export function mountContextVerification(document, result, { verify, current, display, urlApi = globalThis.URL }) {
+  const node = (tag, text = '') => { const value = document.createElement(tag); value.textContent = text; return value; };
   const section = node('section'); section.id = 'context-verification';
   section.append(node('h3', 'Verify all selected context files'));
   const requiredBytes = result.context.sourceBytesRead;
@@ -496,7 +524,7 @@ export function mountContextVerification(document, result, { verify, current, di
       output.textContent = `Checked ${summary.files.length} complete files; ${summary.sourceBytesRead} source bytes; ${summary.requests} page requests.\n` +
         summary.files.flatMap(file => [
           `${display(bytes(file.pathHex, 4096))}: ${file.blob} · ${file.sourceBytes} bytes · ${file.lexicalDocuments} lexical witnesses · ${file.declarations} declarations`,
-          ...file.locations.map(describeMatch)
+          ...describeMatches(result, file.locations, display)
         ]).join('\n');
       status.textContent = 'Every selected context file and excerpt passed byte verification. Coverage and repository membership remain unverified.';
     } catch {

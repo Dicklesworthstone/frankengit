@@ -2,6 +2,7 @@
 // Only the caller's independent root/selection is trusted during offline replay.
 import { copy, hex, integer, keys, oid, unhex, utf8 } from './pulls-core.mjs';
 import { filePageCount, filePageRequest, filePage } from './search-data.mjs';
+import { preparePackageMatches } from './search-context-verify.mjs';
 import { acquireContextMembership, contextMembershipSelection, membershipLimits,
   MEMBERSHIP_PROFILE, verifyMembershipProof } from './search-context-membership.mjs';
 
@@ -99,17 +100,18 @@ async function verifyOwned(owned, expected, crypto, check) {
     blobs.set(raw.oid, bytes);
   }
   check();
-  return { profile: SOURCE_PACKAGE_PROFILE, commit: membership.commit, rootTree: membership.rootTree,
+  const verified = { profile: SOURCE_PACKAGE_PROFILE, commit: membership.commit, rootTree: membership.rootTree,
     commitMembershipVerified: true, blobBytesVerified: true, sourceMaterialUntrusted: true,
     authorityVerified: false, freshnessVerified: false, signatureVerified: false,
     searchCoverageVerified: false, declarationSemanticsVerified: false, completeRepository: false,
     logicalSourceBytes: owned.logicalBytes, uniqueSourceBytes: owned.uniqueBytes,
     files: membership.files.map(file => ({ ...file, sourceBytes: blobs.get(file.blob).length })),
     trees: membership.trees, entries: membership.entries, treeBytes: membership.treeBytes };
+  return { verified, blobs };
 }
 export async function verifySourcePackage(value, expected, crypto = globalThis.crypto, check = () => {}, input = {}) {
   host(crypto, check); const owned = ownPackage(value, input);
-  return verifyOwned(owned, expected, crypto, check);
+  return (await verifyOwned(owned, expected, crypto, check)).verified;
 }
 export async function readSourcePackage(bytes, expected, crypto = globalThis.crypto, check = () => {}, input = {}) {
   host(crypto, check);
@@ -117,15 +119,30 @@ export async function readSourcePackage(bytes, expected, crypto = globalThis.cry
   // Decoding and JSON parsing finish before any await; no caller buffer survives.
   const value = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
   const owned = ownPackage(value, input); check();
-  const verified = await verifyOwned(owned, expected, crypto, check); check();
+  const { verified } = await verifyOwned(owned, expected, crypto, check); check();
   return { package: owned.value, verified };
+}
+function serialize(owned, check) {
+  check();
+  const serialized = JSON.stringify(owned.value);
+  if (serialized.length > SOURCE_PACKAGE_BYTES || utf8.encode(serialized).length > SOURCE_PACKAGE_BYTES) fail('encoded package exceeds its byte limit.');
+  check(); return serialized;
 }
 export async function encodeSourcePackage(value, expected, crypto = globalThis.crypto, check = () => {}, input = {}) {
   host(crypto, check); const owned = ownPackage(value, input);
-  const verified = await verifyOwned(owned, expected, crypto, check); check();
-  const serialized = JSON.stringify(owned.value);
-  if (serialized.length > SOURCE_PACKAGE_BYTES || utf8.encode(serialized).length > SOURCE_PACKAGE_BYTES) fail('encoded package exceeds its byte limit.');
-  check(); return { serialized, verified };
+  const { verified } = await verifyOwned(owned, expected, crypto, check);
+  return { serialized: serialize(owned, check), verified };
+}
+// Only the search page has an independent, hydrated Initial result. Keep the
+// per-path matches out of both portable artifacts and the generic CLI receipt.
+export async function encodeContextPackage(value, result, independentCommit, crypto = globalThis.crypto, check = () => {}, input = {}) {
+  host(crypto, check);
+  const { expected, limits } = contextPackageCost(result, independentCommit, input);
+  const matches = preparePackageMatches(result, check);
+  const owned = ownPackage(value, limits);
+  const { verified, blobs } = await verifyOwned(owned, expected, crypto, check);
+  const locations = await matches(verified, blobs);
+  return { serialized: serialize(owned, check), verified, locations };
 }
 export function contextPackageCost(result, independentCommit, input = {}) {
   const limits = sourcePackageLimits(input);

@@ -2,12 +2,95 @@
 // real Fetch/WebCrypto/HTTP sockets. The peer is a native-schema fixture, not fg.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acquireContextPackage, contextPackageCost, verifySourcePackage, encodeSourcePackage,
+import { acquireContextPackage, contextPackageCost, verifySourcePackage, encodeSourcePackage, encodeContextPackage,
   readSourcePackage, SOURCE_PACKAGE_BYTES, sourcePackageLimits } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-package.mjs';
+import { UNICODE_WORDS } from '../../crates/fgit-node/src/smart_http/server/browser/search-context-verify.mjs';
 import { repository, definitions, basis, expectedFor, packageFor, online, hex, webcrypto, token } from './search-context-package-fixture.mjs';
 const clone = value => structuredClone(value);
 const decoded = text => new TextEncoder().encode(text);
+
+function sharedContext(format) {
+  const data = Buffer.from('word\r\nword\n'), paths = ['a/word', 'word'].map(hex);
+  const repo = repository(format, [{ path: 'a/word', data }, { path: 'word', data, kind: 'executable' }]);
+  const value = packageFor(repo, paths), result = basis(repo, paths);
+  const { files } = result.context;
+  Object.assign(result.context, { sourceBlobsRead: 2, sourceBytesRead: data.length * 2, excerptBytes: 8 });
+  for (const channel of ['content', 'path']) {
+    result[channel] = { query: { termsHex: [hex('word')] }, hits: [] };
+    for (const file of files) {
+      const offset = channel === 'content' ? 0 : file.pathHex.indexOf(hex('word')) / 2;
+      const span = { offset, length: 4 };
+      (file.anchors ??= []).push({ channel, ...span });
+      file.excerpts = [{ offset: 0, bytesHex: hex('word') }];
+      result[channel].hits.push({ pathHex: file.pathHex, blob: file.blob, contentBytes: data.length,
+        spans: [{ queryIndex: 0, ...span }] });
+    }
+  }
+  result.symbols = { state: 'not_requested' };
+  return { repo, paths, result, value };
+}
 for (const format of ['sha1', 'sha256']) {
+  test(`package checks each retained path against one verified blob without another digest (${format})`, async () => {
+    const { repo, paths, result, value } = sharedContext(format);
+    const ordinary = await encodeSourcePackage(value, expectedFor(repo, paths), webcrypto);
+    const hashes = [], crypto = { subtle: { digest(alg, data) {
+      hashes.push(Buffer.from(data).subarray(0, 4).toString()); return webcrypto.subtle.digest(alg, data);
+    } } };
+    const checking = encodeContextPackage(value, result, repo.commit, crypto);
+    result.content.hits[0].spans[0].offset = 6; value.blobs[0].bytesHex = 'ff';
+    const checked = await checking;
+    assert.equal(checked.serialized, ordinary.serialized);
+    assert.deepEqual(checked.verified, ordinary.verified);
+    assert.deepEqual(hashes, ['comm', 'tree', 'tree', 'blob']);
+    assert.deepEqual(checked.locations, [2, 0].map(offset => [
+      { channel: 'content', queryIndex: 0, offset: 0, length: 4, line: 1, column: 1 },
+      { channel: 'path', queryIndex: 0, offset, length: 4 },
+    ]));
+  });
+  test(`valid package cannot vouch for altered witnesses on the last path (${format})`, async () => {
+    const { repo, result, value } = sharedContext(format);
+    const join = (basis, options) => encodeContextPackage(value, basis, repo.commit, webcrypto, () => {}, options);
+    for (const [pattern, change] of [
+      [/tree/i, r => { r.pin.tree = 'f'.repeat(repo.root.id.length); }],
+      [/differs/, r => { r.context.files[1].excerpts[0].bytesHex = hex('Word'); }],
+      [/first complete words/, r => { r.content.hits[1].spans[0].offset = r.context.files[1].anchors[0].offset = 6; }],
+      [/first complete words/, r => { r.path.hits[1].spans[0].offset = r.context.files[1].anchors[1].offset = 1; }],
+      [/size/, r => { r.context.files[1].sourceBytes++; r.context.sourceBytesRead++;
+        r.content.hits[1].contentBytes++; r.path.hits[1].contentBytes++; }],
+    ]) {
+      const changed = clone(result); change(changed);
+      await assert.rejects(join(changed), pattern);
+    }
+    await assert.rejects(join(result, { maxSourceBytes: 21 }), /budget/);
+    await assert.rejects(join(result, { maxBlobRequests: 1 }), /budget/);
+    const checked = await join(result, { maxSourceBytes: 22, maxBlobRequests: 2 });
+    assert.equal(checked.locations.length, 2);
+  });
+  test(`cancel inside a packaged Unicode word after hashing and retry locally (${format})`, async () => {
+    const word = Buffer.from('İ東京'), offset = 65535, paths = [hex('src')];
+    const data = Buffer.concat([Buffer.from('\r\n'), Buffer.alloc(offset - 2, 32), word]);
+    const repo = repository(format, [{ path: 'src', data }]);
+    const value = packageFor(repo, paths), result = basis(repo, paths), [file] = result.context.files;
+    const span = { offset, length: word.length };
+    result.query.tokenProfile = UNICODE_WORDS;
+    const query = { tokenProfile: UNICODE_WORDS, termsHex: [hex('i\u0307東京')] };
+    result.content = { query, hits: [{ pathHex: file.pathHex, blob: file.blob, contentBytes: data.length,
+      spans: [{ queryIndex: 0, ...span }] }] };
+    result.path = { query, hits: [] }; result.symbols = { state: 'not_requested' };
+    file.anchors = [{ channel: 'content', ...span }]; file.excerpts = [{ offset, bytesHex: hex(word) }];
+    Object.assign(result.context, { sourceBlobsRead: 1, sourceBytesRead: data.length, excerptBytes: word.length });
+    const abort = new AbortController(), original = clone(result);
+    const crypto = { subtle: { async digest(alg, bytes) {
+      const hash = await webcrypto.subtle.digest(alg, bytes);
+      if (Buffer.from(bytes.subarray(0, 4)).toString() === 'blob') setTimeout(() => abort.abort(), 0);
+      return hash;
+    } } };
+    await assert.rejects(encodeContextPackage(value, result, repo.commit, crypto,
+      () => abort.signal.throwIfAborted()), { name: 'AbortError' });
+    assert.deepEqual(result, original);
+    const retry = await encodeContextPackage(value, result, repo.commit, webcrypto);
+    assert.deepEqual(retry.locations, [[{ channel: 'content', queryIndex: 0, ...span, line: 2, column: 65534 }]]);
+  });
   test(`large package charges both aliases and the empty file before metadata (${format})`, async t => {
     const page = 1024 * 1024, data = Buffer.alloc(page + 1, 255);
     const defs = [{ path: 'a', data }, { path: 'b', data }, { path: 'c', data: Buffer.alloc(0) }];
