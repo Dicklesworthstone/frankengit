@@ -13,7 +13,9 @@ use asupersync::util::{EntropySource, OsEntropy};
 use fgit_admission::evidence::{
     AdmissionAuthentication, PolicyDecisionRecord, PrincipalSnapshotRecord, RefusalEvidence,
 };
-use fgit_admission::merge::native::{deploy_keys, organisations, principal_tokens, teams};
+use fgit_admission::merge::native::{
+    deploy_keys, organisations, principal_lifecycle, principal_tokens, teams,
+};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{
     AsyncAuthorityStore, IdempotencyKey, ImmutableRead, OutcomeLookup, TerminalOutcome,
@@ -29,6 +31,7 @@ use fgit_forge::event::deploy_key::{
     DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE, DeployKeyCommand, DeployKeySnapshot,
 };
 use fgit_forge::event::organisation::{OrganisationCommand, OrganisationSnapshot};
+use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
 use fgit_forge::event::principal_token::{
     PRINCIPAL_TOKEN_LEN, PRINCIPAL_TOKEN_PREFIX, PrincipalTokenCommand, PrincipalTokenSnapshot,
 };
@@ -170,6 +173,41 @@ pub(crate) fn token_operations_for_scopes(scopes: &[String]) -> Vec<TokenOperati
 }
 
 impl OneNode {
+    /// Require live canonical principals at the exact authority basis that
+    /// authenticated their credential. Absence of a lifecycle stream preserves
+    /// existing principals; canonical reactivation clears a deprovisioned state.
+    /// Credential revocation and scope checks remain independent of this guard.
+    /// Historical record reads and immutable outcome replay do not call it.
+    pub(crate) async fn ensure_live_principals_at_in(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        principals: &[PrincipalId],
+    ) -> Result<(), NodeReceiveTransportRefusal> {
+        for (index, principal) in principals.iter().enumerate() {
+            checkpoint(request)?;
+            if principals[..index].contains(principal) {
+                continue;
+            }
+            let snapshot = principal_lifecycle::read_snapshot_at(
+                &self.authority,
+                request.authority(),
+                basis,
+                *principal,
+                &|| checkpoint(request).is_err(),
+            )
+            .await;
+            checkpoint(request)?;
+            if snapshot
+                .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?
+                .is_some_and(|state| state.status == PrincipalLifecycleStatus::Deprovisioned)
+            {
+                return Err(NodeReceiveTransportRefusal::Unauthenticated);
+            }
+        }
+        checkpoint(request)
+    }
+
     pub(crate) async fn select_head_basis_in(
         &self,
         request: &NodeRequestContext,
@@ -313,7 +351,13 @@ impl OneNode {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
         let candidate_digest = sha256_digest(raw_token);
-        let tokens = self.read_principal_tokens_in(request).await?;
+        let basis = self.select_head_basis_in(request, None).await?;
+        let tokens =
+            principal_tokens::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                checkpoint(request).is_err()
+            })
+            .await
+            .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)))?;
         let mut matched: Option<PrincipalTokenSnapshot> = None;
         let mut match_count: usize = 0;
         for snap in tokens {
@@ -360,6 +404,8 @@ impl OneNode {
         if !snap.is_active() || snap.expires_at.is_some_and(|exp| now_secs >= exp) {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
+        self.ensure_live_principals_at_in(request, &basis, &[snap.principal])
+            .await?;
         let ref_write_scope = if snap.ref_scope_spec.is_empty() {
             None
         } else {
@@ -498,10 +544,15 @@ impl OneNode {
         if repository_id != self.repository_id && repository_id != route_repository_id {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
         }
-        let keys = self
-            .read_deploy_keys_in(request)
+        let basis = self
+            .select_head_basis_in(request, None)
             .await
             .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        let keys = deploy_keys::read_all_at(&self.authority, request.authority(), &basis, &|| {
+            checkpoint(request).is_err()
+        })
+        .await
+        .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
         let verifying_key = VerifyingKey::from_bytes(*public_key);
         let requested_scope = match service {
             SshGitService::UploadPack => DeployKeyScope::Read,
@@ -542,6 +593,14 @@ impl OneNode {
             requested_scope,
             RevocationEvidence::Live,
         )?;
+        self.ensure_live_principals_at_in(request, &basis, &[principal])
+            .await
+            .map_err(|error| match error {
+                NodeReceiveTransportRefusal::Unauthenticated => {
+                    AuthRefusal::DeployKey(DeployKeyRefusal::Revoked)
+                }
+                _ => AuthRefusal::AuthorizationSourceUnavailable,
+            })?;
         // Enforce owning account lifecycle AFTER key verification so unknown or
         // revoked keys never gain an existence oracle on private repositories.
         self.enforce_repository_owner_ssh_lifecycle_in(request, self.repository_id, service)

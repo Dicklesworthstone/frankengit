@@ -257,6 +257,12 @@ impl OneNode {
             },
         )
         .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?;
+        self.ensure_live_principals_at_in(
+            request,
+            selected.basis(),
+            &[state.grant.agent, state.grant.sponsor],
+        )
+        .await?;
         credential
             .authorize(operation)
             .map_err(|_| refused(RefusalCode::CapabilityScopeViolation))?;
@@ -463,6 +469,12 @@ impl OneNode {
             },
         )
         .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?;
+        self.ensure_live_principals_at_in(
+            request,
+            selected.basis(),
+            &[state.grant.agent, state.grant.sponsor],
+        )
+        .await?;
         Ok(state.grant.sponsor)
     }
 }

@@ -874,6 +874,14 @@ impl OneNode {
                 }
                 _ => AccountOperationRefusal::SessionUnauthenticated,
             })?;
+        self.ensure_live_principals_at_in(request, &basis, &[account.principal])
+            .await
+            .map_err(|error| match error {
+                NodeReceiveTransportRefusal::Unauthenticated => {
+                    AccountOperationRefusal::SessionRevoked
+                }
+                error => AccountOperationRefusal::from(error),
+            })?;
 
         if let Some(target_repo) = target_repository
             && target_repo != self.repository_id
@@ -983,6 +991,8 @@ impl OneNode {
         if !snap.is_active() || snap.expires_at.is_some_and(|exp| now_secs >= exp) {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
+        self.ensure_live_principals_at_in(request, &basis, &[snap.principal])
+            .await?;
 
         let owner = repository_ownership::read_snapshot_at(
             &self.authority,
@@ -1198,6 +1208,14 @@ impl OneNode {
         {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
         }
+        self.ensure_live_principals_at_in(request, &basis, &[account.principal])
+            .await
+            .map_err(|error| match error {
+                NodeReceiveTransportRefusal::Unauthenticated => {
+                    AuthRefusal::DeployKey(DeployKeyRefusal::Revoked)
+                }
+                _ => AuthRefusal::AuthorizationSourceUnavailable,
+            })?;
 
         let requirement = match service {
             SshGitService::UploadPack => AccessRequirement::Read,
