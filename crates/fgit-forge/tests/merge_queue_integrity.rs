@@ -59,6 +59,7 @@ fn plan(format: GitHashAlgorithm) -> SpeculativeBatchPlan {
             let result = oid(format, 0x31 + u8::try_from(index).unwrap());
             let step = SpeculativeMergeStep {
                 pull_request: candidate.pull_request,
+                expected_pull_request_version: AggregateVersion::try_new(2 + index as u64).unwrap(),
                 candidate_source_ref: candidate.source_ref.clone(),
                 candidate_tip: candidate.head_tip,
                 projected_base_tip: projected,
@@ -139,6 +140,98 @@ fn valid_multi_pr_chains_land_in_both_git_object_formats() {
         assert_eq!(package.target_ref_intent.new_tip, plan.final_target_tip);
         assert_eq!(package.queue_head_intent.new_tip, plan.final_target_tip);
         assert_eq!(package.event_batch.events.len(), 3);
+        assert_eq!(
+            package.event_batch.events[0].version,
+            AggregateVersion::try_new(3).unwrap()
+        );
+        assert_eq!(
+            package.event_batch.events[1].version,
+            AggregateVersion::try_new(4).unwrap()
+        );
+        assert_eq!(
+            package.event_batch.events[2].version,
+            AggregateVersion::try_new(5).unwrap()
+        );
+    }
+}
+
+#[test]
+fn landing_package_derives_pr_versions_and_refuses_pre_formation_queue_or_overflow_versions() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let base_plan = plan(format);
+        let created: Vec<_> = base_plan
+            .steps
+            .iter()
+            .map(|step| step.resulting_speculative_tip)
+            .collect();
+
+        // Refused twins: BatchLanded cannot be version 1 or 2 (enqueue + batch formation precede landing).
+        for bad_queue_ver in [1_u64, 2_u64] {
+            assert!(
+                assemble_batch_landing_package(
+                    &base_plan,
+                    QueueNumber::FIRST,
+                    AggregateVersion::try_new(bad_queue_ver).unwrap(),
+                    base_plan.initial_target_tip,
+                    created.clone(),
+                )
+                .is_err(),
+                "queue BatchLanded at version {bad_queue_ver} must refuse"
+            );
+        }
+
+        // Refused twin: PR aggregate version overflow refuses cleanly instead of wrapping.
+        let mut overflow_plan = base_plan.clone();
+        overflow_plan.steps[0].expected_pull_request_version =
+            AggregateVersion::try_new(u64::MAX).unwrap();
+        assert!(matches!(
+            assemble_batch_landing_package(
+                &overflow_plan,
+                QueueNumber::FIRST,
+                AggregateVersion::try_new(3).unwrap(),
+                overflow_plan.initial_target_tip,
+                created.clone(),
+            ),
+            Err(ForgeRefusal::VersionExhausted { .. })
+        ));
+
+        // Refused twin: cross-hash queue head tip refuses cleanly.
+        let wrong_format = match format {
+            GitHashAlgorithm::Sha1 => GitHashAlgorithm::Sha256,
+            GitHashAlgorithm::Sha256 => GitHashAlgorithm::Sha1,
+        };
+        assert!(
+            assemble_batch_landing_package(
+                &base_plan,
+                QueueNumber::FIRST,
+                AggregateVersion::try_new(3).unwrap(),
+                oid(wrong_format, 0x10),
+                created.clone(),
+            )
+            .is_err()
+        );
+
+        // Permitted boundary twin: queue_version = 3 succeeds and advances each PR from expected -> expected + 1.
+        let landed = assemble_batch_landing_package(
+            &base_plan,
+            QueueNumber::FIRST,
+            AggregateVersion::try_new(3).unwrap(),
+            base_plan.initial_target_tip,
+            created,
+        )
+        .expect("minimum valid post-formation queue version 3 must succeed");
+        assert_eq!(
+            landed.event_batch.events[0].version,
+            AggregateVersion::try_new(3).unwrap()
+        );
+        assert_eq!(
+            landed.event_batch.events[1].version,
+            AggregateVersion::try_new(4).unwrap()
+        );
+        assert_eq!(
+            landed.event_batch.events[2].version,
+            AggregateVersion::try_new(3).unwrap()
+        );
     }
 }
 

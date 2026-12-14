@@ -371,6 +371,9 @@ impl QueueBatchReceipt {
 pub struct SpeculativeMergeStep {
     /// Candidate pull request being merged.
     pub pull_request: PullRequestNumber,
+    /// Current observed aggregate version of the pull request prior to landing.
+    /// The emitted `MergeCommittedNative` event advances this to `expected + 1`.
+    pub expected_pull_request_version: AggregateVersion,
     /// Candidate source branch.
     pub candidate_source_ref: RefName,
     /// Candidate branch head tip.
@@ -534,11 +537,13 @@ impl BatchLandingPackage {
 
 /// Assembles a single-decision landing package for a speculative batch plan.
 ///
-/// Each PR in the batch receives its own distinct [`NativeMerge`] event with its
-/// individual source tip, base tip, and merge commit. The merge queue aggregate
-/// receives a [`NativeQueueEvent`] with `QueueAction::BatchLanded`. All events
-/// are combined into one [`ForgeEventBatch`], and target and queue head movements
-/// are assembled into one atomic package.
+/// Each PR in the batch receives its own distinct [`NativeMerge`] event stamped
+/// at `step.expected_pull_request_version.next()` (never hard-coded to version 1)
+/// with its individual source tip, base tip, and merge commit. The merge queue
+/// aggregate receives a [`NativeQueueEvent`] with `QueueAction::BatchLanded` at
+/// `queue_version` (at least version 3, since enqueue and batch formation must
+/// precede landing). All events are combined into one [`ForgeEventBatch`], and
+/// target and queue head movements are assembled into one atomic package.
 pub fn assemble_batch_landing_package(
     plan: &SpeculativeBatchPlan,
     queue_number: QueueNumber,
@@ -547,6 +552,12 @@ pub fn assemble_batch_landing_package(
     created_objects: Vec<GitOid>,
 ) -> Result<BatchLandingPackage, ForgeRefusal> {
     plan.validate()?;
+    if queue_version.get() < 3 {
+        return Err(invalid_queue("queue.batch_landed.version"));
+    }
+    if existing_queue_head_tip.algorithm() != plan.initial_target_tip.algorithm() {
+        return Err(invalid_queue("queue.head_tip.algorithm"));
+    }
 
     let target_ref_intent = RefIntent {
         name: plan.target_ref.as_bytes().to_vec(),
@@ -563,8 +574,10 @@ pub fn assemble_batch_landing_package(
 
     let mut events = Vec::with_capacity(plan.steps.len() + 1);
 
-    // 1. Individual NativeMerge event for each candidate PR in the batch
+    // 1. Individual NativeMerge event for each candidate PR in the batch,
+    // advancing each PR aggregate from its observed current version to next.
     for step in &plan.steps {
+        let next_pr_version = step.expected_pull_request_version.next()?;
         let native_merge = NativeMerge {
             source_ref: step.candidate_source_ref.clone(),
             source_tip: step.candidate_tip,
@@ -579,7 +592,7 @@ pub fn assemble_batch_landing_package(
 
         events.push(ForgeEvent {
             aggregate: AggregateId::PullRequest(step.pull_request),
-            version: AggregateVersion::FIRST, // Each PR's terminal merge event
+            version: next_pr_version,
             payload: ForgeEventPayload::MergeCommittedNative(native_merge),
         });
     }

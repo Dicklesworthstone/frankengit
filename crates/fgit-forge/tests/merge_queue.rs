@@ -204,6 +204,7 @@ fn test_speculative_merge_binding_and_invalidation() {
 
     let step = SpeculativeMergeStep {
         pull_request: pr,
+        expected_pull_request_version: AggregateVersion::try_new(2).unwrap(),
         candidate_source_ref: source_ref,
         candidate_tip,
         projected_base_tip: projected_base,
@@ -287,6 +288,7 @@ fn test_single_decision_landing_and_per_pr_atomicity() {
 
     let step1 = SpeculativeMergeStep {
         pull_request: pr1,
+        expected_pull_request_version: AggregateVersion::try_new(3).unwrap(),
         candidate_source_ref: RefName::try_new(b"refs/heads/feature-1").unwrap(),
         candidate_tip: pr1_tip,
         projected_base_tip: base_tip,
@@ -298,6 +300,7 @@ fn test_single_decision_landing_and_per_pr_atomicity() {
 
     let step2 = SpeculativeMergeStep {
         pull_request: pr2,
+        expected_pull_request_version: AggregateVersion::try_new(7).unwrap(),
         candidate_source_ref: RefName::try_new(b"refs/heads/feature-2").unwrap(),
         candidate_tip: pr2_tip,
         projected_base_tip: spec_commit1, // Merged on top of PR 1's speculative commit
@@ -354,10 +357,14 @@ fn test_single_decision_landing_and_per_pr_atomicity() {
     // 3. Event batch contains individual PR events + queue event
     assert_eq!(landing_pkg.event_batch.events.len(), 3);
 
-    // Event 0: PR 1 NativeMerge
+    // Event 0: PR 1 NativeMerge (derived from expected version 3 -> 4, never FIRST)
     assert_eq!(
         landing_pkg.event_batch.events[0].aggregate,
         AggregateId::PullRequest(pr1)
+    );
+    assert_eq!(
+        landing_pkg.event_batch.events[0].version,
+        AggregateVersion::try_new(4).unwrap()
     );
     if let ForgeEventPayload::MergeCommittedNative(merge) =
         &landing_pkg.event_batch.events[0].payload
@@ -369,10 +376,14 @@ fn test_single_decision_landing_and_per_pr_atomicity() {
         panic!("expected NativeMerge event for PR 1");
     }
 
-    // Event 1: PR 2 NativeMerge
+    // Event 1: PR 2 NativeMerge (derived from expected version 7 -> 8, never FIRST)
     assert_eq!(
         landing_pkg.event_batch.events[1].aggregate,
         AggregateId::PullRequest(pr2)
+    );
+    assert_eq!(
+        landing_pkg.event_batch.events[1].version,
+        AggregateVersion::try_new(8).unwrap()
     );
     if let ForgeEventPayload::MergeCommittedNative(merge) =
         &landing_pkg.event_batch.events[1].payload
