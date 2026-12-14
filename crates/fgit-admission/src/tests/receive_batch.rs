@@ -306,6 +306,7 @@ impl AdmissionProjection for Projection {
         fold: &TransactionFoldReport,
         closure: &ValidatedClosure,
     ) -> Result<CommitMaterialization, ProjectionFailure> {
+        assert_eq!(request.promised_closure, closure.objects);
         self.check(request)?;
         self.inner.materialize_commit(basis, request, fold, closure)
     }
@@ -413,6 +414,7 @@ impl AsyncAdmissionProjection<AsyncMemory> for Projection {
         closure: &'a ValidatedClosure,
     ) -> impl Future<Output = Result<CommitMaterialization, ProjectionFailure>> + Send + 'a {
         std::future::poll_fn(move |_| {
+            assert_eq!(request.promised_closure, closure.objects);
             std::task::Poll::Ready(self.check(request).and_then(|()| {
                 crate::microbatch::materialize_canonical(
                     &self.inner,
@@ -1035,3 +1037,6 @@ fn an_equivalent_foreign_cas_replan_continues_own_chunks_in_the_same_attempt() {
 
 #[path = "receive_batch/large_session.rs"]
 mod large_session;
+
+#[path = "receive_batch/request_closure.rs"]
+mod request_closure;

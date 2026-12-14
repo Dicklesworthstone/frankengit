@@ -46,7 +46,8 @@ const USAGE: &str = "usage: fg serve-http <storage-root> <tenant-id> <repository
   [--receive-max-expanded-mib <1..65536>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <1..65536>] [--upload-max-graph-edges <1..268435456>] [--upload-keepalive-secs <0..300>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--authority-retry-policy adaptive|fixed] [--enable-ref-in-want] [--enable-object-info] [--no-upload-visibility-warmup] [--no-persistent-upload-visibility]
   [--trusted-origin <origin>] [--entitlement-file <path>]
   [--max-asset-bytes <1..536870912>]
-  [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]]
+  [--plane-keys-file <private-file> [--plane-staging-root <private-directory>]
+    [--plane-credential-key-file <private-file>]]
   [--metrics-address <numeric-loopback-address>] [--import-receipts-dir <directory>] [--backup-receipt-file <path>]
   [--index-state-dir <private-directory> --index-state init|resume
    --index-profile lexical|symbols|both --index-format sha1|sha256
@@ -557,6 +558,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     | "--trusted-proxy-profile"
                     | "--plane-keys-file"
                     | "--plane-staging-root"
+                    | "--plane-credential-key-file"
                     | "--identity-storage-root"
                     | "--identity-tenant"
                     | "--identity-repository"
@@ -986,12 +988,17 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             config = config.with_plane_channel(fgit_node::PlaneChannelConfig {
                 keys_file: PathBuf::from(*keys_file),
                 staging_root: staging_root.map(PathBuf::from),
+                credential_key_file: flags.get("--plane-credential-key-file").map(PathBuf::from),
             });
         }
         (None, Some(_)) => {
             return Err("--plane-staging-root requires --plane-keys-file".into());
         }
         (None, None) => {}
+    }
+    if flags.contains_key("--plane-credential-key-file") && !flags.contains_key("--plane-keys-file")
+    {
+        return Err("--plane-credential-key-file requires --plane-keys-file".into());
     }
     match (
         flags.get("--identity-storage-root"),
@@ -2815,6 +2822,24 @@ mod tests {
         let cfg = options.config.plane_channel().unwrap();
         assert_eq!(cfg.keys_file, PathBuf::from("plane.keys"));
         assert_eq!(cfg.staging_root, Some(PathBuf::from("plane-staging")));
+        assert_eq!(cfg.credential_key_file, None);
+
+        args.extend([
+            "--plane-credential-key-file".into(),
+            "plane-credentials.key".into(),
+        ]);
+        let options = parse(&args).unwrap();
+        assert_eq!(
+            options.config.plane_channel().unwrap().credential_key_file,
+            Some(PathBuf::from("plane-credentials.key")),
+        );
+
+        let mut minting_only = arguments();
+        minting_only.extend([
+            "--plane-credential-key-file".into(),
+            "plane-credentials.key".into(),
+        ]);
+        assert!(parse(&minting_only).is_err());
 
         let mut staging_only = arguments();
         staging_only.extend(["--plane-staging-root".into(), "plane-staging".into()]);

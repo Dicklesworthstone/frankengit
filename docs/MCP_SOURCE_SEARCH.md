@@ -124,6 +124,14 @@ the HTTP `search-initial` / `context-initial` grammar and JSON document; see
 [SOURCE_CONTEXT.md](SOURCE_CONTEXT.md). They require built indexes and never
 build them; a missing index fails with `source_index_uninitialized`.
 
+Initial retrieval, ordinary/progressive source context and agent context accept
+exactly one of `reference` (a full UTF-8 ref name) or `reference_hex` (the full
+ref's exact lowercase, even-length hex bytes). Use `reference_hex` for refs that
+cannot be represented as UTF-8, including names returned in the ref inventory.
+Both encodings allow at most 1,024 decoded bytes. Supplying both is an error even
+when they name the same ref; malformed, abbreviated and oversized refs are
+refused before source work. This selector does not grant access to hidden refs.
+
 ## Buffered progressive context
 
 To retain the indexed answer when exact-excerpt hydration cannot finish, call
