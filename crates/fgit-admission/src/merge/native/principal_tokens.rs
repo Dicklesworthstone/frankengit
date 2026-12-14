@@ -167,6 +167,34 @@ where
         )
         .await?;
         let previous = all.iter().find(|snap| snap.number == number);
+        // Token minting/rotation grants a new usable secret. Account lifecycle
+        // must be checked on this deciding basis, including plane-channel and
+        // lower-level callers that do not use the node's account precheck.
+        // Revocation remains available while an account is read-only or closing.
+        let issuing_principal = match &ev.action {
+            PrincipalTokenAction::Create { principal, .. } => Some(*principal),
+            PrincipalTokenAction::Rotate { .. } => previous.map(|token| token.principal),
+            PrincipalTokenAction::Revoke { .. } => None,
+        };
+        if let Some(principal) = issuing_principal {
+            let accounts = super::accounts::read_all_from_roots(
+                store,
+                cx,
+                basis,
+                &resolved.forge,
+                &resolved.outbox,
+                &cancelled,
+            )
+            .await?;
+            if accounts
+                .iter()
+                .any(|account| account.principal == principal && !account.lifecycle.is_active())
+            {
+                return Err(
+                    ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied).into(),
+                );
+            }
+        }
         if let Some(policy) = super::protection::read_at(store, cx, basis, &cancelled)
             .await?
             .protection()

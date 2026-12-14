@@ -18,7 +18,8 @@ use super::super::drive_request_while;
 use super::{Profile, Status};
 use crate::plane_channel::{
     MAX_SIGNED_FRAME_BYTES, PLANE_CHANNEL_RESPONSE_SCHEMA, PlaneAuditEnvelope, PlaneChannelRefusal,
-    PlaneKeyRing, emit_plane_audit_log, hex_32, json_quote, now_epoch_seconds, verify_signed_frame,
+    PlaneCredentialKey, PlaneKeyRing, VerifiedPlaneIntent, emit_plane_audit_log, hex_32,
+    json_quote, now_epoch_seconds, verify_signed_frame,
 };
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, OneNode};
 
@@ -162,6 +163,38 @@ pub(super) fn serve(
             }
         };
 
+    // Non-secret operations, especially logout and revocation, must not depend
+    // on the minting key being present or readable. Load it only after the signed
+    // sender has been authorized for a credential-creating intent.
+    let credential_key = if matches!(
+        &verified.intent,
+        VerifiedPlaneIntent::StartAccountSession(_) | VerifiedPlaneIntent::CreateAccountToken(_)
+    ) {
+        let Some(path) = plane_cfg.credential_key_file.as_deref() else {
+            return finish_refusal(
+                writer,
+                envelope.version,
+                &audit,
+                &PlaneChannelRefusal::CredentialKeyUnavailable,
+                started,
+            );
+        };
+        match PlaneCredentialKey::load(path) {
+            Ok(key) => Some(key),
+            Err(detail) => {
+                return finish_refusal(
+                    writer,
+                    envelope.version,
+                    &audit,
+                    &PlaneChannelRefusal::Unavailable { detail },
+                    started,
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let mut node = match OneNode::open_existing(profile.config.clone()) {
         Ok(node) => node,
         Err(err) => {
@@ -183,11 +216,31 @@ pub(super) fn serve(
         node.git_daemon_session_timeout,
         GitDaemonSessionWorkScaling::FLAT,
     );
-    let request_ctx = node.request_context();
+    let request_ctx = node.session_request_context(&deadline);
     let result = drive_request_while(
         &node,
         &request_ctx,
-        node.admit_verified_plane_message_in(&request_ctx, verified, AdmissionLimits::default()),
+        async {
+            match credential_key.as_ref() {
+                Some(key) => {
+                    node.admit_verified_plane_message_with_credential_key_in(
+                        &request_ctx,
+                        verified,
+                        AdmissionLimits::default(),
+                        key,
+                    )
+                    .await
+                }
+                None => {
+                    node.admit_verified_plane_message_in(
+                        &request_ctx,
+                        verified,
+                        AdmissionLimits::default(),
+                    )
+                    .await
+                }
+            }
+        },
         &mut || !deadline.expired(),
     );
     let cleanup = node.shutdown();
@@ -209,11 +262,17 @@ pub(super) fn serve(
             };
             emit_plane_audit_log(BUILD_SHA, &accepted_audit, "accepted", None, started);
             let idemp_str = std::str::from_utf8(receipt.idempotency_key.as_bytes()).unwrap_or("");
+            let credential_json = receipt
+                .credential
+                .as_ref()
+                .map_or_else(String::new, |credential| {
+                    format!(",\"credential\":{}", credential.response_json())
+                });
             let body = format!(
                 concat!(
                     "{{\"schema\":{},\"outcome\":\"accepted\",\"key_id\":{},\"sequence\":{},",
                     "\"intent_kind\":{},\"message_sha256\":{},\"staged_bytes\":{},",
-                    "\"tx_id\":{},\"idempotency_key\":{}}}"
+                    "\"tx_id\":{},\"idempotency_key\":{}{}}}"
                 ),
                 json_quote(PLANE_CHANNEL_RESPONSE_SCHEMA),
                 json_quote(&receipt.key_id),
@@ -223,6 +282,7 @@ pub(super) fn serve(
                 receipt.staged_bytes,
                 json_quote(&receipt.tx_id.to_string()),
                 json_quote(idemp_str),
+                credential_json,
             );
             write_json_response(writer, envelope.version, 200, "200 OK", &body)
                 .map_err(|_| Status::Unavailable)?;
