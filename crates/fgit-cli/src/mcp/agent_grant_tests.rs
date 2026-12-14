@@ -105,6 +105,7 @@ fn agent_source_and_context_grants_have_independent_closed_tool_inventories() {
         "frankengit_source_symbols",
         "frankengit_ref_list",
         "frankengit_default_branch",
+        "frankengit_graph_view",
         "frankengit_source_initial",
         "frankengit_source_context",
         "frankengit_source_log",

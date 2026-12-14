@@ -994,6 +994,44 @@
       },
       "additionalProperties": false
     },
+    "frankengit_graph_view": {
+      "title": "frankengit_graph_view",
+      "description": "Read one registered typed graph intelligence view (graph-002 object closure, graph-006 build provenance, graph-007 agent coordination, graph-008 placement repair, or graph-009 change risk) pinned to one authenticated RepositoryAuthorityHead under the source-read grant. Enforces pre-disclosure access checks, hidden-ref filtering, bounded vertex/edge budgets, and zero-float cryptographic decision witnesses. Graph views are strictly read-only and never grant authority.",
+      "type": "object",
+      "properties": {
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "view": {
+              "type": "string",
+              "description": "Registered typed graph view slug: graph-002 (object closure), graph-006 (build provenance), graph-007 (agent coordination), graph-008 (placement repair), or graph-009 (change risk).",
+              "x-classification": "selector_position",
+              "maxLength": 32,
+              "pattern": "^(graph-002|graph-006|graph-007|graph-008|graph-009|GRAPH-002|GRAPH-006|GRAPH-007|GRAPH-008|GRAPH-009|object-closure|build-provenance|agent-coordination|placement-repair|change-risk)$"
+            },
+            "expected_head": {
+              "type": "string",
+              "description": "Optional exact current snapshot_token. A mismatch refuses; this does not select a historical snapshot.",
+              "x-classification": "selector_position",
+              "maxLength": 140
+            },
+            "max_nodes": {
+              "type": "integer",
+              "description": "Optional upper bound on materialized vertices (1..=4096, default 2048).",
+              "x-classification": "selector_position"
+            },
+            "max_edges": {
+              "type": "integer",
+              "description": "Optional upper bound on materialized edges (1..=65536, default 16384).",
+              "x-classification": "selector_position"
+            }
+          },
+          "required": ["view"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "frankengit_hidden_repair": {
       "title": "frankengit_hidden_repair",
       "description": "Silent repair or bypass of current authority head is constitutionally prohibited. Returns typed refusal.",

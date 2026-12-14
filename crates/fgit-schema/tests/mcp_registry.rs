@@ -360,7 +360,7 @@ fn issue_search_registry_reuses_read_authority_with_bounded_candidate_continuati
 #[test]
 fn test_registry_is_valid_and_sorted() {
     validate_registry(REGISTRY).expect("the full registry must retain bounded valid contracts");
-    assert_eq!(REGISTRY.len(), 115);
+    assert_eq!(REGISTRY.len(), 116);
     // Milestone edits expose an explicit null date clear as a real JSON Schema
     // union; a literal "string|null" type would not describe callable input.
     assert!(fgit_schema::emit::mcp_schema().contains("\"type\": [\"string\", \"null\"]"));
@@ -693,8 +693,9 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 115"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 111"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 116"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 112"));
+    assert!(mcp_tools.contents.contains("frankengit_graph_view"));
     assert!(
         mcp_tools
             .contents
@@ -717,7 +718,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 115"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 116"));
 }
 
 #[test]
@@ -727,7 +728,8 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 111);
+    assert_eq!(active_names.len(), 112);
+    assert!(active_names.contains(&"frankengit_graph_view"));
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));

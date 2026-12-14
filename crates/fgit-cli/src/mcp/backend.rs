@@ -9,6 +9,7 @@ mod checks;
 mod default_branch;
 mod discussions;
 mod events;
+mod graph_views;
 mod history;
 mod issue_writes;
 mod issues;
@@ -264,6 +265,7 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
         });
         tools.push(refs::tool());
         tools.push(default_branch::read_tool());
+        tools.push(graph_views::read_tool());
         tools.extend(retrieval::tools());
         tools.push(tags::read_tool());
     }
@@ -563,6 +565,9 @@ impl NodeTools {
         if self.options.source && name == default_branch::READ {
             return default_branch::read(self, args);
         }
+        if self.options.source && name == graph_views::READ {
+            return graph_views::read(self, args);
+        }
         if self.options.source && name == refs::NAME {
             return refs::call(self, args);
         }
@@ -792,6 +797,7 @@ mod tests {
         );
         assert!(server_names.contains(&default_branch::READ));
         assert!(server_names.contains(&default_branch::WRITE));
+        assert!(server_names.contains(&graph_views::READ));
         assert!(server_names.contains(&pull_labels::READ));
         assert!(server_names.contains(&pull_labels::WRITE));
         assert!(server_names.contains(&pull_labels::ADD));

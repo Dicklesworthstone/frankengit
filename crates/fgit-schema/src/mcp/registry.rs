@@ -9,6 +9,7 @@ mod check_evidence;
 mod core;
 mod default_branch;
 mod discussions;
+mod graph_views;
 mod historical;
 mod indexed_search;
 mod issue_search;
@@ -108,6 +109,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     discussions::REOPEN,
     discussions::SHOW,
     discussions::UNLOCK,
+    graph_views::READ,
     notifications::AUTOMATIC,
     notifications::LIST,
     notifications::MUTE,

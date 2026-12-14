@@ -8,6 +8,8 @@
 
 #[path = "graph_org_impact.rs"]
 mod org_impact;
+#[path = "graph_views.rs"]
+mod views;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -33,6 +35,8 @@ const USAGE: &str = "usage:
   fg graph org-impact <identity-storage-root> <tenant-id> <identity-repository-id> --trusted-local
       --org <1..> --principal <32hex> --repo <repo-id>[=<storage-dir>][:<sha1|sha256>] ...
       (--seed <node-spec> | --checkpoint-in <path>) [options]
+  fg graph view <storage-root> <tenant-id> <repository-id> --trusted-local
+      --view <graph-002|graph-006|graph-007|graph-008|graph-009> [options]
 
 Maintains and verifies the derived GRAPH-001 commit ancestry index bound to the
 current authenticated RepositoryAuthorityHead. Refuses refs/replace/* and Git
@@ -74,9 +78,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     if args[0] == "org-impact" {
         return org_impact::run(&args[1..]);
     }
+    if args[0] == "view" {
+        return views::run(&args[1..]);
+    }
     if args[0] != "ancestry" {
         return Err(format!(
-            "unknown graph subcommand `{}`; expected `ancestry` or `org-impact`\n{USAGE}",
+            "unknown graph subcommand `{}`; expected `ancestry`, `org-impact`, or `view`\n{USAGE}",
             args[0]
         ));
     }
