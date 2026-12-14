@@ -1,13 +1,16 @@
 // Actual loopback sockets and Fetch, with only port allocation fault-injected.
-// The issue/milestone peers remain schema fixtures, not native fg authority.
+// These schema peers exercise the operator clients without native fg authority.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Server, createServer } from 'node:http';
 import { createServer as createPortProbe } from 'node:net';
 import { once } from 'node:events';
+import { lstat } from 'node:fs/promises';
 import { listenForFetch } from './fetch_listener_helper.mjs';
 import { peer as issuePeer } from './native_issue_transfer_helper.mjs';
 import { milestonePeer } from './native_milestone_transfer_helper.mjs';
+import { importFixture } from './native-pull-import-fixture.mjs';
+import { preparePullImport } from '../../scripts/lib/native-pull-import.mjs';
 
 async function availableBlockedPort() {
   for (const port of [6667, 6666, 10080, 6000]) {
@@ -46,6 +49,25 @@ for (const [kind, factory] of [['issue', issuePeer], ['milestone', milestonePeer
     } finally { await peer.close(); }
   });
 }
+test('pull import retires a forbidden listener before archive export and reaches the u64 preflight', async t => {
+  const blocked = await availableBlockedPort(); let attempts = 0;
+  injectPort(t, () => ++attempts === 1 ? blocked : 0);
+  const f = await importFixture(t);
+  assert.ok(attempts >= 2);
+  assert.notEqual(Number(new URL(f.selection.endpoint).port), blocked);
+  const before = f.requests.length;
+  assert.ok(before > 0 && f.requests.every(r => r.method === 'GET'));
+  const selection = { ...f.selection, number_start: '18446744073709551615' };
+  await assert.rejects(preparePullImport({ ...f.prepare, selection }), /u64/);
+  assert.equal(f.requests.length, before);
+  await assert.rejects(lstat(f.workdir), { code: 'ENOENT' });
+});
+test('pull import reports allocator exhaustion before attempting archive export', async t => {
+  const blocked = await availableBlockedPort(); let attempts = 0;
+  injectPort(t, () => { attempts++; return blocked; });
+  await assert.rejects(importFixture(t), { code: 'fetch_peer_port_exhausted' });
+  assert.equal(attempts, 16);
+});
 test('repeated forbidden allocations refuse after bounded, fully drained listeners', async t => {
   const blocked = await availableBlockedPort(); let attempts = 0, closes = 0;
   injectPort(t, () => { attempts += 1; return blocked; });

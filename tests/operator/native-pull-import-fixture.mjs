@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { exportPullArchive } from '../../scripts/lib/forge-pull-archive.mjs';
+import { listenForFetch } from '../fetch-peer.mjs';
 export const SRC = { tenant_id: '11'.repeat(16), repository_id: '22'.repeat(16), repository_incarnation: '33'.repeat(16) };
 export const DST = { tenant_id: 'aa'.repeat(16), repository_id: 'bb'.repeat(16), repository_incarnation: 'cc'.repeat(16), principal_id: 'dd'.repeat(16) };
 export const TOKEN = 'ee'.repeat(32), HEAD = 'alg:2:' + '66'.repeat(32), ACTOR = '44'.repeat(16);
@@ -121,9 +122,13 @@ export async function importFixture(t, { format = 'sha1', rows = [row(1, format)
     } catch (e) { if (!res.headersSent) send(res, 500, { error: e.message }); else res.destroy(); }
   });
   server.on('connection', socket => { sockets.add(socket); socket.on('close', () => sockets.delete(socket)); });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(async () => { for (const socket of sockets) socket.destroy(); await new Promise(resolve => server.close(resolve)); await rm(root, { recursive: true, force: true }); });
-  const base = `http://127.0.0.1:${server.address().port}`, archiveDir = join(root, 'archive'), workdir = join(root, 'migration');
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  const { port } = await listenForFetch(server);
+  const base = `http://127.0.0.1:${port}`, archiveDir = join(root, 'archive'), workdir = join(root, 'migration');
   const archived = await exportPullArchive({ workdir: archiveDir, href: base + '/source/ui/pulls/', tenant: SRC.tenant_id,
     repository: SRC.repository_id, tokenFile, pageSize: 1 });
   const selection = { endpoint: base + '/dest', scope, number_start: '100' };
