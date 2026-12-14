@@ -8,6 +8,10 @@ import subprocess
 import sys
 import tempfile
 
+# The suite starts Python in isolated mode, without the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "oracle"))
+from git_capture import GitOracle
+
 REF = "refs/heads/main"
 TENANT, REPO, OWNER = "11" * 16, "22" * 16, "44" * 16
 UNICODE = "unicode-word-postings-v1"
@@ -52,23 +56,23 @@ def segments(node):
     return found
 
 
-def check(fg, git, work, fmt, profile):
+def check(fg, oracle, work, fmt, profile):
     unicode_words = profile == "unicode"
     flags = ["--token-profile", UNICODE] if unicode_words else []
     word = "İSTANBUL" if unicode_words else "group"
     query_word = "i\u0307stanbul" if unicode_words else "group"
-    source = work / "source"
+    source = oracle.work / "source"
     env = dict(HOME=str(work), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", LC_ALL="C",
-               GIT_EXEC_PATH=str(git.parents[1] / "libexec/git-core"), PATH="/usr/bin:/bin")
+               PATH="/usr/bin:/bin")
 
-    def run(*args, data=None):
-        return subprocess.check_output(args, input=data, cwd=work, env=env, timeout=360)
+    def run(*args):
+        return subprocess.check_output(args, cwd=work, env=env, timeout=360)
 
-    def stock(*args, data=None):
-        return run(git, "-C", source, *args, data=data).strip()
+    def stock(*args, data=b""):
+        return oracle.git(*args, cwd="source", input_bytes=data).strip()
 
-    run(git, "init", "--quiet", "--bare", "--template=", "-b", "main", "--object-format=" + fmt, source)
+    oracle.git("init", "--quiet", "--bare", "-b", "main", "--object-format=" + fmt, "source")
     stream, size = corpus(word)
     stock("fast-import", "--quiet", "--done", data=stream)
     stock("fsck", "--strict", "--no-dangling")
@@ -147,7 +151,7 @@ def check(fg, git, work, fmt, profile):
     query(cold, tip, index(cold, "build", "genesis", *flags))
     assert len(changed) == 1 and changed == segments(cold), "full and refreshed segment bytes"
     key, body = next(iter(changed.items()))
-    return dict(format=fmt, profile=profile, base=base, tip=tip,
+    return dict(format=fmt, profile=profile, base=base, tip=tip, git_pin=oracle.pin,
                 input_sha256=hashlib.sha256(stream).hexdigest(),
                 key_sha256=hashlib.sha256(key).hexdigest(), segment_sha256=hashlib.sha256(body).hexdigest(),
                 segment_bytes=len(body), refresh=updated)
@@ -156,10 +160,10 @@ def check(fg, git, work, fmt, profile):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Python assertions required")
-    binary, oracle, root, fmt, profile = sys.argv[1:]
+    binary, pin, root, fmt, profile = sys.argv[1:]
+    oracle = GitOracle(f"scattered-{fmt}-{profile}", pin=pin)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
-        result = check(Path(binary).resolve(strict=True), Path(oracle).resolve(strict=True),
-                       Path(tmp).resolve(), fmt, profile)
+        result = check(Path(binary).resolve(strict=True), oracle, Path(tmp).resolve(), fmt, profile)
     with (Path(root) / f"{fmt}-{profile}.json").open("x") as out:
         json.dump(result, out, sort_keys=True)
         out.write("\n")
