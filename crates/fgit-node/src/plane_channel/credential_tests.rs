@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgit_admission::AdmissionLimits;
@@ -734,6 +735,111 @@ fn credential_replay_never_issues_a_second_secret_even_after_restart() {
         assert_eq!(head(&reopened), committed);
         assert_no_secret_on_disk(&scratch.0, &token);
         reopened.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn concurrent_identical_credential_requests_disclose_only_the_winning_attempts_secret() {
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        for kind in [
+            PlaneIntentKind::StartAccountSession,
+            PlaneIntentKind::CreateAccountToken,
+        ] {
+            let scratch = Scratch::new("concurrent-identical");
+            let node = init(&scratch.0, format);
+            let signing = DsseEd25519SigningKey::from_seed([0x78; 32]);
+            let ring = keyring(&signing, kinds());
+            let key = PlaneCredentialKey::from_seed([0x88; 32]).unwrap();
+            let body = match kind {
+                PlaneIntentKind::StartAccountSession => session_intent(&key).encode().unwrap(),
+                PlaneIntentKind::CreateAccountToken => token_intent(&key).encode().unwrap(),
+                _ => unreachable!(),
+            };
+            let recovery_key = derive_plane_idempotency_key(SENDER, 11, &body).unwrap();
+            let frame = message(kind, 11, body).sign_frame(&signing).unwrap();
+            let before = head(&node);
+            let winner = Mutex::new(None);
+            let request = node.request_context();
+            let result = node.runtime().block_on(
+                node.admit_plane_frame_with_credential_key_and_hook_in(
+                    &request,
+                    &frame,
+                    &ring,
+                    None,
+                    NOW,
+                    AdmissionLimits::default(),
+                    &key,
+                    &|| {
+                        // The outer attempt has already passed canonical
+                        // validation, sealed, and staged its complete batch.
+                        // Finish the exact duplicate on another runtime caller
+                        // before allowing the outer attempt to try its CAS.
+                        assert!(winner.lock().unwrap().is_none());
+                        let receipt = std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| admit(&node, &ring, &key, &frame))
+                                .join()
+                                .expect("competing credential attempt finishes")
+                                .expect("competing credential attempt publishes")
+                        });
+                        *winner.lock().unwrap() = Some(receipt);
+                        Ok(())
+                    },
+                ),
+            );
+            let receipt = winner.into_inner().unwrap().expect("race hook fired");
+            assert_eq!(
+                result.unwrap_err(),
+                PlaneChannelRefusal::Replayed {
+                    sequence: 11,
+                    high_water: 11,
+                }
+            );
+            assert!(matches!(
+                receipt.outcome.outcome,
+                DecisionOutcome::Committed { .. }
+            ));
+            assert_eq!(receipt.idempotency_key, recovery_key);
+            let token = receipt.credential.as_ref().unwrap().token();
+            assert_eq!(high_water(&node), Some(11));
+            assert_eq!(head(&node).1, before.1 + 1);
+            assert_eq!(head(&node).2, before.2 + 1);
+            match kind {
+                PlaneIntentKind::StartAccountSession => {
+                    assert!(session_live(&node, token));
+                    assert_eq!(accounts(&node)[0].sessions.len(), 1);
+                    assert!(tokens(&node).is_empty());
+                }
+                PlaneIntentKind::CreateAccountToken => {
+                    assert!(token_live(&node, token));
+                    assert_eq!(tokens(&node).len(), 1);
+                    assert!(accounts(&node)[0].sessions.is_empty());
+                }
+                _ => unreachable!(),
+            }
+
+            // Refusing the losing response must not hide the one terminal
+            // decision from the original principal's ordinary recovery API.
+            let committed = head(&node);
+            let recovery_session = LoopbackReceiveSession::authenticated(ALICE, recovery_key);
+            match node
+                .runtime()
+                .block_on(node.recover_transaction_in(&request, &recovery_session))
+                .unwrap()
+            {
+                RequestRecovery::Recovered(record) => {
+                    assert_eq!(record.tx_id(), receipt.tx_id);
+                    assert_eq!(
+                        record.outcome(),
+                        fgit_authority::OutcomeLookup::Decided(receipt.outcome)
+                    );
+                }
+                other => panic!("expected winning credential outcome, got {other:?}"),
+            }
+            assert_eq!(head(&node), committed);
+            assert_no_secret_on_disk(&scratch.0, token);
+            node.shutdown().unwrap();
+        }
     }
 }
 

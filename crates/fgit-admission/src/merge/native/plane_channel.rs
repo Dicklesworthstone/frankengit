@@ -13,7 +13,7 @@ use fgit_authority::{
     AsyncAuthorityStore, IdempotencyKey, OutcomeLookup, ScopedEntry, SealAttempt, SemanticRequest,
     TerminalOutcome,
 };
-use fgit_chronicle::{PublicationBasis, PublicationPlan};
+use fgit_chronicle::{PublicationBasis, PublicationPlan, PublicationVerdict};
 use fgit_codec::CryptoBodyIdentity;
 use fgit_crypto::sha256_digest;
 use fgit_forge::event::account::{AccountAction, AccountCommand};
@@ -650,17 +650,46 @@ where
         projection
             .merge_publication_checkpoint(cx)
             .map_err(unavailable)?;
-        if let Some(outcome) = crate::outcome_after_publish_async(
+        // The ordinary admission helper deliberately recovers a terminal
+        // result even when another attempt published it. Credential issuance
+        // cannot erase that distinction: only the attempt that wins this CAS
+        // may return its one-time secret. Two identical requests can both pass
+        // the high-water check before either publishes.
+        match fgit_chronicle::publish_with_cumulative_async(
             store,
             cx,
-            context,
+            &context.head_key,
             receipt.token(),
             &publication,
+            context.tenant_id,
             &cumulative,
         )
-        .await?
+        .await
+        .map_err(AdmissionError::from)?
         {
-            return Ok((tx_id, outcome));
+            PublicationVerdict::Published(_) => {
+                if let OutcomeLookup::Decided(outcome) = fgit_authority::resolve_outcome_async(
+                    store,
+                    cx,
+                    &context.head_key,
+                    context.tenant_id,
+                    context.repository_id,
+                    tx_id,
+                )
+                .await
+                .map_err(AdmissionError::from)?
+                {
+                    return Ok((tx_id, outcome));
+                }
+            }
+            PublicationVerdict::Lost(_) | PublicationVerdict::AlreadyDecided { .. } => {
+                // A concurrent winner may have committed this exact request.
+                // Re-read its canonical high-water before any further attempt;
+                // an already committed sequence yields replay/reorder rather
+                // than another credential. An unrelated winner still permits
+                // replanning this same sealed request against the new head.
+                // Ordinary read-only transaction recovery remains available.
+            }
         }
     }
 
