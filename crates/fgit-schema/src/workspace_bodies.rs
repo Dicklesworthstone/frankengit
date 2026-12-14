@@ -416,6 +416,10 @@ fn raw_string_start(bytes: &[u8], index: usize) -> Option<(usize, usize)> {
 }
 
 fn resolve_family(expression: &str, flat_source: &str) -> Option<String> {
+    let expression = match expression.strip_suffix(".family()") {
+        Some(constant) => schema_id_family_expression(constant.trim(), flat_source)?,
+        None => expression,
+    };
     if let Some(argument) = expression
         .split_once("SchemaFamily::from_static(")
         .and_then(|(_, rest)| rest.split_once(')').map(|(argument, _)| argument.trim()))
@@ -423,6 +427,65 @@ fn resolve_family(expression: &str, flat_source: &str) -> Option<String> {
         return string_literal(argument).or_else(|| constant_string(argument, flat_source));
     }
     constant_string(expression, flat_source)
+}
+
+/// Resolve the family argument of a same-file `SchemaId` constant. The source
+/// scanner does not evaluate arbitrary Rust or choose among shadowed constants.
+fn schema_id_family_expression<'source>(
+    name: &str,
+    source: &'source str,
+) -> Option<&'source str> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    let pattern = format!("const {name}");
+    let mut declarations = code_pattern_offsets(source, &pattern)
+        .into_iter()
+        .filter_map(|offset| {
+            source[offset + pattern.len()..]
+                .trim_start()
+                .strip_prefix(':')
+        });
+    let declaration = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    let (kind, initializer) = declaration.split_once('=')?;
+    if kind.trim() != "SchemaId" {
+        return None;
+    }
+    let end = *code_pattern_offsets(initializer, ";").first()?;
+    let arguments = initializer[..end]
+        .trim()
+        .strip_prefix("SchemaId::new")?
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    // Only inspect the family argument. Version expressions may contain
+    // unrelated schema families and cannot establish the constructor's family.
+    let mut delimiters = ['(', ')', ',']
+        .into_iter()
+        .flat_map(|delimiter| {
+            code_pattern_offsets(arguments, &delimiter.to_string())
+                .into_iter()
+                .map(move |offset| (offset, delimiter))
+        })
+        .collect::<Vec<_>>();
+    delimiters.sort_unstable();
+    let mut depth = 0_usize;
+    for (offset, delimiter) in delimiters {
+        match delimiter {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => return Some(arguments[..offset].trim()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn constant_string(name: &str, flat_source: &str) -> Option<String> {
@@ -521,5 +584,85 @@ mod tests {
             source_families_in(source, Path::new("code.rs")).expect("source scans"),
             ["macro-real".to_owned(), "real".to_owned()].into()
         );
+    }
+
+    #[test]
+    fn scanner_resolves_schema_id_families_without_matching_constant_decoys() {
+        let source = r####"
+            // const ISSUE_EVENT_SCHEMA_V1: SchemaId = SchemaId::new(SchemaFamily::from_static("comment"), 1, 0);
+            const DECOY: &str = r###"const ISSUE_EVENT_SCHEMA_V1: SchemaId = SchemaId::new(SchemaFamily::from_static("raw-string"), 1, 0);"###;
+            const ISSUE_EVENT_SCHEMA_V1_SUFFIX: SchemaId =
+                SchemaId::new(SchemaFamily::from_static("suffix"), 1, 0);
+            const ISSUE_EVENT_SCHEMA_V1: SchemaId =
+                SchemaId::new(SchemaFamily::from_static("forge-issue-event"), 1, 0);
+            const VERSIONED_ENVELOPE_SCHEMA: SchemaId = SchemaId::new(
+                SchemaFamily::from_static("forge-versioned-event-envelope"),
+                1,
+                0,
+            );
+            impl CanonicalBody for IssueEventV1 {
+                const SCHEMA_FAMILY: SchemaFamily = ISSUE_EVENT_SCHEMA_V1.family();
+                fn write_payload(&self) {}
+            }
+            impl CanonicalBody for VersionedForgeEventEnvelope {
+                const SCHEMA_FAMILY: SchemaFamily = VERSIONED_ENVELOPE_SCHEMA.family();
+                fn write_payload(&self) {}
+            }
+        "####;
+        assert_eq!(
+            source_families_in(source, Path::new("evolution.rs")).expect("source scans"),
+            [
+                "forge-issue-event".to_owned(),
+                "forge-versioned-event-envelope".to_owned(),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn schema_id_family_resolution_uses_only_the_first_constructor_argument() {
+        let source = r#"
+            const FAMILY: SchemaFamily = SchemaFamily::from_static("selected");
+            const SCHEMA: SchemaId = SchemaId::new(
+                FAMILY,
+                version_for(SchemaFamily::from_static("unrelated-version-input")),
+                0,
+            );
+        "#;
+        assert_eq!(
+            super::resolve_family("SCHEMA.family()", source),
+            Some("selected".to_owned())
+        );
+    }
+
+    #[test]
+    fn schema_id_family_resolution_refuses_unknown_or_ambiguous_constants() {
+        let implementation = concat!(
+            "impl CanonicalBody for Body {",
+            "const SCHEMA_FAMILY: SchemaFamily = SCHEMA.family();",
+            "fn write_payload(&self) {}",
+            "}",
+        );
+        for declaration in [
+            "",
+            r#"const SCHEMA_SUFFIX: SchemaId = SchemaId::new(SchemaFamily::from_static("suffix"), 1, 0);"#,
+            "// const SCHEMA: SchemaId = SchemaId::new(SchemaFamily::from_static(\"comment\"), 1, 0);\n",
+            r#"const SCHEMA: SchemaId = arbitrary_schema();"#,
+            r#"
+                const SCHEMA: SchemaId = SchemaId::new(SchemaFamily::from_static("one"), 1, 0);
+                mod nested {
+                    const SCHEMA: SchemaId = SchemaId::new(SchemaFamily::from_static("two"), 1, 0);
+                }
+            "#,
+        ] {
+            let source = format!("{declaration}\n{implementation}");
+            assert!(
+                matches!(
+                    source_families_in(&source, Path::new("unresolvable.rs")),
+                    Err(crate::SchemaRefusal::CanonicalBodyFamilyUnresolvable { .. })
+                ),
+                "unexpected resolution of {declaration:?}"
+            );
+        }
     }
 }

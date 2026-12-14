@@ -1022,23 +1022,37 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
         assert!(team.members.contains(&BOB));
     });
 
-    // === IDEMPOTENT RERUN: returns original receipt verbatim and revokes NOTHING new ===
-    let post_deprov_pat = op_node
-        .runtime()
-        .block_on(op_node.create_account_token_in(
-            &op_req,
-            &op_session(ADMIN, "post-deprov-fresh-pat"),
-            CreateAccountTokenRequest {
-                account_number: alice_acct,
-                explicit_number: Some(PrincipalTokenNumber::try_new(99).unwrap()),
-                scopes: vec!["read".to_owned()],
-                ref_scope_spec: "all".to_owned(),
-                expires_at: None,
-                label: "post-deprov-test".to_owned(),
-            },
-            limits,
-        ))
-        .unwrap();
+    // A durable deprovisioned state requires explicit reactivation before any
+    // fresh credential can be issued, including through the trusted operator API.
+    let fresh_pat = || CreateAccountTokenRequest {
+        account_number: alice_acct,
+        explicit_number: Some(PrincipalTokenNumber::try_new(99).unwrap()),
+        scopes: vec!["read".to_owned()],
+        ref_scope_spec: "all".to_owned(),
+        expires_at: None,
+        label: "reactivated-pat".to_owned(),
+    };
+    assert!(
+        op_node
+            .runtime()
+            .block_on(op_node.create_account_token_in(
+                &op_req,
+                &op_session(ADMIN, "post-deprov-fresh-pat"),
+                fresh_pat(),
+                limits,
+            ))
+            .is_err(),
+        "deprovisioned principals must not receive fresh credentials"
+    );
+    assert!(
+        op_node
+            .runtime()
+            .block_on(op_node.read_principal_tokens_in(&op_req))
+            .unwrap()
+            .iter()
+            .all(|token| token.number.get() != 99),
+        "refused issuance must publish no credential"
+    );
 
     let replay = op_node
         .runtime()
@@ -1051,22 +1065,6 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
         .expect("idempotent rerun must return original receipt verbatim");
     assert!(replay.idempotent_replay);
     assert_eq!(replay.receipt, receipt.receipt);
-
-    // Prove the idempotent rerun did NOT touch the newly issued PAT #99.
-    let pat99_active = op_node.runtime().block_on(async {
-        op_node
-            .read_principal_tokens_in(&op_req)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|t| t.number == post_deprov_pat.number)
-            .unwrap()
-            .is_active()
-    });
-    assert!(
-        pat99_active,
-        "idempotent replay must NEVER revoke new credentials issued after original deprovision"
-    );
 
     // === MEMBERSHIP-ONLY REACTIVATION: restores Org & Team ONLY, NEVER any revoked credential ===
     let react = op_node
@@ -1101,6 +1099,40 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
         .unwrap();
     assert!(react_replay.idempotent_replay);
     assert_eq!(react_replay.record, react.record);
+
+    // Reactivation admits a fresh issuance. Replaying the earlier deprovision
+    // receipt must still return the original result and leave this new PAT alone.
+    let post_reactivation_pat = op_node
+        .runtime()
+        .block_on(op_node.create_account_token_in(
+            &op_req,
+            &op_session(ADMIN, "post-reactivation-fresh-pat"),
+            fresh_pat(),
+            limits,
+        ))
+        .expect("explicit reactivation must allow fresh credentials");
+    let replay_after_reactivation = op_node
+        .runtime()
+        .block_on(op_node.deprovision_principal_in(
+            &op_req,
+            &op_session(ADMIN, "deprov-alice-001"),
+            &deprov_params,
+            limits,
+        ))
+        .unwrap();
+    assert!(replay_after_reactivation.idempotent_replay);
+    assert_eq!(replay_after_reactivation.receipt, receipt.receipt);
+    assert!(
+        op_node
+            .runtime()
+            .block_on(op_node.read_principal_tokens_in(&op_req))
+            .unwrap()
+            .iter()
+            .find(|token| token.number == post_reactivation_pat.number)
+            .unwrap()
+            .is_active(),
+        "receipt replay must leave credentials issued after reactivation intact"
+    );
 
     // Org & team restored for Alice...
     op_node.runtime().block_on(async {

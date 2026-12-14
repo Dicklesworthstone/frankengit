@@ -3261,10 +3261,27 @@ fn prepare_publication_from_snapshot(
     snapshot: &AdmissionSnapshot,
 ) -> Result<PublicationPreparation, AdmissionError> {
     let model_request = model_request(context, &lowered.semantic, tx_id, closure)?;
-    if hides_any_target(snapshot, &lowered.semantic) {
-        return Ok(PublicationPreparation::Refuse(
-            RefusalCode::HiddenRefUnauthorized,
-        ));
+    Ok(
+        match prepare_publication_fold(context, &lowered.semantic, &model_request, snapshot) {
+            Err(code) => PublicationPreparation::Refuse(code),
+            Ok(fold) => PublicationPreparation::Commit(Box::new(PreparedCommit {
+                request: model_request,
+                fold,
+            })),
+        },
+    )
+}
+
+/// Fold an already complete request without taking its object closure away
+/// from its owner. Session batching can reuse that allocation across commands.
+fn prepare_publication_fold(
+    context: &AdmissionContext,
+    semantic: &fgit_authority::SemanticRequest,
+    model_request: &TransactionRequest,
+    snapshot: &AdmissionSnapshot,
+) -> Result<TransactionFoldReport, RefusalCode> {
+    if hides_any_target(snapshot, semantic) {
+        return Err(RefusalCode::HiddenRefUnauthorized);
     }
     // A required protection verdict must exist before publication can proceed.
     // Compilation and evaluation errors are typed refusals, never skipped checks.
@@ -3273,18 +3290,15 @@ fn prepare_publication_from_snapshot(
             target,
             context.principal_id,
             &snapshot.refs,
-            lowered.semantic.ref_commands(),
+            semantic.ref_commands(),
         )
     {
-        return Ok(PublicationPreparation::Refuse(code));
+        return Err(code);
     }
-    let fold = IntentEvaluator::new().evaluate(snapshot.as_fold_basis(), &model_request);
+    let fold = IntentEvaluator::new().evaluate(snapshot.as_fold_basis(), model_request);
     match &fold.outcome {
-        FoldOutcome::Aborted { code, .. } => Ok(PublicationPreparation::Refuse(*code)),
-        FoldOutcome::Folded(_) => Ok(PublicationPreparation::Commit(Box::new(PreparedCommit {
-            request: model_request,
-            fold,
-        }))),
+        FoldOutcome::Aborted { code, .. } => Err(*code),
+        FoldOutcome::Folded(_) => Ok(fold),
     }
 }
 
@@ -3977,6 +3991,15 @@ fn model_request(
     tx_id: TxId,
     closure: &ValidatedClosure,
 ) -> Result<TransactionRequest, AdmissionError> {
+    model_request_with_promised_closure(context, semantic, tx_id, closure.objects.clone())
+}
+
+fn model_request_with_promised_closure(
+    context: &AdmissionContext,
+    semantic: &fgit_authority::SemanticRequest,
+    tx_id: TxId,
+    promised_closure: BTreeSet<GitOid>,
+) -> Result<TransactionRequest, AdmissionError> {
     let intents = semantic
         .ref_commands()
         .iter()
@@ -4017,7 +4040,7 @@ fn model_request(
             intents,
             mismatch_policy: fgit_types::MismatchPolicy::TxnAbort,
         }],
-        promised_closure: closure.objects.clone(),
+        promised_closure,
         atomic: semantic.atomic(),
         durability: DurabilityProfile::CanonicalSource,
     })

@@ -14,6 +14,7 @@ use std::{
 };
 
 mod progressive;
+mod reference_bytes;
 mod unicode;
 
 fn args<const N: usize>(values: [(&str, Value); N]) -> Object {
@@ -171,6 +172,16 @@ fn seeded_with_profile(
     corpus: &[u8],
     token_profile: LexicalTokenProfile,
 ) -> (Scratch, NodeTools) {
+    seeded_with_reference(format, indexes, corpus, token_profile, b"refs/heads/main")
+}
+
+fn seeded_with_reference(
+    format: GitHashAlgorithm,
+    indexes: bool,
+    corpus: &[u8],
+    token_profile: LexicalTokenProfile,
+    reference: &[u8],
+) -> (Scratch, NodeTools) {
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "fg-mcp-retrieval-{}-{}",
         std::process::id(),
@@ -186,7 +197,7 @@ fn seeded_with_profile(
     )
     .unwrap();
     node.bring_into_service(HeadGeneration::FIRST).unwrap();
-    let reference = RefName::try_new(b"refs/heads/main").unwrap();
+    let reference = RefName::try_new(reference).unwrap();
     let metadata = MergeMetadata {
         author: "A <a@example.invalid>".into(),
         committer: "C <c@example.invalid>".into(),
