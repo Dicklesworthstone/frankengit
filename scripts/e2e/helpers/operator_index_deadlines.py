@@ -101,4 +101,57 @@ for fmt in ('sha1','sha256'):
         record(fmt,('symbol' if symbols else 'lexical')+'-whole-maintenance-deadline-includes-idle-with-clean-resume')
     assert run('refs-after',['at',*scope,'latest','refs']).stdout==authority
     record(fmt,'all-derived-work-leaves-canonical-refs-unchanged')
+
+    # Repository backup (nested and hyphenated aliases) + single-head authority backup on a clean single-head node,
+    # plus --all-heads authority backup on the multi-head indexed node above.
+    rep_root, rep_scope, _ = fixture(fmt, 'backup')
+    single_auth_db = rep_scope[0]/'authority.fsqlite'
+    multi_auth_db = root/'node'/'authority.fsqlite'
+    assert single_auth_db.is_file() and multi_auth_db.is_file()
+    for mode_label, auth_db, extra in [
+        ('single-head', single_auth_db, []),
+        ('all-heads', multi_auth_db, ['--all-heads']),
+    ]:
+        for alias_idx, spelling in enumerate([['backup', 'authority'], ['authority-backup']]):
+            exp_expired = root/f'auth-{mode_label}-expired-{alias_idx}.bak'
+            p = run(f'auth-{mode_label}-export-expired', [*spelling, 'export', auth_db, exp_expired, '--trusted-local', *extra], '0.000000001', 'fail')
+            assert b'ResourceBudgetExceeded' in p.stderr and not exp_expired.exists()
+        exp_ok = root/f'auth-{mode_label}-ok.bak'
+        exp_receipt = one(run(f'auth-{mode_label}-export-ok', ['backup', 'authority', 'export', auth_db, exp_ok, '--trusted-local', *extra]))
+        assert exp_receipt['complete'] is True and exp_ok.is_file()
+        exp_sha = exp_receipt['sha256']
+        dest_inst = '41' if mode_label == 'single-head' else '42'
+        for alias_idx, spelling in enumerate([['backup', 'authority'], ['authority-backup']]):
+            res_expired = root/f'auth-{mode_label}-restore-expired-{alias_idx}'
+            p = run(
+                f'auth-{mode_label}-restore-expired',
+                [*spelling, 'restore', exp_ok, res_expired, '--trusted-local', '--expected-sha256', exp_sha, '--destination-instance', dest_inst, *extra],
+                '0.000000001',
+                'fail',
+            )
+            assert b'ResourceBudgetExceeded' in p.stderr and not res_expired.exists()
+        res_ok = root/f'auth-{mode_label}-restore-ok'
+        res_receipt = one(run(
+            f'auth-{mode_label}-restore-ok',
+            ['authority-backup', 'restore', exp_ok, res_ok, '--trusted-local', '--expected-sha256', exp_sha, '--destination-instance', dest_inst, *extra],
+        ))
+        assert res_receipt['complete'] is True and (res_ok/'authority.fsqlite').is_file()
+        record(fmt, f'authority-backup-{mode_label}-deadline-refusal-and-permitted-twin')
+
+    for alias_idx, spelling in enumerate([['backup', 'repository'], ['repository-backup']]):
+        repo_expired = rep_root/f'repo-backup-expired-{alias_idx}.fgitcap'
+        p = run(
+            'repo-backup-export-expired',
+            [*spelling, 'export', rep_scope[0], repo_expired, rep_scope[1], rep_scope[2], '--trusted-local', '--object-format', fmt],
+            '0.000000001',
+            'fail',
+        )
+        assert not repo_expired.exists()
+    repo_ok = rep_root/'repo-backup-ok.fgitcap'
+    repo_exp = one(run(
+        'repo-backup-export-ok',
+        ['backup', 'repository', 'export', rep_scope[0], repo_ok, rep_scope[1], rep_scope[2], '--trusted-local', '--object-format', fmt],
+    ))
+    assert repo_ok.is_file() and 'sha256' in repo_exp
+    record(fmt, 'repository-backup-deadline-refusal-and-permitted-twin')
 (ROOT/'results.json').write_text(json.dumps(RESULTS,indent=2)+'\n')

@@ -13,6 +13,7 @@ use fgit_authority::StoreInstanceId;
 #[cfg(test)]
 use fgit_authority_fsqlite::companions::WAL;
 use fgit_authority_fsqlite::companions::{self, DATABASE, JOURNAL, LOCAL_STATE, SHM, WAL_SET};
+use fgit_node::source_retrieval::command_budget::OperatorDeadline;
 
 const INTENT: &str = ".authority-restore-intent";
 const LOCK: &str = ".restore-lock";
@@ -27,12 +28,24 @@ pub(super) struct Custody {
     lock: File,
 }
 impl Custody {
+    #[cfg(test)]
     pub(super) fn acquire(
         root: &Path,
         pin: [u8; 32],
         instance: StoreInstanceId,
         resume: bool,
     ) -> Result<Self, String> {
+        Self::acquire_with_deadline(root, pin, instance, resume, OperatorDeadline::default())
+    }
+
+    pub(super) fn acquire_with_deadline(
+        root: &Path,
+        pin: [u8; 32],
+        instance: StoreInstanceId,
+        resume: bool,
+        deadline: OperatorDeadline,
+    ) -> Result<Self, String> {
+        deadline.checkpoint()?;
         if !resume {
             create_private(root)?;
         } else if !exists(root, true)? {
@@ -55,7 +68,12 @@ impl Custody {
         let lock = options
             .open(&lock_path)
             .map_err(|e| format!("restore lock open failed: {e}"))?;
-        lock_restore_custody(&lock, RESTORE_LOCK_WAIT)?;
+        let lock_bound = match deadline.remaining()? {
+            Some(remaining) => RESTORE_LOCK_WAIT.min(remaining),
+            None => RESTORE_LOCK_WAIT,
+        };
+        lock_restore_custody(&lock, lock_bound)?;
+        deadline.checkpoint()?;
         let custody = Self {
             root: root.to_path_buf(),
             lock,
@@ -78,6 +96,7 @@ impl Custody {
                 return Err("all-heads resume intent disagrees with format, checksum or destination instance".into());
             }
         } else {
+            deadline.checkpoint()?;
             // Quarantine predates the durable intent. Thus an intent with
             // neither quarantine nor public database is damage, not permission
             // to recreate a previously published/later advanced store.

@@ -8,24 +8,41 @@ use fgit_authority::StoreInstanceId;
 use fgit_authority_fsqlite::{
     MultiHeadLimits, decode_multi_head_snapshot, encode_multi_head_snapshot,
 };
+use fgit_node::source_retrieval::command_budget::OperatorDeadline;
 
-use super::{MAX_BYTES, hex, publish_new, quote, regular, require_absent, sha256, with_store};
+#[cfg(test)]
+use super::with_store;
+use super::{
+    MAX_BYTES, hex, publish_new, quote, regular, require_absent, sha256, with_store_with_deadline,
+};
 
 #[path = "multihead_restore.rs"]
 mod recovery;
 
+#[cfg(test)]
 pub fn export(input: &Path, destination: &Path) -> Result<String, String> {
+    export_with_deadline(input, destination, OperatorDeadline::default())
+}
+
+pub fn export_with_deadline(
+    input: &Path,
+    destination: &Path,
+    deadline: OperatorDeadline,
+) -> Result<String, String> {
+    deadline.checkpoint()?;
     regular(input)?;
     require_absent(destination)?;
-    let (bytes, bodies, heads, issuance, instance) = with_store(
+    let (bytes, bodies, heads, issuance, instance) = with_store_with_deadline(
         input,
         StoreInstanceId::from_raw(0),
         true,
+        deadline,
         |runtime, store, cx| {
             let limits = MultiHeadLimits::default();
             let snapshot = runtime
                 .block_on(store.export_multi_head_portable(cx, limits))
                 .map_err(|error| error.to_string())?;
+            deadline.checkpoint()?;
             let bytes = encode_multi_head_snapshot(&snapshot, limits, store.limits())
                 .map_err(|error| error.to_string())?;
             if bytes.len() > MAX_BYTES {
@@ -48,8 +65,9 @@ pub fn export(input: &Path, destination: &Path) -> Result<String, String> {
             ))
         },
     )?;
+    deadline.checkpoint()?;
     let hash = hex(&sha256(&bytes));
-    // with_store has awaited both store close and runtime drain before this link.
+    // with_store_with_deadline has awaited both store close and runtime drain before this link.
     publish_new(destination, &bytes)?;
     Ok(format!(
         concat!(
@@ -68,23 +86,41 @@ pub fn export(input: &Path, destination: &Path) -> Result<String, String> {
     ))
 }
 
+#[cfg(test)]
 pub fn restore(
     input: &Path,
     destination: &Path,
     expected: [u8; 32],
     instance: StoreInstanceId,
 ) -> Result<String, String> {
-    recovery::execute(input, destination, expected, instance, false)
+    restore_with_deadline(
+        input,
+        destination,
+        expected,
+        instance,
+        OperatorDeadline::default(),
+    )
 }
 
-/// Only the explicit all-heads resume command can adopt an owned restore root.
-pub fn resume(
+pub fn restore_with_deadline(
     input: &Path,
     destination: &Path,
     expected: [u8; 32],
     instance: StoreInstanceId,
+    deadline: OperatorDeadline,
 ) -> Result<String, String> {
-    recovery::execute(input, destination, expected, instance, true)
+    recovery::execute_with_deadline(input, destination, expected, instance, false, deadline)
+}
+
+/// Only the explicit all-heads resume command can adopt an owned restore root.
+pub fn resume_with_deadline(
+    input: &Path,
+    destination: &Path,
+    expected: [u8; 32],
+    instance: StoreInstanceId,
+    deadline: OperatorDeadline,
+) -> Result<String, String> {
+    recovery::execute_with_deadline(input, destination, expected, instance, true, deadline)
 }
 
 #[cfg(test)]

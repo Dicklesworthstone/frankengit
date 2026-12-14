@@ -15,6 +15,7 @@ use fgit_authority_fsqlite::{
     ExportBundle, FsqliteAuthorityStore, PortableStoreLimits, export_bundle, import_bundle,
 };
 use fgit_crypto::{DigestHasher, Sha256Hasher};
+use fgit_node::source_retrieval::command_budget::OperatorDeadline;
 use fgit_runtime::boot::{NodeRuntime, RuntimeProfile};
 use fgit_runtime::meter::BudgetClass;
 use fsqlite_types::cx::Cx;
@@ -86,7 +87,11 @@ pub fn main() -> ExitCode {
 }
 #[must_use]
 pub fn run_cli(args: &[String]) -> ExitCode {
-    match run(args, &mut std::io::stdout().lock()) {
+    run_cli_with_timeout(args, None)
+}
+#[must_use]
+pub fn run_cli_with_timeout(args: &[String], timeout: Option<Duration>) -> ExitCode {
+    match run_with_timeout(args, &mut std::io::stdout().lock(), timeout) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
@@ -273,56 +278,80 @@ fn context(runtime: &NodeRuntime) -> Cx {
 
 /// Own the entire lifecycle, including the independent bounded cleanup context.
 /// CLI block_on is a top-level host adapter, not a replacement request runtime.
+#[cfg(test)]
 fn with_store<T>(
     path: &Path,
     instance: StoreInstanceId,
     existing: bool,
     operation: impl FnOnce(&NodeRuntime, &FsqliteAuthorityStore, &Cx) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_store_with_deadline(
+        path,
+        instance,
+        existing,
+        OperatorDeadline::default(),
+        operation,
+    )
+}
+fn with_store_with_deadline<T>(
+    path: &Path,
+    instance: StoreInstanceId,
+    existing: bool,
+    deadline: OperatorDeadline,
+    operation: impl FnOnce(&NodeRuntime, &FsqliteAuthorityStore, &Cx) -> Result<T, String>,
+) -> Result<T, String> {
+    deadline.checkpoint()?;
     let path = path.to_str().ok_or("database path is not UTF-8")?;
     let runtime = RuntimeProfile::production(2)
         .build()
         .map_err(|e| e.to_string())?;
-    let cx = context(&runtime);
-    let opened = if existing {
-        runtime
-            .block_on(FsqliteAuthorityStore::open_portable_source(
-                &cx,
-                path,
-                AuthorityLimits::default(),
-            ))
-            .map_err(|error| error.to_string())
-    } else {
-        runtime
-            .block_on(FsqliteAuthorityStore::open(
-                &cx,
-                path,
-                instance,
-                AuthorityLimits::default(),
-            ))
-            .map_err(|error| error.to_string())
-    };
-    let result = match opened {
-        Ok(mut store) => {
-            let result = operation(&runtime, &store, &cx);
-            let cleanup = context(&runtime);
-            let closed = runtime
-                .block_on(store.close(&cleanup))
-                .map_err(|e| e.to_string());
-            match (result, closed) {
-                (Ok(result), Ok(())) => Ok(result),
-                (Err(error), Ok(())) => Err(error),
-                (Ok(_), Err(error)) => Err(format!(
-                    "operation finished but store shutdown failed: {error}"
-                )),
-                (Err(error), Err(cleanup)) => {
-                    Err(format!("{error}; store shutdown also failed: {cleanup}"))
+    let result = match deadline.context(&runtime, BudgetClass::Database) {
+        Ok(cx) => {
+            let opened = if existing {
+                runtime
+                    .block_on(FsqliteAuthorityStore::open_portable_source(
+                        &cx,
+                        path,
+                        AuthorityLimits::default(),
+                    ))
+                    .map_err(|error| error.to_string())
+            } else {
+                runtime
+                    .block_on(FsqliteAuthorityStore::open(
+                        &cx,
+                        path,
+                        instance,
+                        AuthorityLimits::default(),
+                    ))
+                    .map_err(|error| error.to_string())
+            };
+            let result = match opened {
+                Ok(mut store) => {
+                    let result = deadline
+                        .checkpoint()
+                        .and_then(|()| operation(&runtime, &store, &cx));
+                    let cleanup = context(&runtime);
+                    let closed = runtime
+                        .block_on(store.close(&cleanup))
+                        .map_err(|e| e.to_string());
+                    match (result, closed) {
+                        (Ok(result), Ok(())) => Ok(result),
+                        (Err(error), Ok(())) => Err(error),
+                        (Ok(_), Err(error)) => Err(format!(
+                            "operation finished but store shutdown failed: {error}"
+                        )),
+                        (Err(error), Err(cleanup)) => {
+                            Err(format!("{error}; store shutdown also failed: {cleanup}"))
+                        }
+                    }
                 }
-            }
+                Err(error) => Err(format!("cannot open authority store: {error}")),
+            };
+            drop(cx);
+            result
         }
-        Err(error) => Err(format!("cannot open authority store: {error}")),
+        Err(error) => Err(error),
     };
-    drop(cx);
     if !runtime.join_root(CLOSE_TIMEOUT) {
         return Err(format!(
             "{}; runtime did not drain",
@@ -337,24 +366,52 @@ fn generation(bundle: &ExportBundle) -> String {
         .as_ref()
         .map_or_else(|| "null".into(), |head| head.generation.to_string())
 }
+#[cfg(test)]
 fn run(args: &[String], output: &mut impl Write) -> Result<(), String> {
+    run_with_timeout(args, output, None)
+}
+fn run_with_timeout(
+    args: &[String],
+    output: &mut impl Write,
+    timeout: Option<Duration>,
+) -> Result<(), String> {
     if args == ["--help"] {
         return emit(output, USAGE);
     }
+    let deadline = OperatorDeadline::new(timeout)?;
     let options = parse(args)?;
+    deadline.checkpoint()?;
     let receipt = match options.mode {
-        Mode::Export if options.all_heads => multihead::export(&options.input, &options.output)?,
+        Mode::Export if options.all_heads => {
+            multihead::export_with_deadline(&options.input, &options.output, deadline)?
+        }
         Mode::Restore { expected, instance } if options.all_heads => {
             if options.resume {
-                multihead::resume(&options.input, &options.output, expected, instance)?
+                multihead::resume_with_deadline(
+                    &options.input,
+                    &options.output,
+                    expected,
+                    instance,
+                    deadline,
+                )?
             } else {
-                multihead::restore(&options.input, &options.output, expected, instance)?
+                multihead::restore_with_deadline(
+                    &options.input,
+                    &options.output,
+                    expected,
+                    instance,
+                    deadline,
+                )?
             }
         }
-        Mode::Export => export(&options.input, &options.output)?,
-        Mode::Restore { expected, instance } => {
-            restore(&options.input, &options.output, expected, instance)?
-        }
+        Mode::Export => export_with_deadline(&options.input, &options.output, deadline)?,
+        Mode::Restore { expected, instance } => restore_with_deadline(
+            &options.input,
+            &options.output,
+            expected,
+            instance,
+            deadline,
+        )?,
     };
     emit(output, &receipt).map_err(|error| format!("operation completed; receipt failed: {error}"))
 }
@@ -363,17 +420,28 @@ fn emit(output: &mut impl Write, text: &str) -> Result<(), String> {
         .and_then(|()| output.flush())
         .map_err(|e| e.to_string())
 }
+#[cfg(test)]
 fn export(input: &Path, destination: &Path) -> Result<String, String> {
+    export_with_deadline(input, destination, OperatorDeadline::default())
+}
+fn export_with_deadline(
+    input: &Path,
+    destination: &Path,
+    deadline: OperatorDeadline,
+) -> Result<String, String> {
+    deadline.checkpoint()?;
     regular(input)?;
     require_absent(destination)?;
-    let (bytes, bodies, issuance, generation, instance) = with_store(
+    let (bytes, bodies, issuance, generation, instance) = with_store_with_deadline(
         input,
         StoreInstanceId::from_raw(0),
         true,
+        deadline,
         |runtime, store, cx| {
             let bundle = runtime
                 .block_on(store.export_portable(cx, PortableStoreLimits::default()))
                 .map_err(|e| e.to_string())?;
+            deadline.checkpoint()?;
             let bytes = export_bundle(&bundle).map_err(|e| e.to_string())?;
             if bytes.len() > MAX_BYTES {
                 return Err("serialized backup exceeds 64 MiB".into());
@@ -394,6 +462,7 @@ fn export(input: &Path, destination: &Path) -> Result<String, String> {
             ))
         },
     )?;
+    deadline.checkpoint()?;
     let hash = hex(&sha256(&bytes));
     publish_new(destination, &bytes)?;
     Ok(format!(
@@ -411,12 +480,29 @@ fn export(input: &Path, destination: &Path) -> Result<String, String> {
         instance
     ))
 }
+#[cfg(test)]
 fn restore(
     input: &Path,
     destination: &Path,
     expected: [u8; 32],
     instance: StoreInstanceId,
 ) -> Result<String, String> {
+    restore_with_deadline(
+        input,
+        destination,
+        expected,
+        instance,
+        OperatorDeadline::default(),
+    )
+}
+fn restore_with_deadline(
+    input: &Path,
+    destination: &Path,
+    expected: [u8; 32],
+    instance: StoreInstanceId,
+    deadline: OperatorDeadline,
+) -> Result<String, String> {
+    deadline.checkpoint()?;
     let bytes = read_backup(input)?;
     if sha256(&bytes) != expected {
         return Err("backup checksum mismatch; no destination created".into());
@@ -426,6 +512,7 @@ fn restore(
     if bundle.instance == instance.raw() {
         return Err("destination instance must differ from source; no destination created".into());
     }
+    deadline.checkpoint()?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -436,7 +523,7 @@ fn restore(
         .create(destination)
         .map_err(|e| format!("cannot create new restore directory: {e}"))?;
     let path = destination.join("authority.fsqlite");
-    with_store(&path, instance, false, |runtime, store, cx| {
+    with_store_with_deadline(&path, instance, false, deadline, |runtime, store, cx| {
         let result = runtime.block_on(store.import_portable(cx, &bundle, PortableStoreLimits::default()))
             .map_err(|e| format!("restore did not confirm a complete result: {e}"))?;
         if result.as_ref().map(|r| (r.generation().get(), r.body()))

@@ -1,10 +1,15 @@
-# Foreground index command deadlines
+# Foreground operator command deadlines
 
-A leading `fg --timeout-secs SECONDS` now reaches lexical, symbol and scoped
-index build, refresh, query and recovery, and foreground index maintenance.
-Nested commands and hyphenated aliases share the same boundary. Standalone
-compatibility binaries and callers that supply no override retain their original
-finite Database or BackgroundController policy.
+A leading `fg --timeout-secs SECONDS` reaches all six unified operator
+subcommands: lexical, symbol and scoped index build, refresh, query and
+recovery; foreground index maintenance; repository backup/verify/restore; and
+authority backup/restore (single-head and `--all-heads`). Nested commands
+(`fg index ...`, `fg backup repository`, `fg backup authority`) and hyphenated
+aliases (`fg index-maintain`, `fg index-scope`, `fg symbol-index`,
+`fg repository-backup`, `fg authority-backup`) share the same boundary.
+Standalone compatibility binaries (`crates/fgit-node/src/bin/fg-*.rs`) and
+callers that supply no override retain their original finite `Database` or
+`BackgroundController` policy.
 
 The optional deadline starts once at command entry, before opening the node.
 Native readiness and index work use runtime-owned contexts bounded by remaining

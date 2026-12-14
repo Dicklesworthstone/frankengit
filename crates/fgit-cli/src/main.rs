@@ -442,7 +442,10 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
             .is_some_and(|argument| argument == "backup")
             && arguments.get(1).is_some_and(|sub| sub == "authority")
         {
-            return fgit_node::source_retrieval::authority_backup::run_cli(&arguments[2..]);
+            return fgit_node::source_retrieval::authority_backup::run_cli_with_timeout(
+                &arguments[2..],
+                fgit_cli::command_timeout_override_duration(),
+            );
         }
         let slice = if arguments
             .first()
@@ -470,7 +473,10 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .first()
         .is_some_and(|argument| argument == "authority-backup")
     {
-        return fgit_node::source_retrieval::authority_backup::run_cli(&arguments[1..]);
+        return fgit_node::source_retrieval::authority_backup::run_cli_with_timeout(
+            &arguments[1..],
+            fgit_cli::command_timeout_override_duration(),
+        );
     }
     if arguments
         .first()

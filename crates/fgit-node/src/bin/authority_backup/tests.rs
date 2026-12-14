@@ -199,3 +199,184 @@ fn diagnostic_strings_escape_terminal_controls_and_receipt_failure_is_not_succes
     assert!(USAGE.contains("NOT backed up or restored"));
     assert!(USAGE.contains("not evidence of success or non-commit"));
 }
+
+#[test]
+fn operator_deadline_refuses_expired_exports_and_restores_without_partial_output_and_permits_bounded_twins()
+ {
+    let scratch = Scratch::new();
+    let source_db = scratch.0.join("source-authority.fsqlite");
+    with_store(
+        &source_db,
+        StoreInstanceId::from_raw(17),
+        false,
+        |_runtime, _store, _cx| Ok(()),
+    )
+    .unwrap();
+    let source = source_db.to_string_lossy().into_owned();
+
+    // 1. Single-head export: 0 ns and 1 ns fail before creating destination; 60 s twin succeeds.
+    let expired_v1 = scratch.0.join("expired-v1.bak");
+    let expired_v1_str = expired_v1.to_string_lossy().into_owned();
+    let export_v1_args = args(&["export", &source, &expired_v1_str, "--trusted-local"]);
+    let mut out = Vec::new();
+    assert!(run_with_timeout(&export_v1_args, &mut out, Some(Duration::ZERO)).is_err());
+    assert!(!expired_v1.exists());
+    let err = run_with_timeout(&export_v1_args, &mut out, Some(Duration::from_nanos(1)))
+        .expect_err("1 ns operator deadline must refuse single-head authority export");
+    assert!(
+        err.contains("ResourceBudgetExceeded"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !expired_v1.exists(),
+        "expired export must not create destination file"
+    );
+
+    let good_v1 = scratch.0.join("good-v1.bak");
+    let good_v1_str = good_v1.to_string_lossy().into_owned();
+    let mut receipt_v1 = Vec::new();
+    run_with_timeout(
+        &args(&["export", &source, &good_v1_str, "--trusted-local"]),
+        &mut receipt_v1,
+        Some(Duration::from_secs(60)),
+    )
+    .expect("generous 60s operator deadline must permit single-head export");
+    assert!(good_v1.is_file());
+    let receipt_v1_text = String::from_utf8(receipt_v1).unwrap();
+    assert!(receipt_v1_text.contains("\"type\":\"authority_backup_export\""));
+    let v1_hash = hex(&sha256(&fs::read(&good_v1).unwrap()));
+
+    // 2. Single-head restore: 1 ns fails before creating destination directory; 60 s twin succeeds.
+    let expired_restore_v1 = scratch.0.join("expired-restore-v1");
+    let expired_restore_v1_str = expired_restore_v1.to_string_lossy().into_owned();
+    let err = run_with_timeout(
+        &args(&[
+            "restore",
+            &good_v1_str,
+            &expired_restore_v1_str,
+            "--trusted-local",
+            "--expected-sha256",
+            &v1_hash,
+            "--destination-instance",
+            "18",
+        ]),
+        &mut Vec::new(),
+        Some(Duration::from_nanos(1)),
+    )
+    .expect_err("1 ns operator deadline must refuse single-head restore");
+    assert!(
+        err.contains("ResourceBudgetExceeded"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !expired_restore_v1.exists(),
+        "expired restore must not create destination directory"
+    );
+
+    let good_restore_v1 = scratch.0.join("good-restore-v1");
+    let good_restore_v1_str = good_restore_v1.to_string_lossy().into_owned();
+    let mut restore_v1_receipt = Vec::new();
+    run_with_timeout(
+        &args(&[
+            "restore",
+            &good_v1_str,
+            &good_restore_v1_str,
+            "--trusted-local",
+            "--expected-sha256",
+            &v1_hash,
+            "--destination-instance",
+            "18",
+        ]),
+        &mut restore_v1_receipt,
+        Some(Duration::from_secs(60)),
+    )
+    .expect("generous 60s operator deadline must permit single-head restore");
+    assert!(good_restore_v1.join("authority.fsqlite").is_file());
+
+    // 3. All-heads export & restore: 1 ns fails with zero partial artifacts; 60 s twin succeeds.
+    let expired_v2 = scratch.0.join("expired-v2.bak");
+    let expired_v2_str = expired_v2.to_string_lossy().into_owned();
+    let err = run_with_timeout(
+        &args(&[
+            "export",
+            &source,
+            &expired_v2_str,
+            "--trusted-local",
+            "--all-heads",
+        ]),
+        &mut Vec::new(),
+        Some(Duration::from_nanos(1)),
+    )
+    .expect_err("1 ns operator deadline must refuse --all-heads export");
+    assert!(
+        err.contains("ResourceBudgetExceeded"),
+        "unexpected error: {err}"
+    );
+    assert!(!expired_v2.exists());
+
+    let good_v2 = scratch.0.join("good-v2.bak");
+    let good_v2_str = good_v2.to_string_lossy().into_owned();
+    let mut receipt_v2 = Vec::new();
+    run_with_timeout(
+        &args(&[
+            "export",
+            &source,
+            &good_v2_str,
+            "--trusted-local",
+            "--all-heads",
+        ]),
+        &mut receipt_v2,
+        Some(Duration::from_secs(60)),
+    )
+    .expect("generous 60s operator deadline must permit --all-heads export");
+    assert!(good_v2.is_file());
+    let v2_hash = hex(&sha256(&fs::read(&good_v2).unwrap()));
+
+    let expired_restore_v2 = scratch.0.join("expired-restore-v2");
+    let expired_restore_v2_str = expired_restore_v2.to_string_lossy().into_owned();
+    let err = run_with_timeout(
+        &args(&[
+            "restore",
+            &good_v2_str,
+            &expired_restore_v2_str,
+            "--trusted-local",
+            "--expected-sha256",
+            &v2_hash,
+            "--destination-instance",
+            "19",
+            "--all-heads",
+        ]),
+        &mut Vec::new(),
+        Some(Duration::from_nanos(1)),
+    )
+    .expect_err("1 ns operator deadline must refuse --all-heads restore");
+    assert!(
+        err.contains("ResourceBudgetExceeded"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !expired_restore_v2.exists(),
+        "expired --all-heads restore must not create destination directory"
+    );
+
+    let good_restore_v2 = scratch.0.join("good-restore-v2");
+    let good_restore_v2_str = good_restore_v2.to_string_lossy().into_owned();
+    let mut restore_v2_receipt = Vec::new();
+    run_with_timeout(
+        &args(&[
+            "restore",
+            &good_v2_str,
+            &good_restore_v2_str,
+            "--trusted-local",
+            "--expected-sha256",
+            &v2_hash,
+            "--destination-instance",
+            "19",
+            "--all-heads",
+        ]),
+        &mut restore_v2_receipt,
+        Some(Duration::from_secs(60)),
+    )
+    .expect("generous 60s operator deadline must permit --all-heads restore");
+    assert!(good_restore_v2.join("authority.fsqlite").is_file());
+}
