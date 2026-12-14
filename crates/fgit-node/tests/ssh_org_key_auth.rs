@@ -298,7 +298,7 @@ fn org_owner_maintainer_member_and_outsider_ssh_authorization_with_live_revocati
             action: OrganisationAction::Create {
                 slug: "acme".to_owned(),
                 display_name: "Acme Corp".to_owned(),
-                initial_owners: vec![ALICE],
+                initial_owners: vec![ADMIN, ALICE],
             },
         },
         "org-create-acme",
