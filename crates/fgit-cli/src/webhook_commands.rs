@@ -70,14 +70,24 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    let raw = s.as_bytes();
+    if !raw.len().is_multiple_of(2) {
         return Err("hex secret must have even length".into());
     }
-    let mut bytes = Vec::with_capacity(s.len() / 2);
-    for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16)
-            .map_err(|_| format!("invalid hex character in secret at position {i}"))?;
-        bytes.push(byte);
+    let decode_nibble = |byte: u8, pos: usize| -> Result<u8, String> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(format!("invalid hex character in secret at position {pos}")),
+        }
+    };
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    for (idx, chunk) in raw.chunks_exact(2).enumerate() {
+        let pos = idx * 2;
+        let hi = decode_nibble(chunk[0], pos)?;
+        let lo = decode_nibble(chunk[1], pos + 1)?;
+        bytes.push((hi << 4) | lo);
     }
     Ok(bytes)
 }
@@ -286,5 +296,25 @@ fn run_dead_letter(args: &[String]) -> Result<u8, String> {
         }
         "replay" => delivery::run("replay", &args[1..]),
         unknown => Err(format!("unknown dead-letter action: {unknown}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_decode;
+
+    #[test]
+    fn webhook_cli_hex_decode_rejects_multibyte_utf8_and_signed_hex() {
+        assert!(hex_decode("a€").is_err());
+        assert!(hex_decode(&format!("a€{}", "0".repeat(28))).is_err());
+        assert!(hex_decode(&"é".repeat(16)).is_err());
+        assert!(hex_decode(&"+0".repeat(16)).is_err());
+        assert!(hex_decode("abc").is_err());
+
+        // Permitted twins: lowercase and uppercase hex decode identically.
+        assert_eq!(
+            hex_decode("00abCDff").unwrap(),
+            vec![0x00, 0xab, 0xcd, 0xff]
+        );
     }
 }

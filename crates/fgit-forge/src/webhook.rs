@@ -894,13 +894,23 @@ mod hex {
     }
 
     pub fn decode(s: &str) -> Result<Vec<u8>, ()> {
-        if !s.len().is_multiple_of(2) {
+        let raw = s.as_bytes();
+        if !raw.len().is_multiple_of(2) {
             return Err(());
         }
-        let mut bytes = Vec::with_capacity(s.len() / 2);
-        for i in (0..s.len()).step_by(2) {
-            let byte = u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ())?;
-            bytes.push(byte);
+        let decode_nibble = |byte: u8| -> Result<u8, ()> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                b'A'..=b'F' => Ok(byte - b'A' + 10),
+                _ => Err(()),
+            }
+        };
+        let mut bytes = Vec::with_capacity(raw.len() / 2);
+        for chunk in raw.chunks_exact(2) {
+            let hi = decode_nibble(chunk[0])?;
+            let lo = decode_nibble(chunk[1])?;
+            bytes.push((hi << 4) | lo);
         }
         Ok(bytes)
     }

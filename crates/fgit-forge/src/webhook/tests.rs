@@ -424,3 +424,34 @@ fn retry_schedule_extreme_durations_never_truncate_or_overflow() {
     assert_eq!(d_boundary, boundary_sched.delay_for_attempt(2, 7));
     assert!(huge.delay_for_attempt(u32::MAX, 42) >= Duration::from_secs(u64::MAX / 2));
 }
+
+#[test]
+fn verify_hex_never_panics_on_multibyte_utf8_or_accepts_signed_hex() {
+    let secret = WebhookSecret::new(b"0123456789abcdef0123456789abcdef").unwrap();
+    let rotation = WebhookSecretRotation::new(secret.clone());
+    let payload = b"{\"event\":\"push\"}";
+
+    // Multi-byte UTF-8 headers with even byte length previously panicked inside hex::decode:
+    let utf8_straddle = format!("sha256=a€{}", "0".repeat(60));
+    assert!(!rotation.verify_hex(payload, &utf8_straddle, 1000));
+    assert!(!rotation.verify_hex(payload, "sha256=a€", 1000));
+    let utf8_2byte = format!("sha256={}", "é".repeat(32));
+    assert!(!rotation.verify_hex(payload, &utf8_2byte, 1000));
+
+    // Sign-prefixed "+0" pairs must be rejected by hex::decode rather than parsed as 0x00:
+    let signed_hex = format!("sha256={}", "+0".repeat(32));
+    assert!(!rotation.verify_hex(payload, &signed_hex, 1000));
+    assert!(hex::decode(&"+0".repeat(32)).is_err());
+
+    // Permitted twins: valid lowercase and uppercase hex signatures verify cleanly.
+    let valid_lower = secret.sign_hex(payload);
+    let valid_upper = format!(
+        "sha256={}",
+        valid_lower
+            .strip_prefix("sha256=")
+            .unwrap()
+            .to_ascii_uppercase()
+    );
+    assert!(rotation.verify_hex(payload, &valid_lower, 1000));
+    assert!(rotation.verify_hex(payload, &valid_upper, 1000));
+}
