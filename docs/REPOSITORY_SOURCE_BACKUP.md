@@ -92,6 +92,11 @@ default, independently of the archive budget. Omitting `--max-objects` retains
 the 100,000-object default; values from 1 through 1,000,000 explicitly select
 the inventory budget. Raising either limit does not widen another.
 
+The command deadline includes opening the portable authority database.
+Export, preflight, restore and each reopen use the time left on the original
+clock. The database retains its poll and cost limits. Closing the store uses
+a separate finite cleanup budget, even after the command expires.
+
 Export's native format defaults to SHA-1; SHA-256 is explicit. A mismatch with
 the authenticated repository configuration refuses. Restore takes repository,
 tenant, incarnation and native format from the checksum-pinned archive, and

@@ -32,7 +32,8 @@ use fgit_types::{GitHashAlgorithm, GitOid, RepositoryId, TenantId};
 use super::{emit, hex, publish_streamed, quote, regular, require_absent, with_store};
 use archive::stream::{Seal, StreamDecoder, StreamEncoder, StreamHeader, TransferLimits};
 use archive::{Identity, MAX_OBJECT_BYTES};
-use profile::{Deadline, Profile, ProfileFlags};
+pub(super) use profile::Deadline;
+use profile::{Profile, ProfileFlags};
 use std::time::Duration;
 
 /// An independently pinned optional payload companion. Its source identity and
@@ -308,6 +309,7 @@ fn export(
         &database,
         StoreInstanceId::from_raw(0),
         true,
+        deadline,
         |runtime, store, cx| {
             runtime
                 .block_on(store.export_portable(cx, PortableStoreLimits::default()))

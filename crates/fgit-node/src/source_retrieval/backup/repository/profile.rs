@@ -48,7 +48,7 @@ impl Profile {
     }
 }
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Deadline {
+pub(in crate::source_retrieval::backup) struct Deadline {
     started: Instant,
     timeout: Duration,
 }

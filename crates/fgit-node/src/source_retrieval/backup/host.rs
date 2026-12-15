@@ -110,24 +110,49 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 fn sync_directory(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
-fn context(runtime: &NodeRuntime) -> Cx {
-    let cx = Cx::new();
-    cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
-    cx
-}
 /// Top-level host adapter. The backend owns all SQL, transactions and tokens;
 /// cleanup uses its own finite context even after request budget exhaustion.
 fn with_store<T>(
     path: &Path,
     instance: StoreInstanceId,
     existing: bool,
+    deadline: repository::Deadline,
     operation: impl FnOnce(&NodeRuntime, &FsqliteAuthorityStore, &Cx) -> Result<T, String>,
 ) -> Result<T, String> {
+    deadline.check()?;
     let path = path.to_str().ok_or("database path is not UTF-8")?;
     let runtime = RuntimeProfile::production(2)
         .build()
         .map_err(|e| e.to_string())?;
-    let cx = context(&runtime);
+    let result = run_store_operation(&runtime, path, instance, existing, deadline, operation);
+    if !runtime.join_root(Duration::from_secs(5)) {
+        return Err(format!(
+            "{}; runtime did not drain",
+            result.err().unwrap_or_else(|| "operation finished".into())
+        ));
+    }
+    result
+}
+
+fn run_store_operation<T>(
+    runtime: &NodeRuntime,
+    path: &str,
+    instance: StoreInstanceId,
+    existing: bool,
+    deadline: repository::Deadline,
+    operation: impl FnOnce(&NodeRuntime, &FsqliteAuthorityStore, &Cx) -> Result<T, String>,
+) -> Result<T, String> {
+    // Opening the portable store precedes OneNode and uses a separate
+    // runtime. Charge startup to the same deadline, retaining Database
+    // poll, cost and priority limits and the runtime's node-root ceiling.
+    let now = runtime.now();
+    let mut limits = runtime
+        .profile()
+        .budgets()
+        .limits_for(BudgetClass::Database);
+    limits.timeout = Some(deadline.remaining()?);
+    let cx = Cx::new();
+    cx.set_native_cx(runtime.request_cx_with_budget(limits.at(now)));
     let opened = if existing {
         runtime
             .block_on(FsqliteAuthorityStore::open_portable_source(
@@ -146,10 +171,13 @@ fn with_store<T>(
             ))
             .map_err(|error| error.to_string())
     };
-    let result = match opened {
+    match opened {
         Ok(mut store) => {
-            let result = operation(&runtime, &store, &cx);
-            let cleanup = context(&runtime);
+            let result = deadline
+                .check()
+                .and_then(|()| operation(runtime, &store, &cx));
+            let cleanup = Cx::new();
+            cleanup.set_native_cx(runtime.request_cx(BudgetClass::Database));
             let closed = runtime
                 .block_on(store.close(&cleanup))
                 .map_err(|e| e.to_string());
@@ -165,15 +193,7 @@ fn with_store<T>(
             }
         }
         Err(error) => Err(format!("cannot open authority store: {error}")),
-    };
-    drop(cx);
-    if !runtime.join_root(Duration::from_secs(5)) {
-        return Err(format!(
-            "{}; runtime did not drain",
-            result.err().unwrap_or_else(|| "operation finished".into())
-        ));
     }
-    result
 }
 fn generation(bundle: &ExportBundle) -> String {
     bundle

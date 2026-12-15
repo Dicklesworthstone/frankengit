@@ -173,6 +173,7 @@ fn snapshot(root: &Path) -> ExportBundle {
         &root.join("authority.fsqlite"),
         StoreInstanceId::from_raw(991),
         true,
+        Profile::default().start(),
         |runtime, store, cx| {
             runtime
                 .block_on(store.export_portable(cx, Default::default()))
@@ -181,6 +182,59 @@ fn snapshot(root: &Path) -> ExportBundle {
     )
     .unwrap()
 }
+
+#[test]
+fn portable_store_open_and_reopen_inherit_the_backup_clock_only() {
+    use fgit_runtime::BudgetClass;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let path = scratch.0.join("authority.fsqlite");
+    let instance = StoreInstanceId::from_raw(991);
+    let expired = Profile {
+        timeout: Duration::ZERO,
+        ..Profile::default()
+    };
+    let error = with_store(&path, instance, false, expired.start(), |_, _, _| {
+        Err::<(), _>("expired callback ran".to_string())
+    })
+    .unwrap_err();
+    assert!(error.contains("deadline exceeded"), "{error}");
+    assert!(!path.exists());
+
+    // A slow import needs the command's allowance. A capped verification
+    // must also be able to shorten the ordinary Database timeout.
+    for (existing, cap) in [(false, None), (true, Some(Duration::from_secs(8)))] {
+        let profile = Profile::default().with_timeout_cap(cap).unwrap();
+        let deadline = profile.start();
+        let before = deadline.remaining().unwrap();
+        with_store(&path, instance, existing, deadline, |runtime, store, cx| {
+            assert_eq!(store.instance_id(), instance);
+            let limits = runtime
+                .profile()
+                .budgets()
+                .limits_for(BudgetClass::Database);
+            let budget = cx.attached_native_cx().unwrap().budget();
+            let left = budget.remaining(runtime.now()).deadline.unwrap();
+            assert!(!left.is_zero() && left <= before, "{left:?} vs {before:?}");
+            let ordinary = limits.timeout.unwrap();
+            if existing {
+                assert!(left < ordinary);
+            } else {
+                assert!(left > ordinary);
+            }
+            assert_eq!(budget.poll_quota, limits.poll_quota);
+            assert_eq!(budget.cost_quota, limits.cost_quota);
+            assert_eq!(
+                budget.priority,
+                runtime.budget_for(BudgetClass::Database).priority
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
 fn stop(options: &Options, stop: Stage) {
     let mut reached = false;
     let error = execute_with_checkpoints(options, |stage| {

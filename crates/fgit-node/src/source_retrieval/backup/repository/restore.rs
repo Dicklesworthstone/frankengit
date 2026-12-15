@@ -512,6 +512,7 @@ fn authority_image(
         &database,
         options.instance,
         read_only,
+        deadline,
         |runtime, store, cx| {
             deadline.check()?;
             if store.instance_id() != options.instance {
