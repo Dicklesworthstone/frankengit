@@ -1385,3 +1385,272 @@ fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
     drop(req);
     node.shutdown().unwrap();
 }
+
+#[test]
+fn deprovision_revokes_multi_repo_collaborators_syncs_capacity_quota_and_validates_reactivation_inputs()
+ {
+    let dir = TempDir::new("deprov-multi-repo-and-quota").unwrap();
+    let repo_root = dir.path().join("repo");
+    let extra_root = dir.path().join("extra-repo");
+    fs::create_dir_all(&repo_root).unwrap();
+    fs::create_dir_all(&extra_root).unwrap();
+    let cap_dir = dir.path().join("capacity-state");
+    let cfg = NodeConfig::new(repo_root.clone(), TENANT, REPO_ID)
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_capacity_quota(
+            fgit_node::CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+        );
+    let (mut node, _) = OneNode::init(cfg).unwrap();
+    node.bring_into_service_at_current_head().unwrap();
+    let req = node.request_context();
+    let limits = AdmissionLimits::default();
+
+    // Initialize a second independent repository where ALICE is also a collaborator.
+    let extra_repo_id = RepositoryId::from_bytes([0x62; 16]);
+    let extra_cfg = NodeConfig::new(extra_root.clone(), TENANT, extra_repo_id)
+        .with_object_format(GitHashAlgorithm::Sha1);
+    let (mut extra_node, _) = OneNode::init(extra_cfg.clone()).unwrap();
+    extra_node.bring_into_service_at_current_head().unwrap();
+    let extra_req = extra_node.request_context();
+
+    // Verify boxed debug future sizes stay well under 8 KiB for default 2 MiB stacks.
+    let deprov_probe = DeprovisionPrincipalRequest {
+        target_principal: ALICE,
+        reason: "size check".to_owned(),
+        http_credentials_files: Vec::new(),
+        ssh_deploy_keys_files: Vec::new(),
+        target_repositories: Vec::new(),
+    };
+    let probe_sess = op_session(ADMIN, "size-probe");
+    assert!(
+        std::mem::size_of_val(&node.deprovision_principal_in(
+            &req,
+            &probe_sess,
+            &deprov_probe,
+            limits
+        )) <= 8 * 1024,
+        "deprovision_principal_in future must stay boxed <= 8 KiB"
+    );
+    assert!(
+        std::mem::size_of_val(&node.reactivate_principal_in(
+            &req,
+            &probe_sess,
+            ALICE,
+            "size check".to_owned(),
+            limits,
+        )) <= 8 * 1024,
+        "reactivate_principal_in future must stay boxed <= 8 KiB"
+    );
+
+    // Create owner ADMIN (account 1) and target ALICE (account 10) in both primary and extra repos.
+    for (num, principal, login) in [(1_u64, ADMIN, "admin"), (10_u64, ALICE, "alice")] {
+        for (target_node, target_req, tag) in
+            [(&node, &req, "primary"), (&extra_node, &extra_req, "extra")]
+        {
+            let (_, out) = target_node
+                .runtime()
+                .block_on(target_node.admit_account_durable_in(
+                    target_req,
+                    &op_session(ADMIN, &format!("acct-{tag}-{num}")),
+                    &AccountCommand {
+                        number: AccountNumber::try_new(num).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: AccountAction::Create {
+                            kind: AccountKind::Human,
+                            principal,
+                            identity: AccountIdentityKey::ExternalNumericId {
+                                provider: "github".to_owned(),
+                                external_id: 5000 + num,
+                                login: login.to_owned(),
+                            },
+                        },
+                    },
+                    limits,
+                ))
+                .unwrap();
+            assert!(
+                matches!(out.outcome, DecisionOutcome::Committed { .. }),
+                "account {num} creation on {tag} failed: {:?}",
+                out.outcome
+            );
+        }
+    }
+
+    // Assign ownership to ADMIN and grant ALICE collaborator access on BOTH primary and extra repos.
+    for (target_node, target_req, repo_id, route, tag) in [
+        (&node, &req, REPO_ID, "admin/primary-collab.git", "primary"),
+        (
+            &extra_node,
+            &extra_req,
+            extra_repo_id,
+            "admin/extra-collab.git",
+            "extra",
+        ),
+    ] {
+        let (_, own_out) = target_node
+            .runtime()
+            .block_on(target_node.assign_repository_owner_in(
+                target_req,
+                &op_session(ADMIN, &format!("own-repo-{tag}")),
+                repo_id,
+                AccountNumber::try_new(1).unwrap(),
+                route.to_owned(),
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(own_out.outcome, DecisionOutcome::Committed { .. }));
+        let (_, g_out) = target_node
+            .runtime()
+            .block_on(target_node.grant_repository_collaborator_in(
+                target_req,
+                &op_session(ADMIN, &format!("grant-alice-{tag}")),
+                repo_id,
+                AccountNumber::try_new(10).unwrap(),
+                CollaboratorPermission::Write,
+                None,
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(g_out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    drop(extra_req);
+    extra_node.shutdown().unwrap();
+
+    // Configure capacity quota with active_agent_credentials_cap = 1 and issue 1 agent cred for ALICE.
+    let store = fgit_node::CapacityQuotaStore::open(cap_dir).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            fgit_node::AccountCapacityCaps {
+                active_agent_credentials_cap: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let now = now_secs();
+    let _cred = node
+        .runtime()
+        .block_on(node.create_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "alice-agent-sync"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::try_new(10).unwrap(),
+                agent_principal: AGENT_ALICE,
+                issued_at: now,
+                expires_at: now + 3600,
+                operations: ISSUES_READ,
+                source_scope: None,
+            },
+            limits,
+        ))
+        .expect("issue agent credential for Alice");
+    assert_eq!(
+        store
+            .read_account_usage(ALICE)
+            .unwrap()
+            .active_agent_credentials,
+        1
+    );
+
+    // Single deprovision of ALICE must revoke collaborator grants across BOTH primary and extra repos AND sync capacity quota to 0!
+    let receipt = node
+        .runtime()
+        .block_on(node.deprovision_principal_in(
+            &req,
+            &op_session(ADMIN, "deprov-alice-multi"),
+            &DeprovisionPrincipalRequest {
+                target_principal: ALICE,
+                reason: "multi-repo offboarding".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: vec![fgit_node::DeprovisionTargetRepository {
+                    storage_root: extra_root.clone(),
+                    tenant_id: TENANT,
+                    repository_id: extra_repo_id,
+                    object_format: GitHashAlgorithm::Sha1,
+                }],
+            },
+            limits,
+        ))
+        .expect("deprovision of Alice across primary + extra repos must succeed");
+    assert!(receipt.receipt.is_complete());
+    let collab_revocations = receipt
+        .receipt
+        .revoked_credentials
+        .iter()
+        .filter(|e| e.kind == DeprovisionedCredentialKind::RepositoryCollaborator)
+        .count();
+    assert_eq!(
+        collab_revocations, 2,
+        "collaborator grants on both primary and extra repos must be revoked: {:?}",
+        receipt.receipt.revoked_credentials
+    );
+    assert_eq!(
+        store
+            .read_account_usage(ALICE)
+            .unwrap()
+            .active_agent_credentials,
+        0,
+        "deprovisioning must sync capacity-quota active_agent_credentials count to 0"
+    );
+
+    // Reactivation must reject control characters in idempotency key and sanitize overlong/control reasons.
+    let bad_key_err = node
+        .runtime()
+        .block_on(node.reactivate_principal_in(
+            &req,
+            &op_session(ADMIN, "bad\nkey"),
+            ALICE,
+            "return".to_owned(),
+            limits,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(bad_key_err, PrincipalDeprovisionRefusal::InvalidInput(_)),
+        "control char in reactivation idempotency key must fail InvalidInput, got {bad_key_err:?}"
+    );
+
+    let overlong_reason = format!("rehire\r\n{}", "x".repeat(400));
+    let react = node
+        .runtime()
+        .block_on(node.reactivate_principal_in(
+            &req,
+            &op_session(ADMIN, "react-alice-sanitized"),
+            ALICE,
+            overlong_reason,
+            limits,
+        ))
+        .expect("reactivation with sanitized overlong/control reason must succeed");
+    assert!(!react.record.reason.chars().any(char::is_control));
+    assert!(react.record.reason.len() <= fgit_forge::event::principal_lifecycle::MAX_REASON_BYTES);
+
+    // After reactivation, ALICE can issue a fresh agent credential within cap = 1 (proving quota freed).
+    let _cred_after = node
+        .runtime()
+        .block_on(node.create_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "alice-agent-after-react"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::try_new(10).unwrap(),
+                agent_principal: AGENT_ALICE,
+                issued_at: now + 10,
+                expires_at: now + 3600,
+                operations: ISSUES_READ,
+                source_scope: None,
+            },
+            limits,
+        ))
+        .expect(
+            "re-issuing agent credential after deprovision+reactivation must succeed within cap=1",
+        );
+    assert_eq!(
+        store
+            .read_account_usage(ALICE)
+            .unwrap()
+            .active_agent_credentials,
+        1
+    );
+
+    drop(req);
+    node.shutdown().unwrap();
+}

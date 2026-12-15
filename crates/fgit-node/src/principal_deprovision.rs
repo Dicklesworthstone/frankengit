@@ -589,11 +589,39 @@ fn verify_derived_file_clean(
     failures: &mut Vec<ContainmentFailureEntry>,
 ) {
     let location = format!("file:{}", path.display());
-    let Ok(text) = read_bounded_regular_file(path) else {
-        return;
+    let text = match read_bounded_regular_file(path) {
+        Ok(text) => text,
+        Err(err) => {
+            if !failures
+                .iter()
+                .any(|f| f.kind == kind.credential_kind() && f.location == location)
+            {
+                failures.push(ContainmentFailureEntry {
+                    kind: kind.credential_kind(),
+                    id_digest: encode_hex(&sha256_digest(location.as_bytes())),
+                    location,
+                    reason: format!("unable to verify derived credential file: {err}"),
+                });
+            }
+            return;
+        }
     };
-    let Ok((remaining, _)) = filter_derived_file_entries(kind, &text, target_principal) else {
-        return;
+    let (remaining, _) = match filter_derived_file_entries(kind, &text, target_principal) {
+        Ok(res) => res,
+        Err(err) => {
+            if !failures
+                .iter()
+                .any(|f| f.kind == kind.credential_kind() && f.location == location)
+            {
+                failures.push(ContainmentFailureEntry {
+                    kind: kind.credential_kind(),
+                    id_digest: encode_hex(&sha256_digest(location.as_bytes())),
+                    location,
+                    reason: format!("unable to parse derived credential file during verify: {err}"),
+                });
+            }
+            return;
+        }
     };
     for digest in remaining {
         if !failures
@@ -909,6 +937,16 @@ impl OneNode {
         params: &DeprovisionPrincipalRequest,
         limits: AdmissionLimits,
     ) -> Result<PrincipalDeprovisionReceipt, PrincipalDeprovisionRefusal> {
+        Box::pin(self.deprovision_principal_inner_in(request, session, params, limits)).await
+    }
+
+    async fn deprovision_principal_inner_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        params: &DeprovisionPrincipalRequest,
+        limits: AdmissionLimits,
+    ) -> Result<PrincipalDeprovisionReceipt, PrincipalDeprovisionRefusal> {
         let authenticated =
             session
                 .authenticated_session()
@@ -1142,66 +1180,13 @@ impl OneNode {
         .await?;
 
         // 2E. Canonical Repository Collaborator Grants on primary node.
-        let all_access = self.read_all_repository_access_in(request).await?;
-        for access_snap in all_access {
-            if let Some(grant) = access_snap
-                .collaborators
-                .values()
-                .find(|g| g.principal == target)
-                .cloned()
-            {
-                let sub = derive_sub_session(
-                    authenticated,
-                    &format!("collab:{}:{}", access_snap.repository_id, grant.account),
-                );
-                let cmd = RepositoryAccessCommand {
-                    repository_id: access_snap.repository_id,
-                    expected_version: ExpectedVersion::Exactly(access_snap.version),
-                    action: RepositoryAccessAction::RevokeCollaborator {
-                        account: grant.account,
-                    },
-                };
-                let digest = encode_hex(&sha256_digest(
-                    format!("collab:{}:{}", access_snap.repository_id, grant.account).as_bytes(),
-                ));
-                let location = format!(
-                    "canonical:repo-access/{}/account/{}",
-                    access_snap.repository_id, grant.account
-                );
-                match self
-                    .admit_repository_access_durable_in(request, &sub, &cmd, limits)
-                    .await
-                {
-                    Ok((_, outcome))
-                        if matches!(outcome.outcome, DecisionOutcome::Committed { .. }) =>
-                    {
-                        revoked.push(RevokedCredentialEntry {
-                            kind: DeprovisionedCredentialKind::RepositoryCollaborator,
-                            id_digest: digest,
-                            label: grant.permission.as_str().to_owned(),
-                            location,
-                            revoked_at: now,
-                        });
-                    }
-                    Ok((_, outcome)) => {
-                        failures.push(ContainmentFailureEntry {
-                            kind: DeprovisionedCredentialKind::RepositoryCollaborator,
-                            id_digest: digest,
-                            location,
-                            reason: format_refused_outcome(&outcome.outcome),
-                        });
-                    }
-                    Err(err) => {
-                        failures.push(ContainmentFailureEntry {
-                            kind: DeprovisionedCredentialKind::RepositoryCollaborator,
-                            id_digest: digest,
-                            location,
-                            reason: err.to_string(),
-                        });
-                    }
-                }
-            }
-        }
+        self.revoke_canonical_collaborators_for_principal(
+            request,
+            &primary_fanout,
+            &mut revoked,
+            &mut failures,
+        )
+        .await?;
 
         // 2F. Team memberships FIRST (before removing org memberships, since org
         //     owner permissions govern teams).
@@ -1381,7 +1366,15 @@ impl OneNode {
                     )
                     .await?;
                 extra_node
-                    .verify_no_live_credentials_remain(&extra_req, target, &mut failures)
+                    .revoke_canonical_collaborators_for_principal(
+                        &extra_req,
+                        &extra_fanout,
+                        &mut revoked,
+                        &mut failures,
+                    )
+                    .await?;
+                extra_node
+                    .verify_no_live_credentials_remain(&extra_req, target, &repo_tag, &mut failures)
                     .await
             });
             drop(extra_req);
@@ -1421,7 +1414,7 @@ impl OneNode {
 
         // 3. Post-fan-out live verification pass: assert ZERO active credentials
         //    or memberships remain on canonical state or derived files.
-        self.verify_no_live_credentials_remain(request, target, &mut failures)
+        self.verify_no_live_credentials_remain(request, target, "primary", &mut failures)
             .await?;
         for http_file in &params.http_credentials_files {
             verify_derived_file_clean(
@@ -1438,6 +1431,19 @@ impl OneNode {
                 target,
                 &mut failures,
             );
+        }
+
+        // Sync capacity-quota active agent credential count if configured so
+        // usage views and agent credential caps immediately reflect revocations.
+        if let Ok(Some(store)) = self.open_capacity_quota_store()
+            && let Ok(all_agents) = self.read_agent_credentials_in(request).await
+        {
+            let active = all_agents
+                .iter()
+                .filter(|c| c.grant.sponsor == target && !c.revoked && c.grant.expires_at > now)
+                .count();
+            let _ = store
+                .record_active_agent_credentials(target, u64::try_from(active).unwrap_or(u64::MAX));
         }
 
         // 4. Durably commit the canonical receipt into `PrincipalLifecycle(target)`.
@@ -1500,12 +1506,35 @@ impl OneNode {
         reason: String,
         limits: AdmissionLimits,
     ) -> Result<PrincipalReactivationReceipt, PrincipalDeprovisionRefusal> {
+        Box::pin(self.reactivate_principal_inner_in(
+            request,
+            session,
+            target_principal,
+            reason,
+            limits,
+        ))
+        .await
+    }
+
+    async fn reactivate_principal_inner_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        target_principal: PrincipalId,
+        reason: String,
+        limits: AdmissionLimits,
+    ) -> Result<PrincipalReactivationReceipt, PrincipalDeprovisionRefusal> {
         let authenticated =
             session
                 .authenticated_session()
                 .ok_or(PrincipalDeprovisionRefusal::Transport(Box::new(
                     NodeReceiveTransportRefusal::Unauthenticated,
                 )))?;
+        if target_principal.as_bytes() == &[0; 16] {
+            return Err(PrincipalDeprovisionRefusal::InvalidInput(
+                "target principal cannot be zero".to_owned(),
+            ));
+        }
         let key_str = std::str::from_utf8(authenticated.client_idempotency_key().as_bytes())
             .map_err(|_| {
                 PrincipalDeprovisionRefusal::InvalidInput(
@@ -1513,6 +1542,14 @@ impl OneNode {
                 )
             })?
             .to_owned();
+        if key_str.is_empty()
+            || key_str.len() > fgit_forge::event::principal_lifecycle::MAX_DEPROVISION_KEY_BYTES
+            || key_str.chars().any(char::is_control)
+        {
+            return Err(PrincipalDeprovisionRefusal::InvalidInput(
+                "idempotency key is empty, too long, or contains control characters".to_owned(),
+            ));
+        }
         self.ensure_lifecycle_operator_authorized(request, authenticated.principal_id())
             .await?;
         let Some(lifecycle) = self
@@ -1602,14 +1639,15 @@ impl OneNode {
             restored_teams.push(team_number);
         }
 
+        let sanitized_reason = sanitize_bounded_text(
+            &reason,
+            fgit_forge::event::principal_lifecycle::MAX_REASON_BYTES,
+            "principal reactivated (membership only)",
+        );
         let record = CanonicalReactivationRecord {
             idempotency_key: key_str,
             recorded_at: now,
-            reason: if reason.trim().is_empty() {
-                "principal reactivated (membership only)".to_owned()
-            } else {
-                reason
-            },
+            reason: sanitized_reason,
             restored_organisations: restored_orgs,
             restored_teams,
         };
@@ -1833,10 +1871,98 @@ impl OneNode {
         Ok(())
     }
 
+    async fn revoke_canonical_collaborators_for_principal(
+        &self,
+        request: &NodeRequestContext,
+        ctx: &FanoutRevokeContext<'_>,
+        revoked: &mut Vec<RevokedCredentialEntry>,
+        failures: &mut Vec<ContainmentFailureEntry>,
+    ) -> Result<(), NodeReceiveTransportRefusal> {
+        let all_access = self.read_all_repository_access_in(request).await?;
+        for access_snap in all_access {
+            let matching_grants: Vec<_> = access_snap
+                .collaborators
+                .values()
+                .filter(|g| g.principal == ctx.target)
+                .cloned()
+                .collect();
+            let mut access_version = access_snap.version;
+            for grant in matching_grants {
+                let sub = derive_sub_session(
+                    ctx.authenticated,
+                    &format!(
+                        "{}:collab:{}:{}",
+                        ctx.repo_tag, access_snap.repository_id, grant.account
+                    ),
+                );
+                let cmd = RepositoryAccessCommand {
+                    repository_id: access_snap.repository_id,
+                    expected_version: ExpectedVersion::Exactly(access_version),
+                    action: RepositoryAccessAction::RevokeCollaborator {
+                        account: grant.account,
+                    },
+                };
+                let digest = encode_hex(&sha256_digest(
+                    format!("collab:{}:{}", access_snap.repository_id, grant.account).as_bytes(),
+                ));
+                let location = if ctx.repo_tag == "primary" {
+                    format!(
+                        "canonical:repo-access/{}/account/{}",
+                        access_snap.repository_id, grant.account
+                    )
+                } else {
+                    format!(
+                        "canonical:{}:repo-access/{}/account/{}",
+                        ctx.repo_tag, access_snap.repository_id, grant.account
+                    )
+                };
+                match self
+                    .admit_repository_access_durable_in(request, &sub, &cmd, ctx.limits)
+                    .await
+                {
+                    Ok((_, outcome))
+                        if matches!(outcome.outcome, DecisionOutcome::Committed { .. }) =>
+                    {
+                        if let Some(next_v) = fgit_forge::aggregate::AggregateVersion::try_new(
+                            access_version.get() + 1,
+                        ) {
+                            access_version = next_v;
+                        }
+                        revoked.push(RevokedCredentialEntry {
+                            kind: DeprovisionedCredentialKind::RepositoryCollaborator,
+                            id_digest: digest,
+                            label: grant.permission.as_str().to_owned(),
+                            location,
+                            revoked_at: ctx.now,
+                        });
+                    }
+                    Ok((_, outcome)) => {
+                        failures.push(ContainmentFailureEntry {
+                            kind: DeprovisionedCredentialKind::RepositoryCollaborator,
+                            id_digest: digest,
+                            location,
+                            reason: format_refused_outcome(&outcome.outcome),
+                        });
+                    }
+                    Err(err) => {
+                        failures.push(ContainmentFailureEntry {
+                            kind: DeprovisionedCredentialKind::RepositoryCollaborator,
+                            id_digest: digest,
+                            location,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn verify_no_live_credentials_remain(
         &self,
         request: &NodeRequestContext,
         target: PrincipalId,
+        repo_tag: &str,
         failures: &mut Vec<ContainmentFailureEntry>,
     ) -> Result<(), NodeReceiveTransportRefusal> {
         let basis = self.select_head_basis_in(request, None).await?;
@@ -1896,7 +2022,7 @@ impl OneNode {
                 failures.push(ContainmentFailureEntry {
                     kind: DeprovisionedCredentialKind::PersonalAccessToken,
                     id_digest: digest,
-                    location: format!("canonical:primary:principal-token/{}", tok.number),
+                    location: format!("canonical:{repo_tag}:principal-token/{}", tok.number),
                     reason: "personal access token still live after fan-out".to_owned(),
                 });
             }
@@ -1917,7 +2043,7 @@ impl OneNode {
                 failures.push(ContainmentFailureEntry {
                     kind: DeprovisionedCredentialKind::CanonicalDeployKey,
                     id_digest: digest,
-                    location: format!("canonical:primary:deploy-key/{}", dk.number),
+                    location: format!("canonical:{repo_tag}:deploy-key/{}", dk.number),
                     reason: "deploy key still live after fan-out".to_owned(),
                 });
             }
@@ -1942,7 +2068,7 @@ impl OneNode {
                 failures.push(ContainmentFailureEntry {
                     kind: DeprovisionedCredentialKind::AgentCredential,
                     id_digest: digest,
-                    location: format!("canonical:primary:agent-credential/{}", cred.id),
+                    location: format!("canonical:{repo_tag}:agent-credential/{}", cred.id),
                     reason: "agent credential still live after fan-out".to_owned(),
                 });
             }
@@ -2004,7 +2130,7 @@ impl OneNode {
         .await
         .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
         for acc in all_access {
-            if let Some(grant) = acc.collaborators.values().find(|g| g.principal == target) {
+            for grant in acc.collaborators.values().filter(|g| g.principal == target) {
                 let digest = encode_hex(&sha256_digest(
                     format!("collab:{}:{}", acc.repository_id, grant.account).as_bytes(),
                 ));
@@ -2015,10 +2141,17 @@ impl OneNode {
                     failures.push(ContainmentFailureEntry {
                         kind: DeprovisionedCredentialKind::RepositoryCollaborator,
                         id_digest: digest,
-                        location: format!(
-                            "canonical:repo-access/{}/account/{}",
-                            acc.repository_id, grant.account
-                        ),
+                        location: if repo_tag == "primary" {
+                            format!(
+                                "canonical:repo-access/{}/account/{}",
+                                acc.repository_id, grant.account
+                            )
+                        } else {
+                            format!(
+                                "canonical:{repo_tag}:repo-access/{}/account/{}",
+                                acc.repository_id, grant.account
+                            )
+                        },
                         reason: "collaborator grant still live after fan-out".to_owned(),
                     });
                 }
