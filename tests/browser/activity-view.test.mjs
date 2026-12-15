@@ -95,13 +95,43 @@ test('hostile metadata is inert, and bidi formatting characters are visibly esca
 });
 test('snapshot conflict is not swallowed, retained observations remain labelled, and retry is explicit', async () => {
   const f = fixture([response(page({ has_more: true, complete: false, next_after: '1:0' })), new Response('', { status: 409 })]);
-  await f.connect(); await f.click('load'); await f.click('next');
+  await f.connect(); await f.click('load'); f.el('after').value = '8:0'; await f.click('next');
+  assert.equal(f.el('after').value, '8:0');
   assert.equal(f.requests.length, 2); assert.match(f.el('status').textContent, /snapshot moved/);
   assert.match(f.el('status').textContent, /last successful page is still displayed/); assert.match(f.el('events').textContent, /issue\/1/);
 });
+test('replacing the reader starts from zero even when a filtered page advanced the prior cursor', async () => {
+  const filtered = page({ issues_read: false, pulls_read: true, events: [], resume_after: '2:0' });
+  const f = fixture([response(filtered), response(page())]); await f.connect();
+  f.el('after').value = '2:0'; await f.click('load');
+  assert.equal(f.requests[0].url.searchParams.get('after'), '2:0');
+  f.el('token').value = 'b'.repeat(64); await f.click('connect');
+  assert.equal(f.requests.length, 1); assert.equal(f.client.page, null);
+  assert.equal(f.el('after').value, '0'); assert.equal(f.el('save').disabled, true);
+  await f.click('load');
+  assert.equal(f.requests[1].url.searchParams.get('after'), '0');
+  assert.match(f.el('events').textContent, /issue\/1/);
+});
+for (const [label, change] of [
+  ['repository incarnation', { repository_incarnation: 'replacement' }],
+  ['grants', { issues_read: false, pulls_read: true }],
+  ['profile', { disclosure_profile: 'collaboration-v2', discussions_read: true, reviews_read: false }],
+]) {
+  test(`changed ${label} retires the entered cursor before the next connection`, async () => {
+    const f = fixture([response(page()), response(page({ events: [], ...change })), response(page())]);
+    await f.connect(); await f.click('load');
+    f.el('after').value = '9007199254740993:1'; await f.click('refresh');
+    assert.equal(f.client.connected, false); assert.equal(f.el('after').value, '0');
+    assert.equal(f.el('watermark').textContent, ''); assert.equal(f.el('save').disabled, true);
+    await f.connect(); assert.equal(f.requests.length, 2); await f.click('load');
+    assert.equal(f.requests[2].url.searchParams.get('after'), '0');
+  });
+}
 for (const status of [401, 403]) {
   test(`HTTP ${status} clears rendered data and prevents export`, async () => {
-    const f = fixture([response(page()), new Response('', { status })]); await f.connect(); await f.click('load'); await f.click('refresh');
+    const f = fixture([response(page()), new Response('', { status })]); await f.connect(); await f.click('load');
+    f.el('after').value = '1:0'; await f.click('refresh');
+    assert.equal(f.el('after').value, '0');
     assert.equal(f.client.connected, false); assert.equal(f.el('events').children.length, 0); assert.equal(f.el('snapshot').textContent, '');
     assert.equal(f.el('save').disabled, true); await f.click('save'); assert.equal(f.saved.length, 0);
   });
@@ -119,6 +149,14 @@ test('cancel unblocks controls immediately; an old finally cannot clear a newer 
   assert.equal(f.el('load').disabled, true); assert.equal(f.el('events').attributes['aria-busy'], 'true');
   old.reject(new Error('late failure')); fresh.resolve(response(page())); await secondRead; await tick();
   assert.match(f.el('status').textContent, /Activity page loaded/); assert.equal(f.el('load').disabled, false);
+});
+test('cancelling a refresh preserves the selected start and the last observation for this reader', async () => {
+  const waiting = deferred(), f = fixture([response(page()), waiting.promise, response(page({ events: [], resume_after: '9:0' }))]);
+  await f.connect(); await f.click('load'); f.el('after').value = '9:0';
+  const refresh = f.click('refresh'); await tick(); await f.click('cancel'); await refresh;
+  assert.equal(f.el('after').value, '9:0'); assert.deepEqual(f.client.page, page());
+  waiting.resolve(response(page())); await tick(); await f.click('load');
+  assert.equal(f.requests[2].url.searchParams.get('after'), '9:0');
 });
 test('disconnect during a body read never permits late rows or export after reconnection', async () => {
   const pending = deferred(); let stream;

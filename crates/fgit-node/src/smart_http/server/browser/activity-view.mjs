@@ -15,6 +15,9 @@ export function mountActivity(doc, options = {}) {
   const status = text => { el.status.textContent = text; };
   function render() {
     const page = client.page, connected = client.connected;
+    // The client also disconnects on a refused read or a scope change. A
+    // cursor from that reader can skip newly visible events for the next one.
+    if (!connected) el.after.value = '0';
     el.connect.disabled = busy; el.token.disabled = busy; el.profile.disabled = busy || connected;
     for (const id of ['after', 'limit', 'wait', 'load']) el[id].disabled = busy || !connected;
     el.next.disabled = busy || !connected || !page?.has_more;
@@ -59,12 +62,14 @@ export function mountActivity(doc, options = {}) {
     }
   }
   function disconnect() {
-    revision++; busy = false; client.disconnect(); el.token.value = ''; el.after.value = '0';
+    revision++; busy = false; client.disconnect(); el.token.value = '';
     status('Disconnected. Credentials and activity observations cleared.'); render();
   }
   el.connect.addEventListener('click', () => {
     if (busy) return;
     revision++; const token = el.token.value; el.token.value = '';
+    // Connect can replace a reader without an intervening disconnected render.
+    el.after.value = '0';
     try { client.connect(token, { profile: el.profile.value || 'issues-pulls-v1' }); status('Credential held in memory. Load a page to authenticate its activity grants.'); }
     catch (error) { status(error.message); }
     render();
