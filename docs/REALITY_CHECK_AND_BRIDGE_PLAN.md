@@ -1,5 +1,205 @@
 # FrankenGit reality check and bridge plan
 
+## December 14, 2026 — release decision at `80d0290db`
+
+**Hold the pre-1.0 single-node release.** A team can push with stock Git, refresh a pull request, require a check for that exact tip and land it in a controlled local run. An operator can restore selected authority data and exercise real repair. The open question for a prospective user is whether the **same supported installation** survives an interrupted check, an ambiguous write, credential revocation and loss of the original host. The evidence below covers separate parts of that journey. No production deployment, 1.0 completion or release date follows from it.
+
+This update to `frankengit-65fe` is for the release owner and independent batch verifier. It supersedes the December 11 scheduling and release counts. Keep the earlier failures for comparison. Replace this decision when one named clean candidate has run the controls and recovery paths below. The underlying defects include a broken discovery set, an observed page-generation outage and performance checks that accept incorrect results.
+
+Across the [48 outcomes](#current-decision-for-each-of-the-48-outcomes), 34 are partial, six blocked, five unproven and three have observed failures at the boundary being assessed. The failures concern release discovery, performance comparisons and page refresh. These are judgments about whole outcomes. The [12 local runs](#from-one-working-operation-to-one-supported-installation) completed 305 harness assertions against one prebuilt executable. That gives concrete reasons to keep building on the current design. The [work order](#work-order-for-the-release-owner-and-batch-verifier) starts with failures that prevent a user from seeing an up-to-date installation or a verifier from testing the candidate.
+
+The release checks were repeated after the planning changes. The same nine owners remained unfinished, discovery reported the same two sets, and all 22 driver fixtures completed again. Manifest SHA-256 was `ca26c782d229d78cd4f36e445701d01b1ba889d7a7084145e582d0130fb15211` and bindings SHA-256 was `ef1caf34b6c7fc875498d907e68ecbfba2c64941aa7d01be3c90e5936d724453`.
+
+### What the candidate would have to clear
+
+| Question | December 11 | December 14 | Consequence |
+| --- | ---: | ---: | --- |
+| Retained single-node owners still unfinished | 10 | 9 of 45 | The other 36 have closed records. Those decisions do not qualify a new executable. |
+| Required scripts absent | 11 | 7 of 58 | The graph-only check exits 1 with `manifest_missing` and executes zero suites. |
+| Undeclared siblings in claimed areas | 1 | 9 | The separate discovery command exits 1 and names both sets. Fixing only the missing paths still leaves a structural failure. |
+
+The owner set comes from the [profile registry](../registries/release_profiles.tsv). The [manifest](../scripts/e2e/manifests/single-node.tsv) and [reviewed bindings](../scripts/e2e/manifests/single-node.bindings.tsv) now distinguish claim, execution method, target and attribution. The December 11 owner-swap result is historical. All 22 local [driver tests](../scripts/test_verify_release_single_node.py) completed successfully with the distributed discovery change present (committed in `80d0290db` during this review). The negative controls include swapped owners, unknown values, wrong targets and changed bindings. These fixtures exercise the driver. They provide zero candidate suite results.
+
+| Missing path under `scripts/e2e/suites/` | Owner | What must actually run |
+| --- | --- | --- |
+| `adr/adr0010_reconciliation.sh` | `.4.84` open | Resolve the toolchain evaluation conflict under the single-checkout rule. Replay compatibility, determinism and performance on an intentionally selected dated pin. |
+| `release/fast_lane_baseline.sh` | `.4.82` rework | Demonstrate the current fast baseline and its failure control on the assembled revision. |
+| `policy/degradation_matrix.sh` | FG-088 open | Exercise each [degraded mode](../ARCHITECTURE.md#20-degradation-matrix) and recovery. Include authority loss and an unresolved higher acknowledged root. |
+| `raptorq/raptorq_failure_domain.sh` | FG-077.1 closed | Compare custody, device independence, key loss and corruption requirements against the existing hardening campaign. Reconcile its exact identity and binding only after that comparison. |
+| `recovery/doctor_evidence.sh` | FG-051b open | Diagnose a damaged installation with a known cause and demonstrate safe recovery beside the healthy case. |
+| `release/compat_ledger.sh` | FG-090 open | Consume actual supported Git/API results. Remove or alter one input and refuse the affected claim. |
+| `workflow/merge_queue_races.sh` | FG-083b open | Race a tested candidate against target movement, changed approvals and queue reordering. Recover the original outcome after reply loss. |
+
+The other three outstanding owners **have paths**. FG-019c and FG-046b are in rework for receive and webhook evidence. FG-035 still needs a complete DSR target attempt. Retain original failures, drain on interruption and rerun the real affected suites. The [full and release functions](../scripts/verify.sh#L213-L236) still have explicit dormant exits. A prerequisite can fail first. The public [release listing](https://api.github.com/repos/Dicklesworthstone/frankengit/releases) returned HTTP 200 and an empty array during this review. That says nothing about private builds. Any publication still requires an exact, signed local manifest, last, and the declared native target evidence. Keep the four exclusions explicit and retain `LicenseRef-MIT-OpenAI-Anthropic-Rider` on every asset.
+
+### Why the open queue cannot finish this by itself
+
+At intake the tracked export had SHA-256 `1a1eae3d5114888ac6e25e979051388fc152626b1dc69d43c786e9ab74d3581c`. Authoritative `br list -a --no-db --limit 0 --json` returned 877 live records. Of these, 677 were closed, 110 open, 19 in progress, 23 awaiting batch verification, 21 in rework, 22 blocked and five deferred. The compatibility view also counted 25 tombstones. Seven unassigned IDs appeared in `br ready`, versus 31 advisory recommendations counted as actionable. Neither queue is a measure of product completion.
+
+I followed only blocking prerequisites from each of the [48 original anchors](#how-to-close-each-gap), including the anchor itself and stopping at closed records. **33** paths encounter unfinished work outside open and in-progress, **nine** stay inside those states and **six** start at a closed record (1, 16, 21, 22, 44, 45). A closed anchor can still leave major integration work. For example, FG-077.1 is closed while its required path is missing. No entire goal lacked a related record. Specific acceptance conditions below lacked an owner or an effective check.
+
+The nine retained owners reach **27 distinct unfinished records** including themselves. Sixteen are open, five in rework, four in progress, one pending batch and one blocked. Only `frankengit-fg093-projection-substrate-1pu5` intersected the seven unassigned ready IDs. The limiting work is distributed across existing assignees, the verifier and owner decisions.
+
+Two prerequisites deserve an explicit decision under `frankengit-pss8`. FG-088 depends on FG-036 which depends on FG-036b. FG-090 depends on FG-053. Distributed faults and LFS therefore still affect scheduling even though neither is a single-node claim. Both chains reach CG5. No unfinished path from the retained set to networked ATP or the cross-tenant campaign appeared under the same rule. The [December 9 decision](SINGLE_NODE_RELEASE_PROFILE.md) defines the direct set. Preserve all edges and obligations pending a ruling. A scheduling dependency grants no additional product claim.
+
+### New observations that change the order of work
+
+**1. Give every discovered suite a reviewed disposition.** At `80d0290db` the nine undeclared paths below are relative to `scripts/e2e/suites/`.
+
+| Area | Scripts without a matching entry | Review before registration |
+| --- | --- | --- |
+| account_security, security | `ssh_deploy_key_identity_guard.sh`, `principal_deprovision.sh`, `private_read_surfaces.sh` | Confirm principal revocation and denied read coverage in the relevant served profiles. |
+| forge, node | `account_export_reimport.sh`, `graph_views_nb10.sh` | Check account history and generation/disclosure coverage against the exact named owner. |
+| transport | `fgit_ssh_ucr22.sh`, `ssh_multi_repo_routing.sh` | The exported-boundary consumer script invokes Cargo and lacks the standard suite declarations. Keep that evidence distinct from a live multi-repository SSH test. |
+| treefs | `shared_host_materialization.sh` | Distinguish shared-block accounting under a trusted UID from hostile process isolation. |
+| repair | `raptorq_hardening_e2e.sh` | This is the same owner as the missing RaptorQ row. Do not count two independent unimplemented features or grant automatic equivalence. |
+
+The repair overlap is testable. The existing script [chooses its execution method](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh#L468-L484). With the executable below it recovered a byte-identical bundle, checked 12 cloned blobs per format through the pinned Git oracle and recorded key revocation and erasure checks. Its terminal still cannot satisfy a different suite ID. Compare the two contracts, including actual failure-domain separation, and retain a negative control that moves the script without updating its reviewed binding. Re-run discovery before compiling any candidate. A blanket `optional` change would conceal missing proof.
+
+**2. Restore page generation without weakening publication policy.** The [generator](../web/src/viewer/generate.ts#L135) obtains a permit [before opening its store](../web/src/viewer/publication.ts#L18-L23). At 19:03:50 and 19:19:36 EST the user service logged a visibility refusal and failure for both `frankengit-forge` and `frankengit-forge-asupersync`. This differs from the older whole-tree 404 reported on `br5r`. The current [permit check](../web/src/visibility.ts#L129-L179) returns the same absence on a local binding problem, failed request, malformed response or genuine policy denial. The logs identify the stopping point only. Local Bun 1.4.5 viewer tests completed 32/32 at `80d0290db`, including controlled public and denied generation. They cannot establish live freshness.
+
+Give the authorized operator a bounded reason and a safe next action (`frankengit-t4u1`). Keep public responses indistinguishable. Test old/new server and generator combinations during rotation, with a private transition between writes. Require current authority before retry. The operator still owns recovery of both installations on `br5r`. Verify the rendered revision and freshness independently after a successful run. This assessment read service status and logs only.
+
+**3. Prove that the performance lane can detect a wrong answer.** All ten [targets](../registries/performance_targets.tsv) are specified, pending ratification. The [four unit tests](../scripts/e2e/suites/benchmark/test_perf_targets.py) ran successfully at `80d0290db`. The cases below use the actual comparison statements extracted without edits from [perf_targets.py](../scripts/e2e/suites/benchmark/perf_targets.py) (SHA-256 `01d0623d59a8d19bce03d4249294dbaee5e4547e30811e6404651dc8cb3787b2`). Each trial initialized the row's Boolean to true. These controlled inputs test what the predicate rejects. They say nothing about the correctness of any actual server response.
+
+| Row and lines | Input that kept the Boolean true | Control that set it false | Work before accepting timing |
+| --- | --- | --- | --- |
+| PERF-007, 676–677 and 687–692 | Reverse 32 issues and four PRs or duplicate one identity throughout. Substitute unrelated exit 101 for the over-limit errors. | Remove one issue or allow limit 101. | Compare canonical identities, versions and exact order. Check typed failures for both lists. The 100/101 request limit differs from the 16,384-entry state bound. |
+| PERF-008, 770–775 | Repeat a `source_context_initial` packet with `files=[{}]` or identical impossible offsets. | Empty result or changed repeat. | Resolve every reported span against the authorized canonical bytes at the same generation. Test identical wrong packets as well as changed ones. |
+
+The same source compares OID sets for PERF-001, losing ref names. PERF-002 [counts local pack files](../scripts/e2e/suites/benchmark/perf_targets.py#L321-L329) or the entire objects directory. A local pack length cannot establish HTTP egress. The shell [accepts host Git](../scripts/e2e/suites/benchmark/perf_targets.sh#L33-L48), while the comparison requires a pinned, sandboxed oracle. One server also handles repeated fresh client directories. Record client and server cache state separately. Keep the raw [NEG-058](NEGATIVE_EVIDENCE_LEDGER.md) observation of 708,508 versus 67,986 bytes (10.42× against a proposed 5× ceiling on one 24-commit corpus). That earlier host-Git result justifies investigation. It cannot qualify an active target. Fix the oracle on `frankengit-nb4f` before using the numbers to choose an optimization.
+
+### From one working operation to one supported installation
+
+Reproduce on the canonical checkout. The baseline is `80d0290db61aed9f54d351ef401d4d1b6fbdeea9`, tree `c4c216c871b7ccda88b3f3a50a670aff8f1cef08`. The shared checkout was dirty and diverged from the cached remote. Its pre-existing changes include CLI, admission and proof work. The intake began one commit earlier at `c669d37ed`. The [graph-only driver](../scripts/verify_release_single_node.py) and `scripts/e2e/run_all.sh --profile single-node --list` each exited 1. The driver with `--skip-prereqs` and the diagnostic executable and digest below exited 1 with `manifest_unregistered`, seven missing, zero passed, `release_evidence=false`. The license gate exited 0 at the named revision. No Cargo union, clean native build, governed verification, DSR publication or independent review was performed here.
+
+For every row below, `FG_BIN` was a private copy of an existing Linux executable with SHA-256 `78d89699f4f7de835b5e88403e50a90e8338251c7d147c2ebef83d56479313e6`. Its build revision was not established. The source SHA above identifies the harness. Use the same Node 26.8.1 pin and verify the installed Git 2.54.0 oracle through `scripts/e2e/oracle/oracle.sh verify git-2.54.0` first. The figures are terminal assertion counts and the final event's `elapsed_ms` for one run each. All twelve terminals report containment OK, zero outstanding obligations and skipped cleanup with retained evidence. No timing here is a throughput benchmark.
+
+| Script under `scripts/e2e/suites/` | Terminal | ms | Boundary exercised |
+| --- | ---: | ---: | --- |
+| `tier-a/git_daemon_differential.sh` | 21/21 | 405751 | 18 rows, 624 checks, no harness errors. Raw loopback versus pinned Git file transport. |
+| `transport/stock_http_push_faults.sh` | 70/70 | 11290 | Two HTTP interruption boundaries and process loss with intact storage. |
+| `workflow/stock_push_landing.sh` | 3/3 | 145068 | 11 cases per hash format, including exact refreshed checks and ordered recovery. |
+| `workflow/queue_merge_service.sh` | 1/1 | 13250 | Service driver completion. Queue race acceptance remains open. |
+| `agent/source_publication.sh` | 1/1 | 26424 | Sponsored source driver. Whole-run settlement remains open. |
+| `forge/scoped_event_feed.sh` | 7/7 | 29837 | HTTP and MCP scope, pagination, append and restart. |
+| `search/initial_retrieval_cli.sh` | 64/64 | 64103 | Initial lexical and symbol retrieval. |
+| `verify/verified_blob_http.sh` | 5/5 | 5578 | HTTP blob proof flow. |
+| `recovery/authority_companions.sh` | 40/40 | 7714 | Local archive, companion handling and interrupted restore. |
+| `repair/raptorq_hardening_e2e.sh` | 12/12 | 9459 | Native hardening path, including bundle parity and key lifecycle. |
+| `operator/remote_issue.sh` | 62/62 | 119784 | Actual Node clients, native HTTP, canonical issue and inbox reads, recovery and drain in both formats. |
+| `operator/backup.sh` | 19/19 | 10902 | Export, sign, refuse a newer omitted checkpoint, restore without original paths and resume with local replicas. |
+
+Tier A `results.json` has SHA-256 `bd46ca215c6a6acade4637bb85215f0c55bacf439f86559272243f61d165c7c4`. The four recorded differences cover reachable wants, filters, HEAD deletion policy and push options. Retain those differences and the narrower transport scope in generated claims. A fault run with intact storage cannot establish disaster recovery.
+
+**The next complete demonstration** should use the same installed artifact, tenant, native OIDs, transaction keys and outside-held anchors across the team, agent and recovery runs (`.4.23`, `.4.24`, C12, `fb05`). Use a separate test repository of at least 1 GiB with at least 10,000 commits. Preserve original failures and repeat in both formats.
+
+1. Obtain the candidate from the verified installer on an empty host. Record installed hash and policy, software and schema versions. Start timing at the documented operator entry point. Repeat with a similarly named wrong executable.
+2. Import the repository, publish a sponsored binary edit, push an update and force one stale review and one wrong-tip check. Verify denied attempts cannot move the protected target. Revoke one otherwise eligible actor while the authorized control continues.
+3. Interrupt before durable intent, after the script exits, after head replacement and before the response. Recover the same sealed key, then change its body. Require one terminal decision, one atomic ref/PR result, no silent script replay, and explicit unresolved custody where completion cannot be established. Observe the original outbox obligation separately from external delivery.
+4. Restore on an independent host without the first host's database, projections, cache or secrets. Withhold the newest acknowledged root once. Refuse rollback. Restore the intact twin, rebuild derived views, compare refs, Git bytes, review and issue histories, outcomes and policy. Verify fresh credentials work and revoked credentials disclose nothing. Measure outage, operator actions, transferred bytes, rebuild work and residual obligations.
+5. Only after those comparisons, repeat the upgrade and rollback boundary, package with DSR and hand the public procedure to an unaffiliated operator. Keep the campaign separate from the 45-owner profile. This is a product acceptance sequence and grants no gate exception.
+
+### What the user-facing tests establish
+
+Run [the pinned controller](../scripts/verify_js.mjs) with Node 26.8.1 on Linux x64, once for each scope below. All three reported the dirty `80d0290db` harness. The named source SHA alone cannot reproduce uncommitted changes. These counts overlap focused reruns and should never be added together.
+
+| Scope | Result | Interpretation and next test |
+| --- | --- | --- |
+| Browser, 202 files | 5,666 successful, one skip. With Chrome supplied, 5,667 successful, zero skips. | The native browser case exercises the compact encoder. The count includes module tests. Still exercise real edit, revoked save, reconnection and mobile reads against a candidate. |
+| Scripts, 89 files | First run 1,875 successful, one failure and 12 skipped. Repeat 1,876 successful and 12 skipped. | The [backup deadline case](../scripts/tests/repository-backup-recovery-cli.test.mjs#L163-L168) expected `native_import_deadline` and got `backup_deadline`. Isolating that case produced four expected results then the mismatch again. Record when the child started and who stopped it (`5z7r`). This finding establishes neither data loss nor a faulty restore. |
+| Operator, 246 files | Both full attempts exited 124 after 600 seconds. With Git 2.54.0 available, TAP reached number 5,249, with one visible failure and no aggregate terminal. | Twelve source-edit files were reported interrupted. The supervisor observed descendants after runner exit and later reported group quiescence. Compare per-file costs and contention to an isolated control under the same enforced budget (`gbfe`). |
+| Pinned subsets | Without the fixture root, 376 failures in eight pull files reported unavailable Git. With the pin, those files completed 392/392. The 49-file suffix from `source_edit_publish` completed 1,440 with 13 skipped. | After verifying pinned Git 2.47.3, [the twelve refactoring cases](../tests/operator/source_edit_refactoring_git_oracle.test.mjs) completed 12/12 separately. The remaining skip requires a non-Linux host. Separate runs provide no replacement terminal for the 246-file profile. |
+
+In the second operator attempt [the issue test](../tests/operator/forge-issues.test.mjs#L715-L719) expected `submitted_unknown` after stalling the reply. The callback rejected `issue_operator_cancelled_or_deadline` without printing the actual state. It succeeded five times in isolation. The [operator](../scripts/lib/forge-issue-operator.mjs#L88-L143) spends the same 100 ms on preparation, token, reads and two durability barriers before sending. Capture the original phase and prove the peer received one body before demanding post-send uncertainty (`3lf8`). Retain an unsent twin. A retry must reconcile the saved key first.
+
+The twelve skipped scripts cases need `FG_NATIVE_BIN`. A focused 62-test run using the original 437,686,136-byte debug binary recorded 54 successes and eight [size refusals](../scripts/operator/source_package_native.mjs#L20-L31) before native package capture. Removing debug sections from a private copy produced 114,421,568 bytes, SHA-256 `df8677a37ba466bae6fca32a3f7feb029f6285c4fe5f9c0145a26be3fa2342c3`. At mode 0775 that copy elicited eight [ownership refusals](../scripts/operator/workflow_watch_io.mjs#L102-L107). At 0500 the expanded selection `scripts/tests/repository-backup-export*.test.mjs` and `scripts/tests/source_package_native.test.mjs` completed 115/115, including the twelve previously skipped cases. The size and mode checks behaved as specified. Preserve both controls for packaging. The transformed file is a second diagnostic artifact with no release identity.
+
+### What changed under the architecture
+
+The [README](../README.md) contains a dated October snapshot and a December 11 integration boundary. Neither is a live inventory. Its historical 5.35 GB mirror used an enlarged limit. For onboarding, test the documented defaults beside the larger envelope and retain refusals with actual byte counts. The prebuilt Tier A run above used a much smaller corpus.
+
+* **Integration progressed.** The manifest traversal including target-specific dependencies reaches 42 of 49 crates under `crates/` from `fgit-cli`. This is a source upper bound. The seven outside are benchmark, lab, object-store, porcelain, proof-bridge, slo and witness. Several are expected to be independent tools. In particular, supersede the old “library only” finding for goal 26. [The CLI](../crates/fgit-cli/src/evidence_commands.rs#L674) now calls [durable evidence import](../crates/fgit-node/src/evidence_exchange.rs#L834). [Network ATP](../crates/fgit-cli/src/bundle/atp.rs#L886) and [organization impact](../crates/fgit-node/src/org_impact.rs) also have real entry points. Check negative cases at those consumers.
+* **Capacity still matters.** The served [writer limit](../crates/fgit-node/src/lib.rs#L6983) is one. This says nothing about parallel preparation inside a writer. The [canonical codec](../crates/fgit-codec/src/canonical_state.rs) limits forge positions and outbox entries to 16,384 each. Measure hot-write service, rebuild cost and cold reopen separately. See the [scale experiments](#what-breaks-at-scale). Preserve budgets, current grant checks, exact predecessor publication, ordered effects and recovery on every comparison.
+* **There are deliberate stops.** The [transport](../crates/fgit-object-store/src/lib.rs#L184) refuses unadmitted TLS. The [runner](../crates/fgit-runner/src/lib.rs#L1150) has a trusted-host boundary. The [artifact producer](../crates/fgit-node/src/treefs_workspace/trusted_workflow/artifacts.rs#L579) emits null capsule and check IDs with reuse disabled. A supported remote store, hostile CI and safe reusable build outputs each need substantive work.
+* **Claim coverage is narrow.** The seven [claim rows](../registries/claims.tsv) have 36 matching path and SHA-256 references, including repetitions. Six rows are marked verified and one implemented. The [invariant registry](../registries/invariants.tsv) records one implemented and 16 specified. All 26 CALM operations, 25 durable object rows and eight publication primitives are marked specified. All nine graph views are marked implemented. These are recorded classifications and hash comparisons. The [proof inventory](../proofs/fg041/generated/COVERAGE_INVENTORY.md) gives two reference classes and one bounded Rust differential. HIST-04 through HIST-08 still require work, including lost replies, full admission, batching, durable crash recovery and GC/repair races. HIST-09 excludes unbounded histories and regional replication.
+* **Decisions still matter.** Respect OD-1 for owned HTTP and browser code and OD-4 for the narrow transitive probe. Keep `nightly-2026-08-31` until the dated advancement is reconciled under `.4.84` on canonical main. Escalate the §4.2.1 versus §49.10 packages and queue scope to `frankengit-audit-contract-reconcile-fjsz`. Retain both obligations pending a ruling. The release hold remains independent of that interpretation.
+
+### Current decision for each of the 48 outcomes
+
+Use the numbers with the [source, test, cost and effort table](#how-to-close-each-gap), [Plan §§4 and 7 index](#requirements-that-cut-across-product-areas) and [22 completion clauses](#execution-order-and-definition-of-done). The December 14 findings and ordering take precedence over earlier assessments. **Partial** means a real path exists with unmet acceptance. **Blocked** identifies a known refusal, missing capability or decision. **Unproven** means the reviewed evidence cannot establish the whole outcome. **Failed** marks an observed failure at the stated boundary. Each anchor is one way into the work, even if the anchor is already closed. C numbers abbreviate `frankengit-epic-zy8q.N`, .4 numbers abbreviate `frankengit-root-doctrine-x2mv.4.N`, and short IDs omit `frankengit-`.
+
+| # | User outcome | Current finding and decisive next comparison | Anchor at intake |
+| ---: | --- | --- | --- |
+| 1 | Import, retry and export | Partial. Loose and packed paths exist. Interrupt a mixed import and compare every exported ID, ref and retry outcome. | `pc9g` closed |
+| 2 | Clone, fetch and push | Partial. Tier A and HTTP interruption worked within scope. Replay all carriers, policy differences and limits on the candidate. | `.4.60` blocked |
+| 3 | Serve a team over SSH and HTTP | Partial. Test proxy and SSH routing together during key rotation, reload and drain. Include the newly discovered multi-repo consumer. | C17 open |
+| 4 | Attribute each write | Partial. Revoke a team grant between authentication and admission. Compare every endpoint and the existing-session case. | C15 open |
+| 5 | Enforce review and check rules | Partial. The stock landing run binds refreshed tips. Race a stale vote, a new tip and a late result across restart. | `.4.23` open |
+| 6 | Review, rebase and merge | Blocked. Rework the pinned merge comparison. Compare conflict classification and resulting trees under both hash formats. | `mey1` rework |
+| 7 | Retain issues and inbox history | Partial. Issue, inbox and recovery worked on small inputs. Compare every page and restart across the 4,096 and 16,384 boundaries. | `.4.7` active |
+| 8 | Reconcile events | Partial. Scoped feeds survived restart. Require durable outbox custody through a lost acknowledgement and retry. Check webhook rework separately. | `.4.52` rework |
+| 9 | Read and edit in the browser and terminal | Partial. Module coverage is substantial. Demonstrate an unsaved edit through disconnection and revoked save on real clients, including the API-only TUI. | `4stu` blocked |
+| 10 | Search current authorized state | Partial. Initial retrieval ran. Compare a complete same-generation scan with ranked and progressive results after pushes, revocation and rebuild. | `v3wo` blocked |
+| 11 | Run and settle CI | Blocked. The trusted runner is usable within its boundary. Recover interrupted attempts once, drain children and independently establish hostile isolation. | `.4.12` active |
+| 12 | Complete a sponsored change | Partial. The source driver finished. Recover sponsor, grant, effect receipts, exact bytes and verifier independence through a cancelled run. | `.4.24` open |
+| 13 | Recover after losing a host | Partial. Companion and backup runs establish local recovery. Lose the original host and measure restore against an outside-held floor. | C12 open |
+| 14 | Use off-node object storage | Blocked. Resolve TLS admission and test conditional remote writes, ambiguous responses and root-last durability against real storage. | `.4.61` open |
+| 15 | Migrate an organization | Unproven. Reconcile a repeated partial archive, issue links, discussion, identities, attachments and round-trip export against external originals. | C30 open |
+| 16 | Publish exactly one terminal decision | Partial. Replay exists. Compare decisions, ref and forge effects to a serial history under competing preparations and lost replies. | `.4.47` closed |
+| 17 | Sustain hot writes | Partial. Measure useful concurrency behind the one-writer gate. Compare ordered batch outcomes and tail latency under CAS loss. | `.4.9` active |
+| 18 | Accelerate Git transfer | Partial. TCP service is wired. Replay real path races under loss with identical closure, commitments, cancellation and accounted cost. | `.4.88` pending |
+| 19 | Share immutable workspaces | Partial. Shared-host work awaits review. Compare physical sharing and exact unchanged bases after concurrent edits, crash and export. | `.4.40` pending |
+| 20 | Explain graph decisions | Partial. Regenerate all nine declared views at a single authorized position. Require exact stable ties and decision witnesses. | `.4.64` pending |
+| 21 | Reclaim bytes safely | Partial. Recheck retention against new pins and holds at deletion. Compare restorability and actually reclaimed bytes. | `.4.10` closed |
+| 22 | Repair and compact | Partial. Hardening ran. Demonstrate independent domain loss, original commitments, interrupted activation and the required release binding. | FG-077.1 closed |
+| 23 | Verify reads independently | Partial. HTTP blob proof ran. Check wrong-head, absence, fork and stale-floor cases with a separately trusted reader. Preserve the distinction between membership and reachability. | FG-037 active |
+| 24 | Recover and bisect history | Partial. Compare bisection with full replay across checkpoint restoration and changes to disclosure policy. | FG-038c pending |
+| 25 | Adapt from measured evidence | Partial. Live telemetry code exists. Inject drift, missing support and sequence gaps. Replay fallback and drain losing paths. | `.4.88` pending |
+| 26 | Import external evidence | Partial. The CLI now reaches durable import. Change origin trust and replay stale evidence. Require all current local checks. | `.4.68` pending |
+| 27 | Reuse build results | Blocked. Bind actual toolchain, policy and inputs, then re-execute sampled hits and reject changed twins. | `.4.69` open |
+| 28 | Relate proofs to production | Partial. Extend HIST-03 through actual admission, mixed effects, shutdown and recovery. Demonstrate rejection of a known false trace. | `.4.81` active |
+| 29 | Diagnose a degraded system | Blocked. Run the missing doctor and degradation cases. Require a correct, bounded operator remedy with redacted evidence. | FG-051b open |
+| 30 | Upgrade and recover | Partial. Interrupt a supported predecessor-to-candidate transition at every write. Verify old readers, epochs and rollback refusal. | C14 open |
+| 31 | Ship with DSR | Failed. Discovery stops before the first candidate suite. Require exact native target evidence, signatures, fresh install and reconciliation. | C19 open |
+| 32 | Meet performance and cost targets | Failed oracle controls. Correct semantics, transport and storage accounting before comparing runs and asking the owner to ratify targets. | `.4.63` blocked |
+| 33 | Operate across regions | Unproven. Partition a live placement transition. Require tenant isolation, fenced owners, acknowledged-root recovery and measured failover. | FG-065 open |
+| 34 | Enforce enterprise controls | Partial. Demonstrate provision, expiry, billing and removal at actual admission with independent audit and tenant separation. | FG-101 open |
+| 35 | Publish packages and containers | Blocked. Resolve product scope. Require independent clients to publish, retrieve and verify each admitted protocol. | FG-100 open |
+| 36 | Collaborate across peers | Partial. Bundles are useful. Reconcile a partition, duplicate delivery and revoked peer under explicit trust. | FG-063 rework |
+| 37 | Queue and stack changes | Partial. Service run completed. Invalidate an exact candidate during reorder, cancellation and moving target. Require the missing race campaign. | FG-083b open |
+| 38 | Host and release this project | Failed page refresh on both installations. Prove freshness after repair, then take an ordinary change through the self-hosted release path. | `.4.25` open |
+| 39 | Enable an unaffiliated operator | Unproven. Observe an outside team migrating, serving, restoring and exporting from the published materials. Count every intervention. | `.4.65` open |
+| 40 | Meet construction and licensing rules | Partial. Local D14 check completed. Inspect actual distributed binaries, dependencies and rider, then close independent assessment findings. | `.4.66` open |
+| 41 | Use supported APIs and MCP | Partial. Compare visibility, pagination, mutation identity and refusals at one position across every promised client. | FG-096b open |
+| 42 | Use Git LFS | Partial. Exercise a stock client, interrupted transfer, retry, GC and restored companion bytes. Excluded from the narrow claim. | FG-053 open |
+| 43 | Operate a private hosted project | Unproven. Follow sign-up, signed routing and private import through revocation, cache invalidation and restart. | C46 open |
+| 44 | Install and recover | Partial. Packaging has a closed record. Require exact signed assets on empty targets, initial credential rotation and restore. | C57 closed |
+| 45 | Wake an idle repository | Partial. Validate residency policy against a cold catalog, rebuild, authorized first read and warm twin. Report real memory and tail cost. | `t82l` closed |
+| 46 | Trace organization impact | Partial. Compare pinned multi-repository paths to full traversal. Revoke one repository mid-query and reject stale continuations. | `9zbb` pending |
+| 47 | Measure agent and user outcomes | Unproven. Reconcile consented attempts, completions, retries, missing observations and review cost before claiming gains. | `t6yp` open |
+| 48 | Avoid maintenance starvation | Partial. Test foreground demand with concurrent repair, checkpoint and outbox work. Bound debt age and observe cancellation and restart. | `6cyf` pending |
+
+### Work order for the release owner and batch verifier
+
+**If the next investment is one engineering day**, restore the two failing page jobs under their existing owner and reconcile the actual suite list with its bindings. In parallel, move the ready projection work forward and have the respective assignees and verifier resolve stalled receive, webhook and workflow evidence. These choices address user-visible freshness, the first release refusal and a prerequisite shared by several later outcomes. They do not depend on choosing a new optimization. Keep the single-node release and 1.0 decisions separate.
+
+The review added seven repairs, three independent tests and one owner question, plus the assessment record. The gaps are specific to the observed cases. Retain existing acceptance and ownership for the broader work. Within each row the implementing owner also owes unit, refusal, real-path, cancellation, resource and retry tests. The separate verifier should alter one observation while holding all others constant, preserve the first failure and record exact tool and candidate digests, evidence class, timing, cleanup and outstanding obligations.
+
+| Order within each independent line of work | Who consumes the outcome | Stop or proceed |
+| --- | --- | --- |
+| Review `pss8` with the owner. In parallel, reconcile `d00k` with existing `dzam` and `d8bn`. | Existing independent rehearsal `fxol`, then C19 | Require both discovery differences empty, exact owner, method and target, one distinct terminal per required suite, and the wrong-binary and swapped-owner refusals. Keep the full 49-owner obligation. |
+| Diagnose `t4u1`, then independently rehearse `ztev`. | `br5r` and the two forge operators | Recover fresh publication with current grants. Prove a private transition cannot serve cached output, including during version skew. |
+| Establish acquisition and native timing on `5z7r`, submission timing on `3lf8`, and the complete profile under budget on `gbfe`. Then run `arji`. | The operator owner `.4.59` and backup owner `.4.21` | Interrupt a real write and backup together. Reconcile each at the correct position without repeating an effect. The [advisory plan](../scripts/bv_compat.sh) points to `.4.21` as unblocking three tasks. It is already assigned. |
+| Establish pinned measurement on `b854` before comparison repair on `nb4f`. Then independently replay `gzlq`. | `.4.63`, CG2b and the performance owner | Require planted defects to fail, paired controls to succeed, identical output and an A/A baseline. Revisit the storage overage and hot-write work only with comparable observations. |
+| Deliver the cross-product demonstration above with `fb05`. Continue `rqe2`, `wna9` and `cr3p` for load, disclosure and scale. | Release, security and adoption owners | Qualify the exact single-node artifact under its own rules. Keep broader durability, hostile execution, economics, hosted operation and independent adoption requirements for 1.0. |
+
+The three revisions to the plan connected the team change to an independent restore, challenged the measurement predicates, and added version-skew and interruption tests. Five reviews checked dependency direction, missing independent controls, the full operator deadline, test ownership and evidence boundaries, then the final graph and coverage. No further split was justified. No release owner or existing dependency changed.
+
+At the planning checkpoint, before handoff, `br` returned 889 live records and 14 unassigned ready IDs. The seven new ready IDs were `pss8`, `d00k`, `t4u1`, `b854`, `5z7r`, `3lf8` and `gbfe`. Refresh with `br ready --unassigned --no-db --json` before any claim. `scripts/bv_compat.sh` triage, plan, insights and graph reported 39 advisory actionable records, 1,069 blocking edges and no cycle. The 25 tombstones remain separate. Export status reported zero dirty records.
+
+**Inspection limits.** I read AGENTS and README in full, indexed the text of 524 tracked Markdown files (7,044,137 bytes across 3,500 sections), and reviewed the requirements, decisions and relevant technical passages. This was a selective reading of the wider corpus. I checked the 48 source and test pairs for existence and examined implementations, callers and controls, with the deepest checks on the fresh findings above. The checkout had 314 tracked suite shell files and 2,690 tracked Rust source files under crate source directories. All surveyed crate root lib/main files contained the unsafe-code prohibition. Literal source checks found no direct foreign Git invocation of the form `Command::new("git")`, explicit unsafe block, or placeholder `todo!` or `unimplemented!` macro. Rust syntax searches also found no such placeholder macros. The 74 lexical mock, stub, fake or placeholder hits include test and explanatory uses. None of these searches establishes the absence of indirect calls, behavioral stubs, unsafe transitive code or omissions. Apply the same scrutiny to new candidate artifacts before changing the decision.
+
 ## December 11, 2026 — second assessment at `fd2e274e6`
 
 **Hold release.** The protected-push path works in a bounded run. Recovery after cancellation, independent restore and candidate verification still require separate decisions. The highest-value change is to settle the original cancelled workflow once and recover the same protected change after restart. In parallel, fix suite discovery and prove that each reported result belongs to the requested executable and test. Keep the owner-approved release scope intact.
