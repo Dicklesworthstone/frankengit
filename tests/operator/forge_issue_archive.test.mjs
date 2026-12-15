@@ -259,9 +259,9 @@ for (const [name, change, message] of [
   ['mixed snapshot', (b, n) => { if (n === 2) b.snapshot_token = 'alg:2:' + '7'.repeat(64); }, /snapshot moved/i],
   ['mixed source head', (b, n) => { if (n === 2) b.source_head = 'other-head'; }, /source_head_changed/],
   ['missing listed issue', (b, n) => { if (n === 2) { b.found = false; b.issue = null; b.events = []; b.next_after_version = null; } }, /list_history_disagreement/],
-  ['HTTP 200 claiming absence', (b, n) => {
+  ['legacy HTTP 200 absence for a listed issue', (b, n) => {
     if (n === 2) { b.found = false; b.issue = null; b.events = []; b.next_after_version = null; return 200; }
-  }, /presence and HTTP status disagree/],
+  }, /list_history_disagreement/],
   ['missing history version', (b, n) => { if (n === 3) b.events[0].version++; }, /version gap/],
   ['truncated history', (b, n) => { if (n === 2) b.next_after_version = null; }, /Incomplete issue history/],
   ['changed listed snapshot', (b, n) => { if (n === 2) b.issue.title += '!'; }, /list_history_disagreement/],

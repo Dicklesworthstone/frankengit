@@ -570,7 +570,11 @@ export class IssueClient {
     const options = { after, limit, head, binding: this.#binding, unreadOnly, includeMuted };
     const page = this.#profile?.page ?? issuePage, history = this.#profile?.history ?? issueHistory;
     const checked = number === null ? page(raw, options) : history(raw.reply, number, options);
-    if (number !== null && checked.reply.found !== (raw.status === 200)) fail('Issue presence and HTTP status disagree.');
+    // Legacy histories also report validated absence with 200. Notification
+    // threads use only the native 404 envelope for absence.
+    if (number !== null && (checked.reply.found ? raw.status !== 200 : this.#notification && raw.status !== 404)) {
+      fail('Thread or history presence and HTTP status disagree.');
+    }
     this.#binding = { ...checked.binding };
     return checked;
   }
