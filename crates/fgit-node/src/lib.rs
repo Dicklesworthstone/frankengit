@@ -12416,6 +12416,24 @@ impl OneNode {
         if let Some(storage) = authenticated.capacity_storage_account() {
             return Ok((storage, write_account));
         }
+        if let Some(id_cfg) = self.service_config.identity_authority() {
+            if id_cfg.tenant_id != self.tenant_id {
+                return Err(NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                )));
+            }
+            if let Some(owner_principal) = Box::pin(self.read_configured_identity_ownership_in(
+                request,
+                id_cfg,
+                self.repository_id,
+            ))
+            .await?
+            {
+                return Ok((owner_principal, write_account));
+            }
+        }
         if let Ok(Some(ownership)) = self
             .read_repository_ownership_in(request, self.repository_id)
             .await
@@ -12430,6 +12448,70 @@ impl OneNode {
             return Ok((fallback, write_account));
         }
         Ok((write_account, write_account))
+    }
+
+    async fn read_configured_identity_ownership_in(
+        &self,
+        request: &NodeRequestContext,
+        id_cfg: &IdentityAuthorityConfig,
+        repository_id: RepositoryId,
+    ) -> Result<Option<PrincipalId>, NodeReceiveTransportRefusal> {
+        let unavailable = || {
+            NodeReceiveTransportRefusal::Admission(Box::new(
+                AdmissionError::AsyncProjectionUnavailable(
+                    RefusalCode::DurabilityProfileUnavailable,
+                ),
+            ))
+        };
+        let id_node_cfg = id_cfg.to_node_config();
+        let id_db_path =
+            authority_database_path(&id_cfg.storage_root).map_err(|_| unavailable())?;
+        let id_head_key = head_key(id_cfg.repository_id).map_err(|_| unavailable())?;
+        let mut id_store = FsqliteAuthorityStore::open(
+            request.authority(),
+            id_db_path,
+            id_node_cfg.store_instance,
+            id_node_cfg.authority_limits,
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        let result = async {
+            let fgit_authority::HeadRead::Present(receipt) =
+                fgit_authority::AsyncAuthorityStore::read_head(
+                    &id_store,
+                    request.authority(),
+                    &id_head_key,
+                )
+                .await
+                .map_err(|_| unavailable())?
+            else {
+                return Err(unavailable());
+            };
+            let current = fgit_authority::AsyncAuthorityStore::authenticate_head_receipt(
+                &id_store,
+                request.authority(),
+                &receipt,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+            let body = current.body().map_err(|_| unavailable())?;
+            let head_id = authority_head_id(&body).map_err(|_| unavailable())?;
+            let basis = PublicationBasis::new(head_id, body);
+            let is_cancelled = || false;
+            let owner = fgit_admission::merge::native::repository_ownership::read_snapshot_at(
+                &id_store,
+                request.authority(),
+                &basis,
+                repository_id,
+                &is_cancelled,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+            Ok(owner.map(|o| o.owner_principal))
+        }
+        .await;
+        let _ = id_store.close(request.authority()).await;
+        result
     }
 
     /// Phase 1 capacity reservation before Git pack quarantine (`frankengit-epic-zy8q.38`).

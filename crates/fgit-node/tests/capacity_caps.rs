@@ -2496,3 +2496,121 @@ fn http_lfs_basic_and_tus_enforce_capacity_caps_and_reconcile_zero_drift() {
     node_b.shutdown().unwrap();
     identity_node.shutdown().unwrap();
 }
+
+#[test]
+fn identity_authority_backed_collaborator_write_charges_canonical_owner_not_collaborator() {
+    let work = TempDir::new("id-auth-owner-storage");
+    let cap_dir = work.path().join("capacity-state");
+    let id_dir = work.path().join("identity");
+    let repo_a_dir = work.path().join("repo-a");
+
+    let id_cfg = IdentityAuthorityConfig::new(
+        id_dir.clone(),
+        TENANT,
+        IDENTITY_REPO,
+        GitHashAlgorithm::Sha1,
+    );
+    let identity_node = init_serving_repo(id_dir, IDENTITY_REPO, &cap_dir, None, None, None);
+    let _ = create_account_and_pat(&identity_node, 1, ALICE, "alice", 1);
+    let _ = create_account_and_pat(&identity_node, 2, BOB, "bob", 2);
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_A,
+        1,
+        RepositoryVisibility::Private,
+        "id-owner-a",
+    );
+
+    // Deliberately NO fallback_account on REPO_A: storage attribution must come
+    // directly from canonical RepositoryOwnership in the configured identity_authority
+    // (the exact path taken by SSH git-receive-pack when authenticated.capacity_storage_account is None).
+    let node_a = init_serving_repo(repo_a_dir, REPO_A, &cap_dir, None, Some(&id_cfg), None);
+    let store = CapacityQuotaStore::open(cap_dir).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let payload_1 = vec![0x5A_u8; 4_096];
+    let res1 = push_blob_loopback(
+        &node_a,
+        BOB,
+        "bob-ssh-style-1",
+        "refs/tags/collab-1",
+        &payload_1,
+    )
+    .expect("collaborator push under owner cap succeeds");
+    assert!(matches!(
+        res1.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let alice_usage = store.read_account_usage(ALICE).unwrap();
+    let bob_usage = store.read_account_usage(BOB).unwrap();
+    assert!(
+        alice_usage.total_breakdown.objects_bytes > 0,
+        "owner ALICE must be charged for collaborator BOB's push: {alice_usage:?}"
+    );
+    assert_eq!(
+        bob_usage.total_breakdown.total(),
+        0,
+        "collaborator BOB must NOT be charged stored bytes for ALICE's repo: {bob_usage:?}"
+    );
+    assert_eq!(
+        bob_usage.writes_in_window, 1,
+        "collaborator BOB's write ceiling must still track BOB's own write"
+    );
+
+    let req_a = node_a.request_context();
+    let rec = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("reconcile owner ALICE");
+    assert!(
+        rec.is_zero_drift(),
+        "owner ALICE reconcile must have zero drift after collaborator push: {rec:?}"
+    );
+
+    // Tightening ALICE's account_stored_bytes_cap MUST refuse BOB's next push with AccountStoredBytes(ALICE)!
+    let used = alice_usage.total_breakdown.total();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used + 16),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+    let payload_2 = vec![0x6B_u8; 2_048];
+    let err = push_blob_loopback(
+        &node_a,
+        BOB,
+        "bob-ssh-style-2",
+        "refs/tags/collab-2",
+        &payload_2,
+    )
+    .expect_err("collaborator push exceeding owner's cap must be refused");
+    assert!(
+        matches!(
+            err,
+            NodeReceiveTransportRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes && r.account == ALICE
+        ),
+        "expected AccountStoredBytes refusal attributed to owner ALICE, got {err:?}"
+    );
+
+    node_a.shutdown().unwrap();
+    identity_node.shutdown().unwrap();
+}

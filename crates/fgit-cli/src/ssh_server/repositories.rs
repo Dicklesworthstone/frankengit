@@ -26,6 +26,7 @@ pub(super) const USAGE: &str = "usage: fg serve-ssh <listen-address>
   --repositories-file <absolute-private-file> --host-key-file <path>
   [--canonical-deploy-keys]
   [--identity-storage-root <path> --identity-tenant <id> --identity-repository <id> [--identity-object-format sha1|sha256] | --unowned-repositories]
+  [--capacity-state-dir <path> [--capacity-account <principal-id>]]
   [--allow-receive] [--max-sessions <1..1000000>] [--max-in-flight <1..16>]
   [--continuous --stop-file <absent-path>]
   [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--processing-timeout-secs <non-zero>]
@@ -328,6 +329,8 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
                         | "--identity-tenant"
                         | "--identity-repository"
                         | "--identity-object-format"
+                        | "--capacity-state-dir"
+                        | "--capacity-account"
                         | "--max-sessions"
                         | "--max-in-flight"
                         | "--stop-file"
@@ -529,6 +532,17 @@ fn configuration(
         .with_ancestry_metadata_cache_bytes(ancestry);
     if let Some(root) = &record.lfs {
         config = config.with_receive_lfs_root(root.clone());
+    }
+    if let Some(cap_dir) = options.flags.get("--capacity-state-dir") {
+        let mut cap_cfg = fgit_node::CapacityQuotaConfig::new(PathBuf::from(*cap_dir));
+        if let Some(raw_acct) = options.flags.get("--capacity-account") {
+            let acct = fgit_types::PrincipalId::from_hex(raw_acct)
+                .map_err(|_| "invalid --capacity-account".to_owned())?;
+            cap_cfg = cap_cfg.with_fallback_account(acct);
+        }
+        config = config.with_capacity_quota(cap_cfg);
+    } else if options.flags.contains_key("--capacity-account") {
+        return Err("--capacity-account requires --capacity-state-dir".into());
     }
     Ok(config)
 }

@@ -1045,3 +1045,47 @@ fn catalog_v2_parses_per_route_identity_and_enforces_tenant_and_canonical_key_ru
         .contains("does not match route")
     );
 }
+
+#[test]
+fn capacity_quota_flags_configure_routes_and_refuse_invalid_combinations() {
+    let record = record();
+    let acct = fgit_types::PrincipalId::from_bytes([0xA1; 16]);
+    let acct_hex = acct.to_string();
+
+    let with_both = arguments(&[
+        "--capacity-state-dir",
+        "/tmp/fg-ssh-cap-state",
+        "--capacity-account",
+        &acct_hex,
+    ]);
+    let cfg = configuration(&record, &parse(&with_both).unwrap(), 2).unwrap();
+    let cap = cfg.capacity_quota().expect("capacity quota configured");
+    assert_eq!(cap.state_dir, PathBuf::from("/tmp/fg-ssh-cap-state"));
+    assert_eq!(cap.fallback_account, Some(acct));
+
+    let dir_only = arguments(&["--capacity-state-dir", "/tmp/fg-ssh-cap-state"]);
+    let cfg_dir_only = configuration(&record, &parse(&dir_only).unwrap(), 1).unwrap();
+    let cap_dir_only = cfg_dir_only
+        .capacity_quota()
+        .expect("capacity quota configured without fallback");
+    assert_eq!(cap_dir_only.fallback_account, None);
+
+    let acct_only = arguments(&["--capacity-account", &acct_hex]);
+    let err = configuration(&record, &parse(&acct_only).unwrap(), 1).unwrap_err();
+    assert!(
+        err.contains("--capacity-account requires --capacity-state-dir"),
+        "unexpected error: {err}"
+    );
+
+    let bad_acct = arguments(&[
+        "--capacity-state-dir",
+        "/tmp/fg-ssh-cap-state",
+        "--capacity-account",
+        "not-a-principal",
+    ]);
+    let err_bad = configuration(&record, &parse(&bad_acct).unwrap(), 1).unwrap_err();
+    assert!(
+        err_bad.contains("invalid --capacity-account"),
+        "unexpected error: {err_bad}"
+    );
+}
