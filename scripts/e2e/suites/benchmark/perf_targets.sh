@@ -3,7 +3,7 @@
 # (`./scripts/verify.sh perf`, `LANE-014`, `frankengit-root-doctrine-x2mv.4.63`).
 #
 # Reads `registries/performance_targets.tsv` directly and measures every row
-# (`PERF-001`..`PERF-010`) against a real prebuilt `fg` binary and pinned/host
+# (`PERF-001`..`PERF-010`) against a real prebuilt `fg` binary and pinned, sandboxed
 # `git` oracle, with an A-A control, raw samples, exact p50/p95/p99 tails,
 # equivalence oracle checks, and per-row pass/exceeded verdicts.
 #
@@ -26,24 +26,10 @@ fge_phase setup
 FG_BIN="${FG_BIN:-}"
 fge_assert_cmd PERF-LANE-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
-fge_assert_cmd PERF-LANE-002 "python3 and git are available" bash -c \
-  'command -v python3 >/dev/null && command -v git >/dev/null'
+fge_assert_cmd PERF-LANE-002 "Python and Bubblewrap are available" bash -c \
+  'command -v python3 >/dev/null && command -v bwrap >/dev/null'
 fge_context fg_digest "$(fge_digest_file "$FG_BIN")"
-
-PIN_NAME="git-2.54.0"
-PINNED_GIT="${FGIT_ORACLE_ROOT:-$HOME/.cache/frankengit/git-oracle}/installs/${PIN_NAME}/bin/git"
-if [[ -n "${GIT_ORACLE_BIN:-}" ]]; then
-  RESOLVED_GIT="$GIT_ORACLE_BIN"
-  GIT_PROVENANCE="custom-git-oracle"
-elif [[ -x "$PINNED_GIT" ]] && "$REPO_ROOT/scripts/e2e/oracle/oracle.sh" verify "$PIN_NAME" >/dev/null 2>&1; then
-  RESOLVED_GIT="$PINNED_GIT"
-  GIT_PROVENANCE="pinned-oracle-${PIN_NAME}"
-else
-  RESOLVED_GIT="git"
-  GIT_PROVENANCE="host-git"
-fi
-fge_context git_provenance "$GIT_PROVENANCE"
-fge_context git_version "$("$RESOLVED_GIT" --version)"
+fge_context required_git_pin git-2.54.0
 
 fge_assert_cmd PERF-LANE-003 "perf_targets.py unit tests pass" \
   env PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/e2e/suites/benchmark/test_perf_targets.py"
@@ -66,8 +52,6 @@ set +e
 PYTHONDONTWRITEBYTECODE=1 python3 "$REPO_ROOT/scripts/e2e/suites/benchmark/perf_targets.py" \
   --repo-root "$REPO_ROOT" \
   --fg "$FG_BIN" \
-  --git "$RESOLVED_GIT" \
-  --git-provenance "$GIT_PROVENANCE" \
   --out-json "$REPORT_JSON" \
   --out-ndjson "$SAMPLES_NDJSON" \
   "${EXTRA_ARGS[@]}" >"$RUN_LOG" 2>&1

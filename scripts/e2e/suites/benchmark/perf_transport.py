@@ -1,0 +1,409 @@
+"""Private, pinned Git clients and HTTP accounting for the single-node benchmark.
+
+Only the stock client has a loopback network namespace exception. The reference
+server runs git-http-backend as a networkless CGI over a read-only corpus.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import threading
+import time
+from urllib.parse import urlsplit
+
+PIN = "git-2.54.0"
+USER_AGENT = "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)"
+MAX_RESPONSE = 32 << 20
+MAX_HEADER = 65536
+MAX_REQUESTS = 16
+
+
+class Incomplete(RuntimeError):
+    """The comparison cannot be established from this exchange."""
+
+
+def checked_add(a: int, b: int) -> int:
+    if min(a, b) < 0 or a + b >= 1 << 64:
+        raise Incomplete("counter overflow")
+    return a + b
+
+
+def storage_counts(path: Path) -> dict:
+    """Logical file lengths and filesystem-reported allocation, once per inode."""
+    logical = allocated = 0
+    seen = set()
+    for entry in walk_files(path):
+        st = entry.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            raise Incomplete("unexpected storage entry")
+        key = (st.st_dev, st.st_ino)
+        if key not in seen:
+            seen.add(key)
+            logical = checked_add(logical, st.st_size)
+            allocated = checked_add(allocated, st.st_blocks * 512)
+    if not logical:
+        raise Incomplete("empty storage measurement")
+    return dict(logical_bytes=logical, allocated_bytes=allocated, regular_inodes=len(seen))
+
+
+def walk_files(path: Path):
+    # Path.rglob suppresses directory scan errors, which would undercount cost.
+    for entry in path.iterdir():
+        if stat.S_ISDIR(entry.lstat().st_mode):
+            yield from walk_files(entry)
+        else:
+            yield entry
+
+
+def pack_bytes(objects: Path) -> int | None:
+    sizes = [p.stat().st_size for p in (objects / "pack").glob("*.pack") if p.is_file()]
+    return sum(sizes) if sizes else None
+
+
+def capture(argv, *, timeout=120, data=None, cwd=None, env=None):
+    with subprocess.Popen(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True, cwd=cwd, env=env) as proc:
+        try:
+            out, err = proc.communicate(data, timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate(timeout=5)
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def compare_tool(installed: Path, built: Path) -> str:
+    for tool in (installed, built):
+        if tool.is_symlink() or not tool.is_file() or not os.access(tool, os.X_OK):
+            raise Incomplete(f"missing or aliased oracle tool {installed.name}")
+    sha = digest(installed)
+    if sha != digest(built):
+        raise Incomplete(f"installed oracle differs from retained build: {installed.name}")
+    return sha
+
+
+def loopback(url: str):
+    addr = urlsplit(url)
+    if (addr.scheme != "http" or not addr.port or addr.netloc != f"127.0.0.1:{addr.port}"
+            or addr.query or addr.fragment or not re.fullmatch(r"/[a-z0-9-]+\.git", addr.path)):
+        raise Incomplete("expected a numeric-loopback benchmark repository")
+    return addr
+
+
+class PinnedGit:
+    """Use a private snapshot, with no PATH or Git configuration from the caller."""
+
+    def __init__(self, repo_root: Path, root: Path, token: str):
+        if os.environ.get("GIT_ORACLE_BIN"):
+            raise Incomplete("custom Git is not a pinned benchmark oracle")
+        self.work = root / "clients"
+        self.work.mkdir()
+        self.tools = root / "tools"
+        self.tools.mkdir()
+        (self.tools / "templates").mkdir()
+        self.config = root / "client.config"
+        self.config.write_text(f"[http]\n\textraHeader = Authorization: Bearer {token}\n")
+        self.config.chmod(0o600)
+        (self.tools / "client.config").touch()
+        oracle = Path(os.environ.get("FGIT_ORACLE_ROOT") or Path.home() / ".cache/frankengit/git-oracle")
+        verifier = Path(__file__).resolve().parents[2] / "oracle/oracle.sh"
+        receipt = oracle / "installs" / PIN / "receipt.tsv"
+        result = capture([verifier, "verify", PIN], timeout=30)
+        if result.returncode:
+            raise Incomplete("Git pin verification failed: " + result.stderr.decode(errors="replace")[:512])
+        install = receipt.parent
+        build = oracle / "sources" / PIN / PIN
+        meta = dict(line.split("=", 1) for line in receipt.read_text().splitlines())
+        source = digest(oracle / "downloads" / (PIN + ".tar.xz"))
+        if source != meta["source_sha256"]:
+            raise Incomplete("pinned Git source archive mismatch")
+        self.identity = dict(pin=PIN, source_sha256=source, receipt_sha256=digest(receipt),
+                             commit=meta["commit"], build_flags=meta["build_flags"])
+        for name in ("git", "git-remote-http", "git-http-backend"):
+            src = install / ("bin" if name == "git" else "libexec/git-core") / name
+            sha = compare_tool(src, build / name)
+            dest = self.tools / name
+            shutil.copyfile(src, dest)
+            dest.chmod(0o500)
+            if digest(dest) != sha or (name == "git" and sha != meta["binary_sha256"]):
+                raise Incomplete("oracle snapshot mismatch")
+            self.identity[name + "_sha256"] = sha
+        os.link(self.tools / "git", self.tools / "git-upload-pack")
+        self.repo_root = repo_root.resolve()
+
+    def _command(self, cwd, *, network=False, readonly=False, env=None):
+        cmd = ["/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all"]
+        if network:
+            cmd.append("--share-net")
+        cmd.extend(["--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                    "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                    "--ro-bind" if readonly else "--bind", str(cwd), str(cwd),
+                    "--chdir", str(cwd), "--ro-bind", str(self.tools), "/oracle"])
+        settings = dict(PATH="/oracle", HOME="/tmp", LC_ALL="C", GIT_EXEC_PATH="/oracle",
+                        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TEMPLATE_DIR="/oracle/templates",
+                        GIT_HTTP_USER_AGENT=USER_AGENT, GIT_TERMINAL_PROMPT="0",
+                        GIT_ALLOW_PROTOCOL="http" if network else "", GIT_ASKPASS="/bin/false")
+        settings.update(env or {})
+        for k, v in settings.items():
+            cmd.extend(["--setenv", k, v])
+        if settings.get("GIT_CONFIG_GLOBAL") == "/oracle/client.config":
+            cmd += ["--ro-bind", str(self.config), "/oracle/client.config"]
+        return cmd + ["--"]
+
+    def metadata(self):
+        cmd = self._command(self.repo_root, readonly=True) + [
+            "/oracle/git", "--no-optional-locks", "-c", "core.fsmonitor=false"]
+        head = capture(cmd + ["rev-parse", "HEAD"], timeout=15)
+        state = capture(cmd + ["status", "--porcelain"], timeout=30)
+        if head.returncode or state.returncode or not re.fullmatch(rb"[a-f0-9]{40,64}\n", head.stdout):
+            raise Incomplete("unable to bind source revision and status")
+        return head.stdout.decode().strip(), bool(state.stdout)
+
+    def run(self, args, *, cwd=None, env=None, authenticated=False):
+        # Only repository-owned clone, push and fetch calls reach the network.
+        args = list(args)
+        network = args[0] in ("clone", "push", "fetch")
+        if network:
+            if args[0] == "clone":
+                loopback(args[2])
+            else:
+                # Use the validated URL directly, never a configured push URL.
+                if args[2] != "origin":
+                    raise Incomplete("unexpected benchmark remote")
+                url = self.run(["remote", "get-url", "origin"], cwd=cwd)[1].strip()
+                loopback(url)
+                args[2] = url
+                if args[0] == "fetch" and len(args) == 3:
+                    args.append("+refs/heads/*:refs/remotes/origin/*")
+        settings = dict(env or {})
+        if authenticated:
+            if not network:
+                raise Incomplete("credentials outside HTTP client")
+            settings["GIT_CONFIG_GLOBAL"] = "/oracle/client.config"
+        # No mutable project checkout or node state is exposed to these clients.
+        cmd = self._command(self.work, network=network, env=settings)
+        # The local stock receive service selects a same-origin idempotency
+        # route with an initial 307. Clone measurements never follow redirects.
+        follow = "initial" if args[0] == "push" else "false"
+        cmd.extend(["/oracle/git", "-C", str(cwd or self.work), "-c", "core.hooksPath=/dev/null",
+                    "-c", "credential.helper=", "-c", "http.proxy=", "-c", "http.followRedirects=" + follow,
+                    "-c", "gc.auto=0", "-c", "pack.threads=1", *args])
+        t0 = time.monotonic_ns()
+        proc = capture(cmd)
+        ms = max(1, (time.monotonic_ns() - t0) // 1_000_000)
+        if proc.returncode:
+            # Do not propagate request headers, credentials or remote text to the report.
+            detail = "" if network else proc.stderr.decode(errors="replace")[:400]
+            raise Incomplete(f"pinned git {args[0]} exited {proc.returncode} {detail}")
+        return 0, proc.stdout.decode(), "", ms
+
+    def backend(self, src: Path, method: str, suffix: str, body: bytes, protocol: str) -> bytes:
+        path, _, query = suffix.partition("?")
+        settings = dict(GIT_HTTP_EXPORT_ALL="1", GIT_PROJECT_ROOT=str(src.parent),
+                        PATH_INFO="/.git" + path, QUERY_STRING=query, REQUEST_METHOD=method,
+                        REMOTE_ADDR="127.0.0.1", CONTENT_LENGTH=str(len(body)),
+                        CONTENT_TYPE="application/x-git-upload-pack-request" if body else "",
+                        HTTP_GIT_PROTOCOL=protocol)
+        cmd = self._command(src.parent, readonly=True, env=settings)
+        result = capture([*cmd, "/oracle/git-http-backend"], data=body, timeout=15)
+        if result.returncode:
+            raise Incomplete(f"pinned Git HTTP backend exited {result.returncode}")
+        fields, sep, payload = result.stdout.partition(b"\r\n\r\n")
+        if not sep or fields.lower().startswith(b"status:"):
+            raise Incomplete("upstream Git CGI refused clone")
+        return (b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + fields
+                + f"\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload)
+
+
+def response_counts(response: bytes) -> dict:
+    """Count octets at HTTP/1.1, before decoding. Reject incomplete messages."""
+    head, sep, body = response.partition(b"\r\n\r\n")
+    if not sep or len(head) > MAX_HEADER or len(response) > MAX_RESPONSE:
+        raise Incomplete("incomplete or oversized HTTP response")
+    status, *lines = head.split(b"\r\n")
+    if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
+        raise Incomplete("unsuccessful clone response")
+    lengths, transfers = [], []
+    for line in lines:
+        name, colon, value = line.partition(b":")
+        if not colon or name.strip() != name:
+            raise Incomplete("bad HTTP header")
+        if name.lower() == b"content-length":
+            lengths.append(value.strip())
+        if name.lower() == b"transfer-encoding":
+            transfers.append(value.strip().lower())
+    if lengths and not transfers:
+        if len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,20}", lengths[0]) or int(lengths[0]) != len(body):
+            raise Incomplete("ambiguous or incomplete HTTP length")
+        size = len(body)
+    elif not lengths and transfers == [b"chunked"]:
+        pos = size = 0
+        while True:
+            end = body.find(b"\r\n", pos, pos + 18)
+            if end < 0 or not re.fullmatch(rb"[0-9a-fA-F]{1,16}", body[pos:end]):
+                raise Incomplete("invalid chunk size")
+            n = int(body[pos:end], 16)
+            size = checked_add(size, n)
+            pos = end + 2 + n
+            if body[pos:pos + 2] != b"\r\n":
+                raise Incomplete("truncated chunk")
+            pos += 2
+            if not n:
+                break
+        if pos != len(body):
+            raise Incomplete("unexpected bytes after chunk terminator")
+    else:
+        raise Incomplete("ambiguous or unsupported HTTP transfer")
+    return dict(http_bytes=len(response), header_bytes=len(head) + 4,
+                body_bytes=size, transfer_framing_bytes=len(body) - size)
+
+
+def response_totals(messages: list[dict]) -> dict:
+    if not 1 <= len(messages) <= MAX_REQUESTS:
+        raise Incomplete("missing or excessive HTTP exchanges")
+    totals = dict(http_bytes=0, header_bytes=0, body_bytes=0, transfer_framing_bytes=0)
+    for msg in messages:
+        for key in totals:
+            totals[key] = checked_add(totals[key], msg[key])
+    return dict(requests=len(messages), **totals)
+
+
+def fg_response(url: str, token: str):
+    endpoint = loopback(url)
+
+    def exchange(method, suffix, body, protocol):
+        # Supply the synthetic credential only to this isolated node, after
+        # reading the public clone request. Never forward client headers.
+        request = (
+            f"{method} {endpoint.path}{suffix} HTTP/1.1\r\nHost: {endpoint.netloc}\r\n"
+            f"User-Agent: {USER_AGENT}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n"
+        )
+        if protocol:
+            request += f"Git-Protocol: {protocol}\r\n"
+        if method == "POST":
+            request += ("Content-Type: application/x-git-upload-pack-request\r\n"
+                        "Accept: application/x-git-upload-pack-result\r\n"
+                        f"Content-Length: {len(body)}\r\n")
+        with socket.create_connection(("127.0.0.1", endpoint.port), timeout=10) as connection:
+            connection.sendall((request + "\r\n").encode() + body)
+            with connection.makefile("rb") as stream:
+                return stream.read(MAX_RESPONSE + 1)
+    return exchange
+
+
+class CloneMeter:
+    """One fresh anonymous loopback clone. Keep no raw header or body logs."""
+
+    def __init__(self, exchange, *, record=None, replay=None):
+        self.exchange = exchange
+        self.record = record
+        self.replay = replay
+        self.messages = []
+        self.failure = None
+        self.done = threading.Event()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.1)
+        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}/repo.git"
+        self.thread = threading.Thread(target=self._serve)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def _serve(self):
+        try:
+            while not self.done.is_set():
+                try:
+                    client, _ = self.listener.accept()
+                except TimeoutError:
+                    continue
+                with client, client.makefile("rb") as reader:
+                    client.settimeout(10)
+                    self._request(client, reader)
+        except Exception as error:
+            self.failure = error
+        finally:
+            self.listener.close()
+
+    def _request(self, client, reader):
+        if len(self.messages) >= MAX_REQUESTS:
+            raise Incomplete("too many clone requests")
+        first = reader.readline(512)
+        match = re.fullmatch(rb"(GET|POST) /repo.git(/[^ ]+) HTTP/1\.[01]\r\n", first)
+        if not match:
+            raise Incomplete("unexpected clone request")
+        method, suffix = (x.decode("ascii") for x in match.groups())
+        if (method, suffix) not in (("GET", "/info/refs?service=git-upload-pack"),
+                                    ("POST", "/git-upload-pack")):
+            raise Incomplete("unexpected clone operation")
+        protocol = ""
+        length = None
+        remaining = MAX_HEADER
+        while True:
+            line = reader.readline(remaining + 1)
+            remaining -= len(line)
+            if remaining < 0 or not line:
+                raise Incomplete("incomplete clone headers")
+            if line == b"\r\n":
+                break
+            name, _, value = line.partition(b":")
+            if name.lower() == b"content-length":
+                if length is not None or not re.fullmatch(rb"[0-9]{1,7}", value.strip()):
+                    raise Incomplete("invalid request length")
+                length = int(value.strip())
+            elif name.lower() == b"transfer-encoding":
+                raise Incomplete("unsupported clone request encoding")
+            elif name.lower() == b"git-protocol":
+                if value.strip() not in (b"version=1", b"version=2"):
+                    raise Incomplete("unsupported Git protocol")
+                protocol = value.strip().decode("ascii")
+        if (length or 0) > 1048576 or (method == "POST") != bool(length):
+            raise Incomplete("invalid clone request body")
+        body = reader.read(length or 0)
+        if len(body) != (length or 0):
+            raise Incomplete("short clone request")
+        # Stock Git varies optional capabilities with each server. In the
+        # additional paired control, drive the reference backend with the exact
+        # requests that reached fg. No authorization headers enter this trace.
+        if self.record is not None:
+            self.record.append((method, suffix, protocol, body))
+        if self.replay is not None:
+            index = len(self.messages)
+            if index >= len(self.replay) or self.replay[index][:3] != (method, suffix, protocol):
+                raise Incomplete("different clone request sequence")
+            body = self.replay[index][3]
+        response = self.exchange(method, suffix, body, protocol)
+        counts = response_counts(response)
+        client.sendall(response)
+        self.messages.append(dict(method=method, protocol=protocol, request_bytes=len(body),
+                                  request_sha256=hashlib.sha256(body).hexdigest(), **counts))
+
+    def __exit__(self, kind, exc, tb):
+        self.done.set()
+        self.thread.join(28)
+        if self.thread.is_alive():
+            raise Incomplete("clone listener failed to drain")
+        if self.failure:
+            raise self.failure
+        if kind is None and self.replay is not None and len(self.messages) != len(self.replay):
+            raise Incomplete("incomplete clone request replay")
+        if kind is None and (not self.messages or self.messages[0]["method"] != "GET"
+                             or self.messages[-1]["method"] != "POST"):
+            raise Incomplete("missing discovery or upload response")

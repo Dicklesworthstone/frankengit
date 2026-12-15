@@ -3,7 +3,7 @@
 
 Reads `registries/performance_targets.tsv` directly as its single source of
 truth and measures EVERY registered row (`PERF-001`..`PERF-010`) against a
-real prebuilt `fg` binary and pinned/host `git` oracle, with an A-A control
+real prebuilt `fg` binary and pinned, sandboxed `git` oracle, with an A-A control
 (two independent back-to-back baseline sweeps), raw samples, exact p50/p95/p99
 tails, equivalence oracle checks, and per-row pass/exceeded verdicts.
 
@@ -23,14 +23,19 @@ import math
 import os
 import platform
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import perf_transport as transport
 
 REQUIRED_COLUMNS = [
     "id",
@@ -53,7 +58,7 @@ ALLOWED_CLAIM_CLASSES = {"CLAIM-006", "CLAIM-005"}
 
 TENANT_HEX = "70707070707070707070707070707070"
 PRINCIPAL_HEX = "71717171717171717171717171717171"
-TOKEN_HEX = "a" * 64
+TOKEN_HEX = os.urandom(32).hex()
 
 
 @dataclass(frozen=True)
@@ -210,17 +215,6 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, int], extra: di
     return ok, f"observed {stat_key}={observed} {unit} vs target {op} {bound} {unit}"
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def run_cmd(
     argv: list[str],
     *,
@@ -230,14 +224,9 @@ def run_cmd(
     check: bool = True,
 ) -> tuple[int, str, str, int]:
     t0 = time.monotonic_ns()
-    proc = subprocess.run(
-        argv,
-        cwd=str(cwd) if cwd else None,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    proc = transport.capture(argv, cwd=cwd, env=env, timeout=timeout)
+    proc.stdout = proc.stdout.decode()
+    proc.stderr = proc.stderr.decode()
     elapsed_ms = max(1, (time.monotonic_ns() - t0) // 1_000_000)
     if check and proc.returncode != 0:
         raise RuntimeError(
@@ -255,39 +244,46 @@ def parse_json_line(text: str, label: str) -> dict[str, Any]:
 
 
 def git_env(author: str = "PerfBench <perf@frankengit.invalid>", ts: int = 1734177600) -> dict[str, str]:
-    env = os.environ.copy()
-    env.update(
-        {
-            "GIT_AUTHOR_NAME": author.split("<")[0].strip(),
-            "GIT_AUTHOR_EMAIL": author.split("<")[1].rstrip(">").strip(),
-            "GIT_COMMITTER_NAME": author.split("<")[0].strip(),
-            "GIT_COMMITTER_EMAIL": author.split("<")[1].rstrip(">").strip(),
-            "GIT_AUTHOR_DATE": f"{ts} +0000",
-            "GIT_COMMITTER_DATE": f"{ts} +0000",
-            "GIT_TERMINAL_PROMPT": "0",
-        }
-    )
-    return env
+    return {
+        "GIT_AUTHOR_NAME": author.split("<")[0].strip(),
+        "GIT_AUTHOR_EMAIL": author.split("<")[1].rstrip(">").strip(),
+        "GIT_COMMITTER_NAME": author.split("<")[0].strip(),
+        "GIT_COMMITTER_EMAIL": author.split("<")[1].rstrip(">").strip(),
+        "GIT_AUTHOR_DATE": f"{ts} +0000",
+        "GIT_COMMITTER_DATE": f"{ts} +0000",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
 
 
-def build_dogfood_git_repo(repo_root: Path, git_bin: str, dst: Path, obj_format: str, commits: int) -> Path:
+CORPUS_FILES = [
+    "crates/fgit-graph/src/lib.rs",
+    "crates/fgit-graph/src/generation.rs",
+    "crates/fgit-graph/src/algorithms.rs",
+    "crates/fgit-graph/src/architecture.rs",
+    "crates/fgit-graph/src/refinement.rs",
+    "crates/fgit-graph/src/temporal.rs",
+    "crates/fgit-graph/src/lexical.rs",
+]
+
+def input_digests(repo: Path) -> dict[str, str]:
+    paths = CORPUS_FILES + [
+        "Cargo.lock", "rust-toolchain.toml", "registries/performance_targets.tsv",
+        "scripts/e2e/suites/benchmark/perf_targets.py",
+        "scripts/e2e/suites/benchmark/perf_transport.py",
+        "scripts/e2e/suites/benchmark/perf_targets.sh",
+    ]
+    return {p: transport.digest(repo / p) for p in paths}
+
+
+def build_dogfood_git_repo(repo_root: Path, git: transport.PinnedGit, dst: Path, obj_format: str, commits: int) -> Path:
     """Create a deterministic multi-commit Git repository seeded with real crates/fgit-graph/src/ files."""
     dst.mkdir(parents=True, exist_ok=True)
-    init_args = [git_bin, "init", "-b", "main"]
+    init_args = ["init", "-b", "main"]
     if obj_format == "sha256":
         init_args.append("--object-format=sha256")
-    run_cmd(init_args, cwd=dst, env=git_env())
+    git.run(init_args, cwd=dst, env=git_env())
 
-    src_files = [
-        "crates/fgit-graph/src/lib.rs",
-        "crates/fgit-graph/src/generation.rs",
-        "crates/fgit-graph/src/algorithms.rs",
-        "crates/fgit-graph/src/architecture.rs",
-        "crates/fgit-graph/src/refinement.rs",
-        "crates/fgit-graph/src/temporal.rs",
-        "crates/fgit-graph/src/lexical.rs",
-    ]
-    for rel in src_files:
+    for rel in CORPUS_FILES:
         src = repo_root / rel
         out = dst / rel
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -297,40 +293,34 @@ def build_dogfood_git_repo(repo_root: Path, git_bin: str, dst: Path, obj_format:
     for i in range(1, commits + 1):
         with marker.open("a", encoding="utf-8") as fh:
             fh.write(f"revision {i}: deterministic dogfood payload line for single-node perf target measurement\n")
-        run_cmd([git_bin, "add", "."], cwd=dst, env=git_env(ts=1734177600 + i * 10))
-        run_cmd(
-            [git_bin, "commit", "-q", "-m", f"dogfood commit {i}"],
+        git.run(["add", "."], cwd=dst, env=git_env(ts=1734177600 + i * 10))
+        git.run(
+            ["commit", "-q", "-m", f"dogfood commit {i}"],
             cwd=dst,
             env=git_env(ts=1734177600 + i * 10),
         )
-    # Repack cleanly so packed .git size is an honest baseline for PERF-002 / PERF-010.
-    run_cmd([git_bin, "gc", "--aggressive", "--quiet"], cwd=dst, env=git_env())
+    # PERF-010 uses the complete packed objects directory.
+    git.run(["gc", "--aggressive", "--quiet"], cwd=dst, env=git_env())
     return dst / ".git"
 
 
-def dir_size_bytes(path: Path) -> int:
-    total = 0
-    for root, _, files in os.walk(path):
-        for name in files:
-            p = Path(root) / name
-            if p.is_file() and not p.is_symlink():
-                total += p.stat().st_size
-    return total
-
-
-def pack_bytes(objects_dir: Path) -> int:
-    """Measure raw received `.pack` payload bytes under `.git/objects/pack`, falling back to full objects dir."""
-    pack_dir = objects_dir / "pack"
-    if pack_dir.is_dir():
-        packs = [p.stat().st_size for p in pack_dir.glob("*.pack") if p.is_file()]
-        if packs:
-            return sum(packs)
-    return dir_size_bytes(objects_dir)
-
-
-def git_all_oids(git_bin: str, git_dir: Path) -> set[str]:
-    _, out, _, _ = run_cmd([git_bin, "--git-dir", str(git_dir), "rev-list", "--objects", "--all"])
+def git_all_oids(git: transport.PinnedGit, git_dir: Path) -> set[str]:
+    _, out, _, _ = git.run(["--git-dir", str(git_dir), "rev-list", "--objects", "--all"])
     return {line.split()[0] for line in out.splitlines() if line.strip()}
+
+
+def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None):
+    if dst.exists():
+        raise transport.Incomplete("clone destination is not fresh")
+    with transport.CloneMeter(exchange, record=record, replay=replay) as meter:
+        _, _, _, elapsed = git.run(["clone", "--quiet", meter.url, str(dst)])
+    _, _, _, fsck_ms = git.run(["fsck", "--strict", "--full"], cwd=dst)
+    tip = git.run(["rev-parse", "refs/heads/main"], cwd=dst)[1].strip()
+    if tip != expected_tip or git_all_oids(git, dst / ".git") != expected_oids:
+        raise transport.Incomplete("clone differs from the pinned source closure")
+    return dict(clone_ms=elapsed, fsck_ms=fsck_ms, requests_detail=meter.messages,
+                client_pack_bytes=transport.pack_bytes(dst / ".git/objects"),
+                **transport.response_totals(meter.messages))
 
 
 class SmartHttpHarness:
@@ -362,44 +352,50 @@ class SmartHttpHarness:
             "--stop-file",
             str(self.stop_file),
         ]
-        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self.url = self._wait_ready()
+        # Keep the listening receipt separate from diagnostic output. The
+        # latter must not block a busy listener on an unread pipe.
+        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, start_new_session=True)
+        try:
+            self.url = self._wait_ready()
+            transport.loopback(self.url)
+        except BaseException:
+            self.close()
+            raise
 
     def _wait_ready(self) -> str:
-        deadline = time.monotonic() + 20.0
-        lines: list[str] = []
-        assert self.proc.stdout is not None
-        while time.monotonic() < deadline:
-            line = self.proc.stdout.readline()
-            if not line:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f"fg serve-http exited early ({self.proc.returncode}): {''.join(lines)}")
-                time.sleep(0.02)
-                continue
-            lines.append(line)
-            s = line.strip()
-            if s.startswith("{") and s.endswith("}"):
-                try:
-                    rec = json.loads(s)
-                    if rec.get("type") == "smart_http_listening" and "url" in rec:
-                        return str(rec["url"])
-                except json.JSONDecodeError:
-                    pass
-        raise RuntimeError(f"Timed out waiting for smart_http_listening: {''.join(lines)}")
+        deadline = time.monotonic() + 20
+        buf = b""
+        with selectors.DefaultSelector() as sel:
+            sel.register(self.proc.stdout, selectors.EVENT_READ)
+            while sel.select(max(0, deadline - time.monotonic())):
+                chunk = os.read(self.proc.stdout.fileno(), 4096)
+                if not chunk or len(buf) + len(chunk) > 65536 or time.monotonic() >= deadline:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if line.startswith(b"{"):
+                        rec = json.loads(line)
+                        if rec.get("type") == "smart_http_listening":
+                            return rec["url"]
+        raise transport.Incomplete("fg listener did not signal readiness")
 
     def close(self) -> None:
-        self.stop_file.write_text("stop\n", encoding="utf-8")
         try:
-            self.proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
+            self.stop_file.write_text("stop\n", encoding="utf-8")
+            self.proc.communicate(timeout=10)
+            if self.proc.returncode:
+                raise transport.Incomplete(f"fg listener exited {self.proc.returncode}")
+        finally:
+            if self.proc.poll() is None:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.communicate(timeout=5)
 
 
 def measure_all_targets(
     repo_root: Path,
     fg_bin: Path,
-    git_bin: str,
+    git: transport.PinnedGit,
     rows: list[TargetRow],
     work: Path,
     *,
@@ -411,15 +407,14 @@ def measure_all_targets(
     commits = 12 if smoke else 24
 
     # Prepare deterministic SHA-1 and SHA-256 dogfood Git corpora once.
-    src_sha1_git = build_dogfood_git_repo(repo_root, git_bin, work / "corpus-sha1", "sha1", commits)
-    src_sha256_git = build_dogfood_git_repo(repo_root, git_bin, work / "corpus-sha256", "sha256", commits)
-    expected_sha1_oids = git_all_oids(git_bin, src_sha1_git)
-    upstream_pack_bytes = dir_size_bytes(src_sha1_git / "objects")
-
-    # Upstream git baseline clone bytes (cold local clone pack payload size).
-    upstream_clone_dir = work / "upstream-clone-baseline"
-    run_cmd([git_bin, "clone", "--quiet", "--no-local", str(src_sha1_git), str(upstream_clone_dir)], env=git_env())
-    upstream_clone_pack_bytes = max(1, pack_bytes(upstream_clone_dir / ".git" / "objects"))
+    src_sha1_git = build_dogfood_git_repo(repo_root, git, git.work / "corpus-sha1", "sha1", commits)
+    src_sha256_git = build_dogfood_git_repo(repo_root, git, git.work / "corpus-sha256", "sha256", commits)
+    expected_sha1_oids = git_all_oids(git, src_sha1_git)
+    baseline = transport.storage_counts(src_sha1_git / "objects")
+    baseline_pack = transport.pack_bytes(src_sha1_git / "objects")
+    if not baseline_pack:
+        raise transport.Incomplete("missing packed Git baseline")
+    expected_tip = git.run(["rev-parse", "refs/heads/main"], cwd=src_sha1_git)[1].strip()
 
     # Storage buckets per row for pass A1 and pass A2.
     samples_a1: dict[str, list[int]] = {r.row_id: [] for r in rows}
@@ -427,6 +422,7 @@ def measure_all_targets(
     oracle_ok: dict[str, bool] = {r.row_id: True for r in rows}
     oracle_detail: dict[str, str] = {r.row_id: "" for r in rows}
     extra: dict[str, dict[str, Any]] = {r.row_id: {} for r in rows}
+    aa_tips = []
     units: dict[str, str] = {
         "PERF-001": "ms",
         "PERF-002": "pct",
@@ -442,112 +438,116 @@ def measure_all_targets(
 
     for pass_idx, bucket in [(1, samples_a1), (2, samples_a2)]:
         pass_dir = work / f"pass-a{pass_idx}"
-        pass_dir.mkdir(parents=True, exist_ok=True)
-        repo_sha1_id = f"7200000000000000000000000000000{pass_idx}"
-        repo_sha256_id = f"7300000000000000000000000000000{pass_idx}"
+        pass_dir.mkdir()
+        clients = git.work / pass_dir.name
+        clients.mkdir()
+        # Identical inputs on independent stores. Keep pass labels out of Git
+        # commits, publication keys and branches so the object graphs agree.
+        repo_sha1_id = "72000000000000000000000000000001"
+        repo_sha256_id = "73000000000000000000000000000001"
         store_sha1 = pass_dir / "node-sha1"
         store_sha256 = pass_dir / "node-sha256"
 
         run_cmd([str(fg_bin), "init", str(store_sha1), TENANT_HEX, repo_sha1_id, "sha1"])
         _, imp1_out, _, _ = run_cmd(
-            [str(fg_bin), "import", str(store_sha1), TENANT_HEX, repo_sha1_id, PRINCIPAL_HEX, f"imp-sha1-a{pass_idx}", str(src_sha1_git), "--json"]
+            [str(fg_bin), "import", str(store_sha1), TENANT_HEX, repo_sha1_id, PRINCIPAL_HEX, "imp-sha1", str(src_sha1_git), "--json"]
         )
         inc1 = parse_json_line(imp1_out, "import sha1")["repository_incarnation_id"]
 
         run_cmd([str(fg_bin), "init", str(store_sha256), TENANT_HEX, repo_sha256_id, "sha256"])
         _, imp2_out, _, _ = run_cmd(
-            [str(fg_bin), "import", str(store_sha256), TENANT_HEX, repo_sha256_id, PRINCIPAL_HEX, f"imp-sha256-a{pass_idx}", str(src_sha256_git), "--json"]
+            [str(fg_bin), "import", str(store_sha256), TENANT_HEX, repo_sha256_id, PRINCIPAL_HEX, "imp-sha256", str(src_sha256_git), "--json"]
         )
         inc2 = parse_json_line(imp2_out, "import sha256")["repository_incarnation_id"]
 
         # PERF-010: Storage footprint amplification (on-disk fg store / packed .git objects) + fg estimate parity.
-        fg_store_bytes = dir_size_bytes(store_sha1)
-        amp_x100 = int(round((fg_store_bytes * 100.0) / max(1, upstream_pack_bytes)))
+        stored = transport.storage_counts(store_sha1)
+        amp_x100 = round(stored["logical_bytes"] * 100 / baseline["logical_bytes"])
         _, est_out, _, _ = run_cmd([str(fg_bin), "estimate", str(src_sha1_git), "--json"])
-        est_doc = parse_json_line(est_out, "fg estimate")
+        estimate = parse_json_line(est_out, "fg estimate")
+        extra["PERF-010"].setdefault("footprints", []).append({
+            "pass": pass_idx, "fg_store": stored, "packed_git_objects": baseline,
+            "git_pack_bytes": baseline_pack, "estimate_schema": estimate.get("schema"),
+        })
+        oracle_detail["PERF-010"] = "Logical regular-file bytes over packed Git objects, checked by fresh clone"
+
+        # Cold means a new server process and empty clone directory. OS caches
+        # remain uncontrolled. A second request on the same fg listener is a
+        # separate warm control and is never pooled into either cold percentile.
+        for i in range(iters):
+            with closing(SmartHttpHarness(fg_bin, store_sha1, TENANT_HEX, repo_sha1_id,
+                                          "sha1", inc1, pass_dir / f"cold-{i}")) as cold:
+                def reference(*args):
+                    return git.backend(src_sha1_git, *args)
+
+                upstream = clone_observation(git, clients / f"reference-{i}",
+                    reference, expected_tip, expected_sha1_oids)
+                exchange = transport.fg_response(cold.url, TOKEN_HEX)
+                sequence = []
+                served = clone_observation(git, clients / f"cold-{i}", exchange,
+                                           expected_tip, expected_sha1_oids, record=sequence)
+                matched = clone_observation(git, clients / f"paired-{i}", reference,
+                                            expected_tip, expected_sha1_oids, replay=sequence)
+                record = {"pass": pass_idx, "iteration": i, "upstream": upstream, "fg": served,
+                          "upstream_same_requests": matched,
+                          "same_request_ratio_pct": round(served["http_bytes"] * 100 / matched["http_bytes"], 4),
+                          "source_tip": expected_tip, "objects": len(expected_sha1_oids)}
+                if i == 0:
+                    record["fg_warm"] = clone_observation(
+                        git, clients / "warm", exchange, expected_tip, expected_sha1_oids)
+                extra["PERF-002"].setdefault("observations", []).append(record)
+                bucket["PERF-001"].append(served["clone_ms"])
+                bucket["PERF-002"].append(round(served["http_bytes"] * 100 / upstream["http_bytes"]))
         bucket["PERF-010"].append(amp_x100)
-        extra["PERF-010"].update(
-            {
-                "fg_store_bytes": fg_store_bytes,
-                "upstream_packed_objects_bytes": upstream_pack_bytes,
-                "estimate_schema": est_doc.get("schema"),
-            }
-        )
-        oracle_detail["PERF-010"] = f"fg_store={fg_store_bytes}B, packed_git={upstream_pack_bytes}B, fg_estimate_ok=true"
-
-        # Start Smart HTTP listeners for SHA-1 and SHA-256.
-        srv1 = SmartHttpHarness(fg_bin, store_sha1, TENANT_HEX, repo_sha1_id, "sha1", inc1, pass_dir)
-        srv2 = SmartHttpHarness(fg_bin, store_sha256, TENANT_HEX, repo_sha256_id, "sha256", inc2, pass_dir)
-        auth_cfg = ["-c", f"http.extraHeader=Authorization: Bearer {TOKEN_HEX}"]
-
-        try:
-            # PERF-001 & PERF-002: Cold clone latency and wire/egress bytes ratio vs upstream.
-            last_clone: Path | None = None
-            for i in range(iters):
-                dst = pass_dir / f"clone-{i}"
-                _, _, _, clone_ms = run_cmd(
-                    [git_bin, *auth_cfg, "clone", "--quiet", srv1.url, str(dst)],
-                    env=git_env(),
-                )
-                bucket["PERF-001"].append(clone_ms)
-                cloned_bytes = pack_bytes(dst / ".git" / "objects")
-                ratio_x100 = int(round((cloned_bytes * 100.0) / upstream_clone_pack_bytes))
-                bucket["PERF-002"].append(ratio_x100)
-                extra["PERF-002"]["fg_clone_pack_bytes"] = cloned_bytes
-                extra["PERF-002"]["upstream_clone_pack_bytes"] = upstream_clone_pack_bytes
-                run_cmd([git_bin, "fsck", "--strict", "--full"], cwd=dst, env=git_env())
-                cloned_oids = git_all_oids(git_bin, dst / ".git")
-                if cloned_oids != expected_sha1_oids:
-                    oracle_ok["PERF-001"] = False
-                    oracle_ok["PERF-002"] = False
-                last_clone = dst
-            oracle_detail["PERF-001"] = f"git fsck --strict OK; exact {len(expected_sha1_oids)} OIDs matched"
-            oracle_detail["PERF-002"] = (
-                f"fg_clone_pack={extra['PERF-002'].get('fg_clone_pack_bytes', 0)}B "
-                f"vs upstream_clone_pack={upstream_clone_pack_bytes}B; exact OID set matched"
-            )
-
+        oracle_detail["PERF-001"] = "Fresh client and server, fsck, main tip and exact reachable OIDs"
+        oracle_detail["PERF-002"] = "All HTTP response octets from discovery through clone, excluding TCP/IP"
+        with ExitStack() as servers:
+            srv1 = servers.enter_context(closing(SmartHttpHarness(
+                fg_bin, store_sha1, TENANT_HEX, repo_sha1_id, "sha1", inc1, pass_dir)))
+            srv2 = servers.enter_context(closing(SmartHttpHarness(
+                fg_bin, store_sha256, TENANT_HEX, repo_sha256_id, "sha256", inc2, pass_dir)))
+            last_clone = clients / "writer"
+            git.run(["clone", "--quiet", srv1.url, str(last_clone)], authenticated=True)
             # PERF-003 & PERF-004: Single-writer SHA-1 push admission latency + warm incremental fetch latency.
-            assert last_clone is not None
-            fetcher = pass_dir / "fetcher-sha1"
-            run_cmd([git_bin, *auth_cfg, "clone", "--quiet", srv1.url, str(fetcher)], env=git_env())
+            fetcher = clients / "fetcher-sha1"
+            git.run(["clone", "--quiet", srv1.url, str(fetcher)], authenticated=True, env=git_env())
             for i in range(iters):
                 f = last_clone / "crates/fgit-graph/src/perf_changelog.txt"
                 with f.open("a", encoding="utf-8") as fh:
-                    fh.write(f"push-sha1 pass={pass_idx} iter={i}\n")
-                run_cmd([git_bin, "add", str(f)], cwd=last_clone, env=git_env(ts=1734180000 + pass_idx * 100 + i))
-                run_cmd([git_bin, "commit", "-q", "-m", f"sha1 push {pass_idx}-{i}"], cwd=last_clone, env=git_env(ts=1734180000 + pass_idx * 100 + i))
-                _, _, _, push_ms = run_cmd([git_bin, *auth_cfg, "push", "--quiet", "origin", "main"], cwd=last_clone, env=git_env())
+                    fh.write(f"push-sha1 iter={i}\n")
+                git.run(["add", str(f)], cwd=last_clone, env=git_env(ts=1734180000 + i))
+                git.run(["commit", "-q", "-m", f"sha1 push {i}"], cwd=last_clone, env=git_env(ts=1734180000 + i))
+                _, _, _, push_ms = git.run(["push", "--quiet", "origin", "main"], cwd=last_clone, authenticated=True, env=git_env())
                 bucket["PERF-004"].append(push_ms)
 
-                _, _, _, fetch_ms = run_cmd([git_bin, *auth_cfg, "fetch", "--quiet", "origin"], cwd=fetcher, env=git_env())
+                _, _, _, fetch_ms = git.run(["fetch", "--quiet", "origin"], cwd=fetcher, authenticated=True, env=git_env())
                 bucket["PERF-003"].append(fetch_ms)
-                _, push_tip, _, _ = run_cmd([git_bin, "rev-parse", "refs/heads/main"], cwd=last_clone)
-                _, fetch_tip, _, _ = run_cmd([git_bin, "rev-parse", "refs/remotes/origin/main"], cwd=fetcher)
+                _, push_tip, _, _ = git.run(["rev-parse", "refs/heads/main"], cwd=last_clone)
+                _, fetch_tip, _, _ = git.run(["rev-parse", "refs/remotes/origin/main"], cwd=fetcher)
                 if push_tip.strip() != fetch_tip.strip():
                     oracle_ok["PERF-003"] = False
                     oracle_ok["PERF-004"] = False
-            run_cmd([git_bin, "fsck", "--strict", "--full"], cwd=fetcher, env=git_env())
+            git.run(["fsck", "--strict", "--full"], cwd=fetcher, env=git_env())
             oracle_detail["PERF-003"] = "incremental fetch tip parity + git fsck --strict OK"
             oracle_detail["PERF-004"] = "SHA-1 push committed + clone/fetch parity + fg fsck verified"
 
             # PERF-005: Single-writer SHA-256 push admission latency.
-            clone256 = pass_dir / "clone-sha256"
-            run_cmd([git_bin, *auth_cfg, "clone", "--quiet", srv2.url, str(clone256)], env=git_env())
+            clone256 = clients / "clone-sha256"
+            git.run(["clone", "--quiet", srv2.url, str(clone256)], authenticated=True, env=git_env())
             for i in range(iters):
                 f = clone256 / "crates/fgit-graph/src/perf_changelog.txt"
                 with f.open("a", encoding="utf-8") as fh:
-                    fh.write(f"push-sha256 pass={pass_idx} iter={i}\n")
-                run_cmd([git_bin, "add", str(f)], cwd=clone256, env=git_env(ts=1734181000 + pass_idx * 100 + i))
-                run_cmd([git_bin, "commit", "-q", "-m", f"sha256 push {pass_idx}-{i}"], cwd=clone256, env=git_env(ts=1734181000 + pass_idx * 100 + i))
-                _, _, _, push256_ms = run_cmd([git_bin, *auth_cfg, "push", "--quiet", "origin", "main"], cwd=clone256, env=git_env())
+                    fh.write(f"push-sha256 iter={i}\n")
+                git.run(["add", str(f)], cwd=clone256, env=git_env(ts=1734181000 + i))
+                git.run(["commit", "-q", "-m", f"sha256 push {i}"], cwd=clone256, env=git_env(ts=1734181000 + i))
+                _, _, _, push256_ms = git.run(["push", "--quiet", "origin", "main"], cwd=clone256, authenticated=True, env=git_env())
                 bucket["PERF-005"].append(push256_ms)
-            run_cmd([git_bin, "fsck", "--strict", "--full"], cwd=clone256, env=git_env())
-            _, tip256, _, _ = run_cmd([git_bin, "rev-parse", "refs/heads/main"], cwd=clone256)
-            verify256 = pass_dir / "verify-sha256"
-            run_cmd([git_bin, *auth_cfg, "clone", "--quiet", srv2.url, str(verify256)], env=git_env())
-            run_cmd([git_bin, "fsck", "--strict", "--full"], cwd=verify256, env=git_env())
-            _, roundtrip_tip256, _, _ = run_cmd([git_bin, "rev-parse", "refs/heads/main"], cwd=verify256)
+            git.run(["fsck", "--strict", "--full"], cwd=clone256, env=git_env())
+            _, tip256, _, _ = git.run(["rev-parse", "refs/heads/main"], cwd=clone256)
+            verify256 = clients / "verify-sha256"
+            git.run(["clone", "--quiet", srv2.url, str(verify256)], authenticated=True, env=git_env())
+            git.run(["fsck", "--strict", "--full"], cwd=verify256, env=git_env())
+            _, roundtrip_tip256, _, _ = git.run(["rev-parse", "refs/heads/main"], cwd=verify256)
             if roundtrip_tip256.strip() != tip256.strip():
                 oracle_ok["PERF-005"] = False
             oracle_detail["PERF-005"] = "SHA-256 push committed + fresh clone round-trip tip parity + git/fg fsck verified"
@@ -556,20 +556,20 @@ def measure_all_targets(
             writers = 4
             writer_clones: list[tuple[int, Path, str]] = []
             for w in range(writers):
-                wdir = pass_dir / f"writer-{w}"
-                run_cmd([git_bin, *auth_cfg, "clone", "--quiet", srv1.url, str(wdir)], env=git_env())
-                branch = f"agent-lane-{pass_idx}-{w}"
-                run_cmd([git_bin, "checkout", "-q", "-b", branch], cwd=wdir, env=git_env())
+                wdir = clients / f"writer-{w}"
+                git.run(["clone", "--quiet", srv1.url, str(wdir)], authenticated=True, env=git_env())
+                branch = f"agent-lane-{w}"
+                git.run(["checkout", "-q", "-b", branch], cwd=wdir, env=git_env())
                 wf = wdir / f"lane_{w}.txt"
-                wf.write_text(f"concurrent writer {w} pass {pass_idx}\n", encoding="utf-8")
-                run_cmd([git_bin, "add", str(wf)], cwd=wdir, env=git_env(ts=1734182000 + w))
-                run_cmd([git_bin, "commit", "-q", "-m", f"writer {w}"], cwd=wdir, env=git_env(ts=1734182000 + w))
+                wf.write_text(f"concurrent writer {w}\n", encoding="utf-8")
+                git.run(["add", str(wf)], cwd=wdir, env=git_env(ts=1734182000 + w))
+                git.run(["commit", "-q", "-m", f"writer {w}"], cwd=wdir, env=git_env(ts=1734182000 + w))
                 writer_clones.append((w, wdir, branch))
 
             def _do_writer_push(item: tuple[int, Path, str]) -> tuple[str, int, str]:
                 _, wdir, branch = item
-                _, _, _, ms = run_cmd([git_bin, *auth_cfg, "push", "--quiet", "origin", f"{branch}:{branch}"], cwd=wdir, env=git_env())
-                _, tip, _, _ = run_cmd([git_bin, "rev-parse", f"refs/heads/{branch}"], cwd=wdir)
+                _, _, _, ms = git.run(["push", "--quiet", "origin", f"{branch}:{branch}"], cwd=wdir, authenticated=True, env=git_env())
+                _, tip, _, _ = git.run(["rev-parse", f"refs/heads/{branch}"], cwd=wdir)
                 return branch, ms, tip.strip()
 
             t_conc_start = time.monotonic_ns()
@@ -585,20 +585,19 @@ def measure_all_targets(
                 extra["PERF-006"].get("accepted_pushes_per_min", ppm), ppm
             )
             # Oracle: fresh clone sees all 4 disjoint refs at exact tips; retain OID set for PERF-009 restore parity.
-            verify_clone = pass_dir / "verify-concurrent"
-            run_cmd([git_bin, *auth_cfg, "clone", "--quiet", srv1.url, str(verify_clone)], env=git_env())
-            run_cmd([git_bin, *auth_cfg, "fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=verify_clone, env=git_env())
-            _, main_tip_after_push, _, _ = run_cmd([git_bin, "rev-parse", "refs/remotes/origin/main"], cwd=verify_clone)
+            verify_clone = clients / "verify-concurrent"
+            git.run(["clone", "--quiet", srv1.url, str(verify_clone)], authenticated=True, env=git_env())
+            git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=verify_clone, authenticated=True, env=git_env())
+            _, main_tip_after_push, _, _ = git.run(["rev-parse", "refs/remotes/origin/main"], cwd=verify_clone)
             main_tip_after_push = main_tip_after_push.strip()
-            expected_post_push_oids = git_all_oids(git_bin, verify_clone / ".git")
+            expected_post_push_oids = git_all_oids(git, verify_clone / ".git")
+            aa_tips.append({"sha1": main_tip_after_push, "sha256": roundtrip_tip256.strip(),
+                            "writers": expected_branches})
             for branch, want_tip in expected_branches.items():
-                _, got_tip, _, _ = run_cmd([git_bin, "rev-parse", f"refs/remotes/origin/{branch}"], cwd=verify_clone)
+                _, got_tip, _, _ = git.run(["rev-parse", f"refs/remotes/origin/{branch}"], cwd=verify_clone)
                 if got_tip.strip() != want_tip:
                     oracle_ok["PERF-006"] = False
             oracle_detail["PERF-006"] = f"4/4 disjoint refs converged at exact tips (wall={conc_wall_ms}ms, {ppm} pushes/min)"
-        finally:
-            srv1.close()
-            srv2.close()
 
         # Verify canonical integrity on both stores after pushes.
         run_cmd([str(fg_bin), "fsck", str(store_sha1), TENANT_HEX, repo_sha1_id, "--trusted-local", "--object-format", "sha1"])
@@ -622,7 +621,7 @@ def measure_all_targets(
                     "--principal",
                     PRINCIPAL_HEX,
                     "--idempotency-key",
-                    f"perf7-issue-{pass_idx}-{n}",
+                    f"perf7-issue-{n}",
                     "--expected-version",
                     "0",
                     "--title",
@@ -647,7 +646,7 @@ def measure_all_targets(
                     "--principal",
                     PRINCIPAL_HEX,
                     "--idempotency-key",
-                    f"perf7-pr-{pass_idx}-{pr_num}",
+                    f"perf7-pr-{pr_num}",
                     "--source-ref",
                     f"refs/heads/{branch}",
                     "--expected-source",
@@ -691,7 +690,7 @@ def measure_all_targets(
             if len(issues_arr) != issue_count or len(prs_arr) != pr_count:
                 oracle_ok["PERF-007"] = False
         oracle_detail["PERF-007"] = (
-            f"exact {issue_count} issues + {pr_count} PRs returned in canonical order; "
+            f"{issue_count} issues + {pr_count} PRs, counts checked; "
             f"paired --limit 101 refused (issue_rc={over_issue_rc}, pr_rc={over_pr_rc})"
         )
 
@@ -722,11 +721,11 @@ def measure_all_targets(
         assert last_restored is not None
         srv_restored = SmartHttpHarness(fg_bin, last_restored, TENANT_HEX, repo_sha1_id, "sha1", inc1, pass_dir / "restored-http")
         try:
-            restored_clone = pass_dir / "restored-verify-clone"
-            run_cmd([git_bin, *auth_cfg, "clone", "--quiet", srv_restored.url, str(restored_clone)], env=git_env())
-            run_cmd([git_bin, *auth_cfg, "fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=restored_clone, env=git_env())
-            run_cmd([git_bin, "fsck", "--strict", "--full"], cwd=restored_clone, env=git_env())
-            restored_oids = git_all_oids(git_bin, restored_clone / ".git")
+            restored_clone = clients / "restored-verify-clone"
+            git.run(["clone", "--quiet", srv_restored.url, str(restored_clone)], authenticated=True, env=git_env())
+            git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=restored_clone, authenticated=True, env=git_env())
+            git.run(["fsck", "--strict", "--full"], cwd=restored_clone, env=git_env())
+            restored_oids = git_all_oids(git, restored_clone / ".git")
             if restored_oids != expected_post_push_oids:
                 oracle_ok["PERF-009"] = False
         finally:
@@ -775,6 +774,9 @@ def measure_all_targets(
                 oracle_ok["PERF-008"] = False
         oracle_detail["PERF-008"] = f"lexical+symbol index lag={lag_ms}ms; byte-identical context packet verified"
 
+    if aa_tips[0] != aa_tips[1]:
+        raise transport.Incomplete("A/A writer histories diverged")
+    extra["PERF-006"]["aa_tips"] = aa_tips
     # Compute p95 index freshness lag for PERF-008 across both A-A passes.
     lag_samples = extra["PERF-008"].get("index_lag_samples_ms", [0])
     extra["PERF-008"]["index_freshness_lag_p95_ms"] = percentile_int(lag_samples, 95)
@@ -793,7 +795,7 @@ def measure_all_targets(
     ]
 
 
-def detect_hardware_profile() -> dict[str, Any]:
+def detect_hardware_profile(work: Path) -> dict[str, Any]:
     mem_gib = 0
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
@@ -804,13 +806,20 @@ def detect_hardware_profile() -> dict[str, Any]:
                     break
     except OSError:
         pass
+    cpu_model = next((line.partition(":")[2].strip()
+                      for line in Path("/proc/cpuinfo").read_text().splitlines()
+                      if line.startswith("model name")), None)
+    device = work.stat().st_dev
+    sys_path = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}")
     return {
+        "work_device": sys_path.resolve().name,
+        "nvme_observed": sys_path.resolve().name.startswith("nvme"),
         "os": platform.system().lower(),
         "arch": platform.machine(),
         "kernel": platform.release(),
         "cpu_cores": os.cpu_count() or 1,
         "ram_gib": mem_gib,
-        "declared_class": "single_host_linux_x86_64_nvme",
+        "cpu_model": cpu_model,
     }
 
 
@@ -818,8 +827,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Measure registries/performance_targets.tsv with A-A controls.")
     parser.add_argument("--repo-root", type=Path, required=True)
     parser.add_argument("--fg", type=Path, required=True)
-    parser.add_argument("--git", default="git")
-    parser.add_argument("--git-provenance", default="host-git")
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--out-ndjson", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
@@ -829,17 +836,34 @@ def main(argv: list[str] | None = None) -> int:
     registry_path = args.repo_root / "registries/performance_targets.tsv"
     rows = load_performance_targets(registry_path)
 
-    _, sha, _, _ = run_cmd(["git", "-C", str(args.repo_root), "rev-parse", "HEAD"])
-    sha = sha.strip()
-    _, dirty_out, _, _ = run_cmd(["git", "-C", str(args.repo_root), "status", "--porcelain"])
-    _, git_ver, _, _ = run_cmd([args.git, "--version"])
-    fg_sha256 = sha256_file(args.fg)
-    hw = detect_hardware_profile()
-
-    with tempfile.TemporaryDirectory(prefix="fgit-perf-targets-") as tmp:
-        measurements = measure_all_targets(
-            args.repo_root, args.fg, args.git, rows, Path(tmp), smoke=args.smoke
-        )
+    fg_sha256 = None
+    sha = None
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    args.out_ndjson.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fg_sha256 = transport.digest(args.fg)
+        with tempfile.TemporaryDirectory(prefix="fgit-perf-targets-") as tmp:
+            work = Path(tmp).resolve()
+            git = transport.PinnedGit(args.repo_root, work, TOKEN_HEX)
+            sha, dirty = git.metadata()
+            hw = detect_hardware_profile(work)
+            inputs = input_digests(args.repo_root)
+            measurements = measure_all_targets(args.repo_root, args.fg, git, rows, work, smoke=args.smoke)
+            if (git.metadata()[0] != sha or transport.digest(args.fg) != fg_sha256
+                    or inputs != input_digests(args.repo_root)):
+                raise transport.Incomplete("candidate or source revision changed during measurement")
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        # A campaign without two complete passes must never reuse a previous report.
+        reason = str(error)[:512] if isinstance(error, transport.Incomplete) else type(error).__name__
+        if isinstance(error, FileNotFoundError):
+            reason = "measurement input missing: " + Path(error.filename).name
+        failures = [dict(id=r.row_id, verdict="INCOMPLETE", oracle_ok=False,
+                         threshold_ok=None, reason=reason) for r in rows]
+        args.out_json.write_text(json.dumps(dict(sha=sha, fg_sha256=fg_sha256, rows_measured=0,
+            oracle_failures=len(rows), rows=failures), indent=2) + "\n")
+        args.out_ndjson.write_text("".join(json.dumps(r) + "\n" for r in failures))
+        print(f"Measurement incomplete: {reason}", file=sys.stderr)
+        return 1
 
     row_reports: list[dict[str, Any]] = []
     ndjson_lines: list[str] = []
@@ -848,21 +872,42 @@ def main(argv: list[str] | None = None) -> int:
     specified_threshold_exceeded = 0
 
     for m in measurements:
+        qualified_host = (
+            m.row.hardware_class == "single_host_linux_x86_64_nvme"
+            and hw["os"] == "linux" and hw["arch"] == "x86_64" and hw["nvme_observed"]
+            and hw["cpu_model"] and hw["ram_gib"] > 0
+        )
         combined = m.pass_a1_samples + m.pass_a2_samples
         stats = summarize_samples(combined)
         aa = compute_aa_noise(m.pass_a1_samples, m.pass_a2_samples)
-        thresh_ok, thresh_detail = evaluate_threshold(m.row, stats, m.extra)
+        if m.oracle_ok:
+            thresh_ok, thresh_detail = evaluate_threshold(m.row, stats, m.extra)
+        else:
+            thresh_ok, thresh_detail = None, "no threshold verdict after equivalence failure"
 
         if not m.oracle_ok:
             oracle_failures += 1
-        if not thresh_ok:
+        if thresh_ok is False:
             if m.row.status in ("active", "verified") or args.strict_thresholds:
                 active_threshold_failures += 1
             else:
                 specified_threshold_exceeded += 1
 
         verdict = "PASS" if (m.oracle_ok and thresh_ok) else ("ORACLE_FAIL" if not m.oracle_ok else "THRESHOLD_EXCEEDED")
+        # Keep the original comparisons and strict failures. Do not promote
+        # smoke runs, unconfirmed hardware or the weak predicates on nb4f.
+        limits = []
+        if args.smoke:
+            limits.append("reduced smoke corpus")
+        if not qualified_host:
+            limits.append("hardware class unconfirmed")
+        if m.row.row_id in {"PERF-001", "PERF-007", "PERF-008"}:
+            limits.append("pending full semantic comparison on frankengit-nb4f")
+        if verdict == "PASS" and limits:
+            verdict = "DIAGNOSTIC"
         rec = {
+            "limits": limits,
+            "hardware_class": m.row.hardware_class,
             "id": m.row.row_id,
             "metric": m.row.metric,
             "workload": m.row.workload,
@@ -879,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
             "stats": stats,
             "aa_control": aa,
             "oracle_ok": m.oracle_ok,
-            "oracle_detail": m.oracle_detail,
+            "oracle_detail": m.oracle_detail if m.oracle_ok else "equivalence failed",
             "threshold_ok": thresh_ok,
             "threshold_detail": thresh_detail,
             "verdict": verdict,
@@ -893,6 +938,9 @@ def main(argv: list[str] | None = None) -> int:
                     "sha": sha,
                     "fg_sha256": fg_sha256,
                     "row_id": m.row.row_id,
+                    "limits": limits,
+                    "raw_samples_a1": m.pass_a1_samples,
+                    "raw_samples_a2": m.pass_a2_samples,
                     "metric": m.row.metric,
                     "claim_class": m.row.claim_class,
                     "unit": m.unit,
@@ -916,11 +964,15 @@ def main(argv: list[str] | None = None) -> int:
             "Does not establish a hosted SLO (FG-065) or performance-leadership claim."
         ),
         "sha": sha,
-        "dirty": bool(dirty_out.strip()),
+        "dirty": dirty,
         "fg_binary": str(args.fg),
         "fg_sha256": fg_sha256,
-        "git_provenance": args.git_provenance,
-        "git_version": git_ver.strip(),
+        "git_provenance": git.identity,
+        "git_version": "git version 2.54.0",
+        "clone_boundary": "HTTP response octets including headers and transfer framing, TCP retransmits unmeasured",
+        "cache": "fresh client and fg process per cold clone, per-request upstream CGI, OS cache uncontrolled",
+        "input_sha256": inputs,
+        "corpus_commits": 12 if args.smoke else 24,
         "hardware": hw,
         "smoke_mode": args.smoke,
         "rows_measured": len(row_reports),
@@ -930,15 +982,13 @@ def main(argv: list[str] | None = None) -> int:
         "rows": row_reports,
     }
 
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    args.out_ndjson.parent.mkdir(parents=True, exist_ok=True)
     args.out_ndjson.write_text("\n".join(ndjson_lines) + "\n", encoding="utf-8")
 
     # Human-readable table on stdout for direct operator review.
     print(
         f"FrankenGit single-node perf targets at {sha[:12]} "
-        f"(fg sha256={fg_sha256[:12]}, git={args.git_provenance}, hw={hw['cpu_cores']}c/{hw['ram_gib']}GiB):"
+        f"(fg sha256={fg_sha256[:12]}, git={transport.PIN}, hw={hw['cpu_cores']}c/{hw['ram_gib']}GiB):"
     )
     for rec in row_reports:
         s = rec["stats"]
@@ -955,4 +1005,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     sys.exit(main())
