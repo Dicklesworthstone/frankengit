@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -13,6 +14,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
@@ -58,6 +60,50 @@ class PerfTargetsUnitTests(unittest.TestCase):
             paired["requests_detail"] = altered
             with self.assertRaises(transport.Incomplete):
                 pt.paired_clone_percent(observation)
+
+    def test_both_histories_use_the_recorded_bytes_and_regular_file_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = {name: f"// {name}\n".encode() for name in pt.CORPUS_FILES}
+            digests = {name: hashlib.sha256(data).hexdigest() for name, data in sources.items()}
+            for name, data in sources.items():
+                source = root / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(data)
+                source.chmod(0o755)
+            snapshot = pt.capture_corpus(root, digests)
+            for fmt in ("sha1", "sha256"):
+                dst = root / fmt
+                pt.seed_corpus(snapshot, dst)
+                for name, data in sources.items():
+                    self.assertEqual((dst / name).read_bytes(), data)
+                    self.assertEqual(stat.S_IMODE((dst / name).stat().st_mode), 0o644)
+                    (root / name).write_bytes(b"// changed between histories\n")
+            with self.assertRaises(FileExistsError):
+                pt.seed_corpus(snapshot, dst)
+            with self.assertRaisesRegex(transport.Incomplete, "corpus input"):
+                pt.capture_corpus(root, digests)
+
+    def test_corpus_capture_requires_recorded_digest_and_bounded_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = pt.CORPUS_FILES[0]
+            path = root / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"input")
+            with self.assertRaisesRegex(transport.Incomplete, "corpus input"):
+                pt.capture_corpus(root, {})
+            data = b"x" * pt.MAX_CORPUS_FILE_BYTES
+            path.write_bytes(data)
+            digests = {name: hashlib.sha256(data).hexdigest()}
+            for other in pt.CORPUS_FILES[1:]:
+                (root / other).write_bytes(b"input")
+                digests[other] = hashlib.sha256(b"input").hexdigest()
+            self.assertEqual(pt.capture_corpus(root, digests)[0], (name, data))
+            data += b"x"
+            path.write_bytes(data)
+            with self.assertRaisesRegex(transport.Incomplete, "too large"):
+                pt.capture_corpus(root, {name: hashlib.sha256(data).hexdigest()})
 
     def test_corpus_ref_parity_includes_both_symbolic_heads_and_all_names(self):
         for width in (40, 64):
@@ -369,6 +415,46 @@ class PerfTargetsUnitTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid.read_text()), 0)
 
+    def test_missing_or_invalid_registry_replaces_both_previous_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry = root / "registries/performance_targets.tsv"
+            for name in pt.input_digests(REPO_ROOT):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path != registry:
+                    path.write_bytes(b"unused")
+            report, samples = root / "report", root / "samples"
+            for data in (None, b"not a registry\n", b"\xff"):
+                with self.subTest(data=data):
+                    if data is not None:
+                        registry.write_bytes(data)
+                    report.write_text('{"oracle_failures":0}')
+                    samples.write_text("stale sample")
+                    rc = pt.main(["--repo-root", str(root), "--fg", __file__,
+                                  "--out-json", str(report), "--out-ndjson", str(samples)])
+                    self.assertEqual(rc, 1)
+                    result = json.loads(report.read_text())
+                    self.assertEqual((result["rows_measured"], result["oracle_failures"]), (0, 10))
+                    self.assertEqual(result["rows"], [json.loads(s) for s in samples.read_text().splitlines()])
+                    self.assertEqual([r["id"] for r in result["rows"]], [f"PERF-{i:03}" for i in range(1, 11)])
+                    self.assertTrue(all(r["verdict"] == "INCOMPLETE" and not r["oracle_ok"]
+                                        and r["threshold_ok"] is None for r in result["rows"]))
+
+    def test_registry_must_match_the_recorded_bytes_and_cover_the_workload(self):
+        data = (REPO_ROOT / "registries/performance_targets.tsv").read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = Path(tmp) / "targets.tsv"
+            registry.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            self.assertEqual(len(pt.load_performance_targets(registry, expected_sha256=digest)), 10)
+            registry.write_bytes(data + b"\n")
+            with self.assertRaisesRegex(transport.Incomplete, "registry"):
+                pt.load_performance_targets(registry, expected_sha256=digest)
+            registry.write_bytes(data.replace(b"PERF-010\t", b"PERF-011\t"))
+            with self.assertRaisesRegex(transport.Incomplete, "workload"):
+                pt.load_performance_targets(registry)
+
     def test_live_registry_loads_and_covers_minimum_rows(self) -> None:
         rows = pt.load_performance_targets(REPO_ROOT / "registries/performance_targets.tsv")
         self.assertGreaterEqual(len(rows), 10)
@@ -449,13 +535,25 @@ class PerfTargetsUnitTests(unittest.TestCase):
         self.assertTrue(ok)
         bad, _ = pt.evaluate_threshold(make_row("<= 5000 ms", "p95"), {"p95": 5200}, {})
         self.assertFalse(bad)
+        with self.assertRaisesRegex(transport.Incomplete, "percentile"):
+            pt.evaluate_threshold(make_row("<= 5000 ms", "p98"), {"p50": 1, "p99": 6000}, {})
+        ratio = next(r for r in pt.load_performance_targets(REPO_ROOT / pt.REGISTRY) if r.row_id == "PERF-002")
+        with self.assertRaisesRegex(transport.Incomplete, "unit"):
+            pt.evaluate_threshold(replace(ratio, threshold="<= 160 ms"), {"p50": 100}, {})
 
         w_row = make_row(">= 12 pushes/min and p99 <= 15000 ms", "p99")
+        with self.assertRaises(transport.Incomplete):
+            pt.evaluate_threshold(w_row, {"p99": 3000}, {})
         self.assertTrue(pt.evaluate_threshold(w_row, {"p99": 3000}, {"accepted_pushes_per_min": 40})[0])
         self.assertFalse(pt.evaluate_threshold(w_row, {"p99": 3000}, {"accepted_pushes_per_min": 5})[0])
         self.assertFalse(pt.evaluate_threshold(w_row, {"p99": 20000}, {"accepted_pushes_per_min": 40})[0])
 
         s_row = make_row("<= 2500 ms index lag and <= 1000 ms query", "p95")
+        with self.assertRaises(transport.Incomplete):
+            pt.evaluate_threshold(s_row, {"p95": 400}, {})
+        with self.assertRaises(transport.Incomplete):
+            pt.evaluate_threshold(replace(s_row, percentile="p50"), {"p50": 1, "p95": 400},
+                                  {"index_freshness_lag_p95_ms": 900})
         self.assertTrue(pt.evaluate_threshold(s_row, {"p95": 400}, {"index_freshness_lag_p95_ms": 900})[0])
         self.assertFalse(pt.evaluate_threshold(s_row, {"p95": 400}, {"index_freshness_lag_p95_ms": 3000})[0])
 

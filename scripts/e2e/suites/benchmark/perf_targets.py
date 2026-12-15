@@ -24,7 +24,6 @@ import os
 import platform
 import re
 import selectors
-import shutil
 import signal
 import subprocess
 import sys
@@ -66,6 +65,21 @@ REQUIRED_COLUMNS = [
 
 ALLOWED_CLAIM_CLASSES = {"CLAIM-006", "CLAIM-005"}
 
+REGISTRY = "registries/performance_targets.tsv"
+# Workloads implemented by measure_all_targets, even if their registry is unreadable.
+TARGET_UNITS = {
+    "PERF-001": "ms",
+    "PERF-002": "pct",
+    "PERF-003": "ms",
+    "PERF-004": "ms",
+    "PERF-005": "ms",
+    "PERF-006": "ms",
+    "PERF-007": "ms",
+    "PERF-008": "ms",
+    "PERF-009": "ms",
+    "PERF-010": "pct",
+}
+
 TENANT_HEX = "70707070707070707070707070707070"
 PRINCIPAL_HEX = "71717171717171717171717171717171"
 TOKEN_HEX = os.urandom(32).hex()
@@ -100,9 +114,12 @@ class RowMeasurement:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def load_performance_targets(tsv_path: Path) -> list[TargetRow]:
+def load_performance_targets(tsv_path: Path, *, expected_sha256: str | None = None) -> list[TargetRow]:
     """Parse registries/performance_targets.tsv strictly."""
-    lines = tsv_path.read_text(encoding="utf-8").splitlines()
+    data = tsv_path.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise transport.Incomplete("target registry differs from recorded digest")
+    lines = data.decode("utf-8").splitlines()
     non_empty = [line for line in lines if line.strip()]
     if not non_empty or non_empty[0].strip() != "# franken-registry-v1":
         raise ValueError(f"{tsv_path}: missing # franken-registry-v1 marker")
@@ -136,6 +153,8 @@ def load_performance_targets(tsv_path: Path) -> list[TargetRow]:
             )
         seen_ids.add(row.row_id)
         rows.append(row)
+    if seen_ids != TARGET_UNITS.keys():
+        raise transport.Incomplete("target registry differs from implemented workloads")
     return rows
 
 
@@ -213,13 +232,18 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra:
     - Compound PERF-008: `<= I ms index lag and <= Q ms query`
     """
     spec = row.threshold.strip()
+    stat_key = row.percentile
+    if stat_key not in ("p50", "p95", "p99") or stat_key not in combined_stats:
+        raise transport.Incomplete(f"{row.row_id}: requested percentile is unavailable")
 
     # Compound PERF-006: throughput + p99 latency
     m_writer = re.fullmatch(r">=\s*(\d+)\s+pushes/min\s+and\s+p99\s*<=\s*(\d+)\s+ms", spec)
     if m_writer:
+        if stat_key != "p99" or "accepted_pushes_per_min" not in extra:
+            raise transport.Incomplete(f"{row.row_id}: missing writer throughput or p99")
         min_ppm = int(m_writer.group(1))
         max_p99 = int(m_writer.group(2))
-        obs_ppm = int(extra.get("accepted_pushes_per_min", 0))
+        obs_ppm = extra["accepted_pushes_per_min"]
         obs_p99 = combined_stats["p99"]
         ok = (obs_ppm >= min_ppm) and (obs_p99 <= max_p99)
         detail = f"observed {obs_ppm} pushes/min (min {min_ppm}) and p99={obs_p99} ms (max {max_p99} ms)"
@@ -228,9 +252,11 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra:
     # Compound PERF-008: index freshness lag + query latency
     m_search = re.fullmatch(r"<=\s*(\d+)\s+ms\s+index\s+lag\s+and\s*<=\s*(\d+)\s+ms\s+query", spec)
     if m_search:
+        if stat_key != "p95" or "index_freshness_lag_p95_ms" not in extra:
+            raise transport.Incomplete(f"{row.row_id}: missing index lag or p95")
         max_lag = int(m_search.group(1))
         max_query = int(m_search.group(2))
-        obs_lag = int(extra.get("index_freshness_lag_p95_ms", 0))
+        obs_lag = extra["index_freshness_lag_p95_ms"]
         obs_query = combined_stats["p95"]
         ok = (obs_lag <= max_lag) and (obs_query <= max_query)
         detail = f"observed index_lag_p95={obs_lag} ms (max {max_lag} ms) and query_p95={obs_query} ms (max {max_query} ms)"
@@ -241,8 +267,9 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra:
     if not m_single:
         raise ValueError(f"Row {row.row_id}: unsupported threshold syntax {spec!r}")
     op, bound_str, unit = m_single.group(1), m_single.group(2), m_single.group(3)
+    if row.row_id in TARGET_UNITS and unit != TARGET_UNITS[row.row_id]:
+        raise transport.Incomplete(f"{row.row_id}: threshold unit differs from measured unit")
     bound = int(bound_str)
-    stat_key = row.percentile if row.percentile in combined_stats else "p50"
     observed = combined_stats[stat_key]
     if op == "<=":
         ok = observed <= bound
@@ -302,16 +329,43 @@ CORPUS_FILES = [
     "crates/fgit-graph/src/temporal.rs",
     "crates/fgit-graph/src/lexical.rs",
 ]
+MAX_CORPUS_FILE_BYTES = 1 << 20
+Corpus = tuple[tuple[str, bytes], ...]
+
 
 def input_digests(repo: Path) -> dict[str, str]:
     paths = CORPUS_FILES + [
-        "Cargo.lock", "rust-toolchain.toml", "registries/performance_targets.tsv",
+        "Cargo.lock", "rust-toolchain.toml", REGISTRY,
         "scripts/bench/amplification_ladder.py",
         "scripts/e2e/suites/benchmark/perf_targets.py",
         "scripts/e2e/suites/benchmark/perf_transport.py",
         "scripts/e2e/suites/benchmark/perf_targets.sh",
     ]
     return {p: transport.digest(repo / p) for p in paths}
+
+
+def capture_corpus(repo: Path, inputs: dict[str, str]) -> Corpus:
+    """Freeze the seven inputs shared by both hash formats against the report."""
+    files = []
+    for name in CORPUS_FILES:
+        with (repo / name).open("rb") as source:
+            data = source.read(MAX_CORPUS_FILE_BYTES + 1)
+        if len(data) > MAX_CORPUS_FILE_BYTES:
+            raise transport.Incomplete(f"corpus input too large: {name}")
+        if hashlib.sha256(data).hexdigest() != inputs.get(name):
+            raise transport.Incomplete(f"corpus input differs from recorded digest: {name}")
+        files.append((name, data))
+    return tuple(files)
+
+
+def seed_corpus(corpus: Corpus, dst: Path) -> None:
+    for name, data in corpus:
+        out = dst / name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("xb") as target:
+            target.write(data)
+        # Git records the executable bit. Host checkout permissions are not inputs.
+        out.chmod(0o644)
 
 
 def measured_store(store: Path) -> dict:
@@ -352,19 +406,15 @@ def storage_prediction(estimate: dict, objects: int, packed: int, commits: int) 
                 components={key: components[key] for key in keys})
 
 
-def build_dogfood_git_repo(repo_root: Path, git: transport.PinnedGit, dst: Path, obj_format: str, commits: int) -> Path:
+def build_dogfood_git_repo(corpus: Corpus, git: transport.PinnedGit, dst: Path, obj_format: str, commits: int) -> Path:
     """Create a deterministic multi-commit Git repository seeded with real crates/fgit-graph/src/ files."""
-    dst.mkdir(parents=True, exist_ok=True)
+    dst.mkdir(parents=True)
     init_args = ["init", "-b", "main"]
     if obj_format == "sha256":
         init_args.append("--object-format=sha256")
     git.run(init_args, cwd=dst, env=git_env())
 
-    for rel in CORPUS_FILES:
-        src = repo_root / rel
-        out = dst / rel
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, out)
+    seed_corpus(corpus, dst)
 
     marker = dst / "crates/fgit-graph/src/perf_changelog.txt"
     for i in range(1, commits + 1):
@@ -401,6 +451,12 @@ def check_corpus_refs(listing: str, tip: str, *, cloned: bool) -> None:
     if listing != expected:
         stage = "clone" if cloned else "source"
         raise transport.Incomplete(f"{stage} refs differ from the dogfood corpus")
+
+
+def corpus_tip(git: transport.PinnedGit, git_dir: Path) -> str:
+    tip = git.run(["rev-parse", "refs/heads/main"], cwd=git_dir)[1].strip()
+    check_corpus_refs(corpus_refs(git, git_dir), tip, cloned=False)
+    return tip
 
 
 def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None):
@@ -513,7 +569,7 @@ class SmartHttpHarness:
 
 
 def measure_all_targets(
-    repo_root: Path,
+    corpus: Corpus,
     fg_bin: Path,
     git: transport.PinnedGit,
     rows: list[TargetRow],
@@ -527,15 +583,15 @@ def measure_all_targets(
     commits = 12 if smoke else 24
 
     # Prepare deterministic SHA-1 and SHA-256 dogfood Git corpora once.
-    src_sha1_git = build_dogfood_git_repo(repo_root, git, git.work / "corpus-sha1", "sha1", commits)
-    src_sha256_git = build_dogfood_git_repo(repo_root, git, git.work / "corpus-sha256", "sha256", commits)
+    src_sha1_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha1", "sha1", commits)
+    src_sha256_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha256", "sha256", commits)
+    expected_tip = corpus_tip(git, src_sha1_git)
+    expected_tip256 = corpus_tip(git, src_sha256_git)
     expected_sha1_oids = git_all_oids(git, src_sha1_git)
     baseline = transport.storage_counts(src_sha1_git / "objects")
     baseline_pack = transport.pack_bytes(src_sha1_git / "objects")
     if not baseline_pack:
         raise transport.Incomplete("missing packed Git baseline")
-    expected_tip = git.run(["rev-parse", "refs/heads/main"], cwd=src_sha1_git)[1].strip()
-    check_corpus_refs(corpus_refs(git, src_sha1_git), expected_tip, cloned=False)
 
     # Storage buckets per row for pass A1 and pass A2.
     samples_a1: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
@@ -543,19 +599,9 @@ def measure_all_targets(
     oracle_ok: dict[str, bool] = {r.row_id: True for r in rows}
     oracle_detail: dict[str, str] = {r.row_id: "" for r in rows}
     extra: dict[str, dict[str, Any]] = {r.row_id: {} for r in rows}
+    extra["PERF-004"]["source_tip"] = expected_tip
+    extra["PERF-005"]["source_tip"] = expected_tip256
     aa_tips = []
-    units: dict[str, str] = {
-        "PERF-001": "ms",
-        "PERF-002": "pct",
-        "PERF-003": "ms",
-        "PERF-004": "ms",
-        "PERF-005": "ms",
-        "PERF-006": "ms",
-        "PERF-007": "ms",
-        "PERF-008": "ms",
-        "PERF-009": "ms",
-        "PERF-010": "pct",
-    }
 
     for pass_idx, bucket in [(1, samples_a1), (2, samples_a2)]:
         pass_dir = work / f"pass-a{pass_idx}"
@@ -638,9 +684,11 @@ def measure_all_targets(
                 fg_bin, store_sha256, TENANT_HEX, repo_sha256_id, "sha256", inc2, pass_dir)))
             last_clone = clients / "writer"
             git.run(["clone", "--quiet", srv1.url, str(last_clone)], authenticated=True)
+            check_corpus_refs(corpus_refs(git, last_clone / ".git"), expected_tip, cloned=True)
             # PERF-003 & PERF-004: Single-writer SHA-1 push admission latency + warm incremental fetch latency.
             fetcher = clients / "fetcher-sha1"
             git.run(["clone", "--quiet", srv1.url, str(fetcher)], authenticated=True, env=git_env())
+            check_corpus_refs(corpus_refs(git, fetcher / ".git"), expected_tip, cloned=True)
             for i in range(iters):
                 f = last_clone / "crates/fgit-graph/src/perf_changelog.txt"
                 with f.open("a", encoding="utf-8") as fh:
@@ -664,6 +712,7 @@ def measure_all_targets(
             # PERF-005: Single-writer SHA-256 push admission latency.
             clone256 = clients / "clone-sha256"
             git.run(["clone", "--quiet", srv2.url, str(clone256)], authenticated=True, env=git_env())
+            check_corpus_refs(corpus_refs(git, clone256 / ".git"), expected_tip256, cloned=True)
             for i in range(iters):
                 f = clone256 / "crates/fgit-graph/src/perf_changelog.txt"
                 with f.open("a", encoding="utf-8") as fh:
@@ -908,13 +957,13 @@ def measure_all_targets(
         raise transport.Incomplete("A/A writer histories diverged")
     extra["PERF-006"]["aa_tips"] = aa_tips
     # Compute p95 index freshness lag for PERF-008 across both A-A passes.
-    lag_samples = extra["PERF-008"].get("index_lag_samples_ms", [0])
+    lag_samples = extra["PERF-008"]["index_lag_samples_ms"]
     extra["PERF-008"]["index_freshness_lag_p95_ms"] = percentile_int(lag_samples, 95)
 
     return [
         RowMeasurement(
             row=by_id[row.row_id],
-            unit=units[row.row_id],
+            unit=TARGET_UNITS[row.row_id],
             pass_a1_samples=samples_a1[row.row_id],
             pass_a2_samples=samples_a2[row.row_id],
             oracle_ok=oracle_ok[row.row_id],
@@ -963,38 +1012,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--strict-thresholds", action="store_true")
     args = parser.parse_args(argv)
 
-    registry_path = args.repo_root / "registries/performance_targets.tsv"
-    rows = load_performance_targets(registry_path)
-
     fg_sha256 = None
     sha = None
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_ndjson.parent.mkdir(parents=True, exist_ok=True)
     try:
+        inputs = input_digests(args.repo_root)
+        rows = load_performance_targets(args.repo_root / REGISTRY, expected_sha256=inputs[REGISTRY])
         fg_sha256 = transport.digest(args.fg)
         with tempfile.TemporaryDirectory(prefix="fgit-perf-targets-") as tmp:
             work = Path(tmp).resolve()
             git = transport.PinnedGit(args.repo_root, work, TOKEN_HEX)
             sha, dirty = git.metadata()
             hw = detect_hardware_profile(work)
-            inputs = input_digests(args.repo_root)
-            measurements = measure_all_targets(args.repo_root, args.fg, git, rows, work, smoke=args.smoke)
+            corpus = capture_corpus(args.repo_root, inputs)
+            measurements = measure_all_targets(corpus, args.fg, git, rows, work, smoke=args.smoke)
             if (git.metadata()[0] != sha or transport.digest(args.fg) != fg_sha256
                     or inputs != input_digests(args.repo_root)):
                 raise transport.Incomplete("candidate or source revision changed during measurement")
+        return write_report(args, measurements, sha, dirty, fg_sha256, git.identity, inputs, hw)
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         # A campaign without two complete passes must never reuse a previous report.
         reason = str(error)[:512] if isinstance(error, transport.Incomplete) else type(error).__name__
         if isinstance(error, FileNotFoundError):
             reason = "measurement input missing: " + Path(error.filename).name
-        failures = [dict(id=r.row_id, verdict="INCOMPLETE", oracle_ok=False,
-                         threshold_ok=None, reason=reason) for r in rows]
+        failures = [dict(id=row_id, verdict="INCOMPLETE", oracle_ok=False,
+                         threshold_ok=None, reason=reason) for row_id in TARGET_UNITS]
         args.out_json.write_text(json.dumps(dict(sha=sha, fg_sha256=fg_sha256, rows_measured=0,
-            oracle_failures=len(rows), rows=failures), indent=2) + "\n")
+            oracle_failures=len(failures), rows=failures), indent=2) + "\n")
         args.out_ndjson.write_text("".join(json.dumps(r) + "\n" for r in failures))
         print(f"Measurement incomplete: {reason}", file=sys.stderr)
         return 1
 
+
+def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], sha: str, dirty: bool,
+                 fg_sha256: str, git_identity: dict, inputs: dict[str, str], hw: dict) -> int:
     row_reports: list[dict[str, Any]] = []
     ndjson_lines: list[str] = []
     oracle_failures = 0
@@ -1071,7 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
                     "limits": limits,
                     "raw_samples_a1": m.pass_a1_samples,
                     "raw_samples_a2": m.pass_a2_samples,
-                    **({"extra": m.extra} if m.unit == "pct" else {}),
+                    **({"extra": m.extra} if m.unit == "pct" or "source_tip" in m.extra else {}),
                     "metric": m.row.metric,
                     "claim_class": m.row.claim_class,
                     "unit": m.unit,
@@ -1098,7 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
         "dirty": dirty,
         "fg_binary": str(args.fg),
         "fg_sha256": fg_sha256,
-        "git_provenance": git.identity,
+        "git_provenance": git_identity,
         "git_version": "git version 2.54.0",
         "clone_boundary": "HTTP response octets including headers and transfer framing, TCP retransmits unmeasured",
         "cache": "fresh client and fg process per cold clone, per-request upstream CGI, OS cache uncontrolled",
