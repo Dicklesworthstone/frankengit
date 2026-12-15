@@ -668,7 +668,7 @@ pub(super) const ENTRY: McpToolEntry = McpToolEntry {
     entity_kind: McpEntityKind::Tool,
     owner_subsystem: "search",
     support_profile: SupportProfile::Active,
-    description: "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in revalidated mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
+    description: "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in current-source mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
     read_mutation: ReadMutationClass::ReadOnly,
     capability: CapabilityRequirement::READ_DERIVED_GENERATION,
     principal: PrincipalRequirement::None,

@@ -15,6 +15,18 @@ fn asset(route: &[u8], target: &str) -> Option<(&'static str, &'static str)> {
             "text/javascript; charset=utf-8",
             include_str!("branches-view.mjs"),
         )),
+        b"/ui/branches/ref-history.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("ref-history.mjs"),
+        )),
+        b"/ui/branches/ref-history-view.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("ref-history-view.mjs"),
+        )),
+        b"/ui/branches/source-reference.mjs" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("source-reference.mjs"),
+        )),
         // Same bounded transport/outcome helpers, not an implicit PR grant.
         b"/ui/branches/pulls-core.mjs" => Some((
             "text/javascript; charset=utf-8",
@@ -107,6 +119,9 @@ mod tests {
             "",
             "branches.mjs",
             "branches-view.mjs",
+            "ref-history.mjs",
+            "ref-history-view.mjs",
+            "source-reference.mjs",
             "pulls-core.mjs",
             "pulls-actions.mjs",
             "pulls-comments.mjs",
@@ -166,6 +181,8 @@ mod tests {
         for script in [
             include_str!("branches.mjs"),
             include_str!("branches-view.mjs"),
+            include_str!("ref-history.mjs"),
+            include_str!("ref-history-view.mjs"),
         ] {
             for forbidden in [
                 "innerHTML",

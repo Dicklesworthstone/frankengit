@@ -692,6 +692,12 @@ export class Transport {
         contentType !== 'application/x-www-form-urlencoded' || typeof body !== 'string' ||
         (body.length > FORM_LIMIT || utf8.encode(body).length > FORM_LIMIT) || statuses.length !== 1 || statuses[0] !== 200)) fail('Search is a closed read-only profile.');
     if (this.#search) integer(maximum, 'search response limit', 1, REPLY_LIMIT);
+    if (this.#branches && path === 'source/ref-history') {
+      if (method !== 'POST' || key !== undefined || !read || binary || headerNames.length ||
+          contentType !== 'application/x-www-form-urlencoded' || typeof body !== 'string' || utf8.encode(body).length > 8192 ||
+          !Array.isArray(statuses) || statuses.length !== 1 || statuses[0] !== 200) fail('Reference safety history is a bounded read-only POST.');
+      integer(maximum, 'reference history response limit', 1, 256 * 1024);
+    }
     if (this.#tags) {
       const reading = path === 'source/refs' || path === 'source/tags/inspect';
       if (method !== 'POST' || binary || contentType !== 'application/x-www-form-urlencoded' ||
@@ -775,7 +781,7 @@ export class Transport {
       : this.#search
       ? /^source\/(?:search|search-batch|search-regex|search-index|search-symbols-index|search-initial|context-initial|search-progressive|commit|tree|blob)$/.test(path)
       : this.#branches
-      ? /^(?:source\/(?:refs|branches\/(?:create|update|delete|rename|transaction))|outcomes)$/.test(path)
+      ? /^(?:source\/(?:refs|ref-history|branches\/(?:create|update|delete|rename|transaction))|outcomes)$/.test(path)
       : this.#initial
       ? /^(?:source\/initial\/(?:prepare|apply)|outcomes)$/.test(path)
       : this.#source

@@ -360,7 +360,7 @@ fn issue_search_registry_reuses_read_authority_with_bounded_candidate_continuati
 #[test]
 fn test_registry_is_valid_and_sorted() {
     validate_registry(REGISTRY).expect("the full registry must retain bounded valid contracts");
-    assert_eq!(REGISTRY.len(), 115);
+    assert_eq!(REGISTRY.len(), 116);
     // Milestone edits expose an explicit null date clear as a real JSON Schema
     // union; a literal "string|null" type would not describe callable input.
     assert!(fgit_schema::emit::mcp_schema().contains("\"type\": [\"string\", \"null\"]"));
@@ -693,8 +693,8 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_tools.json")
         .unwrap();
-    assert!(mcp_tools.contents.contains("\"total_count\": 115"));
-    assert!(mcp_tools.contents.contains("\"active_count\": 111"));
+    assert!(mcp_tools.contents.contains("\"total_count\": 116"));
+    assert!(mcp_tools.contents.contains("\"active_count\": 112"));
     assert!(
         mcp_tools
             .contents
@@ -717,7 +717,7 @@ fn test_generated_artifacts_byte_stability() {
         .iter()
         .find(|a| a.name == "mcp_parity_manifest.json")
         .unwrap();
-    assert!(mcp_parity.contents.contains("\"total_tools\": 115"));
+    assert!(mcp_parity.contents.contains("\"total_tools\": 116"));
 }
 
 #[test]
@@ -727,11 +727,12 @@ fn test_server_parity_and_planted_drift() {
         .filter(|entry| entry.support_profile == SupportProfile::Active)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(active_names.len(), 111);
+    assert_eq!(active_names.len(), 112);
     assert!(active_names.contains(&"frankengit_issue_add_assignees"));
     assert!(active_names.contains(&"frankengit_issue_add_labels"));
     assert!(active_names.contains(&"frankengit_pull_append_comment"));
     assert!(active_names.contains(&"frankengit_discussion_append_comment"));
+    assert!(active_names.contains(&"frankengit_source_ref_history"));
 
     // 1. Consistent twin passes.
     assert_eq!(validate_server_parity(&active_names, REGISTRY), Ok(()));
@@ -1424,6 +1425,136 @@ fn related_source_registry_requires_bounded_history_evidence_without_publication
 }
 
 #[test]
+fn reference_safety_history_requires_bounded_pinned_reads_without_sponsored_authority() {
+    let tool = find_tool("frankengit_source_ref_history").unwrap();
+    validate_tool_entry(tool).unwrap();
+    assert_eq!(tool.support_profile, SupportProfile::Active);
+    assert_eq!(tool.read_mutation, ReadMutationClass::ReadOnly);
+    assert_eq!(
+        tool.capability,
+        CapabilityRequirement::READ_CANONICAL_OBJECT
+    );
+    assert_eq!(tool.principal, PrincipalRequirement::None);
+    assert_eq!(tool.idempotency, IdempotencyRequirement::NotApplicable);
+    assert_eq!(
+        tool.authority_root,
+        InputAuthorityRootRequirement::ExactSnapshotToken
+    );
+    assert_eq!(tool.pagination, PaginationRules::SnapshotBoundCursor);
+    assert_eq!(tool.cancellation, CancellationBehavior::ImmediateQuiescent);
+    assert_eq!(tool.receipt, EvidenceReceiptClass::None);
+    assert_eq!(tool.budget.max_input_bytes, 16 * 1024);
+    assert_eq!(tool.budget.max_output_bytes, 128 * 1024);
+    assert_eq!(tool.budget.max_fan_out, 1);
+    assert!(tool.description.contains("trusted-local source access"));
+    assert!(tool.description.contains("sponsored credentials and their source-history-read grant cannot discover or call this tool"));
+    assert!(
+        tool.description
+            .contains("Old OIDs grant no object access, retention or restoration")
+    );
+    assert_eq!(tool.cli_command, "fg reflog");
+    assert_eq!(
+        tool.rest_api_path,
+        "POST /{repository}/api/v1/source/ref-history"
+    );
+
+    for (name, maximum) in [("reference", 1024), ("ref_hex", 2048)] {
+        let field = tool
+            .input_fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.field_type, "string");
+        assert_eq!(field.max_bytes, Some(maximum));
+        assert_eq!(field.classification, FieldClassification::SelectorPosition);
+        assert!(
+            !field.required,
+            "either exact reference encoding is accepted"
+        );
+    }
+    let cursor = tool
+        .input_fields
+        .iter()
+        .find(|field| field.name == "before_decision")
+        .unwrap();
+    assert_eq!(
+        cursor.field_type, "string",
+        "full u64 positions survive JSON transport"
+    );
+    assert_eq!(cursor.max_bytes, Some(20));
+    assert_eq!(cursor.pattern, Some("^[1-9][0-9]{0,19}$"));
+    assert!(
+        cursor
+            .description
+            .contains("requires its original expected_head")
+    );
+    for name in [
+        "limit",
+        "max_history_edges",
+        "max_decisions",
+        "max_ref_state_bytes",
+    ] {
+        let field = tool
+            .input_fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.field_type, "integer");
+        assert!(!field.required);
+    }
+    for name in [
+        "principal",
+        "principal_id",
+        "sponsor",
+        "tenant",
+        "repository",
+        "force",
+        "idempotency_key",
+        "at_commit",
+        "expected_ref_tip",
+    ] {
+        assert!(
+            !tool.input_fields.iter().any(|field| field.name == name),
+            "history cannot mint authority or select a live ref tip through {name}"
+        );
+    }
+    for (name, field_type) in [
+        ("source_generation", "string"),
+        ("next_before_decision", "string|null"),
+    ] {
+        let field = tool
+            .output_fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.field_type, field_type);
+        assert_eq!(field.max_bytes, Some(20));
+        assert_eq!(field.classification, FieldClassification::SystemMetadata);
+        assert!(field.required);
+    }
+    for name in ["reference_hex", "entries"] {
+        let field = tool
+            .output_fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap();
+        assert_eq!(field.classification, FieldClassification::UntrustedContent);
+        assert!(field.required);
+    }
+    for code in [
+        "tool_not_granted",
+        "snapshot_required",
+        "source_snapshot_moved",
+        "exactly_one_ref_encoding_required",
+        "ref_history_limit_exceeded",
+        "ref_history_result_limit",
+        "ref_history_cancelled",
+    ] {
+        assert!(tool.refusal_codes.contains(&code), "missing {code}");
+    }
+}
+
+#[test]
 fn initial_and_context_tools_accept_exactly_one_bounded_reference_encoding() {
     for name in [
         "frankengit_source_initial",
@@ -1432,12 +1563,19 @@ fn initial_and_context_tools_accept_exactly_one_bounded_reference_encoding() {
     ] {
         let tool = find_tool(name).unwrap();
         for (field_name, maximum) in [("reference", 1024), ("reference_hex", 2048)] {
-            let field = tool.input_fields.iter().find(|field| field.name == field_name).unwrap();
+            let field = tool
+                .input_fields
+                .iter()
+                .find(|field| field.name == field_name)
+                .unwrap();
             assert!(!field.required, "{name} permits either reference encoding");
             assert_eq!(field.max_bytes, Some(maximum));
             assert_eq!(field.classification, FieldClassification::SelectorPosition);
         }
-        assert!(tool.refusal_codes.contains(&"exactly_one_reference_required"));
+        assert!(
+            tool.refusal_codes
+                .contains(&"exactly_one_reference_required")
+        );
         assert_eq!(tool.read_mutation, ReadMutationClass::ReadOnly);
         assert_eq!(tool.idempotency, IdempotencyRequirement::NotApplicable);
         assert_eq!(

@@ -3,7 +3,7 @@
   "$id": "https://frankengit.invalid/schemas/mcp_parity_manifest.json",
   "title": "FrankenGit MCP to CLI and REST API parity manifest",
   "description": "Mapping of MCP tools to equivalent fg CLI commands and native REST API paths, verifying zero isolated or ambient surfaces.",
-  "total_tools": 115,
+  "total_tools": 116,
   "parity": [
     {
       "tool": "frankengit_admin_exec",
@@ -1014,6 +1014,16 @@
       "capability": "prepare_publication",
       "cli_command": "fg rebase apply",
       "rest_api_path": "/api/v1/source/rebase/apply"
+    },
+    {
+      "tool": "frankengit_source_ref_history",
+      "version": 1,
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "cli_command": "fg reflog",
+      "rest_api_path": "POST /{repository}/api/v1/source/ref-history"
     },
     {
       "tool": "frankengit_source_related",

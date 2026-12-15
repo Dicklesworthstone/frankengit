@@ -3,8 +3,8 @@
   "$id": "https://frankengit.invalid/schemas/mcp_tools.json",
   "title": "FrankenGit MCP tool registry",
   "description": "Single-source registry of all FrankenGit MCP tools, resources, and prompts with capability requirements and budget boundaries.",
-  "total_count": 115,
-  "active_count": 111,
+  "total_count": 116,
+  "active_count": 112,
   "unsupported_count": 4,
   "tools": [
     {
@@ -2836,6 +2836,34 @@
       "rest_api_path": "/api/v1/source/rebase/apply"
     },
     {
+      "name": "frankengit_source_ref_history",
+      "version": 1,
+      "kind": "tool",
+      "owner_subsystem": "git-core",
+      "support_profile": "active",
+      "description": "Read bounded canonical creation, movement and deletion of one exact direct ref, including deleted or unreachable former tips. Requires trusted-local source access; sponsored credentials and their source-history-read grant cannot discover or call this tool. Current hidden-ref policy and repeated snapshot checks apply before disclosure. Old OIDs grant no object access, retention or restoration. Not Git reflog compatibility.",
+      "read_mutation": "read_only",
+      "capability": "read_canonical_object",
+      "principal": "none",
+      "idempotency": "not_applicable",
+      "authority_root": "exact_snapshot_token",
+      "budget": {
+        "max_input_bytes": 16384,
+        "max_output_bytes": 131072,
+        "max_depth": 8,
+        "max_items": 1024,
+        "max_fan_out": 1,
+        "max_duration_ms": 30000
+      },
+      "pagination": "snapshot_bound_cursor",
+      "disclosure": "untrusted_content_data",
+      "receipt": "none",
+      "cancellation": "immediate_quiescent",
+      "refusal_codes": ["tool_not_granted", "unknown_argument", "expected_string", "exactly_one_ref_encoding_required", "invalid_hex_bytes", "full_reference_required", "invalid_reference", "object_format_mismatch", "invalid_ref_history_cursor", "invalid_ref_history_limit", "invalid_snapshot_token", "snapshot_required", "invalid_ref_history_query", "invalid_ref_history_page", "ref_history_limit_exceeded", "ref_history_result_limit", "ref_history_cancelled", "ref_history_unavailable", "source_snapshot_moved"],
+      "cli_command": "fg reflog",
+      "rest_api_path": "POST /{repository}/api/v1/source/ref-history"
+    },
+    {
       "name": "frankengit_source_related",
       "version": 1,
       "kind": "tool",
@@ -2925,7 +2953,7 @@
       "kind": "tool",
       "owner_subsystem": "search",
       "support_profile": "active",
-      "description": "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in revalidated mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
+      "description": "Read persisted native content or path indexes under a source-read grant. Default AND matches page in raw path order; ranked:true explicitly selects ANY-term coverage/rarity top-k in current-source mode with no document cursor. Sponsored calls require a current canonical source-read credential. Repeat or continue with original source and exact index pins. Current source and original index provenance remain distinct. Result completeness and omitted-file coverage are separate. Missing, stale, corrupt or over-budget indexes refuse; no implicit build or refresh.",
       "read_mutation": "read_only",
       "capability": "read_derived_generation",
       "principal": "none",

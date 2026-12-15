@@ -335,10 +335,15 @@ fn candidate_fits_the_existing_full_registry_without_gaining_mutation_annotation
     backend.options.principal = Some(sponsor());
     backend.options.validate_access().unwrap();
     // Full issue, pull and source groups, including independent PR labels,
-    // verified reads, default-branch reads, and related-file context,
+    // verified reads, default-branch reads, ref safety history, and related-file context,
     // without queues, context, artifacts, protection, discussions, or default-branch writes.
     let listed = backend.tools();
-    assert_eq!(listed.len(), 78);
+    assert_eq!(listed.len(), 79);
+    assert!(
+        listed
+            .iter()
+            .any(|tool| tool.name == "frankengit_source_ref_history")
+    );
     for excluded in [
         "frankengit_queue_show",
         "frankengit_agent_context",

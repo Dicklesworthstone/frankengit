@@ -93,6 +93,85 @@ evidence, unsupported layout transitions, and incarnation/hash-domain changes
 return a failure with no partial success document. Bounds do not silently turn
 an incomplete scan into an empty history.
 
+## Authenticated HTTP and trusted-local MCP
+
+The same native reader is available at
+`POST /<repository>/api/v1/source/ref-history`. Enable the existing source
+service with `--allow-source` and authenticate with an ordinary repository
+`read` credential. The request uses `application/x-www-form-urlencoded`:
+
+```text
+ref=refs/heads/topic&limit=25
+```
+
+Use exactly one of `ref` and `ref_hex`; hex is lowercase and preserves arbitrary
+native name bytes. Both spellings enforce the native 1,024-byte name limit.
+The reference need not exist now. No current-tip selector is required, and
+`expected_ref_tip`, `at_commit`, actor overrides and mutation fields refuse.
+An optional `object_format=sha1` or `object_format=sha256` adds an expectation.
+
+The other optional fields are `limit`, `before_decision`, `expected_head`,
+`max_history_edges`, `max_decisions` and `max_ref_state_bytes`, with the same
+defaults and hard bounds as the native query above. `before_decision` is a
+positive canonical decimal u64 and requires the original `expected_head`.
+The original connection deadline covers intake, reconstruction and response
+encoding. A read rejects `Idempotency-Key`, creates no transaction, and returns
+no partial page when work, framing, response size or currentness checks fail.
+
+The HTTP document retains the `reference_history_page` type and schema version
+1. For lossless browser transport, `source_generation`, each entry's
+`decision_sequence` and `repository_sequence`, and a non-null
+`next_before_decision` are **decimal strings**. OIDs remain lowercase native hex;
+creation and deletion keep their explicit null endpoints. `source_head`,
+`repository_commit_id` and `tx_id` retain their native domain-qualified identity
+strings. The separate `snapshot_token` is the algorithm-qualified continuation
+token. `read_only` is true; `node_closed` is absent because the serving node stays
+open. The existing local CLI receipt encoding is unchanged. A complete remote
+page is bounded to 128 KiB, or the smaller configured transport response limit.
+
+The branch browser at `/ui/branches/` uses this read to inspect an exact name,
+including deleted names, and continue the same snapshot. It does not offer
+automatic restoration or grant access to the old objects.
+
+Trusted-local MCP sessions launched with `--allow-source` expose
+`frankengit_source_ref_history`. Tool arguments use `reference` instead of the
+HTTP field `ref`, or the same `ref_hex`; other selector and bound names match
+HTTP. Small limits are JSON integers and `before_decision` remains a decimal
+string. Results use the same lossless field encoding and snapshot rules.
+
+```json
+{"name":"frankengit_source_ref_history","arguments":{"reference":"refs/heads/topic","limit":25}}
+```
+
+### Authority boundary
+
+Authenticated ordinary repository `read` is deliberately required for HTTP,
+including public repositories. Anonymous public-source access does not grant
+reference safety history and receives `401` before a history page is read.
+`source-read`,
+`source-history-read`, Git receive and metadata-only grants do not substitute
+for it. Existing sponsored history credentials authorize a closed set of
+currently visible-ref ancestry operations. Safety history can disclose tips
+after deletion or force movement, so silently adding it to those grants would
+expand an existing credential's authority. Sponsored HTTP credentials are
+refused, and sponsored MCP sessions neither enumerate nor execute this tool.
+No existing sponsored operation bit or grant definition changes.
+
+The source-service or trusted-local launch ceiling still applies independently.
+Every read retains the native current hidden-reference checks, authenticated
+incarnation and selected head. Hidden and never-existing names both produce an
+empty complete page. A page reveals historical reference changes only; it does
+not authorize arbitrary-object reads, retention, ref writes or restoration.
+
+| HTTP status | Meaning |
+| --- | --- |
+| `400` | Invalid or ambiguous name, cursor, bound, format expectation, extra field, or supplied transaction key. |
+| `401` / `403` | Missing/invalid credentials, insufficient ordinary repository read, sponsored credential, or disabled source service. |
+| `408` | The original request deadline expired or native work was cancelled. |
+| `409` (`source_snapshot_moved`) | Authority changed; restart the read from the current head. |
+| `413` | A native work or complete-response bound was exceeded; no partial history is returned. |
+| `503` (`ref_history_unavailable`) | Selected canonical history could not be authenticated or reconstructed. |
+
 ## Scope and recovery limits
 
 This is a read-only native safety view. It does not create a mutable reflog,

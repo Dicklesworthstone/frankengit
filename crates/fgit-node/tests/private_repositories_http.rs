@@ -785,6 +785,12 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         ),
         (
             "POST",
+            "/api/v1/source/ref-history",
+            Some("application/x-www-form-urlencoded"),
+            Some(&tree_query),
+        ),
+        (
+            "POST",
             "/api/v1/source/search-regex",
             Some("application/x-www-form-urlencoded"),
             Some(&regex_query),
@@ -891,6 +897,59 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
         pub_refs.status, 200,
         "anonymous public source tree: {}",
         pub_refs.body
+    );
+
+    // Public current-source access must not mint authenticated authority to
+    // inspect deleted or unreachable reference tips. Exercise the production
+    // route/privacy/authentication lifecycle, not a credential helper alone.
+    let public_history_anonymous = http_raw(
+        addr,
+        "POST",
+        &format!("{PUBLIC_ROUTE}/api/v1/source/ref-history"),
+        None,
+        Some("application/x-www-form-urlencoded"),
+        "",
+        Some(&tree_query),
+    );
+    let absent_history_anonymous = http_raw(
+        addr,
+        "POST",
+        &format!("{ABSENT_ROUTE}/api/v1/source/ref-history"),
+        None,
+        Some("application/x-www-form-urlencoded"),
+        "",
+        Some(&tree_query),
+    );
+    assert_eq!(public_history_anonymous.status, 401);
+    assert_eq!(public_history_anonymous.raw, absent_history_anonymous.raw);
+    assert!(
+        !public_history_anonymous
+            .body
+            .contains("reference_history_page")
+    );
+    let public_history_owner = http_raw(
+        addr,
+        "POST",
+        &format!("{PUBLIC_ROUTE}/api/v1/source/ref-history"),
+        Some(&pat_alice),
+        Some("application/x-www-form-urlencoded"),
+        "",
+        Some(&tree_query),
+    );
+    assert_eq!(
+        public_history_owner.status, 200,
+        "{}",
+        public_history_owner.body
+    );
+    let history = fgit_schema::json::parse(public_history_owner.body.as_bytes()).unwrap();
+    let fields = history.object().unwrap();
+    assert_eq!(fields["type"].text(), Some("reference_history_page"));
+    let fgit_schema::json::Value::Array(changes) = &fields["entries"] else {
+        panic!("canonical reference history entries");
+    };
+    assert!(
+        !changes.is_empty(),
+        "the authenticated twin must disclose actual history"
     );
 
     let pub_search = http_raw(

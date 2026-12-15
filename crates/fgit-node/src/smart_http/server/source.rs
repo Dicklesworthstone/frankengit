@@ -14,6 +14,7 @@ mod indexed;
 mod initial;
 mod output;
 mod rebase;
+mod ref_history;
 pub(super) use rebase::{append_rebase_resolution_receipts, decode_rebase_resolution_recipes};
 #[cfg(test)]
 mod reference_tests;
@@ -61,6 +62,7 @@ enum RequestKind<'a> {
     Tags(tags::Request<'a>),
     Initial(initial::Request<'a>),
     History(history::Request<'a>),
+    RefHistory(ref_history::Request<'a>),
     Historical(historical::Request<'a>),
     BrowseApi(browse_api::Request<'a>),
     Review(review::Request<'a>),
@@ -73,6 +75,9 @@ enum RequestKind<'a> {
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(envelope: &Envelope<'a>) -> Result<Self, ApiError> {
+        if let Some(request) = ref_history::Request::parse(envelope)? {
+            return Ok(Self(RequestKind::RefHistory(request)));
+        }
         if let Some(request) = verified_object::Request::parse(envelope)? {
             return Ok(Self(RequestKind::VerifiedObject(request)));
         }
@@ -144,6 +149,7 @@ impl<'a> Request<'a> {
         match &self.0 {
             RequestKind::Read(_)
             | RequestKind::History(_)
+            | RequestKind::RefHistory(_)
             | RequestKind::Historical(_)
             | RequestKind::BrowseApi(_)
             | RequestKind::Review(_)
@@ -199,6 +205,7 @@ impl<'a> Request<'a> {
             | RequestKind::VerifiedRef(_)
             | RequestKind::VerifiedObject(_) => Some(SOURCE_VERIFIED_READ),
             RequestKind::Initial(_)
+            | RequestKind::RefHistory(_)
             | RequestKind::Replay(_)
             | RequestKind::Rebase(_)
             | RequestKind::Bundle(_) => None,
@@ -221,6 +228,11 @@ impl<'a> Request<'a> {
             RequestKind::BrowseApi(request) => request.requires_history_read(),
             _ => false,
         }
+    }
+    /// Safety history includes deleted and no-longer-reachable tips. Existing
+    /// sponsored current/ancestor source grants must not acquire this surface.
+    pub(super) fn requires_repository_read(&self) -> bool {
+        matches!(&self.0, RequestKind::RefHistory(_))
     }
     /// Only exact-patch preparation and supplied-bundle inspection belong to
     /// the candidate scope; other nonpublishing source routes stay excluded.
@@ -254,6 +266,7 @@ impl<'a> Request<'a> {
             RequestKind::Tags(request) => request.route(),
             RequestKind::Initial(request) => request.repository_route,
             RequestKind::History(request) => request.repository_route,
+            RequestKind::RefHistory(request) => request.repository_route,
             RequestKind::Historical(request) => request.repository_route,
             RequestKind::BrowseApi(request) => request.repository_route,
             RequestKind::Review(request) => request.repository_route,
@@ -349,7 +362,9 @@ pub(super) fn authenticate(
     if request.route().as_bytes() != profile.route {
         return Err(ApiError::not_found());
     }
-    let permitted = if request.publication_upload_maximum().is_some() {
+    let permitted = if request.requires_repository_read() {
+        grant.permits(Service::UploadPack)
+    } else if request.publication_upload_maximum().is_some() {
         profile.allow_receive() && grant.permits_source_publication()
     } else if request.is_branch_creation() {
         profile.allow_receive() && grant.permits_source_branch_creation()
@@ -413,6 +428,7 @@ pub(super) fn authenticate(
     // used by retrieval adapters. Candidate work also requires the original
     // authenticated reservation at execution, not just session provenance.
     let read = (!request.is_mutation()
+        && !request.requires_repository_read()
         && !request.requires_history_read()
         && !request.requires_verified_read()
         && request.candidate_upload_maximum().is_none())
@@ -467,6 +483,19 @@ pub(super) fn execute(
     admission_deadline: &GitDaemonSessionDeadline,
 ) -> Result<Reply, ApiError> {
     let request = match &request.0 {
+        RequestKind::RefHistory(request) => {
+            return ref_history::execute(
+                node,
+                request,
+                session,
+                framing,
+                reader,
+                http,
+                maximum_response,
+                admission_deadline,
+            )
+            .map(Reply::json);
+        }
         RequestKind::VerifiedObject(request) => {
             return verified_object::execute(
                 node,
