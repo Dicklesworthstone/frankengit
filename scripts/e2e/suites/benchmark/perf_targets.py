@@ -387,22 +387,80 @@ def measured_store(store: Path) -> dict:
     return dict(totals, components=components)
 
 
-def storage_prediction(estimate: dict, objects: int, packed: int, commits: int) -> dict:
+def allocation_changed(first: dict, later: dict) -> bool:
+    """Compare closed snapshots. Writeback can change st_blocks without a write here."""
+    def logical(snapshot):
+        return snapshot["logical_bytes"], snapshot["regular_inodes"]
+
+    def components(snapshot):
+        return {name: logical(part) for name, part in snapshot.get("components", {}).items()}
+
+    if logical(first) != logical(later) or components(first) != components(later):
+        raise transport.Incomplete("closed storage logical footprint changed before first open")
+    return first != later
+
+
+def check_baseline_files(objects: Path) -> None:
+    """The pinned SHA-1 repack produces one pack and its Git metadata.
+
+    cat-file lists each OID once, even if it is also stored loose. Unrelated
+    files would inflate the denominator without changing the object inventory.
+    """
+    paths = {path.relative_to(objects).as_posix() for path in transport.walk_files(objects)}
+    packs = [p for p in paths if re.fullmatch(r"pack/pack-[0-9a-f]{40}\.pack", p)]
+    if len(packs) != 1:
+        raise transport.Incomplete("expected a single packed Git baseline")
+    stem = packs[0].removesuffix(".pack")
+    required = {packs[0], stem + ".idx"}
+    allowed = required | {stem + ".rev", "info/packs", "info/commit-graph"}
+    if not required <= paths <= allowed:
+        raise transport.Incomplete("unexpected files in packed Git closure")
+
+
+def packed_payload_bytes(listing: str, reachable: set[str]) -> int:
+    """Count expanded Git bodies, including a check for unreachable baseline objects."""
+    remaining = reachable.copy()
+    total = 0
+    for line in listing.splitlines():
+        oid, _, size = line.partition(" ")
+        if oid not in remaining or not re.fullmatch(r"[0-9]{1,20}", size):
+            raise transport.Incomplete("packed Git objects differ from the reachable closure")
+        remaining.remove(oid)
+        total = transport.checked_add(total, int(size))
+    if remaining or not total:
+        raise transport.Incomplete("incomplete packed Git closure")
+    return total
+
+
+def check_import_integrity(receipt: dict, repo_id: str, objects: int, payload: int) -> None:
+    """Check the authority-selected import before the writers extend its history."""
+    expected = dict(type="repository_fsck", schema_version=1, scope="authority_selected_objects",
+                    tenant_id=TENANT_HEX, repository_id=repo_id, object_format="sha1",
+                    objects_verified=objects, payload_bytes_verified=payload, references_checked=1,
+                    complete=True, object_graph_verified=True, head_revalidated=True,
+                    repository_changed=False, node_closed=True)
+    for field, value in expected.items():
+        actual = receipt.get(field)
+        if type(actual) is not type(value) or actual != value:
+            raise transport.Incomplete(f"import integrity check failed: {field}")
+
+
+def storage_prediction(estimate: dict, objects: int, packed: int, commits: int, payload: int) -> dict:
     """Only compare a prediction for the same single-branch packed SHA-1 corpus."""
     counts = estimate.get("objects")
     if (estimate.get("schema") != "frankengit.estimate.v1" or estimate.get("object_format") != "sha1"
             or not isinstance(counts, dict)):
         raise transport.Incomplete("unexpected storage estimate")
-    actual = (estimate.get("schema_version"), counts.get("count"),
+    actual = (estimate.get("schema_version"), counts.get("count"), counts.get("expanded_bytes"),
               estimate.get("packed_bytes"), estimate.get("commits"))
-    if any(type(n) is not int for n in actual) or actual != (1, objects, packed, commits):
+    if any(type(n) is not int for n in actual) or actual != (1, objects, payload, packed, commits):
         raise transport.Incomplete("estimate differs from measured Git corpus")
     components = estimate.get("components")
     keys = ("objects", "authority_db", "derived_index", "other")
     if not isinstance(components, dict) or any(
             type(components.get(k)) is not int or not 0 <= components[k] < 1 << 64 for k in keys):
         raise transport.Incomplete("missing or out-of-range estimated bytes")
-    return dict(objects=objects, packed_bytes=packed, commits=commits,
+    return dict(objects=objects, expanded_bytes=payload, packed_bytes=packed, commits=commits,
                 components={key: components[key] for key in keys})
 
 
@@ -568,6 +626,17 @@ class SmartHttpHarness:
         self.drain = listener_drain(self.after_ready + output, self.expected_requests)
 
 
+def import_corpus(fg_bin: Path, store: Path, repo_id: str, fmt: str, source: Path) -> str:
+    run_cmd([str(fg_bin), "init", str(store), TENANT_HEX, repo_id, fmt])
+    _, output, _, _ = run_cmd([str(fg_bin), "import", str(store), TENANT_HEX, repo_id,
+                               PRINCIPAL_HEX, f"imp-{fmt}", str(source), "--json"])
+    result = parse_json_line(output, f"import {fmt}")
+    if (result.get("state") != "committed" or result.get("terminal") is not True
+            or result.get("node_closed") is not True or result.get("repository_id") != repo_id):
+        raise transport.Incomplete(f"no closed committed {fmt} import")
+    return result["repository_incarnation_id"]
+
+
 def measure_all_targets(
     corpus: Corpus,
     fg_bin: Path,
@@ -584,14 +653,31 @@ def measure_all_targets(
 
     # Prepare deterministic SHA-1 and SHA-256 dogfood Git corpora once.
     src_sha1_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha1", "sha1", commits)
-    src_sha256_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha256", "sha256", commits)
+    git_objects = src_sha1_git / "objects"
+    after_repack = transport.storage_counts(git_objects)
+    repack_ns = time.monotonic_ns()
     expected_tip = corpus_tip(git, src_sha1_git)
-    expected_tip256 = corpus_tip(git, src_sha256_git)
     expected_sha1_oids = git_all_oids(git, src_sha1_git)
-    baseline = transport.storage_counts(src_sha1_git / "objects")
-    baseline_pack = transport.pack_bytes(src_sha1_git / "objects")
+    listing = git.run(["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objectsize)"],
+                      cwd=src_sha1_git)[1]
+    payload = packed_payload_bytes(listing, expected_sha1_oids)
+    check_baseline_files(git_objects)
+    baseline_pack = transport.pack_bytes(git_objects)
     if not baseline_pack:
         raise transport.Incomplete("missing packed Git baseline")
+
+    # Leave both imports closed until their pass. A2 gets a longer observation
+    # window during A1 without sleeping or reopening a node to sample its files.
+    repo_sha1_id = "72000000000000000000000000000001"
+    repo_sha256_id = "73000000000000000000000000000001"
+    imports = []
+    for pass_idx in (1, 2):
+        store = work / f"pass-a{pass_idx}" / "node-sha1"
+        store.parent.mkdir()
+        inc = import_corpus(fg_bin, store, repo_sha1_id, "sha1", src_sha1_git)
+        imports.append((store, inc, measured_store(store), time.monotonic_ns()))
+    src_sha256_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha256", "sha256", commits)
+    expected_tip256 = corpus_tip(git, src_sha256_git)
 
     # Storage buckets per row for pass A1 and pass A2.
     samples_a1: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
@@ -601,45 +687,47 @@ def measure_all_targets(
     extra: dict[str, dict[str, Any]] = {r.row_id: {} for r in rows}
     extra["PERF-004"]["source_tip"] = expected_tip
     extra["PERF-005"]["source_tip"] = expected_tip256
+    extra["PERF-010"]["allocation_basis"] = (
+        "Regular-file st_blocks * 512 after import or repack and again before first node open. "
+        "Point observations only. Filesystem writeback can change allocation later."
+    )
     aa_tips = []
 
-    for pass_idx, bucket in [(1, samples_a1), (2, samples_a2)]:
-        pass_dir = work / f"pass-a{pass_idx}"
-        pass_dir.mkdir()
+    for pass_idx, (prepared, bucket) in enumerate(zip(imports, (samples_a1, samples_a2), strict=True), 1):
+        store_sha1, inc1, after_import, import_ns = prepared
+        pass_dir = store_sha1.parent
         clients = git.work / pass_dir.name
         clients.mkdir()
-        # Identical inputs on independent stores. Keep pass labels out of Git
-        # commits, publication keys and branches so the object graphs agree.
-        repo_sha1_id = "72000000000000000000000000000001"
-        repo_sha256_id = "73000000000000000000000000000001"
-        store_sha1 = pass_dir / "node-sha1"
         store_sha256 = pass_dir / "node-sha256"
-
-        run_cmd([str(fg_bin), "init", str(store_sha1), TENANT_HEX, repo_sha1_id, "sha1"])
-        _, imp1_out, _, _ = run_cmd(
-            [str(fg_bin), "import", str(store_sha1), TENANT_HEX, repo_sha1_id, PRINCIPAL_HEX, "imp-sha1", str(src_sha1_git), "--json"]
-        )
-        inc1 = parse_json_line(imp1_out, "import sha1")["repository_incarnation_id"]
-
-        run_cmd([str(fg_bin), "init", str(store_sha256), TENANT_HEX, repo_sha256_id, "sha256"])
-        _, imp2_out, _, _ = run_cmd(
-            [str(fg_bin), "import", str(store_sha256), TENANT_HEX, repo_sha256_id, PRINCIPAL_HEX, "imp-sha256", str(src_sha256_git), "--json"]
-        )
-        inc2 = parse_json_line(imp2_out, "import sha256")["repository_incarnation_id"]
+        inc2 = import_corpus(fg_bin, store_sha256, repo_sha256_id, "sha256", src_sha256_git)
 
         # PERF-010 uses actual logical bytes. The estimate is a separate
         # prediction and its pack-only input differs from the full denominator.
         stored = measured_store(store_sha1)
+        baseline = transport.storage_counts(git_objects)
+        observed_ns = time.monotonic_ns()
+        store_changed = allocation_changed(after_import, stored)
+        git_changed = allocation_changed(after_repack, baseline)
         amplification = byte_percent(stored["logical_bytes"], baseline["logical_bytes"])
+        _, check_out, _, check_ms = run_cmd([str(fg_bin), "fsck", str(store_sha1), TENANT_HEX,
+                                            repo_sha1_id, "--trusted-local", "--object-format", "sha1"])
+        integrity = parse_json_line(check_out, "fg fsck on import")
+        check_import_integrity(integrity, repo_sha1_id, len(expected_sha1_oids), payload)
         _, est_out, _, _ = run_cmd([str(fg_bin), "estimate", str(src_sha1_git), "--json"])
         estimate = parse_json_line(est_out, "fg estimate")
-        prediction = storage_prediction(estimate, len(expected_sha1_oids), baseline_pack, commits)
+        prediction = storage_prediction(estimate, len(expected_sha1_oids), baseline_pack, commits, payload)
         extra["PERF-010"].setdefault("footprints", []).append({
             "pass": pass_idx, "fg_store": stored, "packed_git_objects": baseline,
+            "after_import": after_import, "after_repack": after_repack,
+            "fg_interval_ms": (observed_ns - import_ns) // 1_000_000,
+            "git_interval_ms": (observed_ns - repack_ns) // 1_000_000,
+            "fg_allocation_changed": store_changed, "git_allocation_changed": git_changed,
+            "import_fsck": integrity, "import_fsck_ms": check_ms,
+            "estimate_fg_sha": estimate.get("fg_sha"),
             "git_pack_bytes": baseline_pack, "estimate_schema": estimate["schema"],
             "prediction": prediction,
         })
-        oracle_detail["PERF-010"] = "Logical regular-file bytes over packed Git objects, checked by fresh clone"
+        oracle_detail["PERF-010"] = "Closed import over packed Git, native graph and payload audit, fresh clone parity"
 
         # Cold means a new server process and empty clone directory. OS caches
         # remain uncontrolled. A second request on the same fg listener is a
@@ -1153,7 +1241,8 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
         "git_provenance": git_identity,
         "git_version": "git version 2.54.0",
         "clone_boundary": "HTTP response octets including headers and transfer framing, TCP retransmits unmeasured",
-        "cache": "fresh client and fg process per cold clone, per-request upstream CGI, OS cache uncontrolled",
+        "cache": ("fresh client and fg process per cold clone, import fsck before serving, "
+                  "per-request upstream CGI, OS cache uncontrolled"),
         "input_sha256": inputs,
         "corpus_commits": 12 if args.smoke else 24,
         "hardware": hw,
@@ -1185,6 +1274,16 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
             f"p50={s['p50']}{rec['unit']} p95={s['p95']}{rec['unit']} p99={s['p99']}{rec['unit']} "
             f"aa_spread={aa['spread_p50']}{rec['unit']}({aa['spread_p50_pct']}%) | {rec['threshold_detail']}"
         )
+        if rec["id"] == "PERF-010":
+            for cost in rec["extra"]["footprints"]:
+                fg, packed = cost["fg_store"], cost["packed_git_objects"]
+                print(
+                    f"    A{cost['pass']} logical bytes {fg['logical_bytes']} / {packed['logical_bytes']} Git"
+                    f" | observed allocation (bytes) fg {cost['after_import']['allocated_bytes']}"
+                    f" -> {fg['allocated_bytes']} over {cost['fg_interval_ms']} ms,"
+                    f" Git {cost['after_repack']['allocated_bytes']} -> {packed['allocated_bytes']}"
+                    f" over {cost['git_interval_ms']} ms"
+                )
 
     if oracle_failures > 0 or active_threshold_failures > 0:
         return 1

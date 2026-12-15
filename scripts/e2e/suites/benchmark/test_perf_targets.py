@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -379,17 +380,84 @@ class PerfTargetsUnitTests(unittest.TestCase):
                 with self.assertRaises(transport.Incomplete):
                     pt.measured_store(store)
 
+    def test_storage_control_allows_allocation_drift_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            (store / "authority.fsqlite").write_bytes(b"pages")
+            (store / "segments").mkdir()
+            segment = store / "segments/a.seg"
+            segment.write_bytes(b"object data")
+            first = pt.measured_store(store)
+            later = deepcopy(first)
+            self.assertFalse(pt.allocation_changed(first, later))
+            later["allocated_bytes"] += 4096
+            later["components"]["objects"]["allocated_bytes"] += 4096
+            self.assertTrue(pt.allocation_changed(first, later))
+            # Identical total bytes and inode count, different component costs.
+            segment.write_bytes(b"object")
+            (store / "authority.fsqlite").write_bytes(b"pages data")
+            with self.assertRaisesRegex(transport.Incomplete, "logical"):
+                pt.allocation_changed(first, pt.measured_store(store))
+            baseline = transport.storage_counts(store)
+            (store / "segments/b.seg").touch()
+            with self.assertRaisesRegex(transport.Incomplete, "logical"):
+                pt.allocation_changed(baseline, transport.storage_counts(store))
+
+    def test_git_baseline_excludes_duplicate_loose_copies_and_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            objects = Path(root)
+            pack = objects / "pack" / ("pack-" + "a" * 40)
+            pack.parent.mkdir()
+            for ext in (".pack", ".idx", ".rev"):
+                pack.with_suffix(ext).write_bytes(b"data")
+            (objects / "info").mkdir()
+            (objects / "info/packs").write_bytes(b"pack list")
+            pt.check_baseline_files(objects)
+            for extra in ("aa/" + "a" * 38, "info/unrelated", "pack/extra.idx"):
+                unexpected = objects / extra
+                unexpected.parent.mkdir(exist_ok=True)
+                unexpected.write_bytes(b"outside packed baseline")
+                with self.subTest(extra=extra), self.assertRaises(transport.Incomplete):
+                    pt.check_baseline_files(objects)
+                unexpected.unlink()
+
+    def test_storage_baseline_must_cover_exactly_the_reachable_objects(self):
+        a, b, extra = "a" * 40, "b" * 40, "c" * 40
+        listing = f"{a} 123\n{b} 0\n"
+        self.assertEqual(pt.packed_payload_bytes(listing, {a, b}), 123)
+        for bad in (listing + f"{extra} 3\n", listing.replace(a, extra), f"{a} 123\n",
+                    listing + f"{a} 123\n", listing.replace("123", "-1"),
+                    listing.replace("123", str(2**64)), listing.replace("123", "12 3")):
+            with self.subTest(bad=bad), self.assertRaises(transport.Incomplete):
+                pt.packed_payload_bytes(bad, {a, b})
+
+    def test_measured_import_requires_the_same_native_closure_before_push(self):
+        receipt = dict(type="repository_fsck", schema_version=1, scope="authority_selected_objects",
+                       tenant_id=pt.TENANT_HEX, repository_id="repo", object_format="sha1",
+                       objects_verified=151, payload_bytes_verified=264694, references_checked=1,
+                       complete=True, object_graph_verified=True, head_revalidated=True,
+                       repository_changed=False, node_closed=True)
+        pt.check_import_integrity(receipt, "repo", 151, 264694)
+        for field, wrong in (("objects_verified", 150), ("payload_bytes_verified", 264693),
+                             ("repository_id", "other"), ("references_checked", True),
+                             ("object_format", "sha256"), ("object_graph_verified", False),
+                             ("complete", 1), ("head_revalidated", False),
+                             ("repository_changed", True), ("node_closed", False)):
+            with self.subTest(field=field), self.assertRaises(transport.Incomplete):
+                pt.check_import_integrity(receipt | {field: wrong}, "repo", 151, 264694)
+
     def test_prediction_must_describe_the_measured_corpus(self):
         estimate = dict(schema="frankengit.estimate.v1", schema_version=1, object_format="sha1",
-                        objects={"count": 151}, packed_bytes=59424, commits=24,
+                        objects={"count": 151, "expanded_bytes": 264694}, packed_bytes=59424, commits=24,
                         components=dict(objects=310463, authority_db=347419, derived_index=136617, other=63937))
-        prediction = pt.storage_prediction(estimate, 151, 59424, 24)
+        prediction = pt.storage_prediction(estimate, 151, 59424, 24, 264694)
         self.assertEqual(prediction["components"], estimate["components"])
         for change in (dict(schema="unknown"), dict(schema_version=True), dict(object_format="sha256"),
                        dict(objects=None), dict(objects={"count": 150}), dict(packed_bytes=67986),
+                       dict(objects={"count": 151, "expanded_bytes": 264695}),
                        dict(commits=12), dict(components={}), dict(components=dict(estimate["components"], other=-1))):
             with self.assertRaises(transport.Incomplete):
-                pt.storage_prediction(estimate | change, 151, 59424, 24)
+                pt.storage_prediction(estimate | change, 151, 59424, 24, 264694)
 
     def test_helper_substitution_or_missing_build_refuses(self):
         with tempfile.TemporaryDirectory() as root:
