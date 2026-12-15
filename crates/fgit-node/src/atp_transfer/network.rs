@@ -21,7 +21,7 @@ use asupersync::net::{TcpListener, TcpStream};
 use asupersync::sync::{Notified, Notify};
 use asupersync::time::{timeout, wall_now};
 use fgit_atp_git::{PeerIdentity, TransferLimits};
-use fgit_crypto::sha256_digest;
+use fgit_crypto::{DigestHasher, Sha256Hasher, sha256_digest};
 use fgit_statistics::{FallbackTrigger, PolicyGate};
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
@@ -410,7 +410,7 @@ async fn rpc_round_trip(
     }
 
     let read_res = run_cancelable(
-        read_net_frame(&mut stream),
+        read_net_frame(&mut stream, None),
         cancel,
         cancel_notify,
         remaining(timeout_budget)?,
@@ -512,27 +512,31 @@ impl OneNode {
             stats.accepted_connections = stats.accepted_connections.saturating_add(1);
 
             let read_res = run_cancelable(
-                read_net_frame(&mut stream),
+                read_net_frame(&mut stream, Some(&expected_auth)),
                 &shutdown,
                 &shutdown_notify,
                 config.session_timeout,
             )
             .await;
-            let (req_kind, auth_digest, payload, bytes_in) = match read_res {
-                Ok(Ok(frame)) => frame,
+            let (resp_kind, resp_body, was_unauth) = match read_res {
+                Ok(Ok((req_kind, _auth_digest, payload, bytes_in))) => {
+                    stats.bytes_received = stats.bytes_received.saturating_add(bytes_in);
+                    let (kind, body) = self
+                        .dispatch_atp_rpc(req_kind, &payload, &config, &mut stats)
+                        .await;
+                    (kind, body, false)
+                }
+                Ok(Err(AtpNetError::Unauthorized)) => {
+                    stats.bytes_received = stats
+                        .bytes_received
+                        .saturating_add(NET_FRAME_HEADER_LEN as u64);
+                    stats.unauthorized_rejections = stats.unauthorized_rejections.saturating_add(1);
+                    (RESP_UNAUTHORIZED, b"unauthorized".to_vec(), true)
+                }
                 _ => {
                     let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
-            };
-            stats.bytes_received = stats.bytes_received.saturating_add(bytes_in);
-
-            let (resp_kind, resp_body) = if !constant_time_eq_32(&expected_auth, &auth_digest) {
-                stats.unauthorized_rejections = stats.unauthorized_rejections.saturating_add(1);
-                (RESP_UNAUTHORIZED, b"unauthorized".to_vec())
-            } else {
-                self.dispatch_atp_rpc(req_kind, &payload, &config, &mut stats)
-                    .await
             };
 
             if let Ok(resp_frame) = encode_net_frame(resp_kind, [0_u8; 32], &resp_body) {
@@ -548,6 +552,19 @@ impl OneNode {
                 )
                 .await;
                 stats.bytes_sent = stats.bytes_sent.saturating_add(bytes_out);
+            }
+            if was_unauth {
+                // Close our write half cleanly and drain at most 4 KiB briefly so honest
+                // wrong-token clients receive RESP_UNAUTHORIZED without a racing TCP RST,
+                // while stalled adversarial headers terminate within 20ms and 0 allocation.
+                let _ = stream.shutdown(Shutdown::Write);
+                let _ = run_cancelable(
+                    drain_unread_briefly(&mut stream),
+                    &shutdown,
+                    &shutdown_notify,
+                    Duration::from_millis(20),
+                )
+                .await;
             }
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -732,7 +749,9 @@ fn encode_net_frame(
         }));
     }
     let total = NET_FRAME_HEADER_LEN + payload.len() + NET_FRAME_CHECKSUM_LEN;
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| AtpNetError::InvalidFrame("allocation budget"))?;
     out.extend_from_slice(NET_FRAME_MAGIC);
     out.push(kind);
     out.extend_from_slice(&auth_digest);
@@ -743,8 +762,20 @@ fn encode_net_frame(
     Ok(out)
 }
 
+async fn drain_unread_briefly(stream: &mut TcpStream) {
+    let mut buf = [0_u8; 1024];
+    let mut drained = 0usize;
+    while drained < 4096 {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
 async fn read_net_frame(
     stream: &mut TcpStream,
+    expected_auth: Option<&[u8; 32]>,
 ) -> Result<(u8, [u8; 32], Vec<u8>, u64), AtpNetError> {
     let mut header = [0_u8; NET_FRAME_HEADER_LEN];
     stream
@@ -757,6 +788,13 @@ async fn read_net_frame(
     let kind = header[8];
     let mut auth_digest = [0_u8; 32];
     auth_digest.copy_from_slice(&header[9..41]);
+    // Authenticate server-bound requests strictly before trusting payload_len,
+    // allocating payload memory, or waiting on unread body bytes.
+    if let Some(expected) = expected_auth
+        && !constant_time_eq_32(expected, &auth_digest)
+    {
+        return Err(AtpNetError::Unauthorized);
+    }
     let payload_len = usize::try_from(u32::from_be_bytes([
         header[41], header[42], header[43], header[44],
     ]))
@@ -784,10 +822,11 @@ async fn read_net_frame(
         .await
         .map_err(|e| AtpNetError::Io(e.to_string()))?;
 
-    let mut verify_buf = Vec::with_capacity(NET_FRAME_HEADER_LEN + payload_len);
-    verify_buf.extend_from_slice(&header);
-    verify_buf.extend_from_slice(&payload);
-    if !constant_time_eq_32(&sha256_digest(&verify_buf), &trailing) {
+    let mut hasher = Sha256Hasher::new();
+    DigestHasher::update(&mut hasher, &header);
+    DigestHasher::update(&mut hasher, &payload);
+    let computed = DigestHasher::finish(hasher);
+    if !constant_time_eq_32(&computed, &trailing) {
         return Err(AtpNetError::Wire(AtpWireError::ChecksumMismatch));
     }
     let total_bytes = (NET_FRAME_HEADER_LEN + payload_len + NET_FRAME_CHECKSUM_LEN) as u64;
@@ -888,7 +927,13 @@ fn decode_export_request(
     if ref_count > MAX_ATP_REFS {
         return Err(AtpNetError::InvalidFrame("ref_count bound"));
     }
-    let mut references = Vec::with_capacity(ref_count);
+    if ref_count.saturating_mul(5) > bytes.len().saturating_sub(pos) {
+        return Err(AtpNetError::InvalidFrame("truncated ref list"));
+    }
+    let mut references = Vec::new();
+    references
+        .try_reserve_exact(ref_count)
+        .map_err(|_| AtpNetError::InvalidFrame("ref list allocation"))?;
     for _ in 0..ref_count {
         let len = usize::try_from(u32::from_be_bytes(read_arr::<4>(bytes, &mut pos)?))
             .map_err(|_| AtpNetError::InvalidFrame("ref len"))?;

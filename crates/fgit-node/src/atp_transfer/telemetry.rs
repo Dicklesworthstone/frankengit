@@ -208,13 +208,7 @@ pub const fn wire_overhead_ppm(wire_bytes: u64, logical_bytes: u64) -> i64 {
     if logical_bytes == 0 {
         return 500_000;
     }
-    let ratio = match wire_bytes
-        .saturating_mul(500_000)
-        .checked_div(logical_bytes)
-    {
-        Some(v) => v,
-        None => 1_000_000,
-    };
+    let ratio = ((wire_bytes as u128) * 500_000) / (logical_bytes as u128);
     if ratio > 1_000_000 {
         1_000_000
     } else {

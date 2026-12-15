@@ -5,9 +5,10 @@
 //! Every reconstructed object is still verified against its native SHA-1/SHA-256
 //! `GitOid` and SHA-256 `ObjectEnvelope` commitment before quarantine staging.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
+use fgit_crypto::{DigestHasher, GitObjectKind, Sha256Hasher, git_object_id, sha256_digest};
 use fgit_deflate::{DeflateLimits, DeflateProfile, InflateLimits, deflate_zlib, inflate_zlib};
 use fgit_git_object::ObjectType;
 use fgit_pack::{
@@ -194,7 +195,14 @@ impl IbltSummary {
             let positions = iblt_positions(self.format, &key, cell_len);
             for pos in positions {
                 let target = &mut diff[pos];
-                target.count = target.count.saturating_sub(sign);
+                let Some(next_count) = target.count.checked_sub(sign) else {
+                    return Ok(IbltPeelResult {
+                        only_left: BTreeSet::new(),
+                        only_right: BTreeSet::new(),
+                        complete: false,
+                    });
+                };
+                target.count = next_count;
                 xor_bytes(&mut target.oid_xor, &key);
                 target.hash_check_xor ^= check;
                 if is_pure(self.format, target) {
@@ -270,6 +278,9 @@ impl IbltSummary {
             prev_idx = Some(idx);
             let count = i32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
             pos += 4;
+            if count < 0 {
+                return Err(AtpWireError::CorruptPayloadEncoding);
+            }
             let mut oid_xor = [0_u8; 32];
             oid_xor[..oid_len].copy_from_slice(&raw[pos..pos + oid_len]);
             pos += oid_len;
@@ -310,14 +321,14 @@ pub struct CompactSegmentInventory {
 /// Computes the deterministic SHA-256 digest over a sorted set of `GitOid`s.
 #[must_use]
 pub fn compute_closure_digest(format: GitHashAlgorithm, sorted_oids: &[GitOid]) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(32 + sorted_oids.len() * format.digest_len());
-    preimage.extend_from_slice(b"fgit.atp.closure.digest.v2\0");
-    preimage.push(format_tag(format));
-    preimage.extend_from_slice(&(sorted_oids.len() as u64).to_be_bytes());
+    let mut hasher = Sha256Hasher::new();
+    DigestHasher::update(&mut hasher, b"fgit.atp.closure.digest.v2\0");
+    DigestHasher::update(&mut hasher, &[format_tag(format)]);
+    DigestHasher::update(&mut hasher, &(sorted_oids.len() as u64).to_be_bytes());
     for oid in sorted_oids {
-        preimage.extend_from_slice(oid.as_bytes());
+        DigestHasher::update(&mut hasher, oid.as_bytes());
     }
-    sha256_digest(&preimage)
+    DigestHasher::finish(hasher)
 }
 
 /// Metrics emitted by compact delta-segment encoding.
@@ -603,6 +614,10 @@ pub fn decode_compact_delta_segment(
     if count > MAX_COMPACT_SEGMENT_OBJECTS {
         return Err(AtpWireError::LimitExceeded("compact segment object count"));
     }
+    // Every record carries at least a 1-byte tag plus a 1-byte length/back-distance varint.
+    if count.saturating_mul(2) > raw.len().saturating_sub(pos) {
+        return Err(AtpWireError::Truncated);
+    }
 
     let oid_len = format.digest_len();
     let mut reconstructed: Vec<(GitOid, ObjectType, Vec<u8>)> = Vec::new();
@@ -615,6 +630,7 @@ pub fn decode_compact_delta_segment(
         .map_err(|_| AtpWireError::LimitExceeded("segment depth allocation"))?;
     let mut seen_oids: BTreeSet<GitOid> = BTreeSet::new();
     let mut local_cache: BTreeMap<GitOid, (ObjectType, Vec<u8>)> = BTreeMap::new();
+    let mut local_cache_bytes = 0usize;
     let mut total_reconstructed_bytes = 0usize;
     let mut deadline = LiveDeadline { live };
 
@@ -657,23 +673,31 @@ pub fn decode_compact_delta_segment(
                 let delta_prog = &raw[pos..pos + delta_len];
                 pos += delta_len;
 
-                let base_body: &[u8] = if let Some((b_type, b_bytes)) = local_cache.get(&base_oid) {
-                    if *b_type != obj_type {
-                        return Err(AtpWireError::CorruptPayloadEncoding);
-                    }
-                    b_bytes.as_slice()
-                } else if let Some((b_type, b_bytes)) = read_local_base(base_oid) {
-                    if b_type != obj_type {
-                        return Err(AtpWireError::CorruptPayloadEncoding);
-                    }
-                    local_cache.insert(base_oid, (b_type, b_bytes));
-                    &local_cache[&base_oid].1
-                } else {
-                    return Err(AtpWireError::MissingThinBase(base_oid));
-                };
+                let base_body: Cow<'_, [u8]> =
+                    if let Some((b_type, b_bytes)) = local_cache.get(&base_oid) {
+                        if *b_type != obj_type {
+                            return Err(AtpWireError::CorruptPayloadEncoding);
+                        }
+                        Cow::Borrowed(b_bytes.as_slice())
+                    } else if let Some((b_type, b_bytes)) = read_local_base(base_oid) {
+                        if b_type != obj_type {
+                            return Err(AtpWireError::CorruptPayloadEncoding);
+                        }
+                        let next_cache_bytes = local_cache_bytes.saturating_add(b_bytes.len());
+                        if next_cache_bytes <= MAX_COMPACT_SEGMENT_BYTES {
+                            local_cache_bytes = next_cache_bytes;
+                            local_cache.insert(base_oid, (b_type, b_bytes));
+                            Cow::Borrowed(local_cache[&base_oid].1.as_slice())
+                        } else {
+                            Cow::Owned(b_bytes)
+                        }
+                    } else {
+                        return Err(AtpWireError::MissingThinBase(base_oid));
+                    };
 
-                let rebuilt = apply_delta(base_body, delta_prog, pack_limits, &mut deadline)
-                    .map_err(|_| AtpWireError::CorruptPayloadEncoding)?;
+                let rebuilt =
+                    apply_delta(base_body.as_ref(), delta_prog, pack_limits, &mut deadline)
+                        .map_err(|_| AtpWireError::CorruptPayloadEncoding)?;
                 (rebuilt, 1u8)
             }
             RECORD_KIND_INSEG_DELTA => {
@@ -845,9 +869,14 @@ fn read_uvarint(buf: &[u8], pos: &mut usize) -> Result<u64, AtpWireError> {
     for _ in 0..10 {
         let byte = *buf.get(*pos).ok_or(AtpWireError::Truncated)?;
         *pos += 1;
-        value |= u64::from(byte & 0x7F)
-            .checked_shl(shift)
-            .ok_or(AtpWireError::LimitExceeded("varint overflow"))?;
+        let low = byte & 0x7F;
+        if shift == 63 && low > 1 {
+            return Err(AtpWireError::LimitExceeded("varint overflow"));
+        }
+        if shift > 0 && (byte & 0x80) == 0 && low == 0 {
+            return Err(AtpWireError::CorruptPayloadEncoding);
+        }
+        value |= u64::from(low) << shift;
         if (byte & 0x80) == 0 {
             return Ok(value);
         }

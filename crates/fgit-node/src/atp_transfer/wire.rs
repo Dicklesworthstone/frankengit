@@ -302,6 +302,9 @@ pub fn decode_inventory(
             }
             let count_usize =
                 usize::try_from(count).map_err(|_| AtpWireError::LimitExceeded("count"))?;
+            if count_usize.saturating_mul(object_format.digest_len()) > cursor.remaining() {
+                return Err(AtpWireError::Truncated);
+            }
             let mut objects = Vec::new();
             objects
                 .try_reserve_exact(count_usize)
@@ -387,6 +390,9 @@ pub fn decode_compact_inventory(bytes: &[u8]) -> Result<WireCompactInventory, At
         .map_err(|_| AtpWireError::LimitExceeded("basis tips"))?;
     if tip_count > MAX_BASIS_TIPS {
         return Err(AtpWireError::LimitExceeded("basis tips"));
+    }
+    if tip_count.saturating_mul(object_format.digest_len()) > cursor.remaining() {
+        return Err(AtpWireError::Truncated);
     }
     let mut basis_tips = Vec::new();
     basis_tips
@@ -494,6 +500,10 @@ pub fn decode_compact_transfer_package(
         usize::try_from(cursor.read_uvarint()?).map_err(|_| AtpWireError::LimitExceeded("refs"))?;
     if ref_count > MAX_ATP_REFS {
         return Err(AtpWireError::LimitExceeded("advertised ref count"));
+    }
+    let min_compact_ref_bytes = 2 + object_format.digest_len();
+    if ref_count.saturating_mul(min_compact_ref_bytes) > cursor.remaining() {
+        return Err(AtpWireError::Truncated);
     }
     let mut advertised_refs = Vec::new();
     advertised_refs
@@ -633,6 +643,10 @@ pub fn decode_transfer_package(
     if ref_count > MAX_ATP_REFS {
         return Err(AtpWireError::LimitExceeded("advertised ref count"));
     }
+    let min_ref_bytes = 5 + object_format.digest_len();
+    if ref_count.saturating_mul(min_ref_bytes) > cursor.remaining() {
+        return Err(AtpWireError::Truncated);
+    }
     let mut advertised_refs = Vec::new();
     advertised_refs
         .try_reserve_exact(ref_count)
@@ -668,6 +682,9 @@ pub fn decode_transfer_package(
     }
     let root_count_usize =
         usize::try_from(root_count).map_err(|_| AtpWireError::LimitExceeded("roots"))?;
+    if root_count_usize.saturating_mul(object_format.digest_len()) > cursor.remaining() {
+        return Err(AtpWireError::Truncated);
+    }
     let mut requested_roots = Vec::new();
     requested_roots
         .try_reserve_exact(root_count_usize)
@@ -682,6 +699,10 @@ pub fn decode_transfer_package(
     }
     let entry_count_usize =
         usize::try_from(entry_count).map_err(|_| AtpWireError::LimitExceeded("entries"))?;
+    let manifest_entry_bytes = object_format.digest_len() + 1 + 8 + 32 + 32;
+    if entry_count_usize.saturating_mul(manifest_entry_bytes) > cursor.remaining() {
+        return Err(AtpWireError::Truncated);
+    }
     let mut manifest_entries = Vec::new();
     manifest_entries
         .try_reserve_exact(entry_count_usize)
@@ -829,6 +850,11 @@ fn decode_payload_records(
     }
     let count_usize =
         usize::try_from(count).map_err(|_| AtpWireError::LimitExceeded("payload count"))?;
+    // Each payload record carries at least 32-byte identity + 8-byte logical_size
+    // + 1-byte encoding tag + 4-byte wire_len (45 bytes).
+    if count_usize.saturating_mul(45) > cursor.remaining() {
+        return Err(AtpWireError::Truncated);
+    }
     let mut payloads = Vec::new();
     payloads
         .try_reserve_exact(count_usize)
@@ -1014,6 +1040,10 @@ impl<'a> Cursor<'a> {
         Self { bytes, offset: 0 }
     }
 
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.offset)
+    }
+
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], AtpWireError> {
         let end = self
             .offset
@@ -1051,9 +1081,14 @@ impl<'a> Cursor<'a> {
         let mut shift = 0u32;
         for _ in 0..10 {
             let byte = self.read_u8()?;
-            value |= u64::from(byte & 0x7F)
-                .checked_shl(shift)
-                .ok_or(AtpWireError::LimitExceeded("varint overflow"))?;
+            let low = byte & 0x7F;
+            if shift == 63 && low > 1 {
+                return Err(AtpWireError::LimitExceeded("varint overflow"));
+            }
+            if shift > 0 && (byte & 0x80) == 0 && low == 0 {
+                return Err(AtpWireError::CorruptPayloadEncoding);
+            }
+            value |= u64::from(low) << shift;
             if (byte & 0x80) == 0 {
                 return Ok(value);
             }

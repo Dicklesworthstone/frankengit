@@ -2417,3 +2417,222 @@ fn networked_atp_tarpit_loser_socket_closes_and_joins_before_winner_commits() {
     let _ = srv_fast.join();
     receiver.shutdown().expect("shutdown recv");
 }
+
+#[test]
+fn atp_preauth_dos_prebounds_wire_iblt_varint_and_overhead_hardening() {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use asupersync::sync::Notify;
+    use fgit_crypto::sha256_digest;
+    use fgit_node::atp_transfer::default_atp_transfer_limits;
+    use fgit_node::atp_transfer::network::{AtpBearerToken, atp_rpc_probe};
+    use fgit_node::atp_transfer::reconcile::{
+        IbltSummary, compute_closure_digest, decode_compact_delta_segment,
+    };
+    use fgit_node::atp_transfer::telemetry::wire_overhead_ppm;
+    use fgit_node::atp_transfer::wire::{
+        AtpWireError, MAX_ATP_WIRE_BYTES, decode_inventory, encode_inventory,
+    };
+    use fgit_pack::PackLimits;
+    use fgit_types::{GitOidSha1, RepositoryAuthorityHeadId};
+
+    let format = GitHashAlgorithm::Sha1;
+    let scratch = Scratch::new("atp-hardening");
+    let (_base_dir, tip_dir, _base_tip, _head_tip) =
+        build_shared_history_git_dirs(&scratch.0, format, 3, 2);
+    let src_dir = scratch.0.join("src");
+    {
+        let src = open_fresh_node(&scratch.0, "src", format);
+        import_git_dir_into_node(&src, &tip_dir, b"seed-src-hardening");
+        src.shutdown().expect("close src");
+    }
+
+    // 1. Live TCP pre-auth 128 MiB header DoS test + permitted authorized probe twin:
+    //    An unauthenticated client sends ONLY the 45-byte frame header claiming a full
+    //    128 MiB payload and stalls without writing any body. The server must authenticate
+    //    on the 45-byte header BEFORE allocating or reading payload bytes, reply with
+    //    RESP_UNAUTHORIZED promptly (well under the 30s session_timeout), and immediately
+    //    serve a subsequent authorized Probe RPC.
+    let (addr, sd, sn, srv_handle) =
+        spawn_live_atp_server(src_dir, format, "strict-preauth-token-488");
+
+    let started = Instant::now();
+    let mut attacker = std::net::TcpStream::connect(addr).expect("connect attacker");
+    attacker
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    let mut fake_header = Vec::with_capacity(45);
+    fake_header.extend_from_slice(b"FGATPN01");
+    fake_header.push(2); // REQ_EXPORT
+    fake_header.extend_from_slice(&[0xEE_u8; 32]); // wrong bearer auth_digest
+    fake_header.extend_from_slice(&(MAX_ATP_WIRE_BYTES as u32).to_be_bytes());
+    attacker
+        .write_all(&fake_header)
+        .expect("write 45-byte unauthenticated header");
+    attacker.flush().expect("flush header");
+
+    let mut resp_header = [0_u8; 45];
+    attacker
+        .read_exact(&mut resp_header)
+        .expect("server must send RESP_UNAUTHORIZED without waiting for 128 MiB payload");
+    let elapsed = started.elapsed();
+    assert_eq!(&resp_header[..8], b"FGATPN01");
+    assert_eq!(resp_header[8], 129, "expected RESP_UNAUTHORIZED (129)");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "pre-auth rejection must not stall on 30s session_timeout (took {elapsed:?})"
+    );
+    drop(attacker);
+
+    // Permitted twin: authorized Probe RPC immediately succeeds on the same server.
+    let probe_client = open_fresh_node(&scratch.0, "probe-client", format);
+    let good_token = AtpBearerToken::new("strict-preauth-token-488").expect("good token");
+    let cancel = AtomicBool::new(false);
+    let cancel_notify = Notify::new();
+    let (probe_resp, metrics) = probe_client
+        .runtime()
+        .block_on(atp_rpc_probe(
+            addr,
+            &good_token,
+            Duration::from_secs(5),
+            &cancel,
+            &cancel_notify,
+        ))
+        .expect("authorized probe must succeed right after unauthenticated DoS attempt");
+    assert!(probe_resp.visible_ref_count >= 1);
+    assert!(metrics.bytes_sent > 0 && metrics.bytes_received > 0);
+    probe_client.shutdown().expect("shutdown probe client");
+
+    sd.store(true, Ordering::SeqCst);
+    sn.notify_waiters();
+    let stats = srv_handle.join().expect("join server");
+    assert_eq!(stats.unauthorized_rejections, 1);
+    assert_eq!(stats.probe_requests, 1);
+    assert_eq!(
+        stats.bytes_received,
+        45 + metrics.bytes_sent,
+        "server must account for only the 45-byte unauthenticated header plus the authorized probe"
+    );
+
+    // 2. Pre-bounds allocation rejection & canonical varint enforcement in compact segment decoder:
+    let mut always_live = || true;
+    let pack_limits = PackLimits::default();
+    // 4-byte raw segment declaring 65,536 objects must fail Truncated before reserving 65,536 slots.
+    let huge_count_raw = 65_536_u32.to_be_bytes();
+    assert!(matches!(
+        decode_compact_delta_segment(
+            format,
+            false,
+            huge_count_raw.len(),
+            &huge_count_raw,
+            &pack_limits,
+            |_| None,
+            &mut always_live,
+        ),
+        Err(AtpWireError::Truncated)
+    ));
+
+    // Overlong non-canonical varint (0x80, 0x00 encoding 0 in 2 bytes) must be rejected.
+    let mut overlong_raw = Vec::new();
+    overlong_raw.extend_from_slice(&1_u32.to_be_bytes());
+    overlong_raw.push(0x03); // RECORD_KIND_BASE (0) | KIND_BLOB (3)
+    overlong_raw.extend_from_slice(&[0x80, 0x00]); // non-canonical zero length
+    assert!(matches!(
+        decode_compact_delta_segment(
+            format,
+            false,
+            overlong_raw.len(),
+            &overlong_raw,
+            &pack_limits,
+            |_| None,
+            &mut always_live,
+        ),
+        Err(AtpWireError::CorruptPayloadEncoding)
+    ));
+
+    // 10-byte varint with 10th byte low bits > 1 overflows u64 and must fail LimitExceeded.
+    let mut overflow_varint = Vec::new();
+    overflow_varint.extend_from_slice(&1_u32.to_be_bytes());
+    overflow_varint.push(0x03);
+    overflow_varint.extend_from_slice(&[0x80; 9]);
+    overflow_varint.push(0x02);
+    assert!(matches!(
+        decode_compact_delta_segment(
+            format,
+            false,
+            overflow_varint.len(),
+            &overflow_varint,
+            &pack_limits,
+            |_| None,
+            &mut always_live,
+        ),
+        Err(AtpWireError::LimitExceeded(_))
+    ));
+
+    // 3. Pre-bounds wire inventory rejection (valid checksum, tiny payload, huge declared count):
+    let mut bad_inv_body = Vec::new();
+    bad_inv_body.extend_from_slice(b"FGATPI01");
+    bad_inv_body.extend_from_slice(REPO.as_bytes());
+    bad_inv_body.push(1); // SHA-1
+    bad_inv_body.extend_from_slice(&[0x11_u8; 32]); // peer
+    let head = RepositoryAuthorityHeadId::from_digest(
+        fgit_types::hash::DigestAlgorithmId::try_new(2).expect("alg"),
+        fgit_types::CANONICAL_CODEC_VERSION,
+        fgit_types::hash::DigestBytes::try_new(&[0x22_u8; 32]).expect("digest"),
+    );
+    let inner = head.as_internal_object_id();
+    bad_inv_body.extend_from_slice(&inner.algorithm().code_point().to_be_bytes());
+    bad_inv_body.extend_from_slice(inner.digest().as_bytes());
+    bad_inv_body.push(1); // INV_EXACT_OBJECTS
+    bad_inv_body.extend_from_slice(&10_000_u32.to_be_bytes()); // 10k OIDs claimed, 0 bytes present
+    let inv_checksum = sha256_digest(&bad_inv_body);
+    bad_inv_body.extend_from_slice(&inv_checksum);
+    assert!(matches!(
+        decode_inventory(&bad_inv_body, default_atp_transfer_limits()),
+        Err(AtpWireError::Truncated)
+    ));
+    // Permitted twin: valid empty inventory round-trips cleanly.
+    let valid_inv_bytes = encode_inventory(&fgit_node::atp_transfer::wire::WireInventoryEnvelope {
+        repository_id: REPO,
+        object_format: format,
+        receiver_peer: fgit_atp_git::PeerIdentity::from_bytes([0x11_u8; 32]),
+        authority_head: head,
+        have: fgit_atp_git::HaveSummary::exact_objects(Vec::new(), default_atp_transfer_limits())
+            .expect("empty exact inventory"),
+    })
+    .expect("encode valid empty inventory");
+    assert!(decode_inventory(&valid_inv_bytes, default_atp_transfer_limits()).is_ok());
+
+    // 4. Negative IBLT wire cell count rejection + permitted twin:
+    let mut neg_iblt = Vec::new();
+    neg_iblt.extend_from_slice(&4_u16.to_be_bytes()); // cell_count = 4
+    neg_iblt.extend_from_slice(&1_u16.to_be_bytes()); // entry_count = 1
+    neg_iblt.extend_from_slice(&0_u16.to_be_bytes()); // idx = 0
+    neg_iblt.extend_from_slice(&(-1_i32).to_be_bytes()); // negative count (illegal)
+    neg_iblt.extend_from_slice(&[0xAA_u8; 20]); // SHA-1 oid_xor
+    neg_iblt.extend_from_slice(&1_u64.to_be_bytes()); // hash_check_xor
+    assert!(matches!(
+        IbltSummary::decode_compact(format, &neg_iblt),
+        Err(AtpWireError::CorruptPayloadEncoding)
+    ));
+    let mut pos_iblt = neg_iblt.clone();
+    pos_iblt[6..10].copy_from_slice(&1_i32.to_be_bytes());
+    assert!(IbltSummary::decode_compact(format, &pos_iblt).is_ok());
+
+    // 5. Streaming closure digest determinism & u128 wire_overhead_ppm precision:
+    let oid_a = GitOid::Sha1(GitOidSha1::from_bytes([0x10_u8; 20]));
+    let oid_b = GitOid::Sha1(GitOidSha1::from_bytes([0x20_u8; 20]));
+    assert_eq!(
+        compute_closure_digest(format, &[oid_a, oid_b]),
+        compute_closure_digest(format, &[oid_a, oid_b])
+    );
+    assert_ne!(
+        compute_closure_digest(format, &[oid_a, oid_b]),
+        compute_closure_digest(format, &[oid_a])
+    );
+    assert_eq!(wire_overhead_ppm(u64::MAX / 2, u64::MAX / 2), 500_000);
+    assert_eq!(wire_overhead_ppm(u64::MAX, u64::MAX / 2), 1_000_000);
+    assert_eq!(wire_overhead_ppm(0, u64::MAX), 0);
+}
