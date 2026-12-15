@@ -38,6 +38,13 @@ from typing import Any
 
 import perf_transport as transport
 
+# Use the existing closed storage map for this checkout's amplification ladder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench"))
+try:
+    import amplification_ladder as ladder
+finally:
+    sys.path.pop(0)
+
 Sample = int | Fraction
 
 REQUIRED_COLUMNS = [
@@ -299,11 +306,50 @@ CORPUS_FILES = [
 def input_digests(repo: Path) -> dict[str, str]:
     paths = CORPUS_FILES + [
         "Cargo.lock", "rust-toolchain.toml", "registries/performance_targets.tsv",
+        "scripts/bench/amplification_ladder.py",
         "scripts/e2e/suites/benchmark/perf_targets.py",
         "scripts/e2e/suites/benchmark/perf_transport.py",
         "scripts/e2e/suites/benchmark/perf_targets.sh",
     ]
     return {p: transport.digest(repo / p) for p in paths}
+
+
+def measured_store(store: Path) -> dict:
+    """Reconcile the ladder's path accounting with the per-inode measurement."""
+    totals = transport.storage_counts(store)
+    try:
+        parts = ladder.measure_storage_root(store)
+    except ladder.LadderError as error:
+        raise transport.Incomplete("unclassified storage component") from error
+    components = {
+        name: dict(logical_bytes=part.apparent_bytes, allocated_bytes=part.allocated_bytes,
+                   regular_inodes=part.file_count)
+        for name, part in parts.items()
+    }
+    # The ladder counts paths. A hard link could otherwise inflate a component
+    # or assign the same bytes to two different components.
+    if any(sum(part[key] for part in components.values()) != total for key, total in totals.items()):
+        raise transport.Incomplete("storage components do not reconcile with unique inodes")
+    return dict(totals, components=components)
+
+
+def storage_prediction(estimate: dict, objects: int, packed: int, commits: int) -> dict:
+    """Only compare a prediction for the same single-branch packed SHA-1 corpus."""
+    counts = estimate.get("objects")
+    if (estimate.get("schema") != "frankengit.estimate.v1" or estimate.get("object_format") != "sha1"
+            or not isinstance(counts, dict)):
+        raise transport.Incomplete("unexpected storage estimate")
+    actual = (estimate.get("schema_version"), counts.get("count"),
+              estimate.get("packed_bytes"), estimate.get("commits"))
+    if any(type(n) is not int for n in actual) or actual != (1, objects, packed, commits):
+        raise transport.Incomplete("estimate differs from measured Git corpus")
+    components = estimate.get("components")
+    keys = ("objects", "authority_db", "derived_index", "other")
+    if not isinstance(components, dict) or any(
+            type(components.get(k)) is not int or not 0 <= components[k] < 1 << 64 for k in keys):
+        raise transport.Incomplete("missing or out-of-range estimated bytes")
+    return dict(objects=objects, packed_bytes=packed, commits=commits,
+                components={key: components[key] for key in keys})
 
 
 def build_dogfood_git_repo(repo_root: Path, git: transport.PinnedGit, dst: Path, obj_format: str, commits: int) -> Path:
@@ -517,14 +563,17 @@ def measure_all_targets(
         )
         inc2 = parse_json_line(imp2_out, "import sha256")["repository_incarnation_id"]
 
-        # PERF-010: Storage footprint amplification (on-disk fg store / packed .git objects) + fg estimate parity.
-        stored = transport.storage_counts(store_sha1)
+        # PERF-010 uses actual logical bytes. The estimate is a separate
+        # prediction and its pack-only input differs from the full denominator.
+        stored = measured_store(store_sha1)
         amplification = byte_percent(stored["logical_bytes"], baseline["logical_bytes"])
         _, est_out, _, _ = run_cmd([str(fg_bin), "estimate", str(src_sha1_git), "--json"])
         estimate = parse_json_line(est_out, "fg estimate")
+        prediction = storage_prediction(estimate, len(expected_sha1_oids), baseline_pack, commits)
         extra["PERF-010"].setdefault("footprints", []).append({
             "pass": pass_idx, "fg_store": stored, "packed_git_objects": baseline,
-            "git_pack_bytes": baseline_pack, "estimate_schema": estimate.get("schema"),
+            "git_pack_bytes": baseline_pack, "estimate_schema": estimate["schema"],
+            "prediction": prediction,
         })
         oracle_detail["PERF-010"] = "Logical regular-file bytes over packed Git objects, checked by fresh clone"
 

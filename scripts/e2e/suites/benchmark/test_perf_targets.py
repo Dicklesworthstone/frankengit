@@ -216,6 +216,57 @@ class PerfTargetsUnitTests(unittest.TestCase):
             self.assertEqual(sizes["allocated_bytes"], sum(
                 p.stat().st_blocks * 512 for p in (large, objects / "pack/a.pack")))
 
+    def test_store_components_reconcile_without_a_second_count_of_linked_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            segment = store / "segments/abcd/data.seg"
+            segment.parent.mkdir(parents=True)
+            segment.write_bytes(b"segment")
+            (store / "authority.fsqlite-wal").write_bytes(b"wal")
+            (store / "received-pack-cache").mkdir()
+            cache = store / "received-pack-cache/slot.rpack"
+            cache.write_bytes(b"cached")
+            totals = pt.measured_store(store)
+            self.assertEqual(totals["logical_bytes"], 16)
+            parts = totals["components"]
+            self.assertEqual(parts["objects"]["logical_bytes"], 7)
+            self.assertEqual(parts["authority_db"]["logical_bytes"], 3)
+            self.assertEqual(parts["received_pack_cache"]["logical_bytes"], 6)
+            self.assertEqual(parts["maintenance"]["logical_bytes"], 0)
+            self.assertEqual(parts["objects"]["allocated_bytes"], segment.stat().st_blocks * 512)
+            os.link(segment, cache.with_name("alias"))
+            self.assertEqual(transport.storage_counts(store)["logical_bytes"], 16)
+            with self.assertRaisesRegex(transport.Incomplete, "reconcile"):
+                pt.measured_store(store)
+
+    def test_store_rejects_unaccounted_paths_and_links(self):
+        for kind in ("directory", "file", "symlink"):
+            with tempfile.TemporaryDirectory() as root:
+                store = Path(root)
+                data = store / "authority.fsqlite"
+                data.write_bytes(b"pages")
+                unknown = store / "unexpected"
+                if kind == "directory":
+                    unknown.mkdir()
+                elif kind == "file":
+                    unknown.write_bytes(b"hidden")
+                else:
+                    unknown.symlink_to(data)
+                with self.assertRaises(transport.Incomplete):
+                    pt.measured_store(store)
+
+    def test_prediction_must_describe_the_measured_corpus(self):
+        estimate = dict(schema="frankengit.estimate.v1", schema_version=1, object_format="sha1",
+                        objects={"count": 151}, packed_bytes=59424, commits=24,
+                        components=dict(objects=310463, authority_db=347419, derived_index=136617, other=63937))
+        prediction = pt.storage_prediction(estimate, 151, 59424, 24)
+        self.assertEqual(prediction["components"], estimate["components"])
+        for change in (dict(schema="unknown"), dict(schema_version=True), dict(object_format="sha256"),
+                       dict(objects=None), dict(objects={"count": 150}), dict(packed_bytes=67986),
+                       dict(commits=12), dict(components={}), dict(components=dict(estimate["components"], other=-1))):
+            with self.assertRaises(transport.Incomplete):
+                pt.storage_prediction(estimate | change, 151, 59424, 24)
+
     def test_helper_substitution_or_missing_build_refuses(self):
         with tempfile.TemporaryDirectory() as root:
             name = Path(root) / "git-remote-http"
