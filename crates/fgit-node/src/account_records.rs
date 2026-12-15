@@ -731,6 +731,16 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&context.principal_id)?;
+        if matches!(
+            command.action,
+            AccountAction::StartSession { .. } | AccountAction::AddSshKey { .. }
+        ) && let Some(account) = self.read_account_in(request, command.number).await?
+            && self
+                .is_any_principal_deprovisioned_in(request, &[account.principal])
+                .await?
+        {
+            return Err(refused(RefusalCode::AgentIdentityRevoked));
+        }
         let projection = NodeNativeMergeProjection::metadata(self, &context, authenticated)
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
         let terminal = Box::pin(accounts::admit_account_async(
@@ -844,6 +854,12 @@ impl OneNode {
         let (account, record) = matched.ok_or(AccountOperationRefusal::SessionUnauthenticated)?;
         if account.lifecycle.is_deleted() {
             return Err(AccountOperationRefusal::AccountDeleted(account.number));
+        }
+        if self
+            .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[account.principal])
+            .await?
+        {
+            return Err(AccountOperationRefusal::SessionRevoked);
         }
         let session_id = SessionId::try_new(record.session_id)
             .ok_or(AccountOperationRefusal::SessionUnauthenticated)?;
@@ -1016,6 +1032,12 @@ impl OneNode {
         if all_accounts
             .iter()
             .any(|acc| acc.principal == snap.principal && acc.lifecycle.is_deleted())
+        {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
+        if self
+            .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[snap.principal])
+            .await?
         {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
@@ -2100,6 +2122,12 @@ impl OneNode {
             return Err(AccountOperationRefusal::UnknownAccount(account_number));
         };
         check_account_writable_for_account_op(&account)?;
+        self.ensure_principal_not_deprovisioned_for_account_op_in(
+            request,
+            account.number,
+            account.principal,
+        )
+        .await?;
         let existing = self.read_principal_tokens_in(request).await?;
         let number = match explicit_number {
             Some(n) => n,
@@ -2218,6 +2246,20 @@ impl OneNode {
             return Err(AccountOperationRefusal::UnknownAccount(account_number));
         };
         check_account_writable_for_account_op(&account)?;
+        self.ensure_principal_not_deprovisioned_for_account_op_in(
+            request,
+            account.number,
+            account.principal,
+        )
+        .await?;
+        if agent_principal != account.principal {
+            self.ensure_principal_not_deprovisioned_for_account_op_in(
+                request,
+                account.number,
+                agent_principal,
+            )
+            .await?;
+        }
         let authenticated = session
             .authenticated_session()
             .ok_or(AccountOperationRefusal::SessionUnauthenticated)?;
@@ -2659,6 +2701,133 @@ impl OneNode {
             out.push_str(&row);
         }
         Ok(out)
+    }
+
+    pub(crate) async fn is_any_principal_deprovisioned_at_basis_in(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        principals: &[PrincipalId],
+    ) -> Result<bool, NodeReceiveTransportRefusal> {
+        for &principal in principals {
+            let deprovisioned = principal_lifecycle::read_snapshot_at(
+                &self.authority,
+                request.authority(),
+                basis,
+                principal,
+                &|| checkpoint(request).is_err(),
+            )
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+            .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
+            if deprovisioned {
+                return Ok(true);
+            }
+        }
+        if self.service_config.identity_authority().is_some() {
+            return Box::pin(
+                self.is_any_principal_deprovisioned_in_configured_identity_in(request, principals),
+            )
+            .await;
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn is_any_principal_deprovisioned_in(
+        &self,
+        request: &NodeRequestContext,
+        principals: &[PrincipalId],
+    ) -> Result<bool, NodeReceiveTransportRefusal> {
+        let basis = self.select_head_basis_in(request, None).await?;
+        self.is_any_principal_deprovisioned_at_basis_in(request, &basis, principals)
+            .await
+    }
+
+    async fn is_any_principal_deprovisioned_in_configured_identity_in(
+        &self,
+        request: &NodeRequestContext,
+        principals: &[PrincipalId],
+    ) -> Result<bool, NodeReceiveTransportRefusal> {
+        let Some(id_cfg) = self.service_config.identity_authority() else {
+            return Ok(false);
+        };
+        if id_cfg.tenant_id != self.tenant_id {
+            return Err(refused(RefusalCode::DurabilityProfileUnavailable));
+        }
+        let id_node_cfg = id_cfg.to_node_config();
+        let id_db_path = crate::authority_database_path(&id_cfg.storage_root)
+            .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+        let id_head_key = crate::head_key(id_cfg.repository_id)
+            .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+        let mut id_store = FsqliteAuthorityStore::open(
+            request.authority(),
+            id_db_path,
+            id_node_cfg.store_instance,
+            id_node_cfg.authority_limits,
+        )
+        .await
+        .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+        let outcome = async {
+            let HeadRead::Present(receipt) =
+                AsyncAuthorityStore::read_head(&id_store, request.authority(), &id_head_key)
+                    .await
+                    .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?
+            else {
+                return Err(refused(RefusalCode::DurabilityProfileUnavailable));
+            };
+            let current = AsyncAuthorityStore::authenticate_head_receipt(
+                &id_store,
+                request.authority(),
+                &receipt,
+            )
+            .await
+            .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+            let body = current
+                .body()
+                .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+            let head_id = authority_head_identity(&body)
+                .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+            let basis = PublicationBasis::new(head_id, body);
+            for &principal in principals {
+                let deprovisioned = principal_lifecycle::read_snapshot_at(
+                    &id_store,
+                    request.authority(),
+                    &basis,
+                    principal,
+                    &|| checkpoint(request).is_err(),
+                )
+                .await
+                .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?
+                .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
+                if deprovisioned {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        .await;
+        let _ = id_store.close(request.authority()).await;
+        outcome
+    }
+
+    async fn ensure_principal_not_deprovisioned_for_account_op_in(
+        &self,
+        request: &NodeRequestContext,
+        account: AccountNumber,
+        principal: PrincipalId,
+    ) -> Result<(), AccountOperationRefusal> {
+        if self
+            .is_any_principal_deprovisioned_in(request, &[principal])
+            .await?
+        {
+            return Err(AccountOperationRefusal::InvalidLifecycleTransition {
+                account,
+                state: "deprovisioned".to_owned(),
+                detail: "principal is deprovisioned; reactivate before issuing credentials"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 

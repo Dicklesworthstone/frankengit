@@ -260,6 +260,16 @@ impl OneNode {
         credential
             .authorize(operation)
             .map_err(|_| refused(RefusalCode::CapabilityScopeViolation))?;
+        if self
+            .is_any_principal_deprovisioned_at_basis_in(
+                request,
+                selected.basis(),
+                &[state.grant.sponsor, state.grant.agent],
+            )
+            .await?
+        {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
         let ownership = repository_ownership::read_snapshot_at(
             &self.authority,
             request.authority(),

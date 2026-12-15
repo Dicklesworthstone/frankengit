@@ -542,10 +542,18 @@ impl OneNode {
             requested_scope,
             RevocationEvidence::Live,
         )?;
-        // Enforce owning account lifecycle AFTER key verification so unknown or
-        // revoked keys never gain an existence oracle on private repositories.
+        // Enforce owning account lifecycle and principal deprovisioning AFTER
+        // key verification so unknown or revoked keys never gain an existence
+        // oracle on private repositories.
         self.enforce_repository_owner_ssh_lifecycle_in(request, self.repository_id, service)
             .await?;
+        let principal_deprovisioned = self
+            .is_any_principal_deprovisioned_in(request, &[snap.principal])
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        if principal_deprovisioned {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+        }
         let ref_write_scope = if snap.ref_scope_spec.is_empty() {
             None
         } else {

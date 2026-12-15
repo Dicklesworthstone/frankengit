@@ -1023,22 +1023,35 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
     });
 
     // === IDEMPOTENT RERUN: returns original receipt verbatim and revokes NOTHING new ===
-    let post_deprov_pat = op_node
+    // Account-level `create_account_token_in` fails closed while ALICE is deprovisioned;
+    // plant a standalone PAT #99 directly at the primitive layer to prove idempotent
+    // rerun returns the cached receipt verbatim without re-running fan-out.
+    let pat99_num = PrincipalTokenNumber::try_new(99).unwrap();
+    let pat99_raw = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "99".repeat(32));
+    let (_, pat99_out) = op_node
         .runtime()
-        .block_on(op_node.create_account_token_in(
+        .block_on(op_node.admit_principal_token_durable_in(
             &op_req,
             &op_session(ADMIN, "post-deprov-fresh-pat"),
-            CreateAccountTokenRequest {
-                account_number: alice_acct,
-                explicit_number: Some(PrincipalTokenNumber::try_new(99).unwrap()),
-                scopes: vec!["read".to_owned()],
-                ref_scope_spec: "all".to_owned(),
-                expires_at: None,
-                label: "post-deprov-test".to_owned(),
+            &PrincipalTokenCommand {
+                number: pat99_num,
+                expected_version: ExpectedVersion::NewStream,
+                action: PrincipalTokenAction::Create {
+                    principal: ALICE,
+                    token_sha256: sha256_digest(pat99_raw.as_bytes()),
+                    scopes: vec!["read".to_owned()],
+                    ref_scope_spec: "all".to_owned(),
+                    expires_at: None,
+                    label: "post-deprov-test".to_owned(),
+                },
             },
             limits,
         ))
         .unwrap();
+    assert!(matches!(
+        pat99_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
 
     let replay = op_node
         .runtime()
@@ -1059,7 +1072,7 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
             .await
             .unwrap()
             .into_iter()
-            .find(|t| t.number == post_deprov_pat.number)
+            .find(|t| t.number == pat99_num)
             .unwrap()
             .is_active()
     });
@@ -1653,4 +1666,543 @@ fn deprovision_revokes_multi_repo_collaborators_syncs_capacity_quota_and_validat
 
     drop(req);
     node.shutdown().unwrap();
+}
+
+#[test]
+fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issuance_paths() {
+    use fgit_forge::event::agent_credential::{
+        AgentCredentialAction, AgentCredentialCommand, AgentCredentialGrant, SponsorKind,
+    };
+    use fgit_identity::agent::agent_credential_id;
+    use fgit_identity::deploy_key::DeployKeyRefusal;
+    use fgit_node::{AccountOperationRefusal, NodeReceiveTransportRefusal};
+    use fgit_ssh::AuthRefusal;
+    use fgit_types::RefusalCode;
+
+    let tmp = TempDir::new("deprov-defense-in-depth").unwrap();
+    let id_dir = tmp.path().join("identity");
+    let repo_b_dir = tmp.path().join("repo-b");
+    let repo_b_id = RepositoryId::from_bytes([0x2B; 16]);
+    let limits = AdmissionLimits::default();
+    let now = now_secs();
+
+    let id_node = init_serving_node(&id_dir, REPO_ID, GitHashAlgorithm::Sha1);
+    let id_cfg =
+        IdentityAuthorityConfig::new(id_dir.clone(), TENANT, REPO_ID, GitHashAlgorithm::Sha1);
+    let (mut repo_b, _) = OneNode::init(
+        NodeConfig::new(repo_b_dir, TENANT, repo_b_id)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg),
+    )
+    .expect("init repo B");
+    repo_b.bring_into_service_at_current_head().unwrap();
+
+    let id_req = id_node.request_context();
+    let b_req = repo_b.request_context();
+
+    // Create accounts for ALICE (#1) and BOB (#2) on identity_node.
+    for (num, principal, login, key) in [
+        (1_u64, ALICE, "alice", "acct-alice"),
+        (2_u64, BOB, "bob", "acct-bob"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.admit_account_durable_in(
+                &id_req,
+                &op_session(ADMIN, key),
+                &AccountCommand {
+                    number: AccountNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::ExternalNumericId {
+                            provider: "github".to_owned(),
+                            external_id: 9000 + num,
+                            login: login.to_owned(),
+                        },
+                    },
+                },
+                limits,
+            ))
+            .expect("create account");
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Assign REPO_ID ownership to ALICE (#1) and grant BOB (#2) Write collaborator
+    // access so PAT authentication checks our Deprovisioned gate (not unowned-repo refusal!).
+    let (_, own_out) = id_node
+        .runtime()
+        .block_on(id_node.assign_repository_owner_in(
+            &id_req,
+            &op_session(ADMIN, "own-repo-id"),
+            REPO_ID,
+            AccountNumber::try_new(1).unwrap(),
+            "acme/id-repo".to_owned(),
+            limits,
+        ))
+        .expect("assign REPO_ID to ALICE");
+    assert!(matches!(own_out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, collab_out) = id_node
+        .runtime()
+        .block_on(id_node.grant_repository_collaborator_in(
+            &id_req,
+            &op_session(ALICE, "grant-bob-collab"),
+            REPO_ID,
+            AccountNumber::try_new(2).unwrap(),
+            CollaboratorPermission::Write,
+            None,
+            limits,
+        ))
+        .expect("grant BOB collaborator on REPO_ID");
+    assert!(matches!(
+        collab_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Mint a permitted-twin PAT for BOB on identity_node.
+    let bob_pat = id_node
+        .runtime()
+        .block_on(id_node.create_account_token_in(
+            &id_req,
+            &op_session(BOB, "bob-pat-1"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(2).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(1).unwrap()),
+                scopes: vec!["read".to_owned(), "receive".to_owned()],
+                label: "bob-pat".to_owned(),
+                ref_scope_spec: String::new(),
+                expires_at: None,
+            },
+            limits,
+        ))
+        .expect("mint bob PAT");
+
+    // On separate repo_b (NOT passed in target_repositories during deprovision!):
+    // 1. Canonical SSH deploy keys for ALICE and BOB.
+    let key_alice = test_pubkey(0xA1);
+    let key_bob = test_pubkey(0xB2);
+    for (num, principal, pk, label, idem) in [
+        (1_u64, ALICE, key_alice, "alice-dk", "dk-alice"),
+        (2_u64, BOB, key_bob, "bob-dk", "dk-bob"),
+    ] {
+        let (_, out) = repo_b
+            .runtime()
+            .block_on(repo_b.admit_deploy_key_durable_in(
+                &b_req,
+                &op_session(ADMIN, idem),
+                &DeployKeyCommand {
+                    number: DeployKeyNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: DeployKeyAction::Create {
+                        principal,
+                        public_key: pk,
+                        scope_bits: DEPLOY_KEY_SCOPE_ALL,
+                        ref_scope_spec: String::new(),
+                        label: label.to_owned(),
+                    },
+                },
+                limits,
+            ))
+            .expect("create deploy key on repo_b");
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // 2. Sponsored agent credentials on repo_b:
+    //    (a) sponsor = ALICE, agent = AGENT_ALICE (sponsor deprovisioned)
+    //    (b) sponsor = BOB,   agent = AGENT_DEPROV (agent principal deprovisioned;
+    //        distinct from human sponsors per sponsor/agent disjointness)
+    //    (c) sponsor = BOB,   agent = AGENT_BOB (permitted twin)
+    let agent_deprov = PrincipalId::from_bytes([0x53; 16]);
+    let mint_repo_b_agent = |sponsor: PrincipalId, agent: PrincipalId, idem: &str| -> String {
+        let raw_token = format!("fgagent_{}", hex_bytes(&sha256_digest(idem.as_bytes())));
+        let cred_id = agent_credential_id(raw_token.as_bytes()).unwrap();
+        let grant = AgentCredentialGrant {
+            agent,
+            sponsor,
+            sponsor_kind: SponsorKind::Human,
+            tenant: TENANT,
+            repository: repo_b_id,
+            incarnation: repo_b.repository_incarnation_id(),
+            issued_at: now.saturating_sub(5),
+            expires_at: now + 3600,
+            operations: ISSUES_READ,
+        };
+        let cmd = AgentCredentialCommand {
+            id: cred_id,
+            expected_version: ExpectedVersion::NewStream,
+            action: AgentCredentialAction::issuance(grant, None),
+        };
+        let (_, out) = repo_b
+            .runtime()
+            .block_on(repo_b.admit_agent_credential_durable_in(
+                &b_req,
+                &op_session(sponsor, idem),
+                &cmd,
+                limits,
+            ))
+            .expect("mint repo_b agent credential");
+        assert!(
+            matches!(out.outcome, DecisionOutcome::Committed { .. }),
+            "expected Committed for {idem}, got {:?}",
+            out.outcome
+        );
+        raw_token
+    };
+    let tok_sponsor_alice = mint_repo_b_agent(ALICE, AGENT_ALICE, "ag-sponsor-alice");
+    let tok_agent_deprov = mint_repo_b_agent(BOB, agent_deprov, "ag-agent-deprov");
+    let tok_bob_control = mint_repo_b_agent(BOB, AGENT_BOB, "ag-bob-control");
+
+    // Pre-deprovision baseline: ALL keys and agent credentials on repo_b succeed!
+    let dk_auth = CanonicalDeployKeyAuthorizer::for_node(&repo_b, None);
+    assert!(
+        dk_auth
+            .authorize_command_grant(&key_alice, repo_b_id, SshGitService::ReceivePack)
+            .is_ok(),
+        "ALICE deploy key must work before deprovision"
+    );
+    assert!(
+        dk_auth
+            .authorize_command_grant(&key_bob, repo_b_id, SshGitService::ReceivePack)
+            .is_ok(),
+        "BOB deploy key must work before deprovision"
+    );
+    for (label, tok) in [
+        ("sponsor=ALICE", &tok_sponsor_alice),
+        ("agent=AGENT_DEPROV", &tok_agent_deprov),
+        ("control=BOB", &tok_bob_control),
+    ] {
+        let key = IdempotencyKey::new(format!("pre-{label}").into_bytes()).unwrap();
+        repo_b
+            .runtime()
+            .block_on(repo_b.authenticate_agent_request_in(
+                &b_req,
+                tok.as_bytes(),
+                &key,
+                ISSUES_READ,
+                [0x11; 32],
+                1024,
+                1024,
+            ))
+            .unwrap_or_else(|e| panic!("{label} must authenticate before deprovision: {e:?}"));
+    }
+
+    // Deprovision ALICE and AGENT_DEPROV on identity_node ONLY (deliberately
+    // omitting repo_b from target_repositories!).
+    for (target, idem, reason) in [
+        (ALICE, "deprov-alice-only-id", "offboard alice"),
+        (agent_deprov, "deprov-agent-only-id", "offboard agent"),
+    ] {
+        let receipt = id_node
+            .runtime()
+            .block_on(id_node.deprovision_principal_in(
+                &id_req,
+                &op_session(ADMIN, idem),
+                &DeprovisionPrincipalRequest {
+                    target_principal: target,
+                    reason: reason.to_owned(),
+                    http_credentials_files: vec![],
+                    ssh_deploy_keys_files: vec![],
+                    target_repositories: vec![],
+                },
+                limits,
+            ))
+            .expect("deprovision target on identity_node");
+        assert!(receipt.receipt.containment_failures.is_empty());
+    }
+
+    // 1. Cross-repo unrevoked deploy key for ALICE MUST fail closed via identity_authority!
+    let dk_err = dk_auth
+        .authorize_command_grant(&key_alice, repo_b_id, SshGitService::ReceivePack)
+        .unwrap_err();
+    assert!(
+        matches!(dk_err, AuthRefusal::DeployKey(DeployKeyRefusal::Revoked)),
+        "deprovisioned ALICE deploy key on un-fanned repo_b must fail Revoked, got {dk_err:?}"
+    );
+    // Permitted twin: BOB deploy key still works!
+    assert!(
+        dk_auth
+            .authorize_command_grant(&key_bob, repo_b_id, SshGitService::ReceivePack)
+            .is_ok(),
+        "BOB deploy key must keep working after ALICE deprovision"
+    );
+
+    // 2. Cross-repo unrevoked agent credentials where sponsor OR agent is deprovisioned MUST fail closed!
+    for (label, tok) in [
+        ("sponsor=ALICE", &tok_sponsor_alice),
+        ("agent=AGENT_DEPROV", &tok_agent_deprov),
+    ] {
+        let key = IdempotencyKey::new(format!("post-{label}").into_bytes()).unwrap();
+        let err = repo_b
+            .runtime()
+            .block_on(repo_b.authenticate_agent_request_in(
+                &b_req,
+                tok.as_bytes(),
+                &key,
+                ISSUES_READ,
+                [0x22; 32],
+                1024,
+                1024,
+            ))
+            .err()
+            .expect("deprovisioned agent cred must be refused");
+        assert!(
+            matches!(err, NodeReceiveTransportRefusal::Unauthenticated),
+            "deprovisioned {label} agent cred on un-fanned repo_b must fail Unauthenticated, got {err:?}"
+        );
+    }
+    // Permitted twin: BOB's agent credential still works!
+    repo_b
+        .runtime()
+        .block_on(repo_b.authenticate_agent_request_in(
+            &b_req,
+            tok_bob_control.as_bytes(),
+            &IdempotencyKey::new(b"post-control-bob".to_vec()).unwrap(),
+            ISSUES_READ,
+            [0x22; 32],
+            1024,
+            1024,
+        ))
+        .expect("BOB control agent cred must keep working");
+
+    // 3. Surviving unrevoked standalone PAT for deprovisioned ALICE MUST fail closed on live auth!
+    let surviving_pat = format!("{PRINCIPAL_TOKEN_PREFIX}{}", "ab".repeat(32));
+    let (_, pat_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_principal_token_durable_in(
+            &id_req,
+            &op_session(ADMIN, "surviving-pat-alice"),
+            &PrincipalTokenCommand {
+                number: PrincipalTokenNumber::try_new(99).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: PrincipalTokenAction::Create {
+                    principal: ALICE,
+                    token_sha256: sha256_digest(surviving_pat.as_bytes()),
+                    scopes: vec!["read".to_owned()],
+                    ref_scope_spec: String::new(),
+                    expires_at: None,
+                    label: "surviving-pat".to_owned(),
+                },
+            },
+            limits,
+        ))
+        .expect("admit standalone PAT fixture");
+    assert!(matches!(pat_out.outcome, DecisionOutcome::Committed { .. }));
+    let pat_err = id_node
+        .runtime()
+        .block_on(id_node.authenticate_principal_token_for_target_in(
+            &id_req,
+            surviving_pat.as_bytes(),
+            now,
+            REPO_ID,
+        ))
+        .err()
+        .expect("surviving PAT must be refused");
+    assert!(
+        matches!(pat_err, NodeReceiveTransportRefusal::Unauthenticated),
+        "surviving PAT for deprovisioned ALICE must fail Unauthenticated, got {pat_err:?}"
+    );
+    // Permitted twin: BOB's PAT still authenticates!
+    id_node
+        .runtime()
+        .block_on(id_node.authenticate_principal_token_for_target_in(
+            &id_req,
+            bob_pat.raw_token.as_bytes(),
+            now,
+            REPO_ID,
+        ))
+        .expect("BOB PAT must still authenticate");
+
+    // 4. Credential minting while ALICE is Deprovisioned MUST be refused across all account APIs!
+    let mint_pat_err = id_node
+        .runtime()
+        .block_on(id_node.create_account_token_in(
+            &id_req,
+            &op_session(ALICE, "mint-pat-while-deprov"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(1).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(100).unwrap()),
+                scopes: vec!["read".to_owned()],
+                label: "blocked".to_owned(),
+                ref_scope_spec: String::new(),
+                expires_at: None,
+            },
+            limits,
+        ))
+        .err()
+        .expect("deprovisioned PAT mint must be refused");
+    assert!(
+        matches!(
+            mint_pat_err,
+            AccountOperationRefusal::InvalidLifecycleTransition { ref state, .. }
+                if state == "deprovisioned"
+        ),
+        "deprovisioned ALICE must not mint PAT, got {mint_pat_err:?}"
+    );
+
+    let mint_agent_sponsor_err = id_node
+        .runtime()
+        .block_on(id_node.create_account_agent_credential_in(
+            &id_req,
+            &op_session(ALICE, "mint-ag-sponsor-deprov"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::try_new(1).unwrap(),
+                agent_principal: AGENT_ALICE,
+                issued_at: now,
+                expires_at: now + 3600,
+                operations: ISSUES_READ,
+                source_scope: None,
+            },
+            limits,
+        ))
+        .err()
+        .expect("deprovisioned sponsor agent mint must be refused");
+    assert!(
+        matches!(
+            mint_agent_sponsor_err,
+            AccountOperationRefusal::InvalidLifecycleTransition { ref state, .. }
+                if state == "deprovisioned"
+        ),
+        "deprovisioned sponsor ALICE must not mint agent cred, got {mint_agent_sponsor_err:?}"
+    );
+
+    let mint_agent_target_err = id_node
+        .runtime()
+        .block_on(id_node.create_account_agent_credential_in(
+            &id_req,
+            &op_session(BOB, "mint-ag-target-deprov"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::try_new(2).unwrap(),
+                agent_principal: ALICE,
+                issued_at: now,
+                expires_at: now + 3600,
+                operations: ISSUES_READ,
+                source_scope: None,
+            },
+            limits,
+        ))
+        .err()
+        .expect("deprovisioned agent target mint must be refused");
+    assert!(
+        matches!(
+            mint_agent_target_err,
+            AccountOperationRefusal::InvalidLifecycleTransition { ref state, .. }
+                if state == "deprovisioned"
+        ),
+        "BOB must not mint agent cred for deprovisioned agent ALICE, got {mint_agent_target_err:?}"
+    );
+
+    let ses_tok = generate_account_session_token();
+    let start_ses_err = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &id_req,
+            &op_session(ADMIN, "start-ses-while-deprov"),
+            &AccountCommand {
+                number: AccountNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::Exactly(
+                    fgit_forge::AggregateVersion::try_new(1).unwrap(),
+                ),
+                action: AccountAction::StartSession {
+                    session_id: 1,
+                    token_sha256: sha256_digest(ses_tok.as_bytes()),
+                    strength_tag: AuthenticationStrength::SingleFactor.tag(),
+                    issued_at: now,
+                    expires_at: now + 3600,
+                    label: "blocked-ses".to_owned(),
+                },
+            },
+            limits,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            start_ses_err,
+            NodeReceiveTransportRefusal::Admission(ref e)
+                if matches!(
+                    e.as_ref(),
+                    fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::AgentIdentityRevoked
+                    )
+                )
+        ),
+        "StartSession for deprovisioned ALICE must refuse with AgentIdentityRevoked, got {start_ses_err:?}"
+    );
+
+    let add_ssh_err = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &id_req,
+            &op_session(ADMIN, "add-ssh-while-deprov"),
+            &AccountCommand {
+                number: AccountNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::Exactly(
+                    fgit_forge::AggregateVersion::try_new(1).unwrap(),
+                ),
+                action: AccountAction::AddSshKey {
+                    key_id: 1,
+                    public_key: test_pubkey(0xCC),
+                    label: "blocked-ssh".to_owned(),
+                },
+            },
+            limits,
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            add_ssh_err,
+            NodeReceiveTransportRefusal::Admission(ref e)
+                if matches!(
+                    e.as_ref(),
+                    fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::AgentIdentityRevoked
+                    )
+                )
+        ),
+        "AddSshKey for deprovisioned ALICE must refuse with AgentIdentityRevoked, got {add_ssh_err:?}"
+    );
+
+    // 5. Permitted twin: reactivate ALICE -> fresh PAT and agent credential minting succeed!
+    id_node
+        .runtime()
+        .block_on(id_node.reactivate_principal_in(
+            &id_req,
+            &op_session(ADMIN, "reactivate-alice-did"),
+            ALICE,
+            "rehire".to_owned(),
+            limits,
+        ))
+        .expect("reactivate ALICE");
+
+    let fresh_pat = id_node
+        .runtime()
+        .block_on(id_node.create_account_token_in(
+            &id_req,
+            &op_session(ALICE, "mint-pat-after-react"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(1).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(101).unwrap()),
+                scopes: vec!["read".to_owned()],
+                label: "fresh-pat".to_owned(),
+                ref_scope_spec: String::new(),
+                expires_at: None,
+            },
+            limits,
+        ))
+        .expect("reactivated ALICE can mint fresh PAT");
+    id_node
+        .runtime()
+        .block_on(id_node.authenticate_principal_token_for_target_in(
+            &id_req,
+            fresh_pat.raw_token.as_bytes(),
+            now,
+            REPO_ID,
+        ))
+        .expect("fresh PAT after reactivation must authenticate");
+
+    drop(dk_auth);
+    drop(b_req);
+    drop(id_req);
+    repo_b.shutdown().unwrap();
+    id_node.shutdown().unwrap();
 }
