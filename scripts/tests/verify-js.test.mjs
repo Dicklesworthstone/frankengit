@@ -3,6 +3,7 @@
 // not FrankenGit product, compatibility or live-fg evidence.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 import { mkdtemp, mkdir, copyFile, writeFile, readFile, rename, rm, open, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -27,8 +28,8 @@ async function fixture(t, body = "import test from 'node:test';import assert fro
       finally { clearTimeout(timer); }
       if (r.child.exitCode === null && r.child.signalCode === null) r.child.kill('SIGKILL');
       for (const pid of r.ownedPids) {
-        const info = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 1000 });
-        if (!info.stdout?.includes(root)) continue; // Never signal a recycled peer PID.
+        const command = processCommand(pid);
+        if (!command.includes(root)) continue; // Never signal a recycled peer PID.
         try { process.kill(pid, 'SIGKILL'); } catch (e) { if (e.code !== 'ESRCH') throw e; }
       }
       await r.closed;
@@ -64,17 +65,57 @@ async function fixture(t, body = "import test from 'node:test';import assert fro
   } };
 }
 
+function processCommand(pid) {
+  if (process.platform === 'linux') {
+    try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' '); }
+    catch { return ''; }
+  }
+  return spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 5000 }).stdout ?? '';
+}
+
+function directChildren(ppid) {
+  if (process.platform === 'linux') {
+    const pids = new Set();
+    try {
+      for (const tid of readdirSync(`/proc/${ppid}/task`)) {
+        try {
+          for (const token of readFileSync(`/proc/${ppid}/task/${tid}/children`, 'utf8').trim().split(/\s+/)) {
+            if (/^\d+$/.test(token)) pids.add(Number(token));
+          }
+        } catch {}
+      }
+    } catch { return []; }
+    const children = [];
+    for (const pid of pids) {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const close = stat.lastIndexOf(')');
+        if (close < 0) continue;
+        const fields = stat.slice(close + 2).split(' ');
+        const pgid = Number(fields[2]);
+        const comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim();
+        children.push({ pid, pgid, comm });
+      } catch {}
+    }
+    return children;
+  }
+  const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,comm='], { encoding: 'utf8', timeout: 5000 });
+  const children = [];
+  for (const line of rows.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+    if (m && Number(m[2]) === ppid) children.push({ pid: Number(m[1]), pgid: Number(m[3]), comm: m[4] });
+  }
+  return children;
+}
+
 async function metadataChild(run) {
-  const until = performance.now() + 3000;
+  const until = performance.now() + 5000;
   while (performance.now() < until) {
-    const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,comm='], { encoding: 'utf8', timeout: 1000 });
-    for (const line of rows.split('\n')) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
-      if (m && Number(m[2]) === run.child.pid && /(?:^|\/)git$/.test(m[4])) {
-        const pid = Number(m[1]);
-        const args = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 1000 });
+    for (const { pid, pgid, comm } of directChildren(run.child.pid)) {
+      if (/(?:^|\/)git$/.test(comm)) {
+        const args = processCommand(pid);
         if (!args.includes('status --porcelain')) continue;
-        run.ownedPids.add(pid);if (Number(m[3]) === pid) run.ownedGroups.add(pid);
+        run.ownedPids.add(pid);if (pgid === pid) run.ownedGroups.add(pid);
         return pid;
       }
     }
@@ -85,14 +126,12 @@ async function metadataChild(run) {
 }
 
 function testRunnerGroup(run, root) {
-  // Peer argv can exceed the fixed capture bound. Discover only process
-  // identities globally, then inspect arguments for our controller's child.
-  const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,comm='], { encoding: 'utf8', timeout: 1000 });
-  for (const line of rows.split('\n')) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
-    if (!m || Number(m[2]) !== run.child.pid || Number(m[1]) !== Number(m[3])) continue;
-    const command = execFileSync('ps', ['-p', m[1], '-o', 'command='], { encoding: 'utf8', timeout: 1000 });
-    if (command.includes(root) && command.includes('--test')) return Number(m[3]);
+  // Peer argv can exceed the fixed capture bound. Discover only direct child
+  // identities of our controller, then inspect arguments for that child.
+  for (const { pid, pgid } of directChildren(run.child.pid)) {
+    if (pid !== pgid) continue;
+    const command = processCommand(pid);
+    if (command.includes(root) && command.includes('--test')) return pgid;
   }
 }
 
