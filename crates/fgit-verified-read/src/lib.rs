@@ -13,7 +13,7 @@
 //! valid answer establishes membership under the *pinned* head, not that a
 //! server selected the head honestly or that it is current.
 //!
-//! # Typed non-claim: forge positions
+//! # Forge-position layout (code point 3)
 //!
 //! Ref layouts admit ordered non-membership proofs only after the disclosure
 //! boundary has authorized the lookup and every name revealed by its witness.
@@ -21,13 +21,21 @@
 //! by an authenticated ref root built through the selected canonical layout;
 //! an arbitrary opaque root is not enough. Historical V1 roots keep their
 //! direct-ref-only meaning. V2 roots also commit the optional symbolic HEAD
-//! target, and an empty direct-ref map's witness discloses that target. Likewise,
-//! `forge_position_root` has no published canonical Merkle layout yet, so
-//! forge-position proof generation is a typed refusal.
+//! target, and an empty direct-ref map's witness discloses that target.
+//!
+//! Under [`RootLayoutVersion::AuthorityBoundForgePositionMerkleV2`] (wire code
+//! point `3`), `forge_position_root` commits a cardinality-wrapped
+//! `forge-position-merkle` v2.0 Merkle tree over canonical forge-position
+//! entries (`stream`, `predecessor_position`, `event_count`, `event_batch_root`),
+//! admitting both membership and authorization-gated ordered non-membership
+//! proofs directly pinned to `RepositoryAuthorityHeadBody::forge_position_root`.
+//! Earlier layouts (`0, 1, 2, 4, 5, 6`) retain whole-body `forge_position_root`
+//! semantics and refuse forge-position proof requests with a typed refusal.
 
 use core::fmt;
 
 pub mod blob;
+pub mod forge_position;
 pub mod freshness;
 pub mod object;
 pub mod reference;
@@ -41,13 +49,17 @@ use fgit_codec::{
     body_id, decode_body, encode_body,
 };
 use fgit_crypto::{
-    MerkleProof, MerkleRefusal, ObjectClosureNeighbour, ObjectClosureNonMembershipProof,
-    RefStateNeighbour, RefStateNonMembershipProof, object_closure_merkle_root,
-    verify_object_closure_membership_under, verify_object_closure_non_membership_under,
-    verify_ref_state_membership_under, verify_ref_state_non_membership_under,
+    ForgePositionLeafV2, ForgePositionNeighbourV2, ForgePositionNonMembershipProofV2,
+    ForgePositionRefusal, MerkleProof, MerkleRefusal, ObjectClosureNeighbour,
+    ObjectClosureNonMembershipProof, RefStateNeighbour, RefStateNonMembershipProof,
+    object_closure_merkle_root, verify_forge_position_membership_v2_under,
+    verify_forge_position_non_membership_v2_under, verify_object_closure_membership_under,
+    verify_object_closure_non_membership_under, verify_ref_state_membership_under,
+    verify_ref_state_non_membership_under,
 };
 use fgit_types::hash::Digest;
 use fgit_types::identity::{RepositoryCommitId, TxId};
+use fgit_types::label::AsciiSlug;
 use fgit_types::layout::RootLayoutVersion;
 use fgit_types::native::GitOid;
 use fgit_types::refs::RefName;
@@ -148,6 +160,32 @@ impl ObjectClosureNonMembershipProofBody {
     }
 }
 
+/// A canonical, independently frameable ordered V2 forge-position absence proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForgePositionNonMembershipProofV2Body {
+    proof: ForgePositionNonMembershipProofV2,
+}
+
+impl ForgePositionNonMembershipProofV2Body {
+    /// Wraps a native absence proof for canonical transport encoding.
+    #[must_use]
+    pub const fn new(proof: ForgePositionNonMembershipProofV2) -> Self {
+        Self { proof }
+    }
+
+    /// Borrows the native proof consumed by the verifier.
+    #[must_use]
+    pub const fn proof(&self) -> &ForgePositionNonMembershipProofV2 {
+        &self.proof
+    }
+
+    /// Returns the native proof after transport decoding.
+    #[must_use]
+    pub fn into_proof(self) -> ForgePositionNonMembershipProofV2 {
+        self.proof
+    }
+}
+
 impl CanonicalBody for MerkleProofBody {
     const DOMAIN: DomainTag = DomainTag::from_static("frankengit/verified-read-merkle-proof/v1");
     const SCHEMA_FAMILY: SchemaFamily = SchemaFamily::from_static("verified-read-merkle-proof");
@@ -194,6 +232,23 @@ impl CanonicalBody for ObjectClosureNonMembershipProofBody {
 
     fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         read_object_non_membership_proof_payload(input).map(Self::new)
+    }
+}
+
+impl CanonicalBody for ForgePositionNonMembershipProofV2Body {
+    const DOMAIN: DomainTag =
+        DomainTag::from_static("frankengit/verified-read-forge-position-non-membership-proof/v2");
+    const SCHEMA_FAMILY: SchemaFamily =
+        SchemaFamily::from_static("verified-read-forge-position-non-membership-proof");
+    const SCHEMA_MAJOR: u16 = 2;
+    const SCHEMA_MINOR: u16 = 0;
+
+    fn write_payload(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+        write_forge_position_non_membership_proof_v2_payload(out, &self.proof)
+    }
+
+    fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
+        read_forge_position_non_membership_proof_v2_payload(input).map(Self::new)
     }
 }
 
@@ -326,6 +381,34 @@ pub fn decode_object_closure_non_membership_proof(
         .map_err(|refusal| VerifiedReadRefusal::WireDecode(Box::new(refusal)))
 }
 
+/// Encodes an ordered V2 forge-position absence proof as its canonical transport frame.
+///
+/// # Errors
+///
+/// Returns [`VerifiedReadRefusal::WireDecode`] when the proof cannot be
+/// represented by the canonical codec on this platform.
+pub fn encode_forge_position_non_membership_proof_v2(
+    proof: &ForgePositionNonMembershipProofV2,
+) -> Result<Vec<u8>, VerifiedReadRefusal> {
+    encode_body(&ForgePositionNonMembershipProofV2Body::new(proof.clone()))
+        .map_err(|refusal| VerifiedReadRefusal::WireDecode(Box::new(refusal)))
+}
+
+/// Decodes an ordered V2 forge-position absence proof into the native verifier input.
+///
+/// # Errors
+///
+/// Returns [`VerifiedReadRefusal::WireDecode`] for a malformed, non-canonical,
+/// or wrong-body frame.
+pub fn decode_forge_position_non_membership_proof_v2(
+    bytes: &[u8],
+    limits: DecodeLimits,
+) -> Result<ForgePositionNonMembershipProofV2, VerifiedReadRefusal> {
+    decode_verified_canonical_frame::<ForgePositionNonMembershipProofV2Body>(bytes, limits)
+        .map(ForgePositionNonMembershipProofV2Body::into_proof)
+        .map_err(|refusal| VerifiedReadRefusal::WireDecode(Box::new(refusal)))
+}
+
 /// A client's offered verified-read capability.
 ///
 /// A client that does not offer [`Self::EnvelopeV1`] receives an ordinary
@@ -415,6 +498,14 @@ pub enum UnprovenReadAnswer {
         /// Whether the object is present in the closure.
         present: bool,
     },
+    /// A forge-position answer, including an authorization-gated absence when
+    /// `entry` is `None`.
+    ForgePosition {
+        /// Stream label queried by the client.
+        stream: AsciiSlug,
+        /// Canonical frontier entry when present.
+        entry: Option<ForgePositionLeafV2>,
+    },
 }
 
 /// The response representations a server may return after capability
@@ -438,6 +529,8 @@ pub enum VerifiedReadQueryTarget {
     Outcome(TxId),
     /// Request authority-bound object-closure membership or authorized absence.
     Object(GitOid),
+    /// Request authority-bound forge-position membership or authorized absence.
+    ForgePosition(AsciiSlug),
 }
 
 /// Canonical wire frame for one verified-read query.
@@ -528,6 +621,10 @@ impl CanonicalBody for VerifiedReadQueryEnvelope {
                 out.write_git_oid(oid);
                 Ok(())
             }
+            VerifiedReadQueryTarget::ForgePosition(stream) => {
+                out.write_raw_byte(4);
+                out.write_bytes("forge_stream", stream.as_bytes())
+            }
         }
     }
 
@@ -555,6 +652,11 @@ impl CanonicalBody for VerifiedReadQueryEnvelope {
                 VerifiedReadQueryTarget::Outcome(tx_id)
             }
             3 => VerifiedReadQueryTarget::Object(input.read_git_oid()?),
+            4 => {
+                let raw = input.read_bytes("forge_stream")?;
+                let stream = AsciiSlug::try_new("forge_stream", raw).map_err(CodecRefusal::from)?;
+                VerifiedReadQueryTarget::ForgePosition(stream)
+            }
             observed => {
                 return Err(CodecRefusal::VariantUnknown {
                     field: "VerifiedReadQueryTarget",
@@ -611,6 +713,12 @@ pub trait ObjectDisclosurePolicy {
     fn permits_object_disclosure(&self, oid: &GitOid) -> bool;
 }
 
+/// An authorization policy for forge-position stream disclosure at the read-serving boundary.
+pub trait ForgePositionDisclosurePolicy {
+    /// Whether `stream` is within the caller's authorized disclosure scope.
+    fn permits_forge_position_disclosure(&self, stream: &AsciiSlug) -> bool;
+}
+
 /// An absence that was looked up only after authorization allowed disclosure.
 ///
 /// It is intentionally not a Merkle non-membership proof. The wrapper keeps a
@@ -640,6 +748,20 @@ impl AuthorizedObjectAbsence {
     #[must_use]
     pub const fn oid(&self) -> &GitOid {
         &self.oid
+    }
+}
+
+/// A forge-position stream absence looked up only after authorization allowed disclosure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorizedForgePositionAbsence {
+    stream: AsciiSlug,
+}
+
+impl AuthorizedForgePositionAbsence {
+    /// The stream label whose absence was authorized for disclosure.
+    #[must_use]
+    pub const fn stream(&self) -> &AsciiSlug {
+        &self.stream
     }
 }
 
@@ -797,6 +919,71 @@ where
     }
 }
 
+/// Applies authorization before looking up a possible forge-position stream absence.
+///
+/// A denied caller receives [`VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized`]
+/// without invoking `lookup`, preventing existence probing across authorization boundaries.
+///
+/// # Errors
+///
+/// [`VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized`] when disclosure is
+/// unauthorized, and [`VerifiedReadRefusal::ForgePositionPresent`] when the
+/// authorized lookup found the stream.
+pub fn authorize_forge_position_absence<P, L>(
+    policy: &P,
+    stream: AsciiSlug,
+    lookup: L,
+) -> Result<AuthorizedForgePositionAbsence, VerifiedReadRefusal>
+where
+    P: ForgePositionDisclosurePolicy + ?Sized,
+    L: FnOnce(&AsciiSlug) -> bool,
+{
+    if !policy.permits_forge_position_disclosure(&stream) {
+        return Err(VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized);
+    }
+    if lookup(&stream) {
+        return Err(VerifiedReadRefusal::ForgePositionPresent);
+    }
+    Ok(AuthorizedForgePositionAbsence { stream })
+}
+
+/// Authorizes every additional stream identity revealed by an ordered V2
+/// forge-position absence proof before returning it to the caller.
+///
+/// # Errors
+///
+/// Returns [`VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized`] when
+/// any bracketing neighbour stream is outside the caller's authorized scope.
+pub fn authorize_forge_position_absence_witness<P>(
+    policy: &P,
+    proof: &ForgePositionNonMembershipProofV2,
+) -> Result<(), VerifiedReadRefusal>
+where
+    P: ForgePositionDisclosurePolicy + ?Sized,
+{
+    let permitted = match proof {
+        ForgePositionNonMembershipProofV2::EmptyState => true,
+        ForgePositionNonMembershipProofV2::BeforeFirst { first } => {
+            policy.permits_forge_position_disclosure(&first.entry().stream())
+        }
+        ForgePositionNonMembershipProofV2::Between {
+            predecessor,
+            successor,
+        } => {
+            policy.permits_forge_position_disclosure(&predecessor.entry().stream())
+                && policy.permits_forge_position_disclosure(&successor.entry().stream())
+        }
+        ForgePositionNonMembershipProofV2::AfterLast { last } => {
+            policy.permits_forge_position_disclosure(&last.entry().stream())
+        }
+    };
+    if permitted {
+        Ok(())
+    } else {
+        Err(VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized)
+    }
+}
+
 /// One answer that a version-one envelope can carry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VerifiedReadAnswer {
@@ -894,6 +1081,22 @@ pub enum VerifiedReadAnswerV2 {
         witness: ObjectClosureWitness,
         /// Ordered neighbour evidence for that absence.
         proof: Box<ObjectClosureNonMembershipProof>,
+    },
+    /// A forge-position frontier entry and its membership path pinned directly
+    /// to `pinned.body().forge_position_root` under layout code point `3`.
+    ForgePositionMembership {
+        /// Canonical forge-position frontier entry claimed by the serving cell.
+        entry: ForgePositionLeafV2,
+        /// Merkle path under `forge-position-merkle` v2.0.
+        proof: Box<MerkleProof>,
+    },
+    /// An authorization-gated forge-position stream absence and its ordered V2
+    /// Merkle non-membership proof pinned directly to `forge_position_root`.
+    AuthorizedForgePositionAbsence {
+        /// The stream label whose absence was authorized for disclosure.
+        absence: AuthorizedForgePositionAbsence,
+        /// Ordered neighbour evidence for that absence.
+        proof: Box<ForgePositionNonMembershipProofV2>,
     },
 }
 
@@ -1535,6 +1738,98 @@ fn read_object_non_membership_proof_payload(
     }
 }
 
+fn write_forge_position_leaf_v2(
+    out: &mut Encoder,
+    entry: &ForgePositionLeafV2,
+) -> Result<(), CodecRefusal> {
+    out.write_bytes("forge_stream", entry.stream().as_bytes())?;
+    out.write_scalar(entry.predecessor_position());
+    out.write_scalar(entry.event_count());
+    out.write_digest(&entry.event_batch_root())
+}
+
+fn read_forge_position_leaf_v2(
+    input: &mut Decoder<'_>,
+) -> Result<ForgePositionLeafV2, CodecRefusal> {
+    let raw_stream = input.read_bytes("forge_stream")?;
+    let stream = AsciiSlug::try_new("forge_stream", raw_stream).map_err(CodecRefusal::from)?;
+    let predecessor_position = input.read_scalar::<u64>("forge_position.predecessor_position")?;
+    let event_count = input.read_scalar::<u32>("forge_position.event_count")?;
+    let event_batch_root = input.read_digest()?;
+    ForgePositionLeafV2::try_new(stream, predecessor_position, event_count, event_batch_root)
+        .map_err(|_| CodecRefusal::ValueUnrepresentable {
+            field: "forge_position.event_count",
+            observed: u64::from(event_count),
+            limit: u64::MAX,
+        })
+}
+
+fn write_forge_position_neighbour_v2(
+    out: &mut Encoder,
+    neighbour: &ForgePositionNeighbourV2,
+) -> Result<(), CodecRefusal> {
+    write_forge_position_leaf_v2(out, neighbour.entry())?;
+    write_merkle_proof_payload(out, neighbour.proof())
+}
+
+fn read_forge_position_neighbour_v2(
+    input: &mut Decoder<'_>,
+) -> Result<ForgePositionNeighbourV2, CodecRefusal> {
+    let entry = read_forge_position_leaf_v2(input)?;
+    let proof = read_merkle_proof_payload(input)?;
+    Ok(ForgePositionNeighbourV2::new(entry, proof))
+}
+
+fn write_forge_position_non_membership_proof_v2_payload(
+    out: &mut Encoder,
+    proof: &ForgePositionNonMembershipProofV2,
+) -> Result<(), CodecRefusal> {
+    match proof {
+        ForgePositionNonMembershipProofV2::EmptyState => out.write_raw_byte(0),
+        ForgePositionNonMembershipProofV2::BeforeFirst { first } => {
+            out.write_raw_byte(1);
+            write_forge_position_neighbour_v2(out, first)?;
+        }
+        ForgePositionNonMembershipProofV2::Between {
+            predecessor,
+            successor,
+        } => {
+            out.write_raw_byte(2);
+            write_forge_position_neighbour_v2(out, predecessor)?;
+            write_forge_position_neighbour_v2(out, successor)?;
+        }
+        ForgePositionNonMembershipProofV2::AfterLast { last } => {
+            out.write_raw_byte(3);
+            write_forge_position_neighbour_v2(out, last)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_forge_position_non_membership_proof_v2_payload(
+    input: &mut Decoder<'_>,
+) -> Result<ForgePositionNonMembershipProofV2, CodecRefusal> {
+    let offset = input.offset();
+    match input.read_raw_byte("forge_position_non_membership_proof_v2.variant")? {
+        0 => Ok(ForgePositionNonMembershipProofV2::EmptyState),
+        1 => Ok(ForgePositionNonMembershipProofV2::BeforeFirst {
+            first: Box::new(read_forge_position_neighbour_v2(input)?),
+        }),
+        2 => Ok(ForgePositionNonMembershipProofV2::Between {
+            predecessor: Box::new(read_forge_position_neighbour_v2(input)?),
+            successor: Box::new(read_forge_position_neighbour_v2(input)?),
+        }),
+        3 => Ok(ForgePositionNonMembershipProofV2::AfterLast {
+            last: Box::new(read_forge_position_neighbour_v2(input)?),
+        }),
+        observed => Err(CodecRefusal::VariantUnknown {
+            field: "ForgePositionNonMembershipProofV2",
+            observed: u32::from(observed),
+            offset,
+        }),
+    }
+}
+
 fn write_configuration(
     out: &mut Encoder,
     configuration: Option<&VerifiedReadConfiguration>,
@@ -1729,6 +2024,16 @@ fn write_answer_v2(out: &mut Encoder, answer: &VerifiedReadAnswerV2) -> Result<(
             write_object_closure_witness(out, witness)?;
             write_object_non_membership_proof_payload(out, proof)
         }
+        VerifiedReadAnswerV2::ForgePositionMembership { entry, proof } => {
+            out.write_raw_byte(6);
+            write_forge_position_leaf_v2(out, entry)?;
+            write_merkle_proof_payload(out, proof)
+        }
+        VerifiedReadAnswerV2::AuthorizedForgePositionAbsence { absence, proof } => {
+            out.write_raw_byte(7);
+            out.write_bytes("forge_stream", absence.stream().as_bytes())?;
+            write_forge_position_non_membership_proof_v2_payload(out, proof)
+        }
     }
 }
 
@@ -1769,6 +2074,18 @@ fn read_answer_v2(input: &mut Decoder<'_>) -> Result<VerifiedReadAnswerV2, Codec
             witness: read_object_closure_witness(input)?,
             proof: Box::new(read_object_non_membership_proof_payload(input)?),
         }),
+        6 => Ok(VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: read_forge_position_leaf_v2(input)?,
+            proof: Box::new(read_merkle_proof_payload(input)?),
+        }),
+        7 => {
+            let raw = input.read_bytes("forge_stream")?;
+            let stream = AsciiSlug::try_new("forge_stream", raw).map_err(CodecRefusal::from)?;
+            Ok(VerifiedReadAnswerV2::AuthorizedForgePositionAbsence {
+                absence: AuthorizedForgePositionAbsence { stream },
+                proof: Box::new(read_forge_position_non_membership_proof_v2_payload(input)?),
+            })
+        }
         observed => Err(CodecRefusal::VariantUnknown {
             field: "VerifiedReadAnswerV2",
             observed: u32::from(observed),
@@ -1810,6 +2127,12 @@ pub enum VerifiedMembership {
     /// An authorization-gated object non-membership proof verified against the
     /// authority-bound object closure root selected by the pinned head.
     ObjectAbsence,
+    /// A forge-position membership proof verified against the pinned head's
+    /// `forge_position_root` under layout code point `3`.
+    ForgePosition,
+    /// An authorization-gated forge-position non-membership proof verified
+    /// against the pinned head's `forge_position_root` under layout code point `3`.
+    ForgePositionAbsence,
 }
 
 /// A failure to form, gate, or verify a verified-read answer.
@@ -1839,6 +2162,9 @@ pub enum VerifiedReadRefusal {
     /// The selected layout does not admit an authority-bound object-closure
     /// membership proof.
     ObjectLayout(Box<MerkleRefusal>),
+    /// The selected layout does not admit an authority-bound forge-position
+    /// Merkle proof.
+    ForgePositionLayout(Box<ForgePositionRefusal>),
     /// The Merkle path did not verify against the pinned root.
     ProofRejected,
     /// Canonical outcome encoding or its verifier refused the answer.
@@ -1854,7 +2180,11 @@ pub enum VerifiedReadRefusal {
     ObjectNotFoundOrUnauthorized,
     /// The caller was allowed to disclose the object, but the lookup found it.
     ObjectPresent,
-    /// No canonical forge-position Merkle layout is published yet.
+    /// Disclosure was denied before consulting the requested forge stream's existence.
+    ForgePositionNotFoundOrUnauthorized,
+    /// The caller was allowed to disclose the forge stream, but the lookup found it.
+    ForgePositionPresent,
+    /// The selected layout does not publish a canonical forge-position Merkle root.
     ForgePositionProofUnavailable,
 }
 
@@ -1882,6 +2212,9 @@ impl fmt::Display for VerifiedReadRefusal {
             Self::WireDecode(refusal) => write!(formatter, "verified-read wire decode refused: {refusal}"),
             Self::RefLayout(refusal) => write!(formatter, "ref proof layout refused: {refusal}"),
             Self::ObjectLayout(refusal) => write!(formatter, "object proof layout refused: {refusal}"),
+            Self::ForgePositionLayout(refusal) => {
+                write!(formatter, "forge-position proof layout refused: {refusal}")
+            }
             Self::ProofRejected => {
                 formatter.write_str("the claimed Merkle path does not verify against the pinned root")
             }
@@ -1890,8 +2223,14 @@ impl fmt::Display for VerifiedReadRefusal {
             Self::RefPresent => formatter.write_str("ref is present after authorized lookup"),
             Self::ObjectNotFoundOrUnauthorized => formatter.write_str("object not found"),
             Self::ObjectPresent => formatter.write_str("object is present after authorized lookup"),
+            Self::ForgePositionNotFoundOrUnauthorized => {
+                formatter.write_str("forge position not found")
+            }
+            Self::ForgePositionPresent => {
+                formatter.write_str("forge position is present after authorized lookup")
+            }
             Self::ForgePositionProofUnavailable => formatter.write_str(
-                "forge-position proof generation is unavailable until a canonical forge Merkle layout is published",
+                "forge-position proof generation requires RootLayoutVersion::AuthorityBoundForgePositionMerkleV2 (code 3)",
             ),
         }
     }
@@ -2087,6 +2426,36 @@ pub fn verify_envelope_v2(
             .map_err(|refusal| VerifiedReadRefusal::ObjectLayout(Box::new(refusal)))?;
             if verified {
                 Ok(VerifiedMembership::ObjectAbsence)
+            } else {
+                Err(VerifiedReadRefusal::ProofRejected)
+            }
+        }
+        VerifiedReadAnswerV2::ForgePositionMembership { entry, proof } => {
+            let layout = selected_ref_layout(pinned.body(), envelope.exact_configuration())?;
+            let verified = verify_forge_position_membership_v2_under(
+                layout,
+                &pinned.body.forge_position_root,
+                entry,
+                proof,
+            )
+            .map_err(|refusal| VerifiedReadRefusal::ForgePositionLayout(Box::new(refusal)))?;
+            if verified {
+                Ok(VerifiedMembership::ForgePosition)
+            } else {
+                Err(VerifiedReadRefusal::ProofRejected)
+            }
+        }
+        VerifiedReadAnswerV2::AuthorizedForgePositionAbsence { absence, proof } => {
+            let layout = selected_ref_layout(pinned.body(), envelope.exact_configuration())?;
+            let verified = verify_forge_position_non_membership_v2_under(
+                layout,
+                &pinned.body.forge_position_root,
+                absence.stream(),
+                proof.as_ref(),
+            )
+            .map_err(|refusal| VerifiedReadRefusal::ForgePositionLayout(Box::new(refusal)))?;
+            if verified {
+                Ok(VerifiedMembership::ForgePositionAbsence)
             } else {
                 Err(VerifiedReadRefusal::ProofRejected)
             }

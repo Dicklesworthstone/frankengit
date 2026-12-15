@@ -137,9 +137,14 @@ pub use defense::{
 pub use derive::{MAX_OUTPUT_BYTES, OutputTooLong, derive, derive_key, expand, extract};
 pub use envelope::{AEAD_TAG_BYTES, EnvelopeError, EnvelopeNonce, NONCE_BYTES, SealedEnvelope};
 pub use forge_position::{
-    ForgePositionRefusal, forge_position_leaf, forge_position_membership_proof,
-    forge_position_merkle_root, forge_position_schema, forge_stream_order,
-    verify_forge_position_membership,
+    ForgePositionLeafV2, ForgePositionNeighbourV2, ForgePositionNonMembershipProofV2,
+    ForgePositionRefusal, forge_position_leaf, forge_position_leaf_v2,
+    forge_position_membership_proof, forge_position_membership_proof_v2,
+    forge_position_merkle_root, forge_position_merkle_root_v2,
+    forge_position_non_membership_proof_v2, forge_position_schema, forge_position_schema_v2,
+    forge_stream_order, verify_forge_position_membership, verify_forge_position_membership_v2,
+    verify_forge_position_membership_v2_under, verify_forge_position_non_membership_v2,
+    verify_forge_position_non_membership_v2_under,
 };
 pub use hashing::{DigestHasher, Sha1Hasher, Sha256Hasher, sha1_digest, sha256_digest};
 pub use keys::{

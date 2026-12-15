@@ -1,3 +1,4 @@
 # fgit-canonical-body-descriptions-v1
 # family<TAB>canonical payload description
+portable-evidence-pack	Signed portable evidence pack carrying a bounded canonical foreign evidence bundle frame and its detached signature.
 repository-configuration	Versioned repository configuration bytes: root-layout and object-format tags; schema 2 adds incarnation, minor 1 adds an optional hidden-ref-policy root, and minor 2 adds an optional exact capability-revocation-generation root.

@@ -1213,28 +1213,37 @@ fn every_layout_version_admits_exactly_the_proof_families_it_publishes() {
     // asserted here, in the same file as the expectations it guards.
     assert_eq!(
         RootLayoutVersion::ALL.len(),
-        6,
+        7,
         "a layout version was added or removed without updating this table"
     );
 
-    for (version, admits_ref, admits_object) in [
-        (RootLayoutVersion::LegacyWholeBody, false, false),
-        (RootLayoutVersion::RefStateMerkleV1, true, false),
+    for (version, admits_ref, admits_object, admits_forge_position) in [
+        (RootLayoutVersion::LegacyWholeBody, false, false, false),
+        (RootLayoutVersion::RefStateMerkleV1, true, false, false),
         (
             RootLayoutVersion::RefStateAndObjectClosureMerkleV1,
             true,
             true,
+            false,
         ),
-        (RootLayoutVersion::RefStateMerkleV2, true, false),
+        (
+            RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
+            true,
+            true,
+            true,
+        ),
+        (RootLayoutVersion::RefStateMerkleV2, true, false, false),
         (
             RootLayoutVersion::RefStateAndObjectClosureMerkleV2,
             true,
             true,
+            false,
         ),
         (
             RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
             true,
             true,
+            false,
         ),
     ] {
         assert_eq!(
@@ -1246,6 +1255,16 @@ fn every_layout_version_admits_exactly_the_proof_families_it_publishes() {
             version.admits_object_closure_membership_proof(),
             admits_object,
             "{version:?} object-closure proof admission"
+        );
+        assert_eq!(
+            version.admits_forge_position_membership_proof(),
+            admits_forge_position,
+            "{version:?} forge-position proof admission"
+        );
+        assert_eq!(
+            version.commits_authority_forge_position_merkle(),
+            admits_forge_position,
+            "{version:?} authority forge-position Merkle commitment"
         );
     }
 

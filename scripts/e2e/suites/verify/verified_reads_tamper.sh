@@ -45,10 +45,10 @@ fge_kind cargo-test-wrapper
 # suite, so I shipped it red. The count assertion did its job; I just did not
 # look. Changing a case count in those files means changing this list.
 TARGETS=(
-  "fgit-verified-read:tamper_campaign:10"
+  "fgit-verified-read:tamper_campaign:12"
   "fgit-verified-read:head_chain_freshness:7"
   "fgit-verified-read:proof_cost:10"
-  "fgit-node:verified_read_served_tamper:6"
+  "fgit-node:verified_read_served_tamper:8"
 )
 
 # The corpus's declared tamper-class count, asserted separately from the
@@ -56,7 +56,7 @@ TARGETS=(
 # function count cannot see a class being removed; the Rust denominator guard
 # emits this
 # marker and the assertion below reads it.
-EXPECTED_TAMPER_CLASSES=22
+EXPECTED_TAMPER_CLASSES=30
 
 # The cases whose absence would hollow out this bead, asserted individually.
 LOAD_BEARING=(
@@ -65,6 +65,8 @@ LOAD_BEARING=(
   the_honest_answer_is_accepted_so_the_rate_is_not_a_client_that_refuses_everything
   the_honest_object_answers_are_accepted
   an_object_envelope_is_checked_against_the_authority_bound_commit_witness
+  the_honest_forge_position_answers_are_accepted
+  a_forge_position_envelope_is_checked_against_the_authority_bound_forge_position_root
   a_replayed_older_head_is_refused_even_though_it_is_perfectly_valid
   two_heads_claiming_one_generation_are_a_fork_and_not_staleness
   a_forged_head_at_a_higher_generation_is_caught_by_continuity
@@ -74,6 +76,8 @@ LOAD_BEARING=(
   a_server_produced_envelope_verifies_and_the_same_envelope_tampered_does_not
   a_server_produced_v2_object_envelope_verifies_across_multi_commit_and_refusal_heads_and_rejects_witness_tampering
   non_authority_bound_object_layouts_and_v1_capability_refuse_object_proof_serving
+  a_server_produced_v2_forge_position_envelope_verifies_across_real_forge_events_and_rejects_tampering
+  non_authority_bound_forge_position_layouts_and_v1_capability_refuse_forge_position_proof_serving
   an_unproven_client_is_still_served_by_a_proof_capable_node
   a_fabricated_receipt_is_refused_by_authentication_before_anything_is_materialized
   a_relayed_envelope_crosses_the_wire_and_the_client_runs_both_checks_on_the_decoded_form

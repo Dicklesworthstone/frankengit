@@ -30,12 +30,13 @@ impl<F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> ReplayEv
         }
         // Do not bootstrap missing legacy maps here. That would restart a
         // separate genesis walk outside this reader's shared history budget.
-        let Some(forge): Option<CanonicalForgePositionState> = self
-            .read_retained_map(
+        let forge_layout = storage::resolve_forge_position_layout(store, cx, predecessor).await?;
+        let Some(forge) = self
+            .read_retained_forge_map(
                 store,
                 cx,
                 repository,
-                storage::POSITION_NAMESPACE,
+                forge_layout,
                 predecessor.body().forge_position_root,
                 cancelled,
             )
@@ -142,6 +143,36 @@ impl<F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> ReplayEv
         let body = decode_body::<B>(&frame, DecodeLimits::DEFAULT)
             .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
         if storage::root(&body)? != root {
+            return Err(unavailable(RefusalCode::EvidenceInvalid));
+        }
+        checkpoint(cancelled)?;
+        Ok(Some(body))
+    }
+
+    async fn read_retained_forge_map<S, C>(
+        &mut self,
+        store: &S,
+        cx: &S::Context,
+        repository: RepositoryId,
+        layout: fgit_types::layout::RootLayoutVersion,
+        root: Digest,
+        cancelled: &C,
+    ) -> Result<Option<CanonicalForgePositionState>, AdmissionError>
+    where
+        S: AsyncAuthorityStore + ?Sized,
+        C: Fn() -> bool + Sync,
+    {
+        checkpoint(cancelled)?;
+        let frame =
+            storage::read_frame(store, cx, repository, storage::POSITION_NAMESPACE, root).await?;
+        checkpoint(cancelled)?;
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        self.charge_scan_bytes(frame.len())?;
+        let body = decode_body::<CanonicalForgePositionState>(&frame, DecodeLimits::DEFAULT)
+            .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+        if crate::forge_position_root(layout, &body).map_err(unavailable)? != root {
             return Err(unavailable(RefusalCode::EvidenceInvalid));
         }
         checkpoint(cancelled)?;

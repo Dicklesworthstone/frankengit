@@ -991,6 +991,44 @@ pub static VERIFIED_READ_ANSWER_V2: UnionDescriptor = UnionDescriptor {
                 },
             ],
         },
+        UnionVariant {
+            name: "ForgePositionMembership",
+            discriminant: 6,
+            doc: "One canonical forge-position frontier entry and its membership path under the pinned head's forge_position_root.",
+            fields: &[
+                structure(
+                    "entry",
+                    "forge-position-leaf-v2",
+                    "Canonical forge-position frontier entry claimed by the serving cell.",
+                ),
+                structure(
+                    "proof",
+                    "verified-read-merkle-proof-payload",
+                    "Membership path under forge-position-merkle v2.0.",
+                ),
+            ],
+        },
+        UnionVariant {
+            name: "AuthorizedForgePositionAbsence",
+            discriminant: 7,
+            doc: "A disclosure-authorized absent forge stream and its ordered V2 Merkle non-membership proof.",
+            fields: &[
+                bytes(
+                    "stream",
+                    1,
+                    64,
+                    "Validated requested forge-stream label; authorization happened before lookup.",
+                ),
+                FieldDescriptor {
+                    name: "proof",
+                    ty: FieldType::Union {
+                        name: "forge-position-non-membership-proof-v2",
+                    },
+                    cardinality: Cardinality::Required,
+                    doc: "Ordered absence witness under the pinned head's forge_position_root.",
+                },
+            ],
+        },
     ],
 };
 
@@ -1052,6 +1090,17 @@ pub static VERIFIED_READ_QUERY_TARGET: UnionDescriptor = UnionDescriptor {
             doc: "Query membership or authorized absence of one native object identity.",
             fields: &[git_oid("oid", "Requested native object identity.")],
         },
+        UnionVariant {
+            name: "ForgePosition",
+            discriminant: 4,
+            doc: "Query membership or authorized absence of one canonical forge stream.",
+            fields: &[bytes(
+                "stream",
+                1,
+                64,
+                "Validated requested forge-stream label.",
+            )],
+        },
     ],
 };
 
@@ -1065,6 +1114,8 @@ pub static STRUCTURES: &[&StructureDescriptor] = &[
     &OBJECT_CLOSURE_NEIGHBOUR,
     &REPOSITORY_INCARNATION_CONFIGURATION_V2_1,
     &REPOSITORY_INCARNATION_CONFIGURATION_V2_2,
+    &FORGE_POSITION_LEAF_V2,
+    &FORGE_POSITION_NEIGHBOUR_V2,
 ];
 
 /// Every union, by name.
@@ -1075,6 +1126,7 @@ pub static UNIONS: &[&UnionDescriptor] = &[
     &VERIFIED_READ_ANSWER,
     &OBJECT_CLOSURE_NON_MEMBERSHIP_PROOF,
     &OBJECT_CLOSURE_WITNESS,
+    &FORGE_POSITION_NON_MEMBERSHIP_PROOF_V2,
     &VERIFIED_READ_ANSWER_V2,
     &VERIFIED_READ_CAPABILITY,
     &VERIFIED_READ_QUERY_TARGET,
@@ -1255,6 +1307,117 @@ pub static VERIFIED_READ_OBJECT_NON_MEMBERSHIP_PROOF: SchemaDescriptor = SchemaD
         name: "proof",
         ty: FieldType::Union {
             name: "object-closure-non-membership-proof",
+        },
+        cardinality: Cardinality::Required,
+        doc: "The empty, boundary, or between-neighbours absence shape.",
+    }],
+};
+
+/// One full canonical forge-position leaf committed under layout code point `3`.
+pub static FORGE_POSITION_LEAF_V2: StructureDescriptor = StructureDescriptor {
+    name: "forge-position-leaf-v2",
+    doc: "One canonical forge-position frontier entry committing stream, predecessor position, event count, and event-batch root.",
+    fields: &[
+        bytes("stream", 1, 64, "Canonical forge-stream ASCII slug."),
+        FieldDescriptor {
+            name: "predecessor_position",
+            ty: FieldType::Scalar(ScalarWidth::U64),
+            cardinality: Cardinality::Required,
+            doc: "Logical stream position immediately before the retained batch.",
+        },
+        FieldDescriptor {
+            name: "event_count",
+            ty: FieldType::Scalar(ScalarWidth::U32),
+            cardinality: Cardinality::Required,
+            doc: "Number of ordered events in the retained batch (nonzero).",
+        },
+        root(
+            "event_batch_root",
+            "Immutable event-batch commitment for this forge-stream frontier.",
+        ),
+    ],
+};
+
+/// One proven neighbour entry in a V2 forge-position ordered absence proof.
+pub static FORGE_POSITION_NEIGHBOUR_V2: StructureDescriptor = StructureDescriptor {
+    name: "forge-position-neighbour-v2",
+    doc: "An authenticated forge-position leaf and its Merkle path bracketing an absence gap.",
+    fields: &[
+        structure(
+            "entry",
+            "forge-position-leaf-v2",
+            "Canonical forge-position frontier entry for this neighbour.",
+        ),
+        structure(
+            "proof",
+            "verified-read-merkle-proof-payload",
+            "Membership path for the neighbour leaf.",
+        ),
+    ],
+};
+
+/// Ordered V2 forge-position non-membership witness union.
+pub static FORGE_POSITION_NON_MEMBERSHIP_PROOF_V2: UnionDescriptor = UnionDescriptor {
+    name: "forge-position-non-membership-proof-v2",
+    doc: "Ordered absence witness proving a forge stream is absent from the cardinality-wrapped V2 forge-position Merkle tree.",
+    variants: &[
+        UnionVariant {
+            name: "EmptyState",
+            discriminant: 0,
+            doc: "The canonical forge-position map has zero committed streams.",
+            fields: &[],
+        },
+        UnionVariant {
+            name: "BeforeFirst",
+            discriminant: 1,
+            doc: "The requested stream orders strictly before the authenticated first leaf.",
+            fields: &[structure(
+                "first",
+                "forge-position-neighbour-v2",
+                "The authenticated first neighbour.",
+            )],
+        },
+        UnionVariant {
+            name: "Between",
+            discriminant: 2,
+            doc: "The requested stream orders strictly between two adjacent authenticated leaves.",
+            fields: &[
+                structure(
+                    "predecessor",
+                    "forge-position-neighbour-v2",
+                    "The authenticated predecessor neighbour.",
+                ),
+                structure(
+                    "successor",
+                    "forge-position-neighbour-v2",
+                    "The authenticated successor neighbour.",
+                ),
+            ],
+        },
+        UnionVariant {
+            name: "AfterLast",
+            discriminant: 3,
+            doc: "The requested stream orders strictly after the authenticated last leaf.",
+            fields: &[structure(
+                "last",
+                "forge-position-neighbour-v2",
+                "The authenticated last neighbour.",
+            )],
+        },
+    ],
+};
+
+/// `frankengit/verified-read-forge-position-non-membership-proof/v2`.
+pub static VERIFIED_READ_FORGE_POSITION_NON_MEMBERSHIP_PROOF: SchemaDescriptor = SchemaDescriptor {
+    family: "verified-read-forge-position-non-membership-proof",
+    major: 2,
+    minor: 0,
+    domain: "frankengit/verified-read-forge-position-non-membership-proof/v2",
+    doc: "A canonical ordered V2 forge-position non-membership witness for the shared Merkle verifier.",
+    fields: &[FieldDescriptor {
+        name: "proof",
+        ty: FieldType::Union {
+            name: "forge-position-non-membership-proof-v2",
         },
         cardinality: Cardinality::Required,
         doc: "The empty, boundary, or between-neighbours absence shape.",
@@ -1523,6 +1686,7 @@ pub static DESCRIBED: &[&SchemaDescriptor] = &[
     &VERIFIED_READ_MERKLE_PROOF,
     &VERIFIED_READ_REF_NON_MEMBERSHIP_PROOF,
     &VERIFIED_READ_OBJECT_NON_MEMBERSHIP_PROOF,
+    &VERIFIED_READ_FORGE_POSITION_NON_MEMBERSHIP_PROOF,
     &VERIFIED_READ_ENVELOPE,
     &VERIFIED_READ_ENVELOPE_V2,
     &VERIFIED_READ_QUERY,

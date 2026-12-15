@@ -118,6 +118,26 @@ export interface RepositoryIncarnationConfigurationV22 {
   capability_revocation_root?: Digest;
 }
 
+/** One canonical forge-position frontier entry committing stream, predecessor position, event count, and event-batch root. */
+export interface ForgePositionLeafV2 {
+  /** Canonical forge-stream ASCII slug. */
+  stream: string;
+  /** Logical stream position immediately before the retained batch. */
+  predecessor_position: string;
+  /** Number of ordered events in the retained batch (nonzero). */
+  event_count: number;
+  /** Immutable event-batch commitment for this forge-stream frontier. */
+  event_batch_root: Digest;
+}
+
+/** An authenticated forge-position leaf and its Merkle path bracketing an absence gap. */
+export interface ForgePositionNeighbourV2 {
+  /** Canonical forge-position frontier entry for this neighbour. */
+  entry: ForgePositionLeafV2;
+  /** Membership path for the neighbour leaf. */
+  proof: VerifiedReadMerkleProofPayload;
+}
+
 /** The terminal outcome of one decision: committed, or refused with a reason. */
 export type DecisionOutcome =
   | DecisionOutcomeCommitted
@@ -324,13 +344,54 @@ export interface ObjectClosureWitnessSelectedCommitRecord {
   record: RcrV1;
 }
 
+/** Ordered absence witness proving a forge stream is absent from the cardinality-wrapped V2 forge-position Merkle tree. */
+export type ForgePositionNonMembershipProofV2 =
+  | ForgePositionNonMembershipProofV2EmptyState
+  | ForgePositionNonMembershipProofV2BeforeFirst
+  | ForgePositionNonMembershipProofV2Between
+  | ForgePositionNonMembershipProofV2AfterLast;
+
+/** The canonical forge-position map has zero committed streams. */
+export interface ForgePositionNonMembershipProofV2EmptyState {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 0;
+}
+
+/** The requested stream orders strictly before the authenticated first leaf. */
+export interface ForgePositionNonMembershipProofV2BeforeFirst {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 1;
+  /** The authenticated first neighbour. */
+  first: ForgePositionNeighbourV2;
+}
+
+/** The requested stream orders strictly between two adjacent authenticated leaves. */
+export interface ForgePositionNonMembershipProofV2Between {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 2;
+  /** The authenticated predecessor neighbour. */
+  predecessor: ForgePositionNeighbourV2;
+  /** The authenticated successor neighbour. */
+  successor: ForgePositionNeighbourV2;
+}
+
+/** The requested stream orders strictly after the authenticated last leaf. */
+export interface ForgePositionNonMembershipProofV2AfterLast {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 3;
+  /** The authenticated last neighbour. */
+  last: ForgePositionNeighbourV2;
+}
+
 /** One V2 proof answer including authority-bound object membership and absence variants. */
 export type VerifiedReadAnswerV2 =
   | VerifiedReadAnswerV2RefMembership
   | VerifiedReadAnswerV2OutcomeMembership
   | VerifiedReadAnswerV2AuthorizedRefAbsence
   | VerifiedReadAnswerV2ObjectMembership
-  | VerifiedReadAnswerV2AuthorizedObjectAbsence;
+  | VerifiedReadAnswerV2AuthorizedObjectAbsence
+  | VerifiedReadAnswerV2ForgePositionMembership
+  | VerifiedReadAnswerV2AuthorizedForgePositionAbsence;
 
 /** One named ref and a path proving its membership in the pinned ref root. */
 export interface VerifiedReadAnswerV2RefMembership {
@@ -388,6 +449,26 @@ export interface VerifiedReadAnswerV2AuthorizedObjectAbsence {
   proof: ObjectClosureNonMembershipProof;
 }
 
+/** One canonical forge-position frontier entry and its membership path under the pinned head's forge_position_root. */
+export interface VerifiedReadAnswerV2ForgePositionMembership {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 6;
+  /** Canonical forge-position frontier entry claimed by the serving cell. */
+  entry: ForgePositionLeafV2;
+  /** Membership path under forge-position-merkle v2.0. */
+  proof: VerifiedReadMerkleProofPayload;
+}
+
+/** A disclosure-authorized absent forge stream and its ordered V2 Merkle non-membership proof. */
+export interface VerifiedReadAnswerV2AuthorizedForgePositionAbsence {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 7;
+  /** Validated requested forge-stream label; authorization happened before lookup. */
+  stream: string;
+  /** Ordered absence witness under the pinned head's forge_position_root. */
+  proof: ForgePositionNonMembershipProofV2;
+}
+
 /** Client-advertised verified-read response capability tier. */
 export type VerifiedReadCapability =
   | VerifiedReadCapabilityUnproven
@@ -416,7 +497,8 @@ export interface VerifiedReadCapabilityEnvelopeV2 {
 export type VerifiedReadQueryTarget =
   | VerifiedReadQueryTargetRef
   | VerifiedReadQueryTargetOutcome
-  | VerifiedReadQueryTargetObject;
+  | VerifiedReadQueryTargetObject
+  | VerifiedReadQueryTargetForgePosition;
 
 /** Query membership or authorized absence of one ref name. */
 export interface VerifiedReadQueryTargetRef {
@@ -440,6 +522,14 @@ export interface VerifiedReadQueryTargetObject {
   discriminant: 3;
   /** Requested native object identity. */
   oid: GitOid;
+}
+
+/** Query membership or authorized absence of one canonical forge stream. */
+export interface VerifiedReadQueryTargetForgePosition {
+  /** The raw wire byte that selects this variant. */
+  discriminant: 4;
+  /** Validated requested forge-stream label. */
+  stream: string;
 }
 
 /**
@@ -634,6 +724,16 @@ export interface VerifiedReadRefNonMembershipProofV1 {
 export interface VerifiedReadObjectNonMembershipProofV1 {
   /** The empty, boundary, or between-neighbours absence shape. */
   proof: ObjectClosureNonMembershipProof;
+}
+
+/**
+ * A canonical ordered V2 forge-position non-membership witness for the shared Merkle verifier.
+ *
+ * schema verified-read-forge-position-non-membership-proof v2.0, domain frankengit/verified-read-forge-position-non-membership-proof/v2
+ */
+export interface VerifiedReadForgePositionNonMembershipProofV2 {
+  /** The empty, boundary, or between-neighbours absence shape. */
+  proof: ForgePositionNonMembershipProofV2;
 }
 
 /**

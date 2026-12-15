@@ -83,13 +83,37 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
+    stage_empty_for_layout_in(
+        store,
+        cx,
+        repository,
+        fgit_types::layout::RootLayoutVersion::LegacyWholeBody,
+        cancelled,
+    )
+    .await
+}
+
+/// Stage the canonical empty forge and outbox maps for a new repository under
+/// an explicitly selected [`fgit_types::layout::RootLayoutVersion`].
+pub async fn stage_empty_for_layout_in<S, C>(
+    store: &S,
+    cx: &S::Context,
+    repository: RepositoryId,
+    root_layout: fgit_types::layout::RootLayoutVersion,
+    cancelled: &C,
+) -> Result<(Digest, Digest), AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
     checkpoint(cancelled)?;
     let forge = CanonicalForgePositionState::try_new(repository, Vec::new())
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
     let outbox = CanonicalOutboxState::try_new(repository, Vec::new())
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
     let forge_root =
-        storage::stage_body(store, cx, repository, storage::POSITION_NAMESPACE, &forge).await?;
+        storage::stage_forge_positions_for_layout(store, cx, repository, root_layout, &forge)
+            .await?;
     checkpoint(cancelled)?;
     let outbox_root = storage::stage_body(store, cx, repository, OUTBOX_NAMESPACE, &outbox).await?;
     checkpoint(cancelled)?;
@@ -404,6 +428,33 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
+    stage_for_layout_in(
+        store,
+        cx,
+        fgit_types::layout::RootLayoutVersion::LegacyWholeBody,
+        state,
+        events,
+        effect,
+        cancelled,
+    )
+    .await
+}
+
+/// Stage a merge's event, initial effect, and complete successor maps keyed by
+/// the authenticated [`fgit_types::layout::RootLayoutVersion`] for `forge_position_root`.
+pub async fn stage_for_layout_in<S, C>(
+    store: &S,
+    cx: &S::Context,
+    root_layout: fgit_types::layout::RootLayoutVersion,
+    state: &DeliveryState,
+    events: &ForgeEventBatch,
+    effect: &CanonicalOutboxEffectState,
+    cancelled: &C,
+) -> Result<(), AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
     checkpoint(cancelled)?;
     let repository = state.forge.repository_id();
     if state.outbox.repository_id() != repository {
@@ -443,15 +494,10 @@ where
     )
     .await?;
     stage_body(store, cx, repository, EFFECT_NAMESPACE, effect, cancelled).await?;
-    stage_body(
-        store,
-        cx,
-        repository,
-        storage::POSITION_NAMESPACE,
-        &state.forge,
-        cancelled,
-    )
-    .await?;
+    checkpoint(cancelled)?;
+    storage::stage_forge_positions_for_layout(store, cx, repository, root_layout, &state.forge)
+        .await?;
+    checkpoint(cancelled)?;
     stage_body(
         store,
         cx,

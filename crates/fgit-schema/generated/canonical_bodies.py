@@ -148,6 +148,30 @@ class RepositoryIncarnationConfigurationV22:
 
 
 @dataclass(frozen=True, slots=True)
+class ForgePositionLeafV2:
+    """One canonical forge-position frontier entry committing stream, predecessor position, event count, and event-batch root."""
+
+    # Canonical forge-stream ASCII slug.
+    stream: str
+    # Logical stream position immediately before the retained batch.
+    predecessor_position: int
+    # Number of ordered events in the retained batch (nonzero).
+    event_count: int
+    # Immutable event-batch commitment for this forge-stream frontier.
+    event_batch_root: Digest
+
+
+@dataclass(frozen=True, slots=True)
+class ForgePositionNeighbourV2:
+    """An authenticated forge-position leaf and its Merkle path bracketing an absence gap."""
+
+    # Canonical forge-position frontier entry for this neighbour.
+    entry: ForgePositionLeafV2
+    # Membership path for the neighbour leaf.
+    proof: VerifiedReadMerkleProofPayload
+
+
+@dataclass(frozen=True, slots=True)
 class DecisionOutcomeCommitted:
     """The decision committed, naming the record it produced."""
 
@@ -380,6 +404,50 @@ ObjectClosureWitness = ObjectClosureWitnessGenesisEmpty | ObjectClosureWitnessSe
 
 
 @dataclass(frozen=True, slots=True)
+class ForgePositionNonMembershipProofV2EmptyState:
+    """The canonical forge-position map has zero committed streams."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ForgePositionNonMembershipProofV2BeforeFirst:
+    """The requested stream orders strictly before the authenticated first leaf."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 1
+    # The authenticated first neighbour.
+    first: ForgePositionNeighbourV2
+
+
+@dataclass(frozen=True, slots=True)
+class ForgePositionNonMembershipProofV2Between:
+    """The requested stream orders strictly between two adjacent authenticated leaves."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 2
+    # The authenticated predecessor neighbour.
+    predecessor: ForgePositionNeighbourV2
+    # The authenticated successor neighbour.
+    successor: ForgePositionNeighbourV2
+
+
+@dataclass(frozen=True, slots=True)
+class ForgePositionNonMembershipProofV2AfterLast:
+    """The requested stream orders strictly after the authenticated last leaf."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 3
+    # The authenticated last neighbour.
+    last: ForgePositionNeighbourV2
+
+
+# Ordered absence witness proving a forge stream is absent from the cardinality-wrapped V2 forge-position Merkle tree.
+ForgePositionNonMembershipProofV2 = ForgePositionNonMembershipProofV2EmptyState | ForgePositionNonMembershipProofV2BeforeFirst | ForgePositionNonMembershipProofV2Between | ForgePositionNonMembershipProofV2AfterLast
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedReadAnswerV2RefMembership:
     """One named ref and a path proving its membership in the pinned ref root."""
 
@@ -445,8 +513,32 @@ class VerifiedReadAnswerV2AuthorizedObjectAbsence:
     proof: ObjectClosureNonMembershipProof
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedReadAnswerV2ForgePositionMembership:
+    """One canonical forge-position frontier entry and its membership path under the pinned head's forge_position_root."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 6
+    # Canonical forge-position frontier entry claimed by the serving cell.
+    entry: ForgePositionLeafV2
+    # Membership path under forge-position-merkle v2.0.
+    proof: VerifiedReadMerkleProofPayload
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedReadAnswerV2AuthorizedForgePositionAbsence:
+    """A disclosure-authorized absent forge stream and its ordered V2 Merkle non-membership proof."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 7
+    # Validated requested forge-stream label; authorization happened before lookup.
+    stream: str
+    # Ordered absence witness under the pinned head's forge_position_root.
+    proof: ForgePositionNonMembershipProofV2
+
+
 # One V2 proof answer including authority-bound object membership and absence variants.
-VerifiedReadAnswerV2 = VerifiedReadAnswerV2RefMembership | VerifiedReadAnswerV2OutcomeMembership | VerifiedReadAnswerV2AuthorizedRefAbsence | VerifiedReadAnswerV2ObjectMembership | VerifiedReadAnswerV2AuthorizedObjectAbsence
+VerifiedReadAnswerV2 = VerifiedReadAnswerV2RefMembership | VerifiedReadAnswerV2OutcomeMembership | VerifiedReadAnswerV2AuthorizedRefAbsence | VerifiedReadAnswerV2ObjectMembership | VerifiedReadAnswerV2AuthorizedObjectAbsence | VerifiedReadAnswerV2ForgePositionMembership | VerifiedReadAnswerV2AuthorizedForgePositionAbsence
 
 
 @dataclass(frozen=True, slots=True)
@@ -507,8 +599,18 @@ class VerifiedReadQueryTargetObject:
     oid: GitOid
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedReadQueryTargetForgePosition:
+    """Query membership or authorized absence of one canonical forge stream."""
+
+    # The raw wire byte that selects this variant.
+    DISCRIMINANT = 4
+    # Validated requested forge-stream label.
+    stream: str
+
+
 # Tagged question target inside a verified-read query envelope.
-VerifiedReadQueryTarget = VerifiedReadQueryTargetRef | VerifiedReadQueryTargetOutcome | VerifiedReadQueryTargetObject
+VerifiedReadQueryTarget = VerifiedReadQueryTargetRef | VerifiedReadQueryTargetOutcome | VerifiedReadQueryTargetObject | VerifiedReadQueryTargetForgePosition
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,6 +816,17 @@ class VerifiedReadObjectNonMembershipProofV1:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedReadForgePositionNonMembershipProofV2:
+    """A canonical ordered V2 forge-position non-membership witness for the shared Merkle verifier.
+
+    schema verified-read-forge-position-non-membership-proof v2.0, domain frankengit/verified-read-forge-position-non-membership-proof/v2
+    """
+
+    # The empty, boundary, or between-neighbours absence shape.
+    proof: ForgePositionNonMembershipProofV2
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedReadEnvelopeV1:
     """A relayed answer whose proof verifies only against the client's independently pinned authority head.
 
@@ -858,6 +971,7 @@ WIRE_ORDER: dict[str, tuple[str, ...]] = {
     "VerifiedReadMerkleProofV1": ("index", "leaf_count", "siblings",),
     "VerifiedReadRefNonMembershipProofV1": ("proof",),
     "VerifiedReadObjectNonMembershipProofV1": ("proof",),
+    "VerifiedReadForgePositionNonMembershipProofV2": ("proof",),
     "VerifiedReadEnvelopeV1": ("version", "head", "configuration", "answer",),
     "VerifiedReadEnvelopeV2V2": ("version", "head", "configuration", "answer",),
     "VerifiedReadQueryV1": ("version", "capability", "target",),

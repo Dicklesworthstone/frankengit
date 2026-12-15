@@ -58,7 +58,8 @@ pub fn validate_prepared(prepared: &PreparedNativeMerge) -> Result<(), Admission
             .map_err(unavailable)?
             != record.object_closure_root
         || event_root != record.forge_event_batch_root
-        || root(&prepared.forge)? != roots.forge_position_root
+        || crate::forge_position_root(prepared.root_layout, &prepared.forge).map_err(unavailable)?
+            != roots.forge_position_root
         || record.resulting_forge_position_root != roots.forge_position_root
         || root(&prepared.outbox)? != roots.outbox_root
         || roots.compaction_generation_link.is_some()
@@ -225,7 +226,15 @@ pub async fn stage_prepared<S: AsyncAuthorityStore + ?Sized>(
     .await?;
     stage(store, cx, repository, EVENT, &prepared.event).await?;
     stage(store, cx, repository, EFFECT, &prepared.effect).await?;
-    stage(store, cx, repository, FORGE, &prepared.forge).await?;
+    stage_at(
+        store,
+        cx,
+        repository,
+        FORGE,
+        record.resulting_forge_position_root,
+        &prepared.forge,
+    )
+    .await?;
     stage(store, cx, repository, OUTBOX, &prepared.outbox).await
 }
 

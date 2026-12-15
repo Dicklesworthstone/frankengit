@@ -39,14 +39,18 @@ use fgit_codec::{
     RepositoryConfigurationBody, body_id, harness::commit_record,
 };
 use fgit_crypto::{
+    ForgePositionLeafV2, ForgePositionNeighbourV2, ForgePositionNonMembershipProofV2,
     IdentityDomain, MerkleProof, ObjectClosureNeighbour, ObjectClosureNonMembershipProof,
-    object_closure_membership_proof, object_closure_merkle_root,
-    object_closure_non_membership_proof, ref_state_membership_proof_v2, ref_state_merkle_root_v2,
+    forge_position_membership_proof_v2, forge_position_merkle_root_v2,
+    forge_position_non_membership_proof_v2, object_closure_membership_proof,
+    object_closure_merkle_root, object_closure_non_membership_proof, ref_state_membership_proof_v2,
+    ref_state_merkle_root_v2,
 };
 use fgit_types::CANONICAL_CODEC_VERSION;
 use fgit_types::hash::{Digest, DigestBytes};
 use fgit_types::identity::{RepositoryAuthorityHeadId, RepositoryId, RepositoryIncarnationId};
 use fgit_types::identity::{RepositoryCommitId, TxId};
+use fgit_types::label::AsciiSlug;
 use fgit_types::layout::RootLayoutVersion;
 use fgit_types::native::{GitHashAlgorithm, GitOid, GitOidSha1};
 use fgit_types::numeric::DecisionSequence;
@@ -105,11 +109,27 @@ enum TamperClass {
     ObjectCommitWitnessSubstituted,
     /// A genesis-empty object witness claimed against a committed authority head.
     ObjectGenesisWitnessOnCommittedHead,
+    /// A forge-position membership answer with a substituted stream name.
+    ForgePositionStream,
+    /// A forge-position membership answer with a tampered predecessor position.
+    ForgePositionPredecessor,
+    /// A forge-position membership answer with a tampered event count.
+    ForgePositionEventCount,
+    /// A forge-position membership answer with a tampered event-batch root.
+    ForgePositionEventBatchRoot,
+    /// A forge-position membership proof with a tampered sibling digest.
+    ForgePositionProofSibling,
+    /// A forge-position proof cross-wired against the ref root or a ref proof.
+    ForgePositionRootConfusion,
+    /// A forge-position non-membership proof with tampered predecessor neighbour.
+    ForgePositionAbsencePredecessorTampered,
+    /// A forge-position non-membership proof with tampered successor neighbour.
+    ForgePositionAbsenceSuccessorTampered,
 }
 
 impl TamperClass {
     /// Every class the corpus must exercise.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 30] = [
         Self::RefName,
         Self::RefIdentity,
         Self::ProofSibling,
@@ -132,6 +152,14 @@ impl TamperClass {
         Self::ObjectAbsenceSuccessorTampered,
         Self::ObjectCommitWitnessSubstituted,
         Self::ObjectGenesisWitnessOnCommittedHead,
+        Self::ForgePositionStream,
+        Self::ForgePositionPredecessor,
+        Self::ForgePositionEventCount,
+        Self::ForgePositionEventBatchRoot,
+        Self::ForgePositionProofSibling,
+        Self::ForgePositionRootConfusion,
+        Self::ForgePositionAbsencePredecessorTampered,
+        Self::ForgePositionAbsenceSuccessorTampered,
     ];
 
     /// Ties `ALL` to the enum, which the array alone does not do.
@@ -158,7 +186,15 @@ impl TamperClass {
             | Self::ObjectAbsencePredecessorTampered
             | Self::ObjectAbsenceSuccessorTampered
             | Self::ObjectCommitWitnessSubstituted
-            | Self::ObjectGenesisWitnessOnCommittedHead => (),
+            | Self::ObjectGenesisWitnessOnCommittedHead
+            | Self::ForgePositionStream
+            | Self::ForgePositionPredecessor
+            | Self::ForgePositionEventCount
+            | Self::ForgePositionEventBatchRoot
+            | Self::ForgePositionProofSibling
+            | Self::ForgePositionRootConfusion
+            | Self::ForgePositionAbsencePredecessorTampered
+            | Self::ForgePositionAbsenceSuccessorTampered => (),
         }
     }
 }
@@ -225,7 +261,7 @@ fn ref_state() -> Vec<(RefName, GitOid)> {
 /// it; production genesis (fgit-node) publishes this layout too.
 fn configuration() -> RepositoryConfigurationBody {
     RepositoryConfigurationBody {
-        root_layout: RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+        root_layout: RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
         object_format: GitHashAlgorithm::Sha1,
         hidden_ref_rules: vec![b"refs/secret".to_vec()],
     }
@@ -234,7 +270,7 @@ fn configuration() -> RepositoryConfigurationBody {
 /// A configuration with the hidden-ref policy STRIPPED, and otherwise identical.
 const fn other_configuration() -> RepositoryConfigurationBody {
     RepositoryConfigurationBody {
-        root_layout: RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+        root_layout: RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
         object_format: GitHashAlgorithm::Sha1,
         hidden_ref_rules: Vec::new(),
     }
@@ -302,6 +338,18 @@ fn committed_rcr_for(
     rcr
 }
 
+fn forge_stream(label: &str) -> AsciiSlug {
+    AsciiSlug::try_new("forge_stream", label.as_bytes()).expect("valid forge stream")
+}
+
+fn forge_position_entries() -> Vec<ForgePositionLeafV2> {
+    vec![
+        ForgePositionLeafV2::try_new(forge_stream("issue/1"), 0, 2, digest(0x41)).unwrap(),
+        ForgePositionLeafV2::try_new(forge_stream("pull-request/3"), 1, 1, digest(0x42)).unwrap(),
+        ForgePositionLeafV2::try_new(forge_stream("release/1"), 0, 1, digest(0x43)).unwrap(),
+    ]
+}
+
 fn honest() -> Honest {
     let entries = ref_state();
     let root = ref_state_merkle_root_v2(&entries, None).expect("a v2 ref root");
@@ -310,6 +358,8 @@ fn honest() -> Honest {
     let (found, proof) =
         ref_state_membership_proof_v2(&entries, None, &queried).expect("a membership proof");
     let mut base = head(2, None, root, configuration_root(&configuration));
+    base.forge_position_root =
+        forge_position_merkle_root_v2(&forge_position_entries()).expect("v2 forge position root");
     base.outcome_index_root =
         outcome_index_root(&outcome_index()).expect("a terminal outcome has a canonical root");
     let obj_root = object_closure_merkle_root(&object_closure_oids()).expect("object closure root");
@@ -367,15 +417,49 @@ fn refusal_name(refusal: &VerifiedReadRefusal) -> String {
         VerifiedReadRefusal::WireDecode(_) => "WireDecode",
         VerifiedReadRefusal::RefLayout(_) => "RefLayout",
         VerifiedReadRefusal::ObjectLayout(_) => "ObjectLayout",
+        VerifiedReadRefusal::ForgePositionLayout(_) => "ForgePositionLayout",
         VerifiedReadRefusal::ProofRejected => "ProofRejected",
         VerifiedReadRefusal::Outcome(_) => "Outcome",
         VerifiedReadRefusal::RefNotFoundOrUnauthorized => "RefNotFoundOrUnauthorized",
         VerifiedReadRefusal::RefPresent => "RefPresent",
         VerifiedReadRefusal::ObjectNotFoundOrUnauthorized => "ObjectNotFoundOrUnauthorized",
         VerifiedReadRefusal::ObjectPresent => "ObjectPresent",
+        VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized => {
+            "ForgePositionNotFoundOrUnauthorized"
+        }
+        VerifiedReadRefusal::ForgePositionPresent => "ForgePositionPresent",
         VerifiedReadRefusal::ForgePositionProofUnavailable => "ForgePositionProofUnavailable",
     }
     .to_owned()
+}
+
+struct AllowAllForgePolicy;
+
+impl fgit_verified_read::ForgePositionDisclosurePolicy for AllowAllForgePolicy {
+    fn permits_forge_position_disclosure(&self, _stream: &AsciiSlug) -> bool {
+        true
+    }
+}
+
+struct HonestForgePosition {
+    head: RepositoryAuthorityHeadBody,
+    entry: ForgePositionLeafV2,
+    proof: MerkleProof,
+    entries: Vec<ForgePositionLeafV2>,
+}
+
+fn honest_forge_position() -> HonestForgePosition {
+    let entries = forge_position_entries();
+    let queried = forge_stream("pull-request/3");
+    let (entry, proof) =
+        forge_position_membership_proof_v2(&entries, &queried).expect("forge position proof");
+    let head = honest().head;
+    HonestForgePosition {
+        head,
+        entry,
+        proof,
+        entries,
+    }
 }
 
 struct AllowAllObjectPolicy;
@@ -668,7 +752,7 @@ fn corpus() -> Vec<(TamperClass, CorpusEnvelope)> {
             VerifiedReadAnswer::OutcomeMembership {
                 tx_id: honest_outcome.tx_id,
                 outcome: Box::new(honest_outcome.outcome),
-                proof: Box::new(ref_proof_for_cross_root),
+                proof: Box::new(ref_proof_for_cross_root.clone()),
             },
         )),
     ));
@@ -852,11 +936,204 @@ fn corpus() -> Vec<(TamperClass, CorpusEnvelope)> {
         TamperClass::ObjectGenesisWitnessOnCommittedHead,
         CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
             honest_object.head,
-            Some(good_config),
+            Some(good_config.clone()),
             VerifiedReadAnswerV2::ObjectMembership {
                 oid: honest_object.queried,
                 witness: ObjectClosureWitness::GenesisEmpty,
                 proof: Box::new(honest_object.proof),
+            },
+        )),
+    ));
+
+    // Forge-position tamper family (FG-037 / fg037b obligation).
+    let honest_forge = honest_forge_position();
+
+    // Wrong stream label with real proof.
+    cases.push((
+        TamperClass::ForgePositionStream,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::ForgePositionMembership {
+                entry: ForgePositionLeafV2::try_new(
+                    forge_stream("pull-request/99"),
+                    honest_forge.entry.predecessor_position(),
+                    honest_forge.entry.event_count(),
+                    honest_forge.entry.event_batch_root(),
+                )
+                .unwrap(),
+                proof: Box::new(honest_forge.proof.clone()),
+            },
+        )),
+    ));
+
+    // Tampered predecessor position with real proof.
+    cases.push((
+        TamperClass::ForgePositionPredecessor,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::ForgePositionMembership {
+                entry: ForgePositionLeafV2::try_new(
+                    honest_forge.entry.stream(),
+                    honest_forge.entry.predecessor_position() + 1,
+                    honest_forge.entry.event_count(),
+                    honest_forge.entry.event_batch_root(),
+                )
+                .unwrap(),
+                proof: Box::new(honest_forge.proof.clone()),
+            },
+        )),
+    ));
+
+    // Tampered event count with real proof.
+    cases.push((
+        TamperClass::ForgePositionEventCount,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::ForgePositionMembership {
+                entry: ForgePositionLeafV2::try_new(
+                    honest_forge.entry.stream(),
+                    honest_forge.entry.predecessor_position(),
+                    honest_forge.entry.event_count() + 1,
+                    honest_forge.entry.event_batch_root(),
+                )
+                .unwrap(),
+                proof: Box::new(honest_forge.proof.clone()),
+            },
+        )),
+    ));
+
+    // Tampered event-batch root with real proof.
+    cases.push((
+        TamperClass::ForgePositionEventBatchRoot,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::ForgePositionMembership {
+                entry: ForgePositionLeafV2::try_new(
+                    honest_forge.entry.stream(),
+                    honest_forge.entry.predecessor_position(),
+                    honest_forge.entry.event_count(),
+                    digest(0xEE),
+                )
+                .unwrap(),
+                proof: Box::new(honest_forge.proof.clone()),
+            },
+        )),
+    ));
+
+    // Tampered sibling digest in forge-position Merkle path.
+    let mut bad_forge_siblings = honest_forge.proof.siblings().to_vec();
+    let mut flipped_forge_bytes = bad_forge_siblings[0].as_bytes().to_vec();
+    flipped_forge_bytes[0] ^= 0x80;
+    bad_forge_siblings[0] = DigestBytes::try_new(&flipped_forge_bytes).expect("32-byte digest");
+    cases.push((
+        TamperClass::ForgePositionProofSibling,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::ForgePositionMembership {
+                entry: honest_forge.entry,
+                proof: Box::new(MerkleProof::new(
+                    honest_forge.proof.index(),
+                    honest_forge.proof.leaf_count(),
+                    bad_forge_siblings,
+                )),
+            },
+        )),
+    ));
+
+    // Cross-root confusion: ref-state proof presented as a forge-position proof.
+    cases.push((
+        TamperClass::ForgePositionRootConfusion,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::ForgePositionMembership {
+                entry: honest_forge.entry,
+                proof: Box::new(ref_proof_for_cross_root),
+            },
+        )),
+    ));
+
+    // Ordered forge-position absence proof with tampered predecessor / successor neighbours.
+    let forge_gap = forge_stream("issue/99");
+    let honest_forge_absence =
+        forge_position_non_membership_proof_v2(&honest_forge.entries, &forge_gap)
+            .expect("between forge absence proof");
+    let forge_absence_token = fgit_verified_read::authorize_forge_position_absence(
+        &AllowAllForgePolicy,
+        forge_gap,
+        |_| false,
+    )
+    .expect("authorized forge absence");
+
+    let tampered_forge_pred = match honest_forge_absence.clone() {
+        ForgePositionNonMembershipProofV2::Between {
+            predecessor,
+            successor,
+        } => {
+            let bad_entry = ForgePositionLeafV2::try_new(
+                forge_stream("issue/2"),
+                predecessor.entry().predecessor_position(),
+                predecessor.entry().event_count(),
+                predecessor.entry().event_batch_root(),
+            )
+            .unwrap();
+            ForgePositionNonMembershipProofV2::Between {
+                predecessor: Box::new(ForgePositionNeighbourV2::new(
+                    bad_entry,
+                    predecessor.proof().clone(),
+                )),
+                successor,
+            }
+        }
+        _ => unreachable!(),
+    };
+    cases.push((
+        TamperClass::ForgePositionAbsencePredecessorTampered,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head.clone(),
+            Some(good_config.clone()),
+            VerifiedReadAnswerV2::AuthorizedForgePositionAbsence {
+                absence: forge_absence_token.clone(),
+                proof: Box::new(tampered_forge_pred),
+            },
+        )),
+    ));
+
+    let tampered_forge_succ = match honest_forge_absence {
+        ForgePositionNonMembershipProofV2::Between {
+            predecessor,
+            successor,
+        } => {
+            let bad_entry = ForgePositionLeafV2::try_new(
+                forge_stream("pull-request/4"),
+                successor.entry().predecessor_position(),
+                successor.entry().event_count(),
+                successor.entry().event_batch_root(),
+            )
+            .unwrap();
+            ForgePositionNonMembershipProofV2::Between {
+                predecessor,
+                successor: Box::new(ForgePositionNeighbourV2::new(
+                    bad_entry,
+                    successor.proof().clone(),
+                )),
+            }
+        }
+        _ => unreachable!(),
+    };
+    cases.push((
+        TamperClass::ForgePositionAbsenceSuccessorTampered,
+        CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+            honest_forge.head,
+            Some(good_config),
+            VerifiedReadAnswerV2::AuthorizedForgePositionAbsence {
+                absence: forge_absence_token,
+                proof: Box::new(tampered_forge_succ),
             },
         )),
     ));
@@ -1236,5 +1513,102 @@ fn an_object_envelope_is_checked_against_the_authority_bound_commit_witness() {
     assert_eq!(
         verify_envelope_v2(&pinned, &tampered_witness),
         Err(VerifiedReadRefusal::ObjectWitnessHeadMismatch),
+    );
+}
+
+#[test]
+fn the_honest_forge_position_answers_are_accepted() {
+    let (floor, pinned) = client();
+    let forge = honest_forge_position();
+    let genuine_membership = CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+        forge.head.clone(),
+        Some(honest().configuration),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forge.entry,
+            proof: Box::new(forge.proof),
+        },
+    ));
+    assert_eq!(
+        combined_client(&floor, &pinned, &genuine_membership),
+        Detection::Accepted,
+        "the client must accept honest authority-bound forge-position membership"
+    );
+
+    let gap = forge_stream("issue/99");
+    let absence_proof =
+        forge_position_non_membership_proof_v2(&forge.entries, &gap).expect("absence proof");
+    let absence =
+        fgit_verified_read::authorize_forge_position_absence(&AllowAllForgePolicy, gap, |_| false)
+            .expect("authorized forge absence");
+    let genuine_absence = CorpusEnvelope::V2(VerifiedReadEnvelopeV2::new(
+        forge.head,
+        Some(honest().configuration),
+        VerifiedReadAnswerV2::AuthorizedForgePositionAbsence {
+            absence,
+            proof: Box::new(absence_proof),
+        },
+    ));
+    assert_eq!(
+        combined_client(&floor, &pinned, &genuine_absence),
+        Detection::Accepted,
+        "the client must accept honest authority-bound forge-position absence"
+    );
+}
+
+#[test]
+fn a_forge_position_envelope_is_checked_against_the_authority_bound_forge_position_root() {
+    let base = honest();
+    let forge = honest_forge_position();
+    let pinned = PinnedAuthorityHead::new(base.head.clone());
+
+    let genuine = VerifiedReadEnvelopeV2::new(
+        base.head.clone(),
+        Some(base.configuration.clone()),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forge.entry,
+            proof: Box::new(forge.proof.clone()),
+        },
+    );
+    assert_eq!(
+        verify_envelope_v2(&pinned, &genuine),
+        Ok(VerifiedMembership::ForgePosition),
+    );
+
+    // Refused: layout 6 (`AuthorityBoundObjectClosureMerkleV2`) does not commit forge-position Merkle roots.
+    let layout6_config = RepositoryConfigurationBody {
+        root_layout: RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+        object_format: GitHashAlgorithm::Sha1,
+        hidden_ref_rules: Vec::new(),
+    };
+    let mut layout6_head = base.head.clone();
+    layout6_head.configuration_root = configuration_root(&layout6_config);
+    let layout6_pin = PinnedAuthorityHead::new(layout6_head.clone());
+    let layout6_envelope = VerifiedReadEnvelopeV2::new(
+        layout6_head,
+        Some(layout6_config),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forge.entry,
+            proof: Box::new(forge.proof.clone()),
+        },
+    );
+    assert!(matches!(
+        verify_envelope_v2(&layout6_pin, &layout6_envelope),
+        Err(VerifiedReadRefusal::ForgePositionLayout(_))
+    ));
+
+    // Refused: forged forge_position_root on the carried head fails PinnedHeadMismatch.
+    let mut altered_head = base.head.clone();
+    altered_head.forge_position_root = digest(0xDD);
+    let altered_envelope = VerifiedReadEnvelopeV2::new(
+        altered_head,
+        Some(base.configuration),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forge.entry,
+            proof: Box::new(forge.proof),
+        },
+    );
+    assert_eq!(
+        verify_envelope_v2(&pinned, &altered_envelope),
+        Err(VerifiedReadRefusal::PinnedHeadMismatch),
     );
 }

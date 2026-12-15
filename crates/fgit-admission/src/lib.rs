@@ -2113,7 +2113,8 @@ pub fn ref_state_root(
         | RootLayoutVersion::RefStateAndObjectClosureMerkleV1 => {
             Ok(fgit_crypto::ref_map_merkle_root(state.refs()))
         }
-        RootLayoutVersion::RefStateMerkleV2
+        RootLayoutVersion::AuthorityBoundForgePositionMerkleV2
+        | RootLayoutVersion::RefStateMerkleV2
         | RootLayoutVersion::RefStateAndObjectClosureMerkleV2
         | RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2 => {
             fgit_crypto::ref_map_merkle_root_v2(state.refs(), state.head_target())
@@ -2136,6 +2137,36 @@ pub fn object_closure_root(
         Ok(fgit_crypto::object_set_merkle_root(closure.objects()))
     } else {
         permitted_object_closure_root(closure)
+    }
+}
+
+/// Computes the layout-selected commitment for `forge_position_root`.
+///
+/// Under [`RootLayoutVersion::AuthorityBoundForgePositionMerkleV2`] (`3`),
+/// returns the cardinality-wrapped `forge-position-merkle` v2.0 root over all
+/// entries in `state`; under earlier layouts (`0, 1, 2, 4, 5, 6`), returns the
+/// exact historical whole-body canonical digest.
+pub fn forge_position_root(
+    layout: RootLayoutVersion,
+    state: &fgit_codec::CanonicalForgePositionState,
+) -> Result<Digest, RefusalCode> {
+    if layout.commits_authority_forge_position_merkle() {
+        let mut leaves = Vec::with_capacity(state.entries().len());
+        for entry in state.entries() {
+            leaves.push(
+                fgit_crypto::ForgePositionLeafV2::try_new(
+                    entry.stream(),
+                    entry.predecessor_position(),
+                    entry.event_count(),
+                    entry.event_batch_root(),
+                )
+                .map_err(|_| RefusalCode::EvidenceInvalid)?,
+            );
+        }
+        fgit_crypto::forge_position_merkle_root_v2(&leaves)
+            .map_err(|_| RefusalCode::EvidenceInvalid)
+    } else {
+        canonical_body_root(state)
     }
 }
 

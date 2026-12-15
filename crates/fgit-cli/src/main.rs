@@ -49,6 +49,7 @@ mod ssh_server;
 mod supervisor;
 mod tags;
 mod transaction_outcome;
+mod verify_forge_position;
 mod verify_object;
 mod verify_read;
 mod verify_ref;
@@ -393,6 +394,18 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
                     "{{\"type\":\"bisection_error\",\"schema_version\":1,\"complete\":false,\"error\":{}}}",
                     publication_support::quote(&error)
                 );
+                ExitCode::from(2)
+            }
+        };
+    }
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "verify-forge-position")
+    {
+        return match verify_forge_position::run(&arguments[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", verify_forge_position::error_json(&error));
                 ExitCode::from(2)
             }
         };

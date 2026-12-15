@@ -27,12 +27,15 @@ use fgit_authority::{
     RefCommand,
 };
 use fgit_codec::DecodeLimits;
-use fgit_crypto::{GitObjectKind, MerkleRefusal, git_object_id};
+use fgit_crypto::{ForgePositionLeafV2, GitObjectKind, MerkleRefusal, git_object_id};
+use fgit_forge::event::issue::{IssueAction, IssueCommand, IssueEdit};
+use fgit_forge::{AggregateVersion, ExpectedVersion, IssueNumber};
 use fgit_node::{
     LoopbackReceiveSession, NodeConfig, OneNode, VerifiedReadQuery, VerifiedReadServingRefusal,
 };
 use fgit_types::cell::{CellState, CellTransitionCause, ReadLabel};
 use fgit_types::hash::{Digest, DigestBytes};
+use fgit_types::label::AsciiSlug;
 use fgit_types::layout::RootLayoutVersion;
 use fgit_types::native::{GitHashAlgorithm, GitOid};
 use fgit_types::numeric::HeadGeneration;
@@ -790,6 +793,419 @@ fn non_authority_bound_object_layouts_and_v1_capability_refuse_object_proof_serv
             VerifiedReadQuery::Object(probe_oid),
         ))
         .expect("AuthorityBoundObjectClosureMerkleV2 + EnvelopeV2 succeeds");
+    assert!(matches!(v2_ok.response(), ReadResponse::VerifiedV2(_)));
+    node.shutdown().expect("clean shutdown");
+}
+
+fn admit_issue(node: &OneNode, key: &[u8], command: &IssueCommand) {
+    let session = LoopbackReceiveSession::authenticated(
+        PrincipalId::from_bytes([0x66; 16]),
+        IdempotencyKey::new(key.to_vec()).expect("idempotency key"),
+    );
+    let (_, terminal) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &node.request_context(),
+            &session,
+            command,
+            Default::default(),
+        ))
+        .expect("issue admission publishes");
+    assert!(
+        matches!(terminal.outcome, DecisionOutcome::Committed { .. }),
+        "expected committed issue decision: {terminal:?}"
+    );
+}
+
+#[test]
+fn a_server_produced_v2_forge_position_envelope_verifies_across_real_forge_events_and_rejects_tampering()
+ {
+    let scratch = ScratchDirectory::new();
+    let (mut node, _) = OneNode::init(
+        NodeConfig::new(
+            scratch.0.join("node"),
+            TenantId::from_bytes([0x81; 16]),
+            RepositoryId::from_bytes([0x82; 16]),
+        )
+        .with_root_layout(RootLayoutVersion::AuthorityBoundForgePositionMerkleV2),
+    )
+    .expect("authority-bound forge-position node initializes");
+    node.bring_into_service(HeadGeneration::FIRST)
+        .expect("node enters active service");
+
+    let stream_issue_0 = AsciiSlug::from_static("issue/0");
+    let stream_issue_1 = AsciiSlug::from_static("issue/1");
+    let stream_issue_2 = AsciiSlug::from_static("issue/2");
+    let stream_issue_3 = AsciiSlug::from_static("issue/3");
+    let stream_issue_9 = AsciiSlug::from_static("issue/9");
+
+    // 1. Capture genesis receipt and verify empty-state ordered absence at genesis.
+    let HeadRead::Present(genesis_receipt) = node
+        .runtime()
+        .block_on(node.read_authority_head_in(&node.request_context()))
+        .expect("genesis receipt reads")
+    else {
+        panic!("genesis head is present");
+    };
+    let genesis_served = node
+        .runtime()
+        .block_on(node.serve_current_verified_read_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            ReadLabel::current(),
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQuery::ForgePosition(stream_issue_1),
+        ))
+        .expect("genesis V2 forge-position absence serves");
+    let ReadResponse::VerifiedV2(genesis_envelope) = genesis_served.response() else {
+        panic!("expected V2 envelope at genesis");
+    };
+    let genesis_wire =
+        encode_verified_read_envelope_v2(genesis_envelope).expect("genesis V2 encodes");
+    let genesis_decoded = decode_verified_read_envelope_v2(&genesis_wire, DecodeLimits::DEFAULT)
+        .expect("genesis V2 decodes");
+    let genesis_pin = PinnedAuthorityHead::new(genesis_decoded.head().clone());
+    assert_eq!(
+        verify_envelope_v2(&genesis_pin, &genesis_decoded),
+        Ok(VerifiedMembership::ForgePositionAbsence)
+    );
+    let mut floor = HeadChainFloor::anchored_to(genesis_decoded.head()).expect("genesis anchors");
+
+    // 2. Publish real forge events through OneNode: open issue/1, open issue/3, edit issue/1.
+    admit_issue(
+        &node,
+        b"fg037-fp-open-1",
+        &IssueCommand {
+            number: IssueNumber::try_new(1).expect("issue 1"),
+            expected_version: ExpectedVersion::NewStream,
+            action: IssueAction::Open {
+                title: "First verified forge stream".into(),
+                body: "Body 1".into(),
+                labels: vec!["verified".into()],
+            },
+        },
+    );
+    let head_gen2 = node
+        .runtime()
+        .block_on(node.authenticate_authority_head())
+        .expect("gen2 head authenticates")
+        .body()
+        .expect("gen2 head decodes");
+    assert_eq!(
+        floor.accept(&head_gen2).expect("gen2 advances"),
+        FreshnessVerdict::Advances {
+            to: head_gen2.generation
+        }
+    );
+
+    admit_issue(
+        &node,
+        b"fg037-fp-open-3",
+        &IssueCommand {
+            number: IssueNumber::try_new(3).expect("issue 3"),
+            expected_version: ExpectedVersion::NewStream,
+            action: IssueAction::Open {
+                title: "Third verified forge stream".into(),
+                body: "Body 3".into(),
+                labels: Vec::new(),
+            },
+        },
+    );
+    let head_gen3 = node
+        .runtime()
+        .block_on(node.authenticate_authority_head())
+        .expect("gen3 head authenticates")
+        .body()
+        .expect("gen3 head decodes");
+    assert_eq!(
+        floor.accept(&head_gen3).expect("gen3 advances"),
+        FreshnessVerdict::Advances {
+            to: head_gen3.generation
+        }
+    );
+
+    admit_issue(
+        &node,
+        b"fg037-fp-edit-1",
+        &IssueCommand {
+            number: IssueNumber::try_new(1).expect("issue 1"),
+            expected_version: ExpectedVersion::Exactly(
+                AggregateVersion::try_new(1).expect("version 1"),
+            ),
+            action: IssueAction::Edit(IssueEdit {
+                title: Some("First verified forge stream (edited)".into()),
+                body: None,
+                labels: None,
+            }),
+        },
+    );
+    let current_head = node
+        .runtime()
+        .block_on(node.authenticate_authority_head())
+        .expect("gen4 head authenticates")
+        .body()
+        .expect("gen4 head decodes");
+    assert_eq!(
+        floor.accept(&current_head).expect("gen4 advances"),
+        FreshnessVerdict::Advances {
+            to: current_head.generation
+        }
+    );
+    assert_ne!(
+        current_head.forge_position_root,
+        genesis_decoded.head().forge_position_root,
+        "real forge events must advance the authority-bound forge_position_root"
+    );
+    let pin = PinnedAuthorityHead::new(current_head);
+
+    // 3. Verify membership (issue/1 at successor=2, issue/3 at successor=1) and all
+    // ordered-absence shapes (BeforeFirst, Between, AfterLast) over the wire.
+    for (stream, expected_membership, expected_successor) in [
+        (stream_issue_1, VerifiedMembership::ForgePosition, Some(2)),
+        (stream_issue_3, VerifiedMembership::ForgePosition, Some(1)),
+        (
+            stream_issue_0,
+            VerifiedMembership::ForgePositionAbsence,
+            None,
+        ),
+        (
+            stream_issue_2,
+            VerifiedMembership::ForgePositionAbsence,
+            None,
+        ),
+        (
+            stream_issue_9,
+            VerifiedMembership::ForgePositionAbsence,
+            None,
+        ),
+    ] {
+        let served = node
+            .runtime()
+            .block_on(node.serve_current_verified_read_in(
+                &node.request_context(),
+                &RefVisibility::new(),
+                ReadLabel::current(),
+                VerifiedReadCapability::EnvelopeV2,
+                VerifiedReadQuery::ForgePosition(stream),
+            ))
+            .expect("forge-position V2 query serves");
+        let ReadResponse::VerifiedV2(envelope) = served.response() else {
+            panic!("expected V2 envelope");
+        };
+        if let Some(expected_pos) = expected_successor {
+            let VerifiedReadAnswerV2::ForgePositionMembership { entry, .. } = envelope.answer()
+            else {
+                panic!("expected ForgePositionMembership");
+            };
+            assert_eq!(entry.stream(), stream);
+            assert_eq!(entry.successor_position(), expected_pos);
+        }
+        let wire = encode_verified_read_envelope_v2(envelope).expect("encodes V2");
+        let decoded =
+            decode_verified_read_envelope_v2(&wire, DecodeLimits::DEFAULT).expect("decodes V2");
+        assert_eq!(verify_envelope_v2(&pin, &decoded), Ok(expected_membership));
+    }
+
+    // 4. Snapshot read pinned to genesis receipt still proves issue/1 was absent at genesis.
+    let historical = node
+        .runtime()
+        .block_on(node.serve_snapshot_verified_read_in(
+            &node.request_context(),
+            &genesis_receipt,
+            &RefVisibility::new(),
+            ReadLabel::snapshot(),
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQuery::ForgePosition(stream_issue_1),
+        ))
+        .expect("historical genesis forge-position snapshot serves");
+    let ReadResponse::VerifiedV2(hist_env) = historical.response() else {
+        panic!("expected V2 envelope for historical snapshot");
+    };
+    assert_eq!(
+        verify_envelope_v2(&genesis_pin, hist_env),
+        Ok(VerifiedMembership::ForgePositionAbsence)
+    );
+
+    // 5. Tamper the real served membership leaf's event_batch_root and event_count.
+    let genuine = node
+        .runtime()
+        .block_on(node.serve_current_verified_read_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            ReadLabel::current(),
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQuery::ForgePosition(stream_issue_1),
+        ))
+        .expect("serves genuine issue/1 membership");
+    let ReadResponse::VerifiedV2(genuine_env) = genuine.response() else {
+        panic!("expected V2 envelope");
+    };
+    let VerifiedReadAnswerV2::ForgePositionMembership { entry, proof } =
+        genuine_env.answer().clone()
+    else {
+        panic!("expected ForgePositionMembership");
+    };
+    let forged_batch_entry = ForgePositionLeafV2::try_new(
+        entry.stream(),
+        entry.predecessor_position(),
+        entry.event_count(),
+        digest(0xEE),
+    )
+    .expect("forged leaf constructs");
+    let forged_batch_env = VerifiedReadEnvelopeV2::new_with_exact_configuration(
+        genuine_env.head().clone(),
+        genuine_env.exact_configuration().cloned(),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forged_batch_entry,
+            proof: proof.clone(),
+        },
+    );
+    assert_eq!(
+        verify_envelope_v2(&pin, &forged_batch_env),
+        Err(VerifiedReadRefusal::ProofRejected),
+        "tampering event_batch_root in a served forge-position proof must be refused"
+    );
+
+    let forged_count_entry = ForgePositionLeafV2::try_new(
+        entry.stream(),
+        entry.predecessor_position(),
+        entry.event_count() + 1,
+        entry.event_batch_root(),
+    )
+    .expect("forged count leaf constructs");
+    let forged_count_env = VerifiedReadEnvelopeV2::new_with_exact_configuration(
+        genuine_env.head().clone(),
+        genuine_env.exact_configuration().cloned(),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forged_count_entry,
+            proof,
+        },
+    );
+    assert_eq!(
+        verify_envelope_v2(&pin, &forged_count_env),
+        Err(VerifiedReadRefusal::ProofRejected),
+        "tampering event_count in a served forge-position proof must be refused"
+    );
+
+    // 6. Hidden-ref disclosure gate refuses forge-position reads before inspection.
+    let mut hidden = RefVisibility::new();
+    hidden
+        .push_rule(b"refs/heads/secret", &fgit_wire::WireLimits::default())
+        .expect("hide rule");
+    let denied = node
+        .runtime()
+        .block_on(node.serve_current_verified_read_in(
+            &node.request_context(),
+            &hidden,
+            ReadLabel::current(),
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQuery::ForgePosition(stream_issue_1),
+        ))
+        .expect_err("restricted visibility must refuse forge-position proof");
+    assert!(matches!(
+        denied,
+        VerifiedReadServingRefusal::VerifiedRead(ref refusal)
+            if refusal.as_ref() == &VerifiedReadRefusal::ForgePositionNotFoundOrUnauthorized
+    ));
+
+    node.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn non_authority_bound_forge_position_layouts_and_v1_capability_refuse_forge_position_proof_serving()
+ {
+    let probe_stream = AsciiSlug::from_static("issue/1");
+    for layout in [
+        RootLayoutVersion::LegacyWholeBody,
+        RootLayoutVersion::RefStateMerkleV2,
+        RootLayoutVersion::RefStateAndObjectClosureMerkleV2,
+        RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+    ] {
+        let scratch = ScratchDirectory::new();
+        let (mut node, _) = OneNode::init(
+            NodeConfig::new(
+                scratch.0.join("node"),
+                TenantId::from_bytes([0x83; 16]),
+                RepositoryId::from_bytes([0x84; 16]),
+            )
+            .with_root_layout(layout),
+        )
+        .expect("node initializes");
+        node.transition_cell_state(
+            CellState::VerifiedReadOnly,
+            CellTransitionCause::Operator,
+            HeadGeneration::FIRST,
+        )
+        .expect("enters VerifiedReadOnly");
+
+        let refusal = node
+            .runtime()
+            .block_on(node.serve_current_verified_read_in(
+                &node.request_context(),
+                &RefVisibility::new(),
+                ReadLabel::current(),
+                VerifiedReadCapability::EnvelopeV2,
+                VerifiedReadQuery::ForgePosition(probe_stream),
+            ))
+            .expect_err("non-authority-bound forge-position layout must refuse V2 serving");
+        assert!(
+            matches!(
+                refusal,
+                VerifiedReadServingRefusal::ForgePositionLayoutUnavailable { layout: observed }
+                    if observed == layout
+            ),
+            "expected ForgePositionLayoutUnavailable({layout:?}), got {refusal:?}"
+        );
+        node.shutdown().expect("clean shutdown");
+    }
+
+    // Permitted twin on AuthorityBoundForgePositionMerkleV2, paired with V1 capability refusal.
+    let scratch = ScratchDirectory::new();
+    let (mut node, _) = OneNode::init(
+        NodeConfig::new(
+            scratch.0.join("node"),
+            TenantId::from_bytes([0x85; 16]),
+            RepositoryId::from_bytes([0x86; 16]),
+        )
+        .with_root_layout(RootLayoutVersion::AuthorityBoundForgePositionMerkleV2),
+    )
+    .expect("node initializes");
+    node.transition_cell_state(
+        CellState::VerifiedReadOnly,
+        CellTransitionCause::Operator,
+        HeadGeneration::FIRST,
+    )
+    .expect("enters VerifiedReadOnly");
+
+    let v1_refusal = node
+        .runtime()
+        .block_on(node.serve_current_verified_read_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            ReadLabel::current(),
+            VerifiedReadCapability::EnvelopeV1,
+            VerifiedReadQuery::ForgePosition(probe_stream),
+        ))
+        .expect_err("V1 capability cannot carry V2 forge-position answer");
+    assert!(matches!(
+        v1_refusal,
+        VerifiedReadServingRefusal::VerifiedRead(ref refusal)
+            if refusal.as_ref()
+                == &VerifiedReadRefusal::UnsupportedEnvelopeVersion {
+                    observed: VERIFIED_READ_ENVELOPE_V1,
+                }
+    ));
+
+    let v2_ok = node
+        .runtime()
+        .block_on(node.serve_current_verified_read_in(
+            &node.request_context(),
+            &RefVisibility::new(),
+            ReadLabel::current(),
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQuery::ForgePosition(probe_stream),
+        ))
+        .expect("AuthorityBoundForgePositionMerkleV2 + EnvelopeV2 succeeds");
     assert!(matches!(v2_ok.response(), ReadResponse::VerifiedV2(_)));
     node.shutdown().expect("clean shutdown");
 }

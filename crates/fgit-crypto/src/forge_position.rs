@@ -14,9 +14,12 @@ use core::cmp::Ordering;
 
 use fgit_types::hash::{Digest, DigestBytes};
 use fgit_types::label::{AsciiSlug, SchemaFamily, SchemaId};
+use fgit_types::layout::RootLayoutVersion;
 
+use crate::body_identity::internal_digest_over_parts;
 use crate::merkle::{
-    MerkleProof, MerkleRefusal, merkle_leaf, merkle_proof, merkle_root, verify_merkle_proof,
+    MerkleProof, MerkleRefusal, empty_merkle_root, merkle_leaf, merkle_proof, merkle_root,
+    merkle_root_from_proof, verify_merkle_proof,
 };
 use crate::registry::IdentityDomain;
 
@@ -27,6 +30,15 @@ pub enum ForgePositionRefusal {
     DuplicateStream,
     /// The requested stream is absent from the offered state.
     StreamNotPresent,
+    /// The requested stream is present, so a non-membership proof cannot be formed.
+    StreamIsPresent,
+    /// A forge-position entry has zero events or overflows the position range.
+    InvalidEntryRange,
+    /// The selected authority root layout does not admit forge-position Merkle proofs.
+    LayoutAdmitsNoProof {
+        /// Selected layout version that refused the proof.
+        version: RootLayoutVersion,
+    },
     /// The shared Merkle construction refused the requested operation.
     Merkle(MerkleRefusal),
 }
@@ -40,6 +52,17 @@ impl core::fmt::Display for ForgePositionRefusal {
             Self::StreamNotPresent => {
                 formatter.write_str("the requested forge stream is absent from the offered state")
             }
+            Self::StreamIsPresent => {
+                formatter.write_str("the requested forge stream is present in the offered state")
+            }
+            Self::InvalidEntryRange => formatter.write_str(
+                "a forge-position entry must have a nonzero event count without position overflow",
+            ),
+            Self::LayoutAdmitsNoProof { version } => write!(
+                formatter,
+                "root layout {version:?} (code {}) does not admit forge-position Merkle proofs",
+                version.code_point()
+            ),
             Self::Merkle(source) => write!(
                 formatter,
                 "forge-position Merkle operation refused: {source}"
@@ -52,7 +75,11 @@ impl core::error::Error for ForgePositionRefusal {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Merkle(source) => Some(source),
-            Self::DuplicateStream | Self::StreamNotPresent => None,
+            Self::DuplicateStream
+            | Self::StreamNotPresent
+            | Self::StreamIsPresent
+            | Self::InvalidEntryRange
+            | Self::LayoutAdmitsNoProof { .. } => None,
         }
     }
 }
@@ -179,4 +206,407 @@ pub fn verify_forge_position_membership(
         &forge_position_leaf(stream, position),
         proof,
     )
+}
+
+/// The version-two schema committing full canonical forge-position entries and
+/// exact tree cardinality (`RootLayoutVersion::AuthorityBoundForgePositionMerkleV2`,
+/// wire code point `3`).
+#[must_use]
+pub const fn forge_position_schema_v2() -> SchemaId {
+    SchemaId::new(SchemaFamily::from_static("forge-position-merkle"), 2, 0)
+}
+
+/// One full canonical forge-position leaf committed by `forge_position_root`
+/// under [`RootLayoutVersion::AuthorityBoundForgePositionMerkleV2`].
+///
+/// Commits all four semantic fields of a canonical `ForgePositionStateEntry`
+/// (`stream`, `predecessor_position`, `event_count`, `event_batch_root`) so
+/// the Merkle root binds every byte of the canonical forge-position map
+/// without losing `event_batch_root` or range integrity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ForgePositionLeafV2 {
+    stream: AsciiSlug,
+    predecessor_position: u64,
+    event_count: u32,
+    event_batch_root: Digest,
+}
+
+impl ForgePositionLeafV2 {
+    /// Builds a validated V2 forge-position leaf.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgePositionRefusal::InvalidEntryRange`] when `event_count == 0`
+    /// or `predecessor_position + event_count` overflows `u64`.
+    pub const fn try_new(
+        stream: AsciiSlug,
+        predecessor_position: u64,
+        event_count: u32,
+        event_batch_root: Digest,
+    ) -> Result<Self, ForgePositionRefusal> {
+        if event_count == 0
+            || predecessor_position
+                .checked_add(event_count as u64)
+                .is_none()
+        {
+            return Err(ForgePositionRefusal::InvalidEntryRange);
+        }
+        Ok(Self {
+            stream,
+            predecessor_position,
+            event_count,
+            event_batch_root,
+        })
+    }
+
+    /// Canonical stream label.
+    #[must_use]
+    pub const fn stream(&self) -> AsciiSlug {
+        self.stream
+    }
+
+    /// Position immediately before the retained event batch.
+    #[must_use]
+    pub const fn predecessor_position(&self) -> u64 {
+        self.predecessor_position
+    }
+
+    /// Number of ordered events in the retained batch (always `>= 1`).
+    #[must_use]
+    pub const fn event_count(&self) -> u32 {
+        self.event_count
+    }
+
+    /// Logical position after applying the retained batch.
+    #[must_use]
+    pub const fn successor_position(&self) -> u64 {
+        self.predecessor_position + self.event_count as u64
+    }
+
+    /// Immutable event-batch commitment for this frontier.
+    #[must_use]
+    pub const fn event_batch_root(&self) -> Digest {
+        self.event_batch_root
+    }
+}
+
+/// One proven neighbour entry in an ordered V2 forge-position non-membership proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgePositionNeighbourV2 {
+    entry: ForgePositionLeafV2,
+    proof: MerkleProof,
+}
+
+impl ForgePositionNeighbourV2 {
+    /// Wraps a decoded or constructed neighbour entry and its Merkle path.
+    #[must_use]
+    pub const fn new(entry: ForgePositionLeafV2, proof: MerkleProof) -> Self {
+        Self { entry, proof }
+    }
+
+    /// The neighbour's canonical forge-position entry.
+    #[must_use]
+    pub const fn entry(&self) -> &ForgePositionLeafV2 {
+        &self.entry
+    }
+
+    /// The neighbour's Merkle membership path under `forge_position_root`.
+    #[must_use]
+    pub const fn proof(&self) -> &MerkleProof {
+        &self.proof
+    }
+}
+
+/// Ordered non-membership witness for a forge stream under `forge-position-merkle` v2.0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForgePositionNonMembershipProofV2 {
+    /// The canonical forge-position map has zero streams.
+    EmptyState,
+    /// The queried stream sorts strictly before the first committed stream (index 0).
+    BeforeFirst {
+        /// Proven first leaf in the tree.
+        first: Box<ForgePositionNeighbourV2>,
+    },
+    /// The queried stream falls strictly between two adjacent committed streams.
+    Between {
+        /// Proven leaf immediately preceding the gap.
+        predecessor: Box<ForgePositionNeighbourV2>,
+        /// Proven leaf immediately following the gap.
+        successor: Box<ForgePositionNeighbourV2>,
+    },
+    /// The queried stream sorts strictly after the last committed stream.
+    AfterLast {
+        /// Proven final leaf in the tree.
+        last: Box<ForgePositionNeighbourV2>,
+    },
+}
+
+/// One version-two forge-position leaf over length-delimited stream bytes,
+/// predecessor position, event count, and typed event-batch digest.
+#[must_use]
+pub fn forge_position_leaf_v2(entry: &ForgePositionLeafV2) -> DigestBytes {
+    let stream_bytes = entry.stream.as_bytes();
+    let stream_length = u32::try_from(stream_bytes.len())
+        .expect("an AsciiSlug is bounded well below u32")
+        .to_be_bytes();
+    let predecessor = entry.predecessor_position.to_be_bytes();
+    let event_count = entry.event_count.to_be_bytes();
+    let batch_algorithm = entry
+        .event_batch_root
+        .algorithm()
+        .code_point()
+        .to_be_bytes();
+    merkle_leaf(
+        forge_position_schema_v2(),
+        &[
+            &stream_length,
+            stream_bytes,
+            &predecessor,
+            &event_count,
+            &batch_algorithm,
+            entry.event_batch_root.bytes().as_bytes(),
+        ],
+    )
+}
+
+/// Wraps the raw Merkle apex together with the exact leaf cardinality under
+/// `forge-position-merkle` v2.0 so unpaired odd-node promotion cannot forge a
+/// smaller tree shape or false ordered-absence boundary.
+fn forge_position_root_envelope_v2(apex: &DigestBytes, leaf_count: usize) -> DigestBytes {
+    let count = u64::try_from(leaf_count)
+        .expect("a slice length always fits in u64 on supported targets")
+        .to_be_bytes();
+    internal_digest_over_parts(
+        IdentityDomain::MerkleNode,
+        forge_position_schema_v2(),
+        &[&[2], &count, apex.as_bytes()],
+    )
+}
+
+fn sorted_forge_position_entries_v2(
+    entries: &[ForgePositionLeafV2],
+) -> Result<Vec<&ForgePositionLeafV2>, ForgePositionRefusal> {
+    let mut ordered: Vec<&ForgePositionLeafV2> = entries.iter().collect();
+    for entry in &ordered {
+        if entry.event_count == 0
+            || entry
+                .predecessor_position
+                .checked_add(u64::from(entry.event_count))
+                .is_none()
+        {
+            return Err(ForgePositionRefusal::InvalidEntryRange);
+        }
+    }
+    ordered.sort_by(|left, right| forge_stream_order(&left.stream, &right.stream));
+    if ordered
+        .windows(2)
+        .any(|pair| forge_stream_order(&pair[0].stream, &pair[1].stream) == Ordering::Equal)
+    {
+        return Err(ForgePositionRefusal::DuplicateStream);
+    }
+    Ok(ordered)
+}
+
+/// Computes the cardinality-bound V2 Merkle root over canonical forge-position
+/// entries (`RootLayoutVersion::AuthorityBoundForgePositionMerkleV2`).
+///
+/// # Errors
+///
+/// Refuses duplicate stream labels or invalid entry ranges.
+pub fn forge_position_merkle_root_v2(
+    entries: &[ForgePositionLeafV2],
+) -> Result<Digest, ForgePositionRefusal> {
+    let ordered = sorted_forge_position_entries_v2(entries)?;
+    let leaves: Vec<DigestBytes> = ordered
+        .iter()
+        .map(|entry| forge_position_leaf_v2(entry))
+        .collect();
+    let raw_apex = if leaves.is_empty() {
+        empty_merkle_root(forge_position_schema_v2())
+    } else {
+        merkle_root(forge_position_schema_v2(), &leaves)
+    };
+    Ok(Digest::new(
+        IdentityDomain::MerkleNode.algorithm().id(),
+        forge_position_root_envelope_v2(&raw_apex, leaves.len()),
+    ))
+}
+
+/// Builds a V2 membership proof for one forge stream and returns its bound
+/// full [`ForgePositionLeafV2`].
+///
+/// # Errors
+///
+/// Refuses duplicate streams, invalid entry ranges, absent streams, or
+/// underlying Merkle construction refusals.
+pub fn forge_position_membership_proof_v2(
+    entries: &[ForgePositionLeafV2],
+    stream: &AsciiSlug,
+) -> Result<(ForgePositionLeafV2, MerkleProof), ForgePositionRefusal> {
+    let ordered = sorted_forge_position_entries_v2(entries)?;
+    let index = ordered
+        .iter()
+        .position(|candidate| forge_stream_order(&candidate.stream, stream) == Ordering::Equal)
+        .ok_or(ForgePositionRefusal::StreamNotPresent)?;
+    let entry = *ordered[index];
+    let leaves: Vec<DigestBytes> = ordered.into_iter().map(forge_position_leaf_v2).collect();
+    Ok((
+        entry,
+        merkle_proof(forge_position_schema_v2(), &leaves, index)?,
+    ))
+}
+
+/// Builds an ordered V2 non-membership proof for an absent forge stream.
+///
+/// # Errors
+///
+/// Refuses duplicate streams, invalid entry ranges, present streams
+/// ([`ForgePositionRefusal::StreamIsPresent`]), or Merkle construction refusals.
+pub fn forge_position_non_membership_proof_v2(
+    entries: &[ForgePositionLeafV2],
+    stream: &AsciiSlug,
+) -> Result<ForgePositionNonMembershipProofV2, ForgePositionRefusal> {
+    let ordered = sorted_forge_position_entries_v2(entries)?;
+    if ordered.is_empty() {
+        return Ok(ForgePositionNonMembershipProofV2::EmptyState);
+    }
+    let insertion = ordered.partition_point(|candidate| {
+        forge_stream_order(&candidate.stream, stream) == Ordering::Less
+    });
+    if ordered
+        .get(insertion)
+        .is_some_and(|candidate| forge_stream_order(&candidate.stream, stream) == Ordering::Equal)
+    {
+        return Err(ForgePositionRefusal::StreamIsPresent);
+    }
+    let leaves: Vec<DigestBytes> = ordered
+        .iter()
+        .map(|candidate| forge_position_leaf_v2(candidate))
+        .collect();
+    let neighbour = |index: usize| -> Result<Box<ForgePositionNeighbourV2>, ForgePositionRefusal> {
+        let entry = *ordered[index];
+        Ok(Box::new(ForgePositionNeighbourV2::new(
+            entry,
+            merkle_proof(forge_position_schema_v2(), &leaves, index)?,
+        )))
+    };
+    if insertion == 0 {
+        return Ok(ForgePositionNonMembershipProofV2::BeforeFirst {
+            first: neighbour(0)?,
+        });
+    }
+    if insertion == ordered.len() {
+        return Ok(ForgePositionNonMembershipProofV2::AfterLast {
+            last: neighbour(ordered.len() - 1)?,
+        });
+    }
+    Ok(ForgePositionNonMembershipProofV2::Between {
+        predecessor: neighbour(insertion - 1)?,
+        successor: neighbour(insertion)?,
+    })
+}
+
+/// Independently verifies that `root` commits to `entry` under
+/// `forge-position-merkle` v2.0 with exact cardinality binding.
+#[must_use]
+pub fn verify_forge_position_membership_v2(
+    root: &Digest,
+    entry: &ForgePositionLeafV2,
+    proof: &MerkleProof,
+) -> bool {
+    if root.algorithm() != IdentityDomain::MerkleNode.algorithm().id()
+        || proof.leaf_count() == 0
+        || entry.event_count == 0
+        || entry
+            .predecessor_position
+            .checked_add(u64::from(entry.event_count))
+            .is_none()
+    {
+        return false;
+    }
+    let leaf = forge_position_leaf_v2(entry);
+    merkle_root_from_proof(forge_position_schema_v2(), &leaf, proof).is_some_and(|apex| {
+        forge_position_root_envelope_v2(&apex, proof.leaf_count()) == *root.bytes()
+    })
+}
+
+/// Verifies a V2 forge-position membership proof under an explicitly named
+/// [`RootLayoutVersion`].
+///
+/// # Errors
+///
+/// Returns [`ForgePositionRefusal::LayoutAdmitsNoProof`] when `version` does
+/// not commit authority-bound forge-position Merkle roots.
+pub fn verify_forge_position_membership_v2_under(
+    version: RootLayoutVersion,
+    root: &Digest,
+    entry: &ForgePositionLeafV2,
+    proof: &MerkleProof,
+) -> Result<bool, ForgePositionRefusal> {
+    if !version.commits_authority_forge_position_merkle() {
+        return Err(ForgePositionRefusal::LayoutAdmitsNoProof { version });
+    }
+    Ok(verify_forge_position_membership_v2(root, entry, proof))
+}
+
+/// Independently verifies that `root` commits to a V2 forge-position tree
+/// **without** `stream`.
+#[must_use]
+pub fn verify_forge_position_non_membership_v2(
+    root: &Digest,
+    stream: &AsciiSlug,
+    proof: &ForgePositionNonMembershipProofV2,
+) -> bool {
+    if root.algorithm() != IdentityDomain::MerkleNode.algorithm().id() {
+        return false;
+    }
+    let holds = |neighbour: &ForgePositionNeighbourV2| {
+        verify_forge_position_membership_v2(root, &neighbour.entry, &neighbour.proof)
+    };
+    match proof {
+        ForgePositionNonMembershipProofV2::EmptyState => {
+            forge_position_root_envelope_v2(&empty_merkle_root(forge_position_schema_v2()), 0)
+                == *root.bytes()
+        }
+        ForgePositionNonMembershipProofV2::BeforeFirst { first } => {
+            first.proof.index() == 0
+                && forge_stream_order(stream, &first.entry.stream) == Ordering::Less
+                && holds(first)
+        }
+        ForgePositionNonMembershipProofV2::AfterLast { last } => {
+            last.proof.index().checked_add(1) == Some(last.proof.leaf_count())
+                && forge_stream_order(&last.entry.stream, stream) == Ordering::Less
+                && holds(last)
+        }
+        ForgePositionNonMembershipProofV2::Between {
+            predecessor,
+            successor,
+        } => {
+            predecessor.proof.leaf_count() == successor.proof.leaf_count()
+                && predecessor.proof.index().checked_add(1) == Some(successor.proof.index())
+                && forge_stream_order(&predecessor.entry.stream, stream) == Ordering::Less
+                && forge_stream_order(stream, &successor.entry.stream) == Ordering::Less
+                && holds(predecessor)
+                && holds(successor)
+        }
+    }
+}
+
+/// Verifies a V2 forge-position non-membership proof under an explicitly named
+/// [`RootLayoutVersion`].
+///
+/// # Errors
+///
+/// Returns [`ForgePositionRefusal::LayoutAdmitsNoProof`] when `version` does
+/// not commit authority-bound forge-position Merkle roots.
+pub fn verify_forge_position_non_membership_v2_under(
+    version: RootLayoutVersion,
+    root: &Digest,
+    stream: &AsciiSlug,
+    proof: &ForgePositionNonMembershipProofV2,
+) -> Result<bool, ForgePositionRefusal> {
+    if !version.commits_authority_forge_position_merkle() {
+        return Err(ForgePositionRefusal::LayoutAdmitsNoProof { version });
+    }
+    Ok(verify_forge_position_non_membership_v2(root, stream, proof))
 }

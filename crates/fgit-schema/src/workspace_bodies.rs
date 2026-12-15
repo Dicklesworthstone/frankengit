@@ -422,7 +422,10 @@ fn resolve_family(expression: &str, flat_source: &str) -> Option<String> {
     {
         return string_literal(argument).or_else(|| constant_string(argument, flat_source));
     }
-    constant_string(expression, flat_source)
+    let name = expression
+        .strip_suffix(".family()")
+        .map_or(expression, str::trim);
+    constant_string(name, flat_source)
 }
 
 fn constant_string(name: &str, flat_source: &str) -> Option<String> {
@@ -520,6 +523,22 @@ mod tests {
         assert_eq!(
             source_families_in(source, Path::new("code.rs")).expect("source scans"),
             ["macro-real".to_owned(), "real".to_owned()].into()
+        );
+    }
+
+    #[test]
+    fn scanner_resolves_schema_id_const_family_accessor() {
+        let source = r#"
+            pub const VERSIONED_SCHEMA: SchemaId =
+                SchemaId::new(SchemaFamily::from_static("versioned-body"), 1, 0);
+            impl CanonicalBody for Versioned {
+                const SCHEMA_FAMILY: SchemaFamily = VERSIONED_SCHEMA.family();
+                fn write_payload(&self) {}
+            }
+        "#;
+        assert_eq!(
+            source_families_in(source, Path::new("versioned.rs")).expect("source scans"),
+            ["versioned-body".to_owned()].into()
         );
     }
 }

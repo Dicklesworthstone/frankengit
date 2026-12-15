@@ -64,8 +64,13 @@ where
         },
     )
     .map_err(|_| invalid())?;
+    let forge_layout = storage::resolve_forge_position_layout(store, cx, basis)
+        .await
+        .map_err(infrastructure)?;
     if positions.repository_id() != repository
-        || storage::root(&positions).map_err(infrastructure)? != basis.body().forge_position_root
+        || crate::forge_position_root(forge_layout, &positions)
+            .map_err(|code| ProjectionFailure::Unavailable(code))?
+            != basis.body().forge_position_root
     {
         return Err(invalid());
     }

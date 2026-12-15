@@ -325,9 +325,9 @@ pub use upload_visibility::{
 };
 pub mod graph_views;
 pub use graph_views::{
-    DEFAULT_GRAPH_VIEW_MAX_EDGES, DEFAULT_GRAPH_VIEW_MAX_NODES, GRAPH_VIEW_SCHEMA,
-    GraphRankEntry, GraphRationalEntry, GraphViewAnalysis, GraphViewEdge, GraphViewKind,
-    GraphViewNode, GraphViewRefusal, GraphViewReport, GraphViewRequest, GraphWitnessSummary,
+    DEFAULT_GRAPH_VIEW_MAX_EDGES, DEFAULT_GRAPH_VIEW_MAX_NODES, GRAPH_VIEW_SCHEMA, GraphRankEntry,
+    GraphRationalEntry, GraphViewAnalysis, GraphViewEdge, GraphViewKind, GraphViewNode,
+    GraphViewRefusal, GraphViewReport, GraphViewRequest, GraphWitnessSummary,
     HARD_GRAPH_VIEW_MAX_EDGES, HARD_GRAPH_VIEW_MAX_NODES, MIN_RISK_SUPPORT_COMMITS,
 };
 pub mod notification_delivery;
@@ -351,8 +351,9 @@ pub use loose_import::{
 pub use quarantine_validator::ProductionQuarantineValidator;
 use quarantine_validator::ProductionReceiveQuarantineHandoff;
 pub use verified_reads::{
-    ServedVerifiedRead, VerifiedBlobReadRefusal, VerifiedObjectReadRefusal, VerifiedReadQuery,
-    VerifiedReadServingRefusal, VerifiedRefReadRefusal,
+    ServedVerifiedRead, VerifiedBlobReadRefusal, VerifiedForgePositionReadRefusal,
+    VerifiedObjectReadRefusal, VerifiedReadQuery, VerifiedReadServingRefusal,
+    VerifiedRefReadRefusal,
 };
 
 const OBJECT_CODEC_NAMESPACE: &[u8] = b"git-object-body/v1";
@@ -3812,9 +3813,10 @@ impl fgit_admission::merge::AsyncMergeMaterializer<FsqliteAuthorityStore>
             )
             .await
             .map_err(async_projection_unavailable)?;
-        fgit_admission::merge::native::delivery::stage_in(
+        fgit_admission::merge::native::delivery::stage_for_layout_in(
             authority,
             cx,
+            prepared.root_layout,
             &fgit_admission::merge::native::delivery::DeliveryState {
                 forge: prepared.forge,
                 outbox: prepared.outbox,
@@ -10632,29 +10634,28 @@ impl OneNode {
                 }),
             };
         }
-        let (forge_position_root, outbox_root) =
-            match node
-                .runtime
-                .block_on(fgit_admission::merge::native::delivery::stage_empty_in(
-                    &node.authority,
-                    &initialization_cx,
-                    repository_id,
-                    &|| initialization_cx.checkpoint().is_err(),
-                )) {
-                Ok(roots) => roots,
-                Err(staging) => {
-                    let initialization = NodeRefusal::from(
-                        AdmissionMaterializationRefusal::Delivery(Box::new(staging)),
-                    );
-                    return match node.shutdown() {
-                        Ok(()) => Err(initialization),
-                        Err(cleanup) => Err(NodeRefusal::AuthorityInitializationCleanup {
-                            initialization: Box::new(initialization),
-                            cleanup: Box::new(cleanup),
-                        }),
-                    };
-                }
-            };
+        let (forge_position_root, outbox_root) = match node.runtime.block_on(
+            fgit_admission::merge::native::delivery::stage_empty_for_layout_in(
+                &node.authority,
+                &initialization_cx,
+                repository_id,
+                root_layout,
+                &|| initialization_cx.checkpoint().is_err(),
+            ),
+        ) {
+            Ok(roots) => roots,
+            Err(staging) => {
+                let initialization =
+                    NodeRefusal::from(AdmissionMaterializationRefusal::Delivery(Box::new(staging)));
+                return match node.shutdown() {
+                    Ok(()) => Err(initialization),
+                    Err(cleanup) => Err(NodeRefusal::AuthorityInitializationCleanup {
+                        initialization: Box::new(initialization),
+                        cleanup: Box::new(cleanup),
+                    }),
+                };
+            }
+        };
         let legacy_genesis = match genesis_head(repository_id, ref_root, configuration_root) {
             Ok(genesis) => genesis,
             Err(initialization) => {

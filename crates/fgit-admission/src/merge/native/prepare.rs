@@ -105,14 +105,27 @@ impl PreparedNativeMerge {
     /// before giving this materialization to the shared publication machinery.
     pub fn finish_materialization(
         &self,
+        materialization: CommitMaterialization,
+    ) -> Result<CommitMaterialization, AdmissionError> {
+        self.finish_materialization_for_layout(
+            fgit_types::layout::RootLayoutVersion::LegacyWholeBody,
+            materialization,
+        )
+    }
+
+    /// Layout-aware twin of [`Self::finish_materialization`].
+    pub fn finish_materialization_for_layout(
+        &self,
+        layout: fgit_types::layout::RootLayoutVersion,
         mut materialization: CommitMaterialization,
     ) -> Result<CommitMaterialization, AdmissionError> {
+        let forge_root = crate::forge_position_root(layout, self.transition.forge_positions())
+            .map_err(unavailable)?;
         materialization.record.forge_event_batch_root = root(&self.events)?;
-        materialization.record.resulting_forge_position_root =
-            self.transition.forge_position_root();
+        materialization.record.resulting_forge_position_root = forge_root;
         materialization.record.invariant_evidence_root = root(self.evidence.invariant_evidence())?;
         materialization.record.outbox_effect_root = root(self.evidence.outbox_effect_batch())?;
-        materialization.roots.forge_position_root = self.transition.forge_position_root();
+        materialization.roots.forge_position_root = forge_root;
         materialization.roots.outbox_root = self.transition.outbox_root();
         Ok(materialization)
     }

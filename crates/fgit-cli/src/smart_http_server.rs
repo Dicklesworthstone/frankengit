@@ -349,6 +349,15 @@ any hidden-ref policy refuses. Sponsored agents need source-verified-read.
 Use fg verify-object to verify the original response offline. See
 docs/VERIFIED_OBJECT_READS.md for limits, refusal behavior and the client flow.
 
+Standalone forge-position membership/absence proofs use the same read gate:
+  GET /api/v1/source/verified-forge-position?stream_hex=HEX&expected_head=PIN
+Both selectors are required. The canonical lowercase ASCII stream label and
+independently trusted head bind a complete V2 binary proof directly under
+RepositoryAuthorityHeadBody::forge_position_root. Only
+authority-forge-position-merkle-v2 (layout code 3) is supported; any hidden-ref
+policy refuses before inspection. Sponsored agents need source-verified-read.
+Use fg verify-forge-position to verify the original response offline.
+
 The independently enabled queue API uses queues-read/queues-write:
   GET /api/v1/queues[?limit=50&after=N&expected_head=TOKEN]
   GET /api/v1/queues/N[?expected_head=TOKEN]

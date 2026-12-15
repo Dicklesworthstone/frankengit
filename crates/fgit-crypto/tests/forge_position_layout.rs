@@ -159,3 +159,167 @@ fn length_delimited_stream_names_produce_distinct_leaves() {
         "a variable-length stream name cannot borrow bytes from the position"
     );
 }
+
+fn batch_digest(marker: u8) -> Digest {
+    Digest::new(
+        DigestAlgorithmId::try_new(2).expect("BLAKE3/SHA-256 algorithm code point"),
+        fgit_types::hash::DigestBytes::try_new(&[marker; 32]).expect("32-byte digest"),
+    )
+}
+
+fn entry_v2(
+    label: &str,
+    predecessor: u64,
+    count: u32,
+    marker: u8,
+) -> fgit_crypto::ForgePositionLeafV2 {
+    fgit_crypto::ForgePositionLeafV2::try_new(
+        stream(label),
+        predecessor,
+        count,
+        batch_digest(marker),
+    )
+    .expect("valid v2 leaf")
+}
+
+#[test]
+fn v2_commits_all_entry_fields_order_independently_and_verifies_membership_and_absence() {
+    use fgit_crypto::{
+        ForgePositionLeafV2, ForgePositionNonMembershipProofV2, ForgePositionRefusal,
+        forge_position_membership_proof_v2, forge_position_merkle_root_v2,
+        forge_position_non_membership_proof_v2, verify_forge_position_membership_v2_under,
+        verify_forge_position_non_membership_v2_under,
+    };
+    use fgit_types::layout::RootLayoutVersion;
+
+    assert_eq!(
+        ForgePositionLeafV2::try_new(stream("issue/1"), 0, 0, batch_digest(1)),
+        Err(ForgePositionRefusal::InvalidEntryRange)
+    );
+    assert_eq!(
+        ForgePositionLeafV2::try_new(stream("issue/1"), u64::MAX, 1, batch_digest(1)),
+        Err(ForgePositionRefusal::InvalidEntryRange)
+    );
+
+    let entries = vec![
+        entry_v2("pull-request/17", 3, 1, 0x11),
+        entry_v2("issue/2", 0, 2, 0x22),
+        entry_v2("release/stable", 1, 1, 0x33),
+    ];
+    let mut reversed = entries.clone();
+    reversed.reverse();
+    let root = forge_position_merkle_root_v2(&entries).expect("v2 root");
+    assert_eq!(
+        root,
+        forge_position_merkle_root_v2(&reversed).expect("reversed v2 root")
+    );
+
+    // Changing any single field (event_batch_root, predecessor, event_count) changes the root.
+    let mut altered_batch = entries.clone();
+    altered_batch[0] = entry_v2("pull-request/17", 3, 1, 0x99);
+    assert_ne!(
+        root,
+        forge_position_merkle_root_v2(&altered_batch).expect("altered batch root")
+    );
+    let mut altered_range = entries.clone();
+    altered_range[0] = entry_v2("pull-request/17", 2, 2, 0x11);
+    assert_ne!(
+        root,
+        forge_position_merkle_root_v2(&altered_range).expect("altered range root")
+    );
+
+    let v2_layout = RootLayoutVersion::AuthorityBoundForgePositionMerkleV2;
+    for candidate in &entries {
+        let (bound, proof) =
+            forge_position_membership_proof_v2(&entries, &candidate.stream()).expect("proof");
+        assert_eq!(bound, *candidate);
+        assert_eq!(
+            verify_forge_position_membership_v2_under(v2_layout, &root, &bound, &proof),
+            Ok(true)
+        );
+        // Earlier layouts (including code 6) must refuse rather than returning Ok(false).
+        for unsupported in [
+            RootLayoutVersion::LegacyWholeBody,
+            RootLayoutVersion::RefStateMerkleV1,
+            RootLayoutVersion::RefStateAndObjectClosureMerkleV1,
+            RootLayoutVersion::RefStateMerkleV2,
+            RootLayoutVersion::RefStateAndObjectClosureMerkleV2,
+            RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+        ] {
+            assert_eq!(
+                verify_forge_position_membership_v2_under(unsupported, &root, &bound, &proof),
+                Err(ForgePositionRefusal::LayoutAdmitsNoProof {
+                    version: unsupported
+                })
+            );
+        }
+    }
+
+    // Ordered absence across EmptyState, BeforeFirst, Between, AfterLast.
+    let empty_root = forge_position_merkle_root_v2(&[]).expect("empty v2 root");
+    let empty_proof =
+        forge_position_non_membership_proof_v2(&[], &stream("issue/1")).expect("empty absence");
+    assert_eq!(empty_proof, ForgePositionNonMembershipProofV2::EmptyState);
+    assert_eq!(
+        verify_forge_position_non_membership_v2_under(
+            v2_layout,
+            &empty_root,
+            &stream("issue/1"),
+            &empty_proof
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        verify_forge_position_non_membership_v2_under(
+            v2_layout,
+            &root,
+            &stream("issue/1"),
+            &empty_proof
+        ),
+        Ok(false)
+    );
+
+    for (absent, expected_kind) in [
+        ("a/before-first", "before"),
+        ("issue/99", "between"),
+        ("z/after-last", "after"),
+    ] {
+        let s = stream(absent);
+        let absence = forge_position_non_membership_proof_v2(&entries, &s).expect("absence proof");
+        match (&absence, expected_kind) {
+            (ForgePositionNonMembershipProofV2::BeforeFirst { .. }, "before")
+            | (ForgePositionNonMembershipProofV2::Between { .. }, "between")
+            | (ForgePositionNonMembershipProofV2::AfterLast { .. }, "after") => {}
+            other => panic!("unexpected absence variant {other:?}"),
+        }
+        assert_eq!(
+            verify_forge_position_non_membership_v2_under(v2_layout, &root, &s, &absence),
+            Ok(true)
+        );
+        // Same witness must not prove absence of a present stream.
+        assert_eq!(
+            verify_forge_position_non_membership_v2_under(
+                v2_layout,
+                &root,
+                &stream("issue/2"),
+                &absence
+            ),
+            Ok(false)
+        );
+    }
+
+    // Odd-node-promotion cardinality attack: in a 3-leaf tree [A, B, C], leaf C at index 2
+    // has 1 sibling = hash(A, B). Re-claiming it as index 1 of a 2-leaf tree must FAIL
+    // because the V2 root envelope binds leaf_count == 3.
+    let (last_entry, last_proof) =
+        forge_position_membership_proof_v2(&entries, &stream("release/stable")).expect("last");
+    assert_eq!(last_proof.index(), 2);
+    assert_eq!(last_proof.leaf_count(), 3);
+    assert_eq!(last_proof.siblings().len(), 1);
+    let promoted = MerkleProof::new(1, 2, last_proof.siblings().to_vec());
+    assert_eq!(
+        verify_forge_position_membership_v2_under(v2_layout, &root, &last_entry, &promoted),
+        Ok(false),
+        "cardinality-wrapped V2 root must reject odd-node-promotion relabelling"
+    );
+}

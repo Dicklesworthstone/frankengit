@@ -34,25 +34,18 @@
 //! generation, and verification live in `fgit-crypto`, which is the lowest
 //! crate that can hash. This crate's job is that the *name* has one definition.
 //!
-//! # Typed non-claim: `forge_position_root`
+//! # Forge-position layout (wire code point 3)
 //!
-//! This vocabulary says nothing about how `forge_position_root` is laid out,
-//! and no version defined here changes it.
-//!
-//! A Merkle layout for forge positions needs a canonical forge materialisation
-//! to commit to. `frankengit-fg029a` landed one while this was being written,
-//! so the *prerequisite* now exists — but the layout itself is still undesigned,
-//! and designing it was explicitly outside this work. Adding a version for it
-//! here would be a commitment shape chosen without reading what fg029a actually
-//! materialises, which is how a parallel root gets published that nothing
-//! produces.
-//!
-//! Recorded as a non-claim rather than a TODO because the distinction matters:
-//! a reader must be able to tell "not yet designed" from "designed and
-//! unimplemented". Code point 2 went to the object closure, which had a
-//! materialisation to commit to; code point 3 is allocated to the
-//! forge-position layout and is not defined here. Do not take the next free
-//! integer for something else.
+//! Code point 3 ([`RootLayoutVersion::AuthorityBoundForgePositionMerkleV2`])
+//! claims the reserved forge-position slot. It builds cumulatively on
+//! [`RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2`] (code point 6):
+//! V2 HEAD-aware ref-state Merkle, cumulative authority-bound object-closure
+//! Merkle, **plus** cardinality-bound `forge-position-merkle` v2.0 commitment
+//! over canonical `CanonicalForgePositionState` entries (stream, predecessor
+//! position, event count, and event-batch root) directly in
+//! `RepositoryAuthorityHeadBody::forge_position_root`. Earlier code points
+//! `0, 1, 2, 4, 5, 6` retain their exact historical whole-body
+//! `forge_position_root` meaning and are never reinterpreted in place.
 
 use crate::error::TypeRefusal;
 
@@ -130,17 +123,30 @@ pub enum RootLayoutVersion {
     /// That invariant belongs where head transitions are validated — this crate
     /// names a layout, it does not police publication.
     RefStateAndObjectClosureMerkleV1,
+    /// Everything [`Self::AuthorityBoundObjectClosureMerkleV2`] commits
+    /// (V2 HEAD-aware ref-state Merkle and cumulative authority-bound
+    /// object-closure Merkle), **plus** authority-bound cardinality-wrapped
+    /// `forge-position-merkle` v2.0 commitment of `forge_position_root` over
+    /// all canonical forge-position entries (`stream`, `predecessor_position`,
+    /// `event_count`, `event_batch_root`).
+    ///
+    /// Claims reserved wire code point **3**. Earlier code points `0, 1, 2, 4,
+    /// 5, 6` keep their exact historical whole-body `forge_position_root`
+    /// meaning and are never reinterpreted in place; only heads published
+    /// under this layout bind verified forge-position membership and ordered
+    /// absence proofs directly to `RepositoryAuthorityHeadBody::forge_position_root`.
+    AuthorityBoundForgePositionMerkleV2,
     /// A version-two ref tree with one typed symbolic-HEAD leaf followed by
     /// direct refs in canonical name order. The mandatory first leaf commits
     /// to absence or the exact branch target, including an unborn target.
     /// A typed root envelope authenticates the exact total leaf count and raw
     /// tree apex. No Git object identity represents a symbolic ref.
     ///
-    /// This is wire code point 4; code point 3 stays reserved for forge
-    /// positions. Versions 1 and 2 keep their historical direct-ref-only
-    /// commitment and proof meaning. Their staged HEAD is not authenticated.
-    /// Adoption is an explicit authority transition, never reinterpretation
-    /// of a published root. Other roots retain the legacy layout.
+    /// This is wire code point 4. Versions 1 and 2 keep their historical
+    /// direct-ref-only commitment and proof meaning. Their staged HEAD is not
+    /// authenticated. Adoption is an explicit authority transition, never
+    /// reinterpretation of a published root. Other roots retain the legacy
+    /// layout.
     RefStateMerkleV2,
     /// The version-two HEAD-bound ref tree and the object-closure proof family
     /// admitted by `RefStateAndObjectClosureMerkleV1`. Its object-closure
@@ -151,8 +157,7 @@ pub enum RootLayoutVersion {
     /// every committed `RepositoryCommitRecord` (and empty-set commitment at
     /// genesis when `latest_committed_rcr_id` is `None`).
     ///
-    /// Wire code point **6** (code point 3 remains reserved for
-    /// `forge_position_root`). Earlier code points `2` and `5` keep their exact
+    /// Wire code point **6**. Earlier code points `2` and `5` keep their exact
     /// historical per-decision whole-body `object_closure_root` meaning and are
     /// never reinterpreted in place; only heads published under this layout bind
     /// verified object-membership and ordered-absence proofs to the authority
@@ -166,6 +171,7 @@ impl RootLayoutVersion {
         Self::LegacyWholeBody,
         Self::RefStateMerkleV1,
         Self::RefStateAndObjectClosureMerkleV1,
+        Self::AuthorityBoundForgePositionMerkleV2,
         Self::RefStateMerkleV2,
         Self::RefStateAndObjectClosureMerkleV2,
         Self::AuthorityBoundObjectClosureMerkleV2,
@@ -191,6 +197,7 @@ impl RootLayoutVersion {
             Self::LegacyWholeBody
             | Self::RefStateMerkleV1
             | Self::RefStateAndObjectClosureMerkleV1
+            | Self::AuthorityBoundForgePositionMerkleV2
             | Self::RefStateMerkleV2
             | Self::RefStateAndObjectClosureMerkleV2
             | Self::AuthorityBoundObjectClosureMerkleV2 => (),
@@ -204,6 +211,7 @@ impl RootLayoutVersion {
             Self::LegacyWholeBody => 0,
             Self::RefStateMerkleV1 => 1,
             Self::RefStateAndObjectClosureMerkleV1 => 2,
+            Self::AuthorityBoundForgePositionMerkleV2 => 3,
             Self::RefStateMerkleV2 => 4,
             Self::RefStateAndObjectClosureMerkleV2 => 5,
             Self::AuthorityBoundObjectClosureMerkleV2 => 6,
@@ -239,6 +247,7 @@ impl RootLayoutVersion {
             Self::LegacyWholeBody => false,
             Self::RefStateMerkleV1
             | Self::RefStateAndObjectClosureMerkleV1
+            | Self::AuthorityBoundForgePositionMerkleV2
             | Self::RefStateMerkleV2
             | Self::RefStateAndObjectClosureMerkleV2
             | Self::AuthorityBoundObjectClosureMerkleV2 => true,
@@ -247,7 +256,7 @@ impl RootLayoutVersion {
 
     /// Whether this layout admits a membership proof for the object closure.
     ///
-    /// Only the object-closure Merkle layouts (`2`, `5`, and `6`) do.
+    /// Only the object-closure Merkle layouts (`2`, `3`, `5`, and `6`) do.
     /// [`Self::LegacyWholeBody`] does not because a whole-body digest cannot be
     /// walked with a sibling path — and [`Self::RefStateMerkleV1`] does not for
     /// exactly the same reason: it advances the *ref state* only, and its own
@@ -268,6 +277,7 @@ impl RootLayoutVersion {
         match self {
             Self::LegacyWholeBody | Self::RefStateMerkleV1 | Self::RefStateMerkleV2 => false,
             Self::RefStateAndObjectClosureMerkleV1
+            | Self::AuthorityBoundForgePositionMerkleV2
             | Self::RefStateAndObjectClosureMerkleV2
             | Self::AuthorityBoundObjectClosureMerkleV2 => true,
         }
@@ -285,12 +295,41 @@ impl RootLayoutVersion {
     #[must_use]
     pub const fn commits_authority_object_closure_merkle(self) -> bool {
         match self {
-            Self::AuthorityBoundObjectClosureMerkleV2 => true,
+            Self::AuthorityBoundForgePositionMerkleV2
+            | Self::AuthorityBoundObjectClosureMerkleV2 => true,
             Self::LegacyWholeBody
             | Self::RefStateMerkleV1
             | Self::RefStateAndObjectClosureMerkleV1
             | Self::RefStateMerkleV2
             | Self::RefStateAndObjectClosureMerkleV2 => false,
+        }
+    }
+
+    /// Whether this layout admits a membership or ordered-absence proof for
+    /// `forge_position_root`.
+    ///
+    /// Only code point `3` ([`Self::AuthorityBoundForgePositionMerkleV2`])
+    /// publishes a cardinality-wrapped `forge-position-merkle` v2.0 root in
+    /// `RepositoryAuthorityHeadBody::forge_position_root`.
+    #[must_use]
+    pub const fn admits_forge_position_membership_proof(self) -> bool {
+        self.commits_authority_forge_position_merkle()
+    }
+
+    /// Whether `RepositoryAuthorityHeadBody::forge_position_root` and
+    /// `RepositoryCommitRecord::resulting_forge_position_root` under this
+    /// layout commit the cardinality-wrapped `forge-position-merkle` v2.0 root
+    /// over canonical `CanonicalForgePositionState` entries.
+    #[must_use]
+    pub const fn commits_authority_forge_position_merkle(self) -> bool {
+        match self {
+            Self::AuthorityBoundForgePositionMerkleV2 => true,
+            Self::LegacyWholeBody
+            | Self::RefStateMerkleV1
+            | Self::RefStateAndObjectClosureMerkleV1
+            | Self::RefStateMerkleV2
+            | Self::RefStateAndObjectClosureMerkleV2
+            | Self::AuthorityBoundObjectClosureMerkleV2 => false,
         }
     }
 
@@ -301,6 +340,7 @@ impl RootLayoutVersion {
     pub const fn commits_head_target(self) -> bool {
         match self {
             Self::LegacyWholeBody
+            | Self::AuthorityBoundForgePositionMerkleV2
             | Self::RefStateMerkleV2
             | Self::RefStateAndObjectClosureMerkleV2
             | Self::AuthorityBoundObjectClosureMerkleV2 => true,
@@ -313,7 +353,8 @@ impl RootLayoutVersion {
     #[must_use]
     pub const fn uses_head_aware_ref_merkle(self) -> bool {
         match self {
-            Self::RefStateMerkleV2
+            Self::AuthorityBoundForgePositionMerkleV2
+            | Self::RefStateMerkleV2
             | Self::RefStateAndObjectClosureMerkleV2
             | Self::AuthorityBoundObjectClosureMerkleV2 => true,
             Self::LegacyWholeBody

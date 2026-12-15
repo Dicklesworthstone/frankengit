@@ -834,3 +834,135 @@ fn a_hostile_decoded_leaf_index_is_refused_before_a_proof_is_built() {
         "the bound is exclusive on the leaf count, so the last leaf remains provable"
     );
 }
+
+#[test]
+fn forge_position_v2_wire_frames_round_trip_and_refuse_hostile_decodes() {
+    use fgit_crypto::{
+        ForgePositionLeafV2, forge_position_membership_proof_v2, forge_position_merkle_root_v2,
+        forge_position_non_membership_proof_v2,
+    };
+    use fgit_types::label::AsciiSlug;
+    use fgit_verified_read::{
+        ForgePositionDisclosurePolicy, authorize_forge_position_absence,
+        decode_forge_position_non_membership_proof_v2,
+        encode_forge_position_non_membership_proof_v2,
+    };
+
+    struct AllowAllForge;
+    impl ForgePositionDisclosurePolicy for AllowAllForge {
+        fn permits_forge_position_disclosure(&self, _stream: &AsciiSlug) -> bool {
+            true
+        }
+    }
+
+    let s = |label: &str| AsciiSlug::try_new("forge_stream", label.as_bytes()).unwrap();
+    let d = |marker: u8| {
+        fgit_types::Digest::new(
+            fgit_crypto::IdentityDomain::RefTransaction.algorithm().id(),
+            fgit_types::DigestBytes::try_new(&[marker; 32]).expect("32-byte digest"),
+        )
+    };
+
+    let entries = vec![
+        ForgePositionLeafV2::try_new(s("issue/1"), 0, 2, d(0x11)).unwrap(),
+        ForgePositionLeafV2::try_new(s("pull-request/3"), 1, 1, d(0x22)).unwrap(),
+        ForgePositionLeafV2::try_new(s("release/1"), 0, 1, d(0x33)).unwrap(),
+    ];
+    let forge_root = forge_position_merkle_root_v2(&entries).unwrap();
+    let (entry, membership) =
+        forge_position_membership_proof_v2(&entries, &s("pull-request/3")).unwrap();
+    let absence = forge_position_non_membership_proof_v2(&entries, &s("issue/99")).unwrap();
+
+    // 1. Standalone ForgePositionNonMembershipProofV2Body frame round-trip + independent parse.
+    let abs_wire = encode_forge_position_non_membership_proof_v2(&absence).unwrap();
+    let parsed_abs = parse_frame(&abs_wire).expect("independent absence frame parse");
+    assert_eq!(
+        parsed_abs.domain,
+        "frankengit/verified-read-forge-position-non-membership-proof/v2"
+    );
+    assert_eq!(
+        parsed_abs.family,
+        "verified-read-forge-position-non-membership-proof"
+    );
+    assert_eq!(parsed_abs.schema_major, 2);
+    assert_eq!(parsed_abs.schema_minor, 0);
+    assert_eq!(
+        decode_forge_position_non_membership_proof_v2(&abs_wire, DecodeLimits::DEFAULT).unwrap(),
+        absence
+    );
+
+    // 2. Hostile unknown variant byte refused with VariantUnknown (paired with permitted twin above).
+    let (_, abs_payload) = split_frame(&abs_wire, DecodeLimits::DEFAULT).unwrap();
+    let abs_start = abs_wire.len() - abs_payload.len();
+    let mut bad_variant = abs_wire.clone();
+    bad_variant[abs_start] = 9;
+    assert!(matches!(
+        decode_forge_position_non_membership_proof_v2(&bad_variant, DecodeLimits::DEFAULT),
+        Err(VerifiedReadRefusal::WireDecode(refusal))
+            if matches!(
+                *refusal,
+                fgit_codec::CodecRefusal::VariantUnknown {
+                    field: "ForgePositionNonMembershipProofV2",
+                    observed: 9,
+                    ..
+                }
+            )
+    ));
+
+    // 3. VerifiedReadEnvelopeV2 membership + authorized absence round-trip & verify.
+    let cfg = RepositoryConfigurationBody {
+        root_layout: RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
+        object_format: fgit_types::GitHashAlgorithm::Sha1,
+        hidden_ref_rules: Vec::new(),
+    };
+    let cfg_id = body_id(&CryptoBodyIdentity, &cfg).unwrap();
+    let mut head = fgit_codec::harness::genesis_head();
+    head.configuration_root = fgit_types::Digest::new(cfg_id.algorithm(), *cfg_id.digest());
+    head.forge_position_root = forge_root;
+    let pinned = PinnedAuthorityHead::new(head.clone());
+
+    let member_env = VerifiedReadEnvelopeV2::new(
+        head.clone(),
+        Some(cfg.clone()),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry,
+            proof: Box::new(membership),
+        },
+    );
+    let member_wire = encode_verified_read_envelope_v2(&member_env).unwrap();
+    let member_decoded =
+        decode_verified_read_envelope_v2(&member_wire, DecodeLimits::DEFAULT).unwrap();
+    assert_eq!(
+        verify_envelope_v2(&pinned, &member_decoded),
+        Ok(VerifiedMembership::ForgePosition)
+    );
+
+    let abs_token = authorize_forge_position_absence(&AllowAllForge, s("issue/99"), |_| false)
+        .expect("authorized absence");
+    let abs_env = VerifiedReadEnvelopeV2::new(
+        head,
+        Some(cfg),
+        VerifiedReadAnswerV2::AuthorizedForgePositionAbsence {
+            absence: abs_token,
+            proof: Box::new(absence),
+        },
+    );
+    let abs_env_wire = encode_verified_read_envelope_v2(&abs_env).unwrap();
+    let abs_env_decoded =
+        decode_verified_read_envelope_v2(&abs_env_wire, DecodeLimits::DEFAULT).unwrap();
+    assert_eq!(
+        verify_envelope_v2(&pinned, &abs_env_decoded),
+        Ok(VerifiedMembership::ForgePositionAbsence)
+    );
+
+    // 4. VerifiedReadQueryTarget::ForgePosition (tag 4) round-trip.
+    let q = VerifiedReadQueryEnvelope::new(
+        VerifiedReadCapability::EnvelopeV2,
+        VerifiedReadQueryTarget::ForgePosition(s("pull-request/3")),
+    );
+    let q_wire = encode_verified_read_query(&q).unwrap();
+    assert_eq!(
+        decode_verified_read_query(&q_wire, DecodeLimits::DEFAULT).unwrap(),
+        q
+    );
+}

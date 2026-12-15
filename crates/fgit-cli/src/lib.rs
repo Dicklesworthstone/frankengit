@@ -320,7 +320,7 @@ impl Display for CliRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => formatter.write_str(
-                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg queue --help; fg inbox --help; fg agent context --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>] [--joint-budget] [--repair-joint-budget]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|comments <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
+                "usage: fg init <storage-root> <tenant-id-hex> <repository-id-hex> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2] [--initial-branch <name>] | fg init <storage-root> <tenant-id-hex> <repository-id-hex> --creation-idempotency-key <key> [sha1|sha256] [--root-layout legacy|ref-merkle-v2|authority-object-merkle-v2|authority-forge-position-merkle-v2]; fg lfs --help; fg verify-read --help; fg verify-ref --help; fg verify-object --help; fg verify-forge-position --help; fg queue --help; fg inbox --help; fg agent context --help; fg import <storage-root> <tenant-id-hex> <repository-id-hex> <principal-id-hex> <idempotency-key> <source-git-directory> [--expected-incarnation <id>]; fg doctor <storage-root> <tenant-id-hex> <repository-id-hex> [sample-object-oid-hex] [--expected-incarnation <id>] [--joint-budget] [--repair-joint-budget]; fg export <storage-root> <tenant-id-hex> <repository-id-hex> <new-pack-path> [--expected-incarnation <id>] [--pack-max-expanded-mib <non-zero>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive]; fg serve <storage-root> <tenant-id-hex> <repository-id-hex> <listen-address> [--expected-incarnation <id>] [--max-sessions <non-zero> --max-in-flight <non-zero>] [--receive-principal <principal-id-hex>] [--session-timeout-secs <non-zero>] [--session-secs-per-mib <n>] [--session-max-extension-secs <n>] [--receive-max-input-mib <non-zero>] [--receive-max-expanded-mib <non-zero>] [--receive-max-blob-mib <1..1024>] [--pack-max-expanded-mib <non-zero>] [--upload-max-graph-edges <1..268435456>] [--pack-max-blob-mib <non-zero>] [--pack-compression default|adaptive] [--pack-cache-mib <0..65536>] [--received-pack-cache-mib <0..65536>] [--enable-ref-in-want] [--enable-object-info]; fg at <storage-root> <tenant-id-hex> <repository-id-hex> <position> [refs|prs|checks <pr-number>|comments <pr-number>|diff <other-position>] [--actor <principal-id-hex>] [--expected-incarnation <id>]",
             ),
             Self::UnsupportedObjectFormat(token) => write!(
                 formatter,
@@ -328,7 +328,7 @@ impl Display for CliRefusal {
             ),
             Self::UnsupportedRootLayout(token) => write!(
                 formatter,
-                "unsupported root layout `{token}`: expected `legacy`, `ref-merkle-v2`, or `authority-object-merkle-v2`"
+                "unsupported root layout `{token}`: expected `legacy`, `ref-merkle-v2`, `authority-object-merkle-v2`, or `authority-forge-position-merkle-v2`"
             ),
             Self::InvalidInitialBranch(name) => write!(
                 formatter,
@@ -977,6 +977,9 @@ fn extract_init_root_layout(
                 "ref-merkle-v2" => RootLayoutVersion::RefStateMerkleV2,
                 "authority-object-merkle-v2" => {
                     RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2
+                }
+                "authority-forge-position-merkle-v2" => {
+                    RootLayoutVersion::AuthorityBoundForgePositionMerkleV2
                 }
                 _ => return Err(CliRefusal::UnsupportedRootLayout(token.clone())),
             });
@@ -3081,7 +3084,19 @@ mod tests {
         ]);
         assert_eq!(
             extract_init_root_layout(&authority_object).unwrap(),
-            (base, RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2)
+            (
+                base.clone(),
+                RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2
+            )
+        );
+        let mut authority_forge = base.clone();
+        authority_forge.extend([
+            "--root-layout".to_owned(),
+            "authority-forge-position-merkle-v2".to_owned(),
+        ]);
+        assert_eq!(
+            extract_init_root_layout(&authority_forge).unwrap(),
+            (base, RootLayoutVersion::AuthorityBoundForgePositionMerkleV2)
         );
         explicit.extend(["--root-layout".to_owned(), "legacy".to_owned()]);
         assert!(extract_init_root_layout(&explicit).is_err());
@@ -3123,6 +3138,10 @@ mod tests {
             (
                 "authority-object-merkle-v2",
                 fgit_types::RootLayoutVersion::AuthorityBoundObjectClosureMerkleV2,
+            ),
+            (
+                "authority-forge-position-merkle-v2",
+                fgit_types::RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
             ),
         ] {
             for format in ["sha1", "sha256"] {

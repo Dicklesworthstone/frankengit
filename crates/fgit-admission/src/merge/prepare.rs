@@ -1127,7 +1127,10 @@ pub(in crate::merge) fn prepare_coupled_events(
     let evidence = DecisionEvidenceBodies::derive(context, basis, &request, &fold)?;
     let roots = ResultingRoots {
         ref_root: crate::ref_state_root(resolved.root_layout, &refs)?,
-        forge_position_root: transition.forge_position_root(),
+        forge_position_root: crate::forge_position_root(
+            resolved.root_layout,
+            transition.forge_positions(),
+        )?,
         outbox_root: transition.outbox_root(),
         retention_root: basis.body().retention_root,
         policy_epoch: match &event.events[0].payload {

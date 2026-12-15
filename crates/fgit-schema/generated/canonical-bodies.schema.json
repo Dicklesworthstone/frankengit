@@ -222,6 +222,41 @@
         "capability_revocation_root": { "$ref": "#/$defs/Digest" }
       }
     },
+    "ForgePositionLeafV2": {
+      "description": "One canonical forge-position frontier entry committing stream, predecessor position, event count, and event-batch root.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["stream", "predecessor_position", "event_count", "event_batch_root"],
+      "properties": {
+        "stream": {
+          "type": "string",
+          "pattern": "^[0-9a-f]*$",
+          "minLength": 2,
+          "maxLength": 128
+        },
+        "predecessor_position": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$",
+          "description": "u64 as a decimal string; outside the exact range of an IEEE-754 double"
+        },
+        "event_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "event_batch_root": { "$ref": "#/$defs/Digest" }
+      }
+    },
+    "ForgePositionNeighbourV2": {
+      "description": "An authenticated forge-position leaf and its Merkle path bracketing an absence gap.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entry", "proof"],
+      "properties": {
+        "entry": { "$ref": "#/$defs/ForgePositionLeafV2" },
+        "proof": { "$ref": "#/$defs/VerifiedReadMerkleProofPayload" }
+      }
+    },
     "DecisionOutcome": {
       "description": "The terminal outcome of one decision: committed, or refused with a reason.",
       "oneOf": [
@@ -502,6 +537,55 @@
         }
       ]
     },
+    "ForgePositionNonMembershipProofV2": {
+      "description": "Ordered absence witness proving a forge stream is absent from the cardinality-wrapped V2 forge-position Merkle tree.",
+      "oneOf": [
+        {
+          "description": "The canonical forge-position map has zero committed streams.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant"],
+          "properties": {
+            "variant": { "const": "EmptyState" },
+            "discriminant": { "const": 0 }
+          }
+        },
+        {
+          "description": "The requested stream orders strictly before the authenticated first leaf.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant", "first"],
+          "properties": {
+            "variant": { "const": "BeforeFirst" },
+            "discriminant": { "const": 1 },
+            "first": { "$ref": "#/$defs/ForgePositionNeighbourV2" }
+          }
+        },
+        {
+          "description": "The requested stream orders strictly between two adjacent authenticated leaves.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant", "predecessor", "successor"],
+          "properties": {
+            "variant": { "const": "Between" },
+            "discriminant": { "const": 2 },
+            "predecessor": { "$ref": "#/$defs/ForgePositionNeighbourV2" },
+            "successor": { "$ref": "#/$defs/ForgePositionNeighbourV2" }
+          }
+        },
+        {
+          "description": "The requested stream orders strictly after the authenticated last leaf.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant", "last"],
+          "properties": {
+            "variant": { "const": "AfterLast" },
+            "discriminant": { "const": 3 },
+            "last": { "$ref": "#/$defs/ForgePositionNeighbourV2" }
+          }
+        }
+      ]
+    },
     "VerifiedReadAnswerV2": {
       "description": "One V2 proof answer including authority-bound object membership and absence variants.",
       "oneOf": [
@@ -576,6 +660,35 @@
             "oid": { "$ref": "#/$defs/GitOid" },
             "witness": { "$ref": "#/$defs/ObjectClosureWitness" },
             "proof": { "$ref": "#/$defs/ObjectClosureNonMembershipProof" }
+          }
+        },
+        {
+          "description": "One canonical forge-position frontier entry and its membership path under the pinned head's forge_position_root.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant", "entry", "proof"],
+          "properties": {
+            "variant": { "const": "ForgePositionMembership" },
+            "discriminant": { "const": 6 },
+            "entry": { "$ref": "#/$defs/ForgePositionLeafV2" },
+            "proof": { "$ref": "#/$defs/VerifiedReadMerkleProofPayload" }
+          }
+        },
+        {
+          "description": "A disclosure-authorized absent forge stream and its ordered V2 Merkle non-membership proof.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant", "stream", "proof"],
+          "properties": {
+            "variant": { "const": "AuthorizedForgePositionAbsence" },
+            "discriminant": { "const": 7 },
+            "stream": {
+              "type": "string",
+              "pattern": "^[0-9a-f]*$",
+              "minLength": 2,
+              "maxLength": 128
+            },
+            "proof": { "$ref": "#/$defs/ForgePositionNonMembershipProofV2" }
           }
         }
       ]
@@ -657,6 +770,22 @@
             "variant": { "const": "Object" },
             "discriminant": { "const": 3 },
             "oid": { "$ref": "#/$defs/GitOid" }
+          }
+        },
+        {
+          "description": "Query membership or authorized absence of one canonical forge stream.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["variant", "discriminant", "stream"],
+          "properties": {
+            "variant": { "const": "ForgePosition" },
+            "discriminant": { "const": 4 },
+            "stream": {
+              "type": "string",
+              "pattern": "^[0-9a-f]*$",
+              "minLength": 2,
+              "maxLength": 128
+            }
           }
         }
       ]
@@ -933,6 +1062,16 @@
       "required": ["proof"],
       "properties": {
         "proof": { "$ref": "#/$defs/ObjectClosureNonMembershipProof" }
+      }
+    },
+    "VerifiedReadForgePositionNonMembershipProofV2": {
+      "description": "A canonical ordered V2 forge-position non-membership witness for the shared Merkle verifier.",
+      "x-schema": { "family": "verified-read-forge-position-non-membership-proof", "major": 2, "minor": 0, "domain": "frankengit/verified-read-forge-position-non-membership-proof/v2" },
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["proof"],
+      "properties": {
+        "proof": { "$ref": "#/$defs/ForgePositionNonMembershipProofV2" }
       }
     },
     "VerifiedReadEnvelopeV1": {

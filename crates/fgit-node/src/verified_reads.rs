@@ -11,6 +11,8 @@ use core::fmt;
 
 mod blob;
 pub use blob::VerifiedBlobReadRefusal;
+mod forge_position;
+pub use forge_position::VerifiedForgePositionReadRefusal;
 mod reference;
 pub use reference::VerifiedRefReadRefusal;
 mod object;
@@ -35,7 +37,7 @@ use fgit_crypto::{
 use fgit_types::cell::{CellRefusal, ReadLabel, ReadMode, ServingCell, admits_read};
 use fgit_types::layout::RootLayoutVersion;
 use fgit_types::native::GitOid;
-use fgit_types::{Digest, RefName, TxId};
+use fgit_types::{AsciiSlug, Digest, RefName, TxId};
 use fgit_verified_read::{
     ObjectClosureWitness, ObjectDisclosurePolicy, ReadResponse, RefDisclosurePolicy,
     UnprovenReadAnswer, VERIFIED_READ_ENVELOPE_V1, VerifiedReadAnswer, VerifiedReadAnswerV2,
@@ -50,9 +52,6 @@ use fgit_wire::visibility::RefVisibility;
 use super::{AdmissionMaterializationRefusal, MaterializedAdmission, NodeRequestContext, OneNode};
 
 /// One question that the [`OneNode`] verified-read serving path understands.
-///
-/// Forge-position questions remain intentionally absent: forge-position proof
-/// generation is gated on canonical forge Merkle materialization.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VerifiedReadQuery {
     /// Answer one ref membership or authorization-gated absence question.
@@ -61,6 +60,8 @@ pub enum VerifiedReadQuery {
     Outcome(TxId),
     /// Answer one object membership or authorization-gated absence question.
     Object(GitOid),
+    /// Answer one forge-position membership or authorization-gated absence question.
+    ForgePosition(AsciiSlug),
 }
 
 impl From<&VerifiedReadQueryTarget> for VerifiedReadQuery {
@@ -69,6 +70,7 @@ impl From<&VerifiedReadQueryTarget> for VerifiedReadQuery {
             VerifiedReadQueryTarget::Ref(name) => Self::Ref(name.clone()),
             VerifiedReadQueryTarget::Outcome(tx_id) => Self::Outcome(*tx_id),
             VerifiedReadQueryTarget::Object(oid) => Self::Object(*oid),
+            VerifiedReadQueryTarget::ForgePosition(stream) => Self::ForgePosition(*stream),
         }
     }
 }
@@ -149,6 +151,8 @@ pub enum VerifiedReadServingRefusal {
     RefLayoutUnavailable { layout: RootLayoutVersion },
     /// The selected configuration did not make object closure Merkle proofs available.
     ObjectLayoutUnavailable { layout: RootLayoutVersion },
+    /// The selected configuration did not make forge-position Merkle proofs available.
+    ForgePositionLayoutUnavailable { layout: RootLayoutVersion },
     /// A disclosure gate or proof constructor refused the request.
     VerifiedRead(Box<VerifiedReadRefusal>),
     /// The reconstructed terminal-outcome leaves did not reproduce the head's
@@ -209,6 +213,10 @@ impl fmt::Display for VerifiedReadServingRefusal {
             Self::ObjectLayoutUnavailable { layout } => write!(
                 formatter,
                 "the selected {layout:?} layout does not admit object closure membership proofs"
+            ),
+            Self::ForgePositionLayoutUnavailable { layout } => write!(
+                formatter,
+                "the selected {layout:?} layout does not admit forge-position membership proofs"
             ),
             Self::VerifiedRead(refusal) => write!(formatter, "verified-read refused: {refusal}"),
             Self::OutcomeRootMismatch => formatter.write_str(
@@ -381,7 +389,10 @@ impl OneNode {
         // hidden by the canonical policy now selected by this repository.
         // This current read supplies only an additional deny policy: the
         // answer, admitted set and proof still come from the exact old head.
-        let current_policy = if matches!(query, VerifiedReadQuery::Object(_)) {
+        let current_policy = if matches!(
+            query,
+            VerifiedReadQuery::Object(_) | VerifiedReadQuery::ForgePosition(_)
+        ) {
             Some(
                 self.materialize_admission_in(request)
                     .await
@@ -456,6 +467,16 @@ impl OneNode {
             VerifiedReadQuery::Object(oid) => {
                 self.serve_object_verified_read_in(request, materialized, scope, capability, oid)
                     .await?
+            }
+            VerifiedReadQuery::ForgePosition(stream) => {
+                self.serve_forge_position_verified_read_in(
+                    request,
+                    materialized,
+                    scope,
+                    capability,
+                    stream,
+                )
+                .await?
             }
         };
         Ok(ServedVerifiedRead::new(
@@ -965,6 +986,17 @@ const fn ensure_object_proof_layout(
     }
 }
 
+pub(super) const fn ensure_forge_position_proof_layout(
+    configuration: &VerifiedReadConfiguration,
+) -> Result<(), VerifiedReadServingRefusal> {
+    let layout = configuration.root_layout();
+    if layout.commits_authority_forge_position_merkle() {
+        Ok(())
+    } else {
+        Err(VerifiedReadServingRefusal::ForgePositionLayoutUnavailable { layout })
+    }
+}
+
 /// Every object identity an ordered absence proof would put on the wire.
 ///
 /// The match is exhaustive with no wildcard so that a new proof variant fails
@@ -1137,8 +1169,22 @@ mod tests {
                     ),
             )
             .expect("the empty canonical closure stages");
-        let genesis = genesis_head(node.repository_id(), ref_root, configuration_root)
+        let (forge_position_root, outbox_root) = node
+            .runtime()
+            .block_on(
+                fgit_admission::merge::native::delivery::stage_empty_for_layout_in(
+                    &node.authority,
+                    request.authority(),
+                    node.repository_id(),
+                    layout,
+                    &|| false,
+                ),
+            )
+            .expect("the empty canonical forge/outbox maps stage");
+        let mut genesis = genesis_head(node.repository_id(), ref_root, configuration_root)
             .expect("the exact V2 configuration can initialize a head");
+        genesis.forge_position_root = forge_position_root;
+        genesis.outbox_root = outbox_root;
         initialize_embedded_repository(
             node.runtime(),
             &node.authority,

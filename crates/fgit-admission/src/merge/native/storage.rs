@@ -115,15 +115,53 @@ pub(super) async fn aggregate_refusal<S: AsyncAuthorityStore + ?Sized>(
     Ok(None)
 }
 
+/// Resolve the authenticated [`RootLayoutVersion`] governing `basis`'s
+/// `forge_position_root` from `basis.body().configuration_root`.
+///
+/// When the authority store holds the configuration body selected by `basis`,
+/// its exact authenticated layout is returned without crossing layout domains.
+/// When no configuration body is present (synthetic unit-test heads), only the
+/// legacy whole-body layout is assumed.
+pub(crate) async fn resolve_forge_position_layout<S: AsyncAuthorityStore + ?Sized>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+) -> Result<fgit_types::layout::RootLayoutVersion, AdmissionError> {
+    let config_root = &basis.body().configuration_root;
+    match fgit_authority::root_layout_for_verification_async(store, cx, config_root).await {
+        Ok(layout) => Ok(layout),
+        Err(fgit_authority::OutcomeFailure::Seal(err)) => match *err {
+            fgit_authority::SealFailure::Store(store_err) => {
+                Err(AdmissionError::Authority(store_err))
+            }
+            _ => Err(unavailable(RefusalCode::EvidenceInvalid)),
+        },
+        Err(_) => Err(unavailable(RefusalCode::EvidenceInvalid)),
+    }
+}
+
 /// Load the exact selected frontier. A legacy root that was carried unchanged
 /// since genesis can be bootstrapped from the complete authenticated event
-/// history; this is not allowed after any forge-root advancement. The returned
-/// bootstrap state is derived until a native merge actually publishes its root.
-/// Caller authorization must precede disclosure of this repository-level view.
+/// history; this is not allowed after any forge-root advancement or under
+/// `AuthorityBoundForgePositionMerkleV2`. The returned bootstrap state is
+/// derived until a native merge actually publishes its root. Caller
+/// authorization must precede disclosure of this repository-level view.
 pub async fn load_forge_positions<S: AsyncAuthorityStore + ?Sized>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
+) -> Result<CanonicalForgePositionState, AdmissionError> {
+    let root_layout = resolve_forge_position_layout(store, cx, basis).await?;
+    load_forge_positions_for_layout(store, cx, basis, root_layout).await
+}
+
+/// Load the exact selected forge-position frontier under an explicitly
+/// authenticated [`RootLayoutVersion`].
+pub async fn load_forge_positions_for_layout<S: AsyncAuthorityStore + ?Sized>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    root_layout: fgit_types::layout::RootLayoutVersion,
 ) -> Result<CanonicalForgePositionState, AdmissionError> {
     let repository = basis.body().repository_id;
     let selected_root = basis.body().forge_position_root;
@@ -132,10 +170,16 @@ pub async fn load_forge_positions<S: AsyncAuthorityStore + ?Sized>(
     {
         let state = decode_body::<CanonicalForgePositionState>(&frame, POSITION_LIMITS)
             .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
-        if state.repository_id() != repository || root(&state)? != selected_root {
+        if state.repository_id() != repository
+            || crate::forge_position_root(root_layout, &state).map_err(unavailable)?
+                != selected_root
+        {
             return Err(unavailable(RefusalCode::EvidenceInvalid));
         }
         return Ok(state);
+    }
+    if root_layout.commits_authority_forge_position_merkle() {
+        return Err(unavailable(RefusalCode::EvidenceMissing));
     }
     let mut successor = basis.body().clone();
     let mut roots = Vec::new();
@@ -353,6 +397,18 @@ pub(super) async fn stage_body<S: AsyncAuthorityStore + ?Sized, B: CanonicalBody
     body: &B,
 ) -> Result<Digest, AdmissionError> {
     let digest = root(body)?;
+    stage_body_at(store, cx, repository, namespace, digest, body).await?;
+    Ok(digest)
+}
+
+pub(super) async fn stage_body_at<S: AsyncAuthorityStore + ?Sized, B: CanonicalBody + Sync>(
+    store: &S,
+    cx: &S::Context,
+    repository: RepositoryId,
+    namespace: &[u8],
+    digest: Digest,
+    body: &B,
+) -> Result<(), AdmissionError> {
     let frame = encode_body(body).map_err(|_| unavailable(RefusalCode::CanonicalFramingInvalid))?;
     if frame.len() > MAX_FRAME_BYTES {
         return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
@@ -361,9 +417,21 @@ pub(super) async fn stage_body<S: AsyncAuthorityStore + ?Sized, B: CanonicalBody
         .put_if_absent(cx, &body_key(namespace, repository, digest)?, &frame)
         .await?
     {
-        PutOutcome::Created | PutOutcome::IdenticalRetry => Ok(digest),
+        PutOutcome::Created | PutOutcome::IdenticalRetry => Ok(()),
         PutOutcome::Conflict => Err(unavailable(RefusalCode::EvidenceInvalid)),
     }
+}
+
+pub(super) async fn stage_forge_positions_for_layout<S: AsyncAuthorityStore + ?Sized>(
+    store: &S,
+    cx: &S::Context,
+    repository: RepositoryId,
+    root_layout: fgit_types::layout::RootLayoutVersion,
+    state: &CanonicalForgePositionState,
+) -> Result<Digest, AdmissionError> {
+    let digest = crate::forge_position_root(root_layout, state).map_err(unavailable)?;
+    stage_body_at(store, cx, repository, POSITION_NAMESPACE, digest, state).await?;
+    Ok(digest)
 }
 
 pub(super) fn root<B: CanonicalBody>(body: &B) -> Result<Digest, AdmissionError> {

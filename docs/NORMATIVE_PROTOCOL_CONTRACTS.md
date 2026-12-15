@@ -592,7 +592,10 @@ Root-layout code points 0, 1 and 2 retain their historical meanings. Code 0
 and 2 commit only to sorted direct refs and do not authenticate the body's
 `head_target`; a live node MUST refuse those layouts even when the decoded
 target is absent. Historical direct-ref proofs remain verifiable under their
-original definitions. Code point 3 remains reserved for forge-position work.
+original definitions. Code point 3 (`AuthorityBoundForgePositionMerkleV2`)
+cumulatively carries V2 head-aware ref-state Merkle roots, cumulative
+authority-bound object-closure Merkle roots (§16.7), and cardinality-wrapped
+forge-position Merkle v2.0 roots (§16.8).
 
 Codes 4 (`RefStateMerkleV2`), 5 (`RefStateAndObjectClosureMerkleV2`), and 6
 (`AuthorityBoundObjectClosureMerkleV2`) use schema family `ref-state-merkle`,
@@ -778,6 +781,53 @@ or server-chosen out-of-band `object_closure_root` pin:
    both the queried OID and every disclosed bracketing neighbour OID before
    constructing the response, returning `ObjectNotFoundOrUnauthorized` on any
    denied neighbour so neighbour existence is never leaked by refusal shape.
+
+### 16.8 Authority-bound forge-position Merkle proofs (`RootLayoutVersion` 3 and `forge-position-merkle` v2.0)
+
+Code point 3 (`AuthorityBoundForgePositionMerkleV2`) cumulatively retains V2
+head-aware ref-state Merkle roots (§16.5) and cumulative authority-bound
+object-closure Merkle roots (§16.7), while binding
+`RepositoryAuthorityHeadBody::forge_position_root` and
+`RepositoryCommitRecord::resulting_forge_position_root` to a cardinality-wrapped
+`forge-position-merkle` v2.0 tree over canonical `CanonicalForgePositionState`
+entries:
+
+1. **Leaf and apex commitment**: Every leaf commits all four canonical fields
+   of `ForgePositionStateEntry` in ascending raw-byte order of `stream`
+   (`AsciiSlug`, duplicates refused, `event_count >= 1`,
+   `predecessor_position.checked_add(event_count)` representable):
+   `stream_len_u32be || stream_bytes || predecessor_position_u64be || event_count_u32be || batch_root_alg_u16be || batch_root_digest_bytes`
+   under the registered `MerkleLeaf` identity domain with schema family
+   `forge-position-merkle`, version `2.0`. An empty forge-position state uses
+   the canonical empty-tree raw apex (`0` bytes in `MerkleLeaf`). Every raw
+   apex (including the `0`-leaf empty tree) is wrapped in the registered
+   `MerkleNode` identity domain with schema `forge-position-merkle` version
+   `2.0` and 41-byte payload `02 || u64be(total_leaf_count) || raw_apex32`,
+   preventing odd-node promotion forgery on ordered absence proofs while
+   remaining distinct from 64-byte interior node payloads.
+2. **Wire frames and query/answer tags**:
+   - `VerifiedReadQueryTarget::ForgePosition(AsciiSlug)` (`tag 4`) extends
+     `VerifiedReadQueryEnvelope` without altering existing tags `1..=3`.
+   - `VerifiedReadAnswerV2::ForgePositionMembership` (`tag 6`, carrying
+     `ForgePositionLeafV2` and `MerkleProof`) and
+     `VerifiedReadAnswerV2::AuthorizedForgePositionAbsence` (`tag 7`, carrying
+     `AuthorizedForgePositionAbsence` and `ForgePositionNonMembershipProofV2`)
+     extend `VerifiedReadEnvelopeV2`. `VerifiedReadEnvelope` (`v1`) MUST refuse
+     forge-position proof serving.
+   - `ForgePositionNonMembershipProofV2Body`
+     (`frankengit/verified-read-forge-position-non-membership-proof/v2`, schema
+     family `verified-read-forge-position-non-membership-proof`, version `2.0`)
+     frames `EmptyState` (`tag 0`), `BeforeFirst` (`tag 1`), `Between`
+     (`tag 2`), and `AfterLast` (`tag 3`).
+3. **Layout and disclosure gates**: Forge-position proof serving and
+   `verify_envelope_v2` MUST verify directly against
+   `pinned.body.forge_position_root` (no separate commit-record witness is
+   needed) and MUST refuse layouts `0, 1, 2, 4, 5, 6` without migrating or
+   reinterpreting historical whole-body roots. Any nonempty snapshot, caller,
+   or current-canonical hidden-ref policy MUST refuse every forge-position
+   query with `ForgePositionNotFoundOrUnauthorized` before inspecting
+   forge-position storage, and every disclosed bracketing neighbour in an
+   ordered absence proof MUST independently pass the disclosure policy.
 
 ## 17. Object fabric and segmentation
 

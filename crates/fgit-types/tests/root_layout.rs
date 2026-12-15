@@ -12,6 +12,7 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
             false,
             false,
             false,
+            false,
             true,
             false,
         ),
@@ -19,6 +20,7 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
             RootLayoutVersion::RefStateMerkleV1,
             1,
             true,
+            false,
             false,
             false,
             false,
@@ -32,11 +34,23 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
             false,
             false,
             false,
+            false,
+        ),
+        (
+            RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
+            3,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
         ),
         (
             RootLayoutVersion::RefStateMerkleV2,
             4,
             true,
+            false,
             false,
             false,
             true,
@@ -48,6 +62,7 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
             true,
             true,
             false,
+            false,
             true,
             true,
         ),
@@ -57,13 +72,16 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
             true,
             true,
             true,
+            false,
             true,
             true,
         ),
     ];
     assert_eq!(RootLayoutVersion::ALL.len(), expectations.len());
-    for (index, (layout, code, refs, objects, authority_objects, head, head_merkle)) in
-        expectations.into_iter().enumerate()
+    for (
+        index,
+        (layout, code, refs, objects, authority_objects, authority_forge, head, head_merkle),
+    ) in expectations.into_iter().enumerate()
     {
         assert_eq!(RootLayoutVersion::ALL[index], layout);
         assert_eq!(layout.code_point(), code);
@@ -73,6 +91,14 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
         assert_eq!(
             layout.commits_authority_object_closure_merkle(),
             authority_objects
+        );
+        assert_eq!(
+            layout.admits_forge_position_membership_proof(),
+            authority_forge
+        );
+        assert_eq!(
+            layout.commits_authority_forge_position_merkle(),
+            authority_forge
         );
         assert_eq!(layout.commits_head_target(), head);
         assert_eq!(layout.uses_head_aware_ref_merkle(), head_merkle);
@@ -84,8 +110,8 @@ fn layouts_pin_wire_codes_proof_families_and_head_commitment() {
 }
 
 #[test]
-fn reserved_forge_code_and_unknown_codes_are_not_claimed_by_head_layouts() {
-    for code in [3, 7, u16::MAX] {
+fn unknown_codes_are_refused() {
+    for code in [7, 8, u16::MAX] {
         assert_eq!(
             RootLayoutVersion::from_code_point(code),
             Err(TypeRefusal::CodePointUnknown {

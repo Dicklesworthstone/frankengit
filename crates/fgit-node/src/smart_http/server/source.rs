@@ -29,6 +29,7 @@ pub(super) mod review;
 mod symbols;
 mod tags;
 mod verified_blob;
+mod verified_forge_position;
 mod verified_object;
 mod verified_ref;
 
@@ -70,9 +71,13 @@ enum RequestKind<'a> {
     VerifiedBlob(verified_blob::Request<'a>),
     VerifiedRef(verified_ref::Request<'a>),
     VerifiedObject(verified_object::Request<'a>),
+    VerifiedForgePosition(verified_forge_position::Request<'a>),
 }
 impl<'a> Request<'a> {
     pub(super) fn parse(envelope: &Envelope<'a>) -> Result<Self, ApiError> {
+        if let Some(request) = verified_forge_position::Request::parse(envelope)? {
+            return Ok(Self(RequestKind::VerifiedForgePosition(request)));
+        }
         if let Some(request) = verified_object::Request::parse(envelope)? {
             return Ok(Self(RequestKind::VerifiedObject(request)));
         }
@@ -154,7 +159,8 @@ impl<'a> Request<'a> {
             | RequestKind::Retrieval(_) => false,
             RequestKind::VerifiedBlob(_)
             | RequestKind::VerifiedRef(_)
-            | RequestKind::VerifiedObject(_) => false,
+            | RequestKind::VerifiedObject(_)
+            | RequestKind::VerifiedForgePosition(_) => false,
             RequestKind::Bundle(request) => request.is_mutation(),
             RequestKind::Rebase(request) => request.is_mutation(),
             RequestKind::Change(request) => request.is_mutation(),
@@ -197,7 +203,8 @@ impl<'a> Request<'a> {
             }),
             RequestKind::VerifiedBlob(_)
             | RequestKind::VerifiedRef(_)
-            | RequestKind::VerifiedObject(_) => Some(SOURCE_VERIFIED_READ),
+            | RequestKind::VerifiedObject(_)
+            | RequestKind::VerifiedForgePosition(_) => Some(SOURCE_VERIFIED_READ),
             RequestKind::Initial(_)
             | RequestKind::Replay(_)
             | RequestKind::Rebase(_)
@@ -210,6 +217,7 @@ impl<'a> Request<'a> {
             RequestKind::VerifiedBlob(_)
                 | RequestKind::VerifiedRef(_)
                 | RequestKind::VerifiedObject(_)
+                | RequestKind::VerifiedForgePosition(_)
         )
     }
     fn is_branch_creation(&self) -> bool {
@@ -263,6 +271,7 @@ impl<'a> Request<'a> {
             RequestKind::VerifiedBlob(request) => request.repository_route,
             RequestKind::VerifiedRef(request) => request.repository_route,
             RequestKind::VerifiedObject(request) => request.repository_route,
+            RequestKind::VerifiedForgePosition(request) => request.repository_route,
         }
     }
 }
@@ -277,6 +286,7 @@ enum ReplyBody {
     VerifiedBlob(verified_blob::Reply),
     VerifiedRef(verified_ref::Reply),
     VerifiedObject(verified_object::Reply),
+    VerifiedForgePosition(verified_forge_position::Reply),
     Archive(archive::Reply),
 }
 impl Reply {
@@ -305,6 +315,7 @@ impl Reply {
             ReplyBody::VerifiedBlob(reply) => reply.send(writer, version),
             ReplyBody::VerifiedRef(reply) => reply.send(writer, version),
             ReplyBody::VerifiedObject(reply) => reply.send(writer, version),
+            ReplyBody::VerifiedForgePosition(reply) => reply.send(writer, version),
             ReplyBody::Archive(reply) => reply.send(writer, version),
         }
     }
@@ -467,6 +478,17 @@ pub(super) fn execute(
     admission_deadline: &GitDaemonSessionDeadline,
 ) -> Result<Reply, ApiError> {
     let request = match &request.0 {
+        RequestKind::VerifiedForgePosition(request) => {
+            return verified_forge_position::execute(
+                node,
+                request,
+                session,
+                agent_request,
+                maximum_response,
+                admission_deadline,
+            )
+            .map(|reply| Reply(ReplyBody::VerifiedForgePosition(reply)));
+        }
         RequestKind::VerifiedObject(request) => {
             return verified_object::execute(
                 node,

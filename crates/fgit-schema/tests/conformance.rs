@@ -685,6 +685,82 @@ fn verified_read_envelope_descriptor_accounts_for_every_answer_and_configuration
     );
 
     assert_identity::<VerifiedReadQueryEnvelope>(&registry::VERIFIED_READ_QUERY);
+    let forge_stream = fgit_types::label::AsciiSlug::try_new("forge_stream", b"issue/1").unwrap();
+    let forge_stream_2 =
+        fgit_types::label::AsciiSlug::try_new("forge_stream", b"pull-request/3").unwrap();
+    let forge_entry = fgit_crypto::ForgePositionLeafV2::try_new(
+        forge_stream,
+        0,
+        2,
+        support::genesis_head().forge_position_root,
+    )
+    .unwrap();
+    let forge_entry_2 = fgit_crypto::ForgePositionLeafV2::try_new(
+        forge_stream_2,
+        1,
+        1,
+        support::genesis_head().forge_position_root,
+    )
+    .unwrap();
+    let forge_between = fgit_crypto::ForgePositionNonMembershipProofV2::Between {
+        predecessor: Box::new(fgit_crypto::ForgePositionNeighbourV2::new(
+            forge_entry,
+            wire_proof(),
+        )),
+        successor: Box::new(fgit_crypto::ForgePositionNeighbourV2::new(
+            forge_entry_2,
+            wire_proof(),
+        )),
+    };
+    assert_identity::<fgit_verified_read::ForgePositionNonMembershipProofV2Body>(
+        &registry::VERIFIED_READ_FORGE_POSITION_NON_MEMBERSHIP_PROOF,
+    );
+    assert_describes(
+        &registry::VERIFIED_READ_FORGE_POSITION_NON_MEMBERSHIP_PROOF,
+        &payload_of(
+            &fgit_verified_read::ForgePositionNonMembershipProofV2Body::new(forge_between.clone()),
+        ),
+    );
+
+    let forge_member_v2 = VerifiedReadEnvelopeV2::new(
+        support::genesis_head(),
+        Some(wire_configuration_v1()),
+        VerifiedReadAnswerV2::ForgePositionMembership {
+            entry: forge_entry,
+            proof: Box::new(wire_proof()),
+        },
+    );
+    assert_describes(
+        &registry::VERIFIED_READ_ENVELOPE_V2,
+        &payload_of(&forge_member_v2),
+    );
+
+    struct PermitAllForge;
+    impl fgit_verified_read::ForgePositionDisclosurePolicy for PermitAllForge {
+        fn permits_forge_position_disclosure(
+            &self,
+            _stream: &fgit_types::label::AsciiSlug,
+        ) -> bool {
+            true
+        }
+    }
+    let forge_gap = fgit_types::label::AsciiSlug::try_new("forge_stream", b"issue/99").unwrap();
+    let forge_abs_token =
+        fgit_verified_read::authorize_forge_position_absence(&PermitAllForge, forge_gap, |_| false)
+            .expect("authorized forge absence");
+    let forge_absence_v2 = VerifiedReadEnvelopeV2::new(
+        support::genesis_head(),
+        Some(wire_configuration_v1()),
+        VerifiedReadAnswerV2::AuthorizedForgePositionAbsence {
+            absence: forge_abs_token,
+            proof: Box::new(forge_between),
+        },
+    );
+    assert_describes(
+        &registry::VERIFIED_READ_ENVELOPE_V2,
+        &payload_of(&forge_absence_v2),
+    );
+
     for (cap, target) in [
         (
             VerifiedReadCapability::Unproven,
@@ -697,6 +773,10 @@ fn verified_read_envelope_descriptor_accounts_for_every_answer_and_configuration
         (
             VerifiedReadCapability::EnvelopeV2,
             VerifiedReadQueryTarget::Object(wire_oid(0x44)),
+        ),
+        (
+            VerifiedReadCapability::EnvelopeV2,
+            VerifiedReadQueryTarget::ForgePosition(forge_stream),
         ),
     ] {
         let q = VerifiedReadQueryEnvelope::new(cap, target);
