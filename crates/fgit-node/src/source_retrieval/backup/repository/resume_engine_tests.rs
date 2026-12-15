@@ -378,6 +378,95 @@ fn a_partial_object_set_reuses_valid_bytes_and_installs_the_missing_selected_obj
 }
 
 #[test]
+fn resume_after_first_metadata_link_rechecks_the_partial_batch_before_publication() {
+    use fgit_object_fabric::local::{
+        LocalCrashPoint, LocalFilesystemConfig, LocalFilesystemFabric,
+    };
+    use fgit_resource::OpaqueHandle;
+
+    for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let scratch = Scratch::new();
+        let (input, pin, commit) = fixture(&scratch, format);
+        let mut options = options(&input, scratch.0.join("partial-batch"), pin);
+        stop(&options, Stage::Authority);
+        let quarantine = options.output.join(".restore-quarantine");
+        let before = snapshot(&quarantine);
+        let deadline = options.profile.start();
+        let mut archive =
+            PinnedArchive::open(&input, pin, options.profile.transfer, deadline).unwrap();
+        let expected = authority_image(
+            &quarantine,
+            &archive.header().authority,
+            &options,
+            true,
+            deadline,
+        )
+        .unwrap();
+        let mut node =
+            OneNode::open_existing(config(&quarantine, archive.header(), options.profile).unwrap())
+                .unwrap();
+        node.bring_into_service_at_current_head().unwrap();
+        // Preinstall the blob so the first new link belongs to the two-record
+        // metadata batch regardless of where the blob sorts in this domain.
+        let blob = git_object_id(format, GitObjectKind::Blob, PAYLOAD);
+        node.put_git_object(GitObjectKind::Blob, PAYLOAD.to_vec())
+            .unwrap();
+        let mut tree_body = b"100644 README\0".to_vec();
+        tree_body.extend_from_slice(blob.as_bytes());
+        let tree = git_object_id(format, GitObjectKind::Tree, &tree_body);
+        let mut order = [tree, commit];
+        order.sort_unstable();
+        let fault = LocalFilesystemConfig::new(
+            quarantine.clone(),
+            node.namespace.clone(),
+            OpaqueHandle::new(b"node-local-filesystem").unwrap(),
+            OpaqueHandle::new(b"node-local-key").unwrap(),
+            node.service_config.fabric_stored_object_limit(),
+            node.segment_limits.clone(),
+        )
+        .with_crash_injection(LocalCrashPoint::AfterImmutablePublish);
+        node.fabric = LocalFilesystemFabric::open(fault).unwrap();
+        let error = graph_from_archive(
+            &node,
+            &mut archive,
+            &expected,
+            ArchiveGraphMode::Install,
+            options.profile,
+            deadline,
+        )
+        .unwrap_err();
+        assert!(error.contains("immutable body publication"), "{error}");
+        let first = node.read_git_object(order[0]).unwrap();
+        assert!(node.read_git_object(order[1]).is_err());
+        assert!(node.try_object_gc_lease().is_ok());
+        node.shutdown().unwrap();
+        assert!(!options.output.join("authority.fsqlite").exists());
+        assert_eq!(snapshot(&quarantine), before);
+
+        options.resume = true;
+        let receipt = execute(&options).unwrap();
+        assert!(receipt.contains("\"already_published\":false"));
+        assert!(receipt.contains("\"objects\":3,"));
+        assert!(!quarantine.exists());
+        with_node(node_config(&options.output, format), |node| {
+            assert_eq!(node.read_git_object(order[0]).unwrap(), first);
+            assert_eq!(node.read_git_object(tree).unwrap().payload(), tree_body);
+            assert_eq!(node.read_git_object(blob).unwrap().payload(), PAYLOAD);
+            assert_eq!(node.read_git_object(commit).unwrap().identity(), commit);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(snapshot(&options.output), before);
+        assert!(
+            execute(&options)
+                .unwrap()
+                .contains("\"already_published\":true")
+        );
+        assert_eq!(snapshot(&options.output), before);
+    }
+}
+
+#[test]
 fn a_published_destination_with_new_work_is_refused_without_rewinding_or_cleanup() {
     let scratch = Scratch::new();
     let format = GitHashAlgorithm::Sha1;
