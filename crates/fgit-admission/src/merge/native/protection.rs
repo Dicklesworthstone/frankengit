@@ -114,7 +114,7 @@ where
     C: Fn() -> bool + Sync,
 {
     live(cancelled)?;
-    let positions = storage::load_forge_positions(store, cx, basis).await?;
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     live(cancelled)?;
     let entry = positions.entry(storage::aggregate_label(AggregateId::ReviewProtection)?);
     let event = if let Some(entry) = entry {

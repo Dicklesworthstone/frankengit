@@ -85,7 +85,7 @@ where
     C: Fn() -> bool + Sync,
 {
     live(cancelled)?;
-    let positions = storage::load_forge_positions(store, cx, basis).await?;
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     let mut states = Vec::new();
     let mut bytes = 0usize;
     for entry in positions.entries() {

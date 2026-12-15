@@ -67,6 +67,7 @@ where
     let forge_layout = storage::resolve_forge_position_layout(store, cx, basis)
         .await
         .map_err(infrastructure)?;
+    live(cancelled).map_err(infrastructure)?;
     if positions.repository_id() != repository
         || crate::forge_position_root(forge_layout, &positions)
             .map_err(|code| ProjectionFailure::Unavailable(code))?

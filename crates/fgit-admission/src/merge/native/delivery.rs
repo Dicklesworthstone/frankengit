@@ -219,7 +219,7 @@ where
 {
     checkpoint(cancelled)?;
     let repository = basis.body().repository_id;
-    let forge = storage::load_forge_positions(store, cx, basis).await?;
+    let forge = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     checkpoint(cancelled)?;
     let outbox = match storage::read_frame(
         store,

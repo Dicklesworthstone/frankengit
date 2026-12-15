@@ -486,9 +486,14 @@ fn shared_batches_are_read_once_and_complete_success_is_order_independent() {
                 );
                 assert_eq!(scan.events, 3);
                 assert_eq!(scan.batches, if grouped { 1 } else { 3 });
+                let config_key =
+                    storage::configuration_key(fixture.basis.body().configuration_root);
+                let read_keys = fixture.store.read_keys.lock().unwrap().clone();
+                assert_eq!(read_keys.first(), Some(&fixture.position_key));
+                assert_eq!(read_keys.get(1), Some(&config_key));
                 assert_eq!(
                     fixture.store.reads.load(Ordering::Relaxed),
-                    if grouped { 2 } else { 4 },
+                    if grouped { 3 } else { 5 },
                 );
                 assert_eq!(scan.bytes, fixture.frame_bytes);
             }
@@ -676,7 +681,7 @@ fn interrupted_partial_frontier_never_becomes_a_success() {
         WorkflowCheckConclusion::Success,
     );
     let fixture = Fixture::new(vec![event(&success), event(&other)], false);
-    for stop_after in 0..=2 {
+    for stop_after in 0..=4 {
         fixture.store.reads.store(0, Ordering::Relaxed);
         unavailable(
             run(verify_unanimous_at(
@@ -689,6 +694,7 @@ fn interrupted_partial_frontier_never_becomes_a_success() {
             )),
             RefusalCode::CancellationInProgress,
         );
+        assert_eq!(fixture.store.reads.load(Ordering::Relaxed), stop_after);
     }
     assert!(fixture.unordered(&success).unwrap());
 }

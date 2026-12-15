@@ -121,7 +121,7 @@ where
     if reviewers.is_empty() {
         return Ok(Vec::new());
     }
-    let positions = storage::load_forge_positions(store, cx, basis)
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled)
         .await
         .map_err(infrastructure)?;
     let mut candidates = Vec::new();

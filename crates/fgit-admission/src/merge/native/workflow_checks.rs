@@ -331,7 +331,7 @@ where
     if cancelled() {
         return Err(unavailable(RefusalCode::CancellationInProgress));
     }
-    let positions = storage::load_forge_positions(store, cx, basis).await?;
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     if cancelled() {
         return Err(unavailable(RefusalCode::CancellationInProgress));
     }

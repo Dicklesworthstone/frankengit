@@ -557,7 +557,7 @@ where
     // The exact authenticated frontier selects each named review. Replaying
     // every unrelated delivery cannot strengthen this candidate precondition;
     // review_frontier validates the selected batch's complete position range.
-    let positions = storage::load_forge_positions(store, cx, basis)
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled)
         .await
         .map_err(infrastructure)?;
     super::super::checkpoint(cancelled).map_err(infrastructure)?;

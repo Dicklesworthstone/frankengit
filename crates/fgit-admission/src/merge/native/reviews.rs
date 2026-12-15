@@ -629,7 +629,7 @@ where
     let Some(pr) = prs.pull_requests.pop().filter(|pr| pr.number == number) else {
         return Ok(None);
     };
-    let positions = storage::load_forge_positions(store, cx, basis).await?;
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     super::checkpoint(cancelled)?;
     let prefix = format!("review/{number}/");
     let mut reviewers = BTreeSet::new();

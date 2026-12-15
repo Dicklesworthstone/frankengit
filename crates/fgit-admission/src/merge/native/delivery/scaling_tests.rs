@@ -498,6 +498,8 @@ fn deduplication_does_not_skip_payloads_effects_receipts_or_root_commitments() {
     );
     fixture.read().unwrap();
     let keys = fixture.store.reads.lock().unwrap().clone();
+    let config_key = storage::configuration_key(fixture.basis.body().configuration_root);
+    assert_eq!(keys.first(), Some(&config_key));
     assert!(
         keys.iter()
             .any(|key| key.as_bytes().starts_with(RECEIPT_NAMESPACE))
@@ -516,10 +518,19 @@ fn deduplication_does_not_skip_payloads_effects_receipts_or_root_commitments() {
             Fault::Replaced(b"corrupt canonical body".to_vec()),
             Fault::Replaced(different.clone()),
         ] {
+            let is_unstaged_legacy_config = key == config_key && matches!(fault, Fault::Missing);
             *fixture.store.fault.lock().unwrap() = Some((key.clone(), fault));
-            let expected = reference(&fixture).unwrap_err();
-            let actual = fixture.read().unwrap_err();
-            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            if is_unstaged_legacy_config {
+                // Synthetic legacy fixtures leave configuration_root unstaged, so
+                // Fault::Missing matches the legacy baseline while any tampered
+                // configuration body still fails closed in both readers.
+                assert_eq!(reference(&fixture).unwrap(), fixture.state);
+                assert_eq!(fixture.read().unwrap(), fixture.state);
+            } else {
+                let expected = reference(&fixture).unwrap_err();
+                let actual = fixture.read().unwrap_err();
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+            }
             *fixture.store.fault.lock().unwrap() = None;
             assert_eq!(fixture.read().unwrap(), fixture.state);
         }
@@ -581,11 +592,16 @@ fn the_existing_full_frontier_envelope_uses_one_payload_read() {
     fixture.store.clear_reads();
     assert_eq!(fixture.read().unwrap(), fixture.state);
     assert_eq!(fixture.state.forge.entries().len(), count);
+    let config_key = storage::configuration_key(fixture.basis.body().configuration_root);
+    assert_eq!(
+        fixture.store.reads.lock().unwrap().first(),
+        Some(&config_key)
+    );
     assert_eq!(fixture.store.event_reads(), 1);
     assert_eq!(
         fixture.store.read_count(),
-        3,
-        "two maps plus one shared payload"
+        4,
+        "authenticated configuration, two maps, plus one shared payload"
     );
 }
 
@@ -649,9 +665,15 @@ fn cancellation_during_a_shared_batch_does_not_wait_for_the_next_storage_read() 
                 RefusalCode::CancellationInProgress
             )),
         ));
+        let config_key = storage::configuration_key(fixture.basis.body().configuration_root);
+        assert_eq!(
+            fixture.store.reads.lock().unwrap().first(),
+            Some(&config_key)
+        );
+        assert_eq!(fixture.store.event_reads(), 1);
         assert_eq!(
             fixture.store.read_count(),
-            3,
+            4,
             "cancellation stays inside the shared batch"
         );
         fixture.store.clear_reads();

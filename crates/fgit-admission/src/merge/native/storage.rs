@@ -151,23 +151,57 @@ pub async fn load_forge_positions<S: AsyncAuthorityStore + ?Sized>(
     cx: &S::Context,
     basis: &PublicationBasis,
 ) -> Result<CanonicalForgePositionState, AdmissionError> {
+    load_forge_positions_in(store, cx, basis, &|| false).await
+}
+
+/// Load the exact selected frontier, honoring cancellation between the
+/// authenticated configuration lookup, the selected frontier map read, and
+/// any legacy history bootstrap reads.
+pub(crate) async fn load_forge_positions_in<S, C>(
+    store: &S,
+    cx: &S::Context,
+    basis: &PublicationBasis,
+    cancelled: &C,
+) -> Result<CanonicalForgePositionState, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if cancelled() {
+        return Err(unavailable(RefusalCode::CancellationInProgress));
+    }
     let root_layout = resolve_forge_position_layout(store, cx, basis).await?;
-    load_forge_positions_for_layout(store, cx, basis, root_layout).await
+    if cancelled() {
+        return Err(unavailable(RefusalCode::CancellationInProgress));
+    }
+    load_forge_positions_for_layout_in(store, cx, basis, root_layout, cancelled).await
 }
 
 /// Load the exact selected forge-position frontier under an explicitly
-/// authenticated [`RootLayoutVersion`].
-pub async fn load_forge_positions_for_layout<S: AsyncAuthorityStore + ?Sized>(
+/// authenticated [`RootLayoutVersion`], honoring cancellation at every
+/// storage read boundary.
+pub(crate) async fn load_forge_positions_for_layout_in<S, C>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
     root_layout: fgit_types::layout::RootLayoutVersion,
-) -> Result<CanonicalForgePositionState, AdmissionError> {
+    cancelled: &C,
+) -> Result<CanonicalForgePositionState, AdmissionError>
+where
+    S: AsyncAuthorityStore + ?Sized,
+    C: Fn() -> bool + Sync,
+{
+    if cancelled() {
+        return Err(unavailable(RefusalCode::CancellationInProgress));
+    }
     let repository = basis.body().repository_id;
     let selected_root = basis.body().forge_position_root;
     if let Some(frame) =
         read_frame(store, cx, repository, POSITION_NAMESPACE, selected_root).await?
     {
+        if cancelled() {
+            return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
         let state = decode_body::<CanonicalForgePositionState>(&frame, POSITION_LIMITS)
             .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
         if state.repository_id() != repository
@@ -178,6 +212,9 @@ pub async fn load_forge_positions_for_layout<S: AsyncAuthorityStore + ?Sized>(
         }
         return Ok(state);
     }
+    if cancelled() {
+        return Err(unavailable(RefusalCode::CancellationInProgress));
+    }
     if root_layout.commits_authority_forge_position_merkle() {
         return Err(unavailable(RefusalCode::EvidenceMissing));
     }
@@ -185,13 +222,16 @@ pub async fn load_forge_positions_for_layout<S: AsyncAuthorityStore + ?Sized>(
     let mut roots = Vec::new();
     let mut walked = 0;
     loop {
+        if cancelled() {
+            return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
         let (predecessor, batch) = match read_history_step_async(
             store,
             cx,
             &successor,
             &mut walked,
             MAX_BOOTSTRAP_BATCHES,
-            &|| false,
+            cancelled,
         )
         .await
         .map_err(history_step_refusal)?
@@ -233,7 +273,13 @@ pub async fn load_forge_positions_for_layout<S: AsyncAuthorityStore + ?Sized>(
         .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
     let mut events_seen = 0_usize;
     for event_root in roots.into_iter().rev() {
+        if cancelled() {
+            return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
         let events = read_events(store, cx, repository, event_root).await?;
+        if cancelled() {
+            return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
         events_seen = events_seen
             .checked_add(events.events.len())
             .filter(|count| *count <= MAX_EVENTS)
@@ -366,6 +412,17 @@ pub(super) fn body_key(
     key.extend_from_slice(&digest.algorithm().code_point().to_be_bytes());
     key.extend_from_slice(digest.bytes().as_bytes());
     ImmutableKey::new(key).map_err(|_| unavailable(RefusalCode::EvidenceInvalid))
+}
+
+#[cfg(test)]
+pub(super) fn configuration_key(root: Digest) -> ImmutableKey {
+    fgit_authority::body_key_for_id(&fgit_types::InternalObjectId::new(
+        root.algorithm(),
+        fgit_crypto::IdentityDomain::RepositoryConfiguration.domain_tag(),
+        fgit_types::CANONICAL_CODEC_VERSION,
+        *root.bytes(),
+    ))
+    .unwrap()
 }
 
 pub(super) async fn read_frame<S: AsyncAuthorityStore + ?Sized>(

@@ -296,7 +296,7 @@ where
     C: Fn() -> bool + Sync,
 {
     checkpoint(cancelled)?;
-    let positions = storage::load_forge_positions(store, cx, basis).await?;
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     checkpoint(cancelled)?;
     let aggregate = AggregateId::PullRequest(number);
     let Some(frontier) = positions.entry(storage::aggregate_label(aggregate)?) else {

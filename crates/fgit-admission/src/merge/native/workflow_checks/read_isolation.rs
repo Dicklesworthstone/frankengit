@@ -28,6 +28,7 @@ struct Store {
     memory: MemoryAuthorityStore,
     missing: Mutex<Option<ImmutableKey>>,
     reads: AtomicUsize,
+    read_keys: Mutex<Vec<ImmutableKey>>,
 }
 impl AsyncAuthorityStore for Store {
     type Context = ();
@@ -51,6 +52,7 @@ impl AsyncAuthorityStore for Store {
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        self.read_keys.lock().unwrap().push(key.clone());
         if self.missing.lock().unwrap().as_ref() == Some(key) {
             return std::future::ready(Ok(ImmutableRead::Absent));
         }
@@ -106,6 +108,7 @@ impl Fixture {
             memory: MemoryAuthorityStore::new(StoreInstanceId::from_raw(0xc4ec)),
             missing: Mutex::new(None),
             reads: AtomicUsize::new(0),
+            read_keys: Mutex::new(Vec::new()),
         };
         let repository = RepositoryId::from_bytes([0x34; 16]);
         let check = NativeWorkflowCheck {
@@ -164,6 +167,7 @@ impl Fixture {
         fgit_authority::initialize_repository(&store.memory, &key, &head).unwrap();
         let basis = run(crate::read_basis_async(&store, &(), &key)).unwrap().0;
         store.reads.store(0, Ordering::Relaxed);
+        store.read_keys.lock().unwrap().clear();
         Self {
             store,
             basis,
@@ -191,11 +195,20 @@ fn refuses<T: std::fmt::Debug>(result: Result<T, AdmissionError>, code: RefusalC
 fn selected_observation_is_readable_without_any_outbox_body_in_both_native_domains() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format, 1);
+        let config_key = storage::configuration_key(fixture.basis.body().configuration_root);
         assert_eq!(
             fixture.read(fixture.check.id(), &|| false).unwrap(),
             Some(fixture.check.clone())
         );
-        assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 3);
+        let read_keys = fixture.store.read_keys.lock().unwrap().clone();
+        assert_eq!(read_keys.first(), Some(&config_key));
+        assert_eq!(read_keys.get(2), Some(&fixture.event_key));
+        assert!(
+            !read_keys
+                .iter()
+                .any(|key| key.as_bytes().starts_with(delivery::OUTBOX_NAMESPACE))
+        );
         assert_eq!(
             fixture.read(fixture.check.id(), &|| false).unwrap(),
             Some(fixture.check.clone())
@@ -206,10 +219,14 @@ fn selected_observation_is_readable_without_any_outbox_body_in_both_native_domai
 #[test]
 fn an_absent_observation_needs_only_the_selected_frontier() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256, 1);
+    let config_key = storage::configuration_key(fixture.basis.body().configuration_root);
     let mut other = fixture.check.clone();
     other.actor = PrincipalId::from_bytes([99; 16]);
     assert_eq!(fixture.read(other.id(), &|| false).unwrap(), None);
-    assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 2);
+    let read_keys = fixture.store.read_keys.lock().unwrap().clone();
+    assert_eq!(read_keys.first(), Some(&config_key));
+    assert!(!read_keys.contains(&fixture.event_key));
 }
 
 #[test]
@@ -225,11 +242,15 @@ fn a_missing_selected_event_is_not_an_absent_observation() {
 #[test]
 fn an_immutable_observation_cannot_claim_multiple_events() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256, 2);
+    let config_key = storage::configuration_key(fixture.basis.body().configuration_root);
     refuses(
         fixture.read(fixture.check.id(), &|| false),
         RefusalCode::EvidenceInvalid,
     );
-    assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 2);
+    let read_keys = fixture.store.read_keys.lock().unwrap().clone();
+    assert_eq!(read_keys.first(), Some(&config_key));
+    assert!(!read_keys.contains(&fixture.event_key));
 }
 
 #[test]
@@ -247,4 +268,29 @@ fn cancellation_before_or_after_frontier_selection_does_not_read_the_event() {
         RefusalCode::CancellationInProgress,
     );
     assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 1);
+    assert!(
+        !fixture
+            .store
+            .read_keys
+            .lock()
+            .unwrap()
+            .contains(&fixture.event_key)
+    );
+    fixture.store.reads.store(0, Ordering::Relaxed);
+    fixture.store.read_keys.lock().unwrap().clear();
+    refuses(
+        fixture.read(fixture.check.id(), &|| {
+            fixture.store.reads.load(Ordering::Relaxed) >= 2
+        }),
+        RefusalCode::CancellationInProgress,
+    );
+    assert_eq!(fixture.store.reads.load(Ordering::Relaxed), 2);
+    assert!(
+        !fixture
+            .store
+            .read_keys
+            .lock()
+            .unwrap()
+            .contains(&fixture.event_key)
+    );
 }

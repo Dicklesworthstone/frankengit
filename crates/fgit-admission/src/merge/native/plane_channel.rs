@@ -261,7 +261,7 @@ where
     };
     let aggregate = AggregateId::PlaneChannelKey(plane_key_id);
     let stream = storage::aggregate_label(aggregate)?;
-    let positions = storage::load_forge_positions(store, cx, basis).await?;
+    let positions = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
     let Some(entry) = positions.entry(stream) else {
         return Ok(None);
     };
