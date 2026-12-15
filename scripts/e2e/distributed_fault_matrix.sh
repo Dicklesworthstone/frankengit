@@ -165,8 +165,10 @@ if [[ "$PROD_RC_A" -eq 0 && "$PROD_RC_B" -eq 0 ]]; then
     fi
     fge_assert_eq "FG-036B-PROD-${fmt}-STALE" true "$(prod_field "$PROD_SUMMARY_A" "$fmt" stale_push_refused_after_sigcont)" \
       "$fmt: resumed SIGSTOPped cell refuses stale push"
+    fge_assert_eq "FG-036B-PROD-${fmt}-REPLAY" true "$(prod_field "$PROD_SUMMARY_A" "$fmt" idempotent_issue_replay_ok)" \
+      "$fmt: cross-cell idempotent issue replay returns exact original tx_id, decision_sequence, and RCR"
     fge_assert_eq "FG-036B-PROD-${fmt}-OUTCOME" true "$(prod_field "$PROD_SUMMARY_A" "$fmt" fg_outcome_recovered)" \
-      "$fmt: fg outcome recovers committed cross-cell issue key after SIGKILL"
+      "$fmt: fg outcome recovers exact committed cross-cell tx_id, decision_sequence, and RCR after SIGKILL"
     fge_assert_eq "FG-036B-PROD-${fmt}-FSCK" true "$(prod_field "$PROD_SUMMARY_A" "$fmt" survivor_fsck_strict)" \
       "$fmt: surviving cell clone passes git fsck --strict after Cell 1 SIGKILL"
     fge_assert_eq "FG-036B-PROD-${fmt}-COLD" true "$(prod_field "$PROD_SUMMARY_A" "$fmt" cold_restart_fsck_strict)" \

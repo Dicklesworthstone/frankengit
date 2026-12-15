@@ -350,6 +350,17 @@ def run_format(fg: str, obj_format: str, seed: int) -> dict:
                 idempotency_key=issue_key,
             )
             require(st == 200, f"issue open on Cell 2 during Cell 1 pause failed: {st} {issue_body}")
+            issue_json = json.loads(issue_body)
+            require(
+                issue_json.get("type") == "issue_publication"
+                and issue_json.get("outcome") == "committed"
+                and isinstance(issue_json.get("tx_id"), str)
+                and bool(issue_json["tx_id"])
+                and isinstance(issue_json.get("decision_sequence"), int)
+                and isinstance(issue_json.get("repository_commit_id"), str)
+                and bool(issue_json["repository_commit_id"]),
+                f"issue open on Cell 2 returned malformed publication receipt: {issue_json}",
+            )
 
             if stopped_verified:
                 require(linux_proc_state(cell1.pid) == "T", "Cell 1 must remain kernel-stopped during Cell 2 writes")
@@ -376,6 +387,14 @@ def run_format(fg: str, obj_format: str, seed: int) -> dict:
             )
             require(st_retry == 200, f"idempotent issue replay on Cell 1 failed: {st_retry} {retry_body}")
             retry_json = json.loads(retry_body)
+            require(
+                retry_json.get("type") == "issue_publication"
+                and retry_json.get("outcome") == "committed"
+                and retry_json.get("tx_id") == issue_json["tx_id"]
+                and retry_json.get("decision_sequence") == issue_json["decision_sequence"]
+                and retry_json.get("repository_commit_id") == issue_json["repository_commit_id"],
+                f"idempotent issue replay on Cell 1 diverged from Cell 2 decision: orig={issue_json} replay={retry_json}",
+            )
 
             # 4) Abrupt SIGKILL on Cell 1; surviving Cell 2 commits & serves clean fsck clone.
             cell1_pid = cell1.pid
@@ -417,8 +436,16 @@ def run_format(fg: str, obj_format: str, seed: int) -> dict:
             )
             outcome_json = json.loads(outcome_raw)
             require(
-                "commit" in outcome_raw.lower() or "committed" in outcome_raw.lower(),
-                f"fg outcome failed to recover committed issue key: {outcome_json}",
+                outcome_json.get("type") == "transaction_outcome"
+                and outcome_json.get("state") == "committed"
+                and outcome_json.get("terminal") is True
+                and outcome_json.get("read_only") is True
+                and outcome_json.get("request_reexecuted") is False
+                and outcome_json.get("transaction", {}).get("tx_id") == issue_json["tx_id"]
+                and outcome_json.get("decision", {}).get("kind") == "committed"
+                and outcome_json.get("decision", {}).get("decision_sequence") == issue_json["decision_sequence"]
+                and outcome_json.get("decision", {}).get("repository_commit_id") == issue_json["repository_commit_id"],
+                f"fg outcome failed to recover exact committed issue decision: expected_tx={issue_json['tx_id']} got={outcome_json}",
             )
 
             cell3 = LiveCell(fg, node, root, grants, 3)
@@ -448,7 +475,7 @@ def run_format(fg: str, obj_format: str, seed: int) -> dict:
                 "race_typed_refusals": len(losers),
                 "sigstop_kernel_t_verified": stopped_verified,
                 "stale_push_refused_after_sigcont": True,
-                "idempotent_issue_replay_ok": retry_json.get("type") is not None or st_retry == 200,
+                "idempotent_issue_replay_ok": True,
                 "fg_outcome_recovered": True,
                 "survivor_fsck_strict": True,
                 "cold_restart_fsck_strict": True,
