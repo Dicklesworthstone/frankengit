@@ -325,13 +325,16 @@ checksum and EOF validate; neither tentative metadata nor an object placement
 publishes final authority. The quarantined node is closed, reopened, verified
 again and closed again.
 
-During placement, consecutive commit, tree and tag records share a directory
-sync after each staged file has been synced. A group holds at most 32 records
-and 1 MiB of payload. A larger metadata record is placed alone under the
-existing 32 MiB per-object ceiling. Restore holds the publication lease
-through each group's placement and byte-for-byte readback. It finishes the
-current group before streaming a blob and drains the last group after the
-archive scan.
+During placement, commit, tree and tag records share a directory sync after
+each staged file has been synced. A group holds at most 32 records and 1 MiB
+of payload. A larger metadata record is placed alone under the existing
+32 MiB per-object ceiling. The decoder checks every record in native ID order.
+Intervening blobs stream directly to private staging and are read back
+immediately while the bounded metadata group stays in memory. Consequently
+the private files can appear in a different order from the archive. Each
+blob and each metadata group holds a shared publication lease through
+placement and readback. The final group drains after the archive scan.
+
 A failed group can leave verified objects in quarantine for a checked retry.
 It cannot publish the destination head.
 

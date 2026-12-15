@@ -1,7 +1,7 @@
-//! Bounded placement of consecutive metadata records in restore quarantine.
+//! Bounded placement of ordered metadata records in restore quarantine.
 //! Archive order is native identity order. Never sort or deduplicate a damaged
 //! stream here. Blobs keep their independent streaming admission and readback.
-use super::{Deadline, OneNode, RecordHeader, payload, verify_stored};
+use super::{Deadline, OneNode, RecordHeader, payload, restore_live, verify_stored};
 use crate::NodeRequestContext;
 use fgit_crypto::GitObjectKind;
 use fgit_object_fabric::fabric::VerifiedObject;
@@ -37,7 +37,51 @@ impl<'a> MetadataBatch<'a> {
         }
     }
 
-    pub(super) fn push(&mut self, record: RecordHeader, body: &mut dyn Read) -> Result<(), String> {
+    /// The decoder checks strict identity order across all records. Its
+    /// metadata subsequence is already ordered, even with intervening blobs.
+    /// Keep only verified metadata pending. No blob borrows the group budget.
+    pub(super) fn place(
+        &mut self,
+        record: RecordHeader,
+        body: &mut dyn Read,
+        maximum_blob: u64,
+    ) -> Result<(), String> {
+        let mut live = restore_live(self.request, self.deadline);
+        if !live() {
+            return Err("restore placement interrupted".into());
+        }
+        if record.kind != GitObjectKind::Blob {
+            return self.push(record, body);
+        }
+        let _lease = self
+            .node
+            .try_object_publication_lease()
+            .map_err(|error| error.into_node_refusal().to_string())?;
+        let stored = self
+            .node
+            .put_git_blob_stream(
+                record.oid,
+                record.length,
+                record.commitment,
+                maximum_blob,
+                body,
+                &mut live,
+            )
+            .map_err(|error| error.to_string())?;
+        if stored.identity() != record.oid {
+            return Err("restored blob changed identity".into());
+        }
+        verify_stored(
+            self.node,
+            record,
+            None,
+            maximum_blob,
+            self.deadline,
+            self.request,
+        )
+    }
+
+    fn push(&mut self, record: RecordHeader, body: &mut dyn Read) -> Result<(), String> {
         self.deadline.in_request(self.request)?;
         if record.kind == GitObjectKind::Blob {
             return Err("blob payload requires streaming custody".into());
@@ -88,16 +132,10 @@ impl<'a> MetadataBatch<'a> {
             .node
             .try_object_publication_lease()
             .map_err(|error| error.into_node_refusal().to_string())?;
-        // Charge the runtime checkpoint per bounded group. The fabric polls
-        // repeatedly per file, so observe cancellation and the same deadline
-        // there without multiplying the request's poll cost by its I/O steps.
-        let authority = self.request.authority();
-        let native = authority.attached_native_cx();
-        let result = self.node.put_verified_git_objects(&self.objects, &mut || {
-            self.deadline.in_request(self.request).is_ok()
-                && !authority.is_cancel_requested()
-                && native.as_ref().is_none_or(|cx| !cx.is_cancel_requested())
-        });
+        let result = self.node.put_verified_git_objects(
+            &self.objects,
+            &mut restore_live(self.request, self.deadline),
+        );
         // The fabric has drained and settled its obligations, including on
         // refusal. No further record can be admitted before readback.
         result.map_err(|error| error.to_string())?;

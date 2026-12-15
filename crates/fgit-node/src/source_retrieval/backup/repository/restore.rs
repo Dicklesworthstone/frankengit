@@ -227,6 +227,18 @@ fn config(root: &Path, archive: &StreamHeader, profile: Profile) -> Result<NodeC
             .with_runtime_budgets(profile.node_budgets()?),
     )
 }
+// The fabric checks around every read, write and sync. Observe cancellation
+// and the command deadline without charging a database poll per I/O step.
+fn restore_live(request: &crate::NodeRequestContext, deadline: Deadline) -> impl Fn() -> bool + '_ {
+    let authority = request.authority();
+    let native = authority.attached_native_cx();
+    move || {
+        deadline.in_request(request).is_ok()
+            && !authority.is_cancel_requested()
+            && native.as_ref().is_none_or(|cx| !cx.is_cancel_requested())
+    }
+}
+
 fn verify_stored(
     node: &OneNode,
     record: RecordHeader,
@@ -236,6 +248,7 @@ fn verify_stored(
     request: &crate::NodeRequestContext,
 ) -> Result<(), String> {
     if record.kind == GitObjectKind::Blob {
+        let live = restore_live(request, deadline);
         let mut body = BlobReader::open(node, record.oid, maximum_blob, deadline, request)?;
         if body.length() != record.length || body.commitment() != record.commitment {
             return Err(format!("restored blob envelope changed: {}", record.oid));
@@ -247,6 +260,9 @@ fn verify_stored(
             .map_err(|_| "restored blob verification buffer allocation failed")?;
         buffer.resize(buffer_bytes, 0);
         loop {
+            if !live() {
+                return Err("restore blob readback interrupted".into());
+            }
             match body.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(_) => {}
@@ -293,7 +309,7 @@ fn graph_from_archive<R: Read + std::io::Seek>(
     deadline: Deadline,
 ) -> Result<GraphReport, String> {
     deadline.check()?;
-    let request = node.request_context();
+    let request = node.session_request_context_with_timeout(deadline.remaining()?);
     let selected = node
         .runtime()
         .block_on(node.materialize_admission_in(&request))
@@ -311,7 +327,7 @@ fn graph_from_archive<R: Read + std::io::Seek>(
     if objects.len() != archive.header().objects {
         return Err("archive inventory does not equal the authority-selected object set".into());
     }
-    let mut checkpoint = || deadline.in_request(&request).is_ok();
+    let mut checkpoint = restore_live(&request, deadline);
     let mut graph = ObjectGraphAudit::new(
         objects,
         archive.header().identity.format,
@@ -357,32 +373,7 @@ fn graph_from_archive<R: Read + std::io::Seek>(
             if !objects.contains(&record.oid) {
                 return Err("archive inventory changed before placement".into());
             }
-            if record.kind == GitObjectKind::Blob {
-                metadata.flush()?;
-                let stored = node
-                    .put_git_blob_stream(
-                        record.oid,
-                        record.length,
-                        record.commitment,
-                        profile.transfer.max_blob_bytes,
-                        body,
-                        &mut checkpoint,
-                    )
-                    .map_err(|e| e.to_string())?;
-                if stored.identity() != record.oid {
-                    return Err("restored blob changed identity".into());
-                }
-                verify_stored(
-                    node,
-                    record,
-                    None,
-                    profile.transfer.max_blob_bytes,
-                    deadline,
-                    &request,
-                )?;
-            } else {
-                metadata.push(record, body)?;
-            }
+            metadata.place(record, body, profile.transfer.max_blob_bytes)?;
             deadline.in_request(&request)
         })?;
         metadata.flush()?;

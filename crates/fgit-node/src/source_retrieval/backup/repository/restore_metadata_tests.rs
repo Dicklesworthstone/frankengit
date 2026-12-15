@@ -187,3 +187,121 @@ fn cancelled_or_gc_fenced_flush_refuses_and_a_fresh_retry_reuses_verified_files(
         }
     });
 }
+
+fn blob_record(node: &OneNode, bytes: Vec<u8>) -> (RecordHeader, Vec<u8>) {
+    let kind = GitObjectKind::Blob;
+    let object = node.verified_git_object(kind, bytes.clone()).unwrap();
+    (
+        RecordHeader {
+            oid: object.identity(),
+            kind,
+            length: bytes.len() as u64,
+            commitment: object.envelope().payload_commitment(),
+        },
+        bytes,
+    )
+}
+
+#[test]
+fn streamed_blobs_do_not_fragment_the_ordered_metadata_group() {
+    in_both_formats(|node| {
+        let request = node.request_context();
+        let mut batch = MetadataBatch::new(node, &request, Profile::default().start());
+        let mut inputs = records(node, MAX_RECORDS + 1, 256);
+        inputs.push(blob_record(node, Vec::new()));
+        inputs.push(blob_record(node, vec![0x42; 2 * 64 * 1024 + 1]));
+        inputs.sort_unstable_by_key(|(record, _)| record.oid);
+        let mut pending = Vec::new();
+        let mut interleaved = false;
+        for (record, bytes) in &inputs {
+            let mut input = bytes.as_slice();
+            batch.place(*record, &mut input, record.length).unwrap();
+            assert!(input.is_empty());
+            if record.kind == GitObjectKind::Blob {
+                interleaved |= !pending.is_empty();
+                assert_eq!(node.read_git_object(record.oid).unwrap().payload(), bytes);
+            } else {
+                if pending.len() == MAX_RECORDS {
+                    for oid in pending.drain(..) {
+                        assert!(node.read_git_object(oid).is_ok());
+                    }
+                }
+                pending.push(record.oid);
+            }
+            assert_eq!(batch.bytes, pending.len() * 256);
+            assert_eq!(batch.objects.len(), pending.len());
+            if let Some(&oid) = pending.first() {
+                assert!(node.read_git_object(oid).is_err());
+            }
+        }
+        assert!(interleaved);
+        assert_eq!(pending.len(), 1);
+        batch.flush().unwrap();
+        for (record, bytes) in inputs {
+            assert_eq!(node.read_git_object(record.oid).unwrap().payload(), bytes);
+        }
+    });
+}
+
+#[test]
+fn interrupted_blob_cannot_publish_pending_metadata_and_retry_rechecks_custody() {
+    struct Interrupt<'a> {
+        node: &'a OneNode,
+        request: &'a NodeRequestContext,
+        input: &'a [u8],
+    }
+    impl Read for Interrupt<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            assert!(self.node.try_object_gc_lease().is_err());
+            let read = self.input.read(out)?;
+            self.request.cancel();
+            Ok(read)
+        }
+    }
+    in_both_formats(|node| {
+        let (blob, bytes) = blob_record(node, vec![0x73; 128 * 1024 + 1]);
+        let (tag, tag_bytes) = records(node, 1, 256).pop().unwrap();
+        let request = node.request_context();
+        let mut batch = MetadataBatch::new(node, &request, Profile::default().start());
+        batch.place(tag, &mut tag_bytes.as_slice(), 0).unwrap();
+        let mut reader = Interrupt {
+            node,
+            request: &request,
+            input: &bytes,
+        };
+        assert!(batch.place(blob, &mut reader, blob.length).is_err());
+        assert!(reader.input.len() < bytes.len() && !reader.input.is_empty());
+        assert!(batch.flush().is_err());
+        assert!(node.read_git_object(blob.oid).is_err());
+        assert!(node.read_git_object(tag.oid).is_err());
+
+        let retry = node.request_context();
+        let mut batch = MetadataBatch::new(node, &retry, Profile::default().start());
+        {
+            let _gc = node.try_object_gc_lease().unwrap();
+            let mut input = bytes.as_slice();
+            assert!(batch.place(blob, &mut input, blob.length).is_err());
+            assert_eq!(input.len(), bytes.len());
+        }
+        let mut wrong = blob;
+        wrong.commitment[0] ^= 1;
+        assert!(
+            batch
+                .place(wrong, &mut bytes.as_slice(), blob.length)
+                .is_err()
+        );
+        assert!(
+            batch
+                .place(blob, &mut bytes.as_slice(), blob.length - 1)
+                .is_err()
+        );
+        assert!(node.read_git_object(blob.oid).is_err());
+        batch.place(tag, &mut tag_bytes.as_slice(), 0).unwrap();
+        batch
+            .place(blob, &mut bytes.as_slice(), blob.length)
+            .unwrap();
+        batch.flush().unwrap();
+        assert_eq!(node.read_git_object(blob.oid).unwrap().payload(), bytes);
+        assert_eq!(node.read_git_object(tag.oid).unwrap().payload(), tag_bytes);
+    });
+}
