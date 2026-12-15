@@ -32,10 +32,13 @@ import tempfile
 import time
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import perf_transport as transport
+
+Sample = int | Fraction
 
 REQUIRED_COLUMNS = [
     "id",
@@ -83,8 +86,8 @@ class TargetRow:
 class RowMeasurement:
     row: TargetRow
     unit: str
-    pass_a1_samples: list[int]
-    pass_a2_samples: list[int]
+    pass_a1_samples: list[Sample]
+    pass_a2_samples: list[Sample]
     oracle_ok: bool
     oracle_detail: str
     extra: dict[str, Any] = field(default_factory=dict)
@@ -129,8 +132,36 @@ def load_performance_targets(tsv_path: Path) -> list[TargetRow]:
     return rows
 
 
-def percentile_int(samples: list[int], pct: int) -> int:
-    """Nearest-rank integer percentile over non-empty integer samples."""
+def byte_percent(observed: int, reference: int) -> Fraction:
+    """Keep byte counts exact through sorting and comparison, including ties."""
+    if any(type(n) is not int or not 0 < n < 1 << 64 for n in (observed, reference)):
+        raise transport.Incomplete("missing or out-of-range byte measurement")
+    return Fraction(100 * observed, reference)
+
+
+def paired_clone_percent(observation: dict) -> Fraction:
+    served = observation["fg"]
+    matched = observation["upstream_same_requests"]
+    fields = ("method", "protocol", "request_bytes", "request_sha256")
+
+    def sequence(sample):
+        return [tuple(request[key] for key in fields) for request in sample["requests_detail"]]
+
+    if not served["requests_detail"] or sequence(served) != sequence(matched):
+        raise transport.Incomplete("clone replay changed the measured requests")
+    return byte_percent(served["http_bytes"], matched["http_bytes"])
+
+
+def json_percent(value: Fraction) -> float:
+    # Numeric JSON fields are for display. Each ratio also carries its original
+    # byte counts, so a reader can reproduce decisions beyond float precision.
+    if not isinstance(value, Fraction):
+        raise TypeError(f"unsupported benchmark value {type(value).__name__}")
+    return float(value)
+
+
+def percentile_int(samples: list[Sample], pct: int) -> Sample:
+    """Return the observed sample at the nearest rank without interpolation."""
     if not samples:
         raise ValueError("percentile requires at least one sample")
     ordered = sorted(samples)
@@ -138,7 +169,7 @@ def percentile_int(samples: list[int], pct: int) -> int:
     return ordered[min(rank - 1, len(ordered) - 1)]
 
 
-def summarize_samples(samples: list[int]) -> dict[str, int]:
+def summarize_samples(samples: list[Sample]) -> dict[str, Sample]:
     ordered = sorted(samples)
     return {
         "count": len(ordered),
@@ -150,7 +181,7 @@ def summarize_samples(samples: list[int]) -> dict[str, int]:
     }
 
 
-def compute_aa_noise(pass_a1: list[int], pass_a2: list[int]) -> dict[str, Any]:
+def compute_aa_noise(pass_a1: list[Sample], pass_a2: list[Sample]) -> dict[str, Any]:
     """Compare two identical A-A passes to quantify host measurement spread."""
     s1 = summarize_samples(pass_a1)
     s2 = summarize_samples(pass_a2)
@@ -165,7 +196,7 @@ def compute_aa_noise(pass_a1: list[int], pass_a2: list[int]) -> dict[str, Any]:
     }
 
 
-def evaluate_threshold(row: TargetRow, combined_stats: dict[str, int], extra: dict[str, Any]) -> tuple[bool, str]:
+def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra: dict[str, Any]) -> tuple[bool, str]:
     """Evaluate a row's declarative TSV threshold string against measured stats.
 
     Supports:
@@ -323,6 +354,25 @@ def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record
                 **transport.response_totals(meter.messages))
 
 
+def listener_drain(output: bytes, expected_requests: int | None) -> dict:
+    """The continuous listener emits one terminal receipt after readiness."""
+    try:
+        receipt = json.loads(output)
+    except ValueError as error:
+        raise transport.Incomplete("missing or malformed HTTP drain receipt") from error
+    if (not isinstance(receipt, dict) or receipt.get("type") != "smart_http_drained"
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1):
+        raise transport.Incomplete("unexpected HTTP drain receipt")
+    keys = ("accepted", "completed_transports", "refused_transports")
+    accepted, completed, refused = counts = [receipt.get(key) for key in keys]
+    if (any(type(n) is not int or not 0 <= n < 1 << 64 for n in counts)
+            or accepted != completed + refused):
+        raise transport.Incomplete("unbalanced HTTP drain receipt")
+    if expected_requests is not None and (refused or completed != expected_requests):
+        raise transport.Incomplete("HTTP drain differs from measured clone traffic")
+    return receipt
+
+
 class SmartHttpHarness:
     def __init__(self, fg_bin: Path, store: Path, tenant: str, repo_id: str, obj_format: str, incarnation: str, work: Path):
         work.mkdir(parents=True, exist_ok=True)
@@ -355,11 +405,12 @@ class SmartHttpHarness:
         # Keep the listening receipt separate from diagnostic output. The
         # latter must not block a busy listener on an unread pipe.
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, start_new_session=True)
+        self.expected_requests = None
         try:
             self.url = self._wait_ready()
             transport.loopback(self.url)
         except BaseException:
-            self.close()
+            self._stop()
             raise
 
     def _wait_ready(self) -> str:
@@ -377,19 +428,25 @@ class SmartHttpHarness:
                     if line.startswith(b"{"):
                         rec = json.loads(line)
                         if rec.get("type") == "smart_http_listening":
+                            self.after_ready = buf
                             return rec["url"]
         raise transport.Incomplete("fg listener did not signal readiness")
 
-    def close(self) -> None:
+    def _stop(self) -> bytes:
         try:
             self.stop_file.write_text("stop\n", encoding="utf-8")
-            self.proc.communicate(timeout=10)
-            if self.proc.returncode:
-                raise transport.Incomplete(f"fg listener exited {self.proc.returncode}")
+            output, _ = self.proc.communicate(timeout=10)
+            return output
         finally:
             if self.proc.poll() is None:
                 os.killpg(self.proc.pid, signal.SIGKILL)
                 self.proc.communicate(timeout=5)
+
+    def close(self) -> None:
+        output = self._stop()
+        if self.proc.returncode:
+            raise transport.Incomplete(f"fg listener exited {self.proc.returncode}")
+        self.drain = listener_drain(self.after_ready + output, self.expected_requests)
 
 
 def measure_all_targets(
@@ -417,8 +474,8 @@ def measure_all_targets(
     expected_tip = git.run(["rev-parse", "refs/heads/main"], cwd=src_sha1_git)[1].strip()
 
     # Storage buckets per row for pass A1 and pass A2.
-    samples_a1: dict[str, list[int]] = {r.row_id: [] for r in rows}
-    samples_a2: dict[str, list[int]] = {r.row_id: [] for r in rows}
+    samples_a1: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
+    samples_a2: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
     oracle_ok: dict[str, bool] = {r.row_id: True for r in rows}
     oracle_detail: dict[str, str] = {r.row_id: "" for r in rows}
     extra: dict[str, dict[str, Any]] = {r.row_id: {} for r in rows}
@@ -462,7 +519,7 @@ def measure_all_targets(
 
         # PERF-010: Storage footprint amplification (on-disk fg store / packed .git objects) + fg estimate parity.
         stored = transport.storage_counts(store_sha1)
-        amp_x100 = round(stored["logical_bytes"] * 100 / baseline["logical_bytes"])
+        amplification = byte_percent(stored["logical_bytes"], baseline["logical_bytes"])
         _, est_out, _, _ = run_cmd([str(fg_bin), "estimate", str(src_sha1_git), "--json"])
         estimate = parse_json_line(est_out, "fg estimate")
         extra["PERF-010"].setdefault("footprints", []).append({
@@ -490,17 +547,23 @@ def measure_all_targets(
                                             expected_tip, expected_sha1_oids, replay=sequence)
                 record = {"pass": pass_idx, "iteration": i, "upstream": upstream, "fg": served,
                           "upstream_same_requests": matched,
-                          "same_request_ratio_pct": round(served["http_bytes"] * 100 / matched["http_bytes"], 4),
+                          "negotiated_ratio_pct": byte_percent(served["http_bytes"], upstream["http_bytes"]),
                           "source_tip": expected_tip, "objects": len(expected_sha1_oids)}
+                record["same_request_ratio_pct"] = paired_clone_percent(record)
                 if i == 0:
                     record["fg_warm"] = clone_observation(
                         git, clients / "warm", exchange, expected_tip, expected_sha1_oids)
-                extra["PERF-002"].setdefault("observations", []).append(record)
+                cold.expected_requests = served["requests"] + record.get("fg_warm", {}).get("requests", 0)
                 bucket["PERF-001"].append(served["clone_ms"])
-                bucket["PERF-002"].append(round(served["http_bytes"] * 100 / upstream["http_bytes"]))
-        bucket["PERF-010"].append(amp_x100)
+                bucket["PERF-002"].append(record["same_request_ratio_pct"])
+            record["fg_drain"] = cold.drain
+            extra["PERF-002"].setdefault("observations", []).append(record)
+        bucket["PERF-010"].append(amplification)
         oracle_detail["PERF-001"] = "Fresh client and server, fsck, main tip and exact reachable OIDs"
-        oracle_detail["PERF-002"] = "All HTTP response octets from discovery through clone, excluding TCP/IP"
+        oracle_detail["PERF-002"] = (
+            "HTTP response octets from discovery through clone over identical requests, excluding TCP/IP. "
+            "The independently negotiated Git clone is a separate control."
+        )
         with ExitStack() as servers:
             srv1 = servers.enter_context(closing(SmartHttpHarness(
                 fg_bin, store_sha1, TENANT_HEX, repo_sha1_id, "sha1", inc1, pass_dir)))
@@ -941,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
                     "limits": limits,
                     "raw_samples_a1": m.pass_a1_samples,
                     "raw_samples_a2": m.pass_a2_samples,
+                    **({"extra": m.extra} if m.unit == "pct" else {}),
                     "metric": m.row.metric,
                     "claim_class": m.row.claim_class,
                     "unit": m.unit,
@@ -950,7 +1014,7 @@ def main(argv: list[str] | None = None) -> int:
                     "threshold_ok": thresh_ok,
                     "verdict": verdict,
                 },
-                sort_keys=True,
+                sort_keys=True, default=json_percent,
             )
         )
 
@@ -982,7 +1046,8 @@ def main(argv: list[str] | None = None) -> int:
         "rows": row_reports,
     }
 
-    args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True, default=json_percent) + "\n",
+                             encoding="utf-8")
     args.out_ndjson.write_text("\n".join(ndjson_lines) + "\n", encoding="utf-8")
 
     # Human-readable table on stdout for direct operator review.
@@ -990,9 +1055,12 @@ def main(argv: list[str] | None = None) -> int:
         f"FrankenGit single-node perf targets at {sha[:12]} "
         f"(fg sha256={fg_sha256[:12]}, git={transport.PIN}, hw={hw['cpu_cores']}c/{hw['ram_gib']}GiB):"
     )
+    def display(value):
+        return f"{float(value):.4f}" if isinstance(value, Fraction) else str(value)
+
     for rec in row_reports:
-        s = rec["stats"]
-        aa = rec["aa_control"]
+        s = {key: display(value) for key, value in rec["stats"].items()}
+        aa = {key: display(value) for key, value in rec["aa_control"].items()}
         print(
             f"  {rec['id']} [{rec['verdict']:18s}] {rec['metric']:38s} "
             f"p50={s['p50']}{rec['unit']} p95={s['p95']}{rec['unit']} p99={s['p99']}{rec['unit']} "

@@ -23,6 +23,7 @@ USER_AGENT = "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit
 MAX_RESPONSE = 32 << 20
 MAX_HEADER = 65536
 MAX_REQUESTS = 16
+EXCHANGE_TIMEOUT = 10
 
 
 class Incomplete(RuntimeError):
@@ -301,10 +302,30 @@ def fg_response(url: str, token: str):
             request += ("Content-Type: application/x-git-upload-pack-request\r\n"
                         "Accept: application/x-git-upload-pack-result\r\n"
                         f"Content-Length: {len(body)}\r\n")
-        with socket.create_connection(("127.0.0.1", endpoint.port), timeout=10) as connection:
-            connection.sendall((request + "\r\n").encode() + body)
-            with connection.makefile("rb") as stream:
-                return stream.read(MAX_RESPONSE + 1)
+        # An idle timeout renews on every trickle of bytes. Use one deadline
+        # across connect, write and all reads so a busy listener can drain.
+        deadline = time.monotonic() + EXCHANGE_TIMEOUT
+
+        def remaining():
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise Incomplete("clone exchange exceeded its deadline")
+            return budget
+
+        try:
+            with socket.create_connection(("127.0.0.1", endpoint.port), timeout=remaining()) as connection:
+                connection.settimeout(remaining())
+                connection.sendall((request + "\r\n").encode() + body)
+                response = bytearray()
+                while len(response) <= MAX_RESPONSE:
+                    connection.settimeout(remaining())
+                    chunk = connection.recv(min(65536, MAX_RESPONSE + 1 - len(response)))
+                    if not chunk:
+                        return bytes(response)
+                    response.extend(chunk)
+                raise Incomplete("oversized clone response")
+        except TimeoutError as error:
+            raise Incomplete("clone exchange exceeded its deadline") from error
     return exchange
 
 
@@ -318,6 +339,8 @@ class CloneMeter:
         self.messages = []
         self.failure = None
         self.done = threading.Event()
+        self.active = threading.Condition()
+        self.client = None
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.listener.settimeout(0.1)
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}/repo.git"
@@ -336,7 +359,16 @@ class CloneMeter:
                     continue
                 with client, client.makefile("rb") as reader:
                     client.settimeout(10)
-                    self._request(client, reader)
+                    with self.active:
+                        if self.done.is_set():
+                            break
+                        self.client = client
+                        self.active.notify_all()
+                    try:
+                        self._request(client, reader)
+                    finally:
+                        with self.active:
+                            self.client = None
         except Exception as error:
             self.failure = error
         finally:
@@ -397,9 +429,23 @@ class CloneMeter:
 
     def __exit__(self, kind, exc, tb):
         self.done.set()
+        # Wake a pending header/body read even if the client still owns an
+        # open socket. The listener thread alone closes the accepted handle.
+        with self.active:
+            if self.client is not None:
+                try:
+                    self.client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    # A peer that already closed may have no connected socket.
+                    # We still require the worker to exit below.
+                    pass
         self.thread.join(28)
         if self.thread.is_alive():
             raise Incomplete("clone listener failed to drain")
+        if exc is not None:
+            if self.failure:
+                exc.add_note(f"clone listener stopped with {type(self.failure).__name__}")
+            return
         if self.failure:
             raise self.failure
         if kind is None and self.replay is not None and len(self.messages) != len(self.replay):

@@ -9,7 +9,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +24,105 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 class PerfTargetsUnitTests(unittest.TestCase):
+    def test_byte_thresholds_use_exact_order_statistics_and_never_round_down_a_miss(self):
+        rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / "registries/performance_targets.tsv")}
+        for name, limit in (("PERF-002", 160), ("PERF-010", 500)):
+            for denominator in (10000, 10**18):
+                exact = denominator * limit // 100
+                for offset in (-1, 0, 1):
+                    ratio = pt.byte_percent(exact + offset, denominator)
+                    stats = pt.summarize_samples([pt.byte_percent(limit - 1, 100),
+                                                  pt.byte_percent(limit + 1, 100), ratio])
+                    self.assertEqual(stats["p50"], Fraction(100 * (exact + offset), denominator))
+                    self.assertEqual(pt.evaluate_threshold(rows[name], stats, {})[0], offset <= 0)
+                    self.assertIsInstance(json.loads(json.dumps(stats, default=pt.json_percent))["p50"],
+                                          (float, int))
+        for bad in (0, -1, 2**64, True, 1.5):
+            with self.assertRaises(transport.Incomplete):
+                pt.byte_percent(1, bad)
+            with self.assertRaises(transport.Incomplete):
+                pt.byte_percent(bad, 1)
+
+    def test_egress_uses_the_replayed_clone_and_rejects_a_changed_request(self):
+        requests = [dict(method="GET", protocol="version=2", request_bytes=0, request_sha256="a"*64),
+                    dict(method="POST", protocol="version=2", request_bytes=48, request_sha256="b"*64)]
+        served = dict(http_bytes=16001, requests_detail=requests)
+        paired = dict(http_bytes=10000, requests_detail=requests)
+        natural = dict(http_bytes=12000, requests_detail=[requests[0], dict(requests[1], request_bytes=55)])
+        observation = dict(fg=served, upstream=natural, upstream_same_requests=paired)
+        self.assertEqual(pt.paired_clone_percent(observation), Fraction(16001, 100))
+        for altered in ([], requests[:1], requests[::-1], natural["requests_detail"],
+                        [requests[0], dict(requests[1], request_sha256="c"*64)],
+                        [requests[0], dict(requests[1], protocol="version=1")]):
+            paired["requests_detail"] = altered
+            with self.assertRaises(transport.Incomplete):
+                pt.paired_clone_percent(observation)
+
+    def test_interrupt_with_partial_request_reaps_listener_and_preserves_original_error(self):
+        with socket.socket() as client:
+            with self.assertRaisesRegex(InterruptedError, "owner stopped"):
+                with transport.CloneMeter(lambda *_: self.fail("request was incomplete")) as meter:
+                    client.connect(meter.listener.getsockname())
+                    client.sendall(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n")
+                    with meter.active:
+                        self.assertTrue(meter.active.wait_for(lambda: meter.client is not None, timeout=2))
+                    start = time.monotonic()
+                    raise InterruptedError("owner stopped")
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertFalse(meter.thread.is_alive())
+            self.assertEqual(meter.messages, [])
+
+    def test_server_shutdown_requires_one_balanced_drain_receipt(self):
+        valid = dict(type="smart_http_drained", schema_version=1, accepted=3,
+                     completed_transports=3, refused_transports=0)
+        line = json.dumps(valid).encode() + b"\n"
+        self.assertEqual(pt.listener_drain(line, 3), valid)
+        refused = dict(valid, completed_transports=2, refused_transports=1)
+        self.assertEqual(pt.listener_drain(json.dumps(refused).encode(), None), refused)
+        for invalid in (b"", line + line, b"{}", b"null", b"{",
+                        *(json.dumps(value).encode() for value in (
+                            refused, dict(valid, accepted=4), dict(valid, accepted=2),
+                            dict(valid, completed_transports=4, refused_transports=-1),
+                            dict(valid, refused_transports=False), dict(valid, schema_version=2)))):
+            with self.assertRaises(transport.Incomplete):
+                pt.listener_drain(invalid, 3)
+        with self.assertRaises(transport.Incomplete):
+            pt.listener_drain(line, 2)
+
+    def test_continuous_partial_response_cannot_extend_clone_deadline(self):
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"
+        with socket.create_server(("127.0.0.1", 0)) as server, ThreadPoolExecutor(1) as worker:
+            server.settimeout(2)
+            url = f"http://127.0.0.1:{server.getsockname()[1]}/repo.git"
+            exchange = transport.fg_response(url, "test")
+
+            def serve(slow):
+                with server.accept()[0] as client:
+                    client.settimeout(2)
+                    with client.makefile("rb") as reader:
+                        while reader.readline() not in (b"", b"\r\n"):
+                            pass
+                    if not slow:
+                        client.sendall(response)
+                        return
+                    for _ in range(100):
+                        try:
+                            client.sendall(b"x")
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+                        time.sleep(0.01)
+                    self.fail("slow writer finished without a deadline")
+
+            args = ("GET", "/info/refs?service=git-upload-pack", b"", "version=2")
+            normal = worker.submit(serve, False)
+            self.assertEqual(exchange(*args), response)
+            normal.result(timeout=2)
+            slow = worker.submit(serve, True)
+            with patch.object(transport, "EXCHANGE_TIMEOUT", 0.3):
+                with self.assertRaisesRegex(transport.Incomplete, "deadline"):
+                    exchange(*args)
+            slow.result(timeout=2)
+
     def test_cancelled_client_drains_without_a_sample(self):
         def unreachable(*args):
             self.fail("incomplete request must not reach either Git service")
