@@ -126,43 +126,50 @@ impl QueueRef {
     /// Parses a reference name into a structured [`QueueRefKind`], if it is a valid queue reference.
     #[must_use]
     pub fn parse(ref_name: &RefName) -> Option<QueueRefKind> {
-        let bytes = ref_name.as_bytes();
-        let rest = bytes.strip_prefix(QUEUE_REF_PREFIX)?;
-        // Find suffix: /head, /batches/<id>, /entries/<pr>
-        if let Some(target_tail) = rest.strip_suffix(b"/head") {
+        let rest = ref_name.as_bytes().strip_prefix(QUEUE_REF_PREFIX)?;
+        // Parse from the right so target branch names containing `/head`,
+        // `/batches/`, or `/entries/` segments round-trip unambiguously.
+        let last_slash = rest.iter().rposition(|&b| b == b'/')?;
+        let prefix = &rest[..last_slash];
+        let tail = &rest[last_slash + 1..];
+        if tail == b"head" {
             let mut target_buf = Vec::from(b"refs/heads/");
-            target_buf.extend_from_slice(target_tail);
+            target_buf.extend_from_slice(prefix);
             let target_ref = RefName::try_new(&target_buf).ok()?;
             return Some(QueueRefKind::ProjectedHead { target_ref });
         }
-        if let Some(pos) = rest.windows(9).position(|w| w == b"/batches/") {
-            let target_tail = &rest[..pos];
-            let batch_hex = &rest[pos + 9..];
-            let mut target_buf = Vec::from(b"refs/heads/");
-            target_buf.extend_from_slice(target_tail);
-            let target_ref = RefName::try_new(&target_buf).ok()?;
-            let hex_str = std::str::from_utf8(batch_hex).ok()?;
-            let batch_id = QueueBatchId::from_hex(hex_str).ok()?;
-            return Some(QueueRefKind::Batch {
-                target_ref,
-                batch_id,
-            });
+        let kind_slash = prefix.iter().rposition(|&b| b == b'/')?;
+        let target_tail = &prefix[..kind_slash];
+        let kind = &prefix[kind_slash + 1..];
+        let mut target_buf = Vec::from(b"refs/heads/");
+        target_buf.extend_from_slice(target_tail);
+        let target_ref = RefName::try_new(&target_buf).ok()?;
+        match kind {
+            b"batches" => {
+                let hex_str = std::str::from_utf8(tail).ok()?;
+                let batch_id = QueueBatchId::from_hex(hex_str).ok()?;
+                Some(QueueRefKind::Batch {
+                    target_ref,
+                    batch_id,
+                })
+            }
+            b"entries" => {
+                let pr_str = std::str::from_utf8(tail).ok()?;
+                if pr_str.is_empty()
+                    || pr_str.starts_with('0')
+                    || !pr_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let pr_num = pr_str.parse::<u64>().ok()?;
+                let pull_request = PullRequestNumber::try_new(pr_num)?;
+                Some(QueueRefKind::Entry {
+                    target_ref,
+                    pull_request,
+                })
+            }
+            _ => None,
         }
-        if let Some(pos) = rest.windows(9).position(|w| w == b"/entries/") {
-            let target_tail = &rest[..pos];
-            let pr_bytes = &rest[pos + 9..];
-            let mut target_buf = Vec::from(b"refs/heads/");
-            target_buf.extend_from_slice(target_tail);
-            let target_ref = RefName::try_new(&target_buf).ok()?;
-            let pr_str = std::str::from_utf8(pr_bytes).ok()?;
-            let pr_num = pr_str.parse::<u64>().ok()?;
-            let pull_request = PullRequestNumber::try_new(pr_num)?;
-            return Some(QueueRefKind::Entry {
-                target_ref,
-                pull_request,
-            });
-        }
-        None
     }
 }
 
@@ -233,26 +240,34 @@ impl QueueBatchId {
     }
 
     pub fn from_hex(hex: &str) -> Result<Self, ForgeRefusal> {
-        if hex.len() != 64 {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
             return Err(ForgeRefusal::BodyUnrepresentable {
                 cause: Box::new(CodecRefusal::ValueUnrepresentable {
                     field: "QueueBatchId.hex_len",
-                    observed: hex.len() as u64,
+                    observed: bytes.len() as u64,
                     limit: 64,
                 }),
             });
         }
-        let mut raw = [0u8; 32];
-        for i in 0..32 {
-            raw[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
-                ForgeRefusal::BodyUnrepresentable {
+        let decode_nibble = |byte: u8| -> Result<u8, ForgeRefusal> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                _ => Err(ForgeRefusal::BodyUnrepresentable {
                     cause: Box::new(CodecRefusal::ValueUnrepresentable {
                         field: "QueueBatchId.hex_byte",
-                        observed: 0,
+                        observed: u64::from(byte),
                         limit: 1,
                     }),
-                }
-            })?;
+                }),
+            }
+        };
+        let mut raw = [0u8; 32];
+        for i in 0..32 {
+            let hi = decode_nibble(bytes[i * 2])?;
+            let lo = decode_nibble(bytes[i * 2 + 1])?;
+            raw[i] = (hi << 4) | lo;
         }
         let digest = sha256_digest_from_bytes(raw)?;
         Ok(Self(digest))

@@ -679,3 +679,95 @@ fn test_merge_queue_snapshot_deterministic_ordering_and_lifecycle() {
 
     assert!(snapshot.is_empty());
 }
+
+#[test]
+fn test_queue_ref_roundtrips_branches_containing_reserved_segments_and_rejects_non_canonical_inputs()
+ {
+    let dummy_digest = Digest::new(
+        fgit_crypto::InternalDigestAlgorithm::Sha256.id(),
+        fgit_types::hash::DigestBytes::try_new(&[0xcd; 32]).unwrap(),
+    );
+    let batch_id = QueueBatchId::from_digest(dummy_digest);
+    let pr = PullRequestNumber::try_new(42).unwrap();
+
+    for branch in [
+        b"refs/heads/foo/batches/bar".as_slice(),
+        b"refs/heads/foo/entries/bar".as_slice(),
+        b"refs/heads/foo/head".as_slice(),
+        b"refs/heads/release/batches/2026/entries/rc1".as_slice(),
+    ] {
+        let target = RefName::try_new(branch).unwrap();
+
+        let head_ref = QueueRef::projected_head(&target).unwrap();
+        assert_eq!(
+            QueueRef::parse(&head_ref),
+            Some(QueueRefKind::ProjectedHead {
+                target_ref: target.clone()
+            }),
+            "projected_head must round-trip for {target}"
+        );
+
+        let batch_ref = QueueRef::batch(&target, &batch_id).unwrap();
+        assert_eq!(
+            QueueRef::parse(&batch_ref),
+            Some(QueueRefKind::Batch {
+                target_ref: target.clone(),
+                batch_id,
+            }),
+            "batch ref must round-trip for {target}"
+        );
+
+        let entry_ref = QueueRef::entry(&target, pr).unwrap();
+        assert_eq!(
+            QueueRef::parse(&entry_ref),
+            Some(QueueRefKind::Entry {
+                target_ref: target.clone(),
+                pull_request: pr,
+            }),
+            "entry ref must round-trip for {target}"
+        );
+    }
+
+    // Non-canonical entry PR spellings (+42, 042, 0) and trailing components must be refused:
+    for invalid_ref in [
+        b"refs/queue/main/entries/+42".as_slice(),
+        b"refs/queue/main/entries/042".as_slice(),
+        b"refs/queue/main/entries/0".as_slice(),
+        b"refs/queue/head".as_slice(),
+        b"refs/queue/main/batches/nothex".as_slice(),
+    ] {
+        let r = RefName::try_new(invalid_ref).unwrap();
+        assert_eq!(
+            QueueRef::parse(&r),
+            None,
+            "non-canonical queue ref {r} must not parse"
+        );
+    }
+    let upper_batch_ref = RefName::try_new(
+        format!(
+            "refs/queue/main/batches/{}",
+            batch_id.to_hex().to_ascii_uppercase()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(QueueRef::parse(&upper_batch_ref), None);
+
+    // QueueBatchId::from_hex must NEVER panic on 64-byte multi-byte UTF-8 and must reject +a / uppercase:
+    let utf8_straddle = format!("a€{}", "0".repeat(60));
+    assert_eq!(utf8_straddle.len(), 64);
+    assert!(QueueBatchId::from_hex(&utf8_straddle).is_err());
+    let utf8_2byte = "é".repeat(32);
+    assert_eq!(utf8_2byte.len(), 64);
+    assert!(QueueBatchId::from_hex(&utf8_2byte).is_err());
+    let signed_hex = "+0".repeat(32);
+    assert_eq!(signed_hex.len(), 64);
+    assert!(QueueBatchId::from_hex(&signed_hex).is_err());
+    assert!(QueueBatchId::from_hex(&batch_id.to_hex().to_ascii_uppercase()).is_err());
+
+    // Permitted twin: canonical lowercase 64-hex string succeeds cleanly.
+    assert_eq!(
+        QueueBatchId::from_hex(&batch_id.to_hex()).unwrap(),
+        batch_id
+    );
+}
