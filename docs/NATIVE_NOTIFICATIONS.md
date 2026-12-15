@@ -429,6 +429,15 @@ session close on success and failure and can rebuild once from the authorized
 snapshot on recoverable projection failure while the request is live. Display
 fields come from that same source. The file is disposable and grants no access.
 
+Automatic repair and `fg inbox rebuild` reset the selected database in place
+and remove its known data sidecars. Neighboring files, including saved copies of the WAL,
+and FrankenSQLite's persistent namespace locks survive a rebuild. All node
+processes using this version hold the same per-inbox `.inbox-lock` file through
+session close and recovery. A competing process can retry after the holder
+finishes. A failed close, an unusable file slot or a cleanup error stops the
+operation. Keep the local storage directory under operator control and stop
+older processes before upgrading since they do not participate in this lock.
+
 Source construction is deliberately bounded:
 
 | Resource | Current ceiling |

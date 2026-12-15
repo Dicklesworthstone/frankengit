@@ -503,7 +503,15 @@ def campaign(fg, work, fmt):
     inbox_dir = root / "projections" / "inbox"
     sqlite_files = list(inbox_dir.glob("*.sqlite"))
     assert sqlite_files, "expected derived SQLModel inbox projection file on disk"
+    neighbors = {}
     for db_file in sqlite_files:
+        # Recovery owns exact database files. An operator copy may share the
+        # full filename, even including a genuine WAL suffix.
+        for suffix in (".operator-note", "-wal.saved"):
+            adjacent = db_file.with_name(db_file.name + suffix)
+            with adjacent.open("xb") as marker:
+                neighbors[adjacent] = b"retained " + adjacent.name.encode()
+                marker.write(neighbors[adjacent])
         db_file.write_bytes(b"corrupted-projection-bytes")
 
     rebuilt = invoke(
@@ -527,6 +535,8 @@ def campaign(fg, work, fmt):
     assert rebuilt["source_head"] == before_rebuild["source_head"]
     assert rebuilt["forge_position_root"] == before_rebuild["forge_position_root"]
     assert rebuilt["outbox_root"] == before_rebuild["outbox_root"]
+    for adjacent, expected in neighbors.items():
+        assert adjacent.read_bytes() == expected, "inbox rebuild changed a neighboring file"
 
     # Discussion inbox is isolated and rebuilds cleanly too.
     disc_list = invoke(

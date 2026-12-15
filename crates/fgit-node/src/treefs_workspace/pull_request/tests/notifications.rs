@@ -365,6 +365,19 @@ fn persisted_inbox_projection_reuses_watermark_invalidates_on_advance_and_rebuil
     );
 
     // Corrupting the on-disk SQLite file rebuilds cleanly from canonical authority.
+    let neighbor = |suffix: &str| {
+        let mut path = projection_path.as_os_str().to_owned();
+        path.push(suffix);
+        std::path::PathBuf::from(path)
+    };
+    for suffix in [".old", "-wal.saved", "-shm.1", ".operator-note"] {
+        fs::write(neighbor(suffix), b"keep this local note").unwrap();
+    }
+    // Keep the original descriptors open so that a deleted inode cannot be
+    // recycled into what looks like the same namespace lock.
+    #[cfg(unix)]
+    let locks = ["", "-fsqlite-ns-gate", "-fsqlite-ns-use"]
+        .map(|suffix| (suffix, fs::File::open(neighbor(suffix)).unwrap()));
     fs::write(&projection_path, b"corrupt-non-sqlite-projection-bytes").unwrap();
     let rebuilt = reopened
         .runtime()
@@ -387,6 +400,70 @@ fn persisted_inbox_projection_reuses_watermark_invalidates_on_advance_and_rebuil
     assert_eq!(
         reused_again.sync_outcome,
         Some(InboxSyncOutcome::ReusedWatermark)
+    );
+    let rebuild = || {
+        reopened
+            .runtime()
+            .block_on(reopened.rebuild_notification_inbox_for_kind_in(
+                &reopened.request_context(),
+                &reader,
+                NotificationTargetKind::Issue,
+                0,
+                2,
+                Some(rebuilt.binding.authority_head),
+                false,
+                false,
+            ))
+    };
+    // A conflicting process or a directory in a reserved slot must stop
+    // recovery before the old projection is disturbed.
+    let before = fs::read(&projection_path).unwrap();
+    let guard = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(projection_path.with_extension("inbox-lock"))
+        .unwrap();
+    guard.try_lock().unwrap();
+    assert!(matches!(
+        rebuild(),
+        Err(NotificationReadRefusal::InvalidProjection)
+    ));
+    assert_eq!(fs::read(&projection_path).unwrap(), before);
+    drop(guard);
+    let occupied = neighbor("-journal");
+    fs::create_dir(&occupied).unwrap();
+    assert!(matches!(
+        rebuild(),
+        Err(NotificationReadRefusal::InvalidProjection)
+    ));
+    assert_eq!(fs::read(&projection_path).unwrap(), before);
+    fs::remove_dir(&occupied).unwrap();
+
+    let explicit = rebuild().unwrap();
+    assert_eq!(explicit.binding, rebuilt.binding);
+    assert_eq!(
+        explicit.sync_outcome,
+        Some(InboxSyncOutcome::InstalledGeneration)
+    );
+    assert_eq!(explicit.next_after, Some(2));
+    assert_eq!(explicit.threads.len(), 2);
+    assert_eq!(
+        explicit.threads[0].read_through,
+        Some(AggregateVersion::FIRST)
+    );
+    for suffix in [".old", "-wal.saved", "-shm.1", ".operator-note"] {
+        assert_eq!(fs::read(neighbor(suffix)).unwrap(), b"keep this local note");
+    }
+    #[cfg(unix)]
+    for (suffix, original) in locks {
+        assert!(crate::bounded_file::same_identity(
+            &original.metadata().unwrap(),
+            &fs::symlink_metadata(neighbor(suffix)).unwrap()
+        ));
+    }
+    assert_eq!(
+        snapshot(&reopened).basis().id(),
+        rebuilt.binding.authority_head
     );
     reopened.shutdown().unwrap();
 }

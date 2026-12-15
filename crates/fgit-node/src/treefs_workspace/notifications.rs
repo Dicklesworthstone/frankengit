@@ -18,6 +18,7 @@ use fgit_projection::inbox::{
 use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{PrincipalId, RefusalCode, RepositoryAuthorityHeadId, TxId};
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -175,7 +176,23 @@ fn prepare_projection_path(path: &Path) -> Result<PathBuf, NotificationReadRefus
     let file = path
         .file_name()
         .ok_or(NotificationReadRefusal::InvalidProjection)?;
-    std::fs::create_dir_all(parent).map_err(|_| NotificationReadRefusal::InvalidProjection)?;
+    // The configured storage root may be an alias. Its two managed child
+    // directories must stay in that root, including on the repair path.
+    for dir in [
+        parent
+            .parent()
+            .ok_or(NotificationReadRefusal::InvalidProjection)?,
+        parent,
+    ] {
+        match fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(NotificationReadRefusal::InvalidProjection),
+        }
+        if !fs::symlink_metadata(dir).is_ok_and(|entry| entry.is_dir()) {
+            return Err(NotificationReadRefusal::InvalidProjection);
+        }
+    }
     // Different configured storage roots can resolve to the same directory.
     // The projection itself can be absent on first use or during a rebuild.
     let directory = parent
@@ -211,54 +228,150 @@ async fn lock_projection_file(
     })
 }
 
-fn has_valid_sqlite_header_or_empty(path: &Path) -> bool {
-    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
-    let before = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    if !before.is_file() {
-        return false;
+fn projection_entry(path: &Path) -> Result<Option<fs::Metadata>, NotificationReadRefusal> {
+    match fs::symlink_metadata(path) {
+        Ok(entry) if entry.is_file() => {
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&entry) != 1 {
+                return Err(NotificationReadRefusal::InvalidProjection);
+            }
+            Ok(Some(entry))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(NotificationReadRefusal::InvalidProjection),
     }
-    let Ok(mut file) = crate::bounded_file::open_readonly(path) else {
-        return false;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    if !metadata.is_file() || !crate::bounded_file::same_identity(&before, &metadata) {
-        return false;
-    }
-    if metadata.len() == 0 {
-        return true;
-    }
-    if metadata.len() < SQLITE_HEADER.len() as u64 {
-        return false;
-    }
-    let mut header = [0_u8; SQLITE_HEADER.len()];
-    std::io::Read::read_exact(&mut file, &mut header).is_ok() && &header == SQLITE_HEADER
 }
 
-fn remove_projection_files(path: &Path) {
-    let base = path.as_os_str();
-    let _ = std::fs::remove_file(path);
-    for suffix in [
-        "-wal", "-shm", "-journal", ".wal", ".shm", ".journal", ".lock",
-    ] {
-        let mut sidecar = base.to_os_string();
-        sidecar.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+fn has_valid_sqlite_header_or_empty(path: &Path) -> Result<bool, NotificationReadRefusal> {
+    const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+    let Some(before) = projection_entry(path)? else {
+        return Ok(true);
+    };
+    let invalid = |_| NotificationReadRefusal::InvalidProjection;
+    let mut file = crate::bounded_file::open_readonly(path).map_err(invalid)?;
+    let metadata = file.metadata().map_err(invalid)?;
+    if !metadata.is_file() || !crate::bounded_file::same_identity(&before, &metadata) {
+        return Err(NotificationReadRefusal::InvalidProjection);
     }
-    if let (Some(parent), Some(stem)) = (path.parent(), path.file_name())
-        && let Ok(entries) = std::fs::read_dir(parent)
+    if metadata.len() < SQLITE_HEADER.len() as u64 {
+        return Ok(metadata.len() == 0);
+    }
+    let mut header = [0_u8; 16];
+    std::io::Read::read_exact(&mut file, &mut header).map_err(invalid)?;
+    Ok(&header == SQLITE_HEADER)
+}
+
+// These are data files of the admitted FrankenSQLite profile. Its persistent
+// -fsqlite-ns-gate and -fsqlite-ns-use locks must never be unlinked. Nor does
+// this projection own arbitrary files sharing its name.
+const INBOX_SIDECARS: &[&str] = &[
+    "-wal",
+    "-shm",
+    "-journal",
+    "-wal-fec",
+    "-wal-cert",
+    "-wal-cert-head",
+    ".fsqlite-shm",
+    ".fsqlite-migration-state",
+];
+
+/// The async gate serializes local requests. A separate persistent lock
+/// excludes other cooperating node processes through close and any retry.
+struct ProjectionLease<'a> {
+    path: &'a Path,
+    lock: File,
+}
+
+fn writable_projection_file(path: &Path, create: bool) -> Result<File, NotificationReadRefusal> {
+    let before = projection_entry(path)?;
+    let mut options = File::options();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
     {
-        let prefix = stem.as_encoded_bytes();
-        for entry in entries.flatten() {
-            if entry.file_name().as_encoded_bytes().starts_with(prefix) {
-                let _ = std::fs::remove_file(entry.path());
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let invalid = |_| NotificationReadRefusal::InvalidProjection;
+    let file = options.open(path).map_err(invalid)?;
+    let opened = file.metadata().map_err(invalid)?;
+    if !opened.is_file()
+        || before.is_some_and(|entry| !crate::bounded_file::same_identity(&entry, &opened))
+    {
+        return Err(NotificationReadRefusal::InvalidProjection);
+    }
+    Ok(file)
+}
+
+impl<'a> ProjectionLease<'a> {
+    fn acquire(path: &'a Path) -> Result<Self, NotificationReadRefusal> {
+        let lock_path = path.with_extension("inbox-lock");
+        let lock = writable_projection_file(&lock_path, true)?;
+        lock.try_lock()
+            .map_err(|_| NotificationReadRefusal::InvalidProjection)?;
+        let opened = lock
+            .metadata()
+            .map_err(|_| NotificationReadRefusal::InvalidProjection)?;
+        if !projection_entry(&lock_path)?
+            .is_some_and(|entry| crate::bounded_file::same_identity(&entry, &opened))
+        {
+            return Err(NotificationReadRefusal::InvalidProjection);
+        }
+        let lease = Self { path, lock };
+        lease.check_files()?;
+        Ok(lease)
+    }
+
+    fn sidecar(&self, suffix: &str) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    fn check_files(&self) -> Result<(), NotificationReadRefusal> {
+        projection_entry(self.path)?;
+        for suffix in INBOX_SIDECARS
+            .iter()
+            .chain(&["-fsqlite-ns-gate", "-fsqlite-ns-use"])
+        {
+            projection_entry(&self.sidecar(suffix))?;
+        }
+        Ok(())
+    }
+
+    fn wipe(&self) -> Result<(), NotificationReadRefusal> {
+        // Preflight every slot before discarding any file. A failed unlink
+        // cannot be treated as a successful rebuild of an existing database.
+        self.check_files()?;
+        // The VFS namespace records refer to the main file identity. Keep
+        // that inode, and never truncate until the descriptor is checked.
+        let invalid = |_| NotificationReadRefusal::InvalidProjection;
+        let database = projection_entry(self.path)?
+            .map(|_| writable_projection_file(self.path, false))
+            .transpose()?;
+        for suffix in INBOX_SIDECARS {
+            match fs::remove_file(self.sidecar(suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(NotificationReadRefusal::InvalidProjection),
             }
         }
+        if let Some(file) = database {
+            file.set_len(0).map_err(invalid)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProjectionLease<'_> {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
     }
 }
 
@@ -283,54 +396,30 @@ fn is_recoverable_projection_error(error: &InboxError) -> bool {
     }
 }
 
-fn is_recoverable_projection_refusal(refusal: &NotificationReadRefusal) -> bool {
-    match refusal {
-        NotificationReadRefusal::Projection(error) => is_recoverable_projection_error(error),
-        NotificationReadRefusal::ProjectionCleanup { cause, cleanup } => {
-            is_recoverable_projection_refusal(cause) || is_recoverable_projection_error(cleanup)
-        }
-        _ => false,
-    }
-}
-
+// A failed close is terminal even if the read error itself was repairable.
+// Only return a retryable inner result once storage is no longer in use.
 async fn run_inbox_projection_once(
     cx: &asupersync::Cx,
-    projection_path: &Path,
+    lease: &ProjectionLease<'_>,
     snapshot: InboxSnapshot,
     query: InboxQuery,
-) -> Result<(InboxSyncOutcome, InboxPage), NotificationReadRefusal> {
-    if !has_valid_sqlite_header_or_empty(projection_path) {
-        remove_projection_files(projection_path);
-        // Refuse if a non-regular entry (such as an unremovable symlink or
-        // directory) still occupies the projection slot after cleanup.
-        match std::fs::symlink_metadata(projection_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(metadata) if metadata.is_file() => {}
-            _ => return Err(NotificationReadRefusal::InvalidProjection),
-        }
-    }
+) -> Result<Result<(InboxSyncOutcome, InboxPage), InboxError>, NotificationReadRefusal> {
     let expected = snapshot.binding;
-    let mut projection =
-        InboxSession::open_file(projection_path).map_err(NotificationReadRefusal::projection)?;
+    let mut projection = match InboxSession::open_file(lease.path) {
+        Ok(session) => session,
+        Err(error) => return Ok(Err(error)),
+    };
     let result = async {
-        let outcome = projection
-            .sync_snapshot(cx, snapshot)
-            .await
-            .map_err(NotificationReadRefusal::projection)?;
-        let page = projection
-            .read_page(cx, &expected, query)
-            .await
-            .map_err(NotificationReadRefusal::projection)?;
+        let outcome = projection.sync_snapshot(cx, snapshot).await?;
+        let page = projection.read_page(cx, &expected, query).await?;
         Ok((outcome, page))
     }
     .await;
-    let close = projection.close(cx).await;
-    match (result, close) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Ok(())) => Err(error),
+    match (result, projection.close(cx).await) {
+        (result, Ok(())) => Ok(result),
         (Ok(_), Err(error)) => Err(NotificationReadRefusal::projection(error)),
         (Err(cause), Err(cleanup)) => Err(NotificationReadRefusal::ProjectionCleanup {
-            cause: Box::new(cause),
+            cause: Box::new(NotificationReadRefusal::projection(cause)),
             cleanup: Box::new(cleanup),
         }),
     }
@@ -608,23 +697,34 @@ impl OneNode {
         let projection_path = prepare_projection_path(
             &self.notification_inbox_projection_path(binding.principal, options.kind),
         )?;
-        let _file_lease = lock_projection_file(&projection_path, request, &cx).await?;
-        if options.wipe_before_sync {
-            remove_projection_files(&projection_path);
+        let _file_gate = lock_projection_file(&projection_path, request, &cx).await?;
+        let ensure_live = || {
+            if super::workspace_request_live(request) && !cx.is_cancel_requested() {
+                Ok(())
+            } else {
+                Err(NotificationReadRefusal::projection(InboxError::Storage(
+                    fgit_projection::ProjectionError::Interrupted("inbox_rebuild"),
+                )))
+            }
+        };
+        ensure_live()?;
+        let lease = ProjectionLease::acquire(&projection_path)?;
+        if options.wipe_before_sync || !has_valid_sqlite_header_or_empty(&projection_path)? {
+            ensure_live()?;
+            lease.wipe()?;
         }
         let snapshot = InboxSnapshot { binding, rows };
         let (sync_outcome, page) =
-            match run_inbox_projection_once(&cx, &projection_path, snapshot.clone(), query).await {
+            match run_inbox_projection_once(&cx, &lease, snapshot.clone(), query).await? {
                 Ok(ok) => ok,
-                Err(first_error)
-                    if super::workspace_request_live(request)
-                        && !cx.is_cancel_requested()
-                        && is_recoverable_projection_refusal(&first_error) =>
-                {
-                    remove_projection_files(&projection_path);
-                    run_inbox_projection_once(&cx, &projection_path, snapshot, query).await?
+                Err(first_error) if is_recoverable_projection_error(&first_error) => {
+                    ensure_live()?;
+                    lease.wipe()?;
+                    run_inbox_projection_once(&cx, &lease, snapshot, query)
+                        .await?
+                        .map_err(NotificationReadRefusal::projection)?
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(NotificationReadRefusal::projection(error)),
             };
         let mut result = Vec::with_capacity(page.rows.len());
         for row in page.rows {
@@ -728,6 +828,49 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(unix)]
+    #[test]
+    fn projection_recovery_rejects_links_before_touching_neighbors() {
+        use super::{ProjectionLease, prepare_projection_path};
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "fg-notif-lease-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let external = dir.join("outside");
+        fs::create_dir(&external).unwrap();
+        let alias = dir.join("root-alias");
+        symlink(&dir, &alias).unwrap();
+        let path = alias.join("projections/inbox/recipient.sqlite");
+        symlink(&external, dir.join("projections")).unwrap();
+        assert!(prepare_projection_path(&path).is_err());
+        assert!(!external.join("inbox").exists());
+        fs::remove_file(dir.join("projections")).unwrap();
+        let database = prepare_projection_path(&path).unwrap();
+        fs::write(&database, b"damaged projection").unwrap();
+        let saved = external.join("saved");
+        fs::write(&saved, b"outside the projection").unwrap();
+        let wal = database.with_extension("sqlite-wal");
+        for slot in [&database.with_extension("inbox-lock"), &wal] {
+            symlink(&saved, slot).unwrap();
+            assert!(ProjectionLease::acquire(&database).is_err());
+            fs::remove_file(slot).unwrap();
+            fs::hard_link(&saved, slot).unwrap();
+            assert!(ProjectionLease::acquire(&database).is_err());
+            fs::remove_file(slot).unwrap();
+        }
+        assert_eq!(fs::read(&database).unwrap(), b"damaged projection");
+        fs::write(&wal, b"stale data").unwrap();
+        ProjectionLease::acquire(&database).unwrap().wipe().unwrap();
+        assert!(!wal.exists());
+        assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+        assert_eq!(fs::read(saved).unwrap(), b"outside the projection");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn sqlite_header_check_accepts_missing_empty_or_valid_and_refuses_corrupt_or_symlinks() {
         let dir = std::env::temp_dir().join(format!(
@@ -738,30 +881,30 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let missing = dir.join("absent.sqlite3");
-        assert!(has_valid_sqlite_header_or_empty(&missing));
+        assert!(has_valid_sqlite_header_or_empty(&missing).unwrap());
 
         let empty = dir.join("empty.sqlite3");
         fs::write(&empty, b"").unwrap();
-        assert!(has_valid_sqlite_header_or_empty(&empty));
+        assert!(has_valid_sqlite_header_or_empty(&empty).unwrap());
 
         let valid = dir.join("valid.sqlite3");
         fs::write(&valid, b"SQLite format 3\0extra-bytes").unwrap();
-        assert!(has_valid_sqlite_header_or_empty(&valid));
+        assert!(has_valid_sqlite_header_or_empty(&valid).unwrap());
 
         let corrupt = dir.join("corrupt.sqlite3");
         fs::write(&corrupt, b"not-a-sqlite-header").unwrap();
-        assert!(!has_valid_sqlite_header_or_empty(&corrupt));
+        assert!(!has_valid_sqlite_header_or_empty(&corrupt).unwrap());
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
             let live_link = dir.join("live.link");
             symlink(&valid, &live_link).unwrap();
-            assert!(!has_valid_sqlite_header_or_empty(&live_link));
+            assert!(has_valid_sqlite_header_or_empty(&live_link).is_err());
 
             let dangling_link = dir.join("dangling.link");
             symlink(dir.join("nonexistent-target"), &dangling_link).unwrap();
-            assert!(!has_valid_sqlite_header_or_empty(&dangling_link));
+            assert!(has_valid_sqlite_header_or_empty(&dangling_link).is_err());
         }
 
         let _ = fs::remove_dir_all(&dir);
