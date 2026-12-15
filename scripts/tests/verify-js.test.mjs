@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, copyFile, writeFile, readFile, rename, rm, open, realpa
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { auditAccounting, selectConcurrency } from '../verify_js.mjs';
 
 const source = new URL('../verify_js.mjs', import.meta.url);
 const owner = new URL('../lib/native-process-owner.mjs', import.meta.url);
@@ -143,6 +144,8 @@ test('actual profile verifies its selected source and completes a real one-test 
   assert.match(r.stdout, /# pass 1\b/, r.stderr);assert.match(r.stderr, /dirty=false/);
   assert.equal(await readFile(join(f.root, 'executed'), 'utf8'), 'selected browser corpus executed');
   assert.match(r.stderr, /owned process group is quiescent/);
+  assert.match(r.stderr, /JS accounting: status=ok discovered=1 accounted=1 missing=0 duplicate=0 unexpected=0 terminal=true tests=1 pass=1 fail=0 cancelled=0 skipped=0 todo=0 /);
+  assert.match(r.stderr, /corpus_sha256=[0-9a-f]{64}/);
   const temporary = / temporary=([^\n]+)/.exec(r.stderr)?.[1];
   assert.ok(temporary);
   assert.equal(dirname(temporary), await realpath(f.root));
@@ -301,6 +304,191 @@ test('denied stop signals bound controller retirement and report unproved contai
     const end=performance.now()+3000;
     while(true){try{process.kill(-group,0);}catch(e){if(e.code==='ESRCH')break;if(!(process.platform==='darwin'&&e.code==='EPERM'))throw e;}assert(performance.now()<end,'fixture group did not drain');await sleep(10);}
     r.ownedPids.delete(group);
+  }
+  f.complete();
+});
+
+test('auditAccounting and selectConcurrency enforce exact file coverage, counts and bounded parallelism', () => {
+  const a = '/tmp/verify-js-unit-a.test.mjs', b = '/tmp/verify-js-unit-b.test.mjs', c = '/tmp/verify-js-unit-c.test.mjs';
+  const sum = (file, counts, success = true) => JSON.stringify({ type: 'summary', file, success, counts });
+  const dur = files => JSON.stringify({ type: 'durations', files });
+  const okCounts = { tests: 2, passed: 2, failed: 0, cancelled: 0, skipped: 0, todo: 0 };
+  const totalCounts = { tests: 4, passed: 4, failed: 0, cancelled: 0, skipped: 0, todo: 0 };
+  const clean = auditAccounting([a, b], [sum(a, okCounts), sum(b, okCounts), sum(null, totalCounts), dur({ [a]: 120, [b]: 480 })].join('\n'));
+  assert.equal(clean.ok, true);
+  assert.deepEqual(clean.reasons, []);
+  assert.equal(clean.discovered, 2); assert.equal(clean.accounted, 2);
+  assert.deepEqual(clean.tails, { p50: 120, p95: 480, max: 480 });
+
+  const omitted = auditAccounting([a, b], [sum(a, okCounts), sum(null, okCounts)].join('\n'));
+  assert.equal(omitted.ok, false); assert.ok(omitted.reasons.includes('missing_files')); assert.equal(omitted.missing.length, 1);
+
+  const dup = auditAccounting([a, b], [sum(a, okCounts), sum(a, okCounts), sum(b, okCounts), sum(null, { tests: 6, passed: 6, failed: 0, cancelled: 0, skipped: 0, todo: 0 })].join('\n'));
+  assert.equal(dup.ok, false); assert.ok(dup.reasons.includes('duplicate_files')); assert.equal(dup.duplicates.length, 1);
+
+  const unexpected = auditAccounting([a], [sum(a, okCounts), sum(c, okCounts), sum(null, totalCounts)].join('\n'));
+  assert.equal(unexpected.ok, false); assert.ok(unexpected.reasons.includes('unexpected_files'));
+
+  const noTerminal = auditAccounting([a], sum(a, okCounts));
+  assert.equal(noTerminal.ok, false); assert.ok(noTerminal.reasons.includes('missing_terminal'));
+
+  const dupTerminal = auditAccounting([a], [sum(a, okCounts), sum(null, okCounts), sum(null, okCounts)].join('\n'));
+  assert.equal(dupTerminal.ok, false); assert.ok(dupTerminal.reasons.includes('duplicate_terminal'));
+
+  const mismatch = auditAccounting([a, b], [sum(a, okCounts), sum(b, okCounts), sum(null, okCounts)].join('\n'));
+  assert.equal(mismatch.ok, false); assert.ok(mismatch.reasons.includes('counts_mismatch'));
+
+  const emptyFile = auditAccounting([a], [sum(a, { tests: 0, passed: 0, failed: 0, cancelled: 0, skipped: 0, todo: 0 }), sum(null, { tests: 0, passed: 0, failed: 0, cancelled: 0, skipped: 0, todo: 0 })].join('\n'));
+  assert.equal(emptyFile.ok, false); assert.ok(emptyFile.reasons.includes('empty_files'));
+
+  const malformed = auditAccounting([a], '{bad json\n' + sum(a, okCounts) + '\n' + sum(null, okCounts));
+  assert.equal(malformed.ok, false); assert.ok(malformed.reasons.includes('accounting_malformed'));
+
+  assert.equal(selectConcurrency('browser', 64), 4);
+  assert.equal(selectConcurrency('browser', 2), 2);
+  assert.equal(selectConcurrency('operator', 2), 2);
+  assert.equal(selectConcurrency('operator', 4), 4);
+  assert.equal(selectConcurrency('operator', 8), 4);
+  assert.equal(selectConcurrency('operator', 16), 8);
+  assert.equal(selectConcurrency('operator', 64), 12);
+  assert.equal(selectConcurrency('scripts', 64), 12);
+});
+
+test('planted omitted file fails accounting despite runner exit 0 beside its permitted twin', { timeout: 20000 }, async t => {
+  const f = await fixture(t, "import test from 'node:test';import {writeFileSync} from 'node:fs';test('file a',()=>{writeFileSync(new URL('../../ran-a',import.meta.url),'a');});\n");
+  await writeFile(join(f.root, 'tests/browser/second.test.mjs'), "import test from 'node:test';import {writeFileSync} from 'node:fs';test('file b',()=>{writeFileSync(new URL('../../ran-b',import.meta.url),'b');});\n");
+  const loader = join(f.root, 'omit-file.mjs');
+  // Test-only fault injection in the controller: strip second.test.mjs from
+  // accounting.ndjson when the --test runner closes so discovery sees 2 files
+  // while accounting observes only 1 despite runner exit 0.
+  await writeFile(loader, `import { ChildProcess } from 'node:child_process';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    if (process.argv[1]?.endsWith('/scripts/verify_js.mjs')) {
+      const emit = ChildProcess.prototype.emit;
+      ChildProcess.prototype.emit = function(event, ...args) {
+        if (event === 'close' && Array.isArray(this.spawnargs) && this.spawnargs.includes('--test')) {
+          const dest = this.spawnargs.find(a => String(a).startsWith('--test-reporter-destination=') && String(a).endsWith('accounting.ndjson'));
+          if (dest) {
+            const path = dest.slice('--test-reporter-destination='.length);
+            const lines = readFileSync(path, 'utf8').split('\\n').filter(Boolean).filter(line => !line.includes('second.test.mjs'));
+            writeFileSync(path, lines.join('\\n') + '\\n');
+          }
+        }
+        return Reflect.apply(emit, this, [event, ...args]);
+      };
+    }
+  `);
+  const omitted = f.start({ NODE_OPTIONS: `--import=${loader}` }), omittedResult = await omitted.closed;
+  assert.equal(omittedResult.code, 1, omitted.stderr);
+  assert.match(omitted.stderr, /JS accounting: status=missing_files[^\n]* discovered=2 accounted=1 missing=1 duplicate=0 unexpected=0 /);
+  assert.match(omitted.stderr, /js_profile_accounting_failed/);
+  assert.match(omitted.stderr, /failure artifacts retained:/);
+  const retained = /failure artifacts retained: ([^\n]+)/.exec(omitted.stderr)?.[1];
+  assert.ok(retained);
+  await rm(retained, { recursive: true, force: true });
+  // Permitted twin on the same two-file corpus completes cleanly.
+  const permitted = f.start(), permittedResult = await permitted.closed;
+  assert.equal(permittedResult.code, 0, permitted.stderr);
+  assert.match(permitted.stderr, /JS accounting: status=ok discovered=2 accounted=2 missing=0 duplicate=0 unexpected=0 terminal=true tests=2 pass=2 fail=0 cancelled=0 skipped=0 todo=0 /);
+  assert.equal(await readFile(join(f.root, 'ran-a'), 'utf8'), 'a');
+  assert.equal(await readFile(join(f.root, 'ran-b'), 'utf8'), 'b');
+  f.complete();
+});
+
+test('planted duplicate file summary fails accounting despite runner exit 0', { timeout: 20000 }, async t => {
+  const f = await fixture(t, "import test from 'node:test';test('file a',()=>{});\n");
+  await writeFile(join(f.root, 'tests/browser/second.test.mjs'), "import test from 'node:test';test('file b',()=>{});\n");
+  const loader = join(f.root, 'dup-file.mjs');
+  await writeFile(loader, `import { ChildProcess } from 'node:child_process';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    if (process.argv[1]?.endsWith('/scripts/verify_js.mjs')) {
+      const emit = ChildProcess.prototype.emit;
+      ChildProcess.prototype.emit = function(event, ...args) {
+        if (event === 'close' && Array.isArray(this.spawnargs) && this.spawnargs.includes('--test')) {
+          const dest = this.spawnargs.find(a => String(a).startsWith('--test-reporter-destination=') && String(a).endsWith('accounting.ndjson'));
+          if (dest) {
+            const path = dest.slice('--test-reporter-destination='.length);
+            const lines = readFileSync(path, 'utf8').split('\\n').filter(Boolean);
+            const first = lines.find(line => line.includes('probe.test.mjs'));
+            if (first) lines.unshift(first);
+            writeFileSync(path, lines.join('\\n') + '\\n');
+          }
+        }
+        return Reflect.apply(emit, this, [event, ...args]);
+      };
+    }
+  `);
+  const r = f.start({ NODE_OPTIONS: `--import=${loader}` }), result = await r.closed;
+  assert.equal(result.code, 1, r.stderr);
+  assert.match(r.stderr, /JS accounting: status=duplicate_files[^\n]* discovered=2 accounted=2 missing=0 duplicate=1 unexpected=0 /);
+  assert.match(r.stderr, /js_profile_accounting_failed/);
+  const retained = /failure artifacts retained: ([^\n]+)/.exec(r.stderr)?.[1];
+  assert.ok(retained);
+  await rm(retained, { recursive: true, force: true });
+  f.complete();
+});
+
+test('stalled worker reaches campaign_deadline, reaps its detached group and reports missing terminal', { timeout: 20000 }, async t => {
+  const f = await fixture(t, "import test from 'node:test';import {writeFileSync} from 'node:fs';test('stalled worker',async()=>{writeFileSync(new URL('../../entered',import.meta.url),'stalled');await new Promise(r=>setTimeout(r,60000));});\n");
+  const loader = join(f.root, 'short-deadline.mjs');
+  // Compress ONLY the controller's 600000 ms campaign deadline timer in this
+  // isolated fixture so the real campaign_deadline -> SIGTERM -> quiescence path executes.
+  await writeFile(loader, `if (process.argv[1]?.endsWith('/scripts/verify_js.mjs')) {
+      const original = globalThis.setTimeout;
+      globalThis.setTimeout = (fn, ms, ...rest) => original(fn, ms >= 500000 ? 400 : ms, ...rest);
+    }
+  `);
+  const r = f.start({ NODE_OPTIONS: `--import=${loader}` }), result = await r.closed;
+  assert.equal(result.code, 124, r.stderr);
+  assert.equal(result.signal, null);
+  assert.match(r.stderr, /JS verification stopping: campaign_deadline/);
+  assert.match(r.stderr, /owned process group is quiescent/);
+  assert.match(r.stderr, /JS accounting: status=[^\n]*missing_terminal[^\n]* discovered=1 accounted=0 missing=1 duplicate=0 unexpected=0 terminal=false /);
+  assert.match(r.stderr, /remaining_processes=0/);
+  const retained = /failure artifacts retained: ([^\n]+)/.exec(r.stderr)?.[1];
+  assert.ok(retained);
+  await rm(retained, { recursive: true, force: true });
+  f.complete();
+});
+
+test('real surviving child after parent test-runner exit fails containment without signalling released group', { timeout: 20000 }, async t => {
+  const sleeper = join('..', '..', 'sleeper.mjs');
+  const f = await fixture(t, `import test from 'node:test';
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    import { fileURLToPath } from 'node:url';
+    test('spawns surviving child', () => {
+      const child = spawn(process.execPath, [fileURLToPath(new URL(${JSON.stringify(sleeper)}, import.meta.url))], { stdio: 'ignore' });
+      writeFileSync(new URL('../../orphan.pid', import.meta.url), String(child.pid));
+      child.unref();
+    });
+  `);
+  await writeFile(join(f.root, 'sleeper.mjs'), 'setTimeout(() => {}, 60000);\n');
+  const r = f.start();
+  let orphanPid = null;
+  try {
+    const result = await r.closed;
+    orphanPid = Number((await readFile(join(f.root, 'orphan.pid'), 'utf8')).trim());
+    assert.ok(Number.isSafeInteger(orphanPid) && orphanPid > 1);
+    r.ownedPids.add(orphanPid);
+    assert.equal(result.code, 1, r.stderr);
+    assert.equal(result.signal, null);
+    assert.match(r.stdout, /# pass 1\b/);
+    assert.match(r.stderr, /runner exited with descendants remaining/);
+    assert.match(r.stderr, /js_profile_containment_failed/);
+    assert.doesNotMatch(r.stderr, /owned process group is quiescent/);
+    // Controller intentionally refused to signal the released PGID; child is still alive for fixture cleanup.
+    assert.equal(alive(orphanPid), true);
+    const retained = /failure artifacts retained: ([^\n]+)/.exec(r.stderr)?.[1];
+    assert.ok(retained);
+    await rm(retained, { recursive: true, force: true });
+  } finally {
+    if (orphanPid && alive(orphanPid)) {
+      try { process.kill(orphanPid, 'SIGKILL'); } catch (e) { if (e.code !== 'ESRCH') throw e; }
+      const end = performance.now() + 3000;
+      while (alive(orphanPid) && performance.now() < end) await sleep(10);
+    }
+    if (orphanPid) r.ownedPids.delete(orphanPid);
   }
   f.complete();
 });
