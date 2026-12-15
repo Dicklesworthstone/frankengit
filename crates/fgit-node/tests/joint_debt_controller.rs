@@ -1804,3 +1804,93 @@ fn rework_live_lease_past_ttl_corrupt_recovery_and_ledger_profile_receive() {
     node_default.shutdown().expect("shutdown default handle");
     node_tight.shutdown().expect("shutdown tight handle");
 }
+
+#[test]
+fn joint_budget_async_futures_stay_bounded_for_default_2mib_stack() {
+    // Unboxed debug async futures across all four joint-budget controllers can
+    // accumulate inside a single caller frame and overflow Rust's default 2 MiB
+    // test/worker stack. Pinning the heavy inner futures keeps each entrypoint
+    // small without raising thread stack sizes.
+    const MAX_DEBUG_FUTURE_BYTES: usize = 8 * 1024;
+
+    let scratch = Scratch::new("future-sizes");
+    let (node, _) = open_fresh_node(
+        &scratch.0,
+        "future-sizes",
+        GitHashAlgorithm::Sha1,
+        feasible_joint_profile(),
+    );
+    let req = node.request_context();
+    let outbox_req = node.outbox_delivery_context();
+    let sess = session(b"future-size-check");
+    let commands = [RefCommand {
+        name: main_ref(),
+        expected_old: ExpectedOld::Absent,
+        proposed_new: ProposedNew::Delete,
+        force: false,
+    }];
+    let mut dest = DiskDestination::new(scratch.0.join("dest-sizes"));
+    let outbox_key = AsciiSlug::from_static("size-check-outbox");
+    let policy = ReconcilePolicy::new(NonZeroU32::new(4).unwrap());
+
+    let sizes = [
+        (
+            "admit_branch_updates_durable_in",
+            std::mem::size_of_val(&node.admit_branch_updates_durable_in(
+                &req,
+                &sess,
+                &commands,
+                AdmissionLimits::default(),
+            )),
+        ),
+        (
+            "protect_raptorq_microsegments_in",
+            std::mem::size_of_val(
+                &node.protect_raptorq_microsegments_in(&req, RaptorProtectOptions::default()),
+            ),
+        ),
+        (
+            "scrub_and_repair_in",
+            std::mem::size_of_val(&node.scrub_and_repair_in(&req, NodeRepairOptions::default())),
+        ),
+        (
+            "checkpoint_outcomes_in",
+            std::mem::size_of_val(
+                &node.checkpoint_outcomes_in(&req, OutcomeCheckpointLimits::default()),
+            ),
+        ),
+        (
+            "checkpoint_repository_in",
+            std::mem::size_of_val(
+                &node.checkpoint_repository_in(&req, RepositoryCheckpointLimits::default()),
+            ),
+        ),
+        (
+            "deliver_forge_outbox_in",
+            std::mem::size_of_val(&node.deliver_forge_outbox_in(
+                &outbox_req,
+                &sess,
+                outbox_key,
+                &mut dest,
+                policy,
+                AdmissionLimits::default(),
+            )),
+        ),
+        (
+            "materialize_admission_in",
+            std::mem::size_of_val(&node.materialize_admission_in(&req)),
+        ),
+        ("doctor", std::mem::size_of_val(&node.doctor(None))),
+    ];
+
+    for (name, bytes) in sizes {
+        println!("JOINT_FUTURE_SIZE: {name}={bytes}");
+        assert!(
+            bytes <= MAX_DEBUG_FUTURE_BYTES,
+            "OneNode::{name} future is {bytes} bytes (> {MAX_DEBUG_FUTURE_BYTES} byte debug-stack guard)"
+        );
+    }
+
+    node.shutdown()
+        .expect("future-size node shutdown quiescent");
+}

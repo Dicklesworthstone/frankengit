@@ -92,7 +92,7 @@ impl OneNode {
             joint_permit.maybe_renew();
             checkpoint()
         };
-        let result = deliver_outbox_async(
+        let result = Box::pin(deliver_outbox_async(
             &self.authority,
             request.authority(),
             &context,
@@ -102,7 +102,7 @@ impl OneNode {
             policy,
             limits,
             &deliver_checkpoint,
-        )
+        ))
         .await
         .map_err(|error| NodeReceiveTransportRefusal::Admission(Box::new(error)));
         match &result {
@@ -177,7 +177,7 @@ impl OneNode {
             joint_permit.maybe_renew();
             checkpoint()
         };
-        let result = dispatch_outbox_async(
+        let result = Box::pin(dispatch_outbox_async(
             &self.authority,
             request.authority(),
             &context,
@@ -188,7 +188,7 @@ impl OneNode {
             limits,
             &dispatch_checkpoint,
             now,
-        )
+        ))
         .await
         .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)));
         match &result {
@@ -223,12 +223,12 @@ impl OneNode {
         if expected_head.is_some_and(|h| h != selected.basis().id()) {
             return Err(R::SnapshotMoved);
         }
-        let state = fgit_admission::merge::native::delivery::read_in(
+        let state = Box::pin(fgit_admission::merge::native::delivery::read_in(
             &self.authority,
             request.authority(),
             selected.basis(),
             &|| checkpoint(request).is_err(),
-        )
+        ))
         .await
         .map_err(|e| R::Admission(Box::new(e)))?;
         let entry = state.outbox.entry(key).ok_or(R::MissingDelivery)?;

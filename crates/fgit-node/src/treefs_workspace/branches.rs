@@ -268,8 +268,12 @@ impl OneNode {
             .authenticated_session()
             .ok_or_else(|| receive_error(NodeReceiveTransportRefusal::Unauthenticated))?;
         let semantic = branch_request(self.object_format, commands)?;
-        self.admit_branch_commands_durable_in(request, session, commands, semantic, limits, None)
-            .await
+        Box::pin(
+            self.admit_branch_commands_durable_in(
+                request, session, commands, semantic, limits, None,
+            ),
+        )
+        .await
     }
 
     async fn admit_branch_commands_durable_in(
@@ -324,7 +328,7 @@ impl OneNode {
             .acquire_joint_budget_permit_in(request, fgit_resource::ServiceClass::Foreground, cost)
             .await
             .map_err(|err| receive_error(NodeReceiveTransportRefusal::JointBudget(err)))?;
-        let outcome: Result<AdmissionResult, NodeWorkspaceRefusal> = async {
+        let outcome: Result<AdmissionResult, NodeWorkspaceRefusal> = Box::pin(async {
             let materialized = self
                 .materialize_admission_in(request)
                 .await
@@ -556,19 +560,21 @@ impl OneNode {
                 object_format: self.object_format,
             };
             let result = if let Some(proof) = source_publication {
-                self.admit_basis_bound_scoped_source_receive_in(
+                Box::pin(self.admit_basis_bound_scoped_source_receive_in(
                     request, &context, &validated, None, proof, limits,
-                )
+                ))
                 .await
                 .map_err(admission_error)?
             } else {
-                self.admit_basis_bound_validated_receive_with_authentication_in(
-                    request,
-                    &context,
-                    &validated,
-                    limits,
-                    None,
-                    authenticated.authentication(),
+                Box::pin(
+                    self.admit_basis_bound_validated_receive_with_authentication_in(
+                        request,
+                        &context,
+                        &validated,
+                        limits,
+                        None,
+                        authenticated.authentication(),
+                    ),
                 )
                 .await
                 .map_err(admission_error)?
@@ -584,7 +590,7 @@ impl OneNode {
                     .await;
             }
             Ok(result)
-        }
+        })
         .await;
         match outcome {
             Ok(result) => {

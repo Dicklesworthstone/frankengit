@@ -797,7 +797,7 @@ impl OneNode {
         request: &NodeRequestContext,
         options: RaptorProtectOptions,
     ) -> Result<RaptorProtectReport, StorageMaintenanceRefusal> {
-        self.protect_raptorq_microsegments_controlled_in(request, options, &mut || true)
+        Box::pin(self.protect_raptorq_microsegments_controlled_in(request, options, &mut || true))
             .await
     }
 
@@ -1339,8 +1339,7 @@ impl OneNode {
         request: &NodeRequestContext,
         options: NodeRepairOptions,
     ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
-        self.scrub_and_repair_controlled_in(request, options, &mut || true)
-            .await
+        Box::pin(self.scrub_and_repair_controlled_in(request, options, &mut || true)).await
     }
 
     /// Cancellable scrub & repair walk with `caller_live` checkpoints.
@@ -1350,8 +1349,13 @@ impl OneNode {
         options: NodeRepairOptions,
         caller_live: &mut impl FnMut() -> bool,
     ) -> Result<NodeRepairReport, StorageMaintenanceRefusal> {
-        self.scrub_and_repair_with_revalidation_hook_in(request, options, None::<fn()>, caller_live)
-            .await
+        Box::pin(self.scrub_and_repair_with_revalidation_hook_in(
+            request,
+            options,
+            None::<fn()>,
+            caller_live,
+        ))
+        .await
     }
 
     /// Scrub & repair walk exposing a hook immediately before
@@ -1522,7 +1526,7 @@ impl OneNode {
             })?;
         let granted_budget = joint_permit.amount();
         let outcome: Result<(NodeRepairReport, ResourceVector), StorageMaintenanceRefusal> =
-            async {
+            Box::pin(async {
                 let key_ring = if let Some(ring) = &options.key_ring {
                     ring.clone()
                 } else if let Some(key_path) = &options.key_file {
@@ -1751,7 +1755,7 @@ impl OneNode {
                     },
                     consumed,
                 ))
-            }
+            })
             .await;
         match outcome {
             Ok((report, consumed)) => {
