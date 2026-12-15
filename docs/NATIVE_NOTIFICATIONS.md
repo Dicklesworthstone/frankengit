@@ -356,12 +356,21 @@ This comparison can detect a changed reply on a revisit. It cannot establish
 whether the first reply included every authorized thread. Disconnecting
 clears the history.
 
-HTTP IDs and versions use integer tokens; clients must preserve full unsigned
+HTTP IDs and versions use integer tokens. Clients must preserve full unsigned
 64-bit precision. MCP issue numbers, versions and continuation positions use
 decimal strings; its page `limit` is a bounded JSON integer from 1 through 100.
 Do not round a version or continuation number through a lossy floating-point
 representation. The browser currently accepts only exactly representable
 JavaScript safe integers and refuses larger numeric IDs or versions.
+The browser and remote operator use the original number token supplied by the
+`JSON.parse` reviver's `context.source` for inbox replies and retry receipts.
+They refuse numbers if the runtime lacks that support. A fraction or exponent
+cannot stand in for an integer, even when parsing would yield the same number.
+
+List pages require HTTP 200. An exact lookup requires HTTP 200 with
+`found:true` or HTTP 404 with a validated `found:false` reply and a null
+thread. An incomplete or inconsistent reply leaves the previous page and
+its cursor available for retry.
 
 ## Remote operator
 

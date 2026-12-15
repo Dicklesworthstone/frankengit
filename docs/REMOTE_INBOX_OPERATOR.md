@@ -74,8 +74,9 @@ node scripts/forge_inbox.mjs show \
 `--max-pages` accepts 1–100. `--unread-only` filters unread threads;
 `--include-muted` includes muted threads in the selected list. `show` reads one
 exact number, including an existing thread outside the current inbox so that
-the caller can subscribe to it. Canonical absence is a successful, complete read
-with `found:false`; a generic HTTP 404 is not treated as a valid absence.
+the caller can subscribe to it. A list or present thread requires HTTP 200.
+Only HTTP 404 with a validated `found:false` reply and a null thread counts
+as a successful read of an absent thread.
 
 Output is one JSON object containing `pages`, identity, the selected
 `snapshot_token`, `complete`, and `stop_reason`. A multi-page invocation fixes
@@ -248,11 +249,12 @@ CLI indefinitely. If output fails after completion, the CLI exits 2 with
 Final diagnostics have a separate drain capped at 250 ms; blocked stderr is
 abandoned too. This finalization window permits no additional remote work.
 
-The existing JavaScript client accepts exact safe-integer coordinates only.
-The operator refuses numbers outside that range instead of rounding native
-unsigned 64-bit IDs, versions or cursors. Each response is bounded by the shipped
-client; receipt exports are at most 512 KiB and private custody files at most
-1 MiB. All argument and file bounds are checked before use.
+The JavaScript client accepts exact unsigned safe-integer tokens only.
+`inbox_invalid_integer` means a reply or receipt contained a fractional,
+exponential, negative or out-of-range number. A failed multi-page read
+prints no pages, even if earlier pages were valid. The client bounds each
+response. Receipt exports are at most 512 KiB and private custody files
+at most 1 MiB. All argument and file bounds are checked before use.
 
 | Exit | Meaning |
 | --- | --- |

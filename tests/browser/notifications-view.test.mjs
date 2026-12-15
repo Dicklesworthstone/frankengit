@@ -99,6 +99,100 @@ for (const kind of ['issue', 'discussion', 'pull_request']) {
     await h.connect();
   }
 
+  test('a partial response or rounded position cannot finish the list or consume its cursor', async () => {
+    const last = inboxPage(1, 1);
+    const replies = [
+      json(inboxPage(0)), json(last, 206),
+      json({ ...last, after: JSON.rawJSON('60.000000000000001') }),
+      json({ ...last, source_positions: { ...last.source_positions, authority_head_generation: JSON.rawJSON('9e0') } }),
+      json(last),
+    ];
+    const h = harness(() => replies.shift()); await connectFiltered(h);
+    const displayed = h.controller.page, original = h.get('inbox-content').textContent;
+    for (const refusal of [/HTTP 206/, /integer/, /integer/]) {
+      await navigate(h, 'Next page');
+      assert.match(h.get('inbox-status').textContent, refusal);
+      assert.equal(h.controller.page, displayed);
+      assert.equal(h.get('inbox-content').textContent, original);
+      assert.deepEqual(controls(h), ['Next page']);
+    }
+    await navigate(h, 'Next page');
+    assert.match(h.get('inbox-content').textContent, /#63 /);
+    assert.deepEqual(controls(h), ['Previous page']);
+    assert.equal(h.calls.length, 5);
+    assert.ok(h.calls.slice(1).every(call => call.url === h.calls[1].url));
+    h.client.disconnect();
+  });
+
+  test('exact reads require matching presence, HTTP status and integer versions', async () => {
+    const missing = { ...ids, type: responseType('thread'), snapshot_token: head, source_positions: page.source_positions,
+      found: false, thread: null };
+    const found = { ...missing, found: true, thread: row };
+    const replies = [json(missing), json(found, 404), json(missing, 404),
+      json({ ...found, thread: { ...row, [versionField]: JSON.rawJSON('4.0000000000000001') } }), json(found)];
+    const client = new Client({ href, cryptoImpl: webcrypto, fetchImpl: async () => replies.shift() });
+    await client.connect(token);
+    await assert.rejects(client.read(7), /presence/i);
+    await assert.rejects(client.read(7), /presence/i);
+    assert.equal(client.binding, null);
+    assert.equal((await client.read(7)).reply.found, false);
+    await assert.rejects(client.read(7), /integer/);
+    assert.deepEqual((await client.read(7)).reply.thread, row);
+    client.disconnect();
+  });
+
+  test('editing a returned page cannot change the binding for another read or a prepared preference', async () => {
+    const h = harness(); await h.connect();
+    const original = h.client.binding;
+    h.controller.page.binding.principal = '5'.repeat(32);
+    assert.deepEqual(h.client.binding, original);
+    await prepare(h.client);
+    assert.deepEqual(h.client.pending.binding, original);
+    h.client.discardUnsent();
+    assert.deepEqual((await h.client.read()).binding, original);
+    h.client.disconnect();
+  });
+
+  test('a rounded publication version leaves the exact preference request unresolved', async () => {
+    const replies = [json(page), json({ ...terminal, expected_version: JSON.rawJSON('2.0000000000000001') }), json(terminal)];
+    const h = harness(() => replies.shift()); await h.connect(); await prepare(h.client);
+    const { key, body } = h.client.pending;
+    await assert.rejects(h.client.send(), { outcomeUnknown: true });
+    assert.equal(h.client.pending.key, key);
+    assert.equal(h.client.pending.body, body);
+    assert.equal((await h.client.send()).outcome, 'committed');
+    assert.equal(h.calls[2].headers['Idempotency-Key'], key);
+    assert.equal(h.calls[2].body, body);
+    assert.equal(h.client.pending, null);
+    h.client.disconnect();
+  });
+
+  test('receipt restore compares the original integer token before reconstructing the request', async () => {
+    const receipt = await savedReceipt(), changed = JSON.parse(receipt);
+    changed.request.expected_version = JSON.rawJSON('2.0000000000000001');
+    const h = harness(); await h.connect();
+    await assert.rejects(h.client.restoreReceipt(JSON.stringify(changed)), { code: 'inbox_invalid_integer' });
+    assert.equal(h.client.pending, null);
+    await h.client.restoreReceipt(receipt);
+    assert.equal(h.client.pending.key, changed.request.key);
+    assert.equal(h.calls.length, 1);
+    h.client.disconnect();
+  });
+
+  test('native Unicode titles and the last exact integer survive the read unchanged', async () => {
+    const exact = { ...row, number: Number.MAX_SAFE_INTEGER, [versionField]: Number.MAX_SAFE_INTEGER,
+      title: '\ufeff\u2002' };
+    const replies = [json({ ...page, threads: [{ ...exact, title: '\u2002' }] }),
+      json({ ...page, threads: [{ ...exact, number: JSON.rawJSON('9007199254740992') }] }),
+      json({ ...page, threads: [exact] })];
+    const client = new Client({ href, cryptoImpl: webcrypto, fetchImpl: async () => replies.shift() });
+    await client.connect(token);
+    await assert.rejects(client.read(), /title/);
+    await assert.rejects(client.read(), /integer/);
+    assert.deepEqual((await client.read()).reply.threads, [exact]);
+    client.disconnect();
+  });
+
   test('previous and next request the exact sparse cursor, snapshot and applied filters after a lookup', async () => {
     const newer = 'alg:2:' + 'a'.repeat(64);
     const lookup = { ...ids, type: responseType('thread'), snapshot_token: newer, found: true, thread: row,

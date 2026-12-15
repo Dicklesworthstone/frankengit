@@ -386,7 +386,18 @@ function cancelBody(body) {
   if (body) void body.cancel().catch(() => {});
 }
 
-export async function readJson(response, signal, maximum = MAX_REPLY_BYTES, check = () => signal?.throwIfAborted()) {
+// Inbox replies and receipts encode all numbers as unsigned integer tokens.
+// A fraction can round to an apparently valid cursor before natural() runs.
+function inboxInteger(_key, value, context) {
+  if (typeof value !== 'number') return value;
+  if (typeof context?.source !== 'string') fail('This runtime cannot verify exact JSON integer tokens.');
+  if (!Number.isSafeInteger(value) || value < 0 || context.source !== String(value)) {
+    throw Object.assign(new Error('Expected an exact unsigned inbox integer.'), { code: 'inbox_invalid_integer' });
+  }
+  return value;
+}
+
+export async function readJson(response, signal, maximum = MAX_REPLY_BYTES, check = () => signal?.throwIfAborted(), reviver) {
   if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('Content-Type') ?? '') || !response.body) {
     cancelBody(response.body); fail('Expected a bounded JSON API reply.');
   }
@@ -406,7 +417,7 @@ export async function readJson(response, signal, maximum = MAX_REPLY_BYTES, chec
     }
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes), reviver);
   } finally {
     signal?.removeEventListener('abort', cancel);
     cancelBody(reader); reader.releaseLock();
@@ -523,12 +534,12 @@ export class IssueClient {
       if (response.redirected || (response.url && new URL(response.url).origin !== this.#root.origin)) fail('API redirect refused.');
       // Native issue refusals carry a canonical terminal decision with 409.
       // Other 409 bodies (snapshot/key reuse) must still fail publication validation.
-      // Only a single-issue history may carry the native 404 absence envelope.
-      // Generic 404s, lists and mutations must never become empty observations.
-      if (terminalReply ? ![200, 409].includes(response.status)
-        : historyReply ? ![200, 404].includes(response.status) : !response.ok) throw httpError(response.status);
+      // Only exact lookups may carry the native 404 absence envelope. A
+      // partial response cannot establish that a page or outcome is complete.
+      if (response.status !== 200 && !(terminalReply && response.status === 409) &&
+          !(historyReply && response.status === 404)) throw httpError(response.status);
       check();
-      const result = await readJson(response, controller.signal, maximum, check);
+      const result = await readJson(response, controller.signal, maximum, check, this.#notification ? inboxInteger : undefined);
       check();
       return terminalReply || historyReply ? { reply: result, status: response.status } : result;
     } catch (error) {
@@ -559,8 +570,8 @@ export class IssueClient {
     const options = { after, limit, head, binding: this.#binding, unreadOnly, includeMuted };
     const page = this.#profile?.page ?? issuePage, history = this.#profile?.history ?? issueHistory;
     const checked = number === null ? page(raw, options) : history(raw.reply, number, options);
-    if (number !== null && raw.status === 404 && checked.reply.found) fail('Issue presence and HTTP status disagree.');
-    this.#binding = checked.binding;
+    if (number !== null && checked.reply.found !== (raw.status === 200)) fail('Issue presence and HTTP status disagree.');
+    this.#binding = { ...checked.binding };
     return checked;
   }
   // POST is a bounded read, not a publication. It must never attach the
@@ -580,7 +591,7 @@ export class IssueClient {
     if (head !== null) body.append('expected_head', head);
     const raw = await this.#request('issues/search', { method: 'POST', body: body.toString(), view: true });
     const checked = issueSearchPage(raw, query, { ...parameters, binding: this.#binding });
-    this.#binding = checked.binding;
+    this.#binding = { ...checked.binding };
     return checked;
   }
   async #requestKey(request, fingerprint, nonce) {
@@ -642,7 +653,8 @@ export class IssueClient {
   async #useReceipt(serialized, lookupOnly) {
     if (!this.connected || this.#pending || this.#busy) fail('Connect first and resolve any existing change.');
     text(serialized, MAX_RECEIPT_BYTES, 'recovery receipt');
-    const receipt = object(JSON.parse(serialized)), request = object(receipt.request);
+    const receipt = object(JSON.parse(serialized, this.#notification ? inboxInteger : undefined));
+    const request = object(receipt.request);
     const schema = `frankengit-${this.#kind}-retry-v1`;
     const keyPattern = new RegExp(`^${this.#keyPrefix}-[0-9a-f]{32}-[0-9a-f]{64}$`);
     if (receipt.schema !== schema || receipt.origin !== this.#root.origin || receipt.route !== this.#root.route ||

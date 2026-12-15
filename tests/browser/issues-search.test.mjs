@@ -59,6 +59,19 @@ test('native search POST preserves the predicate and snapshot without a mutation
   assert.deepEqual(found.query, canonical); assert.equal(client.pending, null);
 });
 
+test('search observes the repository only on a full response and retains its own copy', async () => {
+  const replies = [json(searchPage(), 206), json(searchPage()), json(searchPage())];
+  const client = fresh(async () => replies.shift());
+  await client.connect(token);
+  await assert.rejects(client.search({}), { status: 206 });
+  assert.equal(client.binding, null);
+  const result = await client.search({});
+  result.binding.repository = 'local display name';
+  assert.equal(client.binding.repository, 'repo');
+  assert.equal((await client.search({})).binding.repository, 'repo');
+  client.disconnect();
+});
+
 test('an empty scan-limited page retains the last examined candidate cursor', () => {
   const result = page({ issues: [], scanned: 200, complete: false,
     has_more_candidates: true, stop_reason: 'scan_limit', next_after: 350 });

@@ -52,6 +52,28 @@ for (const kind of kinds) {
     assert.equal(mutations(f).length, 0);
   });
 
+  test(`${kind}: a rounded cursor or version prevents even the first page from being printed`, async t => {
+    const f = await fixture(t);
+    const args = [...flags(f, 'list', kind), '--limit', '1', '--max-pages', '2'];
+    for (const [after, change] of [
+      [0, reply => { reply.next_after = JSON.rawJSON('7.0000000000000001'); }],
+      [7, reply => { reply.threads[0][versionField(kind)] = JSON.rawJSON('1.0000000000000001'); }],
+    ]) {
+      const start = reads(f).length;
+      f.onRead = ({ reply }) => { if (reply.after === after) change(reply); };
+      const failed = await command(args).done;
+      assert.equal(failed.code, 2); assert.equal(failed.stdout, '');
+      assert.equal(JSON.parse(failed.stderr).state, 'read_incomplete');
+      assert.equal(JSON.parse(failed.stderr).code, 'inbox_invalid_integer');
+      assert.equal(reads(f).length - start, after === 0 ? 1 : 2);
+    }
+    f.onRead = null;
+    const retried = await command(args).done;
+    assert.equal(retried.code, 0);
+    assert.deepEqual(JSON.parse(retried.stdout).pages.map(p => p.threads[0].number), [7, 11]);
+    assert.equal(mutations(f).length, 0);
+  });
+
   test(`${kind}: a fresh process follows the exact filtered lookahead or refuses without output`, async t => {
     const f = await fixture(t), head = f.head, list = flags(f, 'list', kind);
     f.onRead = ({ reply }) => { reply.source_positions.extra = 'unverified'; };

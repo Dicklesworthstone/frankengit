@@ -68,7 +68,8 @@ export function notificationState(row, kind = 'issue') {
   natural(row.number, 'thread number', 1);
   const version = natural(row[notificationVersionField(kind)], 'thread version', 1);
   if (['issue_version', 'discussion_version', 'activity_version', 'pull_request_version'].some(field => field !== notificationVersionField(kind) && Object.hasOwn(row, field))) fail('Mixed notification target kinds.');
-  if (typeof row.title !== 'string' || !row.title.trim() || new TextEncoder().encode(row.title).length > 256 ||
+  // Match Rust str::trim on the native title. JS trim also strips U+FEFF.
+  if (typeof row.title !== 'string' || !/\P{White_Space}/u.test(row.title) || new TextEncoder().encode(row.title).length > 256 ||
       /[\u0000-\u001f\u007f-\u009f\uD800-\uDFFF]/u.test(row.title)) fail('Invalid notification title.');
   if (!(kind === 'pull_request' ? ['open', 'closed', 'merged'] : ['open', 'closed']).includes(row.state) || !['automatic', 'subscribed', 'muted'].includes(row.mode)) fail('Invalid notification state.');
   optionalVersion(row.preference_version, 'preference version', Number.MAX_SAFE_INTEGER);
