@@ -404,6 +404,51 @@ fn each_restore_boundary_resumes_in_both_domains_without_new_authority_tokens() 
 }
 
 #[test]
+fn contended_resume_honors_both_timeout_caps_before_normalizing_prepared_data() {
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let (input, pin, _) = fixture(&scratch, GitHashAlgorithm::Sha1);
+    let mut options = options(&input, scratch.0.join("target"), pin);
+    stop(&options, Stage::DataPrepared);
+    let root = &options.output;
+    let owner = resume::Intent::open(root, pin, options.instance).unwrap();
+    for (leaf, global) in [("1", 60), ("60", 1)] {
+        let args = [
+            "restore".into(),
+            input.to_str().unwrap().into(),
+            root.to_str().unwrap().into(),
+            "--trusted-local".into(),
+            "--expected-sha256".into(),
+            hex(&pin),
+            "--destination-instance".into(),
+            options.instance.raw().to_string(),
+            "--resume".into(),
+            "--timeout-secs".into(),
+            leaf.into(),
+        ];
+        let mut output = Vec::new();
+        let error = run(&args, &mut output, Some(Duration::from_secs(global))).unwrap_err();
+        assert!(error.contains("deadline exceeded"), "{error}");
+        assert!(
+            error.contains("prior attempt may already have published"),
+            "{error}"
+        );
+        assert!(output.is_empty());
+        assert!(!owner.published().unwrap());
+        assert!(root.join("objects").is_dir());
+        assert!(root.join("manifests").is_dir());
+        assert!(!root.join(".restore-quarantine/objects").exists());
+    }
+    drop(owner);
+    options.resume = true;
+    let receipt = execute(&options).unwrap();
+    assert!(receipt.contains("\"reopened_and_verified\":true"));
+    assert!(receipt.contains("\"already_published\":false"));
+    assert!(root.join("authority.fsqlite").is_file());
+}
+
+#[test]
 fn a_partial_object_set_reuses_valid_bytes_and_installs_the_missing_selected_objects() {
     let scratch = Scratch::new();
     let format = GitHashAlgorithm::Sha256;

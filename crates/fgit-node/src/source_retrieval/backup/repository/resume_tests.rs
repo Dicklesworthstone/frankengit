@@ -122,6 +122,35 @@ fn live_owner_excludes_a_second_handle_and_drop_releases_without_breaking_a_lock
 }
 
 #[test]
+fn resume_custody_spends_only_the_original_deadline_and_leaves_the_intent_retryable() {
+    use super::super::Profile;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let root = scratch.root();
+    let owner = Intent::reserve(&root, PIN, instance()).unwrap();
+    let marker = fs::read(root.join(INTENT)).unwrap();
+    let open = |deadline| Intent::open_with_deadline(&root, PIN, instance(), None, None, deadline);
+    let short = Profile {
+        timeout: Duration::from_millis(25),
+        ..Profile::default()
+    };
+    let deadline = short.start();
+    let error = open(deadline).unwrap_err();
+    assert!(error.contains("deadline exceeded"), "{error}");
+    assert!(deadline.check().is_err());
+    drop(owner);
+
+    // Even an uncontended retry cannot revive the exhausted attempt.
+    let error = open(deadline).unwrap_err();
+    assert!(error.contains("deadline exceeded"), "{error}");
+    assert_eq!(fs::read(root.join(INTENT)).unwrap(), marker);
+    assert!(!root.join(".restore-quarantine").exists());
+    let retry = open(Profile::default().start()).unwrap();
+    assert!(!retry.published().unwrap());
+}
+
+#[test]
 fn truncated_extended_and_unknown_markers_and_legacy_roots_refuse() {
     let scratch = Scratch::new();
     let root = scratch.root();

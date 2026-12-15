@@ -713,12 +713,13 @@ fn execute_prepared_in<R: Read + Seek>(
     let binding = approval.map(VerifiedApproval::binding_digest);
     let lfs_binding = lfs.as_ref().map(|companion| companion.receipt().digest());
     let intent = if options.resume {
-        resume::Intent::open_complete(
+        resume::Intent::open_with_deadline(
             &options.output,
             options.expected,
             options.instance,
             binding,
             lfs_binding,
+            deadline,
         )
     } else {
         resume::Intent::reserve_complete(

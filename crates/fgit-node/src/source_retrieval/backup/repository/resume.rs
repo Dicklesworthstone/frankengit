@@ -6,7 +6,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::{create_private, parent, require_absent, sync_directory};
+use super::{Deadline, create_private, parent, require_absent, sync_directory};
+use crate::source_retrieval::authority_backup::{RESTORE_LOCK_WAIT, lock_restore_custody};
 use fgit_authority::StoreInstanceId;
 
 const INTENT: &str = ".restore-intent";
@@ -100,13 +101,33 @@ impl Intent {
         Self::open_complete(root, pin, instance, approval, None)
     }
 
-    pub(super) fn open_complete(
+    #[cfg(test)]
+    fn open_complete(
         root: &Path,
         pin: [u8; 32],
         instance: StoreInstanceId,
         approval: Option<[u8; 32]>,
         lfs: Option<[u8; 32]>,
     ) -> Result<Self, String> {
+        Self::open_with_deadline(
+            root,
+            pin,
+            instance,
+            approval,
+            lfs,
+            super::Profile::default().start(),
+        )
+    }
+
+    pub(super) fn open_with_deadline(
+        root: &Path,
+        pin: [u8; 32],
+        instance: StoreInstanceId,
+        approval: Option<[u8; 32]>,
+        lfs: Option<[u8; 32]>,
+        deadline: Deadline,
+    ) -> Result<Self, String> {
+        deadline.check()?;
         if !has_kind(root, true)? {
             return Err("resume requires an existing restore root".into());
         }
@@ -139,10 +160,12 @@ impl Intent {
             .write(true)
             .open(lock_path)
             .map_err(|e| e.to_string())?;
-        crate::source_retrieval::authority_backup::lock_restore_custody(
-            &lock,
-            crate::source_retrieval::authority_backup::RESTORE_LOCK_WAIT,
-        )?;
+        // Archive verification and intent reads have already spent part of this
+        // attempt. A holder may release during the last backoff, after expiry.
+        let wait = RESTORE_LOCK_WAIT.min(deadline.remaining()?);
+        let custody = lock_restore_custody(&lock, wait);
+        deadline.check()?;
+        custody?;
         Ok(Self {
             root: root.to_path_buf(),
             _lock: lock,
