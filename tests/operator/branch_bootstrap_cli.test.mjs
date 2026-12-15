@@ -64,9 +64,32 @@ test('CLI native refusal returns 1 and stops further creations',async t=>{
   const result=value(await run(t,network(f,p)),1);assert.equal(result.state,'refused');assert.equal(result.committed,0);assert.equal(f.posts(),1);
 });
 test('real command deadline drains the HTTP request and retains the original attempt',async t=>{
-  const f=await fixture(t,{branches:1,behavior:{send:({res})=>{res.writeHead(200,{'content-type':'application/json'});res.write('{');return false;}}}),p=await prep(t,f);
-  const r=await run(t,[...network(f,p),'--timeout-ms','150']);assert.equal(r.code,4);assert.equal(r.stdout,'');
-  assert.equal(value(await run(t,stored(f,p,'status'))).state,'unresolved');
+  let sendEntered=false,sendClosed=false;
+  const f=await fixture(t,{branches:1,behavior:{send:({req,res})=>{
+    sendEntered=true;req.socket.once('close',()=>{sendClosed=true;});
+    res.writeHead(200,{'content-type':'application/json'});res.write('{');return false;
+  }}}),p=await prep(t,f);
+  const r=await run(t,[...network(f,p),'--timeout-ms','2000']);
+  assert.equal(sendEntered,true,`deadline expired before HTTP dispatch (code=${r.code} stderr=${r.stderr})`);
+  assert.equal(r.code,4,r.stderr);assert.equal(r.stdout,'');
+  const err=JSON.parse(r.stderr);assert.equal(err.bootstrap_progress.plan_verified,true);
+  assert.equal(err.bootstrap_progress.mutation_may_have_been_submitted,true);
+  assert.equal(f.posts(),1);
+  const status=value(await run(t,stored(f,p,'status')));
+  assert.equal(status.state,'unresolved');assert.equal(status.current.attempts,1);
+  assert.equal(sendClosed,true);
+  assert.equal(value(await run(t,network(f,p))).complete,true);assert.equal(f.posts(),1);
+});
+test('pre-dispatch abort before plan verification refuses with exit 2 and sends no HTTP request',async t=>{
+  const f=await fixture(t,{branches:1}),p=await prep(t,f);let out='',err='';
+  const stdout=new Writable({write(b,_e,done){out+=b;done();}});
+  const stderr=new Writable({write(b,_e,done){err+=b;done();}});
+  const code=await main(network(f,p),{stdout,stderr,signal:AbortSignal.abort()});
+  assert.equal(code,2,err);assert.equal(out,'');
+  const parsed=JSON.parse(err);assert.equal(parsed.type,'branch_bootstrap_error');
+  assert.equal(parsed.bootstrap_progress?.plan_verified ?? false,false);
+  assert.equal(f.posts(),0);assert.equal(f.requests.length,0);
+  assert.equal(value(await run(t,stored(f,p,'status'))).state,'ready');
   assert.equal(value(await run(t,network(f,p))).complete,true);assert.equal(f.posts(),1);
 });
 test('broken output retains a prepared plan and never repeats a native call',async t=>{

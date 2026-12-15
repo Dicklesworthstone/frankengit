@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { readFile, writeFile, unlink, rm, mkdir, readdir, stat } from 'node:fs/promises';
 import { preparePullImport } from '../../scripts/lib/native-pull-import.mjs';
-import { executePullImport } from '../../scripts/lib/native-pull-import-execute.mjs';
+import { executePullImport, pullImportExecution } from '../../scripts/lib/native-pull-import-execute.mjs';
+import { performance } from 'node:perf_hooks';
 import { encode, digest } from '../../scripts/lib/forge-pull-archive-store.mjs';
 import { importFixture, row, TOKEN } from './native-pull-import-fixture.mjs';
 
@@ -152,9 +153,125 @@ test('pre-cancellation performs no work, mid-send cancellation settles its journ
   assert.equal((await f.run()).complete, true); assert.equal(sends(f).length, 11);
 });
 test('one operation deadline includes all requests, not a timeout reset for each step', async t => {
-  const f = await migration(t, { mutate: async () => { await new Promise(r => setTimeout(r, 200)); } });
-  const result = await f.run({ timeoutMs: 2000 }); assert.equal(result.complete, false); assert(sends(f).length < 11);
-  assert.equal((await f.status()).complete, false);
+  let stallThird = true, calls = 0;
+  const f = await migration(t, { mutate: async (request, res) => {
+    calls++;
+    if (calls <= 6) { await new Promise(r => setTimeout(r, 50)); return; }
+    if (stallThird && !request.path.endsWith('/outcomes')) {
+      res.writeHead(200, { 'content-type': 'application/json' }); res.write('{'); return false;
+    }
+  } });
+  const result = await f.run({ timeoutMs: 2000 });
+  assert.equal(result.complete, false);
+  assert.equal(result.state, 'pending');
+  assert.equal(result.stop_reason, 'deadline_during_step');
+  assert.equal(result.committed_steps, 2);
+  assert.equal(result.current.step, 3);
+  assert.equal(result.current.attempts, 1);
+  assert.equal(sends(f).length, 3);
+  const mid = await f.status();
+  assert.equal(mid.complete, false); assert.equal(mid.state, 'pending'); assert.equal(mid.committed_steps, 2);
+  stallThird = false;
+  const recovered = await f.run();
+  assert.equal(recovered.complete, true);
+  assert.equal(sends(f).length, 11);
+  assert.equal(new Set(sends(f).map(r => r.key)).size, 11);
+});
+test('deadline expiring cleanly between settled steps returns ready state and resumes without retryKey', async t => {
+  const f = await migration(t);
+  const origSave = pullImportExecution.saveImportObservation;
+  t.after(() => { pullImportExecution.saveImportObservation = origSave; });
+  let deadlineAt = 0, paused = false;
+  pullImportExecution.saveImportObservation = async (loaded, journal, attempt, record) => {
+    await origSave(loaded, journal, attempt, record);
+    if (!paused) {
+      paused = true;
+      const waitMs = Math.max(25, Math.ceil(deadlineAt - performance.now()) + 25);
+      await new Promise(r => setTimeout(r, waitMs));
+    }
+  };
+  const pending = f.run({ timeoutMs: 2000 });
+  deadlineAt = performance.now() + 2000;
+  let result;
+  try { result = await pending; } finally { pullImportExecution.saveImportObservation = origSave; }
+  assert.equal(result.complete, false);
+  assert.equal(result.state, 'ready');
+  assert.equal(result.stop_reason, 'deadline_between_steps');
+  assert.equal(result.committed_steps, 1);
+  assert.equal(result.new_operations, 1);
+  assert.equal(result.mutations_dispatched, 1);
+  assert.equal(result.unsettled_attempts, 0);
+  assert.equal(result.current.step, 2);
+  assert.equal(result.current.attempts, 0);
+  assert.equal(result.current.may_have_submitted, false);
+  assert.equal(sends(f).length, 1);
+  const mid = await f.status();
+  assert.equal(mid.complete, false); assert.equal(mid.state, 'ready'); assert.equal(mid.committed_steps, 1);
+  const resumed = await f.run();
+  assert.equal(resumed.complete, true);
+  assert.equal(sends(f).length, 11);
+  assert.equal(new Set(sends(f).map(r => r.key)).size, 11);
+});
+test('deadline expiring after reservation before HTTP dispatch fences pending step and requires retryKey', async t => {
+  const f = await migration(t);
+  const origReserve = pullImportExecution.reserveImportAttempt;
+  t.after(() => { pullImportExecution.reserveImportAttempt = origReserve; });
+  let deadlineAt = 0, count = 0;
+  pullImportExecution.reserveImportAttempt = async (loaded, journal, mode, life) => {
+    const attempt = await origReserve(loaded, journal, mode, life);
+    if (++count === 2) {
+      const waitMs = Math.max(25, Math.ceil(deadlineAt - performance.now()) + 25);
+      await new Promise(r => setTimeout(r, waitMs));
+    }
+    return attempt;
+  };
+  const pending = f.run({ timeoutMs: 2000 });
+  deadlineAt = performance.now() + 2000;
+  let result;
+  try { result = await pending; } finally { pullImportExecution.reserveImportAttempt = origReserve; }
+  assert.equal(result.complete, false);
+  assert.equal(result.state, 'pending');
+  assert.equal(result.stop_reason, 'deadline_after_reservation');
+  assert.equal(result.committed_steps, 1);
+  assert.equal(result.current.step, 2);
+  assert.equal(result.current.attempts, 1);
+  assert.equal(result.current.may_have_submitted, true);
+  assert.equal(sends(f).length, 1);
+  const probe = await f.run();
+  assert.equal(probe.complete, false); assert.equal(probe.state, 'pending');
+  assert.equal(probe.current.outcome, 'key_not_observed'); assert.equal(sends(f).length, 1);
+  const done = await f.run({ retryKey: probe.current.key });
+  assert.equal(done.complete, true);
+  assert.equal(sends(f).length, 11);
+  assert.equal(new Set(sends(f).map(r => r.key)).size, 11);
+});
+test('deadline before first reservation rejects without mutating and leaves plan ready', async t => {
+  const f = await migration(t);
+  const origRead = pullImportExecution.readImportJournal;
+  t.after(() => { pullImportExecution.readImportJournal = origRead; });
+  let deadlineAt = 0, hookEntered = false;
+  pullImportExecution.readImportJournal = async (loaded, life, synchronize, prior) => {
+    hookEntered = true;
+    const waitMs = Math.max(25, Math.ceil(deadlineAt - performance.now()) + 25);
+    await new Promise(r => setTimeout(r, waitMs));
+    return origRead(loaded, life, synchronize, prior);
+  };
+  const pending = f.run({ timeoutMs: 2500 });
+  deadlineAt = performance.now() + 2500;
+  try {
+    await assert.rejects(pending, err => {
+      assert.equal(err.import_progress.plan_verified, true);
+      assert.equal(err.import_progress.new_operations, 0);
+      assert.equal(err.import_progress.mutations_dispatched, 0);
+      return true;
+    });
+  } finally { pullImportExecution.readImportJournal = origRead; }
+  assert.equal(hookEntered, true);
+  assert.equal(sends(f).length, 0);
+  const status = await f.status();
+  assert.equal(status.state, 'ready'); assert.equal(status.attempts, 0);
+  const done = await f.run();
+  assert.equal(done.complete, true); assert.equal(sends(f).length, 11);
 });
 test('concurrent runners never automatically publish the same request twice', async t => {
   const f = await migration(t);

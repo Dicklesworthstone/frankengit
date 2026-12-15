@@ -50,7 +50,7 @@ export async function runBootstrap(raw) {
       await finishAttempt(loaded,reservation,result,error);
       // Always leave the received result in custody, even if the caller stops
       // before a full status readback or while the local finalizer is syncing.
-      state=await journal(loaded,life,true);
+      state=await journal(loaded,life,true,state);
       if(error||position(state)===index)break;
     }
     return {...summary(loaded,state),operations:count,network_accessed:count>0,mutation_submitted:submitted};

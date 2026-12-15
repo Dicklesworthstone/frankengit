@@ -1,14 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fixture } from './branch-bootstrap-fixture.mjs';
 import { prepareBootstrap, runBootstrap, bootstrapStatus } from '../../scripts/lib/branch-bootstrap.mjs';
+import { lifetime, loadBootstrap, journal } from '../../scripts/lib/branch-bootstrap-store.mjs';
 const gate=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
 
 test('101 real HTTP creations cross the default 100-operation boundary without duplicate keys',async t=>{
   const f=await fixture(t,{branches:101}),p=await prepareBootstrap(f.prepare),o={workdir:p.workdir,confirm:p.plan_sha256,tokenFile:f.tokenFile};
   const first=await runBootstrap(o);assert.equal(first.committed,100);assert.equal(first.complete,false);assert.equal(first.operations,100);
   const last=await runBootstrap(o);assert.equal(last.committed,101);assert.equal(last.complete,true);assert.equal(last.operations,1);
+  const uncached=await bootstrapStatus({workdir:p.workdir,confirm:p.plan_sha256});
+  assert.equal(uncached.committed,101);assert.equal(uncached.complete,true);assert.equal(uncached.attempts,101);
   const posts=f.requests.filter(r=>r.path.endsWith('/create'));assert.equal(posts.length,101);assert.equal(new Set(posts.map(r=>r.key)).size,101);
+});
+test('incremental journal snapshots match fresh uncached reads and refuse forged or regressed state',async t=>{
+  const f=await fixture(t,{branches:2}),p=await prepareBootstrap(f.prepare),o={workdir:p.workdir,confirm:p.plan_sha256,tokenFile:f.tokenFile};
+  await runBootstrap({...o,maxOperations:1});
+  const life=lifetime({timeoutMs:30000});
+  try{
+    const loaded=await loadBootstrap(p.workdir,p.plan_sha256,life,true);
+    const first=await journal(loaded,life,true);
+    const incremental=await journal(loaded,life,true,first);
+    const fresh=await journal(loaded,life,true);
+    assert.deepEqual(incremental,fresh);
+    await assert.rejects(journal(loaded,life,true,{...first}),/journal_snapshot/);
+    await assert.rejects(journal(loaded,life,false,first),/journal_snapshot/);
+    await rm(join(p.workdir,'journal','attempt-000001'),{recursive:true});
+    await assert.rejects(journal(loaded,life,true,first),/journal_regressed/);
+  }finally{life.close();}
 });
 test('late concurrent absence cannot erase an independently confirmed native commit',async t=>{
   const createArrived=gate(),allowCreate=gate(),recoveryArrived=gate(),allowRecovery=gate();let held=false;

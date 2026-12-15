@@ -140,25 +140,52 @@ export function position(state) {
   const index=state.steps.findIndex(s=>s.outcome?.state!=='committed');
   return index===-1?state.steps.length:index;
 }
-export async function journal(loaded, life, synchronize=false) {
+// Only a reader-created snapshot can seed an incremental read. Files or caller
+// fields cannot supply cached terminal evidence. Cache entries own detached data.
+const snapshots = new WeakMap();
+export async function journal(loaded, life, synchronize=false, prior=null) {
   const root=join(loaded.root,'journal'), reader=synchronize?readSynchronizedOperatorRecord:readPrivateOperatorFile;
-  await guard(loaded);const names=await inventory(root,L.attempts+1,life.check);
+  await guard(loaded);
+  const cached=prior===null?null:snapshots.get(prior);
+  if(prior!==null&&(!cached||cached.root!==loaded.root||cached.confirm!==loaded.confirm||
+      cached.journalId.dev!==loaded.ids.journal.dev||cached.journalId.ino!==loaded.ids.journal.ino||
+      cached.synchronize!==synchronize))fail('journal_snapshot');
+  const names=await inventory(root,L.attempts+1,life.check);
   if(names.length>L.attempts||names.some((n,i)=>n!==attemptName(i)))fail('journal_gap');
+  if(cached&&names.length<cached.entries.length)fail('journal_regressed');
   const state={steps:loaded.requests.map(()=>({attempts:0,outcome:null,publication:null})),attempts:0,unsettled:0,bytes:0,tip:loaded.confirm};
+  const entriesCache=[];
   for(const [i,name] of names.entries()){
-    life.check();await guard(loaded);const dir=join(root,name),id=await directory(dir);
-    const entries=await inventory(dir,3,life.check);
-    if(!isDeepStrictEqual(entries,['started.json'])&&!isDeepStrictEqual(entries,['result.json','started.json']))fail('attempt_inventory');
-    const startBytes=await reader(join(dir,'started.json'),1024,life.check), start=canonical(startBytes);
+    life.check();await guard(loaded);
+    const retained=cached?.entries[i];
+    let dir, id, startBytes, start, resultBytes=null, r=null;
+    if(retained&&retained.resultBytes!==null){
+      // A verified immutable observation remains an observation even if another
+      // local process later damages its file. New invocations always reread all
+      // custody; this invocation owns the already authenticated prefix bytes.
+      ({startBytes,start,resultBytes,r,id}=structuredClone(retained));
+    }else{
+      dir=join(root,name);id=await directory(dir,retained?.id??null);
+      const entries=await inventory(dir,3,life.check);
+      if(!isDeepStrictEqual(entries,['started.json'])&&!isDeepStrictEqual(entries,['result.json','started.json']))fail('attempt_inventory');
+      if(retained){
+        ({startBytes,start}=structuredClone(retained));
+      }else{
+        startBytes=await reader(join(dir,'started.json'),1024,life.check);start=canonical(startBytes);
+      }
+      if(entries.length===2){
+        resultBytes=await reader(join(dir,'result.json'),L.result,life.check);r=canonical(resultBytes);
+      }
+      await directory(dir,id);
+    }
     fields(start,['schema','plan_sha256','sequence','previous_sha256','step','key','operation']);
     if(start.schema!=='frankengit-branch-bootstrap-attempt-v1'||start.plan_sha256!==loaded.confirm||start.sequence!==i+1||start.previous_sha256!==state.tip)fail('attempt_chain');
     bounded(start.step,0,loaded.requests.length-1);const step=state.steps[start.step],request=loaded.requests[start.step];
     if(start.key!==request.key||!['send','retry','recover'].includes(start.operation)||start.step>position(state))fail('attempt_step');
     if(start.operation==='send'?step.attempts!==0:step.attempts===0)fail('attempt_operation');
     if(++step.attempts>L.perBranch)fail('attempt_limit');state.attempts++;state.tip=hash(startBytes);state.bytes+=startBytes.length;
-    if(entries.length===1){state.unsettled++;state.bytes+=L.result;}
+    if(resultBytes===null){state.unsettled++;state.bytes+=L.result;}
     else{
-      const resultBytes=await reader(join(dir,'result.json'),L.result,life.check), r=canonical(resultBytes);
       fields(r,['schema','started_sha256','observation','error']);
       if(r.schema!=='frankengit-branch-bootstrap-result-v1'||r.started_sha256!==state.tip)fail('result_binding');
       if(r.error!==null){fields(r.error,['code','phase']);if(typeof r.error.code!=='string'||!/^[a-z_]{1,128}$/.test(r.error.code)||!['preflight','publication','confirmation'].includes(r.error.phase))fail('result_error');}
@@ -169,9 +196,13 @@ export async function journal(loaded, life, synchronize=false) {
       step.publication??=value.publication;step.outcome=joinOutcome(step.outcome,value.outcome,outcomeBinding(request.scope));
       matchOutcome(step.outcome,step.publication);state.bytes+=resultBytes.length;
     }
-    if(state.bytes>L.journalBytes)fail('journal_bytes');await directory(dir,id);
+    if(state.bytes>L.journalBytes)fail('journal_bytes');
+    entriesCache.push({startBytes,start,resultBytes,r,id:{dev:id.dev,ino:id.ino}});
   }
-  await guard(loaded);life.check();return state;
+  await guard(loaded);life.check();
+  snapshots.set(state,{root:loaded.root,confirm:loaded.confirm,synchronize,
+    journalId:{dev:loaded.ids.journal.dev,ino:loaded.ids.journal.ino},entries:structuredClone(entriesCache)});
+  return state;
 }
 export async function reserve(loaded, state, index, operation, life) {
   if(state.attempts>=L.attempts||state.steps[index].attempts>=L.perBranch)fail('attempt_limit');

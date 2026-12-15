@@ -19,7 +19,8 @@ function options(raw) {
   return { ...raw, workdir: safePath(raw.workdir), confirm: pin(raw.confirm),
     maxOperations: number(raw.maxOperations ?? 100, 1, L.steps, 'operation_limit') };
 }
-function summary(loaded, journal, operations, dispatched, network, kind) {
+export const pullImportExecution = { reserveImportAttempt, saveImportObservation, readImportJournal };
+function summary(loaded, journal, operations, dispatched, network, kind, stopReason = null) {
   const index = journal.current, current = journal.states[index], intent = loaded.intents[index];
   const complete = index === loaded.intents.length;
   return { type: `${kind}_pull_import_progress`, schema_version: 1, workdir: loaded.root,
@@ -33,7 +34,8 @@ function summary(loaded, journal, operations, dispatched, network, kind) {
       attempts: current.attempts, outcome: current.outcome?.state ?? null, publication: current.publication?.outcome ?? null,
       last_error: current.error, may_have_submitted: current.attempts > 0 } : null,
     complete, new_operations: operations, mutations_dispatched: dispatched, network_accessed: network,
-    mutation_submitted: dispatched > 0, atomic_batch: false, canonical_restore: false, approvals_imported: false, refs_changed: false };
+    mutation_submitted: dispatched > 0, ...(stopReason ? { stop_reason: stopReason } : {}),
+    atomic_batch: false, canonical_restore: false, approvals_imported: false, refs_changed: false };
 }
 export async function executePullImport(raw) {
   return executePreparedPullImport(raw, loadPullImport, 'native');
@@ -43,21 +45,27 @@ export async function executePullImport(raw) {
 export async function executePreparedPullImport(raw, loader, kind) {
   if (typeof loader !== 'function' || !['native', 'github'].includes(kind)) importFail('source_adapter');
   const o = options(raw), life = lifetime(o), deadline = performance.now() + life.timeout;
-  let loaded, journal, operations = 0, dispatched = 0, network = false, token = null, ca;
+  let loaded, journal, operations = 0, dispatched = 0, network = false, token = null, ca, stopReason = null;
+  const deadlineExpired = () => !o.signal?.aborted && (life.signal.aborted || performance.now() >= deadline);
   const remaining = () => {
     life.check(); const timeoutMs = Math.ceil(deadline - performance.now());
     if (timeoutMs <= 0) importFail('deadline'); return { timeoutMs, signal: life.signal, ...(ca ? { ca } : {}) };
   };
   try {
     loaded = await loader(o.workdir, o.confirm, life, o.operation !== 'status');
-    journal = await readImportJournal(loaded, life, o.operation !== 'status');
+    journal = await pullImportExecution.readImportJournal(loaded, life, o.operation !== 'status');
     const first = loaded.intents[journal.current];
     if (o.retryKey !== undefined && (!first || first.key !== o.retryKey ||
         !journal.states[journal.current].attempts || journal.states[journal.current].outcome?.terminal)) importFail('retry_original_pending_key');
     if (o.operation === 'status') return { ...summary(loaded, journal, 0, 0, false, kind), local_read_only: true };
     while (journal.current < loaded.intents.length && operations < o.maxOperations) {
-      life.check(); const state = journal.states[journal.current];
+      const state = journal.states[journal.current];
       if (state.outcome?.state === 'refused' || (o.operation === 'recover' && state.attempts === 0)) break;
+      // After at least one step settled cleanly, an operation deadline expiring
+      // before reserving the next step pauses cleanly in ready state instead of
+      // throwing an ambiguous outcome_unknown error.
+      if (operations > 0 && deadlineExpired()) { stopReason = 'deadline_between_steps'; break; }
+      life.check();
       const intent = loaded.intents[journal.current];
       const mode = state.attempts === 0 ? 'send' : o.retryKey === intent.key ? 'retry' : 'recover';
       if (token === null) {
@@ -67,25 +75,43 @@ export async function executePreparedPullImport(raw, loader, kind) {
       // A rotated token may recover the explicitly retained original principal,
       // but never sends under a different idempotency namespace.
       if (mode !== 'recover' && pullTokenFingerprint(token) !== loaded.manifest.credential_fingerprint) importFail('original_credential_required');
+      if (operations > 0 && deadlineExpired()) { stopReason = 'deadline_between_steps'; break; }
       remaining();
-      const attempt = await reserveImportAttempt(loaded, journal, mode, life);
-      let result = null, failure = null;
+      let attempt;
+      try {
+        attempt = await pullImportExecution.reserveImportAttempt(loaded, journal, mode, life);
+      } catch (error) {
+        // reserveImportAttempt only checks life before mkdir(slot), so catching
+        // the deadline abort here guarantees no reservation slot was created.
+        if (operations > 0 && deadlineExpired() && error === life.signal.reason) {
+          stopReason = 'deadline_between_steps'; break;
+        }
+        throw error;
+      }
+      let result = null, failure = null, stepDispatched = false;
       try {
         const config = { ...remaining(), known: state.outcome, publication: state.publication };
-        operations++; network = true;
+        operations++; network = true; stepDispatched = true;
         result = await (mode === 'recover' ? recoverPull(intent, token, config)
           : submitPull(intent, token, { ...config, confirmKey: intent.key }));
       } catch (error) { failure = error; }
       const record = pullRecord(intent, result, failure); if (record.dispatched) dispatched++;
-      await saveImportObservation(loaded, journal, attempt, record);
+      await pullImportExecution.saveImportObservation(loaded, journal, attempt, record);
       // Re-read concurrent observations and retain the strongest compatible
       // outcome. A stale nonterminal read must not erase a committed decision.
       // Final local receipt handling still finishes after an external stop.
       const settle = { ...life, check() {} };
-      journal = await readImportJournal(loaded, settle, true, journal);
-      if (failure || !result.outcome.terminal || o.operation === 'recover') break;
+      journal = await pullImportExecution.readImportJournal(loaded, settle, true, journal);
+      if (failure) {
+        if (o.signal?.aborted) stopReason = stepDispatched ? 'cancelled_during_step' : 'cancelled_after_reservation';
+        else if (deadlineExpired() || failure.code === 'pull_import_deadline' || failure.message === 'pull archive deadline') {
+          stopReason = stepDispatched ? 'deadline_during_step' : 'deadline_after_reservation';
+        }
+        break;
+      }
+      if (!result.outcome.terminal || o.operation === 'recover') break;
     }
-    return summary(loaded, journal, operations, dispatched, network, kind);
+    return summary(loaded, journal, operations, dispatched, network, kind, stopReason);
   } catch (cause) {
     const error = cause instanceof Error ? cause : new Error('pull_import_interrupted');
     error.import_progress = { workdir: o.workdir, plan_sha256: o.confirm, plan_verified: Boolean(loaded),
