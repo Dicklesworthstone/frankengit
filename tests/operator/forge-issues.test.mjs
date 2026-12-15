@@ -44,7 +44,7 @@ async function fixture(t) {
       if (f.mode === 'wait-read') return;
       const limit = Number(url.searchParams.get('limit')), after = Number(url.searchParams.get('after_version'));
       const events = f.events.slice(after, after + limit);
-      return respond(200, { type: 'issue_history', ...common(), snapshot_token: snapshot, after_version: after, limit,
+      return respond(f.row ? 200 : 404, { type: 'issue_history', ...common(), snapshot_token: snapshot, after_version: after, limit,
         found: Boolean(f.row), issue: f.row, events, next_after_version: f.events.length > after + events.length ? after + events.length : null });
     }
     const match = /^\/repo\/api\/v1\/issues\/1\/(open|edit|comment|append-comment|close|reopen|assign|unassign|add-assignees|add-labels|lock|unlock)$/.exec(url.pathname);

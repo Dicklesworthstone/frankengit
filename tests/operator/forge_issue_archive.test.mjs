@@ -54,7 +54,7 @@ export async function fixture(t, { items = data(), change = null, handle = null 
           next_after_version: remaining.length > limit ? after + limit : null };
       }
       const status = await change?.(body, calls.length, { parent, req, res });
-      res.writeHead(status ?? 200, { 'Content-Type': 'application/json' }); res.end(encode(body));
+      res.writeHead(status ?? (body.found === false ? 404 : 200), { 'Content-Type': 'application/json' }); res.end(encode(body));
     } catch (error) { res.writeHead(500); res.end(String(error)); }
   });
   t.after(async () => {
@@ -259,6 +259,9 @@ for (const [name, change, message] of [
   ['mixed snapshot', (b, n) => { if (n === 2) b.snapshot_token = 'alg:2:' + '7'.repeat(64); }, /snapshot moved/i],
   ['mixed source head', (b, n) => { if (n === 2) b.source_head = 'other-head'; }, /source_head_changed/],
   ['missing listed issue', (b, n) => { if (n === 2) { b.found = false; b.issue = null; b.events = []; b.next_after_version = null; } }, /list_history_disagreement/],
+  ['HTTP 200 claiming absence', (b, n) => {
+    if (n === 2) { b.found = false; b.issue = null; b.events = []; b.next_after_version = null; return 200; }
+  }, /presence and HTTP status disagree/],
   ['missing history version', (b, n) => { if (n === 3) b.events[0].version++; }, /version gap/],
   ['truncated history', (b, n) => { if (n === 2) b.next_after_version = null; }, /Incomplete issue history/],
   ['changed listed snapshot', (b, n) => { if (n === 2) b.issue.title += '!'; }, /list_history_disagreement/],

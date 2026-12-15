@@ -65,6 +65,9 @@ for (const [name, change, pattern] of [
   ['mixed snapshot', (b, n) => { if (n === 2) b.snapshot_token = 'alg:2:' + '7'.repeat(64); }, /snapshot moved/i],
   ['mixed source head', (b, n) => { if (n === 2) b.source_head = 'other-head'; }, /source_head_changed/],
   ['missing listed discussion', (b, n) => { if (n === 2) { b.found = false; b.discussion = null; b.events = []; b.next_after_version = null; } }, /list_history_disagreement/],
+  ['HTTP 200 claiming absence', (b, n) => {
+    if (n === 2) { b.found = false; b.discussion = null; b.events = []; b.next_after_version = null; return 200; }
+  }, /presence and HTTP status disagree/],
   ['version gap', (b, n) => { if (n === 3) b.events[0].version++; }, /version gap/],
   ['truncated history', (b, n) => { if (n === 2) b.next_after_version = null; }, /Incomplete discussion history/],
   ['changed listed state', (b, n) => { if (n === 2) b.discussion.title += '!'; }, /list_history_disagreement/],

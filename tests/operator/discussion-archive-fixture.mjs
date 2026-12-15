@@ -60,7 +60,7 @@ export async function fixture(t, { items = data(), change = null, handle = null 
           events: structuredClone(remaining.slice(0, limit)) };
       }
       const status = await change?.(body, calls.length, { parent, req, res });
-      res.writeHead(status ?? 200, { 'Content-Type': 'application/json' }); res.end(encode(body));
+      res.writeHead(status ?? (body.found === false ? 404 : 200), { 'Content-Type': 'application/json' }); res.end(encode(body));
     } catch (error) { res.writeHead(500); res.end(String(error)); }
   });
   t.after(async () => {
