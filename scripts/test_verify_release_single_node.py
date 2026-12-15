@@ -91,7 +91,12 @@ def build_fixture_workspace(root: Path, *, owner_statuses: dict[str, str] | None
     e2e_dir.mkdir(parents=True)
     shutil.copy2(REPO_ROOT / "scripts" / "e2e" / "run_all.sh", e2e_dir / "run_all.sh")
     shutil.copy2(REPO_ROOT / "scripts" / "e2e" / "lib.sh", e2e_dir / "lib.sh")
-    for name in ("build_reuse_campaign.sh", "security_program.sh", "search_generation_campaign.sh"):
+    for name in (
+        "build_reuse_campaign.sh",
+        "security_program.sh",
+        "search_generation_campaign.sh",
+        "distributed_fault_matrix.sh",
+    ):
         shutil.copy2(REPO_ROOT / "scripts" / "e2e" / name, e2e_dir / name)
     os.chmod(e2e_dir / "run_all.sh", 0o755)
 
@@ -621,10 +626,29 @@ class TestSingleNodeReleaseProfile(unittest.TestCase):
             subprocess.run([runner, "--profile", "single-node", "--out", out],
                            check=True, capture_output=True, text=True)
             terminal = json.loads((out / "receipt.ndjson").read_text().splitlines()[-1])
-            for sid in ("build_reuse_campaign", "security_program", campaign):
+            for sid in ("build_reuse_campaign", "security_program", campaign, "distributed_fault_matrix"):
                 self.assertEqual(terminal["discovered"].count(sid), 1)
                 self.assertIn(sid, terminal["filtered"])
                 self.assertNotIn(sid, terminal["started"])
+            (fixture / f"{campaign}.sh").chmod(0o644)
+            missing = subprocess.run([runner, "--list"], capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn(f"{campaign}.sh", missing.stderr)
+
+    def test_distributed_fault_matrix_is_discovered_once_and_excluded_from_single_node(self) -> None:
+        e2e = REPO_ROOT / "scripts/e2e"
+        campaign = "distributed_fault_matrix"
+        default = subprocess.run([e2e / "run_all.sh", "--list"], check=True,
+                                 capture_output=True, text=True)
+        self.assertEqual(default.stdout.splitlines().count(f"{campaign}\t{e2e}/{campaign}.sh"), 1)
+        with tempfile.TemporaryDirectory(prefix="fg-dfm-discovery-") as tmp:
+            root = Path(tmp)
+            build_fixture_workspace(root)
+            fixture = root / "scripts/e2e"
+            runner = fixture / "run_all.sh"
+            selected = subprocess.run([runner, "--list", "--profile", "single-node"],
+                                      check=True, capture_output=True, text=True)
+            self.assertNotIn(campaign, selected.stdout)
             (fixture / f"{campaign}.sh").chmod(0o644)
             missing = subprocess.run([runner, "--list"], capture_output=True, text=True)
             self.assertEqual(missing.returncode, 2)

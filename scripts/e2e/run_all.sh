@@ -134,7 +134,7 @@ fge__detect_digest_tool || {
 
 RA_REPO_ROOT=$(fge__repo_root "$RA_DIR")
 RA_SUITE_DIR="$RA_DIR/suites"
-RA_ROOT_CAMPAIGNS=(build_reuse_campaign.sh security_program.sh search_generation_campaign.sh)
+RA_ROOT_CAMPAIGNS=(build_reuse_campaign.sh security_program.sh search_generation_campaign.sh distributed_fault_matrix.sh)
 RA_OUT=''
 RA_TIMEOUT=900
 RA_ATTEMPTS=1
