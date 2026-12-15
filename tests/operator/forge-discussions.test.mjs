@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile, readdir, lstat, chmod, symlink, link } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, writeFile, readdir, lstat, chmod, symlink, link, open, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { discussionOperatorOptions, runDiscussionOperation } from '../../scripts/lib/forge-discussion-operator.mjs';
 import { runIssueOperation } from '../../scripts/lib/forge-issue-operator.mjs';
 import { discussionPeer, mutations, token, discussionCommand } from './discussion-operator-fixture.mjs';
@@ -157,12 +159,107 @@ test('unsafe token files and non-private request destinations refuse beside owne
   assert.equal((await runDiscussionOperation({ ...f.operation(), tokenFile: privateToken })).result.outcome, 'committed');
 });
 
+async function measureSyncBudget(root) {
+  const probePath = join(root, '.sync-budget-probe');
+  const started = performance.now();
+  const handle = await open(probePath, 'wx', 0o600);
+  const dir = await open(root, 'r');
+  try {
+    await handle.writeFile(Buffer.from('{}\n'));
+    await handle.sync();
+    await dir.sync();
+  } finally {
+    await handle.close();
+    await dir.close();
+    await rm(probePath, { force: true });
+  }
+  return Math.min(2000, Math.max(250, Math.ceil((performance.now() - started) * 8) + 200));
+}
+
 test('deadline cancels a submitted socket while preserving original-key recovery', async t => {
-  const f = await discussionPeer(t); f.mode = 'wait';
-  await assert.rejects(runDiscussionOperation({ ...f.operation(), timeoutMs: 1000 }), error => error.operator_state === 'submitted_unknown');
-  assert.equal(f.rows.get(1).version, 1); f.mode = null;
-  assert.equal((await runDiscussionOperation(f.operation('status'))).result.outcome, 'committed');
+  const f = await discussionPeer(t), record = f.operation().record;
+  const budgetMs = await measureSyncBudget(f.root);
+  const phases = [];
+  let peerObserved = null;
+  f.mode = 'wait';
+  f.onMutation = ({ key, body }) => {
+    const saved = JSON.parse(readFileSync(record)).receipt.request;
+    peerObserved = { sent_bodies: mutations(f).length, key_matches: saved.key === key, body_matches: saved.body === body };
+  };
+  let rejected = null;
+  await assert.rejects(
+    runDiscussionOperation({ ...f.operation(), timeoutMs: budgetMs, onProgress: event => { phases.push(event); } }),
+    error => {
+      rejected = error;
+      assert.ok(peerObserved !== null, `peer never received discussion mutation before deadline; phases=${JSON.stringify(phases)}`);
+      assert.equal(peerObserved.sent_bodies, 1);
+      assert.equal(error.operator_state, 'submitted_unknown');
+      return error.operator_state === 'submitted_unknown';
+    },
+  );
+  const savedBytes = await readFile(record);
+  const sha = createHash('sha256').update(savedBytes).digest('hex');
+  assert.deepEqual(phases.map(p => p.phase), ['source_checked', 'receipt_saved', 'receipt_synchronized']);
+  assert.equal(peerObserved.key_matches, true);
+  assert.equal(peerObserved.body_matches, true);
+  assert.equal(rejected.code, 'discussion_operator_cancelled_or_deadline');
+  assert.equal(rejected.outcomeUnknown, true);
+  assert.equal(rejected.record_sha256, sha);
+  assert.equal(f.rows.get(1).version, 1);
+  // Explicitly deny blind fresh open at the unresolved record path.
+  await assert.rejects(runDiscussionOperation(f.operation()), e => e.code === 'operator_record_exists');
   assert.equal(mutations(f).length, 1);
+  // Recover the original key via fresh-process CLI status without resubmission.
+  f.mode = null;
+  const recovered = await discussionCommand(f.flags('status', record)).done;
+  assert.equal(recovered.code, 0, recovered.stderr);
+  const parsed = JSON.parse(recovered.stdout);
+  assert.equal(parsed.state, 'terminal_observed');
+  assert.equal(parsed.result.outcome, 'committed');
+  assert.equal(parsed.mutation_submitted, false);
+  assert.equal(parsed.record_sha256, sha);
+  assert.equal(mutations(f).length, 1);
+  assert.deepEqual(await readFile(record), savedBytes);
+});
+
+test('discussion deadline before save, after save before send and unexpected rejections preserve exact phases', async t => {
+  // 1. Deadline before save -> not_submitted, zero sent bodies, no record file.
+  const f1 = await discussionPeer(t);
+  await assert.rejects(
+    runDiscussionOperation({ ...f1.operation(), timeoutMs: 80, onProgress: async ({ phase }) => {
+      if (phase === 'source_checked') await delay(110);
+    } }),
+    e => e.code === 'discussion_operator_cancelled_or_deadline' && e.operator_state === 'not_submitted' && e.record_sha256 === null,
+  );
+  assert.equal(mutations(f1).length, 0);
+  assert.deepEqual(await readdir(f1.root), ['token']);
+
+  // 2. Deadline after save and before send -> recorded_unknown, blind open denied, retry commits once.
+  const f2 = await discussionPeer(t), r2 = f2.operation().record, budget2 = await measureSyncBudget(f2.root);
+  let err2 = null;
+  await assert.rejects(
+    runDiscussionOperation({ ...f2.operation(), timeoutMs: budget2, onProgress: async ({ phase }) => {
+      if (phase === 'receipt_saved') await delay(budget2 + 40);
+    } }),
+    e => { err2 = e; return e.code === 'discussion_operator_cancelled_or_deadline' && e.operator_state === 'recorded_unknown'; },
+  );
+  const bytes2 = await readFile(r2);
+  assert.equal(err2.record_sha256, createHash('sha256').update(bytes2).digest('hex'));
+  assert.equal(mutations(f2).length, 0);
+  await assert.rejects(runDiscussionOperation(f2.operation()), e => e.code === 'operator_record_exists');
+  assert.equal((await runDiscussionOperation(f2.operation('status'))).state, 'unresolved');
+  assert.equal((await runDiscussionOperation(f2.operation('retry'))).result.outcome, 'committed');
+  assert.equal(mutations(f2).length, 1);
+
+  // 3. Unexpected non-Error rejection after save preserves discussion_operator_failed and recorded_unknown.
+  const f3 = await discussionPeer(t);
+  await assert.rejects(
+    runDiscussionOperation({ ...f3.operation(), onProgress: ({ phase }) => { if (phase === 'receipt_saved') throw 'boom'; } }),
+    e => e.code === 'discussion_operator_failed' && e.operator_state === 'recorded_unknown' && typeof e.record_sha256 === 'string',
+  );
+  assert.equal(mutations(f3).length, 0);
+  assert.equal((await runDiscussionOperation(f3.operation('retry'))).result.outcome, 'committed');
+  assert.equal(mutations(f3).length, 1);
 });
 
 test('fresh-process CLI append uses original recovery records and separates terminal refusals', async t => {

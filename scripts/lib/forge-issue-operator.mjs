@@ -52,7 +52,9 @@ const ACTIONS = milestone ? ['open', 'edit', 'close', 'reopen']
   : discussion ? ['open', 'edit', 'comment', 'append-comment', 'close', 'reopen', 'lock', 'unlock']
   : ['open', 'edit', 'comment', 'append-comment', 'close', 'reopen', 'assign', 'unassign', 'add-assignees', 'add-labels', 'lock', 'unlock', 'set-milestone', 'clear-milestone'];
 const independent = action => ['append-comment', 'add-assignees', 'add-labels'].includes(action);
-const fail = code => { throw operatorError(entity === 'issue' ? code : code.replace(/^issue_operator_/, `${entity}_operator_`)); };
+const STATE_ORDER = Object.freeze({ not_submitted: 0, recorded_unknown: 1, existing_unknown: 1, submitted_unknown: 2, terminal_observed: 3 });
+const scoped = code => entity === 'issue' ? code : code.replace(/^issue_operator_/, `${entity}_operator_`);
+const fail = code => { throw operatorError(scoped(code)); };
 function options(raw) {
   const keys = ['operation', 'href', 'tenant', 'repository', 'tokenFile', 'record', 'number', 'expectedVersion', 'fields', 'timeoutMs', 'signal', 'onProgress'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(k => !keys.includes(k))) fail('issue_operator_options');
@@ -88,16 +90,42 @@ function readRecord(bytes, o) {
 async function run(raw) {
   const o = options(raw), stop = new AbortController();
   const signal = o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal;
-  const timer = setTimeout(() => stop.abort(), o.timeoutMs);
-  const check = () => { if (signal.aborted) fail('issue_operator_cancelled_or_deadline'); };
-  const progress = phase => { o.onProgress(Object.freeze({ phase })); check(); };
-  const client = new Client({ href: o.href, timeoutMs: o.timeoutMs,
-    fetchImpl: (url, init) => issueOperatorFetch(url, init, signal) });
+  const started = performance.now(), deadline = started + o.timeoutMs;
+  const deadlineCode = scoped('issue_operator_cancelled_or_deadline');
+  const timer = setTimeout(() => stop.abort(operatorError(deadlineCode)), o.timeoutMs);
+  const check = () => {
+    if (performance.now() >= deadline) stop.abort(operatorError(deadlineCode));
+    if (signal.aborted) fail('issue_operator_cancelled_or_deadline');
+  };
   let state = ACTIONS.includes(o.operation) ? 'not_submitted' : 'existing_unknown';
+  const advance = next => {
+    if (STATE_ORDER[next] <= STATE_ORDER[state]) fail('issue_operator_state_regression');
+    state = next;
+  };
+  const progress = async phase => {
+    await o.onProgress(Object.freeze({ phase, state, elapsed_ms: Math.max(0, Math.round(performance.now() - started)) }));
+    check();
+  };
+  let sending = false;
+  const client = new Client({ href: o.href, timeoutMs: o.timeoutMs,
+    fetchImpl: async (url, init) => {
+      check();
+      if (sending) advance('submitted_unknown');
+      try { return await issueOperatorFetch(url, init, signal); }
+      catch (cause) {
+        const desc = cause instanceof Error ? Object.getOwnPropertyDescriptor(cause, 'outcomeUnknown') : null;
+        if (cause instanceof Error && Object.isExtensible(cause) && (!desc || (desc.writable && !desc.get && !desc.set))) throw cause;
+        const rawCode = typeof cause?.code === 'string' && cause.code ? cause.code : scoped('issue_operator_failed');
+        const wrapped = operatorError(rawCode);
+        if (typeof cause?.status === 'number') wrapped.status = cause.status;
+        if (cause !== undefined) wrapped.cause = cause;
+        throw wrapped;
+      }
+    } });
   let path = o.record, digest = null, bytes;
   try {
     check(); path = await privateRecordPath(path); check();
-    if (ACTIONS.includes(o.operation)) await absentRecord(path);
+    if (ACTIONS.includes(o.operation)) { await absentRecord(path); check(); }
     else { bytes = await readPrivateOperatorFile(path, MAX_RECEIPT_BYTES * 2, check); digest = recordDigest(bytes); readRecord(bytes, o); }
     await connectIssueToken(client, o, check);
     if (ACTIONS.includes(o.operation)) {
@@ -105,35 +133,92 @@ async function run(raw) {
       checkedBinding(observed.binding, o);
       const version = observed.reply.found ? observed.reply[entity].version : 0;
       if (independent(o.operation) ? !observed.reply.found : version !== o.expectedVersion) fail('issue_operator_version_moved');
-      progress('source_checked');
+      await progress('source_checked');
       await client.stage(o.number, o.expectedVersion, o.operation, o.fields); check();
       const exported = client.exportReceipt();
       if (Buffer.byteLength(exported) > MAX_RECEIPT_BYTES) fail('issue_operator_receipt_limit');
       bytes = Buffer.from(JSON.stringify({ schema, href: o.href,
         tenant: o.tenant, repository: o.repository, receipt: JSON.parse(exported) }) + '\n');
-      const saved = await saveOperatorRecord(path, bytes, check); digest = saved.sha256;
-      state = 'recorded_unknown'; progress('receipt_saved');
+      check();
+      let saved;
+      try { saved = await saveOperatorRecord(path, bytes, check); }
+      catch (saveError) {
+        if (saveError?.code !== 'EEXIST') {
+          try {
+            const persisted = await readPrivateOperatorFile(path, MAX_RECEIPT_BYTES * 2);
+            const matched = persisted.equals(bytes);
+            persisted.fill(0);
+            if (matched) { digest = recordDigest(bytes); advance('recorded_unknown'); }
+          } catch { /* No complete original receipt was persisted; keep not_submitted. */ }
+        }
+        throw saveError;
+      }
+      digest = saved.sha256;
+      advance('recorded_unknown');
+      await progress('receipt_saved');
     } else {
       await client.restoreReceipt(readRecord(bytes, o)); check();
       const outcome = await client.recover();
-      if (outcome.terminal || o.operation === 'status') return {
-        type: `forge_${entity}_operator_result`, operation: o.operation, state: outcome.terminal ? 'terminal_observed' : 'unresolved',
-        record: path, record_sha256: digest, result: outcome, mutation_submitted: false, absence_proves_non_commit: false };
-      progress('recovery_observed'); // Only explicit retry proceeds after lookup.
+      if (outcome.terminal) {
+        advance('terminal_observed');
+        return { type: `forge_${entity}_operator_result`, operation: o.operation, state,
+          record: path, record_sha256: digest, result: outcome, mutation_submitted: false, absence_proves_non_commit: false };
+      }
+      if (o.operation === 'status') {
+        return { type: `forge_${entity}_operator_result`, operation: o.operation, state: 'unresolved',
+          record: path, record_sha256: digest, result: outcome, mutation_submitted: false, absence_proves_non_commit: false };
+      }
+      await progress('recovery_observed'); // Only explicit retry proceeds after lookup.
     }
     // Every sender, including a retry racing the original creator, establishes
     // its own exact-file and directory sync barrier before any HTTP mutation.
     // Never replace an uncertain key, refresh a version, or recreate a record.
     const current = await readSynchronizedOperatorRecord(path, MAX_RECEIPT_BYTES * 2, check);
     if (!current.equals(bytes)) fail('issue_operator_record_changed');
-    state = 'submitted_unknown';
-    const result = await client.send();
+    await progress('receipt_synchronized');
+    sending = true;
+    let result;
+    try { result = await client.send(); }
+    finally { sending = false; }
     // A parsed terminal decision wins over a later cancellation or output error.
-    return { type: `forge_${entity}_operator_result`, operation: o.operation, state: 'terminal_observed',
+    advance('terminal_observed');
+    return { type: `forge_${entity}_operator_result`, operation: o.operation, state,
       record: path, record_sha256: digest, result, mutation_submitted: true, absence_proves_non_commit: false };
   } catch (cause) {
-    const error = cause instanceof Error ? cause : operatorError('issue_operator_failed');
-    error.operator_state = state; error.record = path; error.record_sha256 = digest;
+    const cancelledOrDeadline = (signal.aborted || performance.now() >= deadline) &&
+      (cause?.name === 'AbortError' || cause?.cause?.name === 'AbortError' || cause?.code === deadlineCode ||
+        (stop.signal.aborted && (cause === stop.signal.reason || cause?.cause === stop.signal.reason)) ||
+        (o.signal?.aborted && (cause === o.signal.reason || cause?.cause === o.signal.reason)));
+    let error;
+    if (cancelledOrDeadline && cause?.code !== deadlineCode) {
+      error = operatorError(deadlineCode);
+      if (cause?.outcomeUnknown || state === 'submitted_unknown') error.outcomeUnknown = true;
+      if (cause !== undefined) error.cause = cause;
+    } else if (cause instanceof Error) {
+      error = cause;
+    } else {
+      const rawCode = typeof cause?.code === 'string' && cause.code ? cause.code : scoped('issue_operator_failed');
+      error = operatorError(rawCode);
+      if (typeof cause?.status === 'number') error.status = cause.status;
+      if (cause?.outcomeUnknown || state === 'submitted_unknown') error.outcomeUnknown = true;
+      if (cause !== undefined) error.cause = cause;
+    }
+    let attached = false;
+    try {
+      error.operator_state = state; error.record = path; error.record_sha256 = digest;
+      if (state === 'submitted_unknown') error.outcomeUnknown = true;
+      attached = error.operator_state === state && error.record === path && error.record_sha256 === digest &&
+        (state !== 'submitted_unknown' || error.outcomeUnknown === true);
+    } catch { attached = false; }
+    if (!attached) {
+      const rawCode = typeof error?.code === 'string' && error.code ? error.code : scoped('issue_operator_failed');
+      const wrapped = operatorError(rawCode);
+      if (typeof error?.status === 'number') wrapped.status = error.status;
+      if (error?.outcomeUnknown || state === 'submitted_unknown') wrapped.outcomeUnknown = true;
+      wrapped.cause = cause;
+      wrapped.operator_state = state; wrapped.record = path; wrapped.record_sha256 = digest;
+      error = wrapped;
+    }
     throw error;
   } finally { clearTimeout(timer); client.disconnect(); }
 }

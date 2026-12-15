@@ -2,11 +2,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, readdir, rm, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { milestoneArguments, runMilestoneCommand } from '../../scripts/forge_milestones.mjs';
+import { runMilestoneOperation } from '../../scripts/lib/forge-milestone-operator.mjs';
 import { milestoneReadOptions } from '../../scripts/lib/forge-milestone-reader.mjs';
 import { runNativeProcess } from '../../scripts/lib/native-process-owner.mjs';
 import { milestonePeer, milestoneSnapshot, tenant, repository, actor }
@@ -128,5 +130,112 @@ test('fresh-process CLI recovers the original sponsored request after response l
   const before = f.peer.calls.length; await writeFile(f.tokenFile, token.slice(8));
   await assert.rejects(runMilestoneCommand(f.flags('retry', record)), /does not belong/);
   assert.equal(f.peer.calls.length, before);
+});
+
+async function measureSyncBudget(root) {
+  const probePath = join(root, '.sync-budget-probe');
+  const started = performance.now();
+  const handle = await open(probePath, 'wx', 0o600);
+  const dir = await open(root, 'r');
+  try {
+    await handle.writeFile(Buffer.from('{}\n'));
+    await handle.sync();
+    await dir.sync();
+  } finally {
+    await handle.close();
+    await dir.close();
+    await rm(probePath, { force: true });
+  }
+  return Math.min(2000, Math.max(250, Math.ceil((performance.now() - started) * 8) + 200));
+}
+
+test('milestone operator proves deadline phases before save, after save and after one sent body', async t => {
+  // 1. Deadline before save -> not_submitted, zero sent bodies, no record file.
+  const f1 = await fixture(t), r1 = join(f1.root, 'before-save.json');
+  const open1 = { ...f1.connection, operation: 'open', record: r1, number: 7, expectedVersion: 0,
+    fields: { title: 'Before save', body: 'private milestone draft', due_at: null } };
+  await assert.rejects(
+    runMilestoneOperation({ ...open1, timeoutMs: 80, onProgress: async ({ phase }) => {
+      if (phase === 'source_checked') await delay(110);
+    } }),
+    e => e.code === 'milestone_operator_cancelled_or_deadline' && e.operator_state === 'not_submitted' && e.record_sha256 === null,
+  );
+  assert.equal(mutations(f1.peer).length, 0);
+  assert.deepEqual(await readdir(f1.root), ['token']);
+
+  // 2. Deadline after save and before send -> recorded_unknown, denies blind open, retry commits once.
+  const f2 = await fixture(t), r2 = join(f2.root, 'after-save.json');
+  const budget2 = await measureSyncBudget(f2.root);
+  const open2 = { ...f2.connection, operation: 'open', record: r2, number: 7, expectedVersion: 0,
+    fields: { title: 'After save', body: 'private milestone draft', due_at: 0 } };
+  let err2 = null;
+  await assert.rejects(
+    runMilestoneOperation({ ...open2, timeoutMs: budget2, onProgress: async ({ phase }) => {
+      if (phase === 'receipt_saved') await delay(budget2 + 40);
+    } }),
+    e => { err2 = e; return e.code === 'milestone_operator_cancelled_or_deadline' && e.operator_state === 'recorded_unknown'; },
+  );
+  const bytes2 = await readFile(r2);
+  assert.equal(err2.record_sha256, createHash('sha256').update(bytes2).digest('hex'));
+  assert.equal(mutations(f2.peer).length, 0);
+  await assert.rejects(runMilestoneOperation(open2), e => e.code === 'operator_record_exists');
+  assert.equal((await runMilestoneOperation({ ...f2.connection, operation: 'status', record: r2 })).state, 'unresolved');
+  assert.equal((await runMilestoneOperation({ ...f2.connection, operation: 'retry', record: r2 })).result.outcome, 'committed');
+  assert.equal(mutations(f2.peer).length, 1);
+
+  // 3. Deadline after peer receives strictly 1 body (stalled reply) -> submitted_unknown + fresh CLI status recovery.
+  let stalled = true, peerObserved = false;
+  const f3 = await fixture(t, {
+    afterMutation() {
+      if (stalled) { peerObserved = true; return true; }
+    },
+  });
+  const r3 = join(f3.root, 'stalled.json'), budget3 = await measureSyncBudget(f3.root);
+  const phases3 = [];
+  const open3 = { ...f3.connection, operation: 'open', record: r3, number: 7, expectedVersion: 0,
+    fields: { title: 'Stalled reply', body: 'private milestone draft', due_at: null } };
+  let err3 = null;
+  await assert.rejects(
+    runMilestoneOperation({ ...open3, timeoutMs: budget3, onProgress: event => { phases3.push(event); } }),
+    e => {
+      err3 = e;
+      assert.equal(peerObserved, true, `peer never observed milestone mutation before deadline; phases=${JSON.stringify(phases3)}`);
+      assert.equal(mutations(f3.peer).length, 1);
+      assert.equal(e.operator_state, 'submitted_unknown');
+      return e.operator_state === 'submitted_unknown';
+    },
+  );
+  const bytes3 = await readFile(r3);
+  const sha3 = createHash('sha256').update(bytes3).digest('hex');
+  assert.deepEqual(phases3.map(p => p.phase), ['source_checked', 'receipt_saved', 'receipt_synchronized']);
+  assert.equal(err3.code, 'milestone_operator_cancelled_or_deadline');
+  assert.equal(err3.outcomeUnknown, true);
+  assert.equal(err3.record_sha256, sha3);
+  // Explicitly deny blind fresh open on unresolved record.
+  await assert.rejects(runMilestoneOperation(open3), e => e.code === 'operator_record_exists');
+  assert.equal(mutations(f3.peer).length, 1);
+  // Recover original key with status after restart; require one committed milestone.
+  stalled = false;
+  const recovered = await command(f3.flags('status', r3));
+  assert.equal(recovered.code, 0, recovered.stderr.toString());
+  const parsed = JSON.parse(recovered.stdout);
+  assert.equal(parsed.state, 'terminal_observed');
+  assert.equal(parsed.result.outcome, 'committed');
+  assert.equal(parsed.mutation_submitted, false);
+  assert.equal(parsed.record_sha256, sha3);
+  assert.equal(mutations(f3.peer).length, 1);
+  assert.deepEqual(await readFile(r3), bytes3);
+
+  // 4. Unexpected non-extensible rejection preserves milestone_operator_failed and state.
+  const f4 = await fixture(t), r4 = join(f4.root, 'frozen.json');
+  await assert.rejects(
+    runMilestoneOperation({
+      ...f4.connection, operation: 'open', record: r4, number: 7, expectedVersion: 0,
+      fields: { title: 'Frozen', body: '', due_at: null },
+      onProgress: ({ phase }) => { if (phase === 'source_checked') throw Object.freeze(new Error('frozen milestone error')); },
+    }),
+    e => e.code === 'milestone_operator_failed' && e.operator_state === 'not_submitted' && e.record_sha256 === null,
+  );
+  assert.equal(mutations(f4.peer).length, 0);
 });
 

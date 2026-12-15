@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtemp, writeFile, readFile, chmod, rm, lstat, symlink, link, readdir, open } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { runIssueOperation, issueOperatorOptions } from '../../scripts/lib/forge-issue-operator.mjs';
 import { issueArguments } from '../../scripts/forge_issues.mjs';
 import { operatorJson } from '../../scripts/lib/forge-operator-io.mjs';
@@ -19,7 +21,7 @@ const cli = resolve('scripts/forge_issues.mjs');
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'fg-issue-operator-'));
   const tokenFile = join(root, 'token'); await writeFile(tokenFile, token + '\n', { mode: 0o600 });
-  const f = { root, tokenFile, mode: null, version: 0, row: null, events: [], calls: [], decisions: new Map(), onMutation: null };
+  const f = { root, tokenFile, mode: null, version: 0, row: null, events: [], calls: [], decisions: new Map(), onRead: null, onMutation: null };
   const common = () => ({ schema_version: 1, tenant_id: f.mode === 'wrong-identity' ? 'ff'.repeat(16) : tenant, repository_id: repository });
   const server = createServer(async (req, res) => {
     let body = ''; for await (const part of req) body += part;
@@ -38,6 +40,8 @@ async function fixture(t) {
           refusal_record_id: decision.refusal_record_id, code: decision.refusal_code } : null });
     }
     if (req.method === 'GET' && url.pathname === '/repo/api/v1/issues/1') {
+      if (f.onRead) await f.onRead();
+      if (f.mode === 'wait-read') return;
       const limit = Number(url.searchParams.get('limit')), after = Number(url.searchParams.get('after_version'));
       const events = f.events.slice(after, after + limit);
       return respond(200, { type: 'issue_history', ...common(), snapshot_token: snapshot, after_version: after, limit,
@@ -712,10 +716,357 @@ test('unresumable oversized receipt refuses before network mutation', async t =>
   await assert.rejects(runIssueOperation({ ...f.options(), fields: { title: 'large', body: '\x01'.repeat(65536) } }), e => e.code === 'issue_operator_receipt_limit');
   assert.equal(mutations(f).length, 0); assert.deepEqual(await readdir(f.root), ['token']);
 });
+async function measureSyncBudget(root) {
+  const probePath = join(root, '.sync-budget-probe');
+  const started = performance.now();
+  const handle = await open(probePath, 'wx', 0o600);
+  const dir = await open(root, 'r');
+  try {
+    await handle.writeFile(Buffer.from('{}\n'));
+    await handle.sync();
+    await dir.sync();
+  } finally {
+    await handle.close();
+    await dir.close();
+    await rm(probePath, { force: true });
+  }
+  const probeMs = performance.now() - started;
+  return Math.min(2000, Math.max(250, Math.ceil(probeMs * 8) + 200));
+}
+
+async function trackBarriers(probeFile, fn) {
+  const probe = await open(probeFile, 'r');
+  const prototype = Object.getPrototypeOf(probe), originalSync = prototype.sync;
+  await probe.close();
+  const counts = { file: 0, directory: 0 };
+  prototype.sync = async function () {
+    const stat = await this.stat();
+    const result = await originalSync.call(this);
+    if (stat.isFile()) counts.file++;
+    else if (stat.isDirectory()) counts.directory++;
+    return result;
+  };
+  try { return await fn(counts); }
+  finally { prototype.sync = originalSync; }
+}
+
+function assertRedacted(text, secrets) {
+  for (const secret of secrets) assert.equal(text.includes(secret), false, 'diagnostic leaked private secret');
+}
+
 test('one operation deadline bounds stalled response and retains uncertainty', async t => {
-  const f = await fixture(t); f.mode = 'wait';
-  await assert.rejects(runIssueOperation({ ...f.options(), timeoutMs: 100 }), e => e.operator_state === 'submitted_unknown');
-  f.mode = null; assert.equal((await runIssueOperation(f.options('status'))).result.outcome, 'committed');
+  const f = await fixture(t);
+  const record = f.options().record;
+  const budgetMs = await measureSyncBudget(f.root);
+  const phases = [];
+  let peerObserved = null;
+  f.mode = 'wait';
+  const started = performance.now();
+  const summary = await trackBarriers(f.tokenFile, async barriers => {
+    f.onMutation = ({ key, body }) => {
+      const bytes = readFileSync(record);
+      const saved = JSON.parse(bytes).receipt.request;
+      peerObserved = {
+        arrival_ms: Math.round(performance.now() - started),
+        sent_bodies: mutations(f).length,
+        key_matches_saved: saved.key === key,
+        body_matches_saved: saved.body === body,
+        barriers_at_arrival: { ...barriers },
+      };
+    };
+    let rejected = null;
+    await assert.rejects(
+      runIssueOperation({
+        ...f.options(),
+        timeoutMs: budgetMs,
+        onProgress: event => { phases.push(event); },
+      }),
+      e => {
+        rejected = e;
+        const diag = JSON.stringify({
+          node: process.version, budget_ms: budgetMs,
+          elapsed_ms: Math.round(performance.now() - started),
+          phases, barriers, peerObserved,
+          attempted_requests: f.calls.length, sent_bodies: mutations(f).length,
+          code: e?.code ?? null, operator_state: e?.operator_state ?? null,
+          outcome_unknown: Boolean(e?.outcomeUnknown),
+          record_sha256: e?.record_sha256 ?? null,
+        });
+        assertRedacted(diag, [token, 'private draft']);
+        assert.ok(peerObserved !== null, `peer never observed mutation before deadline: ${diag}`);
+        assert.equal(peerObserved.sent_bodies, 1, `expected strictly 1 sent body: ${diag}`);
+        assert.equal(e.operator_state, 'submitted_unknown', `unexpected phase at deadline: ${diag}`);
+        return e.operator_state === 'submitted_unknown';
+      },
+    );
+    return { rejected, barriers, elapsedMs: Math.round(performance.now() - started) };
+  });
+  const savedBytes = await readFile(record);
+  const expectedSha256 = createHash('sha256').update(savedBytes).digest('hex');
+  assert.equal(savedBytes.includes(token), false);
+  assert.deepEqual(phases.map(p => p.phase), ['source_checked', 'receipt_saved', 'receipt_synchronized']);
+  assert.deepEqual(phases.map(p => p.state), ['not_submitted', 'recorded_unknown', 'recorded_unknown']);
+  for (let i = 1; i < phases.length; i++) assert.ok(phases[i].elapsed_ms >= phases[i - 1].elapsed_ms);
+  assert.ok(summary.barriers.file >= 2 && summary.barriers.directory >= 2);
+  assert.ok(peerObserved.barriers_at_arrival.file >= 2 && peerObserved.barriers_at_arrival.directory >= 2);
+  assert.equal(peerObserved.key_matches_saved, true);
+  assert.equal(peerObserved.body_matches_saved, true);
+  assert.equal(summary.rejected.code, 'issue_operator_cancelled_or_deadline');
+  assert.equal(summary.rejected.outcomeUnknown, true);
+  assert.equal(summary.rejected.record, record);
+  assert.equal(summary.rejected.record_sha256, expectedSha256);
+  assert.ok(summary.elapsedMs >= budgetMs - 20, `deadline fired too early: ${summary.elapsedMs}ms < ${budgetMs}ms`);
+  assert.equal(mutations(f).length, 1);
+  // Explicitly deny blind retry at the unresolved record path.
+  const callsBeforeBlind = f.calls.length;
+  await assert.rejects(runIssueOperation(f.options('open', record)), e => e.code === 'operator_record_exists');
+  assert.equal(f.calls.length, callsBeforeBlind);
+  assert.equal(mutations(f).length, 1);
+  // Recover the original key with status after restart; require one committed issue.
+  f.mode = null;
+  const recovered = await command(flags(f, 'status', record)).done;
+  assert.equal(recovered.code, 0, recovered.stderr);
+  assertRedacted(recovered.stdout + recovered.stderr, [token]);
+  const parsed = JSON.parse(recovered.stdout);
+  assert.equal(parsed.state, 'terminal_observed');
+  assert.equal(parsed.result.outcome, 'committed');
+  assert.equal(parsed.mutation_submitted, false);
+  assert.equal(parsed.absence_proves_non_commit, false);
+  assert.equal(parsed.record_sha256, expectedSha256);
+  assert.equal(mutations(f).length, 1);
+  assert.equal(f.version, 1);
+  assert.deepEqual(await readFile(record), savedBytes);
+});
+
+test('deadline before save refuses with not_submitted, zero sent bodies and no saved record', async t => {
+  const f = await fixture(t);
+  const phases = [];
+  const started = performance.now();
+  await assert.rejects(
+    runIssueOperation({
+      ...f.options(),
+      timeoutMs: 250,
+      onProgress: async event => {
+        phases.push(event);
+        if (event.phase === 'source_checked') await delay(280);
+      },
+    }),
+    e => e.code === 'issue_operator_cancelled_or_deadline' && e.operator_state === 'not_submitted' && e.record_sha256 === null,
+  );
+  assert.ok(performance.now() - started >= 230);
+  assert.deepEqual(phases.map(p => p.phase), ['source_checked']);
+  assert.deepEqual(phases.map(p => p.state), ['not_submitted']);
+  assert.equal(mutations(f).length, 0);
+  assert.deepEqual(await readdir(f.root), ['token']);
+  // Also prove a stalled preflight read expires cleanly in not_submitted before save.
+  f.mode = 'wait-read';
+  await assert.rejects(
+    runIssueOperation({ ...f.options(), timeoutMs: 80 }),
+    e => e.code === 'issue_operator_cancelled_or_deadline' && e.operator_state === 'not_submitted' && e.record_sha256 === null,
+  );
+  assert.equal(mutations(f).length, 0);
+  assert.deepEqual(await readdir(f.root), ['token']);
+  // Permitted twin on the same path succeeds once the peer responds.
+  f.mode = null;
+  const committed = await runIssueOperation(f.options());
+  assert.equal(committed.state, 'terminal_observed');
+  assert.equal(committed.result.outcome, 'committed');
+  assert.equal(f.version, 1);
+  assert.equal(mutations(f).length, 1);
+});
+
+test('deadline after save and before send retains recorded_unknown, denies blind retry and recovers via explicit retry', async t => {
+  const f = await fixture(t);
+  const record = f.options().record;
+  const budgetMs = await measureSyncBudget(f.root);
+  const phases = [];
+  const { rejected, barriers } = await trackBarriers(f.tokenFile, async counts => {
+    let err = null;
+    await assert.rejects(
+      runIssueOperation({
+        ...f.options(),
+        timeoutMs: budgetMs,
+        onProgress: async event => {
+          phases.push(event);
+          if (event.phase === 'receipt_saved') await delay(budgetMs + 40);
+        },
+      }),
+      e => { err = e; return e.code === 'issue_operator_cancelled_or_deadline' && e.operator_state === 'recorded_unknown'; },
+    );
+    return { rejected: err, barriers: { ...counts } };
+  });
+  const savedBytes = await readFile(record);
+  const expectedSha256 = createHash('sha256').update(savedBytes).digest('hex');
+  assert.deepEqual(phases.map(p => p.phase), ['source_checked', 'receipt_saved']);
+  assert.deepEqual(phases.map(p => p.state), ['not_submitted', 'recorded_unknown']);
+  assert.ok(barriers.file >= 1 && barriers.directory >= 1);
+  assert.equal(rejected.record, record);
+  assert.equal(rejected.record_sha256, expectedSha256);
+  assert.equal(mutations(f).length, 0);
+  assert.equal(f.version, 0);
+  // Explicitly deny blind fresh open on the saved record path.
+  const callsBeforeBlind = f.calls.length;
+  await assert.rejects(runIssueOperation(f.options('open', record)), e => e.code === 'operator_record_exists');
+  assert.equal(f.calls.length, callsBeforeBlind);
+  assert.equal(mutations(f).length, 0);
+  // Read-only status observes unresolved without submitting.
+  const status = await runIssueOperation(f.options('status', record));
+  assert.equal(status.state, 'unresolved');
+  assert.equal(status.mutation_submitted, false);
+  assert.equal(status.absence_proves_non_commit, false);
+  assert.equal(mutations(f).length, 0);
+  // Explicit fresh-process retry submits the exact original key once and commits.
+  const retried = await command(flags(f, 'retry', record)).done;
+  assert.equal(retried.code, 0, retried.stderr);
+  assertRedacted(retried.stdout + retried.stderr, [token]);
+  const parsed = JSON.parse(retried.stdout);
+  assert.equal(parsed.state, 'terminal_observed');
+  assert.equal(parsed.result.outcome, 'committed');
+  assert.equal(parsed.mutation_submitted, true);
+  assert.equal(mutations(f).length, 1);
+  assert.equal(f.version, 1);
+  const originalRequest = JSON.parse(savedBytes).receipt.request;
+  assert.equal(mutations(f)[0].key, originalRequest.key);
+  assert.equal(mutations(f)[0].body, originalRequest.body);
+  assert.deepEqual(await readFile(record), savedBytes);
+});
+
+test('monotone state and terminal-decision versus abort race preserve canonical outcomes', async t => {
+  // Side 1: Late abort arriving after the response body is delivered must NOT downgrade terminal_observed.
+  for (const mode of [null, 'refuse']) {
+    const f = await fixture(t);
+    f.mode = mode;
+    const stop = new AbortController();
+    const phases = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const response = await originalFetch(url, init);
+      if (init?.method === 'POST' && String(url).endsWith('/open')) {
+        const body = new Uint8Array(await response.arrayBuffer());
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(body);
+            controller.close();
+            // Signal aborts immediately after canonical reply bytes are buffered.
+            stop.abort();
+          },
+        });
+        return new Response(stream, { status: response.status, headers: response.headers });
+      }
+      return response;
+    };
+    let result;
+    try {
+      result = await runIssueOperation({
+        ...f.options(),
+        signal: stop.signal,
+        onProgress: event => { phases.push(event); },
+      });
+    } finally { globalThis.fetch = originalFetch; }
+    assert.equal(stop.signal.aborted, true);
+    assert.equal(result.state, 'terminal_observed');
+    assert.equal(result.result.outcome, mode === 'refuse' ? 'refused' : 'committed');
+    assert.equal(result.mutation_submitted, true);
+    assert.deepEqual(phases.map(p => p.phase), ['source_checked', 'receipt_saved', 'receipt_synchronized']);
+    assert.deepEqual(phases.map(p => p.state), ['not_submitted', 'recorded_unknown', 'recorded_unknown']);
+    assert.equal(mutations(f).length, 1);
+    // Recovery terminal decision also wins over late abort.
+    const recoveryStop = new AbortController();
+    globalThis.fetch = async (url, init) => {
+      const response = await originalFetch(url, init);
+      if (String(url).endsWith('/outcomes')) {
+        const body = new Uint8Array(await response.arrayBuffer());
+        const stream = new ReadableStream({
+          start(controller) { controller.enqueue(body); controller.close(); recoveryStop.abort(); },
+        });
+        return new Response(stream, { status: response.status, headers: response.headers });
+      }
+      return response;
+    };
+    let recovered;
+    try {
+      recovered = await runIssueOperation({ ...f.options('status'), signal: recoveryStop.signal });
+    } finally { globalThis.fetch = originalFetch; }
+    assert.equal(recoveryStop.signal.aborted, true);
+    assert.equal(recovered.state, 'terminal_observed');
+    assert.equal(recovered.result.outcome, mode === 'refuse' ? 'refused' : 'committed');
+    assert.equal(recovered.mutation_submitted, false);
+    assert.equal(mutations(f).length, 1);
+  }
+  // Side 2: Abort after peer receives mutation and before terminal parse retains submitted_unknown.
+  const f = await fixture(t), stop = new AbortController();
+  f.mode = 'wait';
+  f.onMutation = () => { stop.abort(); };
+  await assert.rejects(
+    runIssueOperation({ ...f.options(), signal: stop.signal }),
+    e => e.code === 'issue_operator_cancelled_or_deadline' && e.operator_state === 'submitted_unknown' && e.outcomeUnknown === true && typeof e.record_sha256 === 'string',
+  );
+  assert.equal(mutations(f).length, 1);
+  f.mode = null;
+  const settled = await runIssueOperation(f.options('status'));
+  assert.equal(settled.state, 'terminal_observed');
+  assert.equal(settled.result.outcome, 'committed');
+  assert.equal(settled.mutation_submitted, false);
+  assert.equal(mutations(f).length, 1);
+});
+
+test('unexpected and non-extensible rejections still record precise failure state and digest', async t => {
+  // 1. Frozen Error before save -> not_submitted, null digest, no saved file.
+  const f1 = await fixture(t);
+  await assert.rejects(
+    runIssueOperation({
+      ...f1.options(),
+      onProgress: ({ phase }) => { if (phase === 'source_checked') throw Object.freeze(new Error('frozen pre-save')); },
+    }),
+    e => e.code === 'issue_operator_failed' && e.operator_state === 'not_submitted' && e.record === f1.options().record && e.record_sha256 === null,
+  );
+  assert.equal(mutations(f1).length, 0);
+  assert.deepEqual(await readdir(f1.root), ['token']);
+  // 2. Primitive non-Error throw after save -> recorded_unknown, exact digest, recoverable via retry.
+  const f2 = await fixture(t);
+  let err2 = null;
+  await assert.rejects(
+    runIssueOperation({
+      ...f2.options(),
+      onProgress: ({ phase }) => { if (phase === 'receipt_saved') throw 'unexpected-string-failure'; },
+    }),
+    e => { err2 = e; return e.code === 'issue_operator_failed' && e.operator_state === 'recorded_unknown'; },
+  );
+  const saved2 = await readFile(f2.options().record);
+  assert.equal(err2.record, f2.options().record);
+  assert.equal(err2.record_sha256, createHash('sha256').update(saved2).digest('hex'));
+  assert.equal(mutations(f2).length, 0);
+  assert.equal((await runIssueOperation(f2.options('retry'))).result.outcome, 'committed');
+  assert.equal(mutations(f2).length, 1);
+  // 3. Frozen Error with HTTP status after peer received 1 body -> submitted_unknown, status 503, exact digest.
+  const f3 = await fixture(t);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const response = await originalFetch(url, init);
+    if (init?.method === 'POST' && String(url).endsWith('/open')) {
+      throw Object.freeze(Object.assign(new Error('frozen transport fault'), { status: 503 }));
+    }
+    return response;
+  };
+  let err3 = null;
+  try {
+    await assert.rejects(
+      runIssueOperation(f3.options()),
+      e => { err3 = e; return e.operator_state === 'submitted_unknown' && e.status === 503; },
+    );
+  } finally { globalThis.fetch = originalFetch; }
+  const saved3 = await readFile(f3.options().record);
+  assert.equal(err3.code, 'issue_operator_failed');
+  assert.equal(err3.record, f3.options().record);
+  assert.equal(err3.record_sha256, createHash('sha256').update(saved3).digest('hex'));
+  assert.equal(err3.outcomeUnknown, true);
+  assert.equal(mutations(f3).length, 1);
+  await assert.rejects(runIssueOperation(f3.options('open')), e => e.code === 'operator_record_exists');
+  const recovered3 = await runIssueOperation(f3.options('status'));
+  assert.equal(recovered3.state, 'terminal_observed');
+  assert.equal(recovered3.result.outcome, 'committed');
+  assert.equal(recovered3.mutation_submitted, false);
+  assert.equal(mutations(f3).length, 1);
 });
 test('simultaneous fresh preparations cannot both publish under one record path', async t => {
   const f = await fixture(t);
@@ -793,7 +1144,10 @@ test('concurrent retry synchronizes independently while the creator is blocked i
     stop.abort(); releaseCreator();
     await preparing; prototype.sync = originalSync;
   }
-  assert.ok((await preparing).error);
+  const creatorError = (await preparing).error;
+  assert.ok(creatorError);
+  assert.equal(creatorError.operator_state, 'recorded_unknown');
+  assert.equal(creatorError.record_sha256, createHash('sha256').update(await readFile(f.options().record)).digest('hex'));
   assert.equal(mutations(f).length, 1);
   const recorded = JSON.parse(await readFile(f.options().record)).receipt.request;
   assert.equal(mutations(f)[0].key, recorded.key);
