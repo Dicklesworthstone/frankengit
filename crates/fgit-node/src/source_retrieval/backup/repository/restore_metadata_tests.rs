@@ -208,17 +208,23 @@ fn streamed_blobs_do_not_fragment_the_ordered_metadata_group() {
         let request = node.request_context();
         let mut batch = MetadataBatch::new(node, &request, Profile::default().start());
         let mut inputs = records(node, MAX_RECORDS + 1, 256);
-        inputs.push(blob_record(node, Vec::new()));
+        // A zero-length blob is valid. A zero streaming allowance is not.
+        let empty = blob_record(node, Vec::new());
+        assert!(batch.place(empty.0, &mut empty.1.as_slice(), 0).is_err());
+        assert!(node.read_git_object(empty.0.oid).is_err());
+        inputs.push(empty);
         inputs.push(blob_record(node, vec![0x42; 2 * 64 * 1024 + 1]));
         inputs.sort_unstable_by_key(|(record, _)| record.oid);
         let mut pending = Vec::new();
         let mut interleaved = false;
         for (record, bytes) in &inputs {
             let mut input = bytes.as_slice();
-            batch.place(*record, &mut input, record.length).unwrap();
+            batch
+                .place(*record, &mut input, record.length.max(1))
+                .unwrap();
             assert!(input.is_empty());
             if record.kind == GitObjectKind::Blob {
-                interleaved |= !pending.is_empty();
+                interleaved |= !pending.is_empty() && pending.len() < MAX_RECORDS;
                 assert_eq!(node.read_git_object(record.oid).unwrap().payload(), bytes);
             } else {
                 if pending.len() == MAX_RECORDS {
