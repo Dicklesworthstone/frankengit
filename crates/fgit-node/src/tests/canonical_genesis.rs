@@ -5,9 +5,10 @@ use super::*;
 use fgit_admission::merge::native::delivery;
 use fgit_authority::{
     AuthenticatedHead, AuthorityFailure, AuthorityLimits, AuthorityVersionToken, CasOutcome,
-    HeadKey, HeadReadReceipt, ImmutableKey, PutOutcome, StoreInstanceId,
+    HeadKey, HeadReadReceipt, ImmutableKey, PutOutcome, StoreInstanceId, body_key_for_id,
 };
 use fgit_codec::{CanonicalForgePositionState, CanonicalOutboxState, encode_body};
+use fgit_crypto::IdentityDomain;
 use fgit_types::HeadGeneration;
 use fgit_types::layout::RootLayoutVersion;
 use std::sync::Mutex;
@@ -116,17 +117,30 @@ impl AsyncAuthorityStore for Observe<'_> {
     }
 }
 
-fn canonical_roots(repository: RepositoryId) -> (Digest, Digest) {
+fn configuration_key(root: Digest) -> ImmutableKey {
+    body_key_for_id(&fgit_types::InternalObjectId::new(
+        root.algorithm(),
+        IdentityDomain::RepositoryConfiguration.domain_tag(),
+        fgit_types::CANONICAL_CODEC_VERSION,
+        *root.bytes(),
+    ))
+    .unwrap()
+}
+
+fn canonical_roots_for_layout(
+    layout: RootLayoutVersion,
+    repository: RepositoryId,
+) -> (Digest, Digest) {
+    let forge = CanonicalForgePositionState::try_new(repository, Vec::new()).unwrap();
+    let outbox = CanonicalOutboxState::try_new(repository, Vec::new()).unwrap();
     (
-        CanonicalForgePositionState::try_new(repository, Vec::new())
-            .unwrap()
-            .root()
-            .unwrap(),
-        CanonicalOutboxState::try_new(repository, Vec::new())
-            .unwrap()
-            .root()
-            .unwrap(),
+        fgit_admission::forge_position_root(layout, &forge).unwrap(),
+        outbox.root().unwrap(),
     )
+}
+
+fn canonical_roots(repository: RepositoryId) -> (Digest, Digest) {
+    canonical_roots_for_layout(RootLayoutVersion::LegacyWholeBody, repository)
 }
 
 fn selected(node: &OneNode) -> crate::MaterializedAdmission {
@@ -147,26 +161,39 @@ fn read_empty_delivery(node: &OneNode, basis: &PublicationBasis) -> Vec<Immutabl
             &|| request.authority().checkpoint().is_err(),
         ))
         .unwrap();
+    let reads = observed.reads.lock().unwrap().clone();
+    let layout = node
+        .runtime()
+        .block_on(fgit_authority::root_layout_for_verification_async(
+            &node.authority,
+            request.authority(),
+            &basis.body().configuration_root,
+        ))
+        .unwrap();
     assert!(state.forge.entries().is_empty());
     assert!(state.outbox.entries().is_empty());
     assert_eq!(
-        state.forge.root().unwrap(),
+        fgit_admission::forge_position_root(layout, &state.forge).unwrap(),
         basis.body().forge_position_root
     );
     assert_eq!(state.outbox.root().unwrap(), basis.body().outbox_root);
-    let reads = observed.reads.lock().unwrap().clone();
     assert_eq!(
         reads.len(),
-        2,
-        "canonical empty delivery resolves two bodies and never traverses the bounded legacy history"
+        3,
+        "canonical empty delivery authenticates the selected configuration and two canonical map bodies without traversing bounded legacy history"
+    );
+    assert_eq!(
+        reads[0],
+        configuration_key(basis.body().configuration_root),
+        "canonical empty delivery must first authenticate the selected repository configuration"
     );
     assert!(
-        reads[0]
+        reads[1]
             .as_bytes()
             .starts_with(b"frankengit/admission/forge-position-state/v1/")
     );
-    assert!(reads[1].as_bytes().starts_with(delivery::OUTBOX_NAMESPACE));
-    reads
+    assert!(reads[2].as_bytes().starts_with(delivery::OUTBOX_NAMESPACE));
+    reads[1..].to_vec()
 }
 
 fn publish_tag(node: &OneNode) -> GitOid {
@@ -231,6 +258,7 @@ fn ref_only_genesis_and_cold_reopen_resolve_delivery_without_history() {
             RootLayoutVersion::LegacyWholeBody,
             RootLayoutVersion::RefStateMerkleV2,
             RootLayoutVersion::RefStateAndObjectClosureMerkleV2,
+            RootLayoutVersion::AuthorityBoundForgePositionMerkleV2,
         ] {
             let scratch = ScratchDirectory::new();
             let config = test_config(scratch.path().to_path_buf())
@@ -239,7 +267,7 @@ fn ref_only_genesis_and_cold_reopen_resolve_delivery_without_history() {
             let (node, initialized) = OneNode::init(config.clone()).unwrap();
             assert_eq!(initialized, NodeInitialization::Created);
             let before = selected(&node);
-            let roots = canonical_roots(node.repository_id());
+            let roots = canonical_roots_for_layout(layout, node.repository_id());
             assert_eq!(before.basis().body().forge_position_root, roots.0);
             assert_eq!(before.basis().body().outbox_root, roots.1);
             assert_ne!(
@@ -324,6 +352,27 @@ fn missing_or_foreign_canonical_delivery_bodies_are_never_treated_as_empty() {
             ));
         }
     }
+
+    // Corrupting the authenticated configuration slot also fails closed before
+    // interpreting forge_position_root under an assumed layout.
+    let mut corrupt_config = Observe::new(&node);
+    corrupt_config.replace_read = Some((
+        configuration_key(current.basis().body().configuration_root),
+        Some(b"invalid canonical frame".to_vec()),
+    ));
+    let request = node.request_context();
+    let corrupt_config_result = node.runtime().block_on(delivery::read_in(
+        &corrupt_config,
+        request.authority(),
+        current.basis(),
+        &|| false,
+    ));
+    assert!(matches!(
+        corrupt_config_result,
+        Err(AdmissionError::AsyncProjectionUnavailable(
+            RefusalCode::EvidenceInvalid
+        ))
+    ));
 
     assert_eq!(selected(&node).basis(), current.basis());
     read_empty_delivery(&node, current.basis());
