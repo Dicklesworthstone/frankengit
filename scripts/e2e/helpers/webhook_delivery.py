@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 TENANT, REPOSITORY, PRINCIPAL = "1" * 32, "2" * 32, "3" * 32
 SECRET = b"0123456789abcdef0123456789abcdef"
@@ -96,7 +97,7 @@ class Campaign:
         self.fg, self.root = str(pathlib.Path(fg).resolve(strict=True)), root
         self.counter, self.facts, self.last_stderr = 0, {}, ""
 
-    def run(self, label, args, expected=0):
+    def run_status(self, label, args, expected_codes):
         self.counter += 1
         stem = f"{self.counter:03d}-{label}"
         argv = [self.fg, "--timeout-secs", "120", *map(str, args)]
@@ -110,9 +111,15 @@ class Campaign:
         if result.stderr:
             sys.stderr.buffer.write(result.stderr)
             sys.stderr.buffer.flush()
-        assert result.returncode == expected, (label, result.returncode, expected,
-                                               result.stdout.decode(errors="replace"))
-        return result.stdout
+        assert result.returncode in expected_codes, (
+            label, result.returncode, expected_codes,
+            result.stdout.decode(errors="replace"),
+        )
+        return result.returncode, result.stdout
+
+    def run(self, label, args, expected=0):
+        _, stdout = self.run_status(label, args, (expected,))
+        return stdout
 
     def exercise(self, fmt):
         storage = self.root / f"node-{fmt}"
@@ -463,7 +470,96 @@ class Campaign:
             assert receipt4["disposition"] == "acknowledged" and receipt4["retired"] is True
             self.facts[f"{fmt}_canonical_fanout_budget_resume"] = True
 
-            # 5. Ambiguous missing HTTP reply escalates (exit 3), stays active/unretired,
+            # 5. Canonical receiver-down retry-exhaustion drill (FG-046 acceptance 4):
+            #    commit proceeds unaffected while receiver is down, canonical outbox
+            #    obligation retries across the bounded 5-attempt schedule with backoff,
+            #    settles as terminally_refused, retires from the active outbox, and
+            #    records dead-letter evidence at attempts == 5.
+            down_canon = owned.enter_context(socket.socket())
+            down_canon.bind(("127.0.0.1", 0))
+            down_port = down_canon.getsockname()[1]
+            open_issue(6, "down-retry", "Canonical receiver-down retry drill")
+            before6 = command("outbox-6", ["outbox"])
+            assert before6["node_closed"] and len(before6["entries"]) == 1
+            entry6 = before6["entries"][0]
+            sel6 = ["--delivery-id", entry6["delivery_id"], "--destination", entry6["destination"]]
+            register(16, f"http://127.0.0.1:{down_port}/hook")
+
+            first_down = dispatch_lines(
+                "dispatch-down-1", 16, entry6["destination"], permissive=True, expected=1
+            )
+            assert len(first_down) == 2
+            assert first_down[0]["delivery_id"] == entry6["delivery_id"]
+            assert first_down[0]["attempts"] == 1
+            assert first_down[0]["canonical_settled"] is False
+            assert first_down[0]["active_retired"] is False
+            assert first_down[1]["attempts"] == 1 and first_down[1]["pending_routes"] == 1
+            assert len(command("outbox-6-attempt1", ["outbox"])["entries"]) == 1
+            dl_mid = command("dl-down-mid", ["dead-letter", "list"], formatted=False)
+            assert not any(
+                row["webhook_id"] == 16 and row["delivery_id"] == entry6["delivery_id"]
+                for row in dl_mid["dead_letters"]
+            ), "dead-letter recorded before retry exhaustion"
+
+            total_attempts = first_down[0]["attempts"]
+            backoff_waits = 0
+            settled_rows = None
+            deadline = time.monotonic() + 45.0
+            sweep_num = 1
+            down_cmd = [
+                "webhook", "dispatch", *scope,
+                "--id", "16", "--destination", entry6["destination"],
+                "--at-least-once", "--canonical-principal", PRINCIPAL,
+                "--permissive-for-tests", *format_args,
+            ]
+            while time.monotonic() < deadline:
+                sweep_num += 1
+                rc, raw_out = self.run_status(
+                    f"{fmt}-canon-dispatch-down-{sweep_num}", down_cmd, (1, 2)
+                )
+                rows = [json.loads(line) for line in raw_out.splitlines() if line.strip()]
+                assert len(rows) == 2, rows
+                assert rows[0]["delivery_id"] == entry6["delivery_id"]
+                total_attempts += rows[0]["attempts"]
+                if rc == 2:
+                    settled_rows = rows
+                    break
+                assert rows[0]["canonical_settled"] is False
+                assert rows[0]["active_retired"] is False
+                assert rows[1]["pending_routes"] == 1
+                if rows[0]["attempts"] == 0:
+                    backoff_waits += 1
+                time.sleep(0.25)
+
+            assert settled_rows is not None, "canonical receiver-down drill timed out before exhaustion"
+            assert total_attempts == 5, f"expected 5 canonical attempts, got {total_attempts}"
+            assert backoff_waits >= 1, "expected canonical backoff to hold off at least one sweep"
+            assert settled_rows[0]["canonical_settled"] is True
+            assert settled_rows[0]["active_retired"] is True
+            assert settled_rows[1]["rejected_routes"] == 1
+            after6 = command("outbox-6-after", ["outbox"])
+            assert after6["source_head"] != before6["source_head"]
+            assert after6["entries"] == []
+            receipt6 = command("receipt-6", ["receipt"], sel6)
+            assert receipt6["retired"] is True and receipt6["canonical_settled"] is True
+            assert receipt6["disposition"] == "terminally_refused"
+            assert receipt6["payload_root"] == entry6["payload_root"]
+            dl6 = command("dl-down-after", ["dead-letter", "list"], formatted=False)
+            assert any(
+                row["webhook_id"] == 16
+                and row["delivery_id"] == entry6["delivery_id"]
+                and row["attempts"] == 5
+                for row in dl6["dead_letters"]
+            ), dl6
+            issue6 = json.loads(self.run(f"{fmt}-canon-issue-6-show", [
+                "issue", "show", *scope[:3], "6", "--trusted-local", *format_args,
+            ]))
+            assert issue6["found"] is True
+            assert issue6["issue"]["number"] == 6
+            assert issue6["issue"]["title"] == "Canonical receiver-down retry drill"
+            self.facts[f"{fmt}_canonical_down_retry_dead_letter"] = True
+
+            # 6. Ambiguous missing HTTP reply escalates (exit 3), stays active/unretired,
             #    never automatically resends, and recovers via explicit canonical replay.
             open_issue(5, "escalated", "Canonical missing reply escalation")
             before5 = command("outbox-5", ["outbox"])

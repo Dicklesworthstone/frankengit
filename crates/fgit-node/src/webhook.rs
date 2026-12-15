@@ -423,11 +423,9 @@ impl WebhookDeliveryDestination {
     ) -> Result<Vec<SocketAddr>, ResolutionFailure> {
         const MAX_RESOLVED_ADDRESSES: usize = 16;
         if let Some(ip) = url.ip_literal() {
-            if !self.ssrf_policy.is_safe_ip(ip) {
-                return Err(ResolutionFailure::Refused(
-                    "SSRF policy blocked IP literal".into(),
-                ));
-            }
+            self.ssrf_policy
+                .validate_resolved_ip(url, ip)
+                .map_err(|refusal| ResolutionFailure::Refused(refusal.to_string()))?;
             return Ok(vec![SocketAddr::new(ip, url.port())]);
         }
 
@@ -471,12 +469,13 @@ impl WebhookDeliveryDestination {
                     "DNS resolution exceeded the {maximum}-address webhook bound"
                 ));
             }
-            // Fail closed on a mixed answer set. Selecting only the safe member
-            // would let an attacker-controlled hostname rotate between public
-            // and internal addresses while still passing registration-time URL
-            // validation.
-            if !self.ssrf_policy.is_safe_ip(addr.ip()) {
-                return Err("DNS resolution included an address rejected by SSRF policy".into());
+            // Fail closed on a mixed or rebound answer set through the shared
+            // typed SSRF policy check before any socket connection is opened.
+            if let Err(refusal) = self
+                .ssrf_policy
+                .validate_resolved_ip(&self.registration.url, addr.ip())
+            {
+                return Err(refusal.to_string());
             }
             if !selected.contains(&addr) {
                 selected

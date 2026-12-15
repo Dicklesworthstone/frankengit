@@ -1,6 +1,9 @@
 //! Comprehensive adversarial SSRF corpus, secret rotation, and retry schedule test suite (FG-046b).
 
-use fgit_forge::webhook::{SsrfPolicy, WebhookRetrySchedule, WebhookSecret, WebhookSecretRotation};
+use fgit_forge::webhook::{
+    SsrfPolicy, WebhookRefusal, WebhookRetrySchedule, WebhookSecret, WebhookSecretRotation,
+};
+use std::net::IpAddr;
 use std::time::Duration;
 
 #[test]
@@ -12,16 +15,19 @@ fn ssrf_corpus_blocks_all_metadata_targets() {
         "https://169.254.169.254/latest/meta-data/iam/security-credentials/",
         "http://[::ffff:169.254.169.254]/latest/meta-data/",
         "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+        "http://[::169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
         "http://2852039166/latest/meta-data/", // decimal 169.254.169.254
         "http://0xa9fea9fe/latest/meta-data/", // hex 169.254.169.254
         "http://0251.0376.0251.0376/latest/meta-data/", // octal 169.254.169.254
+        "http://169.254.43518/latest/meta-data/", // shorthand 3-octet 169.254.169.254
     ];
 
     for probe in metadata_probes {
         let result = policy.validate_url(probe);
         assert!(
-            result.is_err(),
-            "probe {probe} must be blocked under strict policy"
+            matches!(result, Err(WebhookRefusal::SsrfBlocked { .. })),
+            "probe {probe} must be refused as WebhookRefusal::SsrfBlocked, got {result:?}"
         );
     }
 }
@@ -30,15 +36,21 @@ fn ssrf_corpus_blocks_all_metadata_targets() {
 fn ssrf_corpus_blocks_all_private_and_loopback_ipv4() {
     let policy = SsrfPolicy::STRICT;
     let private_probes = [
-        // 127.0.0.0/8 loopback
+        // 127.0.0.0/8 loopback + RFC 6761 localhost subdomains
         "http://127.0.0.1/hook",
         "http://127.0.0.2:8080/",
         "http://127.255.255.255/",
-        "http://2130706433/", // decimal 127.0.0.1
-        "http://0x7f000001/", // hex 127.0.0.1
-        "http://0177.0.0.1/", // octal
+        "http://127.1/hook",   // shorthand 2-octet loopback
+        "http://127.0x0.0.1/", // mixed hex/decimal loopback
+        "http://2130706433/",  // decimal 127.0.0.1
+        "http://0x7f000001/",  // hex 127.0.0.1
+        "http://0177.0.0.1/",  // octal
+        "http://localhost/hook",
+        "http://sub.localhost/hook",
+        "http://a.b.LOCALHOST:8080/hook",
         // 10.0.0.0/8 private
         "http://10.0.0.1/",
+        "http://10.0.1/", // shorthand 3-octet private
         "http://10.255.255.254:3000/",
         "http://167772161/",  // decimal 10.0.0.1
         "http://0x0a000001/", // hex 10.0.0.1
@@ -53,6 +65,13 @@ fn ssrf_corpus_blocks_all_private_and_loopback_ipv4() {
         // 100.64.0.0/10 Carrier Grade NAT (RFC 6598)
         "http://100.64.0.1/",
         "http://100.127.255.254/",
+        // 192.0.0.0/24 IETF protocol assignments (RFC 6890)
+        "http://192.0.0.1/",
+        // 192.88.99.0/24 6to4 relay anycast (RFC 7526)
+        "http://192.88.99.1/",
+        // 198.18.0.0/15 benchmarking (RFC 2544)
+        "http://198.18.0.1/",
+        "http://198.19.255.254/",
         // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
         "http://192.0.2.1/",
         // 198.51.100.0/24 TEST-NET-2
@@ -68,8 +87,8 @@ fn ssrf_corpus_blocks_all_private_and_loopback_ipv4() {
     for probe in private_probes {
         let result = policy.validate_url(probe);
         assert!(
-            result.is_err(),
-            "private probe {probe} must be blocked under strict policy"
+            matches!(result, Err(WebhookRefusal::SsrfBlocked { .. })),
+            "private probe {probe} must be refused as WebhookRefusal::SsrfBlocked, got {result:?}"
         );
     }
 }
@@ -78,29 +97,35 @@ fn ssrf_corpus_blocks_all_private_and_loopback_ipv4() {
 fn ssrf_corpus_blocks_all_forbidden_ipv6_addresses() {
     let policy = SsrfPolicy::STRICT;
     let ipv6_probes = [
-        "http://[::1]/",                    // Loopback
-        "http://[::]/",                     // Unspecified
-        "http://[fc00::1]/",                // Unique local address (ULA)
-        "http://[fd12:3456:789a:1::1]/",    // ULA
-        "http://[fe80::1]/",                // Link-local
-        "http://[ff02::1]/",                // Multicast
-        "http://[2001:db8::1]/",            // Documentation
-        "http://[::ffff:127.0.0.1]/",       // IPv4-mapped loopback
-        "http://[::ffff:10.0.0.1]/",        // IPv4-mapped private
-        "http://[::ffff:172.16.0.1]/",      // IPv4-mapped private
-        "http://[::ffff:192.168.1.1]/",     // IPv4-mapped private
-        "http://[::ffff:169.254.169.254]/", // IPv4-mapped metadata
-        "http://[64:ff9b::127.0.0.1]/",     // NAT64 prefix
-        "http://[2002:7f00:1::1]/",         // 6to4 prefix embedding 127.0.0.1
-        "http://[2002:0a00:0001::]/",       // 6to4 prefix embedding 10.0.0.1
-        "http://[100::1]/",                 // Discard-only prefix (RFC 6666)
+        "http://[::1]/",                                  // Loopback
+        "http://[::]/",                                   // Unspecified
+        "http://[::127.0.0.1]/",                          // Deprecated IPv4-compatible loopback
+        "http://[::169.254.169.254]/",                    // Deprecated IPv4-compatible metadata
+        "http://[::ffff:0:127.0.0.1]/",                   // IPv4-translated loopback (RFC 2765)
+        "http://[fc00::1]/",                              // Unique local address (ULA)
+        "http://[fd12:3456:789a:1::1]/",                  // ULA
+        "http://[fe80::1]/",                              // Link-local
+        "http://[fec0::1]/",                              // Deprecated site-local (RFC 3879)
+        "http://[ff02::1]/",                              // Multicast
+        "http://[2001:db8::1]/",                          // Documentation
+        "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/", // Teredo (RFC 4380)
+        "http://[2001:2::1]/",                            // Benchmarking (RFC 5180)
+        "http://[::ffff:127.0.0.1]/",                     // IPv4-mapped loopback
+        "http://[::ffff:10.0.0.1]/",                      // IPv4-mapped private
+        "http://[::ffff:172.16.0.1]/",                    // IPv4-mapped private
+        "http://[::ffff:192.168.1.1]/",                   // IPv4-mapped private
+        "http://[::ffff:169.254.169.254]/",               // IPv4-mapped metadata
+        "http://[64:ff9b::127.0.0.1]/",                   // NAT64 prefix
+        "http://[2002:7f00:1::1]/",                       // 6to4 prefix embedding 127.0.0.1
+        "http://[2002:0a00:0001::]/",                     // 6to4 prefix embedding 10.0.0.1
+        "http://[100::1]/",                               // Discard-only prefix (RFC 6666)
     ];
 
     for probe in ipv6_probes {
         let result = policy.validate_url(probe);
         assert!(
-            result.is_err(),
-            "ipv6 probe {probe} must be blocked under strict policy"
+            matches!(result, Err(WebhookRefusal::SsrfBlocked { .. })),
+            "ipv6 probe {probe} must be refused as WebhookRefusal::SsrfBlocked, got {result:?}"
         );
     }
 }
@@ -109,34 +134,51 @@ fn ssrf_corpus_blocks_all_forbidden_ipv6_addresses() {
 fn ssrf_corpus_blocks_embedded_credentials_and_unsupported_schemes() {
     let policy = SsrfPolicy::STRICT;
 
-    // Embedded credentials
-    assert!(
-        policy
-            .validate_url("http://user:pass@example.com/webhook")
-            .is_err()
-    );
-    assert!(policy.validate_url("https://token@example.com/").is_err());
-    assert!(
-        policy
-            .validate_url("http://admin:secret@127.0.0.1/")
-            .is_err()
-    );
+    // Embedded credentials -> InvalidUrl
+    for probe in [
+        "http://user:pass@example.com/webhook",
+        "https://token@example.com/",
+        "http://admin:secret@127.0.0.1/",
+    ] {
+        let res = policy.validate_url(probe);
+        assert!(
+            matches!(res, Err(WebhookRefusal::InvalidUrl(_))),
+            "credential probe {probe} must return InvalidUrl, got {res:?}"
+        );
+    }
 
-    // Unsupported schemes
-    assert!(policy.validate_url("file:///etc/passwd").is_err());
-    assert!(policy.validate_url("gopher://127.0.0.1:70/").is_err());
-    assert!(policy.validate_url("ftp://example.com/").is_err());
-    assert!(policy.validate_url("ssh://example.com/").is_err());
-    assert!(policy.validate_url("javascript:alert(1)").is_err());
+    // Unsupported schemes -> UnsupportedScheme
+    for (probe, expected_scheme) in [
+        ("file:///etc/passwd", "file"),
+        ("gopher://127.0.0.1:70/", "gopher"),
+        ("ftp://example.com/", "ftp"),
+        ("ssh://example.com/", "ssh"),
+        ("javascript:alert(1)", "javascript:alert(1)"),
+    ] {
+        let res = policy.validate_url(probe);
+        assert_eq!(
+            res,
+            Err(WebhookRefusal::UnsupportedScheme(
+                expected_scheme.to_string()
+            )),
+            "scheme probe {probe}"
+        );
+    }
 
-    // Invalid ports
-    assert!(policy.validate_url("http://example.com:0/").is_err());
-    assert!(policy.validate_url("http://example.com:65536/").is_err());
-
-    // Empty and oversized URLs
-    assert!(policy.validate_url("").is_err());
+    // Invalid ports, empty, and oversized URLs -> InvalidUrl
     let oversized = format!("http://example.com/{}", "a".repeat(5000));
-    assert!(policy.validate_url(&oversized).is_err());
+    for probe in [
+        "http://example.com:0/",
+        "http://example.com:65536/",
+        "",
+        oversized.as_str(),
+    ] {
+        let res = policy.validate_url(probe);
+        assert!(
+            matches!(res, Err(WebhookRefusal::InvalidUrl(_))),
+            "malformed probe {probe} must return InvalidUrl, got {res:?}"
+        );
+    }
 }
 
 #[test]
@@ -164,26 +206,136 @@ fn ssrf_corpus_redirect_validation() {
     let policy = SsrfPolicy::STRICT;
     let current = policy.validate_url("https://api.example.com/hook").unwrap();
 
-    // Redirect to metadata -> BLOCKED
-    let r1 = policy.validate_redirect(&current, "http://169.254.169.254/latest/meta-data");
-    assert!(r1.is_err());
+    // Direct and scheme-relative redirects to internal targets -> SsrfBlocked
+    for location in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://127.0.0.1:8080/hook",
+        "http://10.0.0.5/",
+        "//169.254.169.254/latest/meta-data",
+        "//127.0.0.1:8080/hook",
+        "//sub.localhost/hook",
+    ] {
+        let res = policy.validate_redirect(&current, location);
+        assert!(
+            matches!(res, Err(WebhookRefusal::SsrfBlocked { .. })),
+            "redirect {location} must be refused as WebhookRefusal::SsrfBlocked, got {res:?}"
+        );
+    }
 
-    // Redirect to loopback -> BLOCKED
-    let r2 = policy.validate_redirect(&current, "http://127.0.0.1:8080/hook");
-    assert!(r2.is_err());
+    // Valid public absolute redirect -> ACCEPTED (permitted twin)
+    let r4 = policy
+        .validate_redirect(&current, "https://api2.example.com/hook_v2")
+        .unwrap();
+    assert_eq!(r4.host(), "api2.example.com");
+    assert_eq!(r4.path_and_query(), "/hook_v2");
 
-    // Redirect to private RFC 1918 -> BLOCKED
-    let r3 = policy.validate_redirect(&current, "http://10.0.0.5/");
-    assert!(r3.is_err());
-
-    // Valid public redirect -> ACCEPTED
-    let r4 = policy.validate_redirect(&current, "https://api2.example.com/hook_v2");
-    assert!(r4.is_ok());
+    // Valid public scheme-relative redirect -> ACCEPTED (permitted twin)
+    let r_scheme_rel = policy
+        .validate_redirect(&current, "//api2.example.com/hook_v3")
+        .unwrap();
+    assert_eq!(r_scheme_rel.scheme(), "https");
+    assert_eq!(r_scheme_rel.host(), "api2.example.com");
+    assert_eq!(r_scheme_rel.path_and_query(), "/hook_v3");
 
     // Valid relative redirect on the same host -> ACCEPTED
-    let r5 = policy.validate_redirect(&current, "/hook_new_path");
-    assert!(r5.is_ok());
-    assert_eq!(r5.unwrap().path_and_query(), "/hook_new_path");
+    let r5 = policy
+        .validate_redirect(&current, "/hook_new_path")
+        .unwrap();
+    assert_eq!(r5.path_and_query(), "/hook_new_path");
+
+    // Valid relative redirect on a public IPv6 host -> ACCEPTED with brackets preserved
+    let ipv6_current = policy
+        .validate_url("https://[2606:2800:220:1:248:1893:25c8:1946]/hook")
+        .unwrap();
+    let r_ipv6 = policy.validate_redirect(&ipv6_current, "/hook_v2").unwrap();
+    assert_eq!(r_ipv6.host(), "2606:2800:220:1:248:1893:25c8:1946");
+    assert_eq!(r_ipv6.path_and_query(), "/hook_v2");
+}
+
+#[test]
+fn ssrf_corpus_dns_rebinding_refused_typed_with_permitted_twin() {
+    let strict = SsrfPolicy::STRICT;
+    let url = strict
+        .validate_url("http://rebind.example.com/hook")
+        .expect("public hostname passes registration-time URL check");
+
+    let public_v4: IpAddr = "93.184.216.34".parse().unwrap();
+    let public_v4_alt: IpAddr = "8.8.8.8".parse().unwrap();
+    let public_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+
+    // Permitted twin: same validated URL resolving to public IPv4/IPv6 answers proceeds.
+    assert_eq!(strict.validate_resolved_ips(&url, &[public_v4]), Ok(()));
+    assert_eq!(strict.validate_resolved_ips(&url, &[public_v6]), Ok(()));
+    assert_eq!(
+        strict.validate_resolved_ips(&url, &[public_v4, public_v4_alt, public_v6]),
+        Ok(())
+    );
+
+    // Rebinding corpus: same hostname subsequently resolving to any internal, loopback,
+    // metadata, reserved, or mixed [public, internal] IP set refuses with typed SsrfBlocked.
+    let rebound_targets = [
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "192.0.0.1",
+        "192.88.99.1",
+        "198.18.0.1",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "fec0::1",
+        "::ffff:169.254.169.254",
+        "::169.254.169.254",
+        "::ffff:0:127.0.0.1",
+        "64:ff9b::127.0.0.1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+    ];
+    for target in rebound_targets {
+        let ip: IpAddr = target.parse().unwrap();
+        for answer_set in [
+            vec![ip],
+            vec![public_v4, ip],
+            vec![ip, public_v4],
+            vec![public_v6, ip],
+        ] {
+            let res = strict.validate_resolved_ips(&url, &answer_set);
+            assert_eq!(
+                res,
+                Err(WebhookRefusal::SsrfBlocked {
+                    url: "http://rebind.example.com/hook".to_string(),
+                    reason: "DNS resolution included an address rejected by SSRF policy",
+                }),
+                "rebound answer set {answer_set:?} must fail closed with SsrfBlocked"
+            );
+        }
+    }
+
+    // Empty answer set refuses typed as InvalidUrl rather than succeeding vacuously.
+    assert!(matches!(
+        strict.validate_resolved_ips(&url, &[]),
+        Err(WebhookRefusal::InvalidUrl(_))
+    ));
+
+    // Permissive test policy admits loopback rebinding while still blocking metadata/private.
+    let permissive = SsrfPolicy::PERMISSIVE_FOR_TESTS;
+    assert_eq!(
+        permissive.validate_resolved_ips(&url, &["127.0.0.1".parse().unwrap()]),
+        Ok(())
+    );
+    assert_eq!(
+        permissive.validate_resolved_ips(&url, &["::1".parse().unwrap()]),
+        Ok(())
+    );
+    for still_forbidden in ["169.254.169.254", "10.0.0.1", "::ffff:169.254.169.254"] {
+        let ip: IpAddr = still_forbidden.parse().unwrap();
+        assert!(matches!(
+            permissive.validate_resolved_ips(&url, &[public_v4, ip]),
+            Err(WebhookRefusal::SsrfBlocked { .. })
+        ));
+    }
 }
 
 #[test]

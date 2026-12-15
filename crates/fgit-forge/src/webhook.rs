@@ -179,6 +179,18 @@ impl SsrfPolicy {
         if octets[0] == 100 && (64..=127).contains(&octets[1]) {
             return false;
         }
+        // 192.0.0.0/24 (IETF Protocol Assignments, RFC 6890)
+        if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+            return false;
+        }
+        // 192.88.99.0/24 (6to4 Relay Anycast, RFC 7526)
+        if octets[0] == 192 && octets[1] == 88 && octets[2] == 99 {
+            return false;
+        }
+        // 198.18.0.0/15 (Benchmarking, RFC 2544)
+        if octets[0] == 198 && (18..=19).contains(&octets[1]) {
+            return false;
+        }
         // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (TEST-NET-1, TEST-NET-2, TEST-NET-3)
         if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
             || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
@@ -206,8 +218,29 @@ impl SsrfPolicy {
         if ip.is_unspecified() {
             return false;
         }
-        // IPv4-mapped IPv6: ::ffff:a.b.c.d
         let segments = ip.segments();
+        // Deprecated IPv4-compatible IPv6 (::/96, e.g. ::127.0.0.1, ::169.254.169.254)
+        // :: and ::1 were already handled above.
+        if segments[0] == 0
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0
+            && segments[5] == 0
+        {
+            return false;
+        }
+        // IPv4-translated IPv6: ::ffff:0:a.b.c.d (RFC 2765)
+        if segments[0] == 0
+            && segments[1] == 0
+            && segments[2] == 0
+            && segments[3] == 0
+            && segments[4] == 0xffff
+            && segments[5] == 0
+        {
+            return false;
+        }
+        // IPv4-mapped IPv6: ::ffff:a.b.c.d
         if segments[0] == 0
             && segments[1] == 0
             && segments[2] == 0
@@ -269,7 +302,59 @@ impl SsrfPolicy {
         if segments[0] == 0x2001 && segments[1] == 0x0db8 {
             return false;
         }
+        // 2001:0000::/32 (Teredo, RFC 4380)
+        if segments[0] == 0x2001 && segments[1] == 0x0000 {
+            return false;
+        }
+        // 2001:0002::/48 (Benchmarking, RFC 5180)
+        if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+            return false;
+        }
+        // fec0::/10 (deprecated site-local unicast, RFC 3879)
+        if (segments[0] & 0xffc0) == 0xfec0 {
+            return false;
+        }
         true
+    }
+
+    /// Validate a single resolved IP address against this SSRF policy.
+    ///
+    /// Called after DNS resolution (including on every delivery retry) so a
+    /// hostname that passed registration-time validation cannot rebind to a
+    /// loopback, private, link-local, or cloud-metadata target before connect.
+    pub fn validate_resolved_ip(
+        &self,
+        url: &ValidatedWebhookUrl,
+        ip: IpAddr,
+    ) -> Result<(), WebhookRefusal> {
+        if !self.is_safe_ip(ip) {
+            return Err(WebhookRefusal::SsrfBlocked {
+                url: url.raw().to_string(),
+                reason: "DNS resolution included an address rejected by SSRF policy",
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate a complete DNS answer set against this SSRF policy.
+    ///
+    /// Fails closed on an empty answer set or any answer set containing an
+    /// unsafe address, catching both direct DNS rebinding and mixed
+    /// public/internal answer sets before any connection is opened.
+    pub fn validate_resolved_ips(
+        &self,
+        url: &ValidatedWebhookUrl,
+        ips: &[IpAddr],
+    ) -> Result<(), WebhookRefusal> {
+        if ips.is_empty() {
+            return Err(WebhookRefusal::InvalidUrl(
+                "DNS resolution returned no addresses".into(),
+            ));
+        }
+        for &ip in ips {
+            self.validate_resolved_ip(url, ip)?;
+        }
+        Ok(())
     }
 
     /// Parse and validate a URL against SSRF rules.
@@ -417,13 +502,24 @@ impl SsrfPolicy {
             }
             Some(ip)
         } else {
-            // Validate hostname syntax
-            if host_str.eq_ignore_ascii_case("localhost") && !self.allow_loopback {
+            // Reject shorthand or mixed-radix dotted IPv4 obfuscations (e.g.
+            // 127.1, 169.254.43518, 127.0x0.0.1) that failed dotted-quad parsing
+            // but would be interpreted as IPv4 literals by OS resolvers.
+            let is_obfuscated_ipv4 = host_str.contains('.')
+                && host_str.split('.').all(|part| {
+                    !part.is_empty()
+                        && (part.chars().all(|c| c.is_ascii_digit())
+                            || ((part.starts_with("0x") || part.starts_with("0X"))
+                                && part.len() > 2
+                                && part[2..].chars().all(|c| c.is_ascii_hexdigit())))
+                });
+            if is_obfuscated_ipv4 {
                 return Err(WebhookRefusal::SsrfBlocked {
                     url: raw.to_string(),
-                    reason: "localhost is forbidden under strict SSRF policy",
+                    reason: "shorthand or obfuscated IPv4 address representation is forbidden",
                 });
             }
+            // Validate hostname syntax
             for label in host_str.split('.') {
                 if label.is_empty() || label.len() > 63 {
                     return Err(WebhookRefusal::InvalidUrl(
@@ -440,6 +536,16 @@ impl SsrfPolicy {
                         "hostname label cannot start or end with hyphen".into(),
                     ));
                 }
+            }
+            // RFC 6761 §6.3 reserves localhost and *.localhost for loopback.
+            let lower_host = host_str.to_ascii_lowercase();
+            if (lower_host == "localhost" || lower_host.ends_with(".localhost"))
+                && !self.allow_loopback
+            {
+                return Err(WebhookRefusal::SsrfBlocked {
+                    url: raw.to_string(),
+                    reason: "localhost is forbidden under strict SSRF policy",
+                });
             }
             None
         };
@@ -463,12 +569,22 @@ impl SsrfPolicy {
         let target = location.trim();
         if target.starts_with("http://") || target.starts_with("https://") {
             self.validate_url(target)
+        } else if target.starts_with("//") {
+            // Scheme-relative redirect (RFC 3986 §4.2): inherit the current scheme
+            // and re-validate the target authority against SSRF policy.
+            let new_raw = format!("{}:{target}", current.scheme);
+            self.validate_url(&new_raw)
         } else if target.starts_with('/') {
-            // Relative redirect on the same host
+            // Relative redirect on the same host (bracket IPv6 literals per RFC 3986 §3.2.2)
+            let host_authority = if matches!(current.ip_literal, Some(IpAddr::V6(_))) {
+                format!("[{}]", current.host)
+            } else {
+                current.host.clone()
+            };
             let new_raw = format!(
                 "{}://{}{}{}",
                 current.scheme,
-                current.host,
+                host_authority,
                 if (current.scheme == "https" && current.port == 443)
                     || (current.scheme == "http" && current.port == 80)
                 {

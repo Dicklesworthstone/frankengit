@@ -6,7 +6,7 @@ E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 . "${FGE_LIB:-$E2E_ROOT/lib.sh}"
 fge_init fg046-webhook-delivery
 fge_kind e2e-binary
-fge_context bead 'frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55'
+fge_context bead 'frankengit-fg046-webhooks-qs6 frankengit-root-doctrine-x2mv.4.57 frankengit-root-doctrine-x2mv.4.55'
 fge_context evidence_class native_cli_loopback_http
 fge_context non_claim 'No outbound HTTPS/TLS, receiver-side exactly-once delivery, Rust unit-test result, automatic backoff timing or power-loss proof.'
 fge_phase setup
@@ -48,7 +48,7 @@ done
 for format in sha1 sha256; do
     for axis in canonical_dispatch_settle_retire canonical_ssrf_and_legacy_refusal \
                 canonical_non2xx_and_guarded_replay canonical_fanout_budget_resume \
-                canonical_ambiguous_missing_reply_escalates; do
+                canonical_ambiguous_missing_reply_escalates canonical_down_retry_dead_letter; do
         printf -v assertion 'FG-046-NATIVE-%03d' "$index"
         fge_assert_eq "$assertion" true "$(fact "${format}_${axis}")" "$format $axis through real fg"
         index=$((index + 1))

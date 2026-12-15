@@ -71,19 +71,37 @@ fn ssrf_strict_blocks_ipv6_private_loopback_and_mapped_addresses() {
 fn ssrf_blocks_obfuscated_ip_notations_and_embedded_credentials() {
     let policy = SsrfPolicy::STRICT;
 
-    let obfuscated = [
-        "http://2130706433/hook",            // Decimal integer for 127.0.0.1
-        "http://0x7f000001/hook",            // Hex integer
-        "http://0177.0.0.1/hook",            // Octal notation
-        "http://user:pass@example.com/hook", // Embedded credentials
-        "ftp://example.com/hook",            // Unsupported scheme
-        "file:///etc/passwd",                // Unsupported scheme
-        "gopher://example.com/hook",         // Unsupported scheme
-    ];
-
-    for url in obfuscated {
+    for url in [
+        "http://2130706433/hook",    // Decimal integer for 127.0.0.1
+        "http://0x7f000001/hook",    // Hex integer
+        "http://0177.0.0.1/hook",    // Octal notation
+        "http://127.1/hook",         // Shorthand 2-octet IPv4
+        "http://169.254.43518/hook", // Shorthand 3-octet metadata IPv4
+        "http://127.0x0.0.1/hook",   // Mixed hex/decimal IPv4
+        "http://sub.localhost/hook", // RFC 6761 localhost subdomain
+    ] {
         let res = policy.validate_url(url);
-        assert!(res.is_err(), "expected {url} to be rejected, got {res:?}");
+        assert!(
+            matches!(res, Err(WebhookRefusal::SsrfBlocked { .. })),
+            "expected {url} to be SsrfBlocked, got {res:?}"
+        );
+    }
+
+    assert!(matches!(
+        policy.validate_url("http://user:pass@example.com/hook"),
+        Err(WebhookRefusal::InvalidUrl(_))
+    ));
+
+    for (url, scheme) in [
+        ("ftp://example.com/hook", "ftp"),
+        ("file:///etc/passwd", "file"),
+        ("gopher://example.com/hook", "gopher"),
+    ] {
+        assert_eq!(
+            policy.validate_url(url),
+            Err(WebhookRefusal::UnsupportedScheme(scheme.to_string())),
+            "expected {url} to return UnsupportedScheme({scheme})"
+        );
     }
 }
 
@@ -171,6 +189,39 @@ fn ssrf_redirect_validation_blocks_redirect_to_internal_ip() {
         .validate_redirect(&initial, "https://hooks.slack.com/services/123")
         .unwrap();
     assert_eq!(ext.host(), "hooks.slack.com");
+
+    // Scheme-relative redirect to internal target is blocked; public twin is safe:
+    assert!(matches!(
+        policy.validate_redirect(&initial, "//169.254.169.254/latest"),
+        Err(WebhookRefusal::SsrfBlocked { .. })
+    ));
+    let scheme_rel = policy
+        .validate_redirect(&initial, "//hooks.slack.com/services/456")
+        .unwrap();
+    assert_eq!(scheme_rel.scheme(), "https");
+    assert_eq!(scheme_rel.host(), "hooks.slack.com");
+}
+
+#[test]
+fn ssrf_dns_rebinding_refusal_and_permitted_twin() {
+    let policy = SsrfPolicy::STRICT;
+    let url = policy
+        .validate_url("http://rebind.example.com/hook")
+        .unwrap();
+    let public: IpAddr = "93.184.216.34".parse().unwrap();
+    let rebound: IpAddr = "169.254.169.254".parse().unwrap();
+    assert_eq!(policy.validate_resolved_ips(&url, &[public]), Ok(()));
+    assert_eq!(
+        policy.validate_resolved_ips(&url, &[rebound]),
+        Err(WebhookRefusal::SsrfBlocked {
+            url: "http://rebind.example.com/hook".to_string(),
+            reason: "DNS resolution included an address rejected by SSRF policy",
+        })
+    );
+    assert!(matches!(
+        policy.validate_resolved_ips(&url, &[public, rebound]),
+        Err(WebhookRefusal::SsrfBlocked { .. })
+    ));
 }
 
 #[test]

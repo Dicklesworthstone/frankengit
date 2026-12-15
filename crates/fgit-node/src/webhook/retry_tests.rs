@@ -409,3 +409,102 @@ fn attempts_outside_the_schedule_are_refused_before_any_socket_is_opened() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn dns_rebinding_across_retry_attempts_refuses_typed_before_connect_with_permitted_twin() {
+    // Internal listener representing an attacker's loopback target behind DNS rebinding.
+    let internal_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    internal_listener.set_nonblocking(true).unwrap();
+    let internal_addr = internal_listener.local_addr().unwrap();
+    let public_addr = SocketAddr::new("93.184.216.34".parse().unwrap(), internal_addr.port());
+    let events = ForgeEventBatch { events: Vec::new() };
+    let request = request(&events);
+
+    let url = format!("http://rebind.example.com:{}/hook", internal_addr.port());
+    // Registration passes strict SSRF validation because the hostname is public.
+    let mut strict_dest = destination(&url, 3);
+    strict_dest.ssrf_policy = SsrfPolicy::STRICT;
+
+    // Attempt 1 fails transiently (simulating DNS/network fault before TTL expiry).
+    let (first_verdict, _) = strict_dest
+        .dispatch_http_with_lookup(&request, 1, &|| Ok(()), |host, port| {
+            assert_eq!((host, port), ("rebind.example.com", internal_addr.port()));
+            Err::<Vec<SocketAddr>, _>(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "initial lookup timed out before rebind",
+            ))
+        })
+        .unwrap();
+    assert_eq!(first_verdict, DeliveryVerdict::TransientFailure);
+    assert!(strict_dest.dead_letters.list().is_empty());
+
+    // Attempt 2 rebinds the same hostname across loopback, metadata, private,
+    // IPv4-mapped metadata, and mixed [public, internal] answers: every variant
+    // must fail closed with typed SSRF refusal and zero TCP connections.
+    let rebound_sets: Vec<Vec<SocketAddr>> = vec![
+        vec![internal_addr],
+        vec![SocketAddr::new(
+            "169.254.169.254".parse().unwrap(),
+            internal_addr.port(),
+        )],
+        vec![SocketAddr::new(
+            "10.0.0.1".parse().unwrap(),
+            internal_addr.port(),
+        )],
+        vec![SocketAddr::new(
+            "::ffff:169.254.169.254".parse().unwrap(),
+            internal_addr.port(),
+        )],
+        vec![public_addr, internal_addr],
+    ];
+    for rebound in rebound_sets {
+        let mut dest = destination(&url, 3);
+        dest.ssrf_policy = SsrfPolicy::STRICT;
+        let (verdict, detail) = dest
+            .dispatch_http_with_lookup(&request, 2, &|| Ok(()), |host, port| {
+                assert_eq!((host, port), ("rebind.example.com", internal_addr.port()));
+                Ok(rebound.clone())
+            })
+            .unwrap();
+        let reason = String::from_utf8(detail).unwrap();
+        assert_eq!(verdict, DeliveryVerdict::PermanentRejection);
+        assert!(
+            reason.contains("SSRF blocked for http://rebind.example.com")
+                && reason.contains("DNS resolution included an address rejected by SSRF policy"),
+            "unexpected rebinding refusal detail: {reason}"
+        );
+        let dead = dest.dead_letters.list();
+        assert_eq!(dead.len(), 1);
+        assert_eq!(dead[0].delivery_id, request.key);
+        assert_eq!(dead[0].attempts, 2);
+        assert_eq!(dead[0].terminal_reason, reason);
+        assert!(dest.acknowledged.lock().unwrap().is_empty());
+    }
+    assert_eq!(
+        internal_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "DNS rebinding must never open a socket to an internal target"
+    );
+
+    // Near-identical permitted twin: same hostname, same attempt 2, same dispatch
+    // pipeline, resolving to a policy-admitted address connects and delivers signed bytes.
+    let (twin_addr, twin_server) = serve_status(200, "");
+    let twin_url = format!("http://rebind.example.com:{}/hook", twin_addr.port());
+    let twin_dest = destination(&twin_url, 3);
+    let (twin_verdict, _) = twin_dest
+        .dispatch_http_with_lookup(&request, 2, &|| Ok(()), |host, port| {
+            assert_eq!((host, port), ("rebind.example.com", twin_addr.port()));
+            Ok([twin_addr])
+        })
+        .unwrap();
+    let (headers, body) = twin_server.join().unwrap();
+    assert_eq!(twin_verdict, DeliveryVerdict::Accepted);
+    assert_eq!(body, payload::encode(&request).unwrap().as_bytes());
+    assert!(headers.contains("X-FrankenGit-Delivery: retry-policy\r\n"));
+    assert!(headers.contains("X-FrankenGit-Attempt: 2\r\n"));
+    assert!(twin_dest.dead_letters.list().is_empty());
+    assert_eq!(
+        twin_dest.probe_acknowledgement(&request),
+        Ok(ProbeVerdict::Delivered)
+    );
+}
