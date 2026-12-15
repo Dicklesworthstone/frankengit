@@ -411,14 +411,23 @@ and publishes through the ordinary immutable seal and authority-head CAS. Old
 formats retain their encodings; readers that do not support these required new
 kinds must refuse them.
 
-Inbox reads use an actual request-owned, in-memory FrankenSQLite/sqlmodel
-session. Installation places the complete typed rows and source marker in one
-transaction. Page reads verify that marker and rows in one transaction, and
-display fields are hydrated from the same verified source. The binding contains
-tenant, repository, incarnation, selected head/generation, forge root, outbox
-root, principal and thread kind. The request awaits session close, including failure paths.
-There is no independent persistent inbox database to become a second authority.
-Restart recovery comes from canonical events, not a retained mutable projection.
+The node opens a request-owned FrankenSQLite/sqlmodel session under
+`<storage-root>/projections/inbox/`. Each request reconstructs the authorized
+threads from canonical events. The session reuses the stored projection only
+when its marker and all rows match that source. Otherwise it installs the
+complete generation in one transaction. The marker binds tenant, repository,
+incarnation, selected head and generation, forge and outbox roots, principal,
+thread kind, schema, row count and content digest.
+
+The session retains the normalized input through the page read. In a separate
+read transaction it checks the marker, total count and ordered matches against
+that input, including the extra match that determines the next cursor. This
+detects a change that hides a thread between synchronization and paging even
+when the stored count stays unchanged. The page check covers the requested
+window. Full row comparison happens at synchronization. The node awaits
+session close on success and failure and can rebuild once from the authorized
+snapshot on recoverable projection failure while the request is live. Display
+fields come from that same source. The file is disposable and grants no access.
 
 Source construction is deliberately bounded:
 

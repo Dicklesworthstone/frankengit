@@ -7,8 +7,8 @@ use sqlmodel_core::field::FieldInfo;
 use sqlmodel_core::{Model, Row, SqlType, Value};
 
 use super::{
-    InboxError, InboxReason, InboxRefusal, InboxRow, InboxSnapshot, InboxSnapshotBinding,
-    checked_counter,
+    InboxError, InboxQuery, InboxReason, InboxRefusal, InboxRow, InboxSnapshot,
+    InboxSnapshotBinding, checked_counter,
 };
 
 const PROFILE: &str = "frankengit/thread-notification-inbox/v3";
@@ -239,6 +239,22 @@ pub(super) struct StoredThread {
 }
 
 impl StoredThread {
+    /// Independently select from the host's normalized, sorted input. Include
+    /// the extra row on which the SQL page's continuation decision depends.
+    pub fn expected_page(
+        threads: &[Self],
+        after: i64,
+        query: InboxQuery,
+    ) -> impl Iterator<Item = &Self> {
+        let start = threads.partition_point(|row| row.thread_number <= after);
+        threads[start..]
+            .iter()
+            .filter(move |row| {
+                (query.include_muted || row.muted == 0) && (!query.unread_only || row.unread == 1)
+            })
+            .take(usize::from(query.limit.get()) + 1)
+    }
+
     pub fn from_input(row: &InboxRow) -> Result<Self, InboxError> {
         Ok(Self {
             thread_number: checked_counter("thread_number", row.thread_number)?,

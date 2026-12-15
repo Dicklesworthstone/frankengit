@@ -629,6 +629,131 @@ fn file_backed_sync_reuses_matching_watermark_and_invalidates_on_basis_or_visibi
 }
 
 #[test]
+fn file_backed_page_refuses_same_count_drift_between_sync_and_read() {
+    let (dir, db) = scratch_db_path("page-drift");
+    run_case(|cx| async move {
+        let mut session = InboxSession::open_file(&db)?;
+        session.sync_snapshot(&cx, snapshot()).await?;
+        let unread = InboxQuery {
+            unread_only: true,
+            ..query(2)
+        };
+        let later = InboxQuery {
+            after_thread: Some(1),
+            ..query(1)
+        };
+        for (sql, request, numbers, cursor) in [
+            // #4 replaces #2 in the lookahead without changing the visible
+            // rows or the cursor. The next case loses the cursor entirely.
+            (
+                "UPDATE fgit_thread_inbox_thread SET muted = 1 WHERE thread_number = 2",
+                query(1),
+                vec![1],
+                Some(1),
+            ),
+            (
+                "UPDATE fgit_thread_inbox_thread SET reason_mask = 1, muted = 1 WHERE thread_number = 4",
+                later,
+                vec![2],
+                Some(2),
+            ),
+            (
+                "UPDATE fgit_thread_inbox_thread SET latest_other_version = NULL, unread = 0 WHERE thread_number = 1",
+                unread,
+                vec![1],
+                None,
+            ),
+            (
+                "UPDATE fgit_thread_inbox_thread SET read_through = NULL, unread = 1 WHERE thread_number = 2",
+                unread,
+                vec![1],
+                None,
+            ),
+            (
+                "UPDATE fgit_thread_inbox_thread SET thread_version = 9 WHERE thread_number = 2",
+                later,
+                vec![2],
+                Some(2),
+            ),
+        ] {
+            assert_eq!(
+                session.sync_snapshot(&cx, snapshot()).await?,
+                InboxSyncOutcome::ReusedWatermark
+            );
+            let original = session.read_page(&cx, &binding(), request).await?;
+            assert_eq!(thread_numbers(&original), numbers);
+            assert_eq!(original.next_thread, cursor);
+            // Each modified row is individually well formed. Neither the
+            // count nor the complete marker changes.
+            flatten(
+                session.connection.execute(&cx, sql, &[]).await,
+                "change_inbox_after_sync",
+            )?;
+            assert!(
+                matches!(
+                    session.read_page(&cx, &binding(), request).await,
+                    Err(InboxError::Refusal(InboxRefusal::CorruptRow))
+                ),
+                "{sql}"
+            );
+            assert_eq!(
+                session.sync_snapshot(&cx, snapshot()).await?,
+                InboxSyncOutcome::InstalledGeneration
+            );
+            assert_eq!(session.read_page(&cx, &binding(), request).await?, original);
+        }
+        session.close(&cx).await
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn page_requires_the_selected_digest_even_when_the_binding_stays_the_same() {
+    run_case(|cx| async move {
+        let mut session = InboxSession::open_memory()?;
+        session.install_snapshot(&cx, snapshot()).await?;
+        session.install_snapshot(&cx, snapshot()).await?;
+        let original = session.read_page(&cx, &binding(), query(2)).await?;
+        assert_eq!(original.next_thread, Some(2));
+        let mut filtered = snapshot();
+        filtered.rows.retain(|entry| entry.thread_number != 4);
+        let marker = prepare_snapshot(filtered.clone())?.marker;
+        flatten(
+            session
+                .connection
+                .execute(
+                    &cx,
+                    "UPDATE fgit_thread_inbox_complete SET content_digest = ?1",
+                    &[sqlmodel_core::Value::Text(marker.content_digest)],
+                )
+                .await,
+            "change_inbox_digest_after_install",
+        )?;
+        assert!(matches!(
+            session.read_page(&cx, &binding(), query(2)).await,
+            Err(InboxError::Refusal(InboxRefusal::SnapshotConflict))
+        ));
+        // A legitimate visibility change at that head takes effect only
+        // through a successful sync of the newly authorized source.
+        assert_eq!(
+            session.sync_snapshot(&cx, filtered).await?,
+            InboxSyncOutcome::InstalledGeneration
+        );
+        let changed = session.read_page(&cx, &binding(), query(2)).await?;
+        assert_eq!(changed.rows, original.rows);
+        assert_eq!(changed.next_thread, None);
+        let mut invalid = snapshot();
+        invalid.rows.push(row(1));
+        assert!(matches!(
+            session.sync_snapshot(&cx, invalid).await,
+            Err(InboxError::Refusal(InboxRefusal::DuplicateThread(1)))
+        ));
+        assert_eq!(session.read_page(&cx, &binding(), query(2)).await?, changed);
+        session.close(&cx).await
+    });
+}
+
+#[test]
 fn file_backed_sync_repairs_row_tamper_and_upgrades_legacy_v2_schema() {
     let (dir, db) = scratch_db_path("tamper-and-upgrade");
     run_case(|cx| {

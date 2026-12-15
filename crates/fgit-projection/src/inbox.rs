@@ -295,11 +295,19 @@ impl From<InboxRefusal> for InboxError {
     }
 }
 
+// Retain the already encoded, bounded input through the request. A binding
+// alone cannot distinguish two visibility decisions at the same head.
+struct PreparedInbox {
+    binding: InboxSnapshotBinding,
+    threads: Vec<StoredThread>,
+    marker: StoredInbox,
+}
+
 /// One owned SQLite connection and an exact source generation. No public raw
 /// connection accessor permits a consumer to bypass the typed model boundary.
 pub struct InboxSession<C: Connection = FrankenConnection> {
     connection: C,
-    installed: Option<InboxSnapshotBinding>,
+    installed: Option<PreparedInbox>,
 }
 
 impl InboxSession<FrankenConnection> {
@@ -334,15 +342,16 @@ impl<C: Connection> InboxSession<C> {
     pub async fn install_snapshot(
         &mut self,
         cx: &Cx,
-        mut snapshot: InboxSnapshot,
+        snapshot: InboxSnapshot,
     ) -> Result<(), InboxError> {
         if self
             .installed
-            .is_some_and(|binding| binding != snapshot.binding)
+            .as_ref()
+            .is_some_and(|installed| installed.binding != snapshot.binding)
         {
             return Err(InboxRefusal::SourceMismatch.into());
         }
-        let (offered, marker) = prepare_snapshot(&mut snapshot)?;
+        let offered = prepare_snapshot(snapshot)?;
         let tx = flatten(self.connection.begin(cx).await, "inbox_begin_install")?;
         macro_rules! checked {
             ($result:expr) => {{
@@ -367,7 +376,7 @@ impl<C: Connection> InboxSession<C> {
         ));
         if let Some(held) = held {
             let held = checked!(StoredInbox::from_row(&held).map_err(ProjectionError::Sql));
-            if !held.matches(&snapshot.binding) {
+            if !held.matches(&offered.binding) {
                 return Err(rollback(tx, cx, Some(InboxRefusal::SourceMismatch.into())).await);
             }
             let stored = checked!(flatten(
@@ -381,7 +390,7 @@ impl<C: Connection> InboxSession<C> {
                     .collect::<sqlmodel_core::Result<Vec<_>>>()
                     .map_err(ProjectionError::Sql)
             );
-            if held != marker || observed != offered {
+            if held != offered.marker || observed != offered.threads {
                 return Err(rollback(tx, cx, Some(InboxRefusal::SnapshotConflict.into())).await);
             }
             if let Err(failure) = flatten(tx.rollback(cx).await, "inbox_finish_identical_replay") {
@@ -390,7 +399,7 @@ impl<C: Connection> InboxSession<C> {
                     failure: Box::new(failure),
                 });
             }
-            self.installed = Some(snapshot.binding);
+            self.installed = Some(offered);
             return Ok(());
         }
         for statement in [
@@ -402,21 +411,21 @@ impl<C: Connection> InboxSession<C> {
                 "inbox_replace_generation"
             ));
         }
-        for row in &offered {
+        for row in &offered.threads {
             let (statement, parameters) = store::insert(row);
             checked!(flatten(
                 tx.execute(cx, &statement, &parameters).await,
                 "inbox_insert_thread"
             ));
         }
-        let (statement, parameters) = store::insert(&marker);
+        let (statement, parameters) = store::insert(&offered.marker);
         checked!(flatten(
             tx.execute(cx, &statement, &parameters).await,
             "inbox_install_complete"
         ));
         match flatten(tx.commit(cx).await, "inbox_commit_install") {
             Ok(()) => {
-                self.installed = Some(snapshot.binding);
+                self.installed = Some(offered);
                 Ok(())
             }
             Err(failure) => Err(InboxError::CommitUncertain {
@@ -433,9 +442,9 @@ impl<C: Connection> InboxSession<C> {
     pub async fn sync_snapshot(
         &mut self,
         cx: &Cx,
-        mut snapshot: InboxSnapshot,
+        snapshot: InboxSnapshot,
     ) -> Result<InboxSyncOutcome, InboxError> {
-        let (offered, marker) = prepare_snapshot(&mut snapshot)?;
+        let offered = prepare_snapshot(snapshot)?;
         let tx = flatten(self.connection.begin(cx).await, "inbox_begin_sync")?;
         macro_rules! checked {
             ($result:expr) => {{
@@ -474,7 +483,7 @@ impl<C: Connection> InboxSession<C> {
             Err(error) => return Err(rollback(tx, cx, Some(error.into())).await),
         };
         if let Some(held) = held
-            && held == marker
+            && held == offered.marker
             && held.complete == 1
         {
             match flatten(
@@ -486,7 +495,7 @@ impl<C: Connection> InboxSession<C> {
                         .iter()
                         .map(StoredThread::from_row)
                         .collect::<sqlmodel_core::Result<Vec<_>>>()
-                        && observed == offered
+                        && observed == offered.threads
                     {
                         if let Err(failure) = flatten(tx.rollback(cx).await, "inbox_finish_reuse") {
                             return Err(InboxError::RollbackFailed {
@@ -494,7 +503,7 @@ impl<C: Connection> InboxSession<C> {
                                 failure: Box::new(failure),
                             });
                         }
-                        self.installed = Some(snapshot.binding);
+                        self.installed = Some(offered);
                         return Ok(InboxSyncOutcome::ReusedWatermark);
                     }
                 }
@@ -527,21 +536,21 @@ impl<C: Connection> InboxSession<C> {
                 ));
             }
         }
-        for row in &offered {
+        for row in &offered.threads {
             let (statement, parameters) = store::insert(row);
             checked!(flatten(
                 tx.execute(cx, &statement, &parameters).await,
                 "inbox_sync_insert_thread"
             ));
         }
-        let (statement, parameters) = store::insert(&marker);
+        let (statement, parameters) = store::insert(&offered.marker);
         checked!(flatten(
             tx.execute(cx, &statement, &parameters).await,
             "inbox_sync_install_complete"
         ));
         match flatten(tx.commit(cx).await, "inbox_sync_commit") {
             Ok(()) => {
-                self.installed = Some(snapshot.binding);
+                self.installed = Some(offered);
                 Ok(InboxSyncOutcome::InstalledGeneration)
             }
             Err(failure) => Err(InboxError::CommitUncertain {
@@ -560,12 +569,12 @@ impl<C: Connection> InboxSession<C> {
         expected: &InboxSnapshotBinding,
         query: InboxQuery,
     ) -> Result<InboxPage, InboxError> {
-        match self.installed {
-            None => return Err(InboxRefusal::SnapshotMissing.into()),
-            Some(binding) if &binding != expected => {
-                return Err(InboxRefusal::SourceMismatch.into());
-            }
-            Some(_) => {}
+        let installed = self
+            .installed
+            .as_ref()
+            .ok_or(InboxRefusal::SnapshotMissing)?;
+        if &installed.binding != expected {
+            return Err(InboxRefusal::SourceMismatch.into());
         }
         if query.limit.get() > MAX_INBOX_PAGE_SIZE {
             return Err(InboxRefusal::PageLimit {
@@ -574,7 +583,7 @@ impl<C: Connection> InboxSession<C> {
             }
             .into());
         }
-        checked_counter("after_thread", query.after_thread.unwrap_or(0))?;
+        let after = checked_counter("after_thread", query.after_thread.unwrap_or(0))?;
         let tx = flatten(self.connection.begin(cx).await, "inbox_begin_read")?;
         macro_rules! checked {
             ($result:expr) => {{
@@ -604,6 +613,9 @@ impl<C: Connection> InboxSession<C> {
         {
             return Err(rollback(tx, cx, Some(InboxRefusal::IncompleteSnapshot.into())).await);
         }
+        if marker != installed.marker {
+            return Err(rollback(tx, cx, Some(InboxRefusal::SnapshotConflict.into())).await);
+        }
         let (statement, parameters) = store::page(query);
         let stored = checked!(flatten(
             tx.query(cx, &statement, &parameters).await,
@@ -613,9 +625,13 @@ impl<C: Connection> InboxSession<C> {
             return Err(rollback(tx, cx, Some(InboxRefusal::CorruptRow.into())).await);
         }
         let mut rows = Vec::with_capacity(stored.len());
+        let mut expected_rows = StoredThread::expected_page(&installed.threads, after, query);
         let mut last = query.after_thread.unwrap_or(0);
         for row in &stored {
             let row = checked!(StoredThread::from_row(row).map_err(ProjectionError::Sql));
+            if expected_rows.next() != Some(&row) {
+                return Err(rollback(tx, cx, Some(InboxRefusal::CorruptRow.into())).await);
+            }
             let row = checked!(row.into_output());
             if row.thread_number <= last
                 || (!query.include_muted && row.muted)
@@ -625,6 +641,11 @@ impl<C: Connection> InboxSession<C> {
             }
             last = row.thread_number;
             rows.push(row);
+        }
+        // Even an empty SQL result can omit an authorized match. Check this
+        // before discarding the lookahead or disclosing a terminal cursor.
+        if expected_rows.next().is_some() {
+            return Err(rollback(tx, cx, Some(InboxRefusal::CorruptRow.into())).await);
         }
         let has_more = rows.len() > usize::from(query.limit.get());
         if has_more {
@@ -670,9 +691,7 @@ async fn rollback<T: TransactionOps>(tx: T, cx: &Cx, cause: Option<InboxError>) 
     }
 }
 
-fn prepare_snapshot(
-    snapshot: &mut InboxSnapshot,
-) -> Result<(Vec<StoredThread>, StoredInbox), InboxError> {
+fn prepare_snapshot(mut snapshot: InboxSnapshot) -> Result<PreparedInbox, InboxError> {
     if snapshot.rows.len() > MAX_INBOX_ROWS {
         return Err(InboxRefusal::RowLimit {
             observed: snapshot.rows.len(),
@@ -700,8 +719,12 @@ fn prepare_snapshot(
         .iter()
         .map(StoredThread::from_input)
         .collect::<Result<Vec<_>, _>>()?;
-    let marker = StoredInbox::from_snapshot_with_threads(snapshot, &offered)?;
-    Ok((offered, marker))
+    let marker = StoredInbox::from_snapshot_with_threads(&snapshot, &offered)?;
+    Ok(PreparedInbox {
+        binding: snapshot.binding,
+        threads: offered,
+        marker,
+    })
 }
 
 fn checked_counter(field: &'static str, value: u64) -> Result<i64, InboxError> {
