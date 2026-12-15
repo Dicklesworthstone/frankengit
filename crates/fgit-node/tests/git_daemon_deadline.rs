@@ -492,14 +492,28 @@ fn peer_that_finishes_an_empty_repository_request_before_deadline_is_admitted() 
     assert_eq!(response, b"0000");
 }
 
-#[test]
-fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
+// These sessions measure pack construction after a complete negotiation. Queue
+// the small, fixed request before accept starts the absolute session clock so
+// client scheduling cannot consume the budget between connect and write.
+fn queued_pack_request() -> (TcpListener, NonEmptyRepository, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener binds");
     let address = listener
         .local_addr()
         .expect("listener reports its loopback address");
     let repository = NonEmptyRepository::new();
-    let request = complete_upload_pack_request(&repository);
+    let mut client = TcpStream::connect(address).expect("loopback client connects");
+    client
+        .write_all(&complete_upload_pack_request(&repository))
+        .expect("complete request queues before accept");
+    client
+        .shutdown(Shutdown::Write)
+        .expect("client finishes the upload-pack request");
+    (listener, repository, client)
+}
+
+#[test]
+fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
+    let (listener, repository, mut client) = queued_pack_request();
     let builder_started = Arc::new(AtomicBool::new(false));
     let worker_started = Arc::clone(&builder_started);
     let worker = thread::spawn(move || {
@@ -519,20 +533,16 @@ fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
         )
     });
 
-    let mut client = TcpStream::connect(address).expect("loopback client connects");
-    client
-        .write_all(&request)
-        .expect("complete request writes before the deadline");
-    client
-        .shutdown(Shutdown::Write)
-        .expect("client finishes the upload-pack request");
     let mut response = Vec::new();
     client
         .read_to_end(&mut response)
         .expect("refused session closes its write half");
 
     let result = worker.join().expect("daemon worker does not panic");
-    assert!(builder_started.load(Ordering::Relaxed));
+    assert!(
+        builder_started.load(Ordering::Relaxed),
+        "session ended before the slow builder ran: {result:?}"
+    );
     assert!(matches!(
         result,
         Err(GitDaemonServeError::Transport(
@@ -551,12 +561,7 @@ fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
 
 #[test]
 fn completed_negotiation_under_the_same_deadline_profile_emits_its_pack() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener binds");
-    let address = listener
-        .local_addr()
-        .expect("listener reports its loopback address");
-    let repository = NonEmptyRepository::new();
-    let request = complete_upload_pack_request(&repository);
+    let (listener, repository, mut client) = queued_pack_request();
     let worker = thread::spawn(move || {
         serve_git_daemon_tcp_once(
             &listener,
@@ -573,13 +578,6 @@ fn completed_negotiation_under_the_same_deadline_profile_emits_its_pack() {
         )
     });
 
-    let mut client = TcpStream::connect(address).expect("loopback client connects");
-    client
-        .write_all(&request)
-        .expect("complete request writes before the deadline");
-    client
-        .shutdown(Shutdown::Write)
-        .expect("client finishes the upload-pack request");
     let mut response = Vec::new();
     client
         .read_to_end(&mut response)
