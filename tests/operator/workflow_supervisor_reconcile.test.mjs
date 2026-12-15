@@ -1,11 +1,11 @@
-// Orchestration tests use an explicit backend fixture. Native fg is tested by
-// scripts/e2e/suites/operator/workflow_supervisor.sh, not by these fixtures.
+// Exercise orchestration and local custody reads here. Native fg is tested by
+// scripts/e2e/suites/operator/workflow_supervisor.sh.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createController } from '../../scripts/operator/workflow_supervisor.mjs';
+import { createController, nativeController } from '../../scripts/operator/workflow_supervisor.mjs';
 import { argumentsFor, exitCode } from '../../scripts/fg_workflow_supervisor.mjs';
 import { reconcile as reconcileWatch } from '../../scripts/operator/workflow_watch.mjs';
 import { once as publishChecks } from '../../scripts/operator/workflow_check_publish.mjs';
@@ -17,21 +17,31 @@ const published = (pending = 0) => ({ type: 'workflow_check_status', schema_vers
   authoritative_check: false, execution_retried: false, owner_present: false,
   runs: [{ jobs: 2, committed: 2 - pending, refused: 0, pending, unknown: pending }] });
 async function fixture(t, overrides = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'fg-supervisor-reconcile-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const state = join(root, 'supervisor'); await mkdir(state, { mode: 0o700 });
   const calls = [];
-  const backend = {
+  const controller = createController({
     configuration: value => value,
     execute: async () => { throw new Error('FORBIDDEN execution during reconciliation'); },
     publish: async () => { throw new Error('FORBIDDEN publication during reconciliation'); },
     watchStatus: async () => watched('execution_unknown'),
-    publicationStatus: async value => { calls.push(['publicationStatus', value.state_directory]); return published(); },
-    reconcile: async (watch, options) => { calls.push(['reconcile', watch.ref_hex, options.timeoutMs]); return watched(); },
     ...overrides,
-  };
-  const controller = createController(backend);
+    publicationStatus: async (publisher, checkpoint) => {
+      calls.push(['publicationStatus', publisher]);
+      return overrides.publicationStatus ? overrides.publicationStatus(publisher, checkpoint) : published();
+    },
+    reconcile: async (watch, options) => {
+      calls.push(['reconcile', watch, options.timeoutMs]);
+      return overrides.reconcile ? overrides.reconcile(watch, options) : watched();
+    },
+  });
+  return { ...await savedSupervisor(t, controller), calls };
+}
+
+async function savedSupervisor(t, controller) {
+  const root = await mkdtemp(join(tmpdir(), 'fg-supervisor-reconcile-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const state = join(root, 'supervisor'); await mkdir(state, { mode: 0o700 });
   const lanes = ['a', 'b'].map(name => ({ name, publisher: {
+    schema: 'frankengit-workflow-check-publisher-v1',
     state_directory: join(root, name+'-publication'), principal_id: '5'.repeat(32),
     watch: { schema: 'frankengit-workflow-watch-v1', fg: join(root, 'fg'), storage_root: join(root, 'store'),
       tenant_id: '1'.repeat(32), repository_id: '2'.repeat(32), repository_incarnation: '3'.repeat(32),
@@ -43,18 +53,50 @@ async function fixture(t, overrides = {}) {
   const config = controller.configuration({ schema: 'frankengit-workflow-supervisor-v1', state_directory: state, lanes });
   const original = Buffer.from(JSON.stringify(config)+'\n');
   await writeFile(join(state, 'binding.json'), original, { mode: 0o600 });
-  return { root, state, config, controller, calls, original, backend };
+  return { root, state, config, controller, original };
 }
 
 test('reconcile calls only saved watcher reconciliation and publication status across all lanes', async t => {
   const f = await fixture(t), result = await f.controller.reconcile(f.config);
   assert.equal(result.type, 'workflow_supervisor_reconciliation');
-  assert.deepEqual(f.calls.map(c => c[0]), ['reconcile', 'publicationStatus', 'reconcile', 'publicationStatus']);
+  const saved = JSON.parse(f.original).lanes;
+  assert.deepEqual(f.calls.map(([operation, target]) => [operation, target]),
+    saved.flatMap(({ publisher }) => [['reconcile', publisher.watch], ['publicationStatus', publisher]]));
   assert.deepEqual(result.lanes.map(r => r.name), ['a', 'b']);
   assert.ok(f.calls.filter(c => c[0] === 'reconcile').every(c => c[2] > 0 && c[2] <= 30000));
   for (const key of ['failed', 'pending', 'execution_retried', 'publication_submitted', 'locks_removed', 'authoritative_check']) assert.equal(result[key], false);
   assert.equal(exitCode(result), 0);
   assert.deepEqual(await readFile(join(f.state, 'binding.json')), f.original);
+});
+
+test('repeated reconciliation keeps watcher and publisher locks with their saved lanes', LINUX_WORKFLOW, async t => {
+  const f = await savedSupervisor(t, await nativeController());
+  const saved = JSON.parse(f.original).lanes;
+  for (const { publisher } of saved) {
+    await mkdir(publisher.watch.run_parent, { mode: 0o700 });
+    for (const binding of [publisher.watch, publisher]) {
+      await mkdir(binding.state_directory, { mode: 0o700 });
+      await writeFile(join(binding.state_directory, 'binding.json'), JSON.stringify(binding)+'\n', { mode: 0o600 });
+    }
+  }
+  // Opposite owners make a cross-lane read observable even with no saved runs.
+  const locks = [join(saved[0].publisher.watch.state_directory, 'owner.lock'),
+    join(saved[1].publisher.state_directory, 'owner.lock')];
+  for (const path of locks) await mkdir(path, { mode: 0o700 });
+  const owners = () => Promise.all(locks.map(async path => (await lstat(path)).ino));
+  const before = await owners();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await f.controller.reconcile(f.config);
+    assert.equal(result.failed, false);
+    assert.equal(result.pending, true);
+    assert.equal(exitCode(result), 2);
+    assert.deepEqual(result.lanes.map(row => [row.name, row.watcher.owner_present, row.publication_owner_present]),
+      [['a', true, false], ['b', false, true]]);
+    assert.equal(result.execution_retried, false);
+    assert.equal(result.publication_submitted, false);
+    assert.deepEqual(await owners(), before);
+    assert.deepEqual(await readFile(join(f.state, 'binding.json')), f.original);
+  }
 });
 
 test('retained supervisor, watcher and publisher owners remain pending and are not removed', async t => {
@@ -89,17 +131,29 @@ test('deadline during the binding read retains custody and starts no lane', asyn
   assert.deepEqual(await readFile(join(f.state, 'binding.json')), f.original);
 });
 
+async function assertExpired(f, result) {
+  assert.deepEqual(result.lanes.map(row => row.name), ['a', 'b']);
+  assert.equal(result.lanes[0].watcher.observed_succeeded, 1);
+  assert.equal(result.lanes[1].watcher, undefined);
+  for (const row of result.lanes) {
+    assert.equal(row.error.stage, 'reconciliation');
+    assert.match(row.error.message, /reconciliation deadline/);
+    assert.equal(row.publication, undefined);
+  }
+  assert.equal(result.pending, true); assert.equal(result.failed, true);
+  assert.equal(result.publication_submitted, false); assert.equal(result.execution_retried, false);
+  assert.equal(exitCode(result), 1);
+  assert.deepEqual(await readFile(join(f.state, 'binding.json')), f.original);
+}
+
 test('deadline is shared across lanes and is not refreshed after an awaited read', async t => {
-  let time = 1000, reads = 0, publications = 0, budget;
+  let time = 1000;
   const f = await fixture(t, {
-    reconcile: async (_watch, options) => {
-      reads++;
-      budget = options.timeoutMs;
+    reconcile: async () => {
       await new Promise(setImmediate);
       time += 11;
       return watched();
     },
-    publicationStatus: async () => { publications++; return published(); },
   });
   // Keep real binding I/O, but charge a fixed part of the shared deadline
   // while it is outstanding. Host load must not select the expiry phase.
@@ -107,21 +161,15 @@ test('deadline is shared across lanes and is not refreshed after an awaited read
   const pending = f.controller.reconcile(f.config, { readTimeoutMs: 15 });
   time += 4;
   const result = await pending;
-  assert.equal(budget, 11);
-  assert.equal(reads, 1); assert.equal(publications, 0);
-  assert.deepEqual(result.lanes.map(row => row.name), ['a', 'b']);
-  assert.equal(result.lanes[0].watcher.observed_succeeded, 1);
-  assert.equal(result.lanes[1].watcher, undefined);
-  assert.ok(result.lanes.every(r => /deadline/.test(r.error.message))); assert.equal(result.pending, true);
-  assert.equal(exitCode(result), 1);
+  assert.deepEqual(f.calls, [['reconcile', JSON.parse(f.original).lanes[0].publisher.watch, 11]]);
+  await assertExpired(f, result);
 });
 
 test('publication custody scan receives the remaining reconciliation deadline', async t => {
-  let time = 1000, publications = 0, remaining;
+  let time = 1000, remaining;
   const f = await fixture(t, {
     reconcile: async () => { time += 25; return watched(); },
     publicationStatus: async (_publisher, checkpoint) => {
-      publications++;
       remaining = checkpoint();
       time += 15;
       checkpoint();
@@ -131,10 +179,9 @@ test('publication custody scan receives the remaining reconciliation deadline', 
   t.mock.method(performance, 'now', () => time);
   const result = await f.controller.reconcile(f.config, { readTimeoutMs: 40 });
   assert.equal(remaining, 15);
-  assert.equal(publications, 1);
-  assert.equal(result.lanes[0].watcher.observed_succeeded, 1);
-  assert.ok(result.lanes.every(row => /reconciliation deadline/.test(row.error.message)));
-  assert.equal(exitCode(result), 1);
+  const { publisher } = JSON.parse(f.original).lanes[0];
+  assert.deepEqual(f.calls, [['reconcile', publisher.watch, 40], ['publicationStatus', publisher]]);
+  await assertExpired(f, result);
 });
 
 test('pre-abort and changed or missing bindings never enter a backend', async t => {
@@ -188,7 +235,7 @@ for (const position of ['before', 'after']) {
         if (stage === position && options.signal === stop.signal) {
           stop.abort(position === 'before' ? null : new Error('operator requested stop'));
         }
-        return publishChecks({ schema: 'frankengit-workflow-check-publisher-v1', ...publisher }, options);
+        return publishChecks(publisher, options);
       },
       execute: async () => {
         calls.push('execute');
