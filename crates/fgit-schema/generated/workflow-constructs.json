@@ -4,8 +4,8 @@
   "title": "FrankenGit workflow construct registry",
   "description": "Per-construct status for the GitHub-Actions subset. ADR-0008 D12: a measured registry, not a blanket compatibility claim. A construct marked unsupported or ambiguous is REFUSED at validation, never ignored.",
   "count_accepted": 18,
-  "count_normalized": 20,
-  "count_unsupported": 15,
+  "count_normalized": 21,
+  "count_unsupported": 17,
   "count_ambiguous": 0,
   "constructs": [
     {
@@ -30,7 +30,7 @@
       "key": "job.env",
       "status": "normalized",
       "refuses": false,
-      "reason": "validated job values override workflow defaults; literal matrix inputs and whole-value declared direct nonmatrix dependency outputs are bounded data bindings, never script interpolation"
+      "reason": "validated job values override workflow defaults; literal matrix inputs, declared typed workflow_dispatch inputs and whole-value declared direct nonmatrix dependency outputs are bounded data bindings, never script interpolation"
     },
     {
       "key": "job.environment",
@@ -102,7 +102,7 @@
       "key": "step.env",
       "status": "normalized",
       "refuses": false,
-      "reason": "validated step values override job and workflow defaults; literals and whole-value outputs from declared direct nonmatrix dependencies or earlier named steps in the same job are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse"
+      "reason": "validated step values override job and workflow defaults; literals, declared typed workflow_dispatch inputs and whole-value outputs from declared direct nonmatrix dependencies or earlier named steps in the same job are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse"
     },
     {
       "key": "step.id",
@@ -171,6 +171,24 @@
       "reason": "bounded exclusion-only branch patterns; mutually exclusive with branches and never a passing check"
     },
     {
+      "key": "trigger.inputs",
+      "status": "normalized",
+      "refuses": false,
+      "reason": "workflow_dispatch declares up to 64 named string, boolean or choice inputs with bounded descriptions, requiredness, defaults and distinct options; one-shot binding rejects unknown, repeated, missing or invalid values and commits every resolved value before manual execution"
+    },
+    {
+      "key": "trigger.inputs.environment",
+      "status": "unsupported",
+      "refuses": true,
+      "reason": "a deployment environment has protection and authority semantics; a manual string may not grant that authority"
+    },
+    {
+      "key": "trigger.inputs.number",
+      "status": "unsupported",
+      "refuses": true,
+      "reason": "numeric grammar, precision and normalization are outside the closed string, boolean and choice input profile"
+    },
+    {
       "key": "trigger.paths",
       "status": "accepted",
       "refuses": false,
@@ -210,7 +228,7 @@
       "key": "workflow.env",
       "status": "normalized",
       "refuses": false,
-      "reason": "validated literal workflow defaults lower into each effective step environment; job and step values override by name; no host inheritance, matrix expressions, secrets or reserved variables"
+      "reason": "validated literal workflow defaults and whole-value declared typed workflow_dispatch inputs lower into each effective step environment; job and step values override by name; no host inheritance, matrix expressions, secrets or reserved variables"
     },
     {
       "key": "workflow.jobs",
@@ -228,7 +246,7 @@
       "key": "workflow.on",
       "status": "accepted",
       "refuses": false,
-      "reason": "scalar/sequence trigger names retain their bytes; block mappings admit push branch/tag filters, pull_request branch filters, branch/PR path filters and explicitly empty event scalars"
+      "reason": "scalar/sequence trigger names retain their bytes; block mappings admit push branch/tag filters, pull_request branch filters, branch/PR path filters, typed workflow_dispatch input declarations and explicitly empty event scalars"
     },
     {
       "key": "workflow.secrets",

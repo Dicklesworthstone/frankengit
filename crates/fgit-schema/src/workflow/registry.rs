@@ -83,7 +83,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "job.env",
         status: ConstructStatus::Normalized,
-        reason: "validated job values override workflow defaults; literal matrix inputs and whole-value declared direct nonmatrix dependency outputs are bounded data bindings, never script interpolation",
+        reason: "validated job values override workflow defaults; literal matrix inputs, declared typed workflow_dispatch inputs and whole-value declared direct nonmatrix dependency outputs are bounded data bindings, never script interpolation",
     },
     Construct {
         key: "job.environment",
@@ -143,7 +143,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "step.env",
         status: ConstructStatus::Normalized,
-        reason: "validated step values override job and workflow defaults; literals and whole-value outputs from declared direct nonmatrix dependencies or earlier named steps in the same job are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse",
+        reason: "validated step values override job and workflow defaults; literals, declared typed workflow_dispatch inputs and whole-value outputs from declared direct nonmatrix dependencies or earlier named steps in the same job are sorted and graph-bound; secret imports, script interpolation and reserved variables refuse",
     },
     Construct {
         key: "step.id",
@@ -201,6 +201,21 @@ pub static CONSTRUCTS: &[Construct] = &[
         reason: "bounded exclusion-only branch patterns; mutually exclusive with branches and never a passing check",
     },
     Construct {
+        key: "trigger.inputs",
+        status: ConstructStatus::Normalized,
+        reason: "workflow_dispatch declares up to 64 named string, boolean or choice inputs with bounded descriptions, requiredness, defaults and distinct options; one-shot binding rejects unknown, repeated, missing or invalid values and commits every resolved value before manual execution",
+    },
+    Construct {
+        key: "trigger.inputs.environment",
+        status: ConstructStatus::Unsupported,
+        reason: "a deployment environment has protection and authority semantics; a manual string may not grant that authority",
+    },
+    Construct {
+        key: "trigger.inputs.number",
+        status: ConstructStatus::Unsupported,
+        reason: "numeric grammar, precision and normalization are outside the closed string, boolean and choice input profile",
+    },
+    Construct {
         key: "trigger.paths",
         status: ConstructStatus::Accepted,
         reason: "ordered bounded path patterns select complete canonical push branch differences or PR merge-base changes; missing, incomplete or over-budget evidence refuses; tag pushes do not evaluate path filters",
@@ -233,7 +248,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "workflow.env",
         status: ConstructStatus::Normalized,
-        reason: "validated literal workflow defaults lower into each effective step environment; job and step values override by name; no host inheritance, matrix expressions, secrets or reserved variables",
+        reason: "validated literal workflow defaults and whole-value declared typed workflow_dispatch inputs lower into each effective step environment; job and step values override by name; no host inheritance, matrix expressions, secrets or reserved variables",
     },
     Construct {
         key: "workflow.jobs",
@@ -248,7 +263,7 @@ pub static CONSTRUCTS: &[Construct] = &[
     Construct {
         key: "workflow.on",
         status: ConstructStatus::Accepted,
-        reason: "scalar/sequence trigger names retain their bytes; block mappings admit push branch/tag filters, pull_request branch filters, branch/PR path filters and explicitly empty event scalars",
+        reason: "scalar/sequence trigger names retain their bytes; block mappings admit push branch/tag filters, pull_request branch filters, branch/PR path filters, typed workflow_dispatch input declarations and explicitly empty event scalars",
     },
     Construct {
         key: "workflow.secrets",

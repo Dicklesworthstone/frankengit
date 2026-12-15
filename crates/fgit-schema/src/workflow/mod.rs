@@ -31,6 +31,7 @@ pub mod context;
 pub mod deadline;
 mod defaults;
 pub mod graph;
+pub mod inputs;
 pub mod matrix;
 pub mod outputs;
 pub mod registry;
@@ -41,6 +42,7 @@ pub use conditions::{Comparison, Condition, ConditionPredicate, ConditionReferen
 pub use context::{ContextRefusal, StepContext, StepShell};
 pub use deadline::TimeoutMinutes;
 pub use graph::{Job, Step, Trigger, WorkflowGraph};
+pub use inputs::{DispatchInputReference, DispatchInputRefusal, DispatchInputValue};
 pub use outputs::{NeedsOutputReference, OutputRefusal, OutputValues, StepOutputReference};
 pub use registry::{CONSTRUCTS, ConstructStatus};
 pub use yaml::{Limits, Node, Span};
@@ -156,6 +158,15 @@ pub enum WorkflowRefusal {
         /// Where the cycle was closed.
         span: Span,
     },
+    /// A manual input declaration, reference or supplied binding is invalid.
+    DispatchInput {
+        /// The bounded input identifier, empty when no valid name is available.
+        input: Box<str>,
+        /// Closed reason, without echoing a supplied value.
+        reason: DispatchInputRefusal,
+        /// The declaration or enclosing document that requires the input.
+        span: Span,
+    },
 }
 
 impl WorkflowRefusal {
@@ -172,6 +183,7 @@ impl WorkflowRefusal {
             Self::FieldUnknown { .. } => "field_unknown",
             Self::NeedsUnknown { .. } => "needs_unknown",
             Self::NeedsCycle { .. } => "needs_cycle",
+            Self::DispatchInput { .. } => "dispatch_input",
         }
     }
 
@@ -187,7 +199,8 @@ impl WorkflowRefusal {
             | Self::DuplicateKey { span, .. }
             | Self::FieldUnknown { span, .. }
             | Self::NeedsUnknown { span, .. }
-            | Self::NeedsCycle { span, .. } => *span,
+            | Self::NeedsCycle { span, .. }
+            | Self::DispatchInput { span, .. } => *span,
         }
     }
 }
@@ -244,6 +257,12 @@ impl fmt::Display for WorkflowRefusal {
                     .collect::<Vec<_>>()
                     .join(" -> ");
                 write!(formatter, "{span}: job dependency cycle {path}")
+            }
+            Self::DispatchInput { input, reason, .. } => {
+                write!(
+                    formatter,
+                    "{span}: workflow_dispatch input {input}: {reason}"
+                )
             }
         }
     }

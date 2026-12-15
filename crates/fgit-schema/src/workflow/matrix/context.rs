@@ -27,7 +27,8 @@ fn environment(node: &mut Node, variables: &Variables) -> Result<(), WorkflowRef
         for (_, value, _) in entries {
             if let Node::Scalar { value, .. } = value
                 && (crate::workflow::NeedsOutputReference::parse(value).is_ok()
-                    || crate::workflow::StepOutputReference::parse(value).is_ok())
+                    || crate::workflow::StepOutputReference::parse(value).is_ok()
+                    || crate::workflow::DispatchInputReference::parse(value).is_ok())
             {
                 continue;
             }
