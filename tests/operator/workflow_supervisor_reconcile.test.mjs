@@ -78,13 +78,42 @@ test('one invalid lane does not conceal another valid lane and no source executi
   assert.equal(result.pending, true); assert.equal(exitCode(result), 1);
 });
 
+test('deadline during the binding read retains custody and starts no lane', async t => {
+  const f = await fixture(t);
+  let time = 1000;
+  t.mock.method(performance, 'now', () => time);
+  const pending = f.controller.reconcile(f.config, { readTimeoutMs: 15 });
+  time += 15;
+  await assert.rejects(pending, /reconciliation deadline/);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(await readFile(join(f.state, 'binding.json')), f.original);
+});
+
 test('deadline is shared across lanes and is not refreshed after an awaited read', async t => {
-  let reads = 0, publications = 0;
-  const f = await fixture(t, { reconcile: async () => { reads++; await new Promise(r => setTimeout(r, 30)); return watched(); },
-    publicationStatus: async () => { publications++; return published(); } });
-  const result = await f.controller.reconcile(f.config, { readTimeoutMs: 15 });
+  let time = 1000, reads = 0, publications = 0, budget;
+  const f = await fixture(t, {
+    reconcile: async (_watch, options) => {
+      reads++;
+      budget = options.timeoutMs;
+      await new Promise(setImmediate);
+      time += 11;
+      return watched();
+    },
+    publicationStatus: async () => { publications++; return published(); },
+  });
+  // Keep real binding I/O, but charge a fixed part of the shared deadline
+  // while it is outstanding. Host load must not select the expiry phase.
+  t.mock.method(performance, 'now', () => time);
+  const pending = f.controller.reconcile(f.config, { readTimeoutMs: 15 });
+  time += 4;
+  const result = await pending;
+  assert.equal(budget, 11);
   assert.equal(reads, 1); assert.equal(publications, 0);
+  assert.deepEqual(result.lanes.map(row => row.name), ['a', 'b']);
+  assert.equal(result.lanes[0].watcher.observed_succeeded, 1);
+  assert.equal(result.lanes[1].watcher, undefined);
   assert.ok(result.lanes.every(r => /deadline/.test(r.error.message))); assert.equal(result.pending, true);
+  assert.equal(exitCode(result), 1);
 });
 
 test('publication custody scan receives the remaining reconciliation deadline', async t => {
