@@ -85,6 +85,114 @@ for (const kind of ['issue', 'discussion', 'pull_request']) {
     h.client.disconnect();
   });
 
+  const inboxPage = (index, count = 20) => ({ ...page, unread_only: true, include_muted: true,
+    after: index * 60, next_after: count === 20 ? (index + 1) * 60 : null,
+    threads: Array.from({ length: count }, (_, i) => ({ ...row, number: index * 60 + (i + 1) * 3 })) });
+  const controls = h => h.get('inbox-paging').children.map(button => button.textContent);
+  const navigate = (h, text) => {
+    const button = h.get('inbox-paging').children.find(b => b.textContent === text);
+    assert.ok(button, 'Missing ' + text);
+    return button.fire('click');
+  };
+  async function connectFiltered(h) {
+    h.get('inbox-unread').checked = h.get('inbox-muted').checked = true;
+    await h.connect();
+  }
+
+  test('previous and next request the exact sparse cursor, snapshot and applied filters after a lookup', async () => {
+    const newer = 'alg:2:' + 'a'.repeat(64);
+    const lookup = { ...ids, type: responseType('thread'), snapshot_token: newer, found: true, thread: row,
+      source_positions: { ...page.source_positions, authority_head_generation: 10 } };
+    const replies = [inboxPage(0), inboxPage(1), inboxPage(2, 1), inboxPage(1), lookup,
+      inboxPage(1), inboxPage(0), inboxPage(1), inboxPage(2, 1), { ...page, snapshot_token: newer }];
+    const h = harness(() => json(replies.shift())); await connectFiltered(h);
+    h.get('inbox-unread').checked = h.get('inbox-muted').checked = false;
+    await navigate(h, 'Next page'); await navigate(h, 'Next page');
+    assert.deepEqual(controls(h), ['Previous page']);
+    assert.match(h.get('inbox-content').textContent, /#123 /);
+    await navigate(h, 'Previous page');
+    assert.deepEqual(controls(h), ['Previous page', 'Next page']);
+    assert.equal(h.get('inbox-snapshot').owner.focused, h.get('inbox-snapshot'));
+    assert.match(h.get('inbox-snapshot').textContent, /Unread only · Including muted/);
+    assert.match(h.get('inbox-content').textContent, /#63 /);
+    h.get('inbox-number').value = '7';
+    await h.get('inbox-show').fire('submit'); await h.observed.read; await settle();
+    assert.deepEqual(controls(h), ['Back to inbox']);
+    assert.ok(h.get('inbox-snapshot').textContent.includes(newer));
+    await navigate(h, 'Back to inbox');
+    assert.match(h.get('inbox-snapshot').textContent, /Page 2/);
+    assert.ok(h.get('inbox-snapshot').textContent.includes(head));
+    await navigate(h, 'Previous page');
+    assert.deepEqual(controls(h), ['Next page']);
+    await navigate(h, 'Next page'); await navigate(h, 'Next page');
+    const list = h.calls.filter(call => !new URL(call.url).pathname.endsWith('/7'));
+    assert.deepEqual(list.map(call => new URL(call.url).searchParams.get('after')), ['0', '60', '120', '60', '60', '0', '60', '120']);
+    for (const call of list.slice(1)) {
+      const query = new URL(call.url).searchParams;
+      assert.equal(query.get('unread_only'), 'true'); assert.equal(query.get('include_muted'), 'true');
+      assert.equal(query.get('expected_head'), head);
+    }
+    await h.refresh();
+    assert.deepEqual(controls(h), []);
+    assert.doesNotMatch(h.get('inbox-snapshot').textContent, /Unread only|Including muted/);
+    assert.equal(new URL(h.calls.at(-1).url).searchParams.has('expected_head'), false);
+    assert.equal(replies.length, 0);
+    assert.ok(h.calls.every(c => c.method === 'GET'));
+    h.client.disconnect();
+  });
+
+  test('revisits refuse changed rows, missing continuation and drift before replacing the current page', async () => {
+    const original = inboxPage(0), last = inboxPage(1, 1);
+    const changes = [
+      p => { p.threads[0].number = 2; },
+      p => { p.threads[0].title = 'Substituted'; },
+      p => { p.threads[0][versionField]++; },
+      p => { p.threads[0].preference_version++; },
+      p => { p.threads[0].read_through = 2; },
+      p => { p.next_after = null; },
+      p => { p.source_positions.outbox_root += '-changed'; },
+      p => { p.threads = []; p.next_after = null; },
+    ];
+    const changed = changes.map(change => { const result = structuredClone(original); change(result); return result; });
+    const replies = [original, last, ...changed, { ...original, extra: 'ignored' },
+      { ...last, threads: [{ ...last.threads[0], number: 99 }] }, last];
+    const h = harness(() => json(replies.shift())); await connectFiltered(h); await navigate(h, 'Next page');
+    const displayed = h.controller.page;
+    for (const _ of changes) {
+      await navigate(h, 'Previous page');
+      assert.match(h.get('inbox-status').textContent, /Reload explicitly/);
+      assert.equal(h.controller.page, displayed);
+      assert.match(h.get('inbox-content').textContent, /#63 /);
+      assert.deepEqual(controls(h), ['Previous page']);
+    }
+    await navigate(h, 'Previous page');
+    assert.match(h.get('inbox-content').textContent, /#3 /);
+    await navigate(h, 'Next page');
+    assert.match(h.get('inbox-status').textContent, /Reload explicitly/);
+    assert.doesNotMatch(h.get('inbox-content').textContent, /#99 /);
+    assert.deepEqual(controls(h), ['Next page']);
+    await navigate(h, 'Next page');
+    assert.match(h.get('inbox-content').textContent, /#63 /);
+    assert.equal(replies.length, 0);
+    h.client.disconnect();
+  });
+
+  test('a cancelled return cannot consume the previous cursor and a 401 clears the whole history', async () => {
+    const pending = Promise.withResolvers();
+    const replies = [json(inboxPage(0)), json(inboxPage(1, 1)), pending.promise, json({}, 401)];
+    const h = harness(() => replies.shift()); await connectFiltered(h); await navigate(h, 'Next page');
+    const back = navigate(h, 'Previous page');
+    await h.get('inbox-cancel').fire('click');
+    pending.resolve(json(inboxPage(0))); await back;
+    assert.equal(h.get('inbox-status').textContent, 'Read cancelled.');
+    assert.match(h.get('inbox-content').textContent, /#63 /);
+    await navigate(h, 'Previous page');
+    assert.equal(h.calls[2].url, h.calls[3].url);
+    assert.equal(h.controller.page, null); assert.deepEqual(controls(h), []);
+    await assert.rejects(h.controller.back(), /No earlier inbox page/);
+    assert.equal(h.calls.length, 4);
+  });
+
   for (const [change, patch] of [
     ['generation', { authority_head_generation: 10 }],
     ['forge root', { forge_position_root: page.source_positions.outbox_root }],
@@ -107,8 +215,9 @@ for (const kind of ['issue', 'discussion', 'pull_request']) {
     assert.equal(h.calls[1].url, h.calls[2].url);
     assert.equal(new URL(h.calls[2].url).searchParams.get('expected_head'), head);
     assert.match(content.textContent, /Verified continuation/);
-    assert.equal(paging.children.length, 0);
+    assert.deepEqual(controls(h), ['Previous page']);
     await h.refresh();
+    assert.equal(paging.children.length, 0);
     assert.match(content.textContent, /^No .* match this inbox view/);
     assert.equal(new URL(h.calls[3].url).searchParams.has('expected_head'), false);
     h.client.disconnect();

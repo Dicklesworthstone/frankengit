@@ -314,6 +314,71 @@ test('controller pins cursor and positions independently of the displayed object
   assert.equal(calls.length, 6);
 });
 
+test('return to an empty first page after a lookup re-reads the pinned snapshot and never infers a next match', async () => {
+  const calls = [], replies = [{ ...page, threads: [] }, thread, { ...page, threads: [] }];
+  const client = fresh(url => { calls.push(new URL(url)); return json(replies.shift()); });
+  const controller = new NotificationInboxController(client); await client.connect(token);
+  await controller.load(); await controller.show(7);
+  assert.deepEqual((await controller.back()).reply.threads, []);
+  assert.equal(calls[2].searchParams.get('after'), '0');
+  assert.equal(calls[2].searchParams.get('expected_head'), head);
+  await assert.rejects(controller.back(), /No earlier inbox page/);
+  await assert.rejects(controller.load(undefined, true), /No inbox continuation/);
+  assert.equal(calls.length, 3); controller.disconnect();
+});
+
+test('a late return does not replace a fresh selection or resurrect its history', async () => {
+  const first = { reply: { ...page, limit: 1, next_after: 7 }, binding, head };
+  const last = { reply: { ...page, after: 7, threads: [{ ...row, number: 8 }] }, binding, head };
+  const stale = deferred(), current = { reply: { ...page, unread_only: true }, binding, head };
+  const reads = [first, last, stale.promise, current];
+  const controller = new NotificationInboxController({ cancelReads() {}, read() { return reads.shift(); } });
+  await controller.load(); await controller.load(undefined, true);
+  const pending = controller.back();
+  assert.equal(await controller.load({ unreadOnly: true, includeMuted: false }), current);
+  stale.resolve(first); assert.equal(await pending, null);
+  assert.equal(controller.page, current);
+  await assert.rejects(controller.back(), /No earlier inbox page/);
+  assert.equal(reads.length, 0);
+});
+
+test('reconnecting the client directly cannot follow a previous recipient’s cursor at the same head', async () => {
+  const replies = [
+    { ...page, next_after: 20, threads: Array.from({ length: 20 }, (_, i) => ({ ...row, number: i + 1 })) },
+    { ...page, principal_id: '8'.repeat(32), after: 20, threads: [{ ...row, number: 21 }] },
+  ];
+  const client = fresh(() => json(replies.shift()));
+  const controller = new NotificationInboxController(client); await client.connect(token);
+  const first = await controller.load();
+  first.binding.principal = '8'.repeat(32);
+  await client.connect('a'.repeat(64));
+  await assert.rejects(controller.load(undefined, true), error => error.code === 'inbox_read_identity_changed');
+  assert.equal(controller.page, null);
+  assert.equal(controller.canGoBack, false);
+  await assert.rejects(controller.load(undefined, true), /No inbox continuation/);
+  assert.equal(replies.length, 0);
+});
+
+test('paging enforces the complete source bound and can retry the last legal cursor', async () => {
+  let count = 20, more = true;
+  const client = fresh(url => {
+    const after = Number(new URL(url).searchParams.get('after'));
+    const threads = Array.from({ length: count }, (_, i) => ({ ...row, number: after + i + 1 }));
+    return json({ ...page, after, next_after: more ? after + count : null, threads });
+  });
+  const controller = new NotificationInboxController(client); await client.connect(token);
+  await controller.load();
+  for (let i = 1; i < 819; i++) await controller.load(undefined, true);
+  assert.equal(controller.page.reply.next_after, 16_380);
+  await assert.rejects(controller.load(undefined, true), /source limit/);
+  assert.equal(controller.page.reply.next_after, 16_380);
+  count = 4; more = false;
+  assert.equal((await controller.load(undefined, true)).reply.threads.at(-1).number, 16_384);
+  count = 20; more = true;
+  assert.equal((await controller.back()).reply.next_after, 16_380);
+  controller.disconnect();
+});
+
 test('controller actions capture the displayed versions and never replace unresolved mutation responsibility', async () => {
   const displayed = structuredClone(row), calls = [];
   const client = { pending: null, async stage(...args) {

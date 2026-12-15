@@ -341,6 +341,21 @@ previous page and offers the same cursor for retry. Apply the filters again
 to start a new read with current visibility. A fresh read can legitimately
 return no matches.
 
+Use **Previous page** to revisit a page, or **Back to inbox** after looking
+up a thread by number. The browser re-reads the selected page with the
+original snapshot, recipient and applied filters. The server checks current
+visibility on every read. A successful **Refresh inbox** starts a new list
+and applies any edits to the filter controls.
+
+The browser retains the current view and, for each page in the list, a
+cursor, row count and SHA-256 digest of the validated rows, source positions
+and pagination fields. It keeps this history in memory and bounds it by the
+16,384-row source limit. If a previously viewed page changes under the same
+snapshot, the browser asks for a reload and leaves the displayed page alone.
+This comparison can detect a changed reply on a revisit. It cannot establish
+whether the first reply included every authorized thread. Disconnecting
+clears the history.
+
 HTTP IDs and versions use integer tokens; clients must preserve full unsigned
 64-bit precision. MCP issue numbers, versions and continuation positions use
 decimal strings; its page `limit` is a bounded JSON integer from 1 through 100.

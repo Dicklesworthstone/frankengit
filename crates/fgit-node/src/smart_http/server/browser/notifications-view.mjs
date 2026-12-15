@@ -8,36 +8,76 @@ export function threadAction(row, action, kind = 'issue') {
   if (!['read', 'unread', 'subscribe', 'mute', 'automatic'].includes(action)) throw new Error('Unknown inbox action.');
   return [row.number, row.preference_version ?? 0, action, action === 'read' ? { read_through: row[notificationVersionField(kind)] } : {}];
 }
+// Match fgit_projection::inbox::MAX_INBOX_ROWS. Keep cursors and checks for
+// one list only. Never redisplay previously fetched rows from history.
+const MAX_INBOX_ROWS = 16_384;
+async function checkedPageEntry(reply, kind, list, index) {
+  if (reply.type !== notificationReplyType(kind, 'page')) throw new Error('Invalid notification page.');
+  const previous = list?.pages[index - 1];
+  if (previous) checkNotificationContinuation(list.positions, reply);
+  const total = (previous?.total ?? 0) + reply.threads.length;
+  if (total > MAX_INBOX_ROWS || (total === MAX_INBOX_ROWS && reply.next_after !== null)) {
+    throw Object.assign(new Error('Inbox source limit exceeded.'), { code: 'inbox_read_source_limit' });
+  }
+  const version = notificationVersionField(kind);
+  const rows = reply.threads.map(row => [row.number, row[version], row.title, row.state,
+    row.preference_version, row.mode, row.read_through, row.latest_other_version, row.unread, row.reasons]);
+  const bytes = new TextEncoder().encode(JSON.stringify([notificationSourcePositions(reply.source_positions),
+    reply.after, reply.next_after, rows]));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  const prior = list?.pages[index];
+  if (prior && digest.some((byte, i) => byte !== prior.digest[i])) {
+    throw Object.assign(new Error('Previously viewed inbox page changed. Reload explicitly.'), { code: 'inbox_read_page_changed' });
+  }
+  return { total, next: reply.next_after, digest };
+}
+
 export class NotificationInboxController {
-  #client; #epoch = 0; #page = null; #next = null; #options = { unreadOnly: false, includeMuted: false };
+  #client; #epoch = 0; #page = null; #list = null; #detail = false;
   constructor(client) { this.#client = client; }
   get page() { return this.#page; }
+  get pageNumber() { return this.#list && !this.#detail ? this.#list.index + 1 : null; }
+  get canGoBack() { return Boolean(this.#list && (this.#detail || this.#list.index > 0)); }
   cancel() { this.#epoch += 1; this.#client.cancelReads(); }
-  disconnect() { this.cancel(); this.#client.disconnect(); this.#page = null; this.#next = null; }
-  async load(options = this.#options, continuation = false) {
-    const cursor = continuation ? this.#next : null;
-    if (continuation && !cursor) throw new Error('No inbox continuation.');
-    const selected = continuation ? this.#options : { unreadOnly: options.unreadOnly, includeMuted: options.includeMuted };
-    return this.#read(null, selected, cursor);
+  disconnect() { this.cancel(); this.#client.disconnect(); this.#page = null; this.#list = null; this.#detail = false; }
+  async load(options = this.#list?.filters ?? { unreadOnly: false, includeMuted: false }, continuation = false) {
+    if (!continuation) return this.#read(null, { unreadOnly: options.unreadOnly, includeMuted: options.includeMuted });
+    if (!this.pageNumber || this.#list.pages[this.#list.index].next === null) throw new Error('No inbox continuation.');
+    return this.#read(null, this.#list.filters, this.#list.index + 1);
   }
-  show(number) { return this.#read(number, null, null); }
-  async #read(number, filters, cursor) {
+  async back() {
+    if (!this.canGoBack) throw new Error('No earlier inbox page.');
+    return this.#read(null, this.#list.filters, this.#detail ? this.#list.index : this.#list.index - 1);
+  }
+  show(number) { return this.#read(number, null); }
+  async #read(number, filters, index = null) {
     this.cancel(); const epoch = this.#epoch;
-    let page;
+    const list = index === null ? null : this.#list;
+    const target = index ?? 0;
+    const after = list?.pages[target - 1]?.next ?? 0;
+    let page, entry;
     try {
       page = await this.#client.read(number, filters
-        ? { ...filters, after: cursor?.after ?? 0, head: cursor?.head ?? null } : undefined);
+        ? { ...filters, after, head: list?.head ?? null } : undefined);
+      if (epoch !== this.#epoch) return null;
+      if (filters) entry = await checkedPageEntry(page.reply, this.#client.targetKind ?? 'issue', list, target);
     } catch (error) {
       if (epoch !== this.#epoch) return null;
       throw error;
     }
     if (epoch !== this.#epoch) return null;
-    if (cursor) checkNotificationContinuation(cursor.positions, page.reply);
-    const type = notificationReplyType(this.#client.targetKind ?? 'issue', 'page');
-    this.#next = filters && page.reply.type === type && page.reply.next_after !== null
-      ? { head: page.head, after: page.reply.next_after, positions: notificationSourcePositions(page.reply.source_positions) }
-      : null;
-    if (filters) this.#options = filters;
+    if (filters) {
+      if (list && Object.keys(list.binding).some(key => list.binding[key] !== page.binding[key])) {
+        this.disconnect();
+        throw Object.assign(new Error('Inbox recipient or repository changed. Reconnect explicitly.'), { code: 'inbox_read_identity_changed' });
+      }
+      // Publish only after both asynchronous operations finish for this epoch.
+      const pages = list?.pages ?? [];
+      pages[target] = entry;
+      this.#list = { head: page.head, binding: { ...page.binding }, filters,
+        positions: notificationSourcePositions(page.reply.source_positions), pages, index: target };
+    }
+    this.#detail = !filters;
     this.#page = page;
     return page;
   }
@@ -111,7 +151,14 @@ export function mountNotificationInbox({ document, href, client = null }) {
     const content = get('inbox-content'), paging = get('inbox-paging');
     content.replaceChildren(); paging.replaceChildren();
     const rows = page.reply.type === pageType ? page.reply.threads : page.reply.found ? [page.reply.thread] : [];
-    get('inbox-snapshot').textContent = 'Recipient ' + page.binding.principal + ' · snapshot ' + page.head;
+    const context = [];
+    if (controller.pageNumber) {
+      context.push('Page ' + controller.pageNumber);
+      if (page.reply.unread_only) context.push('Unread only');
+      if (page.reply.include_muted) context.push('Including muted');
+    }
+    context.push('Recipient ' + page.binding.principal, 'snapshot ' + page.head);
+    get('inbox-snapshot').textContent = context.join(' · ');
     if (!rows.length) content.append(element('p', page.reply.type === threadType ? label + ' not found.' : 'No ' + noun + 's match this inbox view.'));
     for (const row of rows) {
       const article = element('article', '');
@@ -125,9 +172,20 @@ export function mountNotificationInbox({ document, href, client = null }) {
       }
       article.append(actions); content.append(article);
     }
+    const navigation = (label, read) => {
+      const button = element('button', label); button.type = 'button';
+      button.addEventListener('click', () => run(async () => {
+        const result = await read();
+        if (!result) return;
+        draw(result);
+        const snapshot = get('inbox-snapshot');
+        snapshot.tabIndex = -1; snapshot.focus();
+      }));
+      paging.append(button);
+    };
+    if (controller.canGoBack) navigation(page.reply.type === threadType ? 'Back to inbox' : 'Previous page', () => controller.back());
     if (page.reply.type === pageType && page.reply.next_after !== null) {
-      const more = element('button', 'Next page'); more.type = 'button';
-      more.addEventListener('click', () => run(async () => { draw(await controller.load(undefined, true)); })); paging.append(more);
+      navigation('Next page', () => controller.load(undefined, true));
     }
     status(rows.length + ' ' + noun + (rows.length === 1 ? '' : 's') + ' shown.'); pending();
   };
@@ -142,10 +200,10 @@ export function mountNotificationInbox({ document, href, client = null }) {
   get('inbox-disconnect').addEventListener('click', () => {
     disconnect(); status('Disconnected.');
   });
-  get('inbox-filters').addEventListener('submit', event => { event.preventDefault(); void run(async () => {
+  get('inbox-filters').addEventListener('submit', event => { event.preventDefault(); return run(async () => {
     draw(await controller.load({ unreadOnly: get('inbox-unread').checked, includeMuted: get('inbox-muted').checked }));
   }); });
-  get('inbox-show').addEventListener('submit', event => { event.preventDefault(); void run(async () => {
+  get('inbox-show').addEventListener('submit', event => { event.preventDefault(); return run(async () => {
     draw(await controller.show(decimal(get('inbox-number').value, noun + ' number', 1)));
   }); });
   get('inbox-cancel').addEventListener('click', () => { controller.cancel(); status('Read cancelled.'); });
