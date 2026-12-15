@@ -1,4 +1,10 @@
-import { repositoryBinding, requirePublicRepository, type RepositoryBinding } from "../visibility";
+import {
+  repositoryBinding,
+  requirePublicRepository,
+  type RepositoryBinding,
+  type VisibilityOptions,
+  type VisibilityPermitStage,
+} from "../visibility";
 import { Store, type StoreTarget } from "./store";
 
 /** Resolve an operator-supplied source, never a generated page's own metadata. */
@@ -16,8 +22,17 @@ export function generationRepository(forge: string, repositoryId?: string): Repo
 }
 
 /** No state directory, output file, or KV upload is created until fg admits this repository. */
-export async function publicPageStore(binding: RepositoryBinding, token: string, stateDir: string, target: StoreTarget, version: number): Promise<Store> {
-  const permit = () => requirePublicRepository(binding, token);
-  await permit();
+export async function publicPageStore(
+  binding: RepositoryBinding,
+  token: string | (() => string),
+  stateDir: string,
+  target: StoreTarget,
+  version: number,
+  options: VisibilityOptions = {},
+): Promise<Store> {
+  const resolveToken = typeof token === "function" ? token : () => token;
+  const permit = (stage: VisibilityPermitStage = "permit_check") =>
+    requirePublicRepository(binding, resolveToken(), { ...options, stage });
+  await permit("preflight");
   return new Store(stateDir, target, version, permit);
 }

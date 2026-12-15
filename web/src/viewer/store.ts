@@ -2,8 +2,9 @@
 // previews. A manifest beside the generator's state records what each key last held, so a run
 // uploads only keys whose bytes changed, and skips rendering pages whose inputs did not.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { VisibilityPermitStage } from "../visibility";
 
 export interface Entry {
   key: string;
@@ -39,7 +40,7 @@ export class Store {
   private pendingBytes = 0;
   private readonly manifestPath: string;
   private readonly target: StoreTarget;
-  private readonly beforeWrite?: () => Promise<unknown>;
+  private readonly beforeWrite?: (stage: VisibilityPermitStage) => Promise<unknown>;
   readonly written: string[] = [];
   skipped = 0;
   unchanged = 0;
@@ -48,7 +49,7 @@ export class Store {
     stateDir: string,
     target: StoreTarget,
     version: number,
-    beforeWrite?: () => Promise<unknown>,
+    beforeWrite?: (stage: VisibilityPermitStage) => Promise<unknown>,
   ) {
     this.target = target;
     this.beforeWrite = beforeWrite;
@@ -88,33 +89,37 @@ export class Store {
     if (this.pending.length >= BATCH_KEYS || this.pendingBytes >= BATCH_BYTES * 0.7) await this.flush();
   }
 
-  async flush() {
+  async flush(): Promise<boolean> {
+    let flushed = false;
     while (this.pending.length) {
       const batch: Entry[] = [];
       let size = 0;
-      while (this.pending.length && batch.length < BATCH_KEYS) {
-        const next = this.pending[0]!;
+      for (const next of this.pending) {
+        if (batch.length >= BATCH_KEYS) break;
         const cost = Math.ceil(next.value.length / 3) * 4 + next.key.length + 200;
         if (batch.length && size + cost > BATCH_BYTES) break;
-        batch.push(this.pending.shift()!);
+        batch.push(next);
         size += cost;
       }
       await this.write(batch);
       // An upload may have raced a privacy change. Do not record it as a completed publication
       // or advance to the final frame unless fg still permits the repository afterwards.
-      await this.beforeWrite?.();
+      await this.beforeWrite?.("post_batch_commit");
+      this.pending.splice(0, batch.length);
       for (const e of batch) {
         this.manifest.entries[e.key] = { h: (e as Entry & { h: string }).h, ...(e.source ? { s: e.source } : {}) };
         this.written.push(e.key);
       }
       this.pendingBytes = this.pending.reduce((n, e) => n + e.value.length, 0);
       this.save();
+      flushed = true;
     }
+    return flushed;
   }
 
   private async write(batch: Entry[]) {
     if (this.target.kind === "dir") {
-      await this.beforeWrite?.();
+      await this.beforeWrite?.("batch_write");
       for (const e of batch) {
         const name = createHash("sha256").update(e.key).digest("hex");
         writeFileSync(join(this.target.dir, name), e.value);
@@ -127,7 +132,7 @@ export class Store {
     const wrangler = join(this.target.cwd, "node_modules", ".bin", "wrangler");
     for (let attempt = 1; ; attempt++) {
       // Recheck on retries too: a failed upload must not retain an old visibility permit.
-      await this.beforeWrite?.();
+      await this.beforeWrite?.(attempt === 1 ? "batch_write" : "batch_retry");
       const p = Bun.spawn([wrangler, "kv", "bulk", "put", "/dev/stdin", "--namespace-id", this.target.namespaceId, "--remote"], {
         cwd: this.target.cwd,
         stdin: new TextEncoder().encode(body),
@@ -143,12 +148,20 @@ export class Store {
 
   private save() {
     const tmp = `${this.manifestPath}.next`;
-    writeFileSync(tmp, JSON.stringify(this.manifest));
-    renameSync(tmp, this.manifestPath);
+    try {
+      writeFileSync(tmp, JSON.stringify(this.manifest));
+      renameSync(tmp, this.manifestPath);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
   }
 
   async close() {
-    await this.flush();
-    this.save();
+    const flushed = await this.flush();
+    if (!flushed) {
+      await this.beforeWrite?.("post_batch_commit");
+      this.save();
+    }
   }
 }

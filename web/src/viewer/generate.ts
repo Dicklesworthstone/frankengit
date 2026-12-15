@@ -17,7 +17,7 @@
  * when their bytes change. Nothing is deleted: a page whose source disappeared is reported, not
  * removed.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   advertisedRefs,
@@ -61,7 +61,7 @@ import {
 import type { FileDiff } from "./render";
 import type { Chrome } from "./shell";
 import { generationRepository, publicPageStore } from "./publication";
-import { requirePublicRepository } from "../visibility";
+import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
 
 /** Bump when a renderer change should re-render pages whose inputs did not change. */
 const RENDER_VERSION = 5;
@@ -114,13 +114,23 @@ const local = flag("--local");
 const started = Date.now();
 const step = (what: string) => console.log(`[${((Date.now() - started) / 1000).toFixed(1).padStart(6)}s] ${what}`);
 
+function readVisibilityToken(tokenFile: string): string {
+  try {
+    const info = statSync(tokenFile);
+    if (!info.isFile() || info.size > 8192) return "";
+    return readFileSync(tokenFile, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+try {
 const requestCounts = new Map<string, number>();
 let totalRequests = 0;
 let quotaRetries = 0;
 let transportResets = 0;
 const repository = generationRepository(cfg.forge, cfg.repositoryId);
 const scope = repositoryScope(cfg.slug, repository.repositoryId);
-const visibilityToken = readFileSync(cfg.tokenFile, "utf8").trim();
 const forge: Forge = {
   url: repository.origin + repository.route,
   token: "",
@@ -134,7 +144,7 @@ const forge: Forge = {
 };
 const store = await publicPageStore(
   repository,
-  visibilityToken,
+  () => readVisibilityToken(cfg.tokenFile),
   cfg.state,
   local ? { kind: "dir", dir: resolve(local) } : { kind: "kv", namespaceId: cfg.namespaceId, cwd: resolve(import.meta.dir, "../..") },
   RENDER_VERSION,
@@ -607,7 +617,7 @@ let chrome: Chrome;
 
 // Publish the frame/provenance last, after every content batch and a fresh visibility decision.
 await store.flush();
-await requirePublicRepository(repository, visibilityToken);
+await requirePublicRepository(repository, readVisibilityToken(cfg.tokenFile), { stage: "final_frame" });
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
 
@@ -620,3 +630,10 @@ const breakdown = [...requestCounts.entries()]
   .join(", ");
 step(`forge requests: ${totalRequests} total (${breakdown}; quota_retries=${quotaRetries}, transport_resets=${transportResets})`);
 step(`done: ${store.written.length} keys written, ${store.unchanged} unchanged, ${store.skipped} skipped as current${gone.length ? `; ${gone.length} pages are for paths no longer at the tip and were left in place` : ""}`);
+} catch (error) {
+  if (error instanceof PublicRepositoryPermitError) {
+    console.error(error.message);
+    process.exit(1);
+  }
+  throw error;
+}

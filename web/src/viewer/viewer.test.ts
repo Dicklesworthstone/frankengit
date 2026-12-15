@@ -28,8 +28,21 @@ import {
   wholeTree,
 } from "./forge";
 import { type Commit, splitOn } from "./git";
+import { chromeKey, pageKey, repositoryScope } from "./keys";
 import { commitPage, diffSection, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
+import { publicPageStore } from "./publication";
 import type { FileDiff } from "./render";
+import { viewer } from "./route";
+import {
+  checkPublicRepositoryVisibility,
+  formatVisibilityRefusal,
+  PublicRepositoryPermitError,
+  readPublicRepositoryVisibility,
+  requirePublicRepository,
+  type RepositoryBinding,
+  type VisibilityRefusalClass,
+} from "../visibility";
+import worker from "../../worker.js";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 async function* chunks(parts: string[]) {
@@ -1291,6 +1304,928 @@ describe("native Forge Source API viewer client", () => {
       expect(observed[1]).toEqual(["/api/v1/pulls/4/diff", 503, false]);
     } finally {
       server.stop(true);
+    }
+  });
+});
+
+describe("private visibility diagnostics without disclosure change (frankengit-t4u1)", () => {
+  const REPO_ID = "abcdef0123456789abcdef0123456789";
+  const OTHER_ID = "fedcba9876543210fedcba9876543210";
+  const ROUTE = "/secret-org-canary/vault-canary.git";
+  const OTHER_ROUTE = "/other-canary/mismatch.git";
+  const ORIGIN = "http://127.0.0.1:18092";
+  const BINDING: RepositoryBinding = { origin: ORIGIN, route: ROUTE, repositoryId: REPO_ID };
+  const TOKEN_OLD = "fg_pat_CANARY_OLD_TOKEN_9911";
+  const TOKEN_NEW = "fg_pat_CANARY_NEW_TOKEN_9922";
+  const BODY_CANARY = "RAW_BODY_CANARY_SECRET_7733";
+  const HEADER_CANARY = "HEADER_LOCATION_CANARY_8844";
+  const USER_CANARY = "alice-canary@private.invalid";
+  const ALL_CANARIES = [
+    TOKEN_OLD,
+    TOKEN_NEW,
+    BODY_CANARY,
+    HEADER_CANARY,
+    USER_CANARY,
+    REPO_ID,
+    OTHER_ID,
+    ROUTE,
+    OTHER_ROUTE,
+    "secret-org-canary",
+    "vault-canary",
+    "unknown_vis_canary",
+    "unknown_acct_canary",
+  ];
+
+  const validPayload = (overrides: Record<string, unknown> = {}) => ({
+    type: "repository_visibility",
+    schema_version: 1,
+    repository_id: REPO_ID,
+    route: ROUTE,
+    visibility: "public",
+    version: 7,
+    controlled: true,
+    account_state: "active",
+    deletion_date: null,
+    ...overrides,
+  });
+
+  function assertRedactedAndBounded(text: string, label: string) {
+    expect(text.length, `${label}: diagnostic must stay bounded`).toBeGreaterThan(20);
+    expect(text.length, `${label}: diagnostic must stay bounded`).toBeLessThanOrEqual(512);
+    expect(text.includes("\n") || text.includes("\r"), `${label}: single-line diagnostic`).toBe(false);
+    for (const canary of ALL_CANARIES) {
+      expect(text.includes(canary), `${label}: leaked canary ${canary}`).toBe(false);
+    }
+  }
+
+  function dirKv(dir: string) {
+    const keyFile = (key: string) => join(dir, createHash("sha256").update(key).digest("hex"));
+    return {
+      async get(key: string) {
+        const f = keyFile(key);
+        return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : null;
+      },
+      async getWithMetadata(key: string) {
+        const f = keyFile(key);
+        if (!existsSync(f)) return { value: null, metadata: null };
+        const buf = readFileSync(f);
+        return {
+          value: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+          metadata: JSON.parse(readFileSync(`${f}.json`, "utf8")).metadata,
+        };
+      },
+    };
+  }
+
+  test("permits valid public active and read_only owners and strips extra fields", async () => {
+    for (const account_state of ["active", "read_only"] as const) {
+      const payload = validPayload({ account_state, extra_private_field: USER_CANARY });
+      const res = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => Response.json(payload)) as unknown as typeof fetch,
+      });
+      expect(res.permitted).toBe(true);
+      if (!res.permitted) throw new Error("expected permitted");
+      expect(res.visibility).toEqual({
+        type: "repository_visibility",
+        schema_version: 1,
+        repository_id: REPO_ID,
+        route: ROUTE,
+        visibility: "public",
+        version: 7,
+        controlled: true,
+        account_state,
+        deletion_date: null,
+      });
+      expect("extra_private_field" in res.visibility).toBe(false);
+      const viaRead = await readPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => Response.json(payload)) as unknown as typeof fetch,
+      });
+      expect(viaRead).toEqual(res.visibility);
+    }
+  });
+
+  test("classifies every refusal phase and class accurately with zero canary leakage", async () => {
+    let fetchCount = 0;
+    const forbiddenFetch = (async () => {
+      fetchCount++;
+      throw new Error("must not call fetch");
+    }) as unknown as typeof fetch;
+
+    // 1. Local binding and credential checks fail before any network call.
+    const badBinding = await checkPublicRepositoryVisibility(
+      { origin: "ftp://bad.invalid", route: ROUTE, repositoryId: REPO_ID },
+      TOKEN_OLD,
+      { fetch: forbiddenFetch },
+    );
+    expect(badBinding.permitted).toBe(false);
+    if (badBinding.permitted) throw new Error("unreachable");
+    expect(badBinding.diagnostic.phase).toBe("local_binding");
+    expect(badBinding.diagnostic.reasonClass).toBe("invalid_binding");
+    expect(badBinding.diagnostic.httpStatus).toBeUndefined();
+    assertRedactedAndBounded(formatVisibilityRefusal(badBinding.diagnostic, "preflight"), "invalid_binding");
+
+    for (const badToken of ["", "   ", `${TOKEN_OLD}\nX-Injected: 1`, `${TOKEN_OLD}\r\n`]) {
+      const res = await checkPublicRepositoryVisibility(BINDING, badToken, { fetch: forbiddenFetch });
+      expect(res.permitted).toBe(false);
+      if (res.permitted) throw new Error("unreachable");
+      expect(res.diagnostic.phase).toBe("local_binding");
+      expect(res.diagnostic.reasonClass).toBe("missing_or_invalid_token");
+      assertRedactedAndBounded(formatVisibilityRefusal(res.diagnostic, "preflight"), "bad_token");
+    }
+    expect(fetchCount).toBe(0);
+
+    // 2. Policy denials (denied or unknown visibility/account states, uncontrolled, deletion scheduled).
+    const policyCases: Array<[string, Record<string, unknown>, VisibilityRefusalClass]> = [
+      ["private", { visibility: "private" }, "repository_not_public"],
+      ["unknown_visibility", { visibility: "unknown_vis_canary" }, "repository_not_public"],
+      ["uncontrolled", { controlled: false, visibility: "uncontrolled", account_state: null }, "repository_not_controlled"],
+      ["closing", { account_state: "closing", deletion_date: 1_799_999_999 }, "owner_account_not_permitted"],
+      ["deleted", { account_state: "deleted", deletion_date: 1_799_999_999 }, "owner_account_not_permitted"],
+      ["null_account_state", { account_state: null }, "owner_account_not_permitted"],
+      ["unknown_account_state", { account_state: "unknown_acct_canary" }, "owner_account_not_permitted"],
+      ["deletion_scheduled", { account_state: "active", deletion_date: 1_799_999_999 }, "deletion_scheduled"],
+    ];
+    for (const [label, patch, expectedClass] of policyCases) {
+      const body = { ...validPayload(patch), owner_email: USER_CANARY, note: BODY_CANARY };
+      const res = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => Response.json(body)) as unknown as typeof fetch,
+      });
+      expect(res.permitted, label).toBe(false);
+      if (res.permitted) throw new Error("unreachable");
+      expect(res.diagnostic.phase, label).toBe("policy_denial");
+      expect(res.diagnostic.reasonClass, label).toBe(expectedClass);
+      assertRedactedAndBounded(formatVisibilityRefusal(res.diagnostic, "preflight"), label);
+      assertRedactedAndBounded(JSON.stringify(res.diagnostic), `${label}-json`);
+    }
+
+    // 3. Binding mismatch (route or repository ID).
+    for (const [label, patch] of [
+      ["wrong_repo_id", { repository_id: OTHER_ID }],
+      ["wrong_route", { route: OTHER_ROUTE }],
+    ] as const) {
+      const res = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => Response.json(validPayload(patch))) as unknown as typeof fetch,
+      });
+      expect(res.permitted, label).toBe(false);
+      if (res.permitted) throw new Error("unreachable");
+      expect(res.diagnostic.phase, label).toBe("binding_match");
+      expect(res.diagnostic.reasonClass, label).toBe("route_or_repository_mismatch");
+      assertRedactedAndBounded(formatVisibilityRefusal(res.diagnostic, "preflight"), label);
+    }
+
+    // 4. Schema version skew and malformed metadata.
+    const v2 = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      fetch: (async () => Response.json(validPayload({ schema_version: 2 }))) as unknown as typeof fetch,
+    });
+    expect(v2.permitted).toBe(false);
+    if (v2.permitted) throw new Error("unreachable");
+    expect(v2.diagnostic.phase).toBe("schema_validation");
+    expect(v2.diagnostic.reasonClass).toBe("unsupported_schema_version");
+    assertRedactedAndBounded(formatVisibilityRefusal(v2.diagnostic, "preflight"), "schema_v2");
+
+    const malformedBodies: unknown[] = [
+      null,
+      [],
+      BODY_CANARY,
+      { ...validPayload(), type: "public_repository_catalog" },
+      (() => { const p: Record<string, unknown> = validPayload(); delete p.account_state; return p; })(),
+      (() => { const p: Record<string, unknown> = validPayload(); delete p.deletion_date; return p; })(),
+      validPayload({ version: -1 }),
+      validPayload({ version: "1" }),
+      validPayload({ controlled: "true" }),
+      validPayload({ repository_id: "not-hex" }),
+      validPayload({ route: "no-leading-slash" }),
+      validPayload({ deletion_date: "2026-12-31" }),
+    ];
+    for (let i = 0; i < malformedBodies.length; i++) {
+      const res = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => Response.json(malformedBodies[i])) as unknown as typeof fetch,
+      });
+      expect(res.permitted, `malformed#${i}`).toBe(false);
+      if (res.permitted) throw new Error("unreachable");
+      expect(res.diagnostic.phase, `malformed#${i}`).toBe("schema_validation");
+      expect(res.diagnostic.reasonClass, `malformed#${i}`).toBe("malformed_metadata");
+      assertRedactedAndBounded(formatVisibilityRefusal(res.diagnostic, "preflight"), `malformed#${i}`);
+    }
+
+    // 5. Response body bounds, missing body, invalid UTF-8 and invalid JSON (with body cancellation).
+    let clCancelled = false;
+    const clOversized = new Response(new ReadableStream({ cancel() { clCancelled = true; } }), {
+      status: 200,
+      headers: { "content-length": "8193", "x-secret": HEADER_CANARY },
+    });
+    const rCl = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      fetch: (async () => clOversized) as unknown as typeof fetch,
+    });
+    expect(rCl.permitted).toBe(false);
+    if (rCl.permitted) throw new Error("unreachable");
+    expect(rCl.diagnostic.phase).toBe("response_body");
+    expect(rCl.diagnostic.reasonClass).toBe("response_too_large");
+    expect(clCancelled).toBe(true);
+    assertRedactedAndBounded(formatVisibilityRefusal(rCl.diagnostic, "preflight"), "cl_oversized");
+
+    let streamCancelled = false;
+    const streamOversized = new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.enqueue(new Uint8Array(4097));
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      }),
+      { status: 200 },
+    );
+    const rStream = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      fetch: (async () => streamOversized) as unknown as typeof fetch,
+    });
+    expect(rStream.permitted).toBe(false);
+    if (rStream.permitted) throw new Error("unreachable");
+    expect(rStream.diagnostic.phase).toBe("response_body");
+    expect(rStream.diagnostic.reasonClass).toBe("response_too_large");
+    expect(streamCancelled).toBe(true);
+    assertRedactedAndBounded(formatVisibilityRefusal(rStream.diagnostic, "preflight"), "stream_oversized");
+
+    const rNullBody = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      fetch: (async () => ({ status: 200, type: "basic", headers: new Headers(), body: null } as unknown as Response)) as unknown as typeof fetch,
+    });
+    expect(rNullBody.permitted).toBe(false);
+    if (rNullBody.permitted) throw new Error("unreachable");
+    expect(rNullBody.diagnostic.phase).toBe("response_body");
+    expect(rNullBody.diagnostic.reasonClass).toBe("response_body_missing");
+
+    for (const [label, body] of [
+      ["empty_200", new Response("", { status: 200 })],
+      ["html_200", new Response(`<html>${BODY_CANARY}</html>`, { status: 200 })],
+      ["bad_utf8", new Response(new Uint8Array([0xff, 0xfe, 0x80]), { status: 200 })],
+    ] as const) {
+      const res = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => body) as unknown as typeof fetch,
+      });
+      expect(res.permitted, label).toBe(false);
+      if (res.permitted) throw new Error("unreachable");
+      expect(res.diagnostic.phase, label).toBe("response_body");
+      expect(res.diagnostic.reasonClass, label).toBe("response_invalid_utf8_or_json");
+      assertRedactedAndBounded(formatVisibilityRefusal(res.diagnostic, "preflight"), label);
+    }
+
+    // 6. Non-200 statuses and redirects (all cancel body and never leak Location/body/headers).
+    const statusCases: Array<[number, VisibilityRefusalClass, Record<string, string>?]> = [
+      [302, "redirect_refused", { location: `https://attacker.invalid/${HEADER_CANARY}?t=${TOKEN_OLD}` }],
+      [308, "redirect_refused", { location: `https://attacker.invalid/${HEADER_CANARY}` }],
+      [401, "http_unauthorized", { "www-authenticate": `Bearer error="${HEADER_CANARY}"` }],
+      [403, "http_forbidden", { "x-secret": HEADER_CANARY }],
+      [404, "http_not_found", { "x-secret": HEADER_CANARY }],
+      [429, "http_rate_limited", { "retry-after": "30" }],
+      [500, "http_server_error", { "x-secret": HEADER_CANARY }],
+      [503, "http_server_error", { "x-secret": HEADER_CANARY }],
+      [418, "http_unexpected_status", { "x-secret": HEADER_CANARY }],
+    ];
+    for (const [status, expectedClass, extraHeaders] of statusCases) {
+      let bodyCancelled = false;
+      const resp = new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(BODY_CANARY));
+          },
+          cancel() {
+            bodyCancelled = true;
+          },
+        }),
+        { status, headers: extraHeaders },
+      );
+      const res = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+        fetch: (async () => resp) as unknown as typeof fetch,
+      });
+      expect(res.permitted, `status ${status}`).toBe(false);
+      if (res.permitted) throw new Error("unreachable");
+      expect(res.diagnostic.phase, `status ${status}`).toBe("http_status");
+      expect(res.diagnostic.reasonClass, `status ${status}`).toBe(expectedClass);
+      expect(res.diagnostic.httpStatus, `status ${status}`).toBe(status);
+      expect(bodyCancelled, `status ${status} body cancelled`).toBe(true);
+      const msg = formatVisibilityRefusal(res.diagnostic, "preflight");
+      expect(msg).toContain(`status=${status}`);
+      assertRedactedAndBounded(msg, `status-${status}`);
+    }
+
+    // 7. Deadline, cancellation, and transport errors.
+    const preAborted = new AbortController();
+    preAborted.abort(new Error(BODY_CANARY));
+    const rPreAbort = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      fetch: forbiddenFetch,
+      signal: preAborted.signal,
+    });
+    expect(rPreAbort.permitted).toBe(false);
+    if (rPreAbort.permitted) throw new Error("unreachable");
+    expect(rPreAbort.diagnostic.phase).toBe("transport");
+    expect(rPreAbort.diagnostic.reasonClass).toBe("request_aborted");
+    expect(fetchCount).toBe(0);
+    assertRedactedAndBounded(formatVisibilityRefusal(rPreAbort.diagnostic, "preflight"), "pre_aborted");
+
+    let inflightCancelled = false;
+    const inflightAbort = new AbortController();
+    const rInflightAbortPromise = checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      signal: inflightAbort.signal,
+      timeoutMs: 5000,
+      fetch: (async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              inflightCancelled = true;
+            },
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    });
+    await Bun.sleep(15);
+    inflightAbort.abort(new Error(TOKEN_OLD));
+    const rInflightAbort = await rInflightAbortPromise;
+    expect(rInflightAbort.permitted).toBe(false);
+    if (rInflightAbort.permitted) throw new Error("unreachable");
+    expect(rInflightAbort.diagnostic.phase).toBe("transport");
+    expect(rInflightAbort.diagnostic.reasonClass).toBe("request_aborted");
+    expect(inflightCancelled).toBe(true);
+    assertRedactedAndBounded(formatVisibilityRefusal(rInflightAbort.diagnostic, "preflight"), "inflight_abort");
+
+    let timedOutCancelled = false;
+    const t0 = Date.now();
+    const rTimeout = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      timeoutMs: 25,
+      fetch: (async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              timedOutCancelled = true;
+            },
+          }),
+          { status: 200 },
+        )) as unknown as typeof fetch,
+    });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(rTimeout.permitted).toBe(false);
+    if (rTimeout.permitted) throw new Error("unreachable");
+    expect(rTimeout.diagnostic.phase).toBe("transport");
+    expect(rTimeout.diagnostic.reasonClass).toBe("request_timeout");
+    expect(timedOutCancelled).toBe(true);
+    assertRedactedAndBounded(formatVisibilityRefusal(rTimeout.diagnostic, "preflight"), "timeout");
+
+    const rZeroTimeout = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      timeoutMs: 0,
+      fetch: forbiddenFetch,
+    });
+    expect(rZeroTimeout.permitted).toBe(false);
+    if (rZeroTimeout.permitted) throw new Error("unreachable");
+    expect(rZeroTimeout.diagnostic.phase).toBe("transport");
+    expect(rZeroTimeout.diagnostic.reasonClass).toBe("request_timeout");
+
+    const rNet = await checkPublicRepositoryVisibility(BINDING, TOKEN_OLD, {
+      fetch: (async () => {
+        throw new Error(`connect ECONNREFUSED ${ORIGIN}${ROUTE} bearer=${TOKEN_OLD} ${BODY_CANARY}`);
+      }) as unknown as typeof fetch,
+    });
+    expect(rNet.permitted).toBe(false);
+    if (rNet.permitted) throw new Error("unreachable");
+    expect(rNet.diagnostic.phase).toBe("transport");
+    expect(rNet.diagnostic.reasonClass).toBe("network_error");
+    assertRedactedAndBounded(formatVisibilityRefusal(rNet.diagnostic, "preflight"), "network_error");
+
+    // 8. Credential rotation: old token fails 401 with zero token leak; rotated token succeeds.
+    let activeToken = TOKEN_NEW;
+    const rotatingFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get("authorization");
+      if (auth !== `Bearer ${activeToken}`) {
+        return new Response(`rejected token ${TOKEN_OLD} ${BODY_CANARY}`, { status: 401 });
+      }
+      return Response.json(validPayload());
+    }) as unknown as typeof fetch;
+
+    let caught: unknown;
+    try {
+      await requirePublicRepository(BINDING, TOKEN_OLD, { fetch: rotatingFetch, stage: "preflight" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PublicRepositoryPermitError);
+    const permitErr = caught as PublicRepositoryPermitError;
+    expect(permitErr.stage).toBe("preflight");
+    expect(permitErr.diagnostic.phase).toBe("http_status");
+    expect(permitErr.diagnostic.reasonClass).toBe("http_unauthorized");
+    expect(permitErr.diagnostic.httpStatus).toBe(401);
+    assertRedactedAndBounded(permitErr.message, "rotation_old_token");
+    assertRedactedAndBounded(JSON.stringify(permitErr), "rotation_old_token_json");
+
+    const rotatedOk = await requirePublicRepository(BINDING, TOKEN_NEW, { fetch: rotatingFetch, stage: "preflight" });
+    expect(rotatedOk.visibility).toBe("public");
+  });
+
+  test("anonymous HTTP observations stay byte-identical across missing, private, and all denied classes (no HTTP diagnostics)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-t4u1-anon-"));
+    const scope = repositoryScope("demo", REPO_ID);
+    const homeKey = await pageKey(scope, "");
+    const writeLocal = (key: string, value: Uint8Array, metadata: Record<string, unknown> | null) => {
+      const name = createHash("sha256").update(key).digest("hex");
+      writeFileSync(join(dir, name), value);
+      writeFileSync(join(dir, `${name}.json`), JSON.stringify({ key, metadata }));
+    };
+    writeLocal(
+      chromeKey("demo"),
+      new TextEncoder().encode(
+        JSON.stringify({
+          repository: BINDING,
+          slug: "demo",
+          owner: "o",
+          name: "demo",
+          description: "desc",
+          branch: "main",
+          tip: "a".repeat(40),
+          generatedAt: "2026-12-14T00:00:00Z",
+          counts: { commits: 1, branches: 1, tags: 0, files: 1, issuesOpen: 0, issuesClosed: 0, pullsOpen: 0, pullsClosed: 0 },
+        }),
+      ),
+      null,
+    );
+    writeLocal(homeKey, Bun.gzipSync("<h1>Permitted Public Page</h1>"), { t: "Code", b: "code" });
+
+    let mode: "public" | "private" | "closing" | "404" | "401" | "503" | "v2" | "mismatch" = "public";
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === `${ROUTE}/api/v1/visibility`) {
+        if (mode === "404") return new Response(`legacy missing ${BODY_CANARY}`, { status: 404 });
+        if (mode === "401") return new Response(`bad token ${TOKEN_OLD}`, { status: 401 });
+        if (mode === "503") return new Response(`down ${BODY_CANARY}`, { status: 503 });
+        if (mode === "v2") return Response.json(validPayload({ schema_version: 2 }));
+        if (mode === "mismatch") return Response.json(validPayload({ repository_id: OTHER_ID }));
+        if (mode === "closing") return Response.json(validPayload({ account_state: "closing", deletion_date: 1_799_999_999 }));
+        return Response.json(validPayload({ visibility: mode === "public" ? "public" : "private" }));
+      }
+      return new Response("upstream repository bytes", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const env = {
+        ASSETS: { async fetch() { return new Response("static", { status: 200 }); } },
+        PAGES: dirKv(dir),
+        FORGE_ORIGIN: ORIGIN,
+        FORGE_TOKEN: TOKEN_OLD,
+        FORGE_REPOSITORIES: { demo: { route: ROUTE, repositoryId: REPO_ID } },
+      };
+      const snapshot = async (resp: Response) => ({
+        status: resp.status,
+        headers: [...resp.headers],
+        body: await resp.text(),
+      });
+
+      // Permitted public twin serves 200 on both generated page and proxy route.
+      const pubPage = await worker.fetch(new Request("https://frankengit.com/forge/demo/"), env);
+      expect(pubPage.status).toBe(200);
+      expect(await pubPage.text()).toContain("Permitted Public Page");
+      const pubGit = await worker.fetch(new Request("https://frankengit.com/forge/demo.git/api/v1/source/tree"), env);
+      expect(pubGit.status).toBe(200);
+
+      // Baseline absent/unconfigured slug observations.
+      const absentPage = await snapshot(await worker.fetch(new Request("https://frankengit.com/forge/absent/"), env));
+      const absentGit = await snapshot(await worker.fetch(new Request("https://frankengit.com/forge/absent.git/api/v1/source/tree"), env));
+      expect(absentPage.status).toBe(404);
+      expect(absentPage.body).toBe("Not found\n");
+      expect(absentGit.status).toBe(401);
+      expect(absentGit.body).toBe("Repository unavailable.\n");
+
+      // Every non-public / broken / skewed mode MUST be byte-identical to absent, with zero diagnostic leakage.
+      for (const m of ["private", "closing", "404", "401", "503", "v2", "mismatch"] as const) {
+        mode = m;
+        const pageObs = await snapshot(await worker.fetch(new Request("https://frankengit.com/forge/demo/"), env));
+        const gitObs = await snapshot(await worker.fetch(new Request("https://frankengit.com/forge/demo.git/api/v1/source/tree"), env));
+        const statusObs = await (await worker.fetch(new Request("https://frankengit.com/forge/_status?repository=demo"), env)).json() as Record<string, unknown>;
+        expect(pageObs, `page ${m}`).toEqual(absentPage);
+        expect(gitObs, `git ${m}`).toEqual(absentGit);
+        expect(statusObs.up, `status ${m}`).toBe(false);
+        expect("diagnostic" in statusObs || "phase" in statusObs || "reasonClass" in statusObs || "remedy" in statusObs).toBe(false);
+        const serialized = JSON.stringify({ pageObs, gitObs, statusObs });
+        for (const forbidden of ["phase=", "class=", "remedy:", "stage=", "policy_denial", "http_not_found", "http_unauthorized", ...ALL_CANARIES]) {
+          expect(serialized.includes(forbidden), `HTTP response leaked ${forbidden} in mode=${m}`).toBe(false);
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("publicPageStore and actual generator enforce fresh permits across revocation between writes, cleanup, and fresh-permit retry", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-t4u1-store-"));
+    const scope = repositoryScope("demo", REPO_ID);
+    const homeKey = await pageKey(scope, "");
+    const secondKey = await pageKey(scope, "branches");
+
+    let activeToken = TOKEN_OLD;
+    let visState: "public" | "private" | "closing" | "404" = "public";
+    let revokeOnProbe: number | null = null;
+    let probeCount = 0;
+
+    const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      probeCount++;
+      if (revokeOnProbe === probeCount) visState = "private";
+      const auth = new Headers(init?.headers).get("authorization");
+      if (auth !== `Bearer ${activeToken}`) return new Response(`bad ${TOKEN_OLD}`, { status: 401 });
+      if (visState === "404") return new Response("missing", { status: 404 });
+      if (visState === "closing") return Response.json(validPayload({ account_state: "closing", deletion_date: 1_799_999_999 }));
+      return Response.json(validPayload({ visibility: visState }));
+    }) as unknown as typeof fetch;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch;
+    try {
+      // A. Initial refusal creates neither stateDir nor outputDir.
+      const refusedState = join(dir, "refused-state");
+      const refusedOut = join(dir, "refused-out");
+      visState = "private";
+      let initialErr: unknown;
+      try {
+        await publicPageStore(BINDING, () => activeToken, refusedState, { kind: "dir", dir: refusedOut }, 5, { fetch: mockFetch });
+      } catch (err) {
+        initialErr = err;
+      }
+      expect(initialErr).toBeInstanceOf(PublicRepositoryPermitError);
+      expect((initialErr as PublicRepositoryPermitError).stage).toBe("preflight");
+      expect((initialErr as PublicRepositoryPermitError).diagnostic.reasonClass).toBe("repository_not_public");
+      assertRedactedAndBounded((initialErr as PublicRepositoryPermitError).message, "store_preflight");
+      expect(existsSync(refusedState)).toBe(false);
+      expect(existsSync(refusedOut)).toBe(false);
+
+      // B. Permitted repo publishes first batch + chrome, then gets revoked before second batch.
+      visState = "public";
+      const stateDir = join(dir, "state");
+      const outDir = join(dir, "out");
+      let currentClientToken = TOKEN_OLD;
+      const store = await publicPageStore(BINDING, () => currentClientToken, stateDir, { kind: "dir", dir: outDir }, 5, { fetch: mockFetch });
+      await store.put({ key: homeKey, value: Bun.gzipSync("<h1>First Batch</h1>"), metadata: { t: "Code", b: "code" } });
+      await store.put({
+        key: chromeKey("demo"),
+        value: new TextEncoder().encode(
+          JSON.stringify({
+            repository: BINDING,
+            slug: "demo",
+            owner: "o",
+            name: "demo",
+            description: "desc",
+            branch: "main",
+            tip: "a".repeat(40),
+            generatedAt: "2026-12-14T00:00:00Z",
+            counts: { commits: 1, branches: 1, tags: 0, files: 1, issuesOpen: 0, issuesClosed: 0, pullsOpen: 0, pullsClosed: 0 },
+          }),
+        ),
+      });
+      await store.flush();
+      const filesAfterFirst = readdirSync(outDir).sort();
+      const manifestAfterFirst = readFileSync(join(stateDir, "manifest-local.json"), "utf8");
+      expect(readdirSync(stateDir).some((name) => name.endsWith(".next"))).toBe(false);
+
+      // Live viewer serves the first batch while public.
+      const viewerEnv = {
+        PAGES: dirKv(outDir),
+        FORGE_ORIGIN: ORIGIN,
+        FORGE_TOKEN: TOKEN_OLD,
+        FORGE_REPOSITORIES: { demo: { route: ROUTE, repositoryId: REPO_ID } },
+      };
+      const servedPublic = await viewer(new Request("https://frankengit.com/forge/demo/"), viewerEnv, new URL("https://frankengit.com/forge/demo/"));
+      expect(servedPublic?.status).toBe(200);
+      expect(await servedPublic!.text()).toContain("First Batch");
+
+      // Revoke before second batch write -> refused at stage=batch_write, NO new files, NO manifest update, NO stale page served!
+      visState = "private";
+      await store.put({ key: secondKey, value: Bun.gzipSync("<h1>Second Batch Blocked</h1>"), metadata: { t: "Branches", b: "code" } });
+      let secondErr: unknown;
+      try {
+        await store.flush();
+      } catch (err) {
+        secondErr = err;
+      }
+      expect(secondErr).toBeInstanceOf(PublicRepositoryPermitError);
+      expect((secondErr as PublicRepositoryPermitError).stage).toBe("batch_write");
+      expect((secondErr as PublicRepositoryPermitError).diagnostic.phase).toBe("policy_denial");
+      expect((secondErr as PublicRepositoryPermitError).diagnostic.reasonClass).toBe("repository_not_public");
+      assertRedactedAndBounded((secondErr as PublicRepositoryPermitError).message, "store_second_batch");
+      expect(readdirSync(outDir).sort()).toEqual(filesAfterFirst);
+      expect(readFileSync(join(stateDir, "manifest-local.json"), "utf8")).toBe(manifestAfterFirst);
+      expect(readdirSync(stateDir).some((name) => name.endsWith(".next"))).toBe(false);
+      expect(store.written).not.toContain(secondKey);
+
+      const servedAfterRevoke = await viewer(new Request("https://frankengit.com/forge/demo/"), viewerEnv, new URL("https://frankengit.com/forge/demo/"));
+      expect(servedAfterRevoke?.status).toBe(404);
+      expect(await servedAfterRevoke!.text()).toBe("Not found\n");
+
+      // Rotate server credential while restoring visibility -> old client token STILL refused (401)!
+      visState = "public";
+      activeToken = TOKEN_NEW;
+      let rotErr: unknown;
+      try {
+        await store.flush();
+      } catch (err) {
+        rotErr = err;
+      }
+      expect(rotErr).toBeInstanceOf(PublicRepositoryPermitError);
+      expect((rotErr as PublicRepositoryPermitError).stage).toBe("batch_write");
+      expect((rotErr as PublicRepositoryPermitError).diagnostic.reasonClass).toBe("http_unauthorized");
+      expect((rotErr as PublicRepositoryPermitError).diagnostic.httpStatus).toBe(401);
+      assertRedactedAndBounded((rotErr as PublicRepositoryPermitError).message, "store_rotation_refusal");
+      expect(readdirSync(outDir).sort()).toEqual(filesAfterFirst);
+
+      // Revoke during batch (after write, before post_batch_commit) -> manifest does NOT advance!
+      currentClientToken = TOKEN_NEW;
+      viewerEnv.FORGE_TOKEN = TOKEN_NEW;
+      revokeOnProbe = probeCount + 2; // probe +1 is batch_write (public), probe +2 is post_batch_commit (private!)
+      let postErr: unknown;
+      try {
+        await store.flush();
+      } catch (err) {
+        postErr = err;
+      }
+      revokeOnProbe = null;
+      expect(postErr).toBeInstanceOf(PublicRepositoryPermitError);
+      expect((postErr as PublicRepositoryPermitError).stage).toBe("post_batch_commit");
+      expect((postErr as PublicRepositoryPermitError).diagnostic.reasonClass).toBe("repository_not_public");
+      expect(readFileSync(join(stateDir, "manifest-local.json"), "utf8")).toBe(manifestAfterFirst);
+      expect(store.written).not.toContain(secondKey);
+      const servedAfterPostRevoke = await viewer(new Request("https://frankengit.com/forge/demo/"), viewerEnv, new URL("https://frankengit.com/forge/demo/"));
+      expect(servedAfterPostRevoke?.status).toBe(404);
+
+      // Restore public visibility with fresh rotated permit -> pending secondKey commits cleanly and serves 200!
+      visState = "public";
+      await store.close();
+      expect(store.written).toContain(secondKey);
+      expect(readdirSync(stateDir).some((name) => name.endsWith(".next"))).toBe(false);
+      const servedRecovered = await viewer(new Request("https://frankengit.com/forge/demo/branches/"), viewerEnv, new URL("https://frankengit.com/forge/demo/branches/"));
+      expect(servedRecovered?.status).toBe(200);
+      expect(await servedRecovered!.text()).toContain("Second Batch Blocked");
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("generate.ts subprocess emits bounded redacted diagnostics across preflight, final_frame revocation, and fresh-permit recovery", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fg-t4u1-gen-"));
+    const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
+    const tipOid = "a".repeat(40);
+    const blobOid = "b".repeat(40);
+    const snap = "alg:1:" + "0".repeat(64);
+    const commitRaw = `tree ${"c".repeat(40)}\nauthor Ada <ada@example.test> 1700000000 +0000\ncommitter Ada <ada@example.test> 1700000000 +0000\n\nInitial\n`;
+
+    let visMode: "public" | "private" | "404" | "503" | "v2" = "public";
+    let expectedToken = TOKEN_OLD;
+    let revokeAtProbe: number | null = null;
+    let visProbes = 0;
+    let dataReads = 0;
+
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url);
+        const p = u.pathname.slice(ROUTE.length);
+        if (p === "/api/v1/visibility") {
+          visProbes++;
+          if (revokeAtProbe === visProbes) visMode = "private";
+          if (req.headers.get("authorization") !== `Bearer ${expectedToken}`) {
+            return new Response(`unauthorized ${TOKEN_OLD} ${BODY_CANARY}`, { status: 401, headers: { "x-secret": HEADER_CANARY } });
+          }
+          if (visMode === "404") return new Response(`legacy 404 ${BODY_CANARY}`, { status: 404 });
+          if (visMode === "503") return new Response(`unavailable ${BODY_CANARY}`, { status: 503 });
+          if (visMode === "v2") return Response.json(validPayload({ schema_version: 2, owner_email: USER_CANARY }));
+          return Response.json(validPayload({ visibility: visMode, owner_email: USER_CANARY }));
+        }
+        dataReads++;
+        if (req.headers.has("authorization")) return new Response("credential leaked on data read", { status: 500 });
+        if (visMode !== "public") return new Response("unauthorized", { status: 401 });
+        if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
+          return new Response(
+            pkt("# service=git-upload-pack\n") + "0000" + pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) + pkt(`${tipOid} refs/heads/main\n`) + "0000",
+            { status: 200, headers: { "content-type": "application/x-git-upload-pack-advertisement" } },
+          );
+        }
+        if (p === "/api/v1/issues") return Response.json({ snapshot_token: snap, next_after: null, issues: [] });
+        if (p === "/api/v1/pulls") return Response.json({ snapshot_token: snap, next_after: null, pull_requests: [] });
+        const form = new URLSearchParams(await req.text());
+        if (p === "/api/v1/source/whole-tree") {
+          return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
+            entries: [{ path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: blobOid, size: 8 }],
+            next_after_path_hex: null,
+          });
+        }
+        if (p === "/api/v1/source/commit-range") {
+          return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
+            commits: [{ object_id: tipOid, body_hex: strToHex(commitRaw) }],
+            next_cursor: null,
+            root_reached: true,
+            stop_reached: false,
+          });
+        }
+        if (p === "/api/v1/source/last-changes") {
+          return Response.json({
+            entries: [{ path_hex: strToHex("README.md"), commit_id: tipOid }],
+            next_after_path_hex: null,
+            next_commit: null,
+            next_cursor: null,
+            root_reached: true,
+            commits_scanned: 1,
+            tree_entries_visited: 1,
+          });
+        }
+        if (p === "/api/v1/source/blobs") {
+          return Response.json({
+            next_index: null,
+            blobs: form.getAll("path_hex").map((path_hex) => ({
+              path_hex,
+              status: "ok",
+              object_id: blobOid,
+              mode: "100644",
+              size: 8,
+              content_base64: Buffer.from("# Hello\n").toString("base64"),
+            })),
+          });
+        }
+        if (p === "/api/v1/source/commit-diffs") {
+          return Response.json({
+            next_index: null,
+            commits: form.getAll("commit").map((c) => ({ commit: c, listed_only: false, too_many_paths: false, entries: [] })),
+          });
+        }
+        return new Response("unexpected " + p, { status: 500 });
+      },
+    });
+
+    try {
+      const genScript = resolve(import.meta.dir, "./generate.ts");
+      const webRoot = resolve(import.meta.dir, "../..");
+      const tokenFile = join(dir, "token");
+      const runGen = async (cfgPath: string, outDir: string) => {
+        const p = Bun.spawn(["bun", genScript, "--config", cfgPath, "--local", outDir], {
+          cwd: webRoot,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(p.stdout).text(),
+          new Response(p.stderr).text(),
+          p.exited,
+        ]);
+        return { stdout, stderr, exitCode };
+      };
+      const writeCfg = (name: string, stateDir: string, tokPath = tokenFile) => {
+        const cfgPath = join(dir, `${name}.json`);
+        writeFileSync(
+          cfgPath,
+          JSON.stringify({
+            slug: "demo",
+            owner: "o",
+            name: "demo",
+            description: "demo",
+            forge: `http://127.0.0.1:${server.port}${ROUTE}`,
+            repositoryId: REPO_ID,
+            tokenFile: tokPath,
+            state: stateDir,
+            namespaceId: "unused-local",
+          }),
+        );
+        return cfgPath;
+      };
+
+      // 1. Preflight refusals: missing tokenFile, private, legacy 404, rotated 401, 503, schema v2.
+      const preflightCases: Array<{
+        name: string;
+        setup: () => string;
+        expectedPhase: string;
+        expectedClass: string;
+        expectedStatus?: number;
+      }> = [
+        {
+          name: "missing-token-file",
+          setup: () => writeCfg("missing-tok", join(dir, "state-missing-tok"), join(dir, "no-such-token")),
+          expectedPhase: "local_binding",
+          expectedClass: "missing_or_invalid_token",
+        },
+        {
+          name: "private-stop",
+          setup: () => {
+            writeFileSync(tokenFile, `${TOKEN_OLD}\n`);
+            visMode = "private";
+            return writeCfg("private", join(dir, "state-priv"));
+          },
+          expectedPhase: "policy_denial",
+          expectedClass: "repository_not_public",
+        },
+        {
+          name: "legacy-404",
+          setup: () => {
+            writeFileSync(tokenFile, `${TOKEN_OLD}\n`);
+            visMode = "404";
+            return writeCfg("404", join(dir, "state-404"));
+          },
+          expectedPhase: "http_status",
+          expectedClass: "http_not_found",
+          expectedStatus: 404,
+        },
+        {
+          name: "rotated-401",
+          setup: () => {
+            writeFileSync(tokenFile, `${TOKEN_OLD}\n`);
+            visMode = "public";
+            expectedToken = TOKEN_NEW;
+            return writeCfg("401", join(dir, "state-401"));
+          },
+          expectedPhase: "http_status",
+          expectedClass: "http_unauthorized",
+          expectedStatus: 401,
+        },
+        {
+          name: "server-503",
+          setup: () => {
+            writeFileSync(tokenFile, `${TOKEN_NEW}\n`);
+            visMode = "503";
+            return writeCfg("503", join(dir, "state-503"));
+          },
+          expectedPhase: "http_status",
+          expectedClass: "http_server_error",
+          expectedStatus: 503,
+        },
+        {
+          name: "schema-v2",
+          setup: () => {
+            writeFileSync(tokenFile, `${TOKEN_NEW}\n`);
+            visMode = "v2";
+            return writeCfg("v2", join(dir, "state-v2"));
+          },
+          expectedPhase: "schema_validation",
+          expectedClass: "unsupported_schema_version",
+        },
+      ];
+
+      for (const tc of preflightCases) {
+        const readsBefore = dataReads;
+        const cfgPath = tc.setup();
+        const outDir = join(dir, `out-${tc.name}`);
+        const stateDir = JSON.parse(readFileSync(cfgPath, "utf8")).state as string;
+        const res = await runGen(cfgPath, outDir);
+        expect(res.exitCode, tc.name).toBe(1);
+        expect(res.stdout, tc.name).toBe("");
+        const line = res.stderr.trim();
+        expect(line, tc.name).toContain(`[stage=preflight phase=${tc.expectedPhase} class=${tc.expectedClass}${tc.expectedStatus ? ` status=${tc.expectedStatus}` : ""}]`);
+        expect(line, tc.name).toContain("remedy:");
+        assertRedactedAndBounded(line, tc.name);
+        expect(existsSync(outDir), `${tc.name} no output dir`).toBe(false);
+        expect(existsSync(stateDir), `${tc.name} no state dir`).toBe(false);
+        expect(dataReads, `${tc.name} zero source reads`).toBe(readsBefore);
+      }
+
+      // 2. Revocation between content flush (probes 1..3) and final_frame (probe 4):
+      //    refuses at stage=final_frame, never writes chrome, never serves stale page!
+      writeFileSync(tokenFile, `${TOKEN_NEW}\n`);
+      expectedToken = TOKEN_NEW;
+      visMode = "public";
+      visProbes = 0;
+      revokeAtProbe = 4;
+      const midState = join(dir, "state-mid");
+      const midOut = join(dir, "out-mid");
+      const midCfg = writeCfg("mid", midState);
+      const midRes = await runGen(midCfg, midOut);
+      revokeAtProbe = null;
+      expect(midRes.exitCode).toBe(1);
+      const midLine = midRes.stderr.trim();
+      expect(midLine).toContain("[stage=final_frame phase=policy_denial class=repository_not_public]");
+      expect(midLine).toContain("remedy:");
+      assertRedactedAndBounded(midLine, "final_frame_revoke");
+      const chromeFile = join(midOut, createHash("sha256").update(chromeKey("demo")).digest("hex"));
+      expect(existsSync(chromeFile)).toBe(false);
+      expect(readdirSync(midState).some((f) => f.endsWith(".next"))).toBe(false);
+
+      // Even with content files on disk, live viewer refuses identically to absent!
+      const liveViewerEnv = {
+        PAGES: dirKv(midOut),
+        FORGE_ORIGIN: `http://127.0.0.1:${server.port}`,
+        FORGE_TOKEN: TOKEN_NEW,
+        FORGE_REPOSITORIES: { demo: { route: ROUTE, repositoryId: REPO_ID } },
+      };
+      const midServed = await viewer(new Request("https://frankengit.com/forge/demo/"), liveViewerEnv, new URL("https://frankengit.com/forge/demo/"));
+      expect(midServed?.status).toBe(404);
+      expect(await midServed!.text()).toBe("Not found\n");
+
+      // 3. Retry succeeds ONLY after restoring public visibility with a fresh permit.
+      visMode = "public";
+      const okRes = await runGen(midCfg, midOut);
+      expect(okRes.exitCode).toBe(0);
+      expect(existsSync(chromeFile)).toBe(true);
+      expect(readdirSync(midState).some((f) => f.endsWith(".next"))).toBe(false);
+      const recovered = await viewer(new Request("https://frankengit.com/forge/demo/"), liveViewerEnv, new URL("https://frankengit.com/forge/demo/"));
+      expect(recovered?.status).toBe(200);
+      expect(await recovered!.text()).toContain("Hello");
+    } finally {
+      server.stop(true);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
