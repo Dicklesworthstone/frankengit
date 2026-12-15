@@ -290,6 +290,30 @@ test('controller continuation freezes predicates and source while superseded res
   assert.equal(controller.page, newer); assert.equal(cancellations, 4);
 });
 
+test('controller pins cursor and positions independently of the displayed object and forgets them on show or disconnect', async () => {
+  const first = { reply: structuredClone({ ...page, limit: 1, next_after: 7 }), binding, head };
+  const tail = { reply: { ...page, after: 7, threads: [{ ...row, number: 9 }] }, binding, head };
+  const calls = [], old = deferred();
+  const responses = [first, tail, structuredClone(first), old.promise, { reply: thread, binding, head }, structuredClone(first)];
+  const controller = new NotificationInboxController({ cancelReads() {}, disconnect() {},
+    read(number, options) { calls.push({ number, options }); return responses.shift(); } });
+  const shown = await controller.load();
+  shown.reply.source_positions.outbox_root += '-edited';
+  shown.reply.next_after = 8; shown.head = null;
+  assert.equal(await controller.load(undefined, true), tail);
+  assert.equal(calls[1].options.after, 7); assert.equal(calls[1].options.head, head);
+  await assert.rejects(controller.load(undefined, true), /No inbox continuation/);
+  await controller.load();
+  const superseded = controller.load(undefined, true);
+  const current = await controller.show(7);
+  old.resolve({ ...tail, reply: { ...tail.reply, threads: [] } });
+  assert.equal(await superseded, null); assert.equal(controller.page, current);
+  await assert.rejects(controller.load(undefined, true), /No inbox continuation/);
+  await controller.load(); controller.disconnect();
+  await assert.rejects(controller.load(undefined, true), /No inbox continuation/);
+  assert.equal(calls.length, 6);
+});
+
 test('controller actions capture the displayed versions and never replace unresolved mutation responsibility', async () => {
   const displayed = structuredClone(row), calls = [];
   const client = { pending: null, async stage(...args) {

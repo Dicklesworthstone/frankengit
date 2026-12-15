@@ -40,11 +40,28 @@ function identity(reply, previous, kind) {
   const binding = { tenant: id(reply.tenant_id, 'tenant'), repository: id(reply.repository_id, 'repository'),
     principal: id(reply.principal_id, 'principal'), incarnation: id(reply.repository_incarnation, 'incarnation') };
   if (previous && Object.keys(binding).some(key => previous[key] !== binding[key])) fail('Notification repository or recipient changed. Reconnect explicitly.');
-  const positions = object(reply.source_positions);
+  notificationSourcePositions(reply.source_positions);
+  return binding;
+}
+export function notificationSourcePositions(value) {
+  const positions = object(value);
   natural(positions.authority_head_generation, 'authority head generation', 1);
   if (positions.complete !== true || ['forge_position_root', 'outbox_root'].some(key =>
     typeof positions[key] !== 'string' || !positions[key].length || positions[key].length > 256 || /\s/.test(positions[key]))) fail('Incomplete notification source positions.');
-  return binding;
+  const { authority_head_generation, forge_position_root, outbox_root, complete } = positions;
+  return { authority_head_generation, forge_position_root, outbox_root, complete };
+}
+// Only follow a server-issued next_after with this check. An arbitrary offset
+// can be past the end, but issuing a cursor requires a matching lookahead.
+export function checkNotificationContinuation(positions, reply) {
+  const current = reply.source_positions;
+  if (positions.authority_head_generation !== current.authority_head_generation ||
+      positions.forge_position_root !== current.forge_position_root || positions.outbox_root !== current.outbox_root) {
+    throw Object.assign(new Error('Inbox source positions changed. Reload explicitly.'), { code: 'inbox_read_source_positions_changed' });
+  }
+  if (!reply.threads.length) {
+    throw Object.assign(new Error('Expected another matching thread. Reload explicitly.'), { code: 'inbox_read_continuation_empty' });
+  }
 }
 export function notificationState(row, kind = 'issue') {
   object(row);

@@ -1,7 +1,8 @@
 // Authenticated self-only inbox operations over the shipped notification clients.
 // Private records retain original request custody; they never establish authority.
 import { natural, snapshotToken, MAX_RECEIPT_BYTES } from '../../crates/fgit-node/src/smart_http/server/browser/issues.mjs';
-import { NotificationClient, DiscussionNotificationClient, PullRequestNotificationClient, notificationMutationRequest, notificationVersionField }
+import { NotificationClient, DiscussionNotificationClient, PullRequestNotificationClient, notificationMutationRequest,
+  notificationVersionField, notificationSourcePositions, checkNotificationContinuation }
   from '../../crates/fgit-node/src/smart_http/server/browser/notifications.mjs';
 import { connectIssueToken, issueOperatorFetch } from './forge-issue-operator.mjs';
 import { operatorError, operatorPath, operatorJson, privateRecordPath, absentRecord,
@@ -19,12 +20,38 @@ const exact = (value, keys) => value !== null && typeof value === 'object' && !A
 const identity = value => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 const clientType = kind => kind === 'pull_request' ? PullRequestNotificationClient : kind === 'discussion' ? DiscussionNotificationClient : NotificationClient;
 
+// The caller supplies the connection independently. A saved cursor can only
+// constrain that selection, never supply the destination or credential.
+export const MAX_CONTINUATION = 8192;
+function resumeList(raw) {
+  if (raw.operation !== 'list' || ['after', 'head', 'limit', 'expectedPrincipal', 'expectedIncarnation',
+    'unreadOnly', 'includeMuted'].some(key => raw[key] !== undefined)) fail('inbox_continuation_conflict');
+  const text = raw.continuation;
+  if (typeof text !== 'string' || text.length > MAX_CONTINUATION) fail('inbox_continuation_invalid');
+  let c;
+  try { c = JSON.parse(text); } catch { fail('inbox_continuation_invalid'); }
+  if (!exact(c, ['operation', 'kind', 'href', 'tenant_id', 'repository_id', 'expected_principal', 'expected_incarnation',
+    'expected_head', 'after', 'limit', 'unread_only', 'include_muted', 'source_positions']) ||
+      !exact(c.source_positions, ['authority_head_generation', 'forge_position_root', 'outbox_root', 'complete']) ||
+      (JSON.stringify(c) !== text && operatorJson(c).trimEnd() !== text) ||
+      typeof c.unread_only !== 'boolean' || typeof c.include_muted !== 'boolean') fail('inbox_continuation_invalid');
+  if (c.operation !== 'list' || c.kind !== raw.kind || c.href !== raw.href ||
+      c.tenant_id !== raw.tenant || c.repository_id !== raw.repository) fail('inbox_continuation_mismatch');
+  try {
+    return { ...raw, head: snapshotToken(c.expected_head), after: natural(c.after, 'cursor', 1),
+      limit: natural(c.limit, 'page size', 1, 100), unreadOnly: c.unread_only, includeMuted: c.include_muted,
+      expectedPrincipal: c.expected_principal, expectedIncarnation: c.expected_incarnation,
+      expectedPositions: notificationSourcePositions(c.source_positions) };
+  } catch { fail('inbox_continuation_invalid'); }
+}
+
 export function inboxOperatorOptions(raw) {
   const keys = ['operation', 'kind', 'href', 'tenant', 'repository', 'tokenFile', 'outcomeTokenFile', 'record',
     'number', 'expectedVersion', 'readThrough', 'expectedPrincipal', 'expectedIncarnation',
-    'after', 'head', 'limit', 'maxPages', 'maxOutputBytes', 'unreadOnly', 'includeMuted',
+    'after', 'head', 'limit', 'maxPages', 'maxOutputBytes', 'unreadOnly', 'includeMuted', 'continuation',
     'timeoutMs', 'signal', 'onProgress'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !keys.includes(key))) fail('inbox_operator_options');
+  if (raw.continuation !== undefined) raw = resumeList(raw);
   const o = { ...raw, timeoutMs: raw.timeoutMs ?? 30000, onProgress: raw.onProgress ?? (() => {}) };
   if (!['issue', 'discussion', 'pull_request'].includes(o.kind)) fail('inbox_operator_kind_required');
   if (![...READS, ...ACTIONS, ...RECOVERY].includes(o.operation)) fail('inbox_operator_operation');
@@ -106,15 +133,14 @@ function checkedPage(page, o) {
   const result = { type: reply.type, schema_version: reply.schema_version, tenant_id: page.binding.tenant,
     repository_id: page.binding.repository, principal_id: page.binding.principal, repository_incarnation: page.binding.incarnation,
     ...(o.kind === 'issue' ? {} : { target_kind: o.kind }), snapshot_token: page.head,
-    source_positions: Object.fromEntries(['authority_head_generation', 'forge_position_root', 'outbox_root', 'complete']
-      .map(key => [key, reply.source_positions[key]])) };
+    source_positions: notificationSourcePositions(reply.source_positions) };
   return o.operation === 'show' ? { ...result, found: reply.found, thread: thread(reply.thread) }
     : { ...result, after: reply.after, limit: reply.limit, unread_only: reply.unread_only, include_muted: reply.include_muted,
       next_after: reply.next_after, threads: reply.threads.map(thread) };
 }
 
 async function readInbox(client, o, check) {
-  const pages = []; let head = o.head, after = o.after, next = null, retained = 0, binding = null, positions = null;
+  const pages = []; let head = o.head, after = o.after, next = null, retained = 0, binding = null, positions = o.expectedPositions;
   while (pages.length < o.maxPages) {
     check();
     const page = await client.read(o.operation === 'show' ? o.number : null,
@@ -124,7 +150,7 @@ async function readInbox(client, o, check) {
     next = o.operation === 'show' ? null : page.reply.next_after;
     if (next !== null && (!Number.isSafeInteger(next) || next <= after)) fail('inbox_read_cursor_stalled');
     const visible = checkedPage(page, o);
-    if (positions && Object.keys(positions).some(key => positions[key] !== visible.source_positions[key])) fail('inbox_read_source_positions_changed');
+    if (positions) checkNotificationContinuation(positions, visible);
     positions ??= visible.source_positions;
     retained += Buffer.byteLength(operatorJson(visible));
     if (retained > o.maxOutputBytes) fail('inbox_read_output_limit');
@@ -136,7 +162,7 @@ async function readInbox(client, o, check) {
   const continuation = next === null ? null : { operation: 'list', kind: o.kind, href: o.href,
     tenant_id: o.tenant, repository_id: o.repository, expected_principal: binding.principal,
     expected_incarnation: binding.incarnation, expected_head: head, after: next, limit: o.limit,
-    unread_only: o.unreadOnly, include_muted: o.includeMuted };
+    unread_only: o.unreadOnly, include_muted: o.includeMuted, source_positions: positions };
   const result = { type: 'forge_inbox_operator_read', operation: o.operation, kind: o.kind, href: o.href,
     tenant_id: o.tenant, repository_id: o.repository, principal_id: binding.principal, repository_incarnation: binding.incarnation,
     snapshot_token: head, initial_after: o.after, page_count: pages.length, complete: next === null,

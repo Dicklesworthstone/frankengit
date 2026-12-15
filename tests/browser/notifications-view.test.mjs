@@ -85,6 +85,53 @@ for (const kind of ['issue', 'discussion', 'pull_request']) {
     h.client.disconnect();
   });
 
+  for (const [change, patch] of [
+    ['generation', { authority_head_generation: 10 }],
+    ['forge root', { forge_position_root: page.source_positions.outbox_root }],
+    ['outbox root', { outbox_root: page.source_positions.forge_position_root }],
+    ['empty tail', null],
+  ]) test(`Next page keeps the displayed page on ${change} and retries the same cursor`, async () => {
+    const first = { ...page, next_after: 20, threads: Array.from({ length: 20 }, (_, i) => ({ ...row, number: i + 1 })) };
+    const last = { ...page, after: 20, threads: [{ ...row, number: 25, title: 'Verified continuation' }] };
+    const replies = [first, { ...last, source_positions: { ...page.source_positions, ...patch },
+      threads: patch ? [{ ...row, number: 21, title: 'Changed source' }] : [] }, last,
+      { ...page, snapshot_token: 'alg:2:' + 'a'.repeat(64), source_positions: { ...page.source_positions, ...patch }, threads: [] }];
+    const h = harness(() => json(replies.shift())); await h.connect();
+    const content = h.get('inbox-content'), paging = h.get('inbox-paging'), more = paging.children[0];
+    const original = content.textContent;
+    await more.fire('click');
+    assert.match(h.get('inbox-status').textContent, /Reload explicitly/);
+    assert.equal(content.textContent, original);
+    assert.equal(paging.children[0], more);
+    await more.fire('click');
+    assert.equal(h.calls[1].url, h.calls[2].url);
+    assert.equal(new URL(h.calls[2].url).searchParams.get('expected_head'), head);
+    assert.match(content.textContent, /Verified continuation/);
+    assert.equal(paging.children.length, 0);
+    await h.refresh();
+    assert.match(content.textContent, /^No .* match this inbox view/);
+    assert.equal(new URL(h.calls[3].url).searchParams.has('expected_head'), false);
+    h.client.disconnect();
+  });
+
+  test('cancelling a pending continuation preserves the cursor and the cancellation message', async () => {
+    const slow = Promise.withResolvers();
+    const first = { ...page, next_after: 20, threads: Array.from({ length: 20 }, (_, i) => ({ ...row, number: i + 1 })) };
+    const h = harness((_, n) => n === 1 ? json(first) : n === 2 ? slow.promise
+      : json({ ...page, after: 20, threads: [{ ...row, number: 23 }] }));
+    await h.connect();
+    const more = h.get('inbox-paging').children[0], pending = more.fire('click');
+    await h.get('inbox-cancel').fire('click');
+    assert.equal(h.calls[1].signal.aborted, true);
+    slow.reject(new Error('Late response')); await pending;
+    assert.equal(h.get('inbox-status').textContent, 'Read cancelled.');
+    assert.equal(h.get('inbox-paging').children[0], more);
+    await more.fire('click');
+    assert.equal(h.calls[2].url, h.calls[1].url);
+    assert.match(h.get('inbox-content').textContent, /#23 /);
+    h.client.disconnect();
+  });
+
   for (const boundary of ['disconnect', 'pagehide']) test(`${boundary} clears recipient presentation and preserves exact unresolved custody`, async () => {
     const h = harness(); await h.connect(); await prepare(h.client);
     const original = h.client.pending; h.get('inbox-number').value = 'Private lookup';

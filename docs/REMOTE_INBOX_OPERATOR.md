@@ -87,9 +87,35 @@ requires every page at that snapshot to retain the same authority generation,
 forge-position root and outbox root.
 
 When the page budget ends with more rows available, the command exits **4** and
-returns `complete:false` with a `continuation`. Copy all its connection, target,
-identity, head, cursor and filter fields into the next invocation. For example,
-if it returned `after:42`, use its exact observed head and identity:
+returns `complete:false` with a `continuation`. To resume in a fresh process,
+pass that object as compact JSON. For example, if the previous command's
+output is in a private file named `page.json`, run
+
+```sh
+cursor=$(node -p 'JSON.stringify(JSON.parse(require("node:fs").readFileSync("page.json", "utf8")).continuation)')
+node scripts/forge_inbox.mjs list \
+  --kind issue --url https://forge.example/repo/ui/notifications/ \
+  --tenant-id "$TENANT" --repository-id "$REPOSITORY" \
+  --token-file "$TOKEN_FILE" --continuation "$cursor" --max-pages 5
+```
+
+Supply the same connection and kind independently. The operator compares
+them with the saved values before making a request. The cursor supplies
+the principal, incarnation, snapshot, source positions, offset, page size and
+filters. Combining it with overrides for those fields fails. Page, output and
+time budgets can change between invocations. The continuation contains private
+metadata and no credential. Use the exact object from trusted output. It is
+unsigned and grants no access.
+
+A cursor promises another matching thread. An empty continuation
+(`inbox_read_continuation_empty`) or changed generation or roots
+(`inbox_read_source_positions_changed`) stops the read without printing
+any pages. Start a fresh list if visibility changed.
+
+The explicit offset form also works with older output that lacks
+`source_positions` in its continuation. It allows arbitrary offsets, including
+one past the last match. It cannot check the previous process's source
+positions or promised next match. For example, for an offset of 42, run
 
 ```sh
 node scripts/forge_inbox.mjs list \

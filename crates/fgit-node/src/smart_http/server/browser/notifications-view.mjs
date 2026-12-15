@@ -1,4 +1,5 @@
-import { NotificationClient, DiscussionNotificationClient, PullRequestNotificationClient, notificationState, notificationVersionField, notificationReplyType } from './notifications.mjs';
+import { NotificationClient, DiscussionNotificationClient, PullRequestNotificationClient, notificationState,
+  notificationVersionField, notificationReplyType, notificationSourcePositions, checkNotificationContinuation } from './notifications.mjs';
 import { decimal, MAX_RECEIPT_BYTES } from './issues.mjs';
 
 // Capture the observed thread/preference versions, never a later refreshed one.
@@ -8,27 +9,37 @@ export function threadAction(row, action, kind = 'issue') {
   return [row.number, row.preference_version ?? 0, action, action === 'read' ? { read_through: row[notificationVersionField(kind)] } : {}];
 }
 export class NotificationInboxController {
-  #client; #epoch = 0; #page = null; #options = { unreadOnly: false, includeMuted: false };
+  #client; #epoch = 0; #page = null; #next = null; #options = { unreadOnly: false, includeMuted: false };
   constructor(client) { this.#client = client; }
   get page() { return this.#page; }
   cancel() { this.#epoch += 1; this.#client.cancelReads(); }
-  disconnect() { this.cancel(); this.#client.disconnect(); this.#page = null; }
+  disconnect() { this.cancel(); this.#client.disconnect(); this.#page = null; this.#next = null; }
   async load(options = this.#options, continuation = false) {
-    const previous = this.#page;
-    const type = notificationReplyType(this.#client.targetKind ?? 'issue', 'page');
-    if (continuation && (!previous || previous.reply.type !== type || previous.reply.next_after === null)) throw new Error('No inbox continuation.');
-    this.cancel(); const epoch = this.#epoch;
+    const cursor = continuation ? this.#next : null;
+    if (continuation && !cursor) throw new Error('No inbox continuation.');
     const selected = continuation ? this.#options : { unreadOnly: options.unreadOnly, includeMuted: options.includeMuted };
-    const page = await this.#client.read(null, { ...selected, after: continuation ? previous.reply.next_after : 0, head: continuation ? previous.head : null });
-    if (epoch !== this.#epoch) return null;
-    this.#options = { ...selected }; this.#page = page;
-    return page;
+    return this.#read(null, selected, cursor);
   }
-  async show(number) {
+  show(number) { return this.#read(number, null, null); }
+  async #read(number, filters, cursor) {
     this.cancel(); const epoch = this.#epoch;
-    const page = await this.#client.read(number);
+    let page;
+    try {
+      page = await this.#client.read(number, filters
+        ? { ...filters, after: cursor?.after ?? 0, head: cursor?.head ?? null } : undefined);
+    } catch (error) {
+      if (epoch !== this.#epoch) return null;
+      throw error;
+    }
     if (epoch !== this.#epoch) return null;
-    this.#page = page; return page;
+    if (cursor) checkNotificationContinuation(cursor.positions, page.reply);
+    const type = notificationReplyType(this.#client.targetKind ?? 'issue', 'page');
+    this.#next = filters && page.reply.type === type && page.reply.next_after !== null
+      ? { head: page.head, after: page.reply.next_after, positions: notificationSourcePositions(page.reply.source_positions) }
+      : null;
+    if (filters) this.#options = filters;
+    this.#page = page;
+    return page;
   }
   async change(row, action) {
     if (this.#client.pending) throw new Error('Resolve the original preference request first.');

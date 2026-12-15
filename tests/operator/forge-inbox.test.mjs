@@ -38,6 +38,57 @@ for (const kind of kinds) {
     assert.deepEqual(result.pages.map(page => page.source_positions.authority_head_generation), [1, 1]);
   });
 
+  test(`${kind}: an empty promised page fails the whole read, an explicit past-end offset can be empty`, async t => {
+    const f = await fixture(t);
+    f.onRead = ({ reply }) => { if (reply.after === 7) reply.threads = []; };
+    const failed = await command([...flags(f, 'list', kind), '--limit', '1', '--max-pages', '2']).done;
+    assert.equal(failed.code, 2); assert.equal(failed.stdout, '');
+    assert.equal(JSON.parse(failed.stderr).code, 'inbox_read_continuation_empty');
+    assert.equal(JSON.parse(failed.stderr).state, 'read_incomplete');
+    assert.equal(reads(f).length, 2);
+    const empty = await runInboxOperation({ ...f.options('list', kind), after: 11, head: f.head,
+      expectedPrincipal: principal, expectedIncarnation: incarnation });
+    assert.equal(empty.complete, true); assert.deepEqual(empty.pages[0].threads, []);
+    assert.equal(mutations(f).length, 0);
+  });
+
+  test(`${kind}: a fresh process follows the exact filtered lookahead or refuses without output`, async t => {
+    const f = await fixture(t), head = f.head, list = flags(f, 'list', kind);
+    f.onRead = ({ reply }) => { reply.source_positions.extra = 'unverified'; };
+    const first = await command([...list, '--limit', '1', '--unread-only', '--include-muted']).done;
+    assert.equal(first.code, 4);
+    const { pages, continuation } = JSON.parse(first.stdout);
+    assert.deepEqual(continuation.source_positions, pages[0].source_positions);
+    assert.equal(Object.hasOwn(continuation.source_positions, 'extra'), false);
+    const resume = [...list, '--continuation', JSON.stringify(continuation), '--max-pages', '2'];
+    f.row(kind, 9).title = 'New activity'; f.capture();
+    for (const [code, change] of [
+      ['inbox_read_source_positions_changed', reply => { reply.source_positions.authority_head_generation++; }],
+      ['inbox_read_source_positions_changed', reply => { reply.source_positions.forge_position_root += '-new'; }],
+      ['inbox_read_source_positions_changed', reply => { reply.source_positions.outbox_root += '-new'; }],
+      ['inbox_read_continuation_empty', reply => { reply.threads = []; }],
+      ['inbox_operator_identity_changed', reply => { reply.principal_id = 'a'.repeat(32); }],
+      ['inbox_operator_identity_changed', reply => { reply.repository_incarnation = 'b'.repeat(32); }],
+    ]) {
+      f.onRead = ({ reply }) => change(reply);
+      const result = await command(resume).done;
+      assert.equal(result.code, 2); assert.equal(result.stdout, '');
+      assert.equal(JSON.parse(result.stderr).code, code);
+      assert.equal(JSON.parse(result.stderr).state, 'read_incomplete');
+    }
+    f.onRead = null;
+    const last = await command(resume).done;
+    assert.equal(last.code, 0); assert.equal(last.stderr, '');
+    const result = JSON.parse(last.stdout);
+    assert.equal(result.complete, true); assert.equal(result.continuation, null);
+    assert.deepEqual(result.pages[0].threads.map(r => [r.number, r.title]), [[9, 'Muted thread']]);
+    assert.equal(reads(f).length, 8);
+    for (const { query } of reads(f).slice(1)) {
+      assert.deepEqual(query, { after: '7', limit: '1', expected_head: head, unread_only: 'true', include_muted: 'true' });
+    }
+    assert.equal(mutations(f).length, 0);
+  });
+
   test(`${kind}: all preference operations preserve the other namespaces and use exact predecessor versions`, async t => {
     const f = await fixture(t), others = Object.fromEntries(kinds.filter(other => other !== kind).map(other => [other, structuredClone(f.rows[other])]));
     const actions = ['subscribe', 'mute', 'automatic', 'read', 'unread'];
@@ -84,6 +135,67 @@ test('bounded CLI read returns a recipient-bound continuation that a fresh proce
   const show = await command([...flags(f, 'show'), '--number', '7']).done;
   assert.equal(show.code, 0); assert.equal(JSON.parse(show.stdout).pages[0].thread.number, 7);
   assert.equal(mutations(f).length, 0);
+});
+
+test('successive page budgets carry the same source and include the cursor in output accounting', async t => {
+  const f = await fixture(t), list = flags(f, 'list');
+  const first = JSON.parse((await runInboxCommand([...list, '--include-muted', '--limit', '1'])).text);
+  const resume = [...list, '--continuation', JSON.stringify(first.continuation)];
+  const middle = await runInboxCommand(resume);
+  assert.equal(middle.exitCode, 4);
+  const second = JSON.parse(middle.text);
+  assert.deepEqual(second.continuation, { ...first.continuation, after: 9 });
+  const size = Buffer.byteLength(middle.text);
+  assert.deepEqual(await runInboxCommand([...resume, '--max-output-bytes', String(size)]), middle);
+  await assert.rejects(runInboxCommand([...resume, '--max-output-bytes', String(size - 1)]),
+    error => error.code === 'inbox_read_output_limit');
+  const end = await runInboxCommand([...list, '--continuation', JSON.stringify(second.continuation)]);
+  assert.equal(end.exitCode, 0);
+  const combined = [first, second, JSON.parse(end.text)].flatMap(result => result.pages);
+  const all = await runInboxOperation({ ...f.options('list'), includeMuted: true, limit: 1, maxPages: 3 });
+  assert.deepEqual(combined, all.pages);
+  assert.deepEqual(combined.flatMap(p => p.threads.map(t => t.number)), [7, 9, 11]);
+  assert.equal(mutations(f).length, 0);
+});
+
+test('resume rejects incomplete, ambiguous or conflicting inputs before issuing a request', async t => {
+  const f = await fixture(t), list = flags(f, 'list');
+  const { continuation: c } = await runInboxOperation({ ...f.options('list'), limit: 1 });
+  const text = JSON.stringify(c), resume = ['--continuation', text];
+  for (const patch of [
+    { operation: 'show' }, { kind: 'discussion' }, { href: f.href('discussion') },
+    { tenant_id: 'a'.repeat(32) }, { repository_id: 'b'.repeat(32) },
+    { expected_head: null }, { expected_principal: null }, { expected_incarnation: '' },
+    { after: 0 }, { after: 2 ** 53 }, { limit: null }, { limit: 101 },
+    { include_muted: 1 }, { unread_only: null }, { unknown: true }, { source_positions: undefined },
+    { source_positions: { ...c.source_positions, complete: false } },
+    { source_positions: { ...c.source_positions, authority_head_generation: 0 } },
+    { source_positions: { ...c.source_positions, outbox_root: '' } },
+    { source_positions: { ...c.source_positions, extra: 1 } },
+  ]) assert.throws(() => inboxArguments([...list, '--continuation', JSON.stringify({ ...c, ...patch })]));
+  for (const value of ['{', 'null', '[]', '{"after":3,' + text.slice(1), 'x'.repeat(8193)]) {
+    assert.throws(() => inboxArguments([...list, '--continuation', value]));
+  }
+  for (const conflict of [['--after', '7'], ['--limit', '1'], ['--expected-head', f.head],
+    ['--expected-principal', principal], ['--expected-incarnation', incarnation],
+    ['--include-muted'], ['--unread-only'], resume]) {
+    assert.throws(() => inboxArguments([...list, ...resume, ...conflict]));
+  }
+  for (const operation of ['show', 'subscribe', 'retry']) {
+    assert.throws(() => inboxArguments([...flags(f, operation), ...resume]));
+  }
+  const longPositions = { ...c.source_positions, forge_position_root: '\u202e'.repeat(256), outbox_root: 'a'.repeat(256) };
+  const href = 'https://forge.example/' + 'a'.repeat(4000) + '/ui/notifications/';
+  const args = list.map(value => value === f.href('issue') ? href : value);
+  const longCursor = operatorJson({ ...c, href, source_positions: longPositions }).trimEnd();
+  assert.ok(longCursor.length > 4096);
+  assert.equal(inboxArguments([...args, '--continuation', longCursor]).continuation, longCursor);
+  assert.throws(() => inboxArguments(list.map(value => value === f.tokenFile ? 'a'.repeat(4097) : value)),
+    error => error.code === 'inbox_operator_argument_limit');
+  const wrongRoute = await command([...flags(f, 'list', 'discussion'), ...resume]).done;
+  assert.equal(wrongRoute.code, 2); assert.equal(wrongRoute.stdout, '');
+  assert.equal(JSON.parse(wrongRoute.stderr).code, 'inbox_continuation_mismatch');
+  assert.equal(f.calls.length, 1);
 });
 
 test('unread and muted filters remain explicit and are checked against every returned row', async t => {

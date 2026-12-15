@@ -136,6 +136,10 @@ def run_inbox_case(c, server, directory, root, fmt, token, incarnation, grants, 
     require(tail["complete"] is True and tail["snapshot_token"] == continuation["expected_head"]
             and [row["number"] for page in tail["pages"] for row in page["threads"]] == [2],
             "inbox continuation silently refreshed its snapshot or lost the next thread")
+    resumed = command("list", ["--continuation", json.dumps(continuation, separators=(",", ":"))])
+    require(resumed == tail and resumed["pages"][0]["source_positions"] == first["pages"][0]["source_positions"],
+            "saved continuation disagrees with the retained snapshot or manual read")
+    c.facts[f"{fact_prefix}_saved_continuation"] = True
     compare(command("show", ["--number", "1", "--expected-head", continuation["expected_head"], *guards]), retained)
     require(canonical() == before, "retained inbox read changed current canonical preference")
     c.facts[f"{fact_prefix}_retained_reads_and_canonical_state"] = True

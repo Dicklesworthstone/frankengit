@@ -2,7 +2,7 @@
 // Remote inbox reads and exact preference recovery; no local node is opened.
 import { pathToFileURL } from 'node:url';
 import { decimal } from '../crates/fgit-node/src/smart_http/server/browser/issues.mjs';
-import { inboxOperatorOptions, runInboxOperation } from './lib/forge-inbox-operator.mjs';
+import { inboxOperatorOptions, runInboxOperation, MAX_CONTINUATION } from './lib/forge-inbox-operator.mjs';
 import { operatorError, operatorJson } from './lib/forge-operator-io.mjs';
 import { runOperatorCli } from './lib/forge-operator-cli.mjs';
 
@@ -15,6 +15,9 @@ Discussion URL: https://HOST/REPOSITORY_ROUTE/ui/discussion-notifications/
 Pull request URL: https://HOST/REPOSITORY_ROUTE/ui/pull-notifications/
 list: [--limit 1..100 --max-pages 1..100] [--unread-only] [--include-muted]
   [--after N --expected-head TOKEN --expected-principal HEX --expected-incarnation HEX]
+list: --continuation COMPACT_JSON [--max-pages 1..100]
+  Use the previous result's continuation with the same connection options.
+  It supplies the cursor, snapshot, source positions, identity guards, limit and filters.
 show: --number N [--expected-head TOKEN --expected-principal HEX --expected-incarnation HEX]
 Reads accept --max-output-bytes 1..8388608; no --record.
 Historical reads and continuations require BOTH observed identity guards.
@@ -48,12 +51,12 @@ Exit 0: complete read or committed terminal observation; 3: terminal refusal;
 `;
 
 export function inboxArguments(args) {
-  if (!Array.isArray(args) || args.length > 70 || args.some(value => typeof value !== 'string' || value.includes('\0') || value.length > 4096) ||
+  if (!Array.isArray(args) || args.length > 70 || args.some(value => typeof value !== 'string' || value.includes('\0') || value.length > MAX_CONTINUATION) ||
       args.reduce((sum, value) => sum + Buffer.byteLength(value), 0) > 32 * 1024) throw operatorError('inbox_operator_argument_limit');
   const map = new Map(), flags = new Set();
   const values = ['--kind', '--url', '--tenant-id', '--repository-id', '--token-file', '--outcome-token-file', '--record', '--number',
     '--expected-version', '--read-through', '--expected-principal', '--expected-incarnation', '--after', '--expected-head',
-    '--limit', '--max-pages', '--max-output-bytes', '--timeout-ms'];
+    '--limit', '--max-pages', '--max-output-bytes', '--timeout-ms', '--continuation'];
   for (let i = 1; i < args.length; i++) {
     const flag = args[i];
     if (flags.has(flag) || map.has(flag)) throw operatorError('inbox_operator_duplicate_option');
@@ -61,12 +64,13 @@ export function inboxArguments(args) {
     if (!values.includes(flag)) throw operatorError('inbox_operator_unknown_option');
     const value = args[++i];
     if (value === undefined) throw operatorError('inbox_operator_missing_value');
+    if (flag !== '--continuation' && value.length > 4096) throw operatorError('inbox_operator_argument_limit');
     map.set(flag, value);
   }
   const raw = { operation: args[0], kind: map.get('--kind'), href: map.get('--url'),
     tenant: map.get('--tenant-id'), repository: map.get('--repository-id'), tokenFile: map.get('--token-file') };
   for (const [flag, field] of [['--record', 'record'], ['--outcome-token-file', 'outcomeTokenFile'], ['--expected-head', 'head'],
-    ['--expected-principal', 'expectedPrincipal'], ['--expected-incarnation', 'expectedIncarnation']]) {
+    ['--expected-principal', 'expectedPrincipal'], ['--expected-incarnation', 'expectedIncarnation'], ['--continuation', 'continuation']]) {
     if (map.has(flag)) raw[field] = map.get(flag);
   }
   for (const [flag, field] of [['--number', 'number'], ['--expected-version', 'expectedVersion'], ['--read-through', 'readThrough'],

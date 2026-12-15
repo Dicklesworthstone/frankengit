@@ -333,6 +333,14 @@ reconstructed at **that selected head**. It does not assert that the selected
 head is still the latest head after another writer publishes. Read current state
 explicitly when preparing a new action.
 
+The node emits `next_after` only after observing another matching thread.
+When following that cursor, the browser and the remote operator require a
+nonempty page with the same generation, forge-position root and outbox root.
+An empty continuation can mean visibility changed. The browser keeps the
+previous page and offers the same cursor for retry. Apply the filters again
+to start a new read with current visibility. A fresh read can legitimately
+return no matches.
+
 HTTP IDs and versions use integer tokens; clients must preserve full unsigned
 64-bit precision. MCP issue numbers, versions and continuation positions use
 decimal strings; its page `limit` is a bounded JSON integer from 1 through 100.
