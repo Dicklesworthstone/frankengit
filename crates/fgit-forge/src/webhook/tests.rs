@@ -334,3 +334,93 @@ fn webhook_event_filter() {
     assert!(!selected.matches("issue"));
     assert!(!selected.matches("release"));
 }
+
+#[test]
+fn ssrf_blocks_special_purpose_ipv6_ranges_with_public_twins() {
+    let policy = SsrfPolicy::STRICT;
+    for forbidden in [
+        "http://[64:ff9b:1::10.0.0.1]/hook", // RFC 8215 NAT64 local-use
+        "http://[64:ff9b:1:ffff::1]/hook",   // RFC 8215 NAT64 local-use
+        "http://[3fff::1]/hook",             // RFC 9637 documentation
+        "http://[3fff:0fff:ffff::1]/hook",   // RFC 9637 documentation upper bound
+        "http://[5f00::1]/hook",             // RFC 9602 SRv6 SIDs
+        "http://[2001:10::1]/hook",          // RFC 4843 ORCHID
+        "http://[2001:20::1]/hook",          // RFC 7343 ORCHIDv2
+        "http://[2001:2f:ffff::1]/hook",     // RFC 7343 ORCHIDv2 upper bound
+    ] {
+        let res = policy.validate_url(forbidden);
+        assert!(
+            matches!(res, Err(WebhookRefusal::SsrfBlocked { .. })),
+            "expected {forbidden} to be blocked as SsrfBlocked, got {res:?}"
+        );
+    }
+
+    // Permitted public twins right outside the blocked ranges:
+    for permitted in [
+        "http://[64:ff9b::93.184.216.34]/hook", // RFC 6052 well-known NAT64 embedding public IPv4
+        "http://[3fff:1000::1]/hook",           // Immediately outside 3fff::/20
+        "http://[2001:4860:4860::8888]/hook",   // Public IPv6 outside 2001:10..2f
+    ] {
+        assert!(
+            policy.validate_url(permitted).is_ok(),
+            "expected public twin {permitted} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn redirect_validation_rejects_ascii_control_chars_before_trimming() {
+    let policy = SsrfPolicy::STRICT;
+    let current = policy
+        .validate_url("https://example.com/api/v1/hook")
+        .unwrap();
+
+    for bad_location in [
+        "\r\nhttps://example.com/hook",
+        "\thttps://example.com/hook",
+        "https://example.com/hook\r\n",
+        "\0/api/v2/hook",
+        "/api/v2/hook\n",
+    ] {
+        let res = policy.validate_redirect(&current, bad_location);
+        assert!(
+            matches!(res, Err(WebhookRefusal::InvalidUrl(_))),
+            "expected control-char redirect {bad_location:?} to fail InvalidUrl, got {res:?}"
+        );
+    }
+
+    // Permitted twin without control characters (optional ASCII spaces trimmed):
+    let clean = policy
+        .validate_redirect(&current, " https://example.com/api/v2/hook ")
+        .expect("clean redirect without control chars must pass");
+    assert_eq!(clean.path_and_query(), "/api/v2/hook");
+}
+
+#[test]
+fn retry_schedule_extreme_durations_never_truncate_or_overflow() {
+    let huge = WebhookRetrySchedule {
+        max_attempts: 16,
+        initial_delay: Duration::MAX,
+        max_delay: Duration::MAX,
+    };
+    let d_max = huge.delay_for_attempt(16, 999);
+    assert!(
+        d_max >= Duration::from_secs(u64::MAX / 2),
+        "extreme delay must not wrap or truncate to zero, got {d_max:?}"
+    );
+
+    // Specifically test (u64::MAX ms + 1 ms), which previously truncated `as u64` to 0 ms!
+    let wrap_boundary = Duration::from_millis(u64::MAX) + Duration::from_millis(1);
+    let boundary_sched = WebhookRetrySchedule {
+        max_attempts: 5,
+        initial_delay: wrap_boundary,
+        max_delay: wrap_boundary,
+    };
+    let d_boundary = boundary_sched.delay_for_attempt(2, 7);
+    assert!(
+        d_boundary >= Duration::from_secs(1_000_000),
+        "u64::MAX+1 ms must never truncate to zero, got {d_boundary:?}"
+    );
+    assert_eq!(d_boundary, boundary_sched.delay_for_attempt(2, 7));
+    assert!(huge.delay_for_attempt(u32::MAX, 42) >= Duration::from_secs(u64::MAX / 2));
+}

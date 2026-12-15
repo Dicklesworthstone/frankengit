@@ -272,6 +272,10 @@ impl SsrfPolicy {
             );
             return self.is_safe_ipv4(v4);
         }
+        // NAT64 local-use prefix: 64:ff9b:1::/48 (RFC 8215, private/internal translation)
+        if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+            return false;
+        }
         // 6to4 prefix: 2002::/16 (RFC 3056)
         if segments[0] == 0x2002 {
             let v4 = Ipv4Addr::new(
@@ -298,8 +302,16 @@ impl SsrfPolicy {
         if (segments[0] & 0xff00) == 0xff00 {
             return false;
         }
-        // 2001:db8::/32 (documentation)
+        // 2001:db8::/32 (documentation, RFC 3849)
         if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+            return false;
+        }
+        // 3fff::/20 (documentation, RFC 9637)
+        if segments[0] == 0x3fff && (segments[1] & 0xf000) == 0x0000 {
+            return false;
+        }
+        // 5f00::/16 (SRv6 Segment Routing SIDs, RFC 9602)
+        if segments[0] == 0x5f00 {
             return false;
         }
         // 2001:0000::/32 (Teredo, RFC 4380)
@@ -308,6 +320,10 @@ impl SsrfPolicy {
         }
         // 2001:0002::/48 (Benchmarking, RFC 5180)
         if segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0x0000 {
+            return false;
+        }
+        // 2001:10::/28 and 2001:20::/28 (ORCHID / ORCHIDv2, RFC 4843 / RFC 7343)
+        if segments[0] == 0x2001 && matches!(segments[1] & 0xfff0, 0x0010 | 0x0020) {
             return false;
         }
         // fec0::/10 (deprecated site-local unicast, RFC 3879)
@@ -566,6 +582,13 @@ impl SsrfPolicy {
         current: &ValidatedWebhookUrl,
         location: &str,
     ) -> Result<ValidatedWebhookUrl, WebhookRefusal> {
+        // Check before trimming so CR/LF, tabs, and NUL bytes cannot be
+        // laundered into an apparently valid redirect target at this boundary.
+        if location.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(WebhookRefusal::InvalidUrl(
+                "control characters are not permitted in webhook redirect targets".into(),
+            ));
+        }
         let target = location.trim();
         if target.starts_with("http://") || target.starts_with("https://") {
             self.validate_url(target)
@@ -792,11 +815,10 @@ impl WebhookRetrySchedule {
             return Duration::ZERO;
         }
         let exp = (attempt - 1).min(10);
-        let factor = 1u64.checked_shl(exp - 1).unwrap_or(u64::MAX);
-        let base_millis = self.initial_delay.as_millis() as u64;
-        let exp_millis = base_millis
-            .saturating_mul(factor)
-            .min(self.max_delay.as_millis() as u64);
+        let factor = 1u128 << (exp - 1);
+        let base_millis = self.initial_delay.as_millis();
+        let max_millis = self.max_delay.as_millis();
+        let exp_millis = base_millis.saturating_mul(factor).min(max_millis);
 
         // Deterministic pseudorandom jitter in range [-20%, +20%]
         // Hash combination of seed and attempt:
@@ -804,10 +826,14 @@ impl WebhookRetrySchedule {
         let digest = fgit_crypto::sha256_digest(&hash_input);
         let rand_val = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
         // Map 0..u32::MAX to -200..+200 (representing -20.0% to +20.0%)
-        let jitter_permille = i64::from(rand_val % 401) - 200;
-        let delta = (exp_millis as i64 * jitter_permille) / 1000;
-        let final_millis = (exp_millis as i64 + delta).max(0) as u64;
-        Duration::from_millis(final_millis)
+        let jitter_permille = i128::from(rand_val % 401) - 200;
+        let exp_i128 = i128::try_from(exp_millis).unwrap_or(i128::MAX);
+        let delta = exp_i128.saturating_mul(jitter_permille) / 1000;
+        let final_millis = exp_i128.saturating_add(delta).max(0) as u128;
+        match u64::try_from(final_millis / 1000) {
+            Ok(secs) => Duration::new(secs, ((final_millis % 1000) as u32) * 1_000_000),
+            Err(_) => Duration::MAX,
+        }
     }
 }
 

@@ -116,6 +116,11 @@ fn ssrf_corpus_blocks_all_forbidden_ipv6_addresses() {
         "http://[::ffff:192.168.1.1]/",                   // IPv4-mapped private
         "http://[::ffff:169.254.169.254]/",               // IPv4-mapped metadata
         "http://[64:ff9b::127.0.0.1]/",                   // NAT64 prefix
+        "http://[64:ff9b:1::10.0.0.1]/",                  // NAT64 local-use prefix (RFC 8215)
+        "http://[3fff::1]/",                              // Documentation prefix (RFC 9637)
+        "http://[5f00::1]/",                              // SRv6 SID prefix (RFC 9602)
+        "http://[2001:10::1]/",                           // ORCHID (RFC 4843)
+        "http://[2001:20::1]/",                           // ORCHIDv2 (RFC 7343)
         "http://[2002:7f00:1::1]/",                       // 6to4 prefix embedding 127.0.0.1
         "http://[2002:0a00:0001::]/",                     // 6to4 prefix embedding 10.0.0.1
         "http://[100::1]/",                               // Discard-only prefix (RFC 6666)
@@ -291,6 +296,10 @@ fn ssrf_corpus_dns_rebinding_refused_typed_with_permitted_twin() {
         "::169.254.169.254",
         "::ffff:0:127.0.0.1",
         "64:ff9b::127.0.0.1",
+        "64:ff9b:1::10.0.0.1",
+        "3fff::1",
+        "5f00::1",
+        "2001:20::1",
         "2001:0:4136:e378:8000:63bf:3fff:fdd2",
     ];
     for target in rebound_targets {
