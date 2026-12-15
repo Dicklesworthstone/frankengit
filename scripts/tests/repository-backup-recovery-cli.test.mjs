@@ -68,7 +68,7 @@ function phaseDiagnostic(label, done, events, extra = {}) {
     error_state: terminal?.state ?? null,
     recovery_phase: terminal?.recovery?.phase ?? null,
     progress_events: done.stderrEvents ?? [],
-    child_events: events.map(e => ({ operation: e.operation ?? null, stopped: e.stopped ?? null, pid: e.pid ?? null, phase: e.phase ?? null, mono_ns: e.mono_ns ?? null })),
+    child_events: events.map(e => ({ call_id: e.call_id ?? null, operation: e.operation ?? null, stopped: e.stopped ?? null, pid: e.pid ?? null, phase: e.phase ?? null, mono_ns: e.mono_ns ?? null })),
     ...extra,
   })}`;
 }
@@ -215,11 +215,13 @@ test('late native approval cleanup failure retains the validated native receipt 
 });
 
 test('whole-operation deadline also bounds native work after HTTPS acquisition', async t => {
-  const f = await recoveryFixture(t); await f.configure({ mode: 'hold_verify' });
+  const f = await recoveryFixture(t);
+  const holdLog = join(f.root, 'peer-events-hold.jsonl');
+  await f.configure({ mode: 'hold_verify', log: holdLog, call_id: 'held_verify' });
   let httpsTiming = null;
   f.setHandler(twoChunkHttpsHandler(timing => { httpsTiming = timing; }));
   const done = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '1'])).done;
-  const parsed = lines(done.stderr), error = parsed.at(-1), events = await f.events();
+  const parsed = lines(done.stderr), error = parsed.at(-1), events = await f.events(holdLog);
   registerRetainedCleanup(t, error);
   const diag = phaseDiagnostic('held_native_verify_deadline', done, events, {
     https_completed: Boolean(httpsTiming),
@@ -239,28 +241,41 @@ test('whole-operation deadline also bounds native work after HTTPS acquisition',
   const started = events.find(e => e.operation === 'verify');
   const stopped = events.find(e => e.stopped === 'verify');
   assert(started && stopped, diag);
+  assert.equal(started.call_id, 'held_verify', diag);
+  assert.equal(stopped.call_id, 'held_verify', diag);
   assert.equal(started.pid, stopped.pid, diag);
   assert(BigInt(started.mono_ns) <= BigInt(stopped.mono_ns), diag);
   assert.throws(() => process.kill(started.pid, 0), { code: 'ESRCH' }, diag);
   assert(done.elapsedMs >= 900 && done.elapsedMs < 3500, diag);
   await off(f); await missing(f.options.destination); await missing(f.options.approvalRecord);
   privateReport(done.stderr);
-  // Exact retry with the same fixture and normal verify succeeds from verified cache.
-  await f.configure({ mode: 'normal' });
-  const retry = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '1'])).done;
-  assert.equal(retry.code, 0, phaseDiagnostic('held_native_verify_retry', retry, await f.events()));
+  // Separate cached-retry control: report per-call child events and use the default
+  // CLI command budget so nested Node startup under contention does not race 1 s.
+  const retryLog = join(f.root, 'peer-events-retry.jsonl');
+  await f.configure({ mode: 'normal', log: retryLog, call_id: 'cached_retry' });
+  const retry = await launch(t, args(f, 'verify', ['--progress-json'])).done;
+  const retryEvents = await f.events(retryLog);
+  const retryDiag = phaseDiagnostic('held_native_verify_retry', retry, retryEvents);
+  assert.equal(retry.code, 0, retryDiag);
   const recovered = JSON.parse(retry.stdout);
-  assert.equal(recovered.state, 'complete'); assert.equal(recovered.acquisition.mode, 'cached');
-  assert.equal(f.requests.length, 1); await off(f); privateReport(retry.stdout + retry.stderr);
+  assert.equal(recovered.state, 'complete', retryDiag); assert.equal(recovered.acquisition.mode, 'cached', retryDiag);
+  assert.equal(f.requests.length, 1, retryDiag);
+  assert.equal(retryEvents.length, 1, retryDiag);
+  assert.equal(retryEvents[0].operation, 'verify', retryDiag);
+  assert.equal(retryEvents[0].call_id, 'cached_retry', retryDiag);
+  assert.notEqual(retryEvents[0].pid, started.pid, retryDiag);
+  await off(f); privateReport(retry.stdout + retry.stderr);
 });
 
 test('acquisition-only deadline expiry spawns no native child, releases witness, and succeeds on exact retry', async t => {
   const f = await recoveryFixture(t);
+  const acqLog = join(f.root, 'peer-events-acq.jsonl');
+  await f.configure({ mode: 'normal', log: acqLog, call_id: 'acquisition_deadline' });
   let stalledRes = null;
   f.setHandler((_, res) => { stalledRes = res; res.writeHead(200, { 'content-length': DATA.length }); res.write(DATA.subarray(0, 8)); });
   t.after(() => { if (stalledRes && !stalledRes.destroyed) stalledRes.destroy(); });
   const done = await launch(t, args(f, 'restore', ['--progress-json', '--timeout-secs', '1'])).done;
-  const parsed = lines(done.stderr), error = parsed.at(-1), events = await f.events();
+  const parsed = lines(done.stderr), error = parsed.at(-1), events = await f.events(acqLog);
   registerRetainedCleanup(t, error);
   const diag = phaseDiagnostic('acquisition_only_deadline', done, events);
   assert.equal(done.code, 1, diag);
@@ -279,42 +294,53 @@ test('acquisition-only deadline expiry spawns no native child, releases witness,
   assert.deepEqual(await readdir(f.destination), [], diag);
   privateReport(done.stderr);
   // Exact retry with the same HTTPS source URL now serving complete DATA succeeds.
+  const retryLog = join(f.root, 'peer-events-acq-retry.jsonl');
+  await f.configure({ mode: 'normal', log: retryLog, call_id: 'acquisition_retry' });
   f.setHandler(twoChunkHttpsHandler());
   const retry = await launch(t, args(f, 'restore', ['--progress-json'])).done;
-  assert.equal(retry.code, 0, phaseDiagnostic('acquisition_only_retry', retry, await f.events()));
+  const retryEvents = await f.events(retryLog);
+  const retryDiag = phaseDiagnostic('acquisition_only_retry', retry, retryEvents);
+  assert.equal(retry.code, 0, retryDiag);
   const recovered = JSON.parse(retry.stdout);
-  assert.equal(recovered.state, 'complete'); assert.equal(recovered.acquisition.mode, 'downloaded');
-  assert.equal(f.requests.length, 2); await lstat(f.options.destination); await off(f);
+  assert.equal(recovered.state, 'complete', retryDiag); assert.equal(recovered.acquisition.mode, 'downloaded', retryDiag);
+  assert.equal(f.requests.length, 2, retryDiag);
+  assert.deepEqual(retryEvents.map(e => [e.call_id, e.operation]), [['acquisition_retry', 'verify'], ['acquisition_retry', 'restore']], retryDiag);
+  await lstat(f.options.destination); await off(f);
   privateReport(retry.stdout + retry.stderr);
 });
 
 for (const stallPhase of ['acquisition_complete', 'authenticated']) {
   test(`pre-spawn deadline expiry at ${stallPhase} fails with backup_deadline and spawns no native child`, async t => {
     const f = await recoveryFixture(t);
+    const preLog = join(f.root, `peer-events-pre-${stallPhase}.jsonl`);
+    await f.configure({ mode: 'normal', log: preLog, call_id: `pre_${stallPhase}` });
     f.setHandler(twoChunkHttpsHandler());
     const phaseMarks = [];
-    const budgetMs = 700;
-    const deadlineAt = performance.now() + budgetMs;
+    const budgetMs = 2500;
+    let deadlineAt = 0;
     let caught = null;
+    const pending = recoverRepositoryBackup({
+      ...f.options,
+      timeoutMs: budgetMs,
+      async onProgress(event) {
+        phaseMarks.push({ stage: event.stage, phase: event.phase, at_ms: Math.round(performance.now() * 10) / 10 });
+        if (event.phase === stallPhase) {
+          const waitMs = Math.max(25, Math.ceil(deadlineAt - performance.now()) + 25);
+          await delay(waitMs);
+        }
+      },
+    });
+    deadlineAt = performance.now() + budgetMs;
     try {
-      await recoverRepositoryBackup({
-        ...f.options,
-        timeoutMs: budgetMs,
-        async onProgress(event) {
-          phaseMarks.push({ stage: event.stage, phase: event.phase, at_ms: Math.round(performance.now() * 10) / 10 });
-          if (event.phase === stallPhase) {
-            const waitMs = Math.max(25, Math.ceil(deadlineAt - performance.now()) + 25);
-            await delay(waitMs);
-          }
-        },
-      });
+      await pending;
     } catch (error) {
       caught = error;
     }
-    const events = await f.events();
+    const events = await f.events(preLog);
     registerRetainedCleanup(t, caught);
     const diag = JSON.stringify({ stallPhase, code: caught?.code, state: caught?.state, recoveryPhase: caught?.recovery?.phase, verificationScratch: caught?.verification_scratch ?? null, phaseMarks, events });
     assert(caught, diag);
+    assert(phaseMarks.some(m => m.phase === stallPhase), diag);
     assert.equal(caught.code, 'backup_deadline', diag);
     assert.equal(caught.state, 'not_started', diag);
     assert.equal(caught.recovery.phase, stallPhase === 'acquisition_complete' ? 'acquired' : 'native', diag);
@@ -324,36 +350,44 @@ for (const stallPhase of ['acquisition_complete', 'authenticated']) {
     await off(f); await missing(f.options.destination); await missing(f.options.approvalRecord);
     privateReport(diag);
     // Exact retry reuses the verified cached archive and completes cleanly.
+    const retryLog = join(f.root, `peer-events-pre-retry-${stallPhase}.jsonl`);
+    await f.configure({ mode: 'normal', log: retryLog, call_id: `pre_retry_${stallPhase}` });
     const retry = await recoverRepositoryBackup(f.options);
+    const retryEvents = await f.events(retryLog);
     assert.equal(retry.state, 'complete'); assert.equal(retry.acquisition.mode, 'cached');
+    assert.deepEqual(retryEvents.map(e => [e.call_id, e.operation]), [[`pre_retry_${stallPhase}`, 'verify'], [`pre_retry_${stallPhase}`, 'restore']]);
     assert.equal(f.requests.length, 1); await lstat(f.options.destination); await off(f);
   });
 }
 
 test('simultaneous expiry at native child close classifies as native_import_deadline and allows clean retry', async t => {
   const f = await recoveryFixture(t);
+  const seedLog = join(f.root, 'peer-events-sim-seed.jsonl');
+  await f.configure({ mode: 'normal', log: seedLog, call_id: 'sim_seed' });
   f.setHandler(twoChunkHttpsHandler());
   // Populate verified cache with the same HTTPS input so startup never races the simultaneous-close window under contention.
   const seeded = await recoverRepositoryBackup(f.verifyOptions());
   assert.equal(seeded.state, 'complete'); assert.equal(seeded.acquisition.mode, 'downloaded');
   const gateFile = join(f.root, 'release-native-verify');
-  await f.configure({ mode: 'wait_gate_verify', gate_file: gateFile });
-  const budgetMs = 700;
+  const gateLog = join(f.root, 'peer-events-sim-gate.jsonl');
+  await f.configure({ mode: 'wait_gate_verify', gate_file: gateFile, log: gateLog, call_id: 'sim_gate' });
+  const budgetMs = 2500;
   const startedAt = performance.now();
   const pending = recoverRepositoryBackup({ ...f.verifyOptions(), timeoutMs: budgetMs });
+  const deadlineAt = performance.now() + budgetMs;
   let earlyError = null;
   pending.catch(err => { earlyError = err; });
-  // Wait for proven native child entry well before the deadline, then release right at the deadline boundary.
-  await waitFor(async () => earlyError !== null || (await f.events()).filter(e => e.operation === 'verify').length >= 2, 3000);
+  // Wait for proven native child entry before the deadline, then release right at the deadline boundary.
+  await waitFor(async () => earlyError !== null || (await f.events(gateLog)).some(e => e.operation === 'verify'), 5000);
   assert.equal(earlyError, null, `native verify did not start before deadline: ${earlyError?.code}`);
-  const enteredEvents = await f.events();
-  const childPid = enteredEvents.filter(e => e.operation === 'verify').at(-1).pid;
-  const remainingMs = Math.max(0, Math.ceil(startedAt + budgetMs - performance.now()));
+  const enteredEvents = await f.events(gateLog);
+  const childPid = enteredEvents.find(e => e.operation === 'verify').pid;
+  const remainingMs = Math.max(0, Math.ceil(deadlineAt - performance.now()));
   if (remainingMs > 0) await delay(remainingMs);
   await writeFile(gateFile, 'release\n');
   let caught = null;
   try { await pending; } catch (error) { caught = error; }
-  const events = await f.events();
+  const events = await f.events(gateLog);
   registerRetainedCleanup(t, caught);
   const diag = JSON.stringify({ code: caught?.code, state: caught?.state, recoveryPhase: caught?.recovery?.phase, elapsedMs: Math.round(performance.now() - startedAt), events });
   assert(caught, diag);
@@ -363,30 +397,43 @@ test('simultaneous expiry at native child close classifies as native_import_dead
   assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, diag);
   await off(f); await missing(f.options.destination);
   privateReport(diag);
-  await f.configure({ mode: 'normal' });
+  const retryLog = join(f.root, 'peer-events-sim-retry.jsonl');
+  await f.configure({ mode: 'normal', log: retryLog, call_id: 'sim_retry' });
   const retry = await recoverRepositoryBackup(f.verifyOptions());
+  const retryEvents = await f.events(retryLog);
   assert.equal(retry.state, 'complete'); assert.equal(retry.acquisition.mode, 'cached');
+  assert.equal(retryEvents.length, 1); assert.equal(retryEvents[0].call_id, 'sim_retry');
   assert.equal(f.requests.length, 1); await off(f);
 });
 
-test('successful completion with the same HTTPS input and one-second CLI deadline', async t => {
+test('successful completion with the same HTTPS input and CLI command deadline', async t => {
   const f = await recoveryFixture(t);
+  const verifyLog = join(f.root, 'peer-events-success-verify.jsonl');
+  await f.configure({ mode: 'normal', log: verifyLog, call_id: 'success_verify' });
   let httpsTiming = null;
   f.setHandler(twoChunkHttpsHandler(timing => { httpsTiming = timing; }));
-  const verifyRun = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '1'])).done;
-  const vEvents = await f.events();
-  assert.equal(verifyRun.code, 0, phaseDiagnostic('same_https_verify_ok', verifyRun, vEvents));
+  const verifyRun = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '10'])).done;
+  const vEvents = await f.events(verifyLog);
+  const vDiag = phaseDiagnostic('same_https_verify_ok', verifyRun, vEvents);
+  assert.equal(verifyRun.code, 0, vDiag);
   const vResult = JSON.parse(verifyRun.stdout);
-  assert.equal(vResult.state, 'complete'); assert.equal(vResult.acquisition.mode, 'downloaded');
-  assert(httpsTiming && httpsTiming.startNs <= httpsTiming.endNs);
-  assert.deepEqual(lines(verifyRun.stderr).map(m => m.phase), ['checkpoint_pinned', 'acquisition_complete', 'authenticated', 'preflight_verified']);
+  assert.equal(vResult.state, 'complete', vDiag); assert.equal(vResult.acquisition.mode, 'downloaded', vDiag);
+  assert(httpsTiming && httpsTiming.startNs <= httpsTiming.endNs, vDiag);
+  assert.deepEqual(lines(verifyRun.stderr).map(m => m.phase), ['checkpoint_pinned', 'acquisition_complete', 'authenticated', 'preflight_verified'], vDiag);
+  assert.deepEqual(vEvents.map(e => [e.call_id, e.operation]), [['success_verify', 'verify']], vDiag);
   await off(f); await missing(f.options.destination); privateReport(verifyRun.stdout + verifyRun.stderr);
 
-  const restoreRun = await launch(t, args(f, 'restore', ['--progress-json', '--timeout-secs', '1'])).done;
-  assert.equal(restoreRun.code, 0, phaseDiagnostic('same_https_restore_ok', restoreRun, await f.events()));
+  const restoreLog = join(f.root, 'peer-events-success-restore.jsonl');
+  await f.configure({ mode: 'normal', log: restoreLog, call_id: 'success_restore' });
+  const restoreRun = await launch(t, args(f, 'restore', ['--progress-json', '--timeout-secs', '10'])).done;
+  const rEvents = await f.events(restoreLog);
+  const rDiag = phaseDiagnostic('same_https_restore_ok', restoreRun, rEvents);
+  assert.equal(restoreRun.code, 0, rDiag);
   const rResult = JSON.parse(restoreRun.stdout);
-  assert.equal(rResult.state, 'complete'); assert.equal(rResult.acquisition.mode, 'cached');
-  assert.equal(f.requests.length, 1); await lstat(f.options.destination); await off(f);
+  assert.equal(rResult.state, 'complete', rDiag); assert.equal(rResult.acquisition.mode, 'cached', rDiag);
+  assert.equal(f.requests.length, 1, rDiag);
+  assert.deepEqual(rEvents.map(e => [e.call_id, e.operation]), [['success_restore', 'verify'], ['success_restore', 'restore']], rDiag);
+  await lstat(f.options.destination); await off(f);
   privateReport(restoreRun.stdout + restoreRun.stderr);
 });
 

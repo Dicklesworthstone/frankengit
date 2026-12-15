@@ -30,7 +30,7 @@ export async function recoveryFixture(t, format = 'sha256') {
     approval: f.approval, trustKey: f.trustKey, policy, witness, fg, verificationInstance: '11',
     destination: join(f.root, 'restored'), destinationInstance: '12', approvalRecord: join(f.root, 'restore-approval.json'),
     trustedLocal: true, maximumBytes: DATA.length, maximumAcquisitionBytes: DATA.length * 4, timeoutMs: 10000 };
-  const events = async () => { try { return (await readFile(log, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
+  const events = async (logPath = log) => { try { return (await readFile(logPath, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse); }
     catch (e) { if (e.code === 'ENOENT') return []; throw e; } };
   return { ...f, sign, witness, sourceFile, config, fg, log, configure, events, options,
     verifyOptions: () => { const { destination, destinationInstance, approvalRecord, ...rest } = options; return { ...rest, operation: 'verify' }; } };
@@ -40,6 +40,7 @@ export async function runNativeRecoveryPeer(configPath, args) {
   const config = JSON.parse(await readFile(configPath, 'utf8'));
   if (args[0] !== 'backup' || !['verify', 'restore'].includes(args[1])) process.exit(90);
   const operation = args[1], input = args[2], output = args[3], flags = {};
+  const callTag = typeof config.call_id === 'string' && config.call_id ? { call_id: config.call_id } : {};
   let entered = false;
   let termSignal = false;
   let resolveStopped = null;
@@ -50,7 +51,7 @@ export async function runNativeRecoveryPeer(configPath, args) {
     process.once('SIGTERM', () => {
       termSignal = true;
       if (entered) { resolveStopped?.(); return; }
-      appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'starting' }) + '\n')
+      appendFile(config.log, JSON.stringify({ ...callTag, stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'starting' }) + '\n')
         .finally(() => process.exit(92));
     });
   }
@@ -72,7 +73,7 @@ export async function runNativeRecoveryPeer(configPath, args) {
       || JSON.parse(bytes).TEST_ONLY_EXPECTED_COMPANION !== digest(lfs)) process.exit(96);
   }
   await lstat(join(config.witness, '.witness-lock')); // must be held through BOTH native commands
-  const record = { operation, input, output, maxObjects: flags['--max-objects'], maxBlobBytes: flags['--max-blob-bytes'], pid: process.pid, resume: Boolean(flags['--resume']),
+  const record = { ...callTag, operation, input, output, maxObjects: flags['--max-objects'], maxBlobBytes: flags['--max-blob-bytes'], pid: process.pid, resume: Boolean(flags['--resume']),
     approval: flags['--approval'], trustKey: flags['--trust-key'], envelope_sha256: digest(envelope), mono_ns: String(process.hrtime.bigint()),
     ...(lfs ? { lfs_archive: flags['--lfs-archive'], lfs_sha256: digest(lfs) } : {}) };
   // Publishing the entered-operation record lets the parent send SIGTERM.
@@ -83,7 +84,7 @@ export async function runNativeRecoveryPeer(configPath, args) {
   if (holdMode) {
     if (!termSignal) await stopped;
     clearInterval(keepalive);
-    await appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'held' }) + '\n');
+    await appendFile(config.log, JSON.stringify({ ...callTag, stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'held' }) + '\n');
     process.exit(92);
   }
   if (gateMode) {
@@ -94,7 +95,7 @@ export async function runNativeRecoveryPeer(configPath, args) {
     }
     clearInterval(keepalive);
     if (termSignal) {
-      await appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'gated' }) + '\n');
+      await appendFile(config.log, JSON.stringify({ ...callTag, stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'gated' }) + '\n');
       process.exit(92);
     }
   }
