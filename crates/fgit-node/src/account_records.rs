@@ -2232,7 +2232,7 @@ impl OneNode {
         let capacity_store = self
             .open_capacity_quota_store()
             .map_err(|e| AccountOperationRefusal::Transport(Box::new(e)))?;
-        let active_count_before = if let Some(ref store) = capacity_store {
+        let agent_cred_reservation = if let Some(ref store) = capacity_store {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(issued_at, |d| d.as_secs())
@@ -2247,8 +2247,8 @@ impl OneNode {
                 })
                 .count();
             let active_u64 = u64::try_from(active).unwrap_or(u64::MAX);
-            store
-                .check_agent_credential_cap(account.principal, active_u64)
+            let guard = store
+                .reserve_agent_credential_slot(account.principal, active_u64)
                 .map_err(|err| match err {
                     crate::capacity_quota::CapacityQuotaError::Refused(r) => {
                         AccountOperationRefusal::CapacityCapExceeded(r)
@@ -2259,7 +2259,7 @@ impl OneNode {
                         )))
                     }
                 })?;
-            Some(active_u64)
+            Some((guard, active_u64, now_secs))
         } else {
             None
         };
@@ -2292,10 +2292,23 @@ impl OneNode {
         if matches!(
             outcome.outcome,
             fgit_types::DecisionOutcome::Committed { .. }
-        ) && let (Some(store), Some(before)) = (capacity_store, active_count_before)
+        ) && let Some((guard, before, now_secs)) = agent_cred_reservation
         {
-            let _ =
-                store.record_active_agent_credentials(account.principal, before.saturating_add(1));
+            let live_active = match self.read_agent_credentials_in(request).await {
+                Ok(all) => {
+                    let active = all
+                        .iter()
+                        .filter(|c| {
+                            c.grant.sponsor == account.principal
+                                && !c.revoked
+                                && c.grant.expires_at > now_secs
+                        })
+                        .count();
+                    u64::try_from(active).unwrap_or(u64::MAX)
+                }
+                Err(_) => before.saturating_add(1),
+            };
+            let _ = guard.commit(live_active);
         }
         Ok(IssuedAccountAgentCredential {
             credential_id,

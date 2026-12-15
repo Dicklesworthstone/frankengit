@@ -21,7 +21,7 @@ use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE};
 use fgit_forge::event::attachment::AttachmentTarget;
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
 use fgit_forge::event::release::ReleaseAssetMeta;
-use fgit_forge::event::repository_access::RepositoryVisibility;
+use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
 use fgit_forge::{
     AccountNumber, AttachmentNumber, ExpectedVersion, IssueNumber, PrincipalTokenNumber,
     ReleaseNumber,
@@ -1262,4 +1262,363 @@ fn two_live_http_listeners_concurrent_pushes_never_overshoot_account_cap() {
     node_a.shutdown().unwrap();
     node_b.shutdown().unwrap();
     identity_node.shutdown().unwrap();
+}
+
+#[test]
+fn usage_endpoints_refuse_non_owner_and_collaborator_on_public_and_private_repos() {
+    let work = TempDir::new("usage-owner-only");
+    let cap_dir = work.path().join("capacity-state");
+    let id_dir = work.path().join("identity");
+    let repo_a_dir = work.path().join("repo-a");
+    let repo_b_dir = work.path().join("repo-b");
+
+    let id_cfg = IdentityAuthorityConfig::new(
+        id_dir.clone(),
+        TENANT,
+        IDENTITY_REPO,
+        GitHashAlgorithm::Sha1,
+    );
+    let identity_node = init_serving_repo(id_dir, IDENTITY_REPO, &cap_dir, None, None, None);
+    let alice_pat = create_account_and_pat(&identity_node, 1, ALICE, "alice", 1);
+    let bob_pat = create_account_and_pat(&identity_node, 2, BOB, "bob", 2);
+
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_A,
+        1,
+        RepositoryVisibility::Private,
+        "owner-only-a",
+    );
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_B,
+        1,
+        RepositoryVisibility::Private,
+        "owner-only-b",
+    );
+
+    let node_a = init_serving_repo(
+        repo_a_dir.clone(),
+        REPO_A,
+        &cap_dir,
+        Some(ALICE),
+        Some(&id_cfg),
+        None,
+    );
+    let node_b = init_serving_repo(
+        repo_b_dir,
+        REPO_B,
+        &cap_dir,
+        Some(ALICE),
+        Some(&id_cfg),
+        None,
+    );
+
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(500_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+    // Seed private REPO_B bytes in Alice's account ledger so any IDOR leak is detectable!
+    store
+        .admit_exact_write(
+            ALICE,
+            REPO_B,
+            fgit_node::StoredBytesBreakdown {
+                objects_bytes: 4_096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let mut srv_node = OneNode::open_existing(
+        NodeConfig::new(repo_a_dir, TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg.clone())
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            ),
+    )
+    .unwrap();
+    srv_node.bring_into_service_at_current_head().unwrap();
+    let route = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_node, services)
+        .unwrap()
+        .with_identity_authority(id_cfg)
+        .with_capacity_quota(CapacityQuotaConfig::new(cap_dir).with_fallback_account(ALICE));
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let _ = srv_node.serve_http_repositories_until_stopped(&listener, 4, vec![route], &|| {
+            Ok(stop_srv.load(Ordering::Acquire))
+        });
+        let _ = srv_node.shutdown();
+    });
+
+    let usage_paths = [
+        format!("{ROUTE_A}/api/v1/account/usage"),
+        format!("{ROUTE_A}/api/v1/usage"),
+        format!("{ROUTE_A}/ui/usage"),
+    ];
+    let repo_b_hex = REPO_B.to_string();
+
+    // 1. Private repo: stranger BOB -> 401 (no existence oracle), owner ALICE -> 200 (sees REPO_B).
+    for path in &usage_paths {
+        let (st_bob, _, body_bob) = http_raw(
+            addr,
+            "GET",
+            path,
+            &[("Authorization", &format!("Bearer {bob_pat}"))],
+            &[],
+        );
+        assert_eq!(st_bob, 401, "stranger on private {path} must get 401");
+        assert!(!body_bob.contains(&repo_b_hex));
+    }
+
+    // 2. Grant BOB Write collaborator on Private REPO_A: BOB STILL must get 403 Forbidden
+    //    on every usage endpoint (never disclose Alice's account caps or private REPO_B!).
+    let id_req = identity_node.request_context();
+    let (_, grant_out) = identity_node
+        .runtime()
+        .block_on(identity_node.grant_repository_collaborator_in(
+            &id_req,
+            &op_session(ALICE, "grant-bob-write-usage-test"),
+            REPO_A,
+            AccountNumber::try_new(2).unwrap(),
+            CollaboratorPermission::Write,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .expect("grant Bob write collaborator");
+    assert!(matches!(
+        grant_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    for path in &usage_paths {
+        let (st_bob, _, body_bob) = http_raw(
+            addr,
+            "GET",
+            path,
+            &[("Authorization", &format!("Bearer {bob_pat}"))],
+            &[],
+        );
+        assert_eq!(
+            st_bob, 403,
+            "write collaborator on private {path} must get 403 Forbidden, got {st_bob}: {body_bob}"
+        );
+        assert!(
+            !body_bob.contains(&repo_b_hex),
+            "usage refusal must never leak private REPO_B"
+        );
+    }
+
+    // 3. Switch REPO_A to Public: anonymous -> 401, authenticated non-owner BOB -> 403 Forbidden
+    //    (never leaks Alice's private REPO_B or account caps!), owner ALICE -> 200 OK!
+    let (_, pub_out) = identity_node
+        .runtime()
+        .block_on(identity_node.set_repository_visibility_in(
+            &id_req,
+            &op_session(ALICE, "public-usage-test"),
+            REPO_A,
+            RepositoryVisibility::Public,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .expect("set REPO_A public");
+    assert!(matches!(pub_out.outcome, DecisionOutcome::Committed { .. }));
+    for path in &usage_paths {
+        let (st_anon, _, body_anon) = http_raw(addr, "GET", path, &[], &[]);
+        assert_eq!(st_anon, 401, "anonymous on public {path} must get 401");
+        assert!(!body_anon.contains(&repo_b_hex));
+
+        let (st_bob, _, body_bob) = http_raw(
+            addr,
+            "GET",
+            path,
+            &[("Authorization", &format!("Bearer {bob_pat}"))],
+            &[],
+        );
+        assert_eq!(
+            st_bob, 403,
+            "non-owner on public {path} must get 403 Forbidden, got {st_bob}: {body_bob}"
+        );
+        assert!(
+            !body_bob.contains(&repo_b_hex),
+            "non-owner on public {path} must never see Alice's private REPO_B"
+        );
+
+        let (st_alice, _, body_alice) = http_raw(
+            addr,
+            "GET",
+            path,
+            &[("Authorization", &format!("Bearer {alice_pat}"))],
+            &[],
+        );
+        assert_eq!(
+            st_alice, 200,
+            "owner on public {path} must get 200 OK, got {st_alice}: {body_alice}"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
+    node_a.shutdown().unwrap();
+    node_b.shutdown().unwrap();
+    identity_node.shutdown().unwrap();
+}
+
+#[test]
+fn concurrent_agent_credential_issuance_never_overshoots_cap() {
+    let work = TempDir::new("concurrent-agent-cap");
+    let cap_dir = work.path().join("capacity-state");
+    let repo_dir = work.path().join("repo");
+
+    let node = init_serving_repo(repo_dir.clone(), REPO_A, &cap_dir, Some(ALICE), None, None);
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+    let _alice_pat = create_account_and_pat(&node, 1, ALICE, "alice", 1);
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                active_agent_credentials_cap: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Seed 1 active credential so only 1 slot remains before hitting cap = 2.
+    let now = now_secs();
+    let req = node.request_context();
+    let _cred1 = node
+        .runtime()
+        .block_on(node.create_account_agent_credential_in(
+            &req,
+            &op_session(ALICE, "conc-agent-1"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::try_new(1).unwrap(),
+                agent_principal: AGENT_1,
+                issued_at: now,
+                expires_at: now + 3600,
+                operations: ISSUES_READ | ISSUES_WRITE,
+                source_scope: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("1st credential admitted");
+
+    // Two separate OneNode handles racing to issue the 2nd and 3rd credentials concurrently.
+    let mut handle_a = OneNode::open_existing(
+        NodeConfig::new(repo_dir.clone(), TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            ),
+    )
+    .unwrap();
+    handle_a.bring_into_service_at_current_head().unwrap();
+    let mut handle_b = OneNode::open_existing(
+        NodeConfig::new(repo_dir, TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_capacity_quota(CapacityQuotaConfig::new(cap_dir).with_fallback_account(ALICE)),
+    )
+    .unwrap();
+    handle_b.bring_into_service_at_current_head().unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        let r = handle_a.request_context();
+        let res = handle_a
+            .runtime()
+            .block_on(handle_a.create_account_agent_credential_in(
+                &r,
+                &op_session(ALICE, "conc-agent-2"),
+                CreateAccountAgentCredentialRequest {
+                    account_number: AccountNumber::try_new(1).unwrap(),
+                    agent_principal: AGENT_2,
+                    issued_at: now,
+                    expires_at: now + 3600,
+                    operations: ISSUES_READ | ISSUES_WRITE,
+                    source_scope: None,
+                },
+                AdmissionLimits::default(),
+            ));
+        handle_a.shutdown().unwrap();
+        res
+    });
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        let r = handle_b.request_context();
+        let res = handle_b
+            .runtime()
+            .block_on(handle_b.create_account_agent_credential_in(
+                &r,
+                &op_session(ALICE, "conc-agent-3"),
+                CreateAccountAgentCredentialRequest {
+                    account_number: AccountNumber::try_new(1).unwrap(),
+                    agent_principal: AGENT_3,
+                    issued_at: now,
+                    expires_at: now + 3600,
+                    operations: ISSUES_READ | ISSUES_WRITE,
+                    source_scope: None,
+                },
+                AdmissionLimits::default(),
+            ));
+        handle_b.shutdown().unwrap();
+        res
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    let loser = match (r1, r2) {
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) => err,
+        (Ok(_), Ok(_)) => panic!("both concurrent issuances succeeded past cap=2"),
+        (Err(e1), Err(e2)) => {
+            panic!("neither concurrent issuance succeeded (e1={e1:?}, e2={e2:?})")
+        }
+    };
+    assert!(
+        matches!(
+            loser,
+            AccountOperationRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::ActiveAgentCredentials && r.cap_value == 2
+        ),
+        "losing concurrent issuance must receive typed ActiveAgentCredentials refusal, got {loser:?}"
+    );
+
+    let all = node
+        .runtime()
+        .block_on(node.read_agent_credentials_in(&node.request_context()))
+        .unwrap();
+    let active = all
+        .iter()
+        .filter(|c| c.grant.sponsor == ALICE && !c.revoked && c.grant.expires_at > now)
+        .count();
+    assert_eq!(
+        active, 2,
+        "live canonical active agent credentials must never exceed cap=2"
+    );
+    let view = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(view.active_agent_credentials, 2);
+
+    node.shutdown().unwrap();
 }

@@ -634,6 +634,16 @@ struct ActiveReservation {
     refined: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ActiveAgentCredentialReservation {
+    reservation_id: String,
+    pid: u32,
+    pid_start_ticks: u64,
+    pid_ns_inode: u64,
+    started_at_secs: u64,
+    account: PrincipalId,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AccountLedgerState {
     caps: AccountCapacityCaps,
@@ -753,12 +763,31 @@ impl AccountLedgerState {
             );
         }
     }
+    fn evaluate_all_repo_warnings(&mut self, now_secs: u64) {
+        if let Some(cap) = self.caps.repo_stored_bytes_cap {
+            let repos: Vec<(RepositoryId, u64)> = self
+                .repositories
+                .iter()
+                .map(|(&repo, breakdown)| (repo, breakdown.total()))
+                .collect();
+            for (repo, used) in repos {
+                self.record_warning(
+                    now_secs,
+                    CapacityCapKind::RepositorySize,
+                    Some(repo),
+                    used,
+                    cap,
+                );
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct LedgerDocument {
     accounts: BTreeMap<PrincipalId, AccountLedgerState>,
     reservations: BTreeMap<String, ActiveReservation>,
+    agent_credential_reservations: BTreeMap<String, ActiveAgentCredentialReservation>,
 }
 
 impl LedgerDocument {
@@ -773,6 +802,29 @@ impl LedgerDocument {
                 }
             }
         });
+        self.agent_credential_reservations.retain(|_, res| {
+            match check_process_liveness(res.pid, res.pid_start_ticks, res.pid_ns_inode, local_ns) {
+                ProcessLiveness::Alive => true,
+                ProcessLiveness::Dead => false,
+                ProcessLiveness::Unknown => {
+                    now_secs.saturating_sub(res.started_at_secs) < RESERVATION_TTL_SECS
+                }
+            }
+        });
+    }
+
+    fn in_flight_agent_credentials_for_account(
+        &self,
+        account: PrincipalId,
+        exclude_id: Option<&str>,
+    ) -> u64 {
+        let mut total = 0_u64;
+        for (id, res) in &self.agent_credential_reservations {
+            if res.account == account && exclude_id != Some(id.as_str()) {
+                total = total.saturating_add(1);
+            }
+        }
+        total
     }
 
     fn reserved_bytes_for_account(&self, account: PrincipalId, exclude_id: Option<&str>) -> u64 {
@@ -895,6 +947,18 @@ impl LedgerDocument {
                 res.repository,
                 res.reserved_bytes,
                 u8::from(res.refined),
+            );
+        }
+        for res in self.agent_credential_reservations.values() {
+            let _ = writeln!(
+                out,
+                "AGRES {} {} {} {} {} {}",
+                res.reservation_id,
+                res.pid,
+                res.pid_start_ticks,
+                res.pid_ns_inode,
+                res.started_at_secs,
+                res.account,
             );
         }
         out
@@ -1115,6 +1179,23 @@ impl LedgerDocument {
                     };
                     doc.reservations.insert(res.reservation_id.clone(), res);
                 }
+                ["AGRES", id, pid, ticks, ns, started, acct_s] => {
+                    let res = ActiveAgentCredentialReservation {
+                        reservation_id: (*id).to_owned(),
+                        pid: u32::try_from(parse_u64(pid)?).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid agent reservation pid",
+                            )
+                        })?,
+                        pid_start_ticks: parse_u64(ticks)?,
+                        pid_ns_inode: parse_u64(ns)?,
+                        started_at_secs: parse_u64(started)?,
+                        account: parse_principal(acct_s)?,
+                    };
+                    doc.agent_credential_reservations
+                        .insert(res.reservation_id.clone(), res);
+                }
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1238,6 +1319,25 @@ impl CapacityReservationGuard {
             if let Some(res) = doc.reservations.get_mut(&res_id) {
                 res.reserved_bytes = exact_delta_bytes;
                 res.refined = true;
+            } else {
+                // If an operator ledger repair or TTL reap cleared our phase-1
+                // row mid-quarantine, re-insert the refined reservation so
+                // concurrent admissions cannot overshoot the hard cap.
+                doc.reservations.insert(
+                    res_id.clone(),
+                    ActiveReservation {
+                        reservation_id: res_id.clone(),
+                        pid: std::process::id(),
+                        pid_start_ticks: current_pid_start_ticks(),
+                        pid_ns_inode: current_pid_ns_inode(),
+                        started_at_secs: now_secs,
+                        account,
+                        write_account: self.write_account,
+                        repository: repo,
+                        reserved_bytes: exact_delta_bytes,
+                        refined: true,
+                    },
+                );
             }
             Ok(Ok(()))
         })?;
@@ -1372,6 +1472,98 @@ impl Drop for CapacityReservationGuard {
     }
 }
 
+/// RAII cross-process reservation guard for a single in-flight sponsored agent
+/// credential issuance (`active_agent_credentials_cap`).
+///
+/// Prevents concurrent credential issuances from overshooting the account cap,
+/// and releases the reserved slot automatically on [`Drop`] if admission fails
+/// or is cancelled.
+#[derive(Debug)]
+pub struct AgentCredentialReservationGuard {
+    store: CapacityQuotaStore,
+    reservation_id: String,
+    account: PrincipalId,
+    active: bool,
+}
+
+impl AgentCredentialReservationGuard {
+    #[must_use]
+    pub fn reservation_id(&self) -> &str {
+        &self.reservation_id
+    }
+
+    #[must_use]
+    pub const fn account(&self) -> PrincipalId {
+        self.account
+    }
+
+    /// Settle the reservation after canonical credential issuance succeeds,
+    /// recording the updated live active credential count and evaluating
+    /// warning hysteresis.
+    pub fn commit(mut self, active_count: u64) -> io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let account = self.account;
+        let res_id = self.reservation_id.clone();
+        let daily = self.store.with_locked_ledger(|doc| {
+            let now_secs = now_unix_secs();
+            let now_ms = now_unix_ms();
+            let today = utc_date_string(now_secs);
+            doc.reap_dead_reservations(now_secs);
+            doc.agent_credential_reservations.remove(&res_id);
+            let st = doc.accounts.entry(account).or_default();
+            st.active_agent_credentials = active_count;
+            st.evaluate_all_warnings(now_secs, now_ms, None);
+            Ok(DailyUsageRecord {
+                date: today.clone(),
+                recorded_at: now_secs,
+                account,
+                breakdown: st.total_breakdown(),
+                accepted_writes_day: if st.daily_writes_date == today {
+                    st.daily_writes_count
+                } else {
+                    0
+                },
+                active_agent_credentials: st.active_agent_credentials,
+            })
+        })?;
+        self.active = false;
+        let _ = self.store.write_daily_record(&daily);
+        Ok(())
+    }
+
+    /// Explicitly release this reservation without committing (also invoked
+    /// automatically on [`Drop`]).
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let res_id = self.reservation_id.clone();
+        if self
+            .store
+            .with_locked_ledger(|doc| {
+                doc.agent_credential_reservations.remove(&res_id);
+                Ok(())
+            })
+            .is_err()
+        {
+            self.store.record_pending_release(res_id);
+        }
+    }
+}
+
+impl Drop for AgentCredentialReservationGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
 /// Errors returned by [`CapacityQuotaStore`].
 #[derive(Debug)]
 pub enum CapacityQuotaError {
@@ -1450,6 +1642,11 @@ impl CapacityQuotaStore {
             }) {
                 doc.reservations.remove(id);
             }
+            if doc.agent_credential_reservations.get(id).is_some_and(|r| {
+                r.pid == my_pid && r.pid_start_ticks == my_ticks && r.pid_ns_inode == my_ns
+            }) {
+                doc.agent_credential_reservations.remove(id);
+            }
         }
     }
 
@@ -1471,6 +1668,7 @@ impl CapacityQuotaStore {
             let st = doc.accounts.entry(account).or_default();
             st.caps = caps;
             st.evaluate_all_warnings(now_secs, now_ms, None);
+            st.evaluate_all_repo_warnings(now_secs);
             Ok(build_account_usage_view(doc, account, now_secs, now_ms))
         })
     }
@@ -1766,17 +1964,20 @@ impl CapacityQuotaStore {
         let outcome = self.with_locked_ledger(|doc| {
             let now_secs = now_unix_secs();
             let now_ms = now_unix_ms();
+            doc.reap_dead_reservations(now_secs);
+            let in_flight = doc.in_flight_agent_credentials_for_account(account, None);
+            let effective = current_active_count.saturating_add(in_flight);
             let st = doc.accounts.entry(account).or_default();
             st.active_agent_credentials = current_active_count;
             if let Some(cap) = st.caps.active_agent_credentials_cap
-                && current_active_count.saturating_add(1) > cap
+                && effective.saturating_add(1) > cap
             {
                 return Ok(Err(CapacityCapRefusal {
                     cap_kind: CapacityCapKind::ActiveAgentCredentials,
                     account,
                     repository: None,
                     cap_value: cap,
-                    current_usage: current_active_count,
+                    current_usage: effective,
                     reserved_bytes: 0,
                     request_size: 1,
                 }));
@@ -1786,6 +1987,62 @@ impl CapacityQuotaStore {
         })?;
         match outcome {
             Ok(()) => Ok(()),
+            Err(refusal) => Err(CapacityQuotaError::Refused(Box::new(refusal))),
+        }
+    }
+
+    /// Reserve one in-flight sponsored agent-credential slot under the
+    /// cross-process ledger lock BEFORE canonical admission so concurrent
+    /// credential issuances cannot overshoot `active_agent_credentials_cap`.
+    pub fn reserve_agent_credential_slot(
+        &self,
+        account: PrincipalId,
+        current_active_count: u64,
+    ) -> Result<AgentCredentialReservationGuard, CapacityQuotaError> {
+        let outcome = self.with_locked_ledger(|doc| {
+            let now_secs = now_unix_secs();
+            let now_ms = now_unix_ms();
+            doc.reap_dead_reservations(now_secs);
+            let in_flight = doc.in_flight_agent_credentials_for_account(account, None);
+            let effective = current_active_count.saturating_add(in_flight);
+            let st = doc.accounts.entry(account).or_default();
+            st.active_agent_credentials = current_active_count;
+            if let Some(cap) = st.caps.active_agent_credentials_cap
+                && effective.saturating_add(1) > cap
+            {
+                return Ok(Err(CapacityCapRefusal {
+                    cap_kind: CapacityCapKind::ActiveAgentCredentials,
+                    account,
+                    repository: None,
+                    cap_value: cap,
+                    current_usage: effective,
+                    reserved_bytes: 0,
+                    request_size: 1,
+                }));
+            }
+            st.evaluate_all_warnings(now_secs, now_ms, None);
+            let seq = RESERVATION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let reservation_id = format!("agres-{}-{seq}", std::process::id());
+            doc.agent_credential_reservations.insert(
+                reservation_id.clone(),
+                ActiveAgentCredentialReservation {
+                    reservation_id: reservation_id.clone(),
+                    pid: std::process::id(),
+                    pid_start_ticks: current_pid_start_ticks(),
+                    pid_ns_inode: current_pid_ns_inode(),
+                    started_at_secs: now_secs,
+                    account,
+                },
+            );
+            Ok(Ok(reservation_id))
+        })?;
+        match outcome {
+            Ok(reservation_id) => Ok(AgentCredentialReservationGuard {
+                store: self.clone(),
+                reservation_id,
+                account,
+                active: true,
+            }),
             Err(refusal) => Err(CapacityQuotaError::Refused(Box::new(refusal))),
         }
     }
@@ -1805,11 +2062,15 @@ impl CapacityQuotaStore {
             st.active_agent_credentials = active_count;
             st.evaluate_all_warnings(now_secs, now_ms, None);
             Ok(DailyUsageRecord {
-                date: today,
+                date: today.clone(),
                 recorded_at: now_secs,
                 account,
                 breakdown: st.total_breakdown(),
-                accepted_writes_day: st.daily_writes_count,
+                accepted_writes_day: if st.daily_writes_date == today {
+                    st.daily_writes_count
+                } else {
+                    0
+                },
                 active_agent_credentials: st.active_agent_credentials,
             })
         })?;
@@ -1899,11 +2160,15 @@ impl CapacityQuotaStore {
                 st.repositories.insert(repository_id, measured);
                 st.evaluate_all_warnings(now_secs, now_ms, Some(repository_id));
                 Some(DailyUsageRecord {
-                    date: today,
+                    date: today.clone(),
                     recorded_at: now_secs,
                     account,
                     breakdown: st.total_breakdown(),
-                    accepted_writes_day: st.daily_writes_count,
+                    accepted_writes_day: if st.daily_writes_date == today {
+                        st.daily_writes_count
+                    } else {
+                        0
+                    },
                     active_agent_credentials: st.active_agent_credentials,
                 })
             } else {
@@ -2007,6 +2272,14 @@ impl CapacityQuotaStore {
 
     /// Read all daily usage records recorded for `date` (`YYYY-MM-DD`, or today UTC).
     pub fn read_daily_records_raw(&self, date: Option<&str>) -> io::Result<String> {
+        if let Some(day) = date
+            && !is_valid_iso_date(day)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "daily usage date must be YYYY-MM-DD",
+            ));
+        }
         let path = self.daily_usage_file_path(date);
         match fs::read_to_string(&path) {
             Ok(text) => Ok(text),
@@ -2344,7 +2617,33 @@ fn read_bounded_regular_file(path: &Path) -> io::Result<String> {
     let file = File::open(path)?;
     let mut text = String::new();
     file.take(MAX_LEDGER_BYTES + 1).read_to_string(&mut text)?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_LEDGER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "capacity ledger exceeds bounded size ({} > {} bytes); run `fg quota reconcile ... --apply` or `fg quota repair-ledger` to quarantine and rebuild",
+                text.len(),
+                MAX_LEDGER_BYTES,
+            ),
+        ));
+    }
     Ok(text)
+}
+
+fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
+    let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
+    (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -3123,5 +3422,224 @@ mod tests {
         let json = refusal.to_json();
         assert!(json.contains("\"stored_usage\":0"), "{json}");
         assert!(json.contains("\"reserved_bytes\":1000"), "{json}");
+    }
+
+    #[test]
+    fn agent_credential_reservation_prevents_concurrent_cap_overshoot_and_releases_on_drop() {
+        let dir = ScratchDir::new("agent-cred-res");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    active_agent_credentials_cap: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let guard1 = store
+            .reserve_agent_credential_slot(ACCT, 1)
+            .expect("first concurrent issuance slot reserved");
+
+        // Second concurrent issuance must see 1 live + 1 in-flight == cap(2) and refuse!
+        let err = store
+            .reserve_agent_credential_slot(ACCT, 1)
+            .expect_err("second concurrent issuance must be refused");
+        let CapacityQuotaError::Refused(refusal) = err else {
+            panic!("expected typed refusal, got {err:?}");
+        };
+        assert_eq!(refusal.cap_kind, CapacityCapKind::ActiveAgentCredentials);
+        assert_eq!(refusal.current_usage, 2);
+        assert_eq!(refusal.cap_value, 2);
+
+        // `check_agent_credential_cap` must also account for the in-flight reservation.
+        assert!(matches!(
+            store.check_agent_credential_cap(ACCT, 1),
+            Err(CapacityQuotaError::Refused(ref r)) if r.cap_kind == CapacityCapKind::ActiveAgentCredentials
+        ));
+
+        // Dropping guard1 without commit immediately releases the reserved slot.
+        drop(guard1);
+
+        let guard2 = store
+            .reserve_agent_credential_slot(ACCT, 1)
+            .expect("slot released after drop");
+        guard2.commit(2).expect("commit updated active count");
+        let view = store.read_account_usage(ACCT).unwrap();
+        assert_eq!(view.active_agent_credentials, 2);
+    }
+
+    #[test]
+    fn refine_after_quarantine_reinserts_missing_reservation_after_ledger_reset() {
+        let dir = ScratchDir::new("refine-reinsert");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    account_stored_bytes_cap: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let mut g1 = store
+            .reserve_before_quarantine(ACCT, REPO_1, 10_000)
+            .unwrap();
+
+        // Simulate a ledger reset that wiped active RES rows while keeping caps.
+        let ledger_path = store.state_dir().join(LEDGER_FILE);
+        let original = fs::read_to_string(&ledger_path).unwrap();
+        let stripped: String = original
+            .lines()
+            .filter(|line| !line.starts_with("RES "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&ledger_path, stripped).unwrap();
+
+        g1.refine_after_quarantine(600)
+            .expect("refine succeeds and re-inserts refined reservation");
+
+        // Concurrent push for 500 bytes MUST see the re-inserted 600-byte reservation!
+        let mut g2 = store
+            .reserve_before_quarantine(ACCT, REPO_2, 10_000)
+            .unwrap();
+        let err = g2.refine_after_quarantine(500).unwrap_err();
+        let CapacityQuotaError::Refused(refusal) = err else {
+            panic!("expected AccountStoredBytes refusal, got {err:?}");
+        };
+        assert_eq!(refusal.cap_kind, CapacityCapKind::AccountStoredBytes);
+        assert_eq!(refusal.reserved_bytes, 600);
+        assert_eq!(refusal.current_usage, 600);
+        drop(g1);
+    }
+
+    #[test]
+    fn set_account_caps_re_evaluates_repository_size_warnings_for_existing_repos() {
+        let dir = ScratchDir::new("caps-repo-warn");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        store
+            .admit_exact_write(
+                ACCT,
+                REPO_1,
+                StoredBytesBreakdown {
+                    objects_bytes: 900,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let v1 = store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    repo_stored_bytes_cap: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            v1.warnings.iter().any(|w| {
+                w.cap_kind == CapacityCapKind::RepositorySize
+                    && w.repository == Some(REPO_1)
+                    && w.threshold == CapWarningThreshold::Percent80
+            }),
+            "lowering repo cap must emit RepositorySize 80% warning: {:?}",
+            v1.warnings
+        );
+
+        // Raise cap above 80% threshold -> re-arms 80% warning.
+        store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    repo_stored_bytes_cap: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Lower cap below usage -> fires both 80% and 100% warnings.
+        let v3 = store
+            .set_account_caps(
+                ACCT,
+                AccountCapacityCaps {
+                    repo_stored_bytes_cap: Some(800),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let repo_80_count = v3
+            .warnings
+            .iter()
+            .filter(|w| {
+                w.cap_kind == CapacityCapKind::RepositorySize
+                    && w.repository == Some(REPO_1)
+                    && w.threshold == CapWarningThreshold::Percent80
+            })
+            .count();
+        let repo_100_count = v3
+            .warnings
+            .iter()
+            .filter(|w| {
+                w.cap_kind == CapacityCapKind::RepositorySize
+                    && w.repository == Some(REPO_1)
+                    && w.threshold == CapWarningThreshold::Percent100
+            })
+            .count();
+        assert_eq!(repo_80_count, 2);
+        assert_eq!(repo_100_count, 1);
+    }
+
+    #[test]
+    fn daily_records_rollover_resets_stale_writes_and_rejects_path_traversal_date() {
+        let dir = ScratchDir::new("daily-rollover");
+        let store = CapacityQuotaStore::open(dir.path.clone()).unwrap();
+        let ledger_path = store.state_dir().join(LEDGER_FILE);
+        // Seed ledger with a stale prior-day write count of 42.
+        fs::write(
+            &ledger_path,
+            format!("{LEDGER_MAGIC}\nACCT {ACCT} - - - 60 - 2020-01-01 42 1\n"),
+        )
+        .unwrap();
+
+        store
+            .reconcile_repository(
+                ACCT,
+                REPO_1,
+                StoredBytesBreakdown {
+                    objects_bytes: 128,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let raw_after_reconcile = store.read_daily_records_raw(None).unwrap();
+        assert!(
+            raw_after_reconcile.contains("\"accepted_writes_day\":0"),
+            "reconcile must not copy stale prior-day writes into today's record: {raw_after_reconcile}"
+        );
+
+        store.record_active_agent_credentials(ACCT, 2).unwrap();
+        let raw_after_agent = store.read_daily_records_raw(None).unwrap();
+        assert!(
+            raw_after_agent.contains("\"accepted_writes_day\":0"),
+            "agent credential update must not copy stale prior-day writes into today's record: {raw_after_agent}"
+        );
+
+        // Reject path-traversal and malformed dates.
+        for bad in [
+            "../capacity-ledger.v1",
+            "2026/01/01",
+            "2026-13-01",
+            "2026-01-00",
+            "bad",
+        ] {
+            let err = store
+                .read_daily_records_raw(Some(bad))
+                .expect_err("malformed date must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "date={bad}");
+        }
     }
 }

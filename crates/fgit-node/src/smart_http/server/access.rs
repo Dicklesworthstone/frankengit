@@ -103,8 +103,16 @@ fn classify_route_policy(envelope: &Envelope<'_>, repository_route: &[u8]) -> Ro
         || suffix == "/ui/usage"
         || suffix == "/ui/usage/"
     {
+        // Account and repository usage views disclose account-wide caps,
+        // warnings, active agent credentials, and all owned repository IDs
+        // (including private repositories). Restrict owned repositories strictly
+        // to the repository owner (`Admin`): unauthorized callers on private
+        // repositories still get byte-identical `401 Unauthorized`, while
+        // non-owners and collaborators on public or private repositories get
+        // `403 Forbidden`. Owner GET requests remain permitted while `ReadOnly`
+        // or `Closing`.
         return RoutePolicy {
-            requirement: AccessRequirement::Read,
+            requirement: AccessRequirement::Admin,
             allow_anonymous_on_public: false,
         };
     }
