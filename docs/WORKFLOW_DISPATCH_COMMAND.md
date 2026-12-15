@@ -40,6 +40,57 @@ refuse the complete preflight instead of silently selecting a weaker meaning.
 Definitions whose compiled `on` list contains the selected event execute in raw
 path-byte order. Their jobs retain the existing dependency and step semantics.
 
+## Manual workflow parameters
+
+For `--event workflow_dispatch`, declarations under
+`on.workflow_dispatch.inputs` accept bounded string, boolean, and choice values.
+Pass each value with its exact repository workflow path:
+
+```sh
+fg workflow dispatch "$STORAGE" "$TENANT" "$REPOSITORY" refs/heads/main \
+  --trusted-local --event workflow_dispatch \
+  --workflow ci --input ci --input src \
+  --dispatch-input 'ci/release.yml:version=1.2.3' \
+  --dispatch-input 'ci/release.yml:publish_notes=false' \
+  --dispatch-input 'ci/release.yml:target=release' \
+  --run-parent /absolute/private/runs --run-id "$BATCH_ID" \
+  --expected-head "$SNAPSHOT_TOKEN" --expected-commit "$SOURCE_COMMIT"
+```
+
+These parameters are separate from `--input`, which still selects source files.
+`--dispatch-input-hex WORKFLOW_PATH_HEX:NAME=VALUE` supports byte-valued paths and
+paths containing the colon separator. The value after the first equals sign is
+preserved exactly, including further equals signs, colons, spaces, and newlines.
+There are at most 64 explicit values and 64 KiB of names, values, and unique
+workflow-path bytes across the batch; individual values are at most 8,192 bytes.
+
+Each selector must name a discovered, selected direct workflow child. Duplicate
+names, unknown workflows or inputs, missing required values, invalid booleans,
+disallowed choices, and exceeded environment/expansion budgets refuse the whole
+batch before its directory or any process is created. An unselected manual
+definition can still be inspected without supplying its required inputs.
+Parameterized definitions selected by a nonmanual event currently refuse.
+
+Use whole-value `${{ inputs.NAME }}` references in workflow, job, or step `env`
+mappings and quote environment expansions in scripts. Parameters never become
+script source or acquire credentials. See the
+[typed input contract](NATIVE_WORKFLOW_DISPATCH_INPUTS.md) for declarations,
+defaults, required-value rules, matrix/output composition, and supported types.
+
+Dispatch retains each fully bound immutable plan and passes that exact plan to
+its child, which verifies it against the pinned source blob. The manifest saves
+sorted typed values as hexadecimal under each selected definition's
+`dispatch_inputs` field. Every resolved input, including defaults and unused
+values, contributes to the graph commitment in the child attempt marker, journal
+scope, evidence and artifact provenance. Input values are retained ordinary
+data; this is not a secret channel. Existing parameter-free plans keep their
+original manifest and graph bytes.
+
+Recovery opens the original journal without recompiling source or rebinding
+parameters. Reusing an occupied batch ID still refuses, including when values
+have changed. A new parameter value never authorizes replay of an interrupted
+attempt.
+
 ## One source and one finite execution envelope
 
 The node opens one authenticated source snapshot and constructs one immutable
