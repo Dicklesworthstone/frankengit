@@ -386,14 +386,31 @@ def git_all_oids(git: transport.PinnedGit, git_dir: Path) -> set[str]:
     return {line.split()[0] for line in out.splitlines() if line.strip()}
 
 
+def corpus_refs(git: transport.PinnedGit, git_dir: Path) -> str:
+    # Include HEAD and preserve symbolic targets even when every OID agrees.
+    return git.run(["--git-dir", str(git_dir), "for-each-ref", "--include-root-refs",
+                    "--sort=refname", "--format=%(refname)%09%(objectname)%09%(symref)"])[1]
+
+
+def check_corpus_refs(listing: str, tip: str, *, cloned: bool) -> None:
+    """The dogfood fixture creates one branch, no tags and a symbolic HEAD."""
+    expected = f"HEAD\t{tip}\trefs/heads/main\nrefs/heads/main\t{tip}\t\n"
+    if cloned:
+        expected += (f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
+                     f"refs/remotes/origin/main\t{tip}\t\n")
+    if listing != expected:
+        stage = "clone" if cloned else "source"
+        raise transport.Incomplete(f"{stage} refs differ from the dogfood corpus")
+
+
 def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None):
     if dst.exists():
         raise transport.Incomplete("clone destination is not fresh")
     with transport.CloneMeter(exchange, record=record, replay=replay) as meter:
         _, _, _, elapsed = git.run(["clone", "--quiet", meter.url, str(dst)])
     _, _, _, fsck_ms = git.run(["fsck", "--strict", "--full"], cwd=dst)
-    tip = git.run(["rev-parse", "refs/heads/main"], cwd=dst)[1].strip()
-    if tip != expected_tip or git_all_oids(git, dst / ".git") != expected_oids:
+    check_corpus_refs(corpus_refs(git, dst / ".git"), expected_tip, cloned=True)
+    if git_all_oids(git, dst / ".git") != expected_oids:
         raise transport.Incomplete("clone differs from the pinned source closure")
     return dict(clone_ms=elapsed, fsck_ms=fsck_ms, requests_detail=meter.messages,
                 client_pack_bytes=transport.pack_bytes(dst / ".git/objects"),
@@ -518,6 +535,7 @@ def measure_all_targets(
     if not baseline_pack:
         raise transport.Incomplete("missing packed Git baseline")
     expected_tip = git.run(["rev-parse", "refs/heads/main"], cwd=src_sha1_git)[1].strip()
+    check_corpus_refs(corpus_refs(git, src_sha1_git), expected_tip, cloned=False)
 
     # Storage buckets per row for pass A1 and pass A2.
     samples_a1: dict[str, list[Sample]] = {r.row_id: [] for r in rows}
@@ -608,7 +626,7 @@ def measure_all_targets(
             record["fg_drain"] = cold.drain
             extra["PERF-002"].setdefault("observations", []).append(record)
         bucket["PERF-010"].append(amplification)
-        oracle_detail["PERF-001"] = "Fresh client and server, fsck, main tip and exact reachable OIDs"
+        oracle_detail["PERF-001"] = "Fresh client and server, fsck, exact installed refs and reachable OIDs"
         oracle_detail["PERF-002"] = (
             "HTTP response octets from discovery through clone over identical requests, excluding TCP/IP. "
             "The independently negotiated Git clone is a separate control."

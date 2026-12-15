@@ -64,8 +64,33 @@ def walk_files(path: Path):
 
 
 def pack_bytes(objects: Path) -> int | None:
-    sizes = [p.stat().st_size for p in (objects / "pack").glob("*.pack") if p.is_file()]
-    return sum(sizes) if sizes else None
+    """Count logical pack bytes once per inode, allowing a loose-only clone."""
+    directory = objects / "pack"
+    total = 0
+    seen = set()
+    try:
+        if not stat.S_ISDIR(objects.lstat().st_mode):
+            raise Incomplete("invalid objects directory")
+        try:
+            mode = directory.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(mode):
+            raise Incomplete("invalid pack directory")
+        # glob can silently turn a failed directory scan into a missing pack.
+        for entry in directory.iterdir():
+            if not entry.name.endswith(".pack"):
+                continue
+            st = entry.lstat()
+            if not stat.S_ISREG(st.st_mode) or not st.st_size:
+                raise Incomplete("invalid pack file")
+            key = (st.st_dev, st.st_ino)
+            if key not in seen:
+                seen.add(key)
+                total = checked_add(total, st.st_size)
+    except OSError as error:
+        raise Incomplete("could not measure pack files") from error
+    return total if seen else None
 
 
 def capture(argv, *, timeout=120, data=None, cwd=None, env=None):

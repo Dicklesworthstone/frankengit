@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,31 @@ class PerfTargetsUnitTests(unittest.TestCase):
             paired["requests_detail"] = altered
             with self.assertRaises(transport.Incomplete):
                 pt.paired_clone_percent(observation)
+
+    def test_corpus_ref_parity_includes_both_symbolic_heads_and_all_names(self):
+        for width in (40, 64):
+            tip = "a" * width
+            head = f"HEAD\t{tip}\trefs/heads/main\n"
+            main = f"refs/heads/main\t{tip}\t\n"
+            remote_head = f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
+            remote = f"refs/remotes/origin/main\t{tip}\t\n"
+            tag = f"refs/tags/alias\t{tip}\t\n"
+            source = head + main
+            clone = source + remote_head + remote
+            pt.check_corpus_refs(source, tip, cloned=False)
+            pt.check_corpus_refs(clone, tip, cloned=True)
+            for cloned, listing in ((False, source), (True, clone)):
+                for changed in (listing + tag, listing + main, listing.replace(main, tag),
+                                listing.replace(head, ""), listing.replace(head, f"HEAD\t{tip}\t\n"),
+                                listing.replace(head, head.replace("main", "other")),
+                                listing.replace(main, main.replace(tip, "b" * width))):
+                    with self.subTest(changed=changed), self.assertRaises(transport.Incomplete):
+                        pt.check_corpus_refs(changed, tip, cloned=cloned)
+            for changed in (source, clone.replace(remote_head, ""),
+                            clone.replace(remote_head, remote_head.replace("origin/main", "origin/other")),
+                            clone.replace(remote, remote.replace(tip, "b" * width))):
+                with self.subTest(changed=changed), self.assertRaises(transport.Incomplete):
+                    pt.check_corpus_refs(changed, tip, cloned=True)
 
     def test_interrupt_with_partial_request_reaps_listener_and_preserves_original_error(self):
         with socket.socket() as client:
@@ -215,6 +241,58 @@ class PerfTargetsUnitTests(unittest.TestCase):
             self.assertEqual(sizes["logical_bytes"], 409606)
             self.assertEqual(sizes["allocated_bytes"], sum(
                 p.stat().st_blocks * 512 for p in (large, objects / "pack/a.pack")))
+
+    def test_pack_cost_never_reports_a_partial_scan_or_counts_aliases_twice(self):
+        with tempfile.TemporaryDirectory() as root:
+            objects = Path(root)
+            pack = objects / "pack"
+            pack.mkdir()
+            (pack / "a.idx").write_bytes(b"index")
+            self.assertIsNone(transport.pack_bytes(objects))
+            (pack / "a.pack").write_bytes(b"abcdef")
+            (pack / "b.pack").write_bytes(b"xyz")
+            os.link(pack / "a.pack", pack / "alias.pack")
+            self.assertEqual(transport.pack_bytes(objects), 9)
+            with patch.object(Path, "iterdir", side_effect=PermissionError):
+                with self.assertRaises(transport.Incomplete):
+                    transport.pack_bytes(objects)
+
+            # Exercise the actual addition without allocating exabytes.
+            lstat = Path.lstat
+
+            def large_pack(path):
+                st = lstat(path)
+                if path.name in ("a.pack", "alias.pack"):
+                    fields = list(st)
+                    fields[stat.ST_SIZE] = 2**64 - 2
+                    return os.stat_result(fields)
+                return st
+
+            with patch.object(Path, "lstat", large_pack):
+                with self.assertRaisesRegex(transport.Incomplete, "overflow"):
+                    transport.pack_bytes(objects)
+
+    def test_malformed_pack_entries_are_not_loose_only_clones(self):
+        for kind in ("directory", "symlink", "dangling", "empty", "non-directory", "linked-directory"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as root:
+                objects = Path(root)
+                pack = objects / "pack"
+                if kind == "non-directory":
+                    pack.touch()
+                elif kind == "linked-directory":
+                    pack.symlink_to(objects)
+                else:
+                    pack.mkdir()
+                    (pack / "good.pack").write_bytes(b"abc")
+                    entry = pack / "bad.pack"
+                    if kind == "directory":
+                        entry.mkdir()
+                    elif kind == "empty":
+                        entry.touch()
+                    else:
+                        entry.symlink_to("good.pack" if kind == "symlink" else "absent.pack")
+                with self.assertRaises(transport.Incomplete):
+                    transport.pack_bytes(objects)
 
     def test_store_components_reconcile_without_a_second_count_of_linked_bytes(self):
         with tempfile.TemporaryDirectory() as root:
