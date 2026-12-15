@@ -100,18 +100,26 @@ impl PeerId {
     /// Parses a 64-character lowercase hex string into a `PeerId`.
     pub fn from_hex(hex: &str) -> Result<Self, FederationRefusal> {
         let trimmed = hex.trim();
-        if trimmed.len() != 64 {
+        let raw = trimmed.as_bytes();
+        if raw.len() != 64 {
             return Err(FederationRefusal::InvalidPeerId {
                 reason: "peer ID hex string must be exactly 64 characters",
             });
         }
+        let decode_nibble = |byte: u8| -> Result<u8, FederationRefusal> {
+            match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                _ => Err(FederationRefusal::InvalidPeerId {
+                    reason: "invalid hex character in peer ID",
+                }),
+            }
+        };
         let mut bytes = [0_u8; 32];
         for (i, byte) in bytes.iter_mut().enumerate() {
-            let chunk = &trimmed[i * 2..i * 2 + 2];
-            *byte =
-                u8::from_str_radix(chunk, 16).map_err(|_| FederationRefusal::InvalidPeerId {
-                    reason: "invalid hex character in peer ID",
-                })?;
+            let hi = decode_nibble(raw[i * 2])?;
+            let lo = decode_nibble(raw[i * 2 + 1])?;
+            *byte = (hi << 4) | lo;
         }
         Ok(Self(bytes))
     }
@@ -1570,5 +1578,44 @@ impl fmt::Display for FederationRefusal {
             ),
             Self::CodecError(err) => write!(formatter, "codec error: {err}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_id_hex_tests {
+    use super::{FederationRefusal, PeerId};
+
+    #[test]
+    fn peer_id_from_hex_never_panics_on_multibyte_utf8_and_enforces_canonical_lowercase() {
+        // 64-byte multi-byte UTF-8 inputs previously panicked slicing &trimmed[i*2..i*2+2]:
+        let straddle = format!("a€{}", "0".repeat(60));
+        assert_eq!(straddle.len(), 64);
+        assert!(matches!(
+            PeerId::from_hex(&straddle),
+            Err(FederationRefusal::InvalidPeerId { .. })
+        ));
+        let two_byte = "é".repeat(32);
+        assert_eq!(two_byte.len(), 64);
+        assert!(matches!(
+            PeerId::from_hex(&two_byte),
+            Err(FederationRefusal::InvalidPeerId { .. })
+        ));
+
+        // Sign-prefixed "+0" and uppercase hex must be refused:
+        let signed = "+0".repeat(32);
+        assert!(matches!(
+            PeerId::from_hex(&signed),
+            Err(FederationRefusal::InvalidPeerId { .. })
+        ));
+        let upper = "AB".repeat(32);
+        assert!(matches!(
+            PeerId::from_hex(&upper),
+            Err(FederationRefusal::InvalidPeerId { .. })
+        ));
+
+        // Permitted twin: canonical 64-char lowercase hex round-trips cleanly.
+        let valid = "ab".repeat(32);
+        let peer = PeerId::from_hex(&valid).expect("valid lowercase peer id hex");
+        assert_eq!(peer.to_hex(), valid);
     }
 }

@@ -1990,17 +1990,27 @@ fn get_str_vec(
 }
 
 fn parse_hex_ref(hex: &str) -> Result<RefName, AccountExportVerifyRefusal> {
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+    let raw = hex.as_bytes();
+    if raw.is_empty() || !raw.len().is_multiple_of(2) {
         return Err(AccountExportVerifyRefusal::InvalidManifest(format!(
             "invalid ref_hex {hex:?}"
         )));
     }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| {
-            AccountExportVerifyRefusal::InvalidManifest(format!("invalid hex in ref_hex {hex:?}"))
-        })?;
-        bytes.push(byte);
+    let decode_nibble = |byte: u8| -> Result<u8, AccountExportVerifyRefusal> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(AccountExportVerifyRefusal::InvalidManifest(format!(
+                "invalid hex in ref_hex {hex:?}"
+            ))),
+        }
+    };
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    for chunk in raw.chunks_exact(2) {
+        let hi = decode_nibble(chunk[0])?;
+        let lo = decode_nibble(chunk[1])?;
+        bytes.push((hi << 4) | lo);
     }
     RefName::try_new(&bytes).map_err(|_| {
         AccountExportVerifyRefusal::InvalidManifest("ref_hex did not form a valid RefName".into())
@@ -2014,4 +2024,26 @@ fn parse_git_oid(
     GitOid::from_hex(format, hex).map_err(|_| {
         AccountExportVerifyRefusal::InvalidManifest(format!("invalid {format:?} git OID {hex:?}"))
     })
+}
+
+#[cfg(test)]
+mod parse_hex_ref_tests {
+    use super::{AccountExportVerifyRefusal, parse_hex_ref};
+
+    #[test]
+    fn parse_hex_ref_rejects_multibyte_utf8_and_signed_hex_with_permitted_twin() {
+        for bad in ["a€", "éé", "+0+0", "616", ""] {
+            assert!(
+                matches!(
+                    parse_hex_ref(bad),
+                    Err(AccountExportVerifyRefusal::InvalidManifest(_))
+                ),
+                "expected InvalidManifest for {bad:?}"
+            );
+        }
+        // Permitted twin: hex for "refs/heads/main".
+        let main_hex = "726566732f68656164732f6d61696e";
+        let parsed = parse_hex_ref(main_hex).expect("valid ref_hex must decode");
+        assert_eq!(parsed.as_bytes(), b"refs/heads/main");
+    }
 }
