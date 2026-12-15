@@ -126,7 +126,7 @@ export function auditAccounting(expectedFiles, rawText) {
 export function selectConcurrency(scope, cores = availableParallelism()) {
   if (scope === 'browser') return Math.max(2, Math.min(4, cores));
   if (cores <= 4) return Math.max(2, cores);
-  return Math.min(12, Math.max(4, Math.floor(cores / 2)));
+  return Math.min(8, Math.max(4, Math.floor(cores / 2)));
 }
 
 async function main() {

@@ -350,8 +350,8 @@ test('auditAccounting and selectConcurrency enforce exact file coverage, counts 
   assert.equal(selectConcurrency('operator', 4), 4);
   assert.equal(selectConcurrency('operator', 8), 4);
   assert.equal(selectConcurrency('operator', 16), 8);
-  assert.equal(selectConcurrency('operator', 64), 12);
-  assert.equal(selectConcurrency('scripts', 64), 12);
+  assert.equal(selectConcurrency('operator', 64), 8);
+  assert.equal(selectConcurrency('scripts', 64), 8);
 });
 
 test('planted omitted file fails accounting despite runner exit 0 beside its permitted twin', { timeout: 20000 }, async t => {
