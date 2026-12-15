@@ -16,7 +16,8 @@ from prepare_operator_native import MAX_EXECUTABLE_BYTES, identity, prepare, str
 # These native suites report the executable they used in their own terminal.
 NATIVE_SUITES = {
     "suites-node-first_clone", "suites-node-incremental_fetch", "suites-node-tag_lifecycle",
-    "suites-repair-compaction_e2e", "suites-repair-storage_maintenance_e2e",
+    "suites-repair-compaction_e2e", "suites-repair-raptorq_hardening_e2e",
+    "suites-repair-storage_maintenance_e2e",
 }
 MAX_RECEIPT = 16 * 1024 * 1024
 MAX_LOG = 64 * 1024 * 1024

@@ -47,7 +47,6 @@ suites-policy-policy_rollout_replay	frankengit-fg043c-policy-evidence-vfrn	g5	an
 suites-policy-protected_refs_breakglass	frankengit-fg043c-policy-evidence-vfrn	g5	any	mechanism	static-check	frankengit-fg043c-policy-evidence-vfrn	direct	-	-
 suites-projection-projection_crash_rebuild	frankengit-fg093c-projection-evidence-5qky	g2	linux	mechanism	cargo-test-wrapper	frankengit-fg093c-projection-evidence-5qky	direct	-	-
 suites-projection-projection_substrate	frankengit-fg093c-projection-evidence-5qky	g2	linux	mechanism	cargo-test-wrapper	frankengit-fg093c-projection-evidence-5qky	direct	-	-
-suites-raptorq-raptorq_failure_domain	frankengit-fg077-raptorq-permeation-2zav.1	g3	linux	fault	cargo-test-wrapper,e2e-binary	frankengit-fg077-raptorq-permeation-2zav.1	direct	-	-
 suites-recovery-doctor_evidence	frankengit-fg051b-doctor-evidence-hpw5	g6	linux	mechanism	e2e-binary,cargo-test-wrapper	frankengit-fg051b-doctor-evidence-hpw5	direct	-	-
 suites-recovery-recovery_incident_matrix	frankengit-fg033c-recovery-campaign-q7v	g3	linux	fault	cargo-test-wrapper	frankengit-fg033c-recovery-campaign-q7v	direct	-	-
 suites-release-compat_ledger	frankengit-fg090-compat-ledger-u9y9	g6	linux	mechanism	e2e-binary,cargo-test-wrapper	frankengit-fg090-compat-ledger-u9y9	direct	-	-
@@ -55,6 +54,7 @@ suites-release-dsr_policy_hygiene	frankengit-fg035-dsr-release-crz.1	g6	any	mech
 suites-release-dsr_release_contract	frankengit-fg035-dsr-release-crz	g6	linux	mechanism	cargo-test-wrapper	frankengit-fg035b-dsr-evidence-c6l	shared	child_blocker_evidence: fg035b is a direct blocking dependency of fg035 covering the DSR release contract	frankengit-fxol
 suites-release-fast_lane_baseline	frankengit-root-doctrine-x2mv.4.82	g0	linux	mechanism	cargo-test-wrapper,e2e-binary	frankengit-root-doctrine-x2mv.4.82	direct	-	-
 suites-repair-compaction_e2e	frankengit-root-doctrine-x2mv.4.87	g3	linux	mechanism	e2e-binary	frankengit-root-doctrine-x2mv.4.87	direct	-	-
+suites-repair-raptorq_hardening_e2e	frankengit-fg077-raptorq-permeation-2zav.1	g3	linux	fault	e2e-binary	frankengit-fg077-raptorq-permeation-2zav.1	direct	-	-
 suites-repair-scrub_scheduler	frankengit-fg078-scrub-scheduler-k57b	g3	linux	mechanism	cargo-test-wrapper	frankengit-fg078-scrub-scheduler-k57b	direct	-	-
 suites-repair-storage_maintenance_e2e	frankengit-root-doctrine-x2mv.4.86	g3	linux	mechanism	e2e-binary	frankengit-root-doctrine-x2mv.4.10	shared	related_storage_maintenance_campaign: x2mv.4.10 storage maintenance E2E exercises the GC/compaction/scrub custody gated by x2mv.4.86	frankengit-fxol
 suites-runner-hostile_corpus	frankengit-fg034b-ci-corpus-kzi	g4	linux	security	cargo-test-wrapper	frankengit-fg034b-ci-corpus-kzi	direct	-	-

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -26,11 +27,13 @@ import time
 import unittest
 from pathlib import Path
 
+from single_node_campaign import NATIVE_SUITES
 from verify_release_single_node import (
     BINDINGS_COLUMNS,
     BINDINGS_HEADER,
     FG091_BEAD_ID,
     ProfileValidationError,
+    _scan_script_metadata,
     derive_suite_id,
     detect_host_target,
     load_beads_jsonl,
@@ -1357,6 +1360,185 @@ fge_phase teardown
             receipt.write_text("".join(json.dumps(r) + "\n" for r in rec_rows), encoding="utf-8")
             with self.assertRaisesRegex(CampaignError, "child_script"):
                 validate_receipt(receipt, root, manifest, "single-node", bindings=bindings)
+
+    def test_raptorq_hardening_reconciliation_and_move_without_binding_update_refused(self) -> None:
+        """Verify FG-077.1 reconciliation to repair/raptorq_hardening_e2e.sh and negative controls
+        for moving the script without updating its reviewed binding or declaring dual fge_kind."""
+        e2e = REPO_ROOT / "scripts/e2e"
+        manifest = parse_manifest(e2e / "manifests/single-node.tsv")
+        bindings = parse_suite_bindings(e2e / "manifests/single-node.bindings.tsv")
+        owner = "frankengit-fg077-raptorq-permeation-2zav.1"
+        sid = "suites-repair-raptorq_hardening_e2e"
+        rel = "scripts/e2e/suites/repair/raptorq_hardening_e2e.sh"
+
+        rows = [r for r in manifest if r.owning_bead == owner and r.classification == "required"]
+        self.assertEqual(
+            [(r.suite_id, r.gate, r.script_path, r.targets, r.proof_class, r.expected_terminal) for r in rows],
+            [(sid, "g3", rel, "linux", "fault", "pass")],
+        )
+        self.assertIn(sid, NATIVE_SUITES)
+        self.assertIn(sid, bindings)
+        binding = bindings[sid]
+        self.assertEqual(binding.owning_bead, owner)
+        self.assertEqual(binding.expected_evidence_kinds, ("e2e-binary",))
+        self.assertEqual(binding.attribution_kind, "direct")
+        self.assertEqual(binding.script_bead, owner)
+
+        has_init, lit_kinds, dyn_kind, lit_beads, dyn_bead = _scan_script_metadata(REPO_ROOT / rel)
+        self.assertTrue(has_init)
+        self.assertEqual(lit_kinds, ["e2e-binary"])
+        self.assertFalse(dyn_kind)
+        self.assertEqual(lit_beads, [owner])
+        self.assertFalse(dyn_bead)
+
+        # Negative control 1: moving the repair script without updating its manifest/binding refuses.
+        with tempfile.TemporaryDirectory(prefix="fg-d00k-move-") as tmp:
+            root = Path(tmp)
+            paths = build_fixture_workspace(root)
+            repair = root / rel
+            repair.parent.mkdir(parents=True, exist_ok=True)
+            paths["suite_a"].rename(repair)
+            repair.write_text(
+                repair.read_text().replace(
+                    "fge_context bead frankengit-owner-a",
+                    "fge_context bead frankengit-owner-a",
+                ).replace(
+                    "fge_phase assert",
+                    'fge_context fg_digest "$(fge_digest_file "$FG_BIN")"\nfge_phase assert',
+                ),
+                encoding="utf-8",
+            )
+            repair.chmod(0o755)
+            paths["manifest"].write_text(
+                paths["manifest"].read_text().replace("suites-alpha-check_a", sid)
+                .replace("alpha/check_a.sh", "repair/raptorq_hardening_e2e.sh")
+                .replace("\tmechanism\tpass", "\tfault\tpass", 1),
+                encoding="utf-8",
+            )
+            paths["bindings"].write_text(
+                paths["bindings"].read_text().replace("suites-alpha-check_a", sid)
+                .replace("\tmechanism\t", "\tfault\t", 1),
+                encoding="utf-8",
+            )
+            # Because suites-repair-raptorq_hardening_e2e is in NATIVE_SUITES, omitting
+            # --diagnostic-fg refuses with candidate_missing before running suites.
+            no_fg = self.diagnostic(root, code=1)
+            self.assertEqual(no_fg["refusal_cause"], "candidate_missing")
+            self.assertEqual(no_fg["suites_passed"], 0)
+
+            diag_args = (
+                "--diagnostic-fg",
+                sys.executable,
+                "--diagnostic-sha256",
+                sha256_file(Path(sys.executable)),
+            )
+            # Clean reconciled fixture with pinned executable passes and records fg_digest.
+            ok_rec = self.diagnostic(root, *diag_args, code=0)
+            self.assertEqual(ok_rec["outcome"], "pass")
+            self.assertEqual(ok_rec["suites_passed"], 2)
+
+            # Move the script inside repair without updating manifest/binding -> refused before execution.
+            moved = repair.with_name("raptorq_moved.sh")
+            repair.rename(moved)
+            moved_rec = self.diagnostic(root, *diag_args, code=1)
+            self.assertEqual(moved_rec["refusal_cause"], "manifest_unregistered")
+            self.assertEqual(moved_rec["suites_missing"], 1)
+            self.assertEqual(moved_rec["suites_passed"], 0)
+            moved.rename(repair)
+
+            # Negative control 2: dual fge_kind on a required script refuses with evidence_kind_mismatch.
+            repair.write_text(
+                repair.read_text().replace(
+                    "fge_kind e2e-binary",
+                    "fge_kind e2e-binary\nfge_kind cargo-test-wrapper",
+                ),
+                encoding="utf-8",
+            )
+            dual_rec = self.diagnostic(root, *diag_args, code=1)
+            self.assertEqual(dual_rec["outcome"], "refused")
+            self.assertEqual(dual_rec["refusal_cause"], "evidence_kind_mismatch")
+            self.assertEqual(dual_rec["suites_passed"], 0)
+
+    def test_single_node_profile_discovery_has_zero_unregistered_and_matches_doc_inventory(self) -> None:
+        """Live single-node discovery has zero unregistered suites, preserves the 6 still-absent
+        required obligations, and agrees exactly with docs/SINGLE_NODE_RELEASE_PROFILE.md."""
+        e2e = REPO_ROOT / "scripts/e2e"
+        manifest = parse_manifest(e2e / "manifests/single-node.tsv")
+        required = [r for r in manifest if r.classification == "required"]
+        optional = [r for r in manifest if r.classification == "optional"]
+        self.assertEqual(len(required), 58)
+        self.assertEqual(len({r.owning_bead for r in required}), 45)
+
+        proc = subprocess.run(
+            [e2e / "run_all.sh", "--profile", "single-node", "--list"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("unregistered:[]", proc.stderr)
+        self.assertNotIn("suites-raptorq-raptorq_failure_domain", proc.stderr)
+        for absent in (
+            "suites-adr-adr0010_reconciliation",
+            "suites-policy-degradation_matrix",
+            "suites-recovery-doctor_evidence",
+            "suites-release-compat_ledger",
+            "suites-release-fast_lane_baseline",
+            "suites-workflow-merge_queue_races",
+        ):
+            self.assertIn(absent, proc.stderr)
+
+        claimed = sorted({r.script_path.split("/")[3] for r in required})
+        all_dirs = sorted(p.name for p in (e2e / "suites").iterdir() if p.is_dir())
+        unclaimed = sorted(set(all_dirs) - set(claimed))
+        self.assertNotIn("raptorq", claimed)
+        self.assertIn("raptorq", unclaimed)
+
+        doc = (REPO_ROOT / "docs/SINGLE_NODE_RELEASE_PROFILE.md").read_text(encoding="utf-8")
+        self.assertIn(
+            f"declares {len(required)} required campaigns covering 45 kept owners and records {len(optional)} optional entries.",
+            doc,
+        )
+        m_c = re.search(r"### Claimed Areas \((\d+)\)\n\n([^\n]+)", doc)
+        m_u = re.search(r"### Unclaimed Areas \((\d+)\) and Reasons\n(.*?)\n## 5\.", doc, re.S)
+        self.assertIsNotNone(m_c)
+        self.assertIsNotNone(m_u)
+        doc_claimed = sorted(re.findall(r"`([^`]+)`", m_c.group(2)))
+        doc_unclaimed = sorted({
+            a
+            for line in m_u.group(2).splitlines()
+            if line.startswith("| `")
+            for a in re.findall(r"`([^`]+)`", line.split("|")[1])
+        })
+        self.assertEqual(int(m_c.group(1)), len(claimed))
+        self.assertEqual(doc_claimed, claimed)
+        self.assertEqual(int(m_u.group(1)), len(unclaimed))
+        self.assertEqual(doc_unclaimed, unclaimed)
+
+    def test_fgit_ssh_ucr22_declares_wrapper_metadata_distinct_from_live_ssh_suites(self) -> None:
+        """UCR-22 consumer script declares lib.sh cargo-test-wrapper metadata under its own owner,
+        distinct from live SSH multi-repo routing and required SSH transport security."""
+        manifest = parse_manifest(REPO_ROOT / "scripts/e2e/manifests/single-node.tsv")
+        by_id = {r.suite_id: r for r in manifest}
+        ucr = by_id["suites-transport-fgit_ssh_ucr22"]
+        multi = by_id["suites-transport-ssh_multi_repo_routing"]
+        sec = by_id["suites-transport-ssh_transport_security"]
+        self.assertEqual(ucr.owning_bead, "frankengit-fos-ucr-22-0ht")
+        self.assertEqual(ucr.classification, "optional")
+        self.assertEqual(multi.owning_bead, "frankengit-root-doctrine-x2mv.1.3")
+        self.assertEqual(multi.classification, "optional")
+        self.assertEqual(sec.owning_bead, "frankengit-fg047b-ssh-security-m9rr")
+        self.assertEqual(sec.classification, "required")
+
+        has_init, lit_kinds, dyn_kind, lit_beads, dyn_bead = _scan_script_metadata(
+            REPO_ROOT / ucr.script_path
+        )
+        self.assertTrue(has_init)
+        self.assertEqual(lit_kinds, ["cargo-test-wrapper"])
+        self.assertFalse(dyn_kind)
+        self.assertEqual(lit_beads, ["frankengit-fos-ucr-22-0ht"])
+        self.assertFalse(dyn_bead)
 
 
 if __name__ == "__main__":

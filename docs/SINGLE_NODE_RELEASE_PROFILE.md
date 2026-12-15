@@ -40,24 +40,25 @@ No other FG-091 blocker is excluded. All 16 single-node blockers that were open 
 
 `scripts/e2e/run_all.sh --profile single-node` enforces set equality on every top-level suite directory under `scripts/e2e/suites/` that contains at least one `required` row in [`scripts/e2e/manifests/single-node.tsv`](../scripts/e2e/manifests/single-node.tsv).
 
-### Claimed Areas (29)
+### Claimed Areas (28)
 
-`account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `policy`, `projection`, `raptorq`, `recovery`, `release`, `repair`, `runner`, `security`, `transport`, `treefs`, `wire`, `workflow`.
+`account_security`, `adr`, `agent`, `authority`, `calm`, `checker`, `constitution`, `crypto`, `deflate`, `diff`, `doc`, `forge`, `git-object`, `harness`, `license`, `node`, `obligations`, `policy`, `projection`, `recovery`, `release`, `repair`, `runner`, `security`, `transport`, `treefs`, `wire`, `workflow`.
 
-The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 58 required campaigns covering 45 kept owners and records 104 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
+The [manifest](../scripts/e2e/manifests/single-node.tsv) declares 58 required campaigns covering 45 kept owners and records 113 optional entries. The runner checks every discovered `.sh` in claimed areas. A rename without a matching manifest change produces both a missing ID and an unregistered ID. Run `scripts/e2e/run_all.sh --profile single-node --list` to check the sets without starting any suite.
 
-The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) runs under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
+The required [root-last compaction campaign](../scripts/e2e/suites/repair/compaction_e2e.sh) and [RaptorQ failure-domain hardening campaign](../scripts/e2e/suites/repair/raptorq_hardening_e2e.sh) run under `repair`. The [layer campaign](../scripts/e2e/suites/checker/layer_constitution_gate.sh) checks the real layer report and the build DAG. The [decision campaign](../scripts/e2e/suites/constitution/settled_decisions_gate.sh) checks OD-1 and OD-4 against the lock and registries. The [runtime campaign](../scripts/e2e/suites/obligations/runtime_evidence.sh) distinguishes supervised cancellation on an owned LabRuntime from a production task's cancelled outcome. Production-executor AppSpec startup remains outside that evidence.
 
-### Unclaimed Areas (37) and Reasons
+### Unclaimed Areas (41) and Reasons
 
 | Area(s) | Reason Not Claimed by `single-node` |
 | --- | --- |
 | `git-lfs` | Excluded by owner ruling (`frankengit-fg053-lfs-i3h` non-claim). |
 | `compaction` | The separate protocol suite is optional. The required persisted-node campaign lives in `repair`. |
-| `federation` | Multi-node federation is outside single-node scope. |
+| `raptorq` | The separate microsegment and drill suites are optional. The required failure-domain hardening campaign lives in `repair`. |
+| `federation`, `hosted` | Multi-node federation and hosted control-plane topologies are outside the single-node profile. |
 | `benchmark`, `statistics` | Performance and statistical benchmark campaigns run on dedicated benchmark hardware/lanes rather than the functional single-node gate. |
-| `browser`, `ftui`, `mcp`, `operator`, `packages`, `product`, `smokes`, `workspace` | UI, operator, TUI, MCP, and exploratory smoke suites are governed by their own lanes (`operator`, `e2e`) rather than FG-091's 45-owner set. |
-| `admission`, `chronicle`, `claims`, `codec`, `evidence`, `fabric`, `graph`, `lab`, `model`, `object-fabric`, `objectstore`, `oracle`, `pack`, `proof`, `quota`, `resource`, `schema`, `search`, `storage`, `tier-a`, `toolchain`, `txn`, `verify`, `witness` | Subsystem-internal or separate-lane verification suites (`proof`, `tier-a`, `lab-admission`, unit/model lanes) whose parent FG-091 release obligations are gated through the 45 kept owners above. |
+| `browser`, `ftui`, `mcp`, `operator`, `packages`, `porcelain`, `product`, `smokes`, `workspace` | UI, operator, TUI, MCP, porcelain CLI, and exploratory smoke suites are governed by their own lanes (`operator`, `e2e`) rather than FG-091's 45-owner set. |
+| `admission`, `bisection`, `chronicle`, `claims`, `codec`, `evidence`, `fabric`, `graph`, `lab`, `model`, `object-fabric`, `objectstore`, `oracle`, `pack`, `proof`, `quota`, `resource`, `schema`, `search`, `storage`, `tier-a`, `toolchain`, `txn`, `verify`, `witness` | Subsystem-internal or separate-lane verification suites (`proof`, `tier-a`, `lab-admission`, unit/model lanes) whose parent FG-091 release obligations are gated through the 45 kept owners above. |
 
 ## 5. Verification Command and Structured Evidence
 
@@ -77,7 +78,7 @@ The lane runs in order:
 6. A native-host release build of `fg` through [the shared native tools](../scripts/verify_native_tools.sh) and an [owner-private executable copy](../scripts/prepare_operator_native.py) under the caller's private `CARGO_TARGET_DIR`
 7. `scripts/e2e/run_all.sh --profile single-node` with the selected executable in `FG_BIN`
 
-The driver requires the same clean commit before and after compilation and after execution, and verifies that neither the manifest nor the reviewed bindings table changes during execution. It checks executable identity and SHA-256 at entry and exit. Clone, incremental fetch, tags, maintenance and compaction record the digest they used. The driver compares the exact required, selected, started and passed IDs with the individual script records and their retained child logs, checking each suite's emitted `evidence_kind`, `fge_context bead`, `env.target`, and terminal outcome against its reviewed binding before awarding credit. A later success cannot replace a failed first attempt. These checks depend on trusted build delivery and do not authenticate release signatures or exclude transient changes between inspections.
+The driver requires the same clean commit before and after compilation and after execution, and verifies that neither the manifest nor the reviewed bindings table changes during execution. It checks executable identity and SHA-256 at entry and exit. Clone, incremental fetch, tags, maintenance, compaction and RaptorQ hardening record the digest they used. The driver compares the exact required, selected, started and passed IDs with the individual script records and their retained child logs, checking each suite's emitted `evidence_kind`, `fge_context bead`, `env.target`, and terminal outcome against its reviewed binding before awarding credit. A later success cannot replace a failed first attempt. These checks depend on trusted build delivery and do not authenticate release signatures or exclude transient changes between inspections.
 
 Each execution gets a private `single-node-*` directory under `VERIFY_ARTIFACT_DIR` (default `evidence/verify`). Keep the receipt and logs for replay, including failures. A stop request between structural validation and execution aborts cleanly (`campaign_cancelled`, `cancelled_stage=pre_execution`) without launching suites; a stop request during execution drains the active script under its timeout and prevents dispatch of the next one. The driver bounds its combined output and each inspected child log at 64 MiB and its suite receipt at 16 MiB. A retry uses a fresh directory.
 

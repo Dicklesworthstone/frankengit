@@ -9,91 +9,86 @@
 #    mode (verifying tampered external host signatures fail closed with exit != 0).
 # 3. Emits a redacted qualification record naming revision, target, features,
 #    fixture digest, expected/observed outcomes, case counts, first divergence,
-#    and replay command.
+#    and replay command, wrapped in standard scripts/e2e/lib.sh NDJSON logging.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
+# shellcheck source=scripts/e2e/lib.sh
+. "${FGE_LIB:-$REPO_ROOT/scripts/e2e/lib.sh}"
+
+fge_init fgit-ssh-ucr22
+fge_kind cargo-test-wrapper
+fge_context bead frankengit-fos-ucr-22-0ht
+fge_context crates 'fgit-ssh'
+fge_context non_claim 'Cargo-level exported fgit-ssh UCR-22 library/consumer qualification for downstream frankenos/fos-o1u9m; distinct from live fg serve-ssh multi-repository routing and single-node transport security evidence.'
+
 cd "$REPO_ROOT"
 
+fge_phase setup
 REVISION="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 TARGET_TRIPLE="$(rustc -vV 2>/dev/null | awk '/^host:/{print $2}' || echo unknown)"
 FEATURES="default"
 FIXTURE_FILE="crates/fgit-ssh/examples/ucr22_consumer.rs"
-FIXTURE_DIGEST="$(sha256sum "$FIXTURE_FILE" | awk '{print $1}')"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data/frankengit-targets/fgit_ssh_ucr22}"
-export CARGO_TARGET_DIR
+fge_assert_file UCR22-SETUP-001 "$REPO_ROOT/$FIXTURE_FILE" \
+  'exported UCR-22 consumer fixture source exists'
+FIXTURE_DIGEST="$(fge_digest_file "$REPO_ROOT/$FIXTURE_FILE")"
+fge_context target_triple "$TARGET_TRIPLE"
+fge_context features "$FEATURES"
+fge_context fixture_file "$FIXTURE_FILE"
+fge_context fixture_sha256 "$FIXTURE_DIGEST"
 
-echo "=== UCR-22 Qualification Run (frankengit-fos-ucr-22-0ht) ==="
-echo "revision=$REVISION"
-echo "target=$TARGET_TRIPLE"
-echo "features=$FEATURES"
-echo "fixture_file=$FIXTURE_FILE"
-echo "fixture_sha256=$FIXTURE_DIGEST"
-
-echo "--- [1/3] Focused fgit-ssh unit & integration tests ---"
-set +e
-TEST_OUT="$(cargo test --locked -j 2 -p fgit-ssh --all-targets 2>&1)"
-TEST_STATUS=$?
-set -e
-printf '%s\n' "$TEST_OUT"
-if [ "$TEST_STATUS" -ne 0 ]; then
-  exit "$TEST_STATUS"
+if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+  CARGO_TARGET_DIR="/data/frankengit-targets/fgit_ssh_ucr22"
+  export CARGO_TARGET_DIR
 fi
+
+fge_phase action
+TEST_STATUS=0
+fge_capture fgit-ssh-tests cargo test --locked -j 2 -p fgit-ssh --all-targets || TEST_STATUS=$?
+TEST_OUT="$(cat "${FGE_LAST_STDOUT_FILE:-/dev/null}" "${FGE_LAST_STDERR_FILE:-/dev/null}")"
 FOCUSED_PASSED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }')"
 FOCUSED_FAILED="$(printf '%s\n' "$TEST_OUT" | tr -d '\r' | awk '/^test result:/ { sum += $6 } END { print sum + 0 }')"
-if [ "$FOCUSED_PASSED" -le 0 ] || [ "$FOCUSED_FAILED" -ne 0 ]; then
-  echo "ERROR: unexpected focused test tally (passed=$FOCUSED_PASSED failed=$FOCUSED_FAILED)" >&2
-  exit 1
-fi
 
-echo "--- [2/3] Exported consumer fixture (positive path) ---"
-set +e
-POS_OUT="$(cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer 2>&1)"
-POS_STATUS=$?
-set -e
-printf '%s\n' "$POS_OUT"
-if [ "$POS_STATUS" -ne 0 ]; then
-  exit "$POS_STATUS"
-fi
-POS_CLEAN="$(printf '%s\n' "$POS_OUT" | tr -d '\r')"
-printf '%s\n' "$POS_CLEAN" | grep -qx 'verdict=PASS'
+POS_STATUS=0
+fge_capture ucr22-consumer-positive cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer || POS_STATUS=$?
+POS_CLEAN="$(cat "${FGE_LAST_STDOUT_FILE:-/dev/null}" "${FGE_LAST_STDERR_FILE:-/dev/null}" | tr -d '\r')"
 OBSERVED_SHA256="$(printf '%s\n' "$POS_CLEAN" | sed -n 's/^observed_sha256=//p' | head -n 1)"
 EXPECTED_SHA256="$(printf '%s\n' "$POS_CLEAN" | sed -n 's/^expected_sha256=//p' | head -n 1)"
-if [ -z "$OBSERVED_SHA256" ] || [ "$OBSERVED_SHA256" != "$EXPECTED_SHA256" ]; then
-  echo "ERROR: positive consumer digest mismatch (observed=$OBSERVED_SHA256 expected=$EXPECTED_SHA256)" >&2
-  exit 1
-fi
 
-echo "--- [3/3] Exported consumer fixture (failing control) ---"
-set +e
-NEG_OUT="$(cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer -- --failing-control 2>&1)"
-NEG_STATUS=$?
-set -e
-printf '%s\n' "$NEG_OUT"
-if [ "$NEG_STATUS" -eq 0 ]; then
-  echo "ERROR: failing control unexpectedly succeeded" >&2
-  exit 1
-fi
-printf '%s\n' "$NEG_OUT" | tr -d '\r' | grep -q 'verdict=EXPECTED_FAILURE'
+NEG_STATUS=0
+fge_capture ucr22-consumer-failing-control cargo run --locked -j 2 -p fgit-ssh --example ucr22_consumer -- --failing-control || NEG_STATUS=$?
+NEG_CLEAN="$(cat "${FGE_LAST_STDOUT_FILE:-/dev/null}" "${FGE_LAST_STDERR_FILE:-/dev/null}" | tr -d '\r')"
 
+SUMMARY_PATH="$(fge_artifact_path "evidence/ucr22-qualification.txt")"
+mkdir -p "$(dirname "$SUMMARY_PATH")"
 TOTAL_CASES=$((FOCUSED_PASSED + 2))
+cat >"$SUMMARY_PATH" <<EOF
+revision=$REVISION
+target=$TARGET_TRIPLE
+features=$FEATURES
+fixture_sha256=$FIXTURE_DIGEST
+expected_sha256=$EXPECTED_SHA256
+observed_sha256=$OBSERVED_SHA256
+focused_tests_passed=$FOCUSED_PASSED
+focused_tests_failed=$FOCUSED_FAILED
+consumer_positive_exit=$POS_STATUS
+consumer_failing_control_exit=$NEG_STATUS
+total_cases=$TOTAL_CASES
+sensitive_inputs=redacted
+replay_command=bash scripts/e2e/suites/transport/fgit_ssh_ucr22.sh
+EOF
+fge_artifact "$SUMMARY_PATH" ucr22-qualification-summary
 
-echo "=== UCR-22 Qualification Summary ==="
-echo "revision=$REVISION"
-echo "target=$TARGET_TRIPLE"
-echo "features=$FEATURES"
-echo "fixture_sha256=$FIXTURE_DIGEST"
-echo "expected_sha256=$EXPECTED_SHA256"
-echo "observed_sha256=$OBSERVED_SHA256"
-echo "focused_tests_passed=$FOCUSED_PASSED"
-echo "consumer_positive_passed=1"
-echo "consumer_failing_control_passed=1"
-echo "total_cases_passed=$TOTAL_CASES"
-echo "positive_outcome=PASS"
-echo "failing_control_exit=$NEG_STATUS"
-echo "sensitive_inputs=redacted"
-echo "first_divergence=none"
-echo "failed_cells=0"
-echo "unrun_cells=0"
-echo "replay_command=bash scripts/e2e/suites/transport/fgit_ssh_ucr22.sh"
+fge_phase assert
+fge_assert_exit UCR22-TEST-001 0 "$TEST_STATUS" 'focused fgit-ssh unit & integration tests exited 0'
+fge_assert_eq UCR22-TEST-002 0 "$FOCUSED_FAILED" 'zero failing fgit-ssh tests'
+fge_assert_cmd UCR22-TEST-003 'at least one focused fgit-ssh test passed' test "$FOCUSED_PASSED" -gt 0
+fge_assert_exit UCR22-POS-001 0 "$POS_STATUS" 'exported consumer positive fixture exited 0'
+fge_assert_contains UCR22-POS-002 "$POS_CLEAN" 'verdict=PASS' 'exported consumer emitted verdict=PASS'
+fge_assert_ne UCR22-POS-003 '' "$OBSERVED_SHA256" 'observed positive consumer digest is non-empty'
+fge_assert_eq UCR22-POS-004 "$EXPECTED_SHA256" "$OBSERVED_SHA256" 'positive consumer digest matches independent expected digest'
+fge_assert_ne UCR22-NEG-001 0 "$NEG_STATUS" 'tampered external host signature failing control exited non-zero'
+fge_assert_contains UCR22-NEG-002 "$NEG_CLEAN" 'verdict=EXPECTED_FAILURE' 'failing control emitted verdict=EXPECTED_FAILURE'
+
+fge_phase teardown
