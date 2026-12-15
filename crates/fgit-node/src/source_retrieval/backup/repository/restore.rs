@@ -1,5 +1,7 @@
 //! Restore into a new root, or resume only its exact checksum-bound intent.
 //! Public authority stays absent until metadata AND every selected object verify.
+#[path = "restore_metadata.rs"]
+mod restore_metadata;
 #[path = "resume.rs"]
 mod resume;
 #[path = "verify.rs"]
@@ -347,6 +349,7 @@ fn graph_from_archive<R: Read + std::io::Seek>(
         if let Some(evidence) = &archive.header().checkpoint {
             evidence.install(node, &request, deadline)?;
         }
+        let mut metadata = restore_metadata::MetadataBatch::new(node, &request, deadline);
         archive.scan_stream(deadline, |record, body| {
             deadline.in_request(&request)?;
             // Even a changed file cannot cause an out-of-selection placement
@@ -354,7 +357,8 @@ fn graph_from_archive<R: Read + std::io::Seek>(
             if !objects.contains(&record.oid) {
                 return Err("archive inventory changed before placement".into());
             }
-            let metadata = if record.kind == GitObjectKind::Blob {
+            if record.kind == GitObjectKind::Blob {
+                metadata.flush()?;
                 let stored = node
                     .put_git_blob_stream(
                         record.oid,
@@ -368,32 +372,20 @@ fn graph_from_archive<R: Read + std::io::Seek>(
                 if stored.identity() != record.oid {
                     return Err("restored blob changed identity".into());
                 }
-                None
+                verify_stored(
+                    node,
+                    record,
+                    None,
+                    profile.transfer.max_blob_bytes,
+                    deadline,
+                    &request,
+                )?;
             } else {
-                let bytes = payload::metadata(record, body)?;
-                let mut placed = Vec::new();
-                placed
-                    .try_reserve_exact(bytes.len())
-                    .map_err(|_| "restore metadata allocation refused")?;
-                placed.extend_from_slice(&bytes);
-                let stored = node
-                    .put_git_object(record.kind, placed)
-                    .map_err(|e| e.to_string())?;
-                if stored.identity() != record.oid {
-                    return Err("restored object changed identity".into());
-                }
-                Some(bytes)
-            };
-            verify_stored(
-                node,
-                record,
-                metadata.as_deref(),
-                profile.transfer.max_blob_bytes,
-                deadline,
-                &request,
-            )?;
+                metadata.push(record, body)?;
+            }
             deadline.in_request(&request)
         })?;
+        metadata.flush()?;
     }
     if mode != ArchiveGraphMode::Preflight
         && let Some(evidence) = &archive.header().checkpoint
