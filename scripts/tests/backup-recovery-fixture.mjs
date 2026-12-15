@@ -40,6 +40,20 @@ export async function runNativeRecoveryPeer(configPath, args) {
   const config = JSON.parse(await readFile(configPath, 'utf8'));
   if (args[0] !== 'backup' || !['verify', 'restore'].includes(args[1])) process.exit(90);
   const operation = args[1], input = args[2], output = args[3], flags = {};
+  let entered = false;
+  let termSignal = false;
+  let resolveStopped = null;
+  const holdMode = config.mode === `hold_${operation}`;
+  const gateMode = config.mode === `wait_gate_${operation}` && typeof config.gate_file === 'string';
+  const stopped = (holdMode || gateMode) ? new Promise(resolve => { resolveStopped = resolve; }) : null;
+  if (holdMode || gateMode) {
+    process.once('SIGTERM', () => {
+      termSignal = true;
+      if (entered) { resolveStopped?.(); return; }
+      appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'starting' }) + '\n')
+        .finally(() => process.exit(92));
+    });
+  }
   for (let at = 4; at < args.length; at++) {
     const name = args[at]; flags[name] = ['--resume', '--trusted-local'].includes(name) ? true : args[++at];
   }
@@ -59,19 +73,30 @@ export async function runNativeRecoveryPeer(configPath, args) {
   }
   await lstat(join(config.witness, '.witness-lock')); // must be held through BOTH native commands
   const record = { operation, input, output, maxObjects: flags['--max-objects'], maxBlobBytes: flags['--max-blob-bytes'], pid: process.pid, resume: Boolean(flags['--resume']),
-    approval: flags['--approval'], trustKey: flags['--trust-key'], envelope_sha256: digest(envelope),
+    approval: flags['--approval'], trustKey: flags['--trust-key'], envelope_sha256: digest(envelope), mono_ns: String(process.hrtime.bigint()),
     ...(lfs ? { lfs_archive: flags['--lfs-archive'], lfs_sha256: digest(lfs) } : {}) };
   // Publishing the entered-operation record lets the parent send SIGTERM.
   // Own that signal before exposing readiness, including while append drains.
-  const stopped = config.mode === `hold_${operation}` ? new Promise(resolve => {
-    const timer = setInterval(() => {}, 1000);
-    process.once('SIGTERM', () => { clearInterval(timer);resolve(); });
-  }) : null;
+  entered = true;
+  const keepalive = (holdMode || gateMode) ? setInterval(() => {}, 1000) : null;
   await appendFile(config.log, JSON.stringify(record) + '\n');
-  if (stopped) {
-    await stopped;
-    await appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid }) + '\n');
+  if (holdMode) {
+    if (!termSignal) await stopped;
+    clearInterval(keepalive);
+    await appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'held' }) + '\n');
     process.exit(92);
+  }
+  if (gateMode) {
+    while (!termSignal) {
+      try { await lstat(config.gate_file); break; }
+      catch (e) { if (e.code !== 'ENOENT') throw e; }
+      await delay(5);
+    }
+    clearInterval(keepalive);
+    if (termSignal) {
+      await appendFile(config.log, JSON.stringify({ stopped: operation, pid: process.pid, mono_ns: String(process.hrtime.bigint()), phase: 'gated' }) + '\n');
+      process.exit(92);
+    }
   }
   if (config.mode === `refuse_${operation}`) process.exit(93);
   let already = false;

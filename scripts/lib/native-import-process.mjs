@@ -17,13 +17,14 @@ export function importLifetime(timeoutMs, signal) {
     if (performance.now() >= until) throw importError('native_import_deadline');
   };
   check();
-  return { signal, check, remaining: () => Math.max(1, Math.ceil(until - performance.now())) };
+  return { signal, check, remaining: () => { check(); return Math.max(1, Math.floor(until - performance.now())); } };
 }
 export async function runImportProcess(fg, args, live, key) {
   live.check();
+  const timeoutMs = live.remaining();
   let result;
   try {
-    result = await runNativeProcess(fg, args, { timeoutMs: live.remaining(), signal: live.signal, stdin: key });
+    result = await runNativeProcess(fg, args, { timeoutMs, signal: live.signal, stdin: key });
   } catch (error) {
     const codes = {
       native_process_invalid_options: 'invalid_import_lifetime',

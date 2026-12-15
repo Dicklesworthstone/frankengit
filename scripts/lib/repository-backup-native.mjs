@@ -199,24 +199,36 @@ export async function runApprovedRepositoryBackup(raw) {
       else { await absent(options.destination); await absent(options.approvalRecord); }
     } else await requireLfsSeparation(options, live);
     nativeApproval = await stageNativeBackupApproval(encoded, key, authentication, live);
+    live.check(); verified.checkCurrent(); await nativeApproval.check();
     // The native verifier needs a fresh scratch root. The adapter owns only its
     // private parent; unknown native children are NEVER recursively removed.
     scratch = await mkdtemp(join(tmpdir(), 'fg-approved-backup-'));
     const directory = await open(scratch, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-    let identity;
+    let identity, verifyDispatched = false, verifyProblem = null;
     try {
       identity = await directory.stat({ bigint: true });
       if (!identity.isDirectory() || (identity.mode & 0o077n)) fail('backup_private_parent_required');
       const path = join(scratch, 'native'); live.check(); verified.checkCurrent();
       await nativeApproval.check();
-      const result = await runImportProcess(options.fg, nativeArgs('verify', options.input, path, statement, options.verificationInstance,
-        live, nativeApproval, options, lfs), live);
+      const verifyArgs = nativeArgs('verify', options.input, path, statement, options.verificationInstance,
+        live, nativeApproval, options, lfs);
+      live.check();
+      verifyDispatched = true;
+      const result = await runImportProcess(options.fg, verifyArgs, live);
       nativeReceipt = repositoryBackupReceipt(result, 'verify', statement, options.verificationInstance, false, nativeApproval.expected, lfs, options.maximumObjects);
       await absent(path);
       const current = await lstat(scratch, { bigint: true });
       if (!current.isDirectory() || !same(current, identity)) fail('backup_scratch_changed');
       await rmdir(scratch); scratch = null;
-    } finally { await directory.close(); }
+    } catch (error) {
+      verifyProblem = error; throw error;
+    } finally {
+      await directory.close();
+      // Pre-spawn expiry/cancellation never launched a child; remove only our empty scratch dir.
+      if (scratch && (!verifyDispatched || ['backup_deadline', 'backup_cancelled'].includes(verifyProblem?.code))) {
+        try { await rmdir(scratch); scratch = null; } catch {}
+      }
+    }
     await progress('preflight_verified'); verified.checkCurrent();
     await checkLfsArtifact(options, lfs, live); verified.checkCurrent();
     if (options.operation === 'verify') { state = 'complete'; return { type: 'approved_repository_backup_verify', state: 'complete', authentication,
@@ -229,13 +241,15 @@ export async function runApprovedRepositoryBackup(raw) {
     await progress('restore_starting'); await checkRecord(options.approvalRecord, record, live); verified.checkCurrent();
     await checkLfsArtifact(options, lfs, live); verified.checkCurrent();
     await nativeApproval.check();
+    const restoreArgs = nativeArgs('restore', options.input, options.destination, statement,
+      options.destinationInstance, live, nativeApproval, options, lfs);
+    live.check();
     state = 'restore_attempted_unknown';
     // Native restore independently rechecks the signed digest before directory
     // creation and on every pass of its pinned handle. A prior pathname read
     // never authorizes changed bytes. Only the owned approval and public-key
     // snapshots are passed; no signing/private key enters the native process.
-    const result = await runImportProcess(options.fg, nativeArgs('restore', options.input, options.destination, statement,
-      options.destinationInstance, live, nativeApproval, options, lfs), live);
+    const result = await runImportProcess(options.fg, restoreArgs, live);
     nativeReceipt = repositoryBackupReceipt(result, 'restore', statement, options.destinationInstance, options.resume, nativeApproval.expected, lfs, options.maximumObjects);
     if (['objects', 'references', 'payload_bytes'].some(k => String(nativeReceipt[k]) !== String(preflight[k]))) fail('backup_restore_preflight_mismatch');
     if (lfs && ['sha256', 'bytes', 'objects', 'payload_bytes'].some(k => nativeReceipt.lfs_companion[k] !== preflight.lfs_companion[k])) fail('backup_restore_preflight_mismatch');

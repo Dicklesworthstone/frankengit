@@ -7,7 +7,9 @@ import { readFile, writeFile, lstat, unlink, chmod, rm, readdir } from 'node:fs/
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { performance } from 'node:perf_hooks';
 import { runRecoveryCommand, recoveryArguments } from '../recover_repository_backup.mjs';
+import { recoverRepositoryBackup } from '../lib/repository-backup-recovery.mjs';
 import { recoveryFixture, DATA } from './backup-recovery-fixture.mjs';
 
 const CLI = fileURLToPath(new URL('../recover_repository_backup.mjs', import.meta.url));
@@ -22,13 +24,65 @@ function args(f, operation = 'restore', extra = []) {
     ...(operation === 'restore' ? ['--destination', o.destination, '--destination-instance', o.destinationInstance, '--approval-record', o.approvalRecord] : []), ...extra];
 }
 function launch(t, argv, brokenOutput = false) {
+  const started = performance.now();
   const child = spawn(process.execPath, [CLI, ...argv], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '';
+  let stdout = '', stderr = '', remainder = '';
+  const stderrEvents = [];
   if (brokenOutput) child.stdout.destroy(); else child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
-  const done = new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ code, signal, stdout, stderr })); });
+  child.stderr.on('data', chunk => {
+    const text = chunk.toString('utf8');
+    stderr += text;
+    remainder += text;
+    const parts = remainder.split('\n');
+    remainder = parts.pop() ?? '';
+    for (const part of parts) {
+      if (!part.trim()) continue;
+      try {
+        const parsed = JSON.parse(part);
+        stderrEvents.push({ at_ms: Math.round((performance.now() - started) * 10) / 10, type: parsed.type, stage: parsed.stage ?? null, phase: parsed.phase ?? parsed.recovery?.phase ?? null, code: parsed.code ?? null });
+      } catch {
+        stderrEvents.push({ at_ms: Math.round((performance.now() - started) * 10) / 10, raw_len: part.length });
+      }
+    }
+  });
+  const done = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', (code, signal) => resolve({ code, signal, stdout, stderr, elapsedMs: Math.round((performance.now() - started) * 10) / 10, stderrEvents }));
+  });
   t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); await done; });
-  return { child, done, stderr: () => stderr };
+  return { child, done, stderr: () => stderr, stderrEvents };
+}
+function registerRetainedCleanup(t, report) {
+  for (const dir of [report?.verification_scratch, report?.approval_scratch]) {
+    if (typeof dir === 'string' && dir) t.after(() => rm(dir, { recursive: true, force: true }));
+  }
+}
+function phaseDiagnostic(label, done, events, extra = {}) {
+  const parsed = lines(done.stderr ?? '');
+  const terminal = parsed.at(-1) ?? null;
+  return `${label}: ${JSON.stringify({
+    elapsed_ms: done.elapsedMs ?? null,
+    exit_code: done.code ?? null,
+    signal: done.signal ?? null,
+    error_code: terminal?.code ?? null,
+    error_state: terminal?.state ?? null,
+    recovery_phase: terminal?.recovery?.phase ?? null,
+    progress_events: done.stderrEvents ?? [],
+    child_events: events.map(e => ({ operation: e.operation ?? null, stopped: e.stopped ?? null, pid: e.pid ?? null, phase: e.phase ?? null, mono_ns: e.mono_ns ?? null })),
+    ...extra,
+  })}`;
+}
+function twoChunkHttpsHandler(onTiming) {
+  return (_, res) => {
+    const startNs = process.hrtime.bigint();
+    const split = Math.floor(DATA.length / 2);
+    res.writeHead(200, { 'content-length': DATA.length });
+    res.write(DATA.subarray(0, split));
+    setImmediate(() => {
+      if (res.destroyed) return;
+      res.end(DATA.subarray(split), () => onTiming?.({ startNs, endNs: process.hrtime.bigint() }));
+    });
+  };
 }
 const lines = text => text.trim().split('\n').filter(Boolean).map(JSON.parse);
 async function waitFor(check, maximum = 5000) {
@@ -162,10 +216,178 @@ test('late native approval cleanup failure retains the validated native receipt 
 
 test('whole-operation deadline also bounds native work after HTTPS acquisition', async t => {
   const f = await recoveryFixture(t); await f.configure({ mode: 'hold_verify' });
-  f.setHandler((_, res) => { setTimeout(() => res.end(DATA), 300); });
-  const start = Date.now(), done = await launch(t, args(f, 'verify', ['--timeout-secs', '1'])).done;
-  assert.equal(done.code, 1, done.stderr); assert.equal(lines(done.stderr).at(-1).code, 'native_import_deadline');
-  assert(Date.now() - start < 4000); assert((await f.events()).some(e => e.stopped === 'verify')); await off(f);
+  let httpsTiming = null;
+  f.setHandler(twoChunkHttpsHandler(timing => { httpsTiming = timing; }));
+  const done = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '1'])).done;
+  const parsed = lines(done.stderr), error = parsed.at(-1), events = await f.events();
+  registerRetainedCleanup(t, error);
+  const diag = phaseDiagnostic('held_native_verify_deadline', done, events, {
+    https_completed: Boolean(httpsTiming),
+  });
+  assert.equal(done.code, 1, diag);
+  assert.equal(done.stdout, '', diag);
+  assert.equal(error.code, 'native_import_deadline', diag);
+  assert.equal(error.state, 'not_started', diag);
+  assert.equal(error.recovery.phase, 'native', diag);
+  assert.equal(error.recovery.acquisition.mode, 'downloaded', diag);
+  assert(httpsTiming && httpsTiming.startNs <= httpsTiming.endNs, diag);
+  const markers = parsed.slice(0, -1).map(m => m.phase);
+  assert.deepEqual(markers, ['checkpoint_pinned', 'acquisition_complete', 'authenticated'], diag);
+  for (let i = 1; i < done.stderrEvents.length; i++) {
+    assert(done.stderrEvents[i].at_ms >= done.stderrEvents[i - 1].at_ms, diag);
+  }
+  const started = events.find(e => e.operation === 'verify');
+  const stopped = events.find(e => e.stopped === 'verify');
+  assert(started && stopped, diag);
+  assert.equal(started.pid, stopped.pid, diag);
+  assert(BigInt(started.mono_ns) <= BigInt(stopped.mono_ns), diag);
+  assert.throws(() => process.kill(started.pid, 0), { code: 'ESRCH' }, diag);
+  assert(done.elapsedMs >= 900 && done.elapsedMs < 3500, diag);
+  await off(f); await missing(f.options.destination); await missing(f.options.approvalRecord);
+  privateReport(done.stderr);
+  // Exact retry with the same fixture and normal verify succeeds from verified cache.
+  await f.configure({ mode: 'normal' });
+  const retry = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '1'])).done;
+  assert.equal(retry.code, 0, phaseDiagnostic('held_native_verify_retry', retry, await f.events()));
+  const recovered = JSON.parse(retry.stdout);
+  assert.equal(recovered.state, 'complete'); assert.equal(recovered.acquisition.mode, 'cached');
+  assert.equal(f.requests.length, 1); await off(f); privateReport(retry.stdout + retry.stderr);
+});
+
+test('acquisition-only deadline expiry spawns no native child, releases witness, and succeeds on exact retry', async t => {
+  const f = await recoveryFixture(t);
+  let stalledRes = null;
+  f.setHandler((_, res) => { stalledRes = res; res.writeHead(200, { 'content-length': DATA.length }); res.write(DATA.subarray(0, 8)); });
+  t.after(() => { if (stalledRes && !stalledRes.destroyed) stalledRes.destroy(); });
+  const done = await launch(t, args(f, 'restore', ['--progress-json', '--timeout-secs', '1'])).done;
+  const parsed = lines(done.stderr), error = parsed.at(-1), events = await f.events();
+  registerRetainedCleanup(t, error);
+  const diag = phaseDiagnostic('acquisition_only_deadline', done, events);
+  assert.equal(done.code, 1, diag);
+  assert.equal(done.stdout, '', diag);
+  assert.equal(error.code, 'backup_deadline', diag);
+  assert.equal(error.state, 'not_started', diag);
+  assert.equal(error.recovery.phase, 'acquiring', diag);
+  assert.equal(error.recovery.acquisition, null, diag);
+  assert.equal(error.verification_scratch, null, diag);
+  assert.equal(error.approval_scratch, null, diag);
+  const markers = parsed.slice(0, -1).map(m => m.phase);
+  assert.deepEqual(markers, ['checkpoint_pinned'], diag);
+  assert.equal(events.length, 0, diag);
+  await off(f); await missing(f.options.destination); await missing(f.options.approvalRecord);
+  await waitFor(() => f.sockets.size === 0);
+  assert.deepEqual(await readdir(f.destination), [], diag);
+  privateReport(done.stderr);
+  // Exact retry with the same HTTPS source URL now serving complete DATA succeeds.
+  f.setHandler(twoChunkHttpsHandler());
+  const retry = await launch(t, args(f, 'restore', ['--progress-json'])).done;
+  assert.equal(retry.code, 0, phaseDiagnostic('acquisition_only_retry', retry, await f.events()));
+  const recovered = JSON.parse(retry.stdout);
+  assert.equal(recovered.state, 'complete'); assert.equal(recovered.acquisition.mode, 'downloaded');
+  assert.equal(f.requests.length, 2); await lstat(f.options.destination); await off(f);
+  privateReport(retry.stdout + retry.stderr);
+});
+
+for (const stallPhase of ['acquisition_complete', 'authenticated']) {
+  test(`pre-spawn deadline expiry at ${stallPhase} fails with backup_deadline and spawns no native child`, async t => {
+    const f = await recoveryFixture(t);
+    f.setHandler(twoChunkHttpsHandler());
+    const phaseMarks = [];
+    const budgetMs = 700;
+    const deadlineAt = performance.now() + budgetMs;
+    let caught = null;
+    try {
+      await recoverRepositoryBackup({
+        ...f.options,
+        timeoutMs: budgetMs,
+        async onProgress(event) {
+          phaseMarks.push({ stage: event.stage, phase: event.phase, at_ms: Math.round(performance.now() * 10) / 10 });
+          if (event.phase === stallPhase) {
+            const waitMs = Math.max(25, Math.ceil(deadlineAt - performance.now()) + 25);
+            await delay(waitMs);
+          }
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    const events = await f.events();
+    registerRetainedCleanup(t, caught);
+    const diag = JSON.stringify({ stallPhase, code: caught?.code, state: caught?.state, recoveryPhase: caught?.recovery?.phase, verificationScratch: caught?.verification_scratch ?? null, phaseMarks, events });
+    assert(caught, diag);
+    assert.equal(caught.code, 'backup_deadline', diag);
+    assert.equal(caught.state, 'not_started', diag);
+    assert.equal(caught.recovery.phase, stallPhase === 'acquisition_complete' ? 'acquired' : 'native', diag);
+    assert.equal(caught.verification_scratch ?? null, null, diag);
+    assert.equal(caught.approval_scratch ?? null, null, diag);
+    assert.equal(events.length, 0, diag);
+    await off(f); await missing(f.options.destination); await missing(f.options.approvalRecord);
+    privateReport(diag);
+    // Exact retry reuses the verified cached archive and completes cleanly.
+    const retry = await recoverRepositoryBackup(f.options);
+    assert.equal(retry.state, 'complete'); assert.equal(retry.acquisition.mode, 'cached');
+    assert.equal(f.requests.length, 1); await lstat(f.options.destination); await off(f);
+  });
+}
+
+test('simultaneous expiry at native child close classifies as native_import_deadline and allows clean retry', async t => {
+  const f = await recoveryFixture(t);
+  f.setHandler(twoChunkHttpsHandler());
+  // Populate verified cache with the same HTTPS input so startup never races the simultaneous-close window under contention.
+  const seeded = await recoverRepositoryBackup(f.verifyOptions());
+  assert.equal(seeded.state, 'complete'); assert.equal(seeded.acquisition.mode, 'downloaded');
+  const gateFile = join(f.root, 'release-native-verify');
+  await f.configure({ mode: 'wait_gate_verify', gate_file: gateFile });
+  const budgetMs = 700;
+  const startedAt = performance.now();
+  const pending = recoverRepositoryBackup({ ...f.verifyOptions(), timeoutMs: budgetMs });
+  let earlyError = null;
+  pending.catch(err => { earlyError = err; });
+  // Wait for proven native child entry well before the deadline, then release right at the deadline boundary.
+  await waitFor(async () => earlyError !== null || (await f.events()).filter(e => e.operation === 'verify').length >= 2, 3000);
+  assert.equal(earlyError, null, `native verify did not start before deadline: ${earlyError?.code}`);
+  const enteredEvents = await f.events();
+  const childPid = enteredEvents.filter(e => e.operation === 'verify').at(-1).pid;
+  const remainingMs = Math.max(0, Math.ceil(startedAt + budgetMs - performance.now()));
+  if (remainingMs > 0) await delay(remainingMs);
+  await writeFile(gateFile, 'release\n');
+  let caught = null;
+  try { await pending; } catch (error) { caught = error; }
+  const events = await f.events();
+  registerRetainedCleanup(t, caught);
+  const diag = JSON.stringify({ code: caught?.code, state: caught?.state, recoveryPhase: caught?.recovery?.phase, elapsedMs: Math.round(performance.now() - startedAt), events });
+  assert(caught, diag);
+  assert.equal(caught.code, 'native_import_deadline', diag);
+  assert.equal(caught.state, 'not_started', diag);
+  assert.equal(caught.recovery.phase, 'native', diag);
+  assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' }, diag);
+  await off(f); await missing(f.options.destination);
+  privateReport(diag);
+  await f.configure({ mode: 'normal' });
+  const retry = await recoverRepositoryBackup(f.verifyOptions());
+  assert.equal(retry.state, 'complete'); assert.equal(retry.acquisition.mode, 'cached');
+  assert.equal(f.requests.length, 1); await off(f);
+});
+
+test('successful completion with the same HTTPS input and one-second CLI deadline', async t => {
+  const f = await recoveryFixture(t);
+  let httpsTiming = null;
+  f.setHandler(twoChunkHttpsHandler(timing => { httpsTiming = timing; }));
+  const verifyRun = await launch(t, args(f, 'verify', ['--progress-json', '--timeout-secs', '1'])).done;
+  const vEvents = await f.events();
+  assert.equal(verifyRun.code, 0, phaseDiagnostic('same_https_verify_ok', verifyRun, vEvents));
+  const vResult = JSON.parse(verifyRun.stdout);
+  assert.equal(vResult.state, 'complete'); assert.equal(vResult.acquisition.mode, 'downloaded');
+  assert(httpsTiming && httpsTiming.startNs <= httpsTiming.endNs);
+  assert.deepEqual(lines(verifyRun.stderr).map(m => m.phase), ['checkpoint_pinned', 'acquisition_complete', 'authenticated', 'preflight_verified']);
+  await off(f); await missing(f.options.destination); privateReport(verifyRun.stdout + verifyRun.stderr);
+
+  const restoreRun = await launch(t, args(f, 'restore', ['--progress-json', '--timeout-secs', '1'])).done;
+  assert.equal(restoreRun.code, 0, phaseDiagnostic('same_https_restore_ok', restoreRun, await f.events()));
+  const rResult = JSON.parse(restoreRun.stdout);
+  assert.equal(rResult.state, 'complete'); assert.equal(rResult.acquisition.mode, 'cached');
+  assert.equal(f.requests.length, 1); await lstat(f.options.destination); await off(f);
+  privateReport(restoreRun.stdout + restoreRun.stderr);
 });
 
 test('failed progress delivery stops before download and preserves the original pin', async t => {

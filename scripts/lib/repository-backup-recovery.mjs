@@ -482,8 +482,9 @@ export async function recoverRepositoryBackup(raw) {
           }
           mayAcquireCompanion = false;
           phase = 'acquired'; await progress('recovery', { phase: 'acquisition_complete', candidate });
+          const nativeTimeoutMs = live.remaining();
           phase = 'native';
-          native = await runApprovedRepositoryBackup({ ...nativeOptions, timeoutMs: live.remaining(),
+          native = await runApprovedRepositoryBackup({ ...nativeOptions, timeoutMs: nativeTimeoutMs,
             onProgress: event => progress('native', event) });
           // The native adapter and its process owner have drained. Do not add an
           // expiry/cancellation check after a confirmed native publication.

@@ -45,7 +45,7 @@ export function backupLifetime(options = {}) {
     if (performance.now() >= until) throw backupError('backup_deadline');
   };
   check(); return { maximumBytes, signal, now, check, onProgress,
-    remaining: () => Math.max(1, Math.ceil(until - performance.now())) };
+    remaining: () => { check(); return Math.max(1, Math.floor(until - performance.now())); } };
 }
 const fields = ['dev', 'ino', 'size', 'mode', 'uid', 'nlink', 'mtimeNs', 'ctimeNs'];
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
