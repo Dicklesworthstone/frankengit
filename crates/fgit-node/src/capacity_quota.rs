@@ -2467,6 +2467,14 @@ fn walk_regular_files_bytes(
                 continue;
             }
             if child_meta.file_type().is_dir() {
+                if skip_tmp
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+                {
+                    continue;
+                }
                 stack.push(path);
             } else if child_meta.file_type().is_file() {
                 if skip_tmp

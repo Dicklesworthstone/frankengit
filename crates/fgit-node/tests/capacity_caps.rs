@@ -19,12 +19,20 @@ use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
 use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE};
 use fgit_forge::event::attachment::AttachmentTarget;
-use fgit_forge::event::issue::{IssueAction, IssueCommand};
+use fgit_forge::event::discussion::{DiscussionAction, DiscussionCommand, DiscussionCommentIntent};
+use fgit_forge::event::issue::{IssueAction, IssueCommand, IssueLabelsIntent};
+use fgit_forge::event::milestone::{MilestoneAction, MilestoneCommand};
+use fgit_forge::event::notification::{
+    NotificationAction, NotificationCommand, NotificationMode, NotificationTarget,
+};
+use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
+use fgit_forge::event::pull_request_comment::PullRequestAppendCommentCommand;
+use fgit_forge::event::pull_request_labels::PullRequestLabelsIntent;
 use fgit_forge::event::release::ReleaseAssetMeta;
 use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
 use fgit_forge::{
-    AccountNumber, AttachmentNumber, ExpectedVersion, IssueNumber, PrincipalTokenNumber,
-    ReleaseNumber,
+    AccountNumber, AttachmentNumber, DiscussionNumber, ExpectedVersion, IssueNumber,
+    MilestoneNumber, PrincipalTokenNumber, PullRequestNumber, ReleaseNumber,
 };
 use fgit_git_object::ParseLimits;
 use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
@@ -1621,4 +1629,870 @@ fn concurrent_agent_credential_issuance_never_overshoots_cap() {
     assert_eq!(view.active_agent_credentials, 2);
 
     node.shutdown().unwrap();
+}
+
+fn push_commit_loopback(
+    node: &OneNode,
+    principal: PrincipalId,
+    key: &str,
+    ref_name: &str,
+    message: &str,
+) -> fgit_types::GitOid {
+    let empty_tree: &[u8] = b"";
+    let tree_oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Tree, empty_tree);
+    let commit_body = format!(
+        "tree {tree_oid}\nauthor Alice <alice@example.test> 1700000000 +0000\ncommitter Alice <alice@example.test> 1700000000 +0000\n\n{message}\n"
+    )
+    .into_bytes();
+    let commit_oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Commit, &commit_body);
+
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x02".to_vec();
+    pack.extend_from_slice(&object_header(2, empty_tree.len()));
+    pack.extend_from_slice(&zlib_stored(empty_tree));
+    pack.extend_from_slice(&object_header(1, commit_body.len()));
+    pack.extend_from_slice(&zlib_stored(&commit_body));
+    let trailer = sha1_digest(&pack);
+    pack.extend_from_slice(&trailer);
+
+    let command = format!(
+        "0000000000000000000000000000000000000000 {commit_oid} {ref_name}\0report-status delete-refs\n"
+    )
+    .into_bytes();
+    let mut wire = encode_packets(
+        &[Packet::Data(command), Packet::Flush],
+        &WireLimits::default(),
+    )
+    .unwrap();
+    wire.extend_from_slice(&pack);
+
+    let req = node.request_context();
+    let materialized = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&req))
+        .expect("materialize admission");
+    let sess = op_session(principal, key);
+    let mut live = || true;
+    let res = node
+        .runtime()
+        .block_on(node.receive_loopback_pack_durable_in(
+            &req,
+            &sess,
+            &materialized,
+            receive_context(),
+            &wire,
+            ParseLimits::default(),
+            AdmissionLimits::default(),
+            &mut live,
+        ))
+        .expect("push commit");
+    assert!(matches!(
+        res.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    commit_oid
+}
+
+#[test]
+fn all_forge_record_paths_enforce_caps_and_reconcile_zero_drift() {
+    let work = TempDir::new("all-forge-paths");
+    let cap_dir = work.path().join("capacity-state");
+    let repo_dir = work.path().join("repo-a");
+    let node = init_serving_repo(repo_dir, REPO_A, &cap_dir, Some(ALICE), None, None);
+    let store = CapacityQuotaStore::open(cap_dir).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(100),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(8),
+            },
+        )
+        .unwrap();
+
+    let main_tip = push_commit_loopback(&node, ALICE, "push-main", "refs/heads/main", "initial");
+    let feat_tip = push_commit_loopback(
+        &node,
+        ALICE,
+        "push-feature",
+        "refs/heads/feature",
+        "feature work",
+    );
+
+    let req = node.request_context();
+
+    // 1. Issue + two additive set-union label updates (the 2nd commits a larger
+    //    merged after-set than its proposed delta — must reconcile with 0 drift!).
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &req,
+            &op_session(ALICE, "issue-1"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "quota issue".to_owned(),
+                    body: "verify set-union exact byte accounting".to_owned(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open issue 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_issue_labels_durable_in(
+            &req,
+            &op_session(ALICE, "issue-1-lbl-a"),
+            &IssueLabelsIntent {
+                number: IssueNumber::try_new(1).unwrap(),
+                labels: vec!["bug".to_owned()],
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("issue label 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_issue_labels_durable_in(
+            &req,
+            &op_session(ALICE, "issue-1-lbl-b"),
+            &IssueLabelsIntent {
+                number: IssueNumber::try_new(1).unwrap(),
+                labels: vec!["urgent".to_owned()],
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("issue label 2");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // 2. Milestone.
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_milestone_durable_in(
+            &req,
+            &op_session(ALICE, "ms-1"),
+            &MilestoneCommand {
+                number: MilestoneNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: MilestoneAction::Open {
+                    title: "v1.0".to_owned(),
+                    body: "first milestone".to_owned(),
+                    due_at: None,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open milestone 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // 3. Discussion + server-sequenced comment append.
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_discussion_durable_in(
+            &req,
+            &op_session(ALICE, "disc-1"),
+            &DiscussionCommand {
+                number: DiscussionNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: DiscussionAction::Open {
+                    title: "RFC".to_owned(),
+                    body: "let us discuss".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open discussion 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_discussion_comment_durable_in(
+            &req,
+            &op_session(ALICE, "disc-1-c1"),
+            &DiscussionCommentIntent {
+                number: DiscussionNumber::try_new(1).unwrap(),
+                body: "follow-up comment".to_owned(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("discussion comment 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // 4. Pull request + append comment + two additive set-union PR label updates.
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_pull_request_durable_in(
+            &req,
+            &op_session(ALICE, "pr-1"),
+            &PullRequestCommand {
+                number: PullRequestNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: PullRequestAction::Open,
+                data: PullRequestData {
+                    source_ref: RefName::try_new(b"refs/heads/feature").unwrap(),
+                    target_ref: RefName::try_new(b"refs/heads/main").unwrap(),
+                    source_tip: feat_tip,
+                    target_tip: main_tip,
+                    title: "feat: wire quotas".to_owned(),
+                    body: "wire every forge record path".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open pr 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_pull_request_append_comment_durable_in(
+            &req,
+            &op_session(ALICE, "pr-1-c1"),
+            &PullRequestAppendCommentCommand {
+                number: PullRequestNumber::try_new(1).unwrap(),
+                body: "looks solid".to_owned(),
+                anchor: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("pr comment 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_pull_request_add_labels_durable_in(
+            &req,
+            &op_session(ALICE, "pr-1-lbl-a"),
+            &PullRequestLabelsIntent {
+                number: PullRequestNumber::try_new(1).unwrap(),
+                labels: vec!["review".to_owned()],
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("pr label 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_pull_request_add_labels_durable_in(
+            &req,
+            &op_session(ALICE, "pr-1-lbl-b"),
+            &PullRequestLabelsIntent {
+                number: PullRequestNumber::try_new(1).unwrap(),
+                labels: vec!["ready".to_owned()],
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("pr label 2");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // 5. Notification preference.
+    let (_, out) = node
+        .runtime()
+        .block_on(node.admit_notification_durable_in(
+            &req,
+            &op_session(ALICE, "notif-1"),
+            &NotificationCommand {
+                target: NotificationTarget::Issue(IssueNumber::try_new(1).unwrap()),
+                expected_version: ExpectedVersion::NewStream,
+                action: NotificationAction::SetMode(NotificationMode::Subscribed),
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("admit notification 1");
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    let rec = node
+        .runtime()
+        .block_on(node.reconcile_capacity_usage_in(&req, ALICE, false))
+        .expect("reconcile all forge paths");
+    assert!(
+        rec.is_zero_drift(),
+        "every forge-record path (including set-union labels & appends) must reconcile with zero drift: {rec:?}"
+    );
+    assert!(rec.store_breakdown.forge_records_bytes > 0);
+    assert!(rec.store_breakdown.objects_bytes > 0);
+
+    // 6. Tight cap: refuse Milestone #2, Discussion #2, and PR #2 BEFORE publication!
+    let used_before_cap = rec.store_breakdown.total();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used_before_cap + 10),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(100),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(8),
+            },
+        )
+        .unwrap();
+
+    let ms2_cmd = MilestoneCommand {
+        number: MilestoneNumber::try_new(2).unwrap(),
+        expected_version: ExpectedVersion::NewStream,
+        action: MilestoneAction::Open {
+            title: "blocked milestone".to_owned(),
+            body: "must be refused over account stored bytes cap".to_owned(),
+            due_at: None,
+        },
+    };
+    let ms2_err = node
+        .runtime()
+        .block_on(node.admit_milestone_durable_in(
+            &req,
+            &op_session(ALICE, "ms-2-over"),
+            &ms2_cmd,
+            AdmissionLimits::default(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            ms2_err,
+            NodeReceiveTransportRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal for milestone 2, got {ms2_err:?}"
+    );
+
+    let disc2_cmd = DiscussionCommand {
+        number: DiscussionNumber::try_new(2).unwrap(),
+        expected_version: ExpectedVersion::NewStream,
+        action: DiscussionAction::Open {
+            title: "blocked discussion".to_owned(),
+            body: "must be refused over account stored bytes cap".to_owned(),
+        },
+    };
+    let disc2_err = node
+        .runtime()
+        .block_on(node.admit_discussion_durable_in(
+            &req,
+            &op_session(ALICE, "disc-2-over"),
+            &disc2_cmd,
+            AdmissionLimits::default(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            disc2_err,
+            NodeReceiveTransportRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal for discussion 2, got {disc2_err:?}"
+    );
+
+    let pr2_cmd = PullRequestCommand {
+        number: PullRequestNumber::try_new(2).unwrap(),
+        expected_version: ExpectedVersion::NewStream,
+        action: PullRequestAction::Open,
+        data: PullRequestData {
+            source_ref: RefName::try_new(b"refs/heads/feature").unwrap(),
+            target_ref: RefName::try_new(b"refs/heads/main").unwrap(),
+            source_tip: feat_tip,
+            target_tip: main_tip,
+            title: "blocked pr".to_owned(),
+            body: "must be refused over account stored bytes cap".to_owned(),
+        },
+    };
+    let pr2_err = node
+        .runtime()
+        .block_on(node.admit_pull_request_durable_in(
+            &req,
+            &op_session(ALICE, "pr-2-over"),
+            &pr2_cmd,
+            AdmissionLimits::default(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            pr2_err,
+            NodeReceiveTransportRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal for pr 2, got {pr2_err:?}"
+    );
+
+    let view = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(view.active_reserved_bytes, 0);
+    assert_eq!(view.active_reservation_count, 0);
+    assert_eq!(view.total_breakdown.total(), used_before_cap);
+
+    // 7. Permitted twin: raise cap -> Milestone #2, Discussion #2, and PR #2 all commit cleanly!
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used_before_cap + 8_192),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(100),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(8),
+            },
+        )
+        .unwrap();
+    let (_, ms2_ok) = node
+        .runtime()
+        .block_on(node.admit_milestone_durable_in(
+            &req,
+            &op_session(ALICE, "ms-2-ok"),
+            &ms2_cmd,
+            AdmissionLimits::default(),
+        ))
+        .expect("milestone 2 admitted under cap");
+    assert!(matches!(ms2_ok.outcome, DecisionOutcome::Committed { .. }));
+    let (_, disc2_ok) = node
+        .runtime()
+        .block_on(node.admit_discussion_durable_in(
+            &req,
+            &op_session(ALICE, "disc-2-ok"),
+            &disc2_cmd,
+            AdmissionLimits::default(),
+        ))
+        .expect("discussion 2 admitted under cap");
+    assert!(matches!(
+        disc2_ok.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, pr2_ok) = node
+        .runtime()
+        .block_on(node.admit_pull_request_durable_in(
+            &req,
+            &op_session(ALICE, "pr-2-ok"),
+            &pr2_cmd,
+            AdmissionLimits::default(),
+        ))
+        .expect("pr 2 admitted under cap");
+    assert!(matches!(pr2_ok.outcome, DecisionOutcome::Committed { .. }));
+
+    let rec_after = node
+        .runtime()
+        .block_on(node.reconcile_capacity_usage_in(&req, ALICE, false))
+        .expect("reconcile after permitted twins");
+    assert!(
+        rec_after.is_zero_drift(),
+        "permitted twin forge writes must reconcile with zero drift: {rec_after:?}"
+    );
+    assert!(rec_after.store_breakdown.total() > used_before_cap);
+
+    node.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn http_lfs_basic_and_tus_enforce_capacity_caps_and_reconcile_zero_drift() {
+    use std::os::unix::fs::DirBuilderExt;
+
+    use fgit_object_fabric::artifact::storage::lfs::LfsOid;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let root = base.join(format!(
+        "fgit-cap-lfs-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let lfs_root = root.join("shared-lfs");
+    fs::DirBuilder::new().mode(0o700).create(&lfs_root).unwrap();
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let cap_dir = root.join("capacity-state");
+    let id_dir = root.join("identity");
+    let repo_a_dir = root.join("repo-a");
+    let repo_b_dir = root.join("repo-b");
+
+    let id_cfg = IdentityAuthorityConfig::new(
+        id_dir.clone(),
+        TENANT,
+        IDENTITY_REPO,
+        GitHashAlgorithm::Sha1,
+    );
+    let identity_node = init_serving_repo(id_dir, IDENTITY_REPO, &cap_dir, None, None, None);
+    let _ = create_account_and_pat(&identity_node, 1, ALICE, "alice", 1);
+
+    // Issue a canonical PAT with lfs-read and lfs-write scopes for ALICE.
+    let id_req = identity_node.request_context();
+    let lfs_pat = identity_node
+        .runtime()
+        .block_on(identity_node.create_account_token_in(
+            &id_req,
+            &op_session(ALICE, "create-lfs-pat-1"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(1).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(2).unwrap()),
+                scopes: vec![
+                    "lfs-read".to_owned(),
+                    "lfs-write".to_owned(),
+                    "read".to_owned(),
+                    "receive".to_owned(),
+                ],
+                label: "pat-alice-lfs".to_owned(),
+                ref_scope_spec: String::new(),
+                expires_at: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("issue LFS PAT")
+        .raw_token;
+
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_A,
+        1,
+        RepositoryVisibility::Private,
+        "lfs-a",
+    );
+    assign_repo_owner_and_visibility(
+        &identity_node,
+        REPO_B,
+        1,
+        RepositoryVisibility::Private,
+        "lfs-b",
+    );
+
+    let make_repo_node = |dir: PathBuf, repo_id: RepositoryId| -> OneNode {
+        let cfg = NodeConfig::new(dir, TENANT, repo_id)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg.clone())
+            .with_http_lfs_root(lfs_root.clone())
+            .with_capacity_quota(
+                CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
+            );
+        let (mut node, _) = OneNode::init(cfg).expect("init LFS repo");
+        node.bring_into_service_at_current_head().unwrap();
+        node
+    };
+    let node_a = make_repo_node(repo_a_dir.clone(), REPO_A);
+    let node_b = make_repo_node(repo_b_dir, REPO_B);
+
+    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let mut srv_node = OneNode::open_existing(
+        NodeConfig::new(repo_a_dir, TENANT, REPO_A)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_identity_authority(id_cfg.clone())
+            .with_http_lfs_root(lfs_root)
+            .with_capacity_quota(CapacityQuotaConfig::new(cap_dir).with_fallback_account(ALICE)),
+    )
+    .unwrap();
+    srv_node.bring_into_service_at_current_head().unwrap();
+    let route = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_node, services)
+        .unwrap()
+        .with_identity_authority(id_cfg)
+        .with_capacity_quota(
+            CapacityQuotaConfig::new(root.join("capacity-state")).with_fallback_account(ALICE),
+        );
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let _ = srv_node.serve_http_repositories_until_stopped(&listener, 4, vec![route], &|| {
+            Ok(stop_srv.load(Ordering::Acquire))
+        });
+        let _ = srv_node.shutdown();
+    });
+
+    let auth = format!("Bearer {lfs_pat}");
+    let req_a = node_a.request_context();
+    let req_b = node_b.request_context();
+
+    // 1. Basic PUT upload (2048 bytes) + idempotent duplicate PUT (must not double-count!).
+    let payload_1 = vec![0x42_u8; 2_048];
+    let oid_1 = LfsOid::of_payload(&payload_1);
+    let obj_1_path = format!("{ROUTE_A}/info/lfs/objects/{oid_1}/{}", payload_1.len());
+    let (st, _, body) = http_raw(
+        addr,
+        "PUT",
+        &obj_1_path,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/octet-stream"),
+        ],
+        &payload_1,
+    );
+    assert_eq!(st, 200, "basic LFS PUT must succeed, got {st}: {body}");
+
+    let (st_dup, _, _) = http_raw(
+        addr,
+        "PUT",
+        &obj_1_path,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/octet-stream"),
+        ],
+        &payload_1,
+    );
+    assert_eq!(st_dup, 200, "duplicate LFS PUT must stay idempotent");
+
+    let rec_1 = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("reconcile after basic PUT");
+    assert!(
+        rec_1.is_zero_drift(),
+        "basic LFS PUT must reconcile with zero drift: {rec_1:?}"
+    );
+    assert!(rec_1.store_breakdown.lfs_payloads_bytes > 2_048);
+
+    // Sibling REPO_B sharing the SAME lfs_root must measure 0 LFS bytes!
+    let measured_b = node_b
+        .runtime()
+        .block_on(node_b.measure_repository_stored_bytes_in(&req_b))
+        .expect("measure repo B");
+    assert_eq!(
+        measured_b.lfs_payloads_bytes, 0,
+        "shared lfs_root must isolate per-repository scope"
+    );
+
+    // 2. Multi-chunk Tus upload (1536 bytes: 512 + 1024).
+    let payload_2 = vec![0x77_u8; 1_536];
+    let oid_2 = LfsOid::of_payload(&payload_2);
+    let batch_2 = format!(
+        "{{\"operation\":\"upload\",\"transfers\":[\"tus\"],\"objects\":[{{\"oid\":\"{oid_2}\",\"size\":{}}}]}}",
+        payload_2.len()
+    );
+    let (st_b2, _, body_b2) = http_raw(
+        addr,
+        "POST",
+        &format!("{ROUTE_A}/info/lfs/objects/batch"),
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/vnd.git-lfs+json"),
+        ],
+        batch_2.as_bytes(),
+    );
+    assert_eq!(st_b2, 200, "Tus batch init failed: {st_b2}: {body_b2}");
+
+    let tus_2_path = format!("{ROUTE_A}/info/lfs/objects/{oid_2}/{}/tus", payload_2.len());
+    let (st_p1, _, body_p1) = http_raw(
+        addr,
+        "PATCH",
+        &tus_2_path,
+        &[
+            ("Authorization", &auth),
+            ("Tus-Resumable", "1.0.0"),
+            ("Upload-Offset", "0"),
+            ("Content-Type", "application/offset+octet-stream"),
+        ],
+        &payload_2[..512],
+    );
+    assert_eq!(st_p1, 204, "Tus PATCH chunk 1 failed: {st_p1}: {body_p1}");
+
+    // Mid-upload: in-progress `.lfs-uploads-*` staging MUST NOT be counted as committed LFS bytes!
+    let rec_mid = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("reconcile mid-Tus");
+    assert!(
+        rec_mid.is_zero_drift(),
+        "in-progress Tus staging must reconcile with zero drift: {rec_mid:?}"
+    );
+    assert_eq!(
+        rec_mid.store_breakdown.lfs_payloads_bytes, rec_1.store_breakdown.lfs_payloads_bytes,
+        "incomplete Tus chunks must not count as committed lfs_payloads_bytes"
+    );
+
+    let (st_p2, _, body_p2) = http_raw(
+        addr,
+        "PATCH",
+        &tus_2_path,
+        &[
+            ("Authorization", &auth),
+            ("Tus-Resumable", "1.0.0"),
+            ("Upload-Offset", "512"),
+            ("Content-Type", "application/offset+octet-stream"),
+        ],
+        &payload_2[512..],
+    );
+    assert_eq!(st_p2, 204, "Tus PATCH chunk 2 failed: {st_p2}: {body_p2}");
+
+    let rec_2 = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("reconcile after Tus complete");
+    assert!(
+        rec_2.is_zero_drift(),
+        "completed Tus upload must reconcile with zero drift: {rec_2:?}"
+    );
+    assert!(
+        rec_2.store_breakdown.lfs_payloads_bytes > rec_1.store_breakdown.lfs_payloads_bytes + 1_536
+    );
+
+    // 3. 0-byte Tus auto-commit via Batch.
+    let oid_empty = LfsOid::of_payload(b"");
+    let batch_empty = format!(
+        "{{\"operation\":\"upload\",\"transfers\":[\"tus\"],\"objects\":[{{\"oid\":\"{oid_empty}\",\"size\":0}}]}}"
+    );
+    let (st_empty, _, body_empty) = http_raw(
+        addr,
+        "POST",
+        &format!("{ROUTE_A}/info/lfs/objects/batch"),
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/vnd.git-lfs+json"),
+        ],
+        batch_empty.as_bytes(),
+    );
+    assert_eq!(
+        st_empty, 200,
+        "0-byte Tus batch failed: {st_empty}: {body_empty}"
+    );
+
+    let rec_3 = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("reconcile after 0-byte Tus");
+    assert!(
+        rec_3.is_zero_drift(),
+        "0-byte Tus auto-commit must reconcile with zero drift: {rec_3:?}"
+    );
+    assert!(rec_3.store_breakdown.lfs_payloads_bytes > rec_2.store_breakdown.lfs_payloads_bytes);
+
+    // 4. Over-cap refusal BEFORE 100 Continue (Basic PUT) and at Tus Batch, plus permitted twin!
+    let used_before_cap = rec_3.store_breakdown.total();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used_before_cap + 100),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let payload_3 = vec![0x99_u8; 512];
+    let oid_3 = LfsOid::of_payload(&payload_3);
+    let obj_3_path = format!("{ROUTE_A}/info/lfs/objects/{oid_3}/{}", payload_3.len());
+    // Send Expect: 100-continue WITHOUT transmitting the 512-byte body: server MUST
+    // refuse with 413 + CapacityCapRefusal JSON BEFORE sending 100 Continue!
+    let (st_refused, _, body_refused) = http_raw(
+        addr,
+        "PUT",
+        &obj_3_path,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Length", "512"),
+            ("Expect", "100-continue"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        st_refused, 413,
+        "over-cap LFS PUT must fail before 100 Continue with 413, got {st_refused}: {body_refused}"
+    );
+    assert!(
+        body_refused.contains("\"message\":\"account_stored_bytes_exceeded\"")
+            && body_refused.contains("\"type\":\"capacity_cap_refusal\""),
+        "LFS 413 refusal must carry both LFS message and CapacityCapRefusal JSON, got: {body_refused}"
+    );
+
+    let batch_3 = format!(
+        "{{\"operation\":\"upload\",\"transfers\":[\"tus\"],\"objects\":[{{\"oid\":\"{oid_3}\",\"size\":{}}}]}}",
+        payload_3.len()
+    );
+    let (st_b3, _, body_b3) = http_raw(
+        addr,
+        "POST",
+        &format!("{ROUTE_A}/info/lfs/objects/batch"),
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/vnd.git-lfs+json"),
+        ],
+        batch_3.as_bytes(),
+    );
+    assert_eq!(st_b3, 200);
+    assert!(
+        body_b3.contains("\"code\":413") && body_b3.contains("account_stored_bytes_exceeded"),
+        "over-cap Tus batch must report 413 account_stored_bytes_exceeded per-object error: {body_b3}"
+    );
+
+    let usage_after_refusal = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(usage_after_refusal.active_reserved_bytes, 0);
+    assert_eq!(usage_after_refusal.total_breakdown.total(), used_before_cap);
+
+    // Permitted twin: raise cap -> PUT payload_3 succeeds and reconciles with 0 drift!
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used_before_cap + 4_096),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+    let (st_ok, _, body_ok) = http_raw(
+        addr,
+        "PUT",
+        &obj_3_path,
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/octet-stream"),
+        ],
+        &payload_3,
+    );
+    assert_eq!(
+        st_ok, 200,
+        "permitted twin LFS PUT must succeed, got {st_ok}: {body_ok}"
+    );
+
+    let rec_final = node_a
+        .runtime()
+        .block_on(node_a.reconcile_capacity_usage_in(&req_a, ALICE, false))
+        .expect("final LFS reconcile");
+    assert!(
+        rec_final.is_zero_drift(),
+        "final LFS reconcile must have zero drift: {rec_final:?}"
+    );
+    assert!(
+        rec_final.store_breakdown.lfs_payloads_bytes
+            > rec_3.store_breakdown.lfs_payloads_bytes + 512
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    handle.join().unwrap();
+    node_a.shutdown().unwrap();
+    node_b.shutdown().unwrap();
+    identity_node.shutdown().unwrap();
 }

@@ -33,7 +33,7 @@ impl OneNode {
             object_format: self.object_format,
         };
         let map = |error| NodeReceiveTransportRefusal::Admission(Box::new(error));
-        let (_, attempt) = labels::addition_proposal(&context, intent).map_err(map)?;
+        let (proposed_event, attempt) = labels::addition_proposal(&context, intent).map_err(map)?;
         let tx = attempt
             .derive()
             .map_err(|_| {
@@ -54,6 +54,10 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
+            .await?;
         let projection =
             NodeNativeMergeProjection::metadata(self, &context, authenticated).map_err(map)?;
         let terminal = Box::pin(labels::admit_addition_async(
@@ -66,6 +70,8 @@ impl OneNode {
         ))
         .await
         .map_err(map)?;
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, exact_forge_bytes)
+            .await;
         Ok((tx, terminal))
     }
 
@@ -93,7 +99,7 @@ impl OneNode {
             object_format: self.object_format,
         };
         let map = |error| NodeReceiveTransportRefusal::Admission(Box::new(error));
-        let (_, attempt) = labels::proposal(&context, command).map_err(map)?;
+        let (proposed_event, attempt) = labels::proposal(&context, command).map_err(map)?;
         let tx = attempt
             .derive()
             .map_err(|_| {
@@ -116,6 +122,10 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
+            .await?;
         let projection =
             NodeNativeMergeProjection::metadata(self, &context, authenticated).map_err(map)?;
         let terminal = Box::pin(labels::admit_async(
@@ -128,6 +138,8 @@ impl OneNode {
         ))
         .await
         .map_err(map)?;
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, exact_forge_bytes)
+            .await;
         Ok((tx, terminal))
     }
 }

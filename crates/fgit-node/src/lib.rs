@@ -12481,6 +12481,104 @@ impl OneNode {
         Ok(Some(guard))
     }
 
+    /// Canonical encoded byte length of a single proposed forge event batch for
+    /// pre-admission capacity reservation (`frankengit-epic-zy8q.38`).
+    pub(crate) fn proposed_forge_event_bytes(event: fgit_forge::ForgeEvent) -> u64 {
+        Self::proposed_forge_batch_bytes(&CanonicalForgeEventBatch::of_one(event))
+    }
+
+    /// Canonical encoded byte length of a proposed forge event batch for
+    /// pre-admission capacity reservation (`frankengit-epic-zy8q.38`).
+    pub(crate) fn proposed_forge_batch_bytes(batch: &CanonicalForgeEventBatch) -> u64 {
+        if batch.events.is_empty() {
+            return 0;
+        }
+        fgit_codec::encode_body(batch)
+            .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Settle a forge-record capacity reservation after canonical admission.
+    ///
+    /// On `Committed { repository_commit_id }`, resolves the exact canonical
+    /// `ForgeEventBatch` bytes persisted for that RCR (matching
+    /// [`Self::measure_repository_stored_bytes_in`] byte-for-byte, including
+    /// server-resolved set-union additions, assigned comment sequences, and
+    /// multi-event queue landings) and commits them; on refusal, releases the
+    /// reservation.
+    pub(crate) async fn settle_forge_capacity_guard_in(
+        &self,
+        request: &NodeRequestContext,
+        mut capacity_guard: Option<capacity_quota::CapacityReservationGuard>,
+        terminal: &fgit_authority::TerminalOutcome,
+        fallback_bytes: u64,
+    ) {
+        let Some(guard) = capacity_guard.take() else {
+            return;
+        };
+        let fgit_types::DecisionOutcome::Committed {
+            repository_commit_id: committed_id,
+        } = terminal.outcome
+        else {
+            guard.release();
+            return;
+        };
+        let exact_bytes =
+            Box::pin(self.committed_forge_event_batch_bytes_in(request, committed_id))
+                .await
+                .unwrap_or(fallback_bytes);
+        let _ = guard.commit(capacity_quota::StoredBytesBreakdown {
+            forge_records_bytes: exact_bytes,
+            ..Default::default()
+        });
+    }
+
+    async fn committed_forge_event_batch_bytes_in(
+        &self,
+        request: &NodeRequestContext,
+        committed_id: RepositoryCommitId,
+    ) -> Option<u64> {
+        let basis = self.select_head_basis_in(request, None).await.ok()?;
+        let is_cancelled = || false;
+        let mut cursor = basis.body().clone();
+        let mut walked = 0_usize;
+        loop {
+            let step = fgit_chronicle::read_history_step_async(
+                &self.authority,
+                request.authority(),
+                &cursor,
+                &mut walked,
+                16,
+                &is_cancelled,
+            )
+            .await
+            .ok()?;
+            match step {
+                fgit_chronicle::HistoryStep::Genesis => return None,
+                fgit_chronicle::HistoryStep::Checkpoint { predecessor, .. } => {
+                    cursor = predecessor.body().clone();
+                }
+                fgit_chronicle::HistoryStep::Decision { predecessor, batch } => {
+                    for record in &batch.committed_rcrs {
+                        if repository_commit_id(record).ok() == Some(committed_id) {
+                            let events = read_evidence_body_in::<_, CanonicalForgeEventBatch, _>(
+                                &self.authority,
+                                request.authority(),
+                                self.repository_id,
+                                ADMISSION_FORGE_EVENT_BATCH_KEY_PREFIX,
+                                record.forge_event_batch_root,
+                                &is_cancelled,
+                            )
+                            .await
+                            .ok()?;
+                            return Some(Self::proposed_forge_batch_bytes(&events));
+                        }
+                    }
+                    cursor = predecessor.body().clone();
+                }
+            }
+        }
+    }
+
     /// Measure exact counted stored bytes for this repository directly from
     /// canonical and physical stores (`docs/CAPACITY_QUOTAS_AND_STORED_BYTES.md`):
     /// - `objects_bytes`: committed files in `objects/`, `segments/`, `compacted/`.
@@ -12574,10 +12672,34 @@ impl OneNode {
         if let Some(root) = self.service_config.receive_lfs_root() {
             lfs_roots.insert(std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
         }
+        #[cfg(unix)]
+        let lfs_scope_subdir = fgit_object_fabric::artifact::storage::ArtifactScope::new(
+            self.tenant_id,
+            self.repository_id,
+            self.repository_incarnation_id(),
+            fgit_object_fabric::artifact::storage::lfs::TRUST_DOMAIN,
+        )
+        .ok()
+        .map(|scope| {
+            let hex: String = scope
+                .commitment()
+                .bytes()
+                .as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("scope-{hex}")
+        });
         let mut lfs_payloads_bytes = 0_u64;
         for root in lfs_roots {
+            #[cfg(unix)]
+            let target = lfs_scope_subdir
+                .as_ref()
+                .map_or_else(|| root.clone(), |sub| root.join(sub));
+            #[cfg(not(unix))]
+            let target = root;
             lfs_payloads_bytes = lfs_payloads_bytes.saturating_add(
-                capacity_quota::measure_lfs_root_bytes(&root).map_err(|_| {
+                capacity_quota::measure_lfs_root_bytes(&target).map_err(|_| {
                     NodeReceiveTransportRefusal::Admission(Box::new(
                         AdmissionError::AsyncProjectionUnavailable(
                             RefusalCode::DurabilityProfileUnavailable,

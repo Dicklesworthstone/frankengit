@@ -446,7 +446,8 @@ impl OneNode {
             object_format: self.object_format,
         };
         let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
-        let (_, attempt) = notifications::proposal(&context, command).map_err(error)?;
+        let (proposed_event, attempt) =
+            notifications::proposal(&context, command).map_err(error)?;
         let tx = attempt
             .derive()
             .map_err(|_| {
@@ -467,6 +468,10 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
+            .await?;
         let projection = NodeNativeMergeProjection {
             node: self,
             inner: self
@@ -489,6 +494,8 @@ impl OneNode {
         ))
         .await
         .map_err(error)?;
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, exact_forge_bytes)
+            .await;
         Ok((tx, terminal))
     }
     async fn notification_source_in(

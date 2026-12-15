@@ -149,10 +149,8 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
-        let exact_forge_bytes =
-            fgit_codec::encode_body(&fgit_forge::event::ForgeEventBatch::of_one(proposed_event))
-                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        let mut capacity_guard = self
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
+        let capacity_guard = self
             .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
             .await?;
         let projection = NodeNativeMergeProjection {
@@ -214,19 +212,8 @@ impl OneNode {
             }
         }
         .map_err(error)?;
-        if matches!(
-            terminal.outcome,
-            fgit_types::DecisionOutcome::Committed { .. }
-        ) {
-            if let Some(guard) = capacity_guard.take() {
-                let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
-                    forge_records_bytes: exact_forge_bytes,
-                    ..Default::default()
-                });
-            }
-        } else if let Some(guard) = capacity_guard.take() {
-            guard.release();
-        }
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, exact_forge_bytes)
+            .await;
         Ok((tx, terminal))
     }
 

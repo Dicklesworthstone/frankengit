@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use fgit_object_fabric::artifact::storage::lfs::{LfsObject, LfsStore, MAX_OBJECT_BYTES};
 use fgit_object_fabric::artifact::storage::{
-    ArtifactOperation, ArtifactStorageError, VerifiedArtifactReader,
+    ArtifactOperation, ArtifactPut, ArtifactStorageError, VerifiedArtifactReader,
 };
 use fgit_types::{PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId};
 use fgit_wire::smart_http::{BodyFraming, HttpError, HttpVersion, head::Envelope};
@@ -65,15 +65,39 @@ pub(super) fn overrides_read_method(envelope: &Envelope<'_>) -> bool {
     tus::overrides_read_method(envelope)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Failure {
     status: Status,
     message: &'static str,
+    json_body: Option<String>,
 }
 
 impl Failure {
     const fn new(status: Status, message: &'static str) -> Self {
-        Self { status, message }
+        Self {
+            status,
+            message,
+            json_body: None,
+        }
+    }
+    fn capacity(refusal: Box<crate::capacity_quota::CapacityCapRefusal>) -> Self {
+        let status = match refusal.cap_kind {
+            crate::capacity_quota::CapacityCapKind::WriteCeiling => Status::RateLimited,
+            crate::capacity_quota::CapacityCapKind::AccountStoredBytes
+            | crate::capacity_quota::CapacityCapKind::RepositorySize => Status::TooLarge,
+            crate::capacity_quota::CapacityCapKind::ActiveAgentCredentials => Status::Forbidden,
+        };
+        let message = refusal.refusal_cause();
+        let raw = refusal.to_json();
+        let json_body = raw.strip_prefix('{').map_or_else(
+            || raw.clone(),
+            |rest| format!("{{\"message\":{},{}", quote(message), rest),
+        );
+        Self {
+            status,
+            message,
+            json_body: Some(json_body),
+        }
     }
     const fn bad(message: &'static str) -> Self {
         Self::new(Status::BadRequest, message)
@@ -353,11 +377,120 @@ fn object_error(object: LfsObject, code: u16, message: &'static str) -> String {
     )
 }
 
+fn lfs_container_file_bytes(object: LfsObject) -> u64 {
+    // Matches `LocalArtifactStore::put_reader_inner` + `codec::encode` exactly:
+    // MAGIC (8) + header_len (4) + header + payload_len:
+    // header = tenant(16) + repo(16) + incarnation(16)
+    //        + trust_len(2) + TRUST_DOMAIN(16)
+    //        + payload_digest(32) + payload_len(8) + payload_kind(1)
+    //        + media_len(2) + BINARY_MEDIA(24)
+    //        + 3 absent Option<Digest> flags(3)
+    //        + retention_len(2) + ReleasePermanent canonical bytes
+    //        + artifact_id(32).
+    let retention_len = u64::try_from(
+        fgit_object_fabric::RetentionProfile::ReleasePermanent
+            .encode_canonical()
+            .len(),
+    )
+    .unwrap_or(u64::MAX);
+    let header_len = 16_u64
+        + 16
+        + 16
+        + 2
+        + u64::try_from(fgit_object_fabric::artifact::storage::lfs::TRUST_DOMAIN.len())
+            .unwrap_or(0)
+        + 32
+        + 8
+        + 1
+        + 2
+        + u64::try_from(BINARY_MEDIA.len()).unwrap_or(0)
+        + 3
+        + 2
+        + retention_len
+        + 32;
+    8_u64
+        .saturating_add(4)
+        .saturating_add(header_len)
+        .saturating_add(object.size)
+}
+
+fn resolve_lfs_capacity_accounts(profile: &Profile, grant: &Grant) -> (PrincipalId, PrincipalId) {
+    let write_account = grant
+        .session(crate::IdempotencyKey::new(vec![0]).expect("single-byte key"))
+        .authenticated_session()
+        .map_or(grant.principal, |auth| match auth.authentication() {
+            crate::AdmissionAuthentication::AgentCredential(ev) => ev.sponsor(),
+            _ => auth.principal_id(),
+        });
+    let storage_account = grant
+        .capacity_storage_account
+        .or_else(|| profile.credentials.capacity_storage_account())
+        .or_else(|| {
+            profile
+                .config
+                .capacity_quota()
+                .and_then(|cfg| cfg.fallback_account)
+        })
+        .unwrap_or(write_account);
+    (storage_account, write_account)
+}
+
+fn open_lfs_capacity_store(
+    profile: &Profile,
+) -> Result<Option<crate::capacity_quota::CapacityQuotaStore>, Failure> {
+    let Some(cfg) = profile.config.capacity_quota() else {
+        return Ok(None);
+    };
+    crate::capacity_quota::CapacityQuotaStore::open(cfg.state_dir.clone())
+        .map(Some)
+        .map_err(|_| Failure::unavailable())
+}
+
+fn reserve_lfs_capacity(
+    profile: &Profile,
+    grant: &Grant,
+    exact_delta_bytes: u64,
+) -> Result<Option<crate::capacity_quota::CapacityReservationGuard>, Failure> {
+    let Some(store) = open_lfs_capacity_store(profile)? else {
+        return Ok(None);
+    };
+    let (storage_account, write_account) = resolve_lfs_capacity_accounts(profile, grant);
+    store
+        .reserve_exact_write_for(
+            storage_account,
+            write_account,
+            profile.config.repository_id,
+            exact_delta_bytes,
+        )
+        .map(Some)
+        .map_err(|err| match err {
+            crate::capacity_quota::CapacityQuotaError::Refused(refusal) => {
+                Failure::capacity(refusal)
+            }
+            crate::capacity_quota::CapacityQuotaError::Io(_) => Failure::unavailable(),
+        })
+}
+
+fn record_lfs_capacity_recovery(profile: &Profile, grant: &Grant, exact_delta_bytes: u64) {
+    if let Ok(Some(store)) = open_lfs_capacity_store(profile) {
+        let (storage_account, _) = resolve_lfs_capacity_accounts(profile, grant);
+        let _ = store.admit_exact_write(
+            storage_account,
+            profile.config.repository_id,
+            crate::capacity_quota::StoredBytesBreakdown {
+                lfs_payloads_bytes: exact_delta_bytes,
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn batch_reply(
+    profile: &Profile,
     service: &Service,
     request: &protocol::Batch,
     base: &str,
-    principal: PrincipalId,
+    grant: &Grant,
     op: &ArtifactOperation<'_>,
     live: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, Failure> {
@@ -395,12 +528,44 @@ fn batch_reply(
             && request.transfer == protocol::Transfer::Tus
             && !present
         {
-            match service.store.begin_upload(*object, principal, op) {
-                Ok(state) => present = state.complete,
+            let exact_bytes = lfs_container_file_bytes(*object);
+            let mut capacity_guard = match reserve_lfs_capacity(profile, grant, exact_bytes) {
+                Ok(guard) => guard,
                 Err(error) => {
+                    let code = match error.status {
+                        Status::BadRequest => 400,
+                        Status::Forbidden => 403,
+                        Status::NotFound => 404,
+                        Status::Conflict => 409,
+                        Status::TooLarge => 413,
+                        Status::RateLimited => 429,
+                        Status::Timeout => return Err(error),
+                        _ => 503,
+                    };
+                    entries.push(object_error(*object, code, error.message));
+                    continue;
+                }
+            };
+            match service.store.begin_upload(*object, grant.principal, op) {
+                Ok(state) => {
+                    if state.complete {
+                        if let Some(guard) = capacity_guard.take() {
+                            let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                                lfs_payloads_bytes: exact_bytes,
+                                ..Default::default()
+                            });
+                        }
+                    } else if let Some(guard) = capacity_guard.take() {
+                        guard.release();
+                    }
+                    present = state.complete;
+                }
+                Err(error) => {
+                    drop(capacity_guard);
                     let error = tus::custody_failure(error);
                     let code = match error.status {
                         Status::BadRequest => 400,
+                        Status::Forbidden => 403,
                         Status::NotFound => 404,
                         Status::Conflict => 409,
                         Status::TooLarge => 413,
@@ -484,16 +649,17 @@ fn execute<'operation, 'live>(
     {
         return Err(Failure::bad("lfs_download_body_not_allowed"));
     }
-    // Authentication, endpoint scope and declared framing/size are checked
-    // before this interim response permits the peer to send upload bytes.
-    if envelope.expect_continue && !matches!(request.endpoint, Endpoint::Tus(_)) {
-        writer
-            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .and_then(|()| writer.flush())
-            .map_err(Failure::io)?;
-    }
+    // Authentication, endpoint scope, declared framing/size, and (for PUT)
+    // capacity quota reservation are checked before an interim 100 Continue
+    // permits the peer to send upload bytes.
     match request.endpoint {
         Endpoint::Batch => {
+            if envelope.expect_continue {
+                writer
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .and_then(|()| writer.flush())
+                    .map_err(Failure::io)?;
+            }
             let input = body::json(envelope.body, profile.http, prefix, reader, live)?;
             let batch = protocol::Batch::parse(&input).map_err(Failure::bad)?;
             if !grant.permits_lfs(batch.operation == protocol::Operation::Upload) {
@@ -510,10 +676,26 @@ fn execute<'operation, 'live>(
             }
             let origin = action_origin(profile, local)?;
             let base = format!("{origin}{}/info/lfs", request.repository_route);
-            batch_reply(service, &batch, &base, grant.principal, op, live)
+            batch_reply(profile, service, &batch, &base, &grant, op, live)
                 .map(|bytes| Response::Bytes(JSON_MEDIA, bytes))
         }
         Endpoint::Object(object) if envelope.method == "PUT" => {
+            let already_present = service
+                .store
+                .contains(object, op)
+                .map_err(Failure::stored)?;
+            let exact_bytes = lfs_container_file_bytes(object);
+            let mut capacity_guard = if already_present {
+                None
+            } else {
+                reserve_lfs_capacity(profile, &grant, exact_bytes)?
+            };
+            if envelope.expect_continue {
+                writer
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .and_then(|()| writer.flush())
+                    .map_err(Failure::io)?;
+            }
             let mut body = body::Framed::new(
                 envelope.body,
                 profile.http,
@@ -522,10 +704,20 @@ fn execute<'operation, 'live>(
                 reader,
                 live,
             )?;
-            service
+            let outcome = service
                 .store
                 .put(object, &mut body, op)
                 .map_err(Failure::storage)?;
+            if outcome == ArtifactPut::Created {
+                if let Some(guard) = capacity_guard.take() {
+                    let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                        lfs_payloads_bytes: exact_bytes,
+                        ..Default::default()
+                    });
+                }
+            } else if let Some(guard) = capacity_guard.take() {
+                guard.release();
+            }
             Ok(Response::Bytes(JSON_MEDIA, Vec::new()))
         }
         Endpoint::Object(object) => {
@@ -554,6 +746,12 @@ fn execute<'operation, 'live>(
             })
         }
         Endpoint::Verify(object) => {
+            if envelope.expect_continue {
+                writer
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .and_then(|()| writer.flush())
+                    .map_err(Failure::io)?;
+            }
             let input = body::json(envelope.body, profile.http, prefix, reader, live)?;
             if protocol::verify(&input).map_err(Failure::bad)? != object {
                 return Err(Failure::bad("lfs_verify_object_mismatch"));
@@ -568,16 +766,7 @@ fn execute<'operation, 'live>(
             Ok(Response::Bytes(JSON_MEDIA, b"{}".to_vec()))
         }
         Endpoint::Tus(object) => tus::execute(
-            profile,
-            service,
-            object,
-            grant.principal,
-            envelope,
-            prefix,
-            reader,
-            writer,
-            op,
-            live,
+            profile, service, object, &grant, envelope, prefix, reader, writer, op, live,
         )
         .map(Response::Tus),
     }
@@ -680,7 +869,9 @@ fn refuse_request(
 }
 
 fn refuse(writer: &mut impl Write, version: HttpVersion, error: Failure) -> Result<(), Status> {
-    let body = format!("{{\"message\":{}}}", quote(error.message));
+    let body = error
+        .json_body
+        .unwrap_or_else(|| format!("{{\"message\":{}}}", quote(error.message)));
     let _ = send(writer, version, error.status, JSON_MEDIA, body.as_bytes());
     Err(error.status)
 }

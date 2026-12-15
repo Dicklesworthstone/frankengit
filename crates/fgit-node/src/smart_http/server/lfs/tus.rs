@@ -2,7 +2,6 @@
 //! concatenation, checksum and expiration extensions are not advertised.
 
 use fgit_object_fabric::artifact::storage::lfs::UploadError;
-use fgit_types::PrincipalId;
 
 use super::*;
 
@@ -144,7 +143,7 @@ pub(super) fn execute(
     profile: &Profile,
     service: &Service,
     object: LfsObject,
-    principal: PrincipalId,
+    grant: &Grant,
     envelope: &Envelope<'_>,
     prefix: &[u8],
     reader: &mut impl Read,
@@ -161,20 +160,37 @@ pub(super) fn execute(
         return Ok(Reply::Options);
     }
     if method == Method::Head {
+        let was_present = service
+            .store
+            .contains(object, op)
+            .map_err(Failure::stored)?;
         let state = service
             .store
-            .upload_status(object, principal, op)
+            .upload_status(object, grant.principal, op)
             .map_err(custody_failure)?;
+        if !was_present && state.complete {
+            record_lfs_capacity_recovery(profile, grant, lfs_container_file_bytes(object));
+        }
         return Ok(Reply::Head {
             offset: state.offset,
             size: object.size,
         });
     }
     let expected = offset(envelope)?;
+    let was_present = service
+        .store
+        .contains(object, op)
+        .map_err(Failure::stored)?;
     service
         .store
-        .check_upload_offset(object, principal, expected, op)
+        .check_upload_offset(object, grant.principal, expected, op)
         .map_err(custody_failure)?;
+    let exact_bytes = lfs_container_file_bytes(object);
+    let mut capacity_guard = if was_present {
+        None
+    } else {
+        reserve_lfs_capacity(profile, grant, exact_bytes)?
+    };
     let mut body = body::Framed::new(
         envelope.body,
         profile.http,
@@ -184,7 +200,7 @@ pub(super) fn execute(
         live,
     )?;
     // Do not solicit bytes until authentication, scope, framing, version,
-    // existing session and the current durable offset have passed. Storage
+    // existing session, durable offset, and capacity quota have passed. Storage
     // checks the offset again while holding its cross-process session lock.
     if envelope.expect_continue {
         writer
@@ -194,8 +210,18 @@ pub(super) fn execute(
     }
     let state = service
         .store
-        .append_upload(object, principal, expected, &mut body, op)
+        .append_upload(object, grant.principal, expected, &mut body, op)
         .map_err(failure)?;
+    if state.complete {
+        if let Some(guard) = capacity_guard.take() {
+            let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
+                lfs_payloads_bytes: exact_bytes,
+                ..Default::default()
+            });
+        }
+    } else if let Some(guard) = capacity_guard.take() {
+        guard.release();
+    }
     Ok(Reply::Patch {
         offset: state.offset,
     })
@@ -247,7 +273,9 @@ pub(super) fn refuse(
     envelope: &Envelope<'_>,
     error: Failure,
 ) -> Result<(), Status> {
-    let body = format!("{{\"message\":{}}}", quote(error.message));
+    let body = error
+        .json_body
+        .unwrap_or_else(|| format!("{{\"message\":{}}}", quote(error.message)));
     let challenge = match error.status {
         Status::Unauthorized => AUTHENTICATION_CHALLENGES,
         Status::RateLimited => "Retry-After: 60\r\n",

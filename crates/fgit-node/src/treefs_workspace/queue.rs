@@ -128,12 +128,14 @@ impl OneNode {
             object_format: self.object_format,
         };
         let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
-        let attempt = match publication {
+        let (exact_forge_bytes, attempt) = match publication {
             QueuePublication::Management(command) => {
-                queue::proposal(&context, command).map_err(error)?.1
+                let (event, attempt) = queue::proposal(&context, command).map_err(error)?;
+                (Self::proposed_forge_event_bytes(event), attempt)
             }
             QueuePublication::Landing(command) => {
-                queue::landing_proposal(&context, command).map_err(error)?.1
+                let (batch, attempt) = queue::landing_proposal(&context, command).map_err(error)?;
+                (Self::proposed_forge_batch_bytes(&batch), attempt)
             }
         };
         let tx = attempt
@@ -158,6 +160,9 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
+            .await?;
         let projection = NodeNativeMergeProjection {
             node: self,
             inner: self
@@ -195,6 +200,8 @@ impl OneNode {
             }
         }
         .map_err(error)?;
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, exact_forge_bytes)
+            .await;
         Ok((tx, terminal))
     }
 
