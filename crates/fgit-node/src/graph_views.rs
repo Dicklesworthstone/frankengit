@@ -581,7 +581,6 @@ pub enum GraphViewAnalysis {
     /// `GRAPH-002`: exact object closure & dominator retention proof.
     ObjectClosure {
         visible_ref_roots: usize,
-        hidden_refs_filtered: usize,
         reachable_objects: usize,
         per_root_reachable: Vec<(String, usize)>,
         dominator_entries: usize,
@@ -1233,7 +1232,6 @@ impl OneNode {
         let parse_limits = parse_limits_for(self.object_format, self.max_object_bytes);
 
         let mut visible_roots: Vec<(String, GraphNodeId)> = Vec::new();
-        let mut hidden_refs_filtered = 0_usize;
         let mut queue: VecDeque<GitOid> = VecDeque::new();
         let mut expanded: BTreeSet<GitOid> = BTreeSet::new();
         let mut object_nodes: BTreeMap<GitOid, GraphNodeId> = BTreeMap::new();
@@ -1241,7 +1239,6 @@ impl OneNode {
         for (ref_name, oid) in &selected.snapshot().refs {
             check_live(request)?;
             if !ref_visible(ref_name) {
-                hidden_refs_filtered += 1;
                 continue;
             }
             if oid.is_zero() || !closure_objects.contains(oid) {
@@ -1376,10 +1373,9 @@ impl OneNode {
         }
 
         let evidence_seed = format!(
-            "roots={}:objects={}:hidden={}",
+            "roots={}:objects={}",
             visible_roots.len(),
             object_nodes.len(),
-            hidden_refs_filtered
         );
         let (snapshot, nodes, edges) = acc.freeze(
             GraphViewKind::ObjectClosure,
@@ -1432,7 +1428,6 @@ impl OneNode {
             edges,
             GraphViewAnalysis::ObjectClosure {
                 visible_ref_roots: visible_roots.len(),
-                hidden_refs_filtered,
                 reachable_objects: reachable_union.len(),
                 per_root_reachable,
                 dominator_entries,
@@ -1983,6 +1978,11 @@ impl OneNode {
                 let path = rq_dir.join(&name);
                 match read_and_verify_raptorq_bundle(&path) {
                     Ok(bundle) => {
+                        let Some(&seg_node) = manifest_nodes.get(hex_digest) else {
+                            // Never disclose verified parity bundles whose manifest is
+                            // not part of the caller's visible manifest set.
+                            continue;
+                        };
                         verified_raptorq_bundles += 1;
                         let parity_node =
                             acc.ensure_node("raptorq_parity", &format!("raptorq:{hex_digest}"))?;
@@ -1990,14 +1990,7 @@ impl OneNode {
                             acc.ensure_node("failure_domain", "domain:raptorq-repair-custody")?;
                         let repair_weight = (bundle.symbols().len() as u64).max(1);
                         acc.add_edge(parity_node, rq_domain, repair_weight, "raptorq_custody")?;
-                        if let Some(&seg_node) = manifest_nodes.get(hex_digest) {
-                            acc.add_edge(
-                                seg_node,
-                                parity_node,
-                                repair_weight,
-                                "protected_by_raptorq",
-                            )?;
-                        }
+                        acc.add_edge(seg_node, parity_node, repair_weight, "protected_by_raptorq")?;
                     }
                     Err(()) => {
                         unverified_placements_excluded += 1;
@@ -3041,14 +3034,13 @@ fn write_analysis_json(out: &mut String, analysis: &GraphViewAnalysis) {
     match analysis {
         GraphViewAnalysis::ObjectClosure {
             visible_ref_roots,
-            hidden_refs_filtered,
             reachable_objects,
             per_root_reachable,
             dominator_entries,
         } => {
             let _ = write!(
                 out,
-                "{{\"kind\":\"object_closure\",\"visible_ref_roots\":{visible_ref_roots},\"hidden_refs_filtered\":{hidden_refs_filtered},\"reachable_objects\":{reachable_objects},\"dominator_entries\":{dominator_entries},\"per_root_reachable\":["
+                "{{\"kind\":\"object_closure\",\"visible_ref_roots\":{visible_ref_roots},\"reachable_objects\":{reachable_objects},\"dominator_entries\":{dominator_entries},\"per_root_reachable\":["
             );
             for (idx, (root, count)) in per_root_reachable.iter().enumerate() {
                 if idx > 0 {

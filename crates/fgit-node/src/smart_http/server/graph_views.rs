@@ -203,10 +203,18 @@ pub(super) fn execute(
     maximum_response: u64,
     deadline: &GitDaemonSessionDeadline,
 ) -> Result<Reply, ApiError> {
-    let principal = session
+    let auth_session = session
         .authenticated_session()
-        .ok_or_else(|| ApiError::new(Status::Unauthorized, "unauthorized"))?
-        .principal_id();
+        .ok_or_else(|| ApiError::new(Status::Unauthorized, "unauthorized"))?;
+    // For sponsored agent credentials, canonical repository access is governed
+    // by the sponsoring human/organisation principal (deprovisioning of BOTH
+    // agent and sponsor was already enforced during `agent::authenticate`).
+    let principal = match auth_session.authentication() {
+        fgit_admission::evidence::AdmissionAuthentication::AgentCredential(witness) => {
+            witness.sponsor()
+        }
+        _ => auth_session.principal_id(),
+    };
     if deadline.expired() {
         return Err(ApiError::from_status(Status::Timeout, false));
     }

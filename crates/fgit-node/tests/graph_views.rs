@@ -967,8 +967,9 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
                 && !hidden_json.contains(&secret_oid)
                 && !hidden_json.contains("secret_leak.txt")
                 && !hidden_json.contains("secret-design-doc.pdf")
-                && !hidden_json.contains("\"pr:1\""),
-            "{view:?} leaked hidden ref data: {hidden_json}"
+                && !hidden_json.contains("\"pr:1\"")
+                && !hidden_json.contains("hidden_refs_filtered"),
+            "{view:?} leaked hidden ref data or existence oracle: {hidden_json}"
         );
 
         let visible_report = node
@@ -1173,4 +1174,164 @@ fn smart_http_graph_views_endpoint_enforces_auth_head_pin_and_read_only() {
     support::status(&call("POST", "graph-002", Some('a')), 405);
     support::status(&call("GET", "graph-002", None), 401);
     support::status(&call("GET", "graph-002?max_nodes=1", Some('a')), 413);
+}
+
+#[test]
+fn smart_http_graph_views_enforces_sponsored_agent_scope_and_private_repo_sponsor() {
+    use fgit_forge::event::agent_credential::{AgentCredentialAction, AgentCredentialCommand};
+    use fgit_identity::agent::{
+        AgentCredentialGrant, ISSUES_READ, SOURCE_READ, SponsorKind, agent_credential_id,
+    };
+    use fgit_node::agent_credentials::TOKEN_PREFIX;
+
+    let root = support::Scratch::new();
+    let (node, _tip) = support::fixture(&root, GitHashAlgorithm::Sha1);
+    let req = node.request_context();
+
+    // Assign canonical ownership to `support::OWNER` so the repository is canonically Private.
+    let (_, t_acct) = node
+        .runtime()
+        .block_on(node.admit_account_durable_in(
+            &req,
+            &op_session(support::OWNER, "gv-agent-acct"),
+            &AccountCommand {
+                number: AccountNumber::try_new(1).expect("acct 1"),
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: support::OWNER,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "owner".to_owned(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("create owner account");
+    assert!(matches!(t_acct.outcome, DecisionOutcome::Committed { .. }));
+    let (_, t_own) = node
+        .runtime()
+        .block_on(
+            node.admit_repository_ownership_durable_in(
+                &req,
+                &op_session(support::OWNER, "gv-agent-own"),
+                &RepositoryOwnershipCommand {
+                    repository_id: node.repository_id(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: RepositoryOwnershipAction::Assign {
+                        owner_account: AccountNumber::try_new(1).expect("acct 1"),
+                        owner_principal: support::OWNER,
+                        route: std::str::from_utf8(node.git_daemon_repository_path().as_bytes())
+                            .expect("utf8 route")
+                            .to_owned(),
+                    },
+                },
+                AdmissionLimits::default(),
+            ),
+        )
+        .expect("assign private repo ownership");
+    assert!(matches!(t_own.outcome, DecisionOutcome::Committed { .. }));
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let make_agent_token = |tag: char| format!("{TOKEN_PREFIX}{}", tag.to_string().repeat(64));
+    let tok_ok = make_agent_token('1');
+    let tok_no_scope = make_agent_token('2');
+    let tok_outsider = make_agent_token('3');
+
+    for (bearer, sponsor, agent, ops, key) in [
+        (
+            &tok_ok,
+            support::OWNER,
+            PrincipalId::from_bytes([0x61; 16]),
+            SOURCE_READ,
+            "gv-issue-ok",
+        ),
+        (
+            &tok_no_scope,
+            support::OWNER,
+            PrincipalId::from_bytes([0x62; 16]),
+            ISSUES_READ,
+            "gv-issue-noscope",
+        ),
+        (
+            &tok_outsider,
+            support::FOREIGN,
+            PrincipalId::from_bytes([0x63; 16]),
+            SOURCE_READ,
+            "gv-issue-outsider",
+        ),
+    ] {
+        let id = agent_credential_id(bearer.as_bytes()).expect("valid agent token");
+        let (_, term) = node
+            .runtime()
+            .block_on(node.admit_agent_credential_durable_in(
+                &req,
+                &op_session(sponsor, key),
+                &AgentCredentialCommand {
+                    id,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AgentCredentialAction::Issue(AgentCredentialGrant {
+                        agent,
+                        sponsor,
+                        sponsor_kind: SponsorKind::Human,
+                        tenant: node.tenant_id(),
+                        repository: node.repository_id(),
+                        incarnation: node.repository_incarnation_id(),
+                        issued_at: now.saturating_sub(1),
+                        expires_at: now.saturating_add(3600),
+                        operations: ops,
+                    }),
+                },
+                AdmissionLimits::default(),
+            ))
+            .expect("issue agent credential");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    let file = root.0.join("credentials");
+    let header = support::credentials(&node, &file);
+    support::replace(
+        &file,
+        &(header + &support::row('a', support::OWNER, "read")),
+    );
+    let server = support::Server::start(node, &file, 6, true, false);
+
+    let call = |method: &str, path: &str, bearer: Option<&str>| {
+        let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+        support::exchange(
+            &server.client,
+            format!(
+                "{method} {}/api/v1/graph/views/{path} HTTP/1.1\r\nHost: local\r\n{auth}\r\n",
+                server.client.route
+            )
+            .as_bytes(),
+            true,
+        )
+    };
+
+    // 1. Owner-sponsored agent with SOURCE_READ succeeds on Private repo (authorizing via sponsor).
+    let ok = call("GET", "graph-002", Some(&tok_ok));
+    support::status(&ok, 200);
+    assert!(ok.body.contains("\"graph_view_id\":\"graph-002\""));
+    assert!(ok.body.contains("\"authority_grant_forbidden\":true"));
+    assert!(!ok.body.contains("hidden_refs_filtered"));
+
+    // 2. Non-GET refuses with 405 Method Not Allowed.
+    support::status(&call("POST", "graph-002", Some(&tok_ok)), 405);
+
+    // 3. Owner-sponsored agent lacking SOURCE_READ (ISSUES_READ only) refuses with 403 Forbidden.
+    support::status(&call("GET", "graph-002", Some(&tok_no_scope)), 403);
+
+    // 4. Outsider-sponsored agent on Private repo refuses with 401 Unauthorized (zero existence oracle).
+    support::status(&call("GET", "graph-002", Some(&tok_outsider)), 401);
+
+    // 5. Unauthenticated request on Private repo refuses with 401 Unauthorized.
+    support::status(&call("GET", "graph-002", None), 401);
+
+    // 6. Permitted owner static-token twin returns 200 OK.
+    let owner_tok = "a".repeat(64);
+    support::status(&call("GET", "graph-002", Some(&owner_tok)), 200);
 }

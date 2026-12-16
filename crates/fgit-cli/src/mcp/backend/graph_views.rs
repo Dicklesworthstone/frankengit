@@ -138,15 +138,14 @@ pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         HARD_GRAPH_VIEW_MAX_EDGES,
     )?;
 
+    // For sponsored agent credentials, canonical repository access is governed
+    // by the sponsoring principal (deprovisioning of BOTH agent and sponsor was
+    // already enforced during `super::agent::check_operation`).
     let principal = backend
         .agent
         .as_ref()
         .and_then(|profile| profile.request.as_ref())
-        .and_then(|req| {
-            req.authenticated_session()
-                .authenticated_session()
-                .map(|s| s.principal_id())
-        })
+        .map(|req| req.authentication.sponsor())
         .or(backend.options.principal);
 
     let mut query = GraphViewRequest::new(view, principal)

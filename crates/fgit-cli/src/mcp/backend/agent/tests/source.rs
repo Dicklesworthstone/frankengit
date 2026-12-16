@@ -827,3 +827,113 @@ fn completed_source_requests_and_expired_credentials_cannot_renew_authority() {
     }
     expired.close().unwrap();
 }
+
+#[test]
+fn sponsored_mcp_graph_view_uses_sponsor_identity_on_private_repository() {
+    use fgit_admission::AdmissionLimits;
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
+    use fgit_forge::event::repository_ownership::{
+        RepositoryOwnershipAction, RepositoryOwnershipCommand,
+    };
+    use fgit_forge::{AccountNumber, ExpectedVersion};
+    use fgit_identity::agent::{
+        AgentCredentialAction, AgentCredentialCommand, agent_credential_id,
+    };
+
+    let fixture = SourceFixture::new(GitHashAlgorithm::Sha1, false);
+    let admin = NodeTools::open(fixture.fixture.options.clone()).unwrap();
+    let req = admin.node.command_request_context(None);
+
+    // Assign canonical ownership to `SPONSOR` (NOT `AGENT`), making the repo Private.
+    let (_, t_acct) = admin
+        .node
+        .runtime()
+        .block_on(admin.node.admit_account_durable_in(
+            &req,
+            &operator(SPONSOR, "mcp-priv-acct"),
+            &AccountCommand {
+                number: AccountNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: SPONSOR,
+                    kind: AccountKind::Human,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "sponsor".to_owned(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(t_acct.outcome, DecisionOutcome::Committed { .. }));
+    let (_, t_own) = admin
+        .node
+        .runtime()
+        .block_on(admin.node.admit_repository_ownership_durable_in(
+            &req,
+            &operator(SPONSOR, "mcp-priv-own"),
+            &RepositoryOwnershipCommand {
+                repository_id: admin.node.repository_id(),
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryOwnershipAction::Assign {
+                    owner_account: AccountNumber::try_new(1).unwrap(),
+                    owner_principal: SPONSOR,
+                    route: "/sponsor/private.git".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(t_own.outcome, DecisionOutcome::Committed { .. }));
+
+    // Issue an outsider-sponsored SOURCE_READ credential to prove private-repo denial holds.
+    let outsider_sponsor = PrincipalId::from_bytes([0x99; 16]);
+    let mut outsider_grant = grant(&admin.node, SOURCE_READ);
+    outsider_grant.sponsor = outsider_sponsor;
+    outsider_grant.agent = PrincipalId::from_bytes([0x9A; 16]);
+    let outsider_id = agent_credential_id(token(0x47).as_bytes()).unwrap();
+    let (_, t_out) = admin
+        .node
+        .runtime()
+        .block_on(admin.node.admit_agent_credential_durable_in(
+            &req,
+            &operator(outsider_sponsor, "issue-outsider-graph-view"),
+            &AgentCredentialCommand {
+                id: outsider_id,
+                expected_version: ExpectedVersion::NewStream,
+                action: AgentCredentialAction::Issue(outsider_grant),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(t_out.outcome, DecisionOutcome::Committed { .. }));
+    admin.close().unwrap();
+
+    // 1. Owner-sponsored agent succeeds on Private repo (authorizing via sponsor, not agent ID).
+    let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+    let reply = backend
+        .call("frankengit_graph_view", &query("frankengit_graph_view"))
+        .expect("owner-sponsored agent must read graph view on private repository");
+    assert_eq!(field(&reply, &["graph_view_id"]).text(), Some("graph-002"));
+    assert!(
+        field(&reply, &["analysis"])
+            .object()
+            .is_some_and(|obj| !obj.contains_key("hidden_refs_filtered")),
+        "GRAPH-002 MCP response must not expose hidden_refs_filtered oracle"
+    );
+    backend.close().unwrap();
+
+    // 2. Outsider-sponsored agent is refused fail-closed on Private repo.
+    let mut outsider_opts = fixture.options.clone();
+    outsider_opts.agent_token_file = fixture.fixture.replacement(0x47).agent_token_file;
+    let mut outsider = NodeTools::open(outsider_opts).unwrap();
+    assert!(
+        outsider
+            .call("frankengit_graph_view", &query("frankengit_graph_view"))
+            .is_err(),
+        "outsider-sponsored agent must be refused on private repository"
+    );
+    outsider.close().unwrap();
+}

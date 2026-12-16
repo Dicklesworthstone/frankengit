@@ -2,8 +2,8 @@
 //! route parsers and service switches then attenuate the one-request grant.
 
 use super::{
-    Profile, Status, credentials, discussions, issues, pulls, releases_attachments, retry_key,
-    source,
+    Profile, Status, credentials, discussions, graph_views, issues, pulls, releases_attachments,
+    retry_key, source,
 };
 use crate::agent_credentials::{AgentRequest, MAX_REQUEST_BYTES, TOKEN_PREFIX};
 use crate::smart_http::drive_request_while;
@@ -12,7 +12,7 @@ use fgit_authority::IdempotencyKey;
 use fgit_identity::agent::{
     ATTACHMENTS_WRITE, DISCUSSIONS_READ, DISCUSSIONS_WRITE, ISSUES_WRITE, MILESTONES_WRITE,
     OUTCOMES_READ, PULLS_WRITE, RELEASES_WRITE, SOURCE_BRANCH_CREATE, SOURCE_CANDIDATES,
-    SOURCE_PUBLISH,
+    SOURCE_PUBLISH, SOURCE_READ,
 };
 use fgit_wire::smart_http::head::Envelope;
 use std::time::Duration;
@@ -20,6 +20,12 @@ use std::time::Duration;
 fn operation(envelope: &Envelope<'_>) -> Result<u32, Status> {
     if let Some((op, _, _)) = releases_attachments::classify_agent_operation(envelope)? {
         return Ok(op);
+    }
+    if graph_views::is_route(envelope.target) {
+        if envelope.method != "GET" {
+            return Err(Status::Method);
+        }
+        return Ok(SOURCE_READ);
     }
     if let Some(request) = pulls::Request::parse(envelope).map_err(|error| error.status)? {
         return request.agent_operation().ok_or(Status::Forbidden);
@@ -211,6 +217,8 @@ mod tests {
             ("POST", "/repo/api/v1/outcomes/receive", false),
             ("POST", "/repo/git-receive-pack", false),
             ("GET", "/repo/api/v1/source", false),
+            ("GET", "/repo/api/v1/graph/views/graph-002", true),
+            ("POST", "/repo/api/v1/graph/views/graph-002", false),
             ("GET", "/repo/api/v1/protection", false),
             ("GET", "/repo/api/v1/milestones", true),
         ] {
