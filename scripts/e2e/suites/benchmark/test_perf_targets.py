@@ -131,6 +131,61 @@ class PerfTargetsUnitTests(unittest.TestCase):
                 with self.subTest(changed=changed), self.assertRaises(transport.Incomplete):
                     pt.check_corpus_refs(changed, tip, cloned=True)
 
+    def test_restored_clone_binds_main_writer_tips_and_reachable_objects(self):
+        tip, a, b, tree = (c * 40 for c in "abcd")
+        writers = {"agent-lane-1": b, "agent-lane-0": a}
+        oids = {tip, a, b, tree}
+        head = f"HEAD\t{tip}\trefs/heads/main\nrefs/heads/main\t{tip}\t\n"
+        remote = f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
+        first = f"refs/remotes/origin/agent-lane-0\t{a}\t\n"
+        second = f"refs/remotes/origin/agent-lane-1\t{b}\t\n"
+        main = f"refs/remotes/origin/main\t{tip}\t\n"
+        listing = head + remote + first + second + main
+        pt.check_restored_clone(listing, oids.copy(), tip, writers, oids)
+        swapped = listing.replace(first, first.replace(a, b)).replace(second, second.replace(b, a))
+        for changed in (swapped, listing.replace(first, ""), listing + main,
+                        listing + f"refs/remotes/origin/other\t{tip}\t\n",
+                        listing.replace(remote, remote.replace("origin/main", "origin/agent-lane-1"))):
+            with self.subTest(refs=changed), self.assertRaisesRegex(transport.Incomplete, "restored.*refs"):
+                pt.check_restored_clone(changed, oids, tip, writers, oids)
+        for changed in (oids - {tree}, oids | {"e"*40}, (oids - {tree}) | {"e"*40}):
+            with self.subTest(oids=changed), self.assertRaisesRegex(transport.Incomplete, "restored.*objects"):
+                pt.check_restored_clone(listing, changed, tip, writers, oids)
+
+    def test_restore_requires_matching_archive_and_closed_native_receipts(self):
+        common = dict(schema_version=1, tenant_id=pt.TENANT_HEX, repository_id="repo", object_format="sha1",
+                      complete=True, object_graph_verified=True, node_closed=True)
+        archive = dict(common, incarnation_id="inc", sha256="a"*64, head_generation=42, objects=181,
+                       references=5, payload_bytes=12345, original_payload_commitments_verified=True,
+                       scope="authority_and_selected_git_objects")
+        receipts = [
+            dict(archive, type="repository_source_backup_export", bytes=70000, source_head_revalidated=True),
+            dict(archive, type="repository_source_backup_verify", archive_bytes=70000, verification_instance=910,
+                 authority_import_verified=True, scratch_removed=True, destination_authority_published=False),
+            dict(archive, type="repository_source_backup_restore", archive_bytes=70000, destination_instance=960,
+                 reopened_and_verified=True, already_published=False, routing_published=False),
+            dict(common, type="repository_fsck", scope="authority_selected_objects", authority_generation=42,
+                 objects_verified=181, payload_bytes_verified=12345, references_checked=5,
+                 head_revalidated=True, repository_changed=False),
+        ]
+        expected = dict(repo_id="repo", incarnation="inc", archive_sha="a"*64, archive_bytes=70000,
+                        objects=181, refs=5, verify_instance=910, restore_instance=960)
+        pt.check_restore_receipts(*receipts, **expected)
+        for i, receipt in enumerate(receipts):
+            for field in receipt:
+                altered = receipts.copy()
+                altered[i] = receipt.copy()
+                del altered[i][field]
+                with self.subTest(stage=i, missing=field), self.assertRaises(transport.Incomplete):
+                    pt.check_restore_receipts(*altered, **expected)
+        for i, field, value in ((0, "head_generation", True), (1, "verification_instance", 911),
+                                (2, "sha256", "b"*64), (2, "incarnation_id", "other"), (2, "node_closed", 1),
+                                (3, "objects_verified", 182), (3, "authority_generation", 43)):
+            altered = receipts.copy()
+            altered[i] = receipts[i] | {field: value}
+            with self.subTest(stage=i, field=field), self.assertRaises(transport.Incomplete):
+                pt.check_restore_receipts(*altered, **expected)
+
     def test_interrupt_with_partial_request_reaps_listener_and_preserves_original_error(self):
         with socket.socket() as client:
             with self.assertRaisesRegex(InterruptedError, "owner stopped"):

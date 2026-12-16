@@ -434,15 +434,46 @@ def packed_payload_bytes(listing: str, reachable: set[str]) -> int:
 
 def check_import_integrity(receipt: dict, repo_id: str, objects: int, payload: int) -> None:
     """Check the authority-selected import before the writers extend its history."""
-    expected = dict(type="repository_fsck", schema_version=1, scope="authority_selected_objects",
-                    tenant_id=TENANT_HEX, repository_id=repo_id, object_format="sha1",
-                    objects_verified=objects, payload_bytes_verified=payload, references_checked=1,
-                    complete=True, object_graph_verified=True, head_revalidated=True,
-                    repository_changed=False, node_closed=True)
-    for field, value in expected.items():
-        actual = receipt.get(field)
+    check_fsck(receipt, "import", repo_id, objects, payload, 1)
+
+
+def check_receipt(receipt: dict, stage: str, **expected: Any) -> None:
+    for key, value in expected.items():
+        actual = receipt.get(key)
         if type(actual) is not type(value) or actual != value:
-            raise transport.Incomplete(f"import integrity check failed: {field}")
+            raise transport.Incomplete(f"{stage} integrity check failed: {key}")
+
+
+def check_fsck(receipt: dict, stage: str, repo_id: str, objects: int, payload: int, refs: int) -> None:
+    check_receipt(receipt, stage, type="repository_fsck", schema_version=1, scope="authority_selected_objects",
+                  tenant_id=TENANT_HEX, repository_id=repo_id, object_format="sha1",
+                  objects_verified=objects, payload_bytes_verified=payload, references_checked=refs,
+                  complete=True, object_graph_verified=True, head_revalidated=True,
+                  repository_changed=False, node_closed=True)
+
+
+def check_restore_receipts(exported: dict, verified: dict, restored: dict, audit: dict, *,
+                           repo_id: str, incarnation: str, archive_sha: str, archive_bytes: int,
+                           objects: int, refs: int, verify_instance: int, restore_instance: int) -> None:
+    """Bind all four commands to this archive and its clean destination."""
+    generation, payload = exported.get("head_generation"), exported.get("payload_bytes")
+    if any(type(n) is not int or n <= 0 for n in (generation, payload)):
+        raise transport.Incomplete("restore export lacks a positive generation or payload size")
+    common = dict(schema_version=1, tenant_id=TENANT_HEX, repository_id=repo_id, incarnation_id=incarnation,
+                  object_format="sha1", scope="authority_and_selected_git_objects", sha256=archive_sha,
+                  head_generation=generation, objects=objects, references=refs, payload_bytes=payload,
+                  complete=True, object_graph_verified=True, original_payload_commitments_verified=True,
+                  node_closed=True)
+    check_receipt(exported, "restore export", **common, type="repository_source_backup_export",
+                  bytes=archive_bytes, source_head_revalidated=True)
+    check_receipt(verified, "restore verification", **common, type="repository_source_backup_verify",
+                  archive_bytes=archive_bytes, verification_instance=verify_instance, scratch_removed=True,
+                  authority_import_verified=True, destination_authority_published=False)
+    check_receipt(restored, "restore", **common, type="repository_source_backup_restore",
+                  archive_bytes=archive_bytes, destination_instance=restore_instance,
+                  reopened_and_verified=True, already_published=False, routing_published=False)
+    check_fsck(audit, "restored node", repo_id, objects, payload, refs)
+    check_receipt(audit, "restored node", authority_generation=generation)
 
 
 def storage_prediction(estimate: dict, objects: int, packed: int, commits: int, payload: int) -> dict:
@@ -500,15 +531,26 @@ def corpus_refs(git: transport.PinnedGit, git_dir: Path) -> str:
                     "--sort=refname", "--format=%(refname)%09%(objectname)%09%(symref)"])[1]
 
 
-def check_corpus_refs(listing: str, tip: str, *, cloned: bool) -> None:
-    """The dogfood fixture creates one branch, no tags and a symbolic HEAD."""
+def check_corpus_refs(listing: str, tip: str, *, cloned: bool, writers: dict[str, str] | None = None) -> None:
+    """The post-push fixture adds remote-tracking refs for the disjoint writers."""
     expected = f"HEAD\t{tip}\trefs/heads/main\nrefs/heads/main\t{tip}\t\n"
     if cloned:
-        expected += (f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
-                     f"refs/remotes/origin/main\t{tip}\t\n")
+        expected += f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
+        for branch, oid in sorted({**(writers or {}), "main": tip}.items()):
+            expected += f"refs/remotes/origin/{branch}\t{oid}\t\n"
     if listing != expected:
         stage = "clone" if cloned else "source"
         raise transport.Incomplete(f"{stage} refs differ from the dogfood corpus")
+
+
+def check_restored_clone(listing: str, oids: set[str], tip: str, writers: dict[str, str],
+                         expected_oids: set[str]) -> None:
+    if oids != expected_oids:
+        raise transport.Incomplete("restored clone objects differ from the source clone")
+    try:
+        check_corpus_refs(listing, tip, cloned=True, writers=writers)
+    except transport.Incomplete as error:
+        raise transport.Incomplete("restored clone refs differ from the writer tips") from error
 
 
 def corpus_tip(git: transport.PinnedGit, git_dir: Path) -> str:
@@ -635,6 +677,61 @@ def import_corpus(fg_bin: Path, store: Path, repo_id: str, fmt: str, source: Pat
             or result.get("node_closed") is not True or result.get("repository_id") != repo_id):
         raise transport.Incomplete(f"no closed committed {fmt} import")
     return result["repository_incarnation_id"]
+
+
+def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id: str,
+                    incarnation: str, clients: Path, pass_idx: int, iteration: int,
+                    tip: str, writers: dict[str, str], expected_oids: set[str]) -> dict:
+    """Return one RTO sample only after checking this exact destination."""
+    work = store.parent
+    archive = work / f"backup-{iteration}.fgitcap"
+    scratch = work / f"verify-scratch-{iteration}"
+    restored = work / f"restored-{iteration}"
+    verify_instance = 900 + pass_idx * 10 + iteration
+    restore_instance = 950 + pass_idx * 10 + iteration
+    backup = [str(fg_bin), "backup"]
+    _, out, _, export_ms = run_cmd([*backup, "export", str(store), str(archive), TENANT_HEX,
+                                    repo_id, "--trusted-local", "--object-format", "sha1"])
+    exported = parse_json_line(out, "backup export")
+    archive_sha = transport.digest(archive)
+    check_receipt(exported, "restore export", sha256=archive_sha)
+    pin = ["--trusted-local", "--expected-sha256", archive_sha]
+    _, out, _, verify_ms = run_cmd([*backup, "verify", str(archive), str(scratch), *pin,
+                                    "--verification-instance", str(verify_instance)])
+    verified = parse_json_line(out, "backup verify")
+    _, out, _, restore_ms = run_cmd([*backup, "restore", str(archive), str(restored), *pin,
+                                     "--destination-instance", str(restore_instance)])
+    receipt = parse_json_line(out, "backup restore")
+
+    # Only export, verify and restore contribute to recovery time. Every
+    # sample has a distinct listener, stop file and pinned client checkout.
+    _, out, _, fsck_ms = run_cmd([str(fg_bin), "fsck", str(restored), TENANT_HEX, repo_id,
+                                  "--trusted-local", "--object-format", "sha1"])
+    audit = parse_json_line(out, "restored node fsck")
+    size = archive.stat().st_size
+    check_restore_receipts(exported, verified, receipt, audit, repo_id=repo_id, incarnation=incarnation,
+                           archive_sha=archive_sha, archive_bytes=size,
+                           objects=len(expected_oids), refs=1 + len(writers),
+                           verify_instance=verify_instance, restore_instance=restore_instance)
+    client = clients / f"restored-verify-clone-{iteration}"
+    with closing(SmartHttpHarness(fg_bin, restored, TENANT_HEX, repo_id, "sha1", incarnation,
+                                  work / f"restored-http-{iteration}")) as srv:
+        git.run(["clone", "--quiet", srv.url, str(client)], authenticated=True, env=git_env())
+        # A subsequent fetch could otherwise repair an incomplete initial clone.
+        check_restored_clone(corpus_refs(git, client / ".git"), git_all_oids(git, client / ".git"),
+                             tip, writers, expected_oids)
+        git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                cwd=client, authenticated=True, env=git_env())
+        git.run(["fsck", "--strict", "--full"], cwd=client, env=git_env())
+        listing = corpus_refs(git, client / ".git")
+        oids = git_all_oids(git, client / ".git")
+        check_restored_clone(listing, oids, tip, writers, expected_oids)
+    return {"pass": pass_idx, "iteration": iteration, "archive_bytes": size, "sha256": archive_sha,
+            "head_generation": audit["authority_generation"], "objects": len(oids), "refs": audit["references_checked"],
+            "refs_sha256": hashlib.sha256(listing.encode()).hexdigest(),
+            "oids_sha256": hashlib.sha256("\n".join(sorted(oids)).encode()).hexdigest(),
+            "export_ms": export_ms, "verify_ms": verify_ms, "restore_ms": restore_ms,
+            "rto_ms": export_ms + verify_ms + restore_ms, "fsck_ms": fsck_ms, "drain": srv.drain}
 
 
 def measure_all_targets(
@@ -855,15 +952,12 @@ def measure_all_targets(
             verify_clone = clients / "verify-concurrent"
             git.run(["clone", "--quiet", srv1.url, str(verify_clone)], authenticated=True, env=git_env())
             git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=verify_clone, authenticated=True, env=git_env())
-            _, main_tip_after_push, _, _ = git.run(["rev-parse", "refs/remotes/origin/main"], cwd=verify_clone)
-            main_tip_after_push = main_tip_after_push.strip()
+            main_tip_after_push = push_tip.strip()
+            check_corpus_refs(corpus_refs(git, verify_clone / ".git"), main_tip_after_push,
+                              cloned=True, writers=expected_branches)
             expected_post_push_oids = git_all_oids(git, verify_clone / ".git")
             aa_tips.append({"sha1": main_tip_after_push, "sha256": roundtrip_tip256.strip(),
                             "writers": expected_branches})
-            for branch, want_tip in expected_branches.items():
-                _, got_tip, _, _ = git.run(["rev-parse", f"refs/remotes/origin/{branch}"], cwd=verify_clone)
-                if got_tip.strip() != want_tip:
-                    oracle_ok["PERF-006"] = False
             oracle_detail["PERF-006"] = f"4/4 disjoint refs converged at exact tips (wall={conc_wall_ms}ms, {ppm} pushes/min)"
 
         # Verify canonical integrity on both stores after pushes.
@@ -963,42 +1057,19 @@ def measure_all_targets(
 
         # PERF-009: Backup export + verify + clean restore RTO (runs before derived index heads are added,
         # capturing all imported Git objects, concurrent writer refs, and canonical issues + PRs).
-        last_restored: Path | None = None
+        restores = extra["PERF-009"].setdefault("restores", [])
         for i in range(iters):
-            archive = pass_dir / f"backup-{i}.fgitcap"
-            verify_scratch = pass_dir / f"verify-scratch-{i}"
-            restored = pass_dir / f"restored-{i}"
-            _, exp_out, _, exp_ms = run_cmd(
-                [str(fg_bin), "backup", "export", str(store_sha1), str(archive), TENANT_HEX, repo_sha1_id, "--trusted-local", "--object-format", "sha1"]
-            )
-            arch_sha = parse_json_line(exp_out, "backup export")["sha256"]
-            _, ver_out, _, ver_ms = run_cmd(
-                [str(fg_bin), "backup", "verify", str(archive), str(verify_scratch), "--trusted-local", "--expected-sha256", arch_sha, "--verification-instance", str(900 + pass_idx * 10 + i)]
-            )
-            if not parse_json_line(ver_out, "backup verify").get("object_graph_verified"):
-                oracle_ok["PERF-009"] = False
-            _, _, _, res_ms = run_cmd(
-                [str(fg_bin), "backup", "restore", str(archive), str(restored), "--trusted-local", "--expected-sha256", arch_sha, "--destination-instance", str(950 + pass_idx * 10 + i)]
-            )
-            run_cmd([str(fg_bin), "fsck", str(restored), TENANT_HEX, repo_sha1_id, "--trusted-local", "--object-format", "sha1"])
-            bucket["PERF-009"].append(exp_ms + ver_ms + res_ms)
-            extra["PERF-009"]["archive_bytes"] = archive.stat().st_size
-            last_restored = restored
-        # Oracle outside timed RTO: clone restored node over Smart HTTP and assert exact OID closure parity vs source node.
-        assert last_restored is not None
-        srv_restored = SmartHttpHarness(fg_bin, last_restored, TENANT_HEX, repo_sha1_id, "sha1", inc1, pass_dir / "restored-http")
-        try:
-            restored_clone = clients / "restored-verify-clone"
-            git.run(["clone", "--quiet", srv_restored.url, str(restored_clone)], authenticated=True, env=git_env())
-            git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"], cwd=restored_clone, authenticated=True, env=git_env())
-            git.run(["fsck", "--strict", "--full"], cwd=restored_clone, env=git_env())
-            restored_oids = git_all_oids(git, restored_clone / ".git")
-            if restored_oids != expected_post_push_oids:
-                oracle_ok["PERF-009"] = False
-        finally:
-            srv_restored.close()
+            try:
+                sample = measure_restore(fg_bin, git, store_sha1, repo_sha1_id, inc1, clients, pass_idx, i,
+                                         main_tip_after_push, expected_branches, expected_post_push_oids)
+            except transport.Incomplete as error:
+                raise transport.Incomplete(f"PERF-009 restore A{pass_idx} iteration {i}: {error}") from error
+            restores.append(sample)
+            bucket["PERF-009"].append(sample["rto_ms"])
+            extra["PERF-009"]["archive_bytes"] = sample["archive_bytes"]
         oracle_detail["PERF-009"] = (
-            f"backup export+verify+restore+fg fsck passed; restored Smart HTTP clone matched all {len(expected_post_push_oids)} OIDs"
+            f"{len(restores)} restored nodes checked by native fsck and fresh Smart HTTP clones, "
+            f"each matching all {len(expected_post_push_oids)} OIDs and the exact writer refs"
         )
 
         # PERF-008: Search freshness lag (fg index + fg symbol-index) + context query latency.
@@ -1211,7 +1282,7 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
                     "limits": limits,
                     "raw_samples_a1": m.pass_a1_samples,
                     "raw_samples_a2": m.pass_a2_samples,
-                    **({"extra": m.extra} if m.unit == "pct" or "source_tip" in m.extra else {}),
+                    **({"extra": m.extra} if m.unit == "pct" or "source_tip" in m.extra or "restores" in m.extra else {}),
                     "metric": m.row.metric,
                     "claim_class": m.row.claim_class,
                     "unit": m.unit,
