@@ -399,6 +399,7 @@ class PerfTargetsUnitTests(unittest.TestCase):
         ack = pkt(b"ACK " + b"a" * 40 + b"\n")
         round_only = measured(pkt(b"acknowledgments\n") + ack + b"0000")
         self.assertIsNone(round_only["pack_objects"])
+        self.assertIsNone(round_only["pack_sha256"])
         self.assertEqual((round_only["ack_bytes"], round_only["pack_bytes"]), (len(ack), 0))
         prefix = pkt(b"acknowledgments\n") + ack + pkt(b"ready\n") + b"0001"
         body = pkt(b"packfile\n") + pkt(b"\x01" + pack[:3]) + pkt(b"\x01" + pack[3:]) + b"0000"
@@ -407,8 +408,20 @@ class PerfTargetsUnitTests(unittest.TestCase):
         self.assertEqual((more["ack_count"], more["ack_bytes"]), (1, len(ack)))
         for result, length in [(base, len(body)), (more, len(prefix + body))]:
             self.assertEqual(result["pack_bytes"], len(pack))
+            self.assertEqual(result["pack_sha256"], hashlib.sha256(pack).hexdigest())
             self.assertEqual(result["pack_objects"], 0)
             self.assertEqual(result["pack_bytes"] + result["ack_bytes"] + result["other_bytes"], length)
+        # Identical packs may arrive under different packet and progress
+        # framing. Two valid empty packs can also have exactly the same size.
+        def unsplit(payload):
+            return measured(pkt(b"packfile\n") + pkt(b"\x02progress\n") + pkt(b"\x01" + payload) + b"0000")
+
+        self.assertEqual(unsplit(pack)["pack_sha256"], base["pack_sha256"])
+        v3 = b"PACK" + bytes.fromhex("0000000300000000")
+        alternate = unsplit(v3 + hashlib.sha1(v3).digest())
+        self.assertEqual(alternate["pack_bytes"], base["pack_bytes"])
+        self.assertEqual(alternate["pack_objects"], base["pack_objects"])
+        self.assertNotEqual(alternate["pack_sha256"], base["pack_sha256"])
         data = prefix + body
         chunks = b"".join(f"{len(part):x}\r\n".encode() + part + b"\r\n" for part in (data[:7], data[7:]))
         framed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks + b"0\r\n\r\n"

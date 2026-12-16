@@ -683,7 +683,8 @@ def incremental_pair(git: transport.PinnedGit, clients: Path, exchange, upstream
         result[name] = dict(fetch_ms=elapsed, requests_detail=meter.messages,
                             ack_count=sum(cost["ack_count"] for cost in fetches),
                             ack_bytes=sum(cost["ack_bytes"] for cost in fetches),
-                            pack_bytes=packs[0]["pack_bytes"], pack_objects=packs[0]["pack_objects"], **checked,
+                            pack_bytes=packs[0]["pack_bytes"], pack_objects=packs[0]["pack_objects"],
+                            pack_sha256=packs[0]["pack_sha256"], **checked,
                             **transport.response_totals(meter.messages))
     result["same_request_ratio_pct"] = paired_upload_percent(result)
     return result

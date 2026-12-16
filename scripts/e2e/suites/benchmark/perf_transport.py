@@ -293,6 +293,7 @@ def fetch_counts(body: bytes | bytearray) -> dict:
     """
     pos = ack_count = ack_bytes = pack_bytes = 0
     pack_header = bytearray()
+    pack_hash = hashlib.sha256()
     in_pack = False
     while True:
         prefix = body[pos:pos + 4]
@@ -313,6 +314,9 @@ def fetch_counts(body: bytes | bytearray) -> dict:
         if in_pack:
             if packet[0] == 1:
                 pack_bytes += len(packet) - 1
+                # Compare the exact pack across runs independently of how
+                # HTTP and sideband packets split it or interleave progress.
+                pack_hash.update(memoryview(packet)[1:])
                 pack_header.extend(packet[1:1 + 12 - len(pack_header)])
             elif packet[0] != 2:
                 raise Incomplete("unexpected fetch sideband")
@@ -325,6 +329,7 @@ def fetch_counts(body: bytes | bytearray) -> dict:
     if in_pack and (pack_bytes < 32 or pack_header[:4] != b"PACK"):
         raise Incomplete("truncated or invalid fetch pack")
     return dict(ack_count=ack_count, ack_bytes=ack_bytes, pack_bytes=pack_bytes,
+                pack_sha256=pack_hash.hexdigest() if in_pack else None,
                 pack_objects=int.from_bytes(pack_header[8:12], "big") if in_pack else None,
                 other_bytes=len(body) - ack_bytes - pack_bytes)
 
