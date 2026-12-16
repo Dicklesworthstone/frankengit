@@ -7,6 +7,7 @@
 #      then measured strictly read-only via `--fg-root` with before/after tree digest check.
 #   2. `anyhow` measured strictly read-only from its pinned bare Git mirror via
 #      `--git-mirror` with before/after tree digest check.
+#   3. The same `thiserror` pack as the import, to check encoding agreement.
 #
 # Usage:
 #   FGIT_ORACLE_ROOT=/path/to/oracle DELTA_PROTO_MIRROR_ROOT=/path/to/prepared \
@@ -22,7 +23,7 @@ fge_init storage-delta-prototype-smoke
 fge_kind benchmark
 fge_context bead "frankengit-epic-zy8q.50"
 fge_context evidence_class "benchmark_delta_prototype_smoke"
-fge_context non_claim "Measures two small pinned ladder repositories (thiserror via real fg import storage root and anyhow via bare mirror) with A-A control and before/after tree digests; full 12-repo ladder decision evidence lives in docs/evidence/delta-storage-prototype-2026-12-10.ndjson."
+fge_context non_claim "Measures thiserror via import and mirror, and anyhow via mirror, with A-A control and read-only digests. The historical 12-repo evidence lives in docs/evidence/delta-storage-prototype-2026-12-10.ndjson."
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
@@ -100,19 +101,23 @@ with tempfile.TemporaryDirectory(prefix="fg-delta-smoke-") as sandbox:
                           sha=revision, threads=4, passes=2, timeout=1800, fg_bin=FG_BIN)
     rows_git = dpr.measure(FG_BENCH_BIN, r_git, mirror_anyhow, size_git, stats_git,
                            sha=revision, threads=4, passes=2, timeout=1800)
+    rows_pair = dpr.measure(FG_BENCH_BIN, r_fg, mirror_thiserror, size_fg, stats_fg,
+                            sha=revision, threads=4, passes=2, timeout=1800)
     fg_digest_after = dpr.recursive_digest(fg_root)
     mirror_digest_after = dpr.recursive_digest(mirror_anyhow)
     if git.metadata()[0] != revision or any(al.digest(p) != sha for p, sha in identities.items()):
         raise al.LadderError("source revision or native executable changed during smoke test")
 
 context = dpr.run_context(git, version, revision, dirty, identities[FG_BENCH_BIN], 4)
-for filename, records in (("thiserror-fg-root.ndjson", rows_fg), ("anyhow-mirror.ndjson", rows_git)):
+for filename, records in (("thiserror-fg-root.ndjson", rows_fg), ("anyhow-mirror.ndjson", rows_git),
+                          ("thiserror-mirror.ndjson", rows_pair)):
     path = WORK / filename
     run_id = os.urandom(16).hex()
     al.write_snapshot(path, [dict(r, **context) for r in records], run_id, 1, complete=True)
     if dpr.summarize_ndjson(path)["run_id"] != run_id:
         raise al.LadderError(f"smoke output replaced during validation: {filename}")
-all_rows = rows_fg + rows_git
+comparison = dpr.compare_sources([WORK / "thiserror-fg-root.ndjson"], [WORK / "thiserror-mirror.ndjson"])
+all_rows = rows_fg + rows_git + rows_pair
 
 req_fields = {
     "sha", "repo", "commit", "encoding", "params", "objects", "stored_bytes",
@@ -125,6 +130,7 @@ facts = {
     "fg_root_digest_unchanged": fg_digest_before == fg_digest_after,
     "mirror_digest_unchanged": mirror_digest_before == mirror_digest_after,
     "all_18_rows_present": len(rows_fg) == 9 and len(rows_git) == 9,
+    "paired_encodings_match": len(rows_pair) == 9 and comparison["comparisons"] == 8 and not comparison["mismatches"],
     "all_required_log_fields_present": all(req_fields.issubset(r.keys()) for r in all_rows),
     "zero_oid_mismatches": all(int(r["oid_mismatches"]) == 0 and r["outcome"] == "pass" for r in all_rows),
     "aa_bytes_exact_and_2_passes": all(r.get("aa_bytes_exact") is True and int(r.get("aa_passes", 0)) == 2 for r in all_rows),
@@ -133,6 +139,7 @@ SUMMARY_JSON.write_text(
     json.dumps(
         {
             "facts": facts,
+            "source_comparison": comparison,
             "driver_sha": revision,
             "dirty": dirty,
             "fg_sha256": identities[FG_BIN],
@@ -173,12 +180,14 @@ assert_fact DPROTO-005 mirror_digest_unchanged "bare Git mirror recursive digest
 assert_fact DPROTO-006 all_18_rows_present "all 9 encodings measured for both thiserror (fg-root) and anyhow (mirror)"
 assert_fact DPROTO-007 all_required_log_fields_present "every NDJSON record carries all 18 required log fields"
 assert_fact DPROTO-008 zero_oid_mismatches "zero native OID mismatches across every reconstruction"
-assert_fact DPROTO-009 aa_bytes_exact_and_2_passes "A-A repeat pass reproduced exact stored_bytes on all 18 rows"
+assert_fact DPROTO-009 aa_bytes_exact_and_2_passes "A-A repeat pass reproduced exact stored_bytes on all 27 rows"
+assert_fact DPROTO-010 paired_encodings_match "all eight thiserror candidate encodings agree across both readers"
 
 if [[ -f "$SUMMARY_JSON" ]]; then
   fge_artifact "$SUMMARY_JSON" delta-prototype-smoke-summary
   fge_artifact "$WORK/thiserror-fg-root.ndjson" delta-prototype-fg-rows
   fge_artifact "$WORK/anyhow-mirror.ndjson" delta-prototype-git-rows
+  fge_artifact "$WORK/thiserror-mirror.ndjson" delta-prototype-paired-rows
 fi
 fge_artifact "$DRIVER_LOG" delta-prototype-log
 fge_phase teardown

@@ -55,14 +55,14 @@ class DeltaRunnerTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(al.LadderError):
                 self.summarize([dict(original, **{key: value}), *self.data[1:]])
 
-    def mirror_group(self):
+    def mirror_group(self, start=0):
         identity = dict(pin="git-2.54.0", commit="94f057755b7941b321fd11fec1b2e3ca5313a4e0",
                         source_sha256="f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3",
                         build_flags="unit", receipt_sha256="4" * 64, git_sha256="5" * 64)
         identity.update({"git-http-backend_sha256": "6" * 64, "git-remote-http_sha256": "7" * 64})
         return [dict(r, source_kind="git-mirror", source_sha256="1" * 64, pack_sha256="2" * 64,
                      bench_sha256="3" * 64, git_provenance=identity, git_version="git version 2.54.0",
-                     driver_sha=r["sha"], dirty=False, threads=2, host="unit") for r in self.data[:9]]
+                     driver_sha=r["sha"], dirty=False, threads=2, host="unit") for r in self.data[start:start + 9]]
 
     def test_partial_progress_is_not_a_completed_selection(self):
         group = self.mirror_group()
@@ -112,6 +112,92 @@ class DeltaRunnerTests(unittest.TestCase):
                 runner.source_summary([dict(root, source_audit=dict(audit, **{key: value}))])
         with self.assertRaises(al.LadderError):
             runner.source_summary([dict(root, live_total_bytes=1)])
+
+    def paired_inputs(self, start=0):
+        mirror = self.mirror_group(start)
+        row = mirror[0]
+        receipt = dict(tip=row["commit"], object_graph_verified=True, objects_verified=row["objects"],
+                       payload_bytes_verified=row["expanded_bytes"], snapshot_token="alg:2:" + "a" * 64,
+                       selected_closure_root="alg:2:" + "b" * 64)
+        root = [dict(r, source_kind="fg-root", source_sha256="e" * 64, fg_sha256="f" * 64,
+                     live_object_bytes=row["stored_bytes"], live_total_bytes=row["stored_bytes"] + 123,
+                     source_audit=receipt) for r in mirror]
+        other = self.path.with_name(f"mirror-{start}.ndjson")
+        al.write_snapshot(other, mirror, f"{start:032x}", 1, complete=True)
+        return root, other
+
+    def test_pairing_compares_candidates_by_key_and_reports_size_and_reuse_drift(self):
+        root, other = self.paired_inputs()
+
+        def grow(row):
+            stored = row["stored_bytes"] + 1
+            ppm = stored * 1_000_000 // row["packed_bytes"]
+            row.update(stored_bytes=stored, index_and_envelope_bytes=row["index_and_envelope_bytes"] + 1,
+                       a_obj_ppm=ppm, a_obj=ppm / 1_000_000)
+
+        grow(root[0])  # A different whole-object envelope is expected for a real import.
+        for row in root:
+            row["live_object_bytes"] += 1
+        al.write_snapshot(self.path, root[::-1], "a" * 32, 1, complete=True)
+        result = runner.compare_sources([self.path], [other])
+        self.assertEqual(result["comparisons"], 8)
+        self.assertEqual(result["mismatches"], [])
+        source = result["sources"][root[0]["repo"]]
+        self.assertEqual(source["root_baseline_bytes"] - source["mirror_baseline_bytes"], 1)
+        self.assertEqual(source["live_total_bytes"], root[0]["live_total_bytes"])
+        grow(root[1])
+        delta = root[2]
+        reuse = delta["direct_delta_reusable_entries"] - 1
+        ppm = reuse * 1_000_000 // delta["objects"]
+        delta.update(direct_delta_reusable_entries=reuse, new_delta_needed_entries=delta["objects"] - reuse,
+                     direct_delta_reuse_ppm=ppm, direct_delta_reuse_pct=(ppm // 100) / 100)
+        al.write_snapshot(self.path, root, "a" * 32, 1, complete=True)
+        cmd = [sys.executable, "-B", runner.__file__, "compare-sources", "--roots", self.path, "--mirrors", other]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        changes = {m["params"]: m["differences"] for m in json.loads(result.stdout)["mismatches"]}
+        self.assertEqual(set(changes), {root[1]["params"], root[2]["params"]})
+        self.assertEqual(changes[root[1]["params"]]["stored_bytes"]["root"], root[1]["stored_bytes"])
+        self.assertEqual(changes[root[2]["params"]]["direct_delta_reusable_entries"]["mirror"], reuse + 1)
+
+    def test_pairing_refuses_incomparable_or_incomplete_runs(self):
+        root, other = self.paired_inputs()
+        al.write_snapshot(self.path, root, "a" * 32, 1, complete=True)
+        for roots, mirrors in (([self.path], [self.raw]), ([other], [self.path]), ([self.path], []),
+                               ([self.path, self.path], [other]), ([self.path], [other, other])):
+            with self.subTest(roots=roots, mirrors=mirrors), self.assertRaises(al.LadderError):
+                runner.compare_sources(roots, mirrors)
+        for key, value in (("pack_sha256", "8" * 64), ("bench_sha256", "4" * 64), ("host", "other"),
+                           ("driver_sha", "7" * 40), ("sha", "other"), ("dirty", True), ("threads", 3)):
+            al.write_snapshot(self.path, [dict(r, **{key: value}) for r in root], "a" * 32, 1, complete=True)
+            with self.subTest(field=key), self.assertRaises(al.LadderError):
+                runner.compare_sources([self.path], [other])
+        for run_id, complete in (("0" * 32, True), ("a" * 32, False)):
+            al.write_snapshot(self.path, root, run_id, 1, complete=complete)
+            with self.assertRaises(al.LadderError):
+                runner.compare_sources([self.path], [other])
+        for idx, change in ((1, dict(chain_depth_max=True)), (5, dict(unique_blocks=None)),
+                            (8, dict(total_chunk_refs=0)), (0, dict(live_total_bytes=1.5)),
+                            (4, dict(source_audit=dict(root[4]["source_audit"], object_graph_verified=1)))):
+            bad = root.copy()
+            bad[idx] = dict(root[idx], **change)
+            al.write_snapshot(self.path, bad, "a" * 32, 1, complete=True)
+            with self.subTest(change=change), self.assertRaises(al.LadderError):
+                runner.compare_sources([self.path], [other])
+
+    def test_pairing_matches_disjoint_partitions_and_rejects_overlap(self):
+        first, one = self.paired_inputs()
+        second, two = self.paired_inputs(9)
+        al.write_snapshot(self.path, first + second, "a" * 32, 2, complete=True)
+        joined = runner.compare_sources([self.path], [two, one])
+        self.assertEqual(joined["comparisons"], 16)
+        self.assertEqual(joined, runner.compare_sources([self.path], [one, two]))
+        with self.assertRaisesRegex(al.LadderError, "unpaired"):
+            runner.compare_sources([self.path], [one])
+        extra = self.path.with_name("extra.ndjson")
+        al.write_snapshot(extra, first, "e" * 32, 1, complete=True)
+        with self.assertRaisesRegex(al.LadderError, "expected one"):
+            runner.compare_sources([self.path, extra], [one, two])
 
     def test_byte_digest_and_read_only_paths(self):
         self.path.write_bytes(b"abc")
@@ -178,6 +264,15 @@ class DeltaRunnerTests(unittest.TestCase):
         self.assertEqual(summary["git_provenance"], oracle.identity)
         self.assertEqual(summary["bench_sha256"], al.digest(Path(os.environ["FG_BENCH_BIN"])))
         self.assertEqual(summary["sources"]["tiny"]["source_audit"]["objects_verified"], stats["objects"])
+        mirror_path = work / "mirror.ndjson"
+        mirror = cmd[:cmd.index("--fg-bin")] + ["--threads", "2"]
+        mirror[mirror.index("--output") + 1] = mirror_path
+        result = subprocess.run(mirror, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        comparison = runner.compare_sources([self.path], [mirror_path], manifest)
+        self.assertEqual(comparison["comparisons"], 8)
+        self.assertEqual(comparison["mismatches"], [])
+        self.assertEqual(comparison["sources"]["tiny"]["pack_sha256"], stats["pack_sha256"])
         completed = self.path.read_bytes()
         writable = oracle.file_command(bare, readonly=False)
         subprocess.run([*writable, "hash-object", "-w", "--stdin"], input=b"unreachable", check=True,

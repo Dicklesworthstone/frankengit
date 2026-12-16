@@ -223,6 +223,19 @@ Each repository must return all nine encodings with the expected object, expande
 
 Use distinct output names for concurrent runs. The runner publishes each checked prefix atomically with `run_rows` set to null until completion. Match the printed run ID to both the final NDJSON and the summary. Early failures can leave an earlier report in place. To recompute the medians from a completed run, use `python3 scripts/bench/delta_prototype_runner.py summarize --input /tmp/delta-prototype-run.ndjson`. Historical v1 rows have no run receipt or recorded source kind. Their summaries only describe the groups present.
 
-New summaries preserve the benchmark digest, driver revision and dirty flag, host, thread count and Git build identity. Recounting checks the recorded Git version, commit and archive digest against the pin and checks for consistent executable digests. Verifying the installed tools requires running the comparison again. The smoke suite saves its two inputs as separate completed runs so either file can be recounted.
+New summaries preserve the benchmark digest, driver revision and dirty flag, host, thread count and Git build identity. Recounting checks the recorded Git version, commit and archive digest against the pin and checks for consistent executable digests. Verifying the installed tools requires running the comparison again.
+
+### Compare an import with its source pack
+
+The smoke suite measures `thiserror` through both readers and retains the separate `anyhow` mirror control. From the directory containing its three completed runs, use the following command with the runner path adjusted to your checkout.
+
+```bash
+python3 /path/to/frankengit/scripts/bench/delta_prototype_runner.py compare-sources \
+  --roots thiserror-fg-root.ndjson --mirrors thiserror-mirror.ndjson
+```
+
+For a larger comparison, supply one or more completed files after each flag. Use only imports on the first side and only mirrors on the second. Each repository must appear once on each side. Files can group repositories differently. The command checks the manifest, recorded build and execution context, distinct run IDs, pack digest, object and byte counts, and the native graph receipt for each import. Historical unattributed rows cannot be paired.
+
+Exit 0 means the eight re-encodings agree on stored bytes, payload, framing, delta reuse, chain depths and chunk counts. Exit 3 prints JSON with both values for each differing measurement. Exit 1 indicates invalid or incomparable inputs. The comparison excludes timings, peak memory and the slowest sampled object. Matching counts and sizes do not establish identical encoded byte streams. The output preserves the two whole-object baselines and measured store sizes separately.
 
 For objects with multiple names, the current reader groups Git deltas by the first matching entry in the parent tree with the lowest native object ID. Earlier binaries took the first matching tree encountered. A repack could then change the candidate sizes for an unchanged object set. The published tables retain the original measurements. Compare like builds when testing the new rule. Whole-object baselines still differ because imported stores include their actual framing.

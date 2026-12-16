@@ -23,14 +23,18 @@ import amplification_ladder as al
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LADDER_TSV = ROOT / "scripts/bench/amplification_ladder.tsv"
 
+BASELINE = ("baseline_whole_fgob", "fgob_uncompressed")
+DELTA_DEPTHS = {("candidate_a_git_delta", f"depth={d},window=10,compression={c}"): d
+                for d in (10, 50) for c in ("raw", "fgit-deflate")}
 # The nine distinct EncodingSpec::all() configurations in the v1 experiment.
 CANDIDATES = {
-    ("baseline_whole_fgob", "fgob_uncompressed"),
+    BASELINE,
     ("candidate_c_deflate_only", "compression=fgit-deflate"),
-    *(("candidate_a_git_delta", f"depth={d},window=10,compression={c}")
-      for d in (10, 50) for c in ("raw", "fgit-deflate")),
+    *DELTA_DEPTHS,
     *(("candidate_b_cdc_blocks", f"target={t}kib,compression=fgit-deflate") for t in (4, 16, 64)),
 }
+DEPTHS = ("chain_depth_p50", "chain_depth_p99", "chain_depth_max")
+CHUNKS = ("unique_blocks", "total_chunk_refs")
 
 
 def recursive_digest(root: Path) -> str:
@@ -91,15 +95,26 @@ def check_candidates(items, row, sha, passes, objects, expanded, packed):
                 raise al.LadderError(f"delta {field} mismatch for {row.repo} {key}")
         for field in ("stored_bytes", "payload_bytes", "index_and_envelope_bytes", "a_obj_ppm",
                       "cold_timed_objects", "direct_delta_reusable_entries", "new_delta_needed_entries",
-                      "direct_delta_reuse_ppm"):
+                      "direct_delta_reuse_ppm", *DEPTHS):
             if type(r.get(field)) is not int or not 0 <= r[field] < 1 << 64:
                 raise al.LadderError(f"invalid {field} for {row.repo}")
+        depth_limit = DELTA_DEPTHS.get(key, 0)
+        if not r["chain_depth_p50"] <= r["chain_depth_p99"] <= r["chain_depth_max"] <= depth_limit:
+            raise al.LadderError(f"invalid delta depths for {row.repo}")
+        if key[0] == "candidate_b_cdc_blocks":
+            if (any(type(r.get(k)) is not int for k in CHUNKS)
+                    or not 0 < r["unique_blocks"] <= r["total_chunk_refs"] < 1 << 64):
+                raise al.LadderError(f"invalid block counts for {row.repo}")
+        elif any(r.get(k) is not None for k in CHUNKS):
+            raise al.LadderError(f"unexpected block counts for {row.repo}")
         stored = r["stored_bytes"]
         reused = r["direct_delta_reusable_entries"]
         # The native v1 formatter truncates ppm, then percent to hundredths.
         ppm = stored * 1_000_000 // packed
         reuse_ppm = reused * 1_000_000 // objects
         if (not stored or stored != r["payload_bytes"] + r["index_and_envelope_bytes"]
+                or (key == BASELINE and r["payload_bytes"] != expanded)
+                or (not depth_limit and reused)
                 or type(r.get("a_obj")) not in (int, float)
                 or type(r.get("direct_delta_reuse_pct")) not in (int, float)
                 or r["a_obj_ppm"] != ppm or r.get("a_obj") != ppm / 1_000_000
@@ -137,14 +152,21 @@ def source_summary(group: list[dict]) -> dict:
         audit = row.get("source_audit")
         objects, total = row.get("live_object_bytes"), row.get("live_total_bytes")
         if (not isinstance(audit, dict) or audit.get("object_graph_verified") is not True
+                or type(audit.get("objects_verified")) is not int
+                or type(audit.get("payload_bytes_verified")) is not int
                 or audit.get("tip") != row["commit"] or audit.get("objects_verified") != row["objects"]
                 or audit.get("payload_bytes_verified") != row["expanded_bytes"]
                 or not al.is_token(audit.get("snapshot_token")) or not al.is_token(audit.get("selected_closure_root"))
                 or type(objects) is not int or type(total) is not int or not 0 < objects <= total):
             raise al.LadderError(f"invalid stored graph receipt for {row['repo']}")
         info.update(source_audit=audit, live_object_bytes=objects, live_total_bytes=total)
-    if any(r.get(k) != value for r in group for k, value in info.items()):
+    elif any(k in r for r in group for k in ("fg_sha256", "source_audit", "live_object_bytes", "live_total_bytes")):
+        raise al.LadderError(f"unexpected root measurements for mirror {row['repo']}")
+    if any(type(r.get(k)) is not type(value) or r[k] != value for r in group for k, value in info.items()):
         raise al.LadderError(f"mixed source measurements for {row['repo']}")
+    if "source_audit" in info and any(type(r["source_audit"][k]) is not type(value)
+                                      for r in group for k, value in info["source_audit"].items()):
+        raise al.LadderError(f"mixed audit types for {row['repo']}")
     return info
 
 
@@ -177,9 +199,7 @@ def checked_context(rows: list[dict], selected: int) -> dict:
     return {k: first[k] for k in shared}
 
 
-def summarize_ndjson(ndjson_path: Path, manifest: Path = DEFAULT_LADDER_TSV) -> dict:
-    rows = al.read_samples(ndjson_path)
-    sources = {s.repo: s for s in al.load_manifest(manifest)}
+def validated_groups(rows: list[dict], sources: dict[str, al.ManifestRow]) -> tuple[dict, dict]:
     groups = {}
     first = rows[0]
     for r in rows:
@@ -191,13 +211,78 @@ def summarize_ndjson(ndjson_path: Path, manifest: Path = DEFAULT_LADDER_TSV) -> 
         base = group[0]
         check_candidates(group, sources[name], first.get("sha"), first.get("aa_passes"),
                          base.get("objects"), base.get("expanded_bytes"), base.get("packed_bytes"))
+    return groups, dict(context, sha=first["sha"], sources={name: source_summary(g) for name, g in groups.items()})
+
+
+def compare_sources(roots: Sequence[Path], mirrors: Sequence[Path], manifest: Path = DEFAULT_LADDER_TSV) -> dict:
+    """Match completed runs by repository and encoding, independent of shard and row order."""
+    sources = {s.repo: s for s in al.load_manifest(manifest)}
+    run_ids = set()
+    context = {}
+
+    def collect(paths, kind):
+        indexed = {}
+        for path in paths:
+            rows = al.read_samples(path)
+            groups, metadata = validated_groups(rows, sources)
+            run_id = metadata.pop("run_id")
+            if not run_id or run_id in run_ids:
+                raise al.LadderError(f"expected distinct, attributed runs: {path}")
+            run_ids.add(run_id)
+            provenance = metadata.pop("sources")
+            metadata["aa_passes"] = rows[0]["aa_passes"]
+            for key, value in metadata.items():
+                if context.setdefault(key, value) != value:
+                    raise al.LadderError(f"delta {key} mismatch in {path}")
+            for name, group in groups.items():
+                info = provenance[name]
+                if info["source_kind"] != kind or name in indexed:
+                    raise al.LadderError(f"expected one {kind} group for {name} in {path}")
+                if kind == "fg-root" and context.setdefault("fg_sha256", info["fg_sha256"]) != info["fg_sha256"]:
+                    raise al.LadderError(f"mixed graph verifier builds in {path}")
+                indexed[name] = {(r["encoding"], r["params"]): r for r in group}
+        return indexed
+
+    imported = collect(roots, "fg-root")
+    packed = collect(mirrors, "git-mirror")
+    if not imported or imported.keys() != packed.keys():
+        raise al.LadderError(f"unpaired delta repositories: {sorted(imported.keys() ^ packed.keys())}")
+    pairs = {}
+    mismatches = []
+    candidates = sorted(CANDIDATES - {BASELINE})
+    shared = ("commit", "objects", "expanded_bytes", "packed_bytes", "pack_sha256")
+    fields = ("stored_bytes", "payload_bytes", "index_and_envelope_bytes",
+              "direct_delta_reusable_entries", *DEPTHS, *CHUNKS)
+    for name in sorted(imported):
+        root, mirror = imported[name], packed[name]
+        a, b = root[BASELINE], mirror[BASELINE]
+        for field in shared:
+            if a[field] != b[field]:
+                raise al.LadderError(f"source {field} mismatch for {name}")
+        # A mirror models loose FGOB framing. A store can contain batch or
+        # compacted segments. Only the eight re-encodings must agree.
+        pairs[name] = dict({k: a[k] for k in shared}, root_run_id=a["run_id"], mirror_run_id=b["run_id"],
+                           root_sha256=a["source_sha256"], mirror_sha256=b["source_sha256"],
+                           source_audit=a["source_audit"], live_object_bytes=a["live_object_bytes"],
+                           live_total_bytes=a["live_total_bytes"], root_baseline_bytes=a["stored_bytes"],
+                           mirror_baseline_bytes=b["stored_bytes"])
+        for key in candidates:
+            a, b = root[key], mirror[key]
+            changes = {k: dict(root=a[k], mirror=b[k]) for k in fields if a.get(k) != b.get(k)}
+            if changes:
+                mismatches.append(dict(repo=name, encoding=key[0], params=key[1], differences=changes))
+    return dict(context, sources=pairs, comparisons=len(pairs) * len(candidates), mismatches=mismatches)
+
+
+def summarize_ndjson(ndjson_path: Path, manifest: Path = DEFAULT_LADDER_TSV) -> dict:
+    rows = al.read_samples(ndjson_path)
+    _, context = validated_groups(rows, {s.repo: s for s in al.load_manifest(manifest)})
     by_key: dict[tuple[str, str], list[dict[str, object]]] = {}
     for r in rows:
         key = (str(r["encoding"]), str(r["params"]))
         by_key.setdefault(key, []).append(r)
 
-    summary: dict = {"total_rows": len(rows), "candidates": [], **context,
-                     "sha": first["sha"], "sources": {name: source_summary(group) for name, group in groups.items()}}
+    summary: dict = {"total_rows": len(rows), "candidates": [], **context}
     for (enc, params), items in by_key.items():
         by_class: dict[str, list[float]] = {}
         for r in items:
@@ -334,7 +419,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     materialize = sub.add_parser("materialize", help="Prepare the selected offline inputs")
     run = sub.add_parser("run", help="Compare the nine candidate encodings")
     summary = sub.add_parser("summarize", help="Recount a completed comparison")
-    for command in (materialize, run, summary):
+    compare = sub.add_parser("compare-sources", help="Compare identical inputs read from imported roots and mirrors")
+    compare.add_argument("--roots", action="extend", nargs="+", required=True, type=Path, metavar="NDJSON")
+    compare.add_argument("--mirrors", action="extend", nargs="+", required=True, type=Path, metavar="NDJSON")
+    for command in (materialize, run, summary, compare):
         command.add_argument("--ladder", "--manifest", type=Path, default=DEFAULT_LADDER_TSV)
     for command in (materialize, run):
         command.add_argument("--mirror-root", type=Path, default=Path("/tmp/delta-proto-mirrors"))
@@ -354,6 +442,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.cmd == "summarize":
             print(json.dumps(summarize_ndjson(args.input, args.ladder), indent=2, sort_keys=True))
+        elif args.cmd == "compare-sources":
+            result = compare_sources(args.roots, args.mirrors, args.ladder)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            if result["mismatches"]:
+                return 3
         else:
             execute(args)
     except (al.LadderError, al.Incomplete, OSError, ValueError, subprocess.SubprocessError) as error:
