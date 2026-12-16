@@ -539,13 +539,30 @@ fn evaluate_canonical_authorization(
                 NodeOrgImpactRefusal::Authority(format!("verify identity head: {err}"))
             })?;
         let req = identity_node.request_context();
+        let basis = identity_node
+            .runtime()
+            .block_on(identity_node.select_head_basis_in(&req, None))
+            .map_err(|err| {
+                NodeOrgImpactRefusal::Authority(format!("select identity head basis: {err}"))
+            })?;
+        let cancelled = || !req.is_live();
         let organisations = identity_node
             .runtime()
-            .block_on(identity_node.read_organisations_in(&req))
+            .block_on(fgit_admission::merge::native::organisations::read_all_at(
+                &identity_node.authority,
+                req.authority(),
+                &basis,
+                &cancelled,
+            ))
             .map_err(|err| NodeOrgImpactRefusal::Authority(format!("read organisations: {err}")))?;
         let teams = identity_node
             .runtime()
-            .block_on(identity_node.read_teams_in(&req))
+            .block_on(fgit_admission::merge::native::teams::read_all_at(
+                &identity_node.authority,
+                req.authority(),
+                &basis,
+                &cancelled,
+            ))
             .map_err(|err| NodeOrgImpactRefusal::Authority(format!("read teams: {err}")))?;
 
         let Some(org) = organisations
@@ -565,17 +582,23 @@ fn evaluate_canonical_authorization(
             membership_epoch = membership_epoch.saturating_add(team.version.get());
         }
 
-        let principal_account = identity_node
+        let all_accounts = identity_node
             .runtime()
-            .block_on(identity_node.read_account_by_principal_in(&req, config.principal))
-            .map_err(|err| {
-                NodeOrgImpactRefusal::Authority(format!(
-                    "read requesting principal account for {}: {err}",
-                    config.principal
-                ))
-            })?;
+            .block_on(fgit_admission::merge::native::accounts::read_all_at(
+                &identity_node.authority,
+                req.authority(),
+                &basis,
+                &cancelled,
+            ))
+            .map_err(|err| NodeOrgImpactRefusal::Authority(format!("read accounts: {err}")))?;
+        let principal_account = all_accounts
+            .iter()
+            .find(|account| account.principal == config.principal);
+        let accounts_by_number: BTreeMap<_, _> = all_accounts
+            .iter()
+            .map(|account| (account.number, account))
+            .collect();
         let principal_account_allows_read = principal_account
-            .as_ref()
             .is_none_or(|account| account_lifecycle_allows_read(&account.lifecycle));
         let is_active_org_member =
             org.members.contains_key(&config.principal) && principal_account_allows_read;
@@ -604,18 +627,43 @@ fn evaluate_canonical_authorization(
 
         if is_active_org_member {
             for &repo_id in unique_specs.keys() {
-                let (ownership, access, owner_account) = identity_node
+                let ownership = identity_node
                     .runtime()
                     .block_on(
-                        identity_node.read_repository_access_and_owner_context_in(&req, repo_id),
+                        fgit_admission::merge::native::repository_ownership::read_snapshot_at(
+                            &identity_node.authority,
+                            req.authority(),
+                            &basis,
+                            repo_id,
+                            &cancelled,
+                        ),
+                    )
+                    .map_err(|err| {
+                        NodeOrgImpactRefusal::Authority(format!(
+                            "read repository ownership for {repo_id}: {err}"
+                        ))
+                    })?;
+                let access = identity_node
+                    .runtime()
+                    .block_on(
+                        fgit_admission::merge::native::repository_access::read_snapshot_at(
+                            &identity_node.authority,
+                            req.authority(),
+                            &basis,
+                            repo_id,
+                            &cancelled,
+                        ),
                     )
                     .map_err(|err| {
                         NodeOrgImpactRefusal::Authority(format!(
                             "read repository access for {repo_id}: {err}"
                         ))
                     })?;
+                let owner_account = ownership
+                    .as_ref()
+                    .and_then(|own| accounts_by_number.get(&own.owner_account).copied());
 
-                if let Some(account) = &owner_account
+                if let Some(account) = owner_account
                     && !account_lifecycle_allows_read(&account.lifecycle)
                 {
                     continue;
@@ -810,6 +858,12 @@ fn inspect_authorized_repository(
                     spec.repository_id
                 ))
             })?;
+        if ancestry_status.authority_head != authority_head_id {
+            return Err(NodeOrgImpactRefusal::Authority(format!(
+                "repository {} head advanced concurrently during GRAPH-001 inspection",
+                spec.repository_id
+            )));
+        }
 
         let index_healthy =
             ancestry_status.index_present && ancestry_status.index_valid && !ancestry_status.stale;
@@ -837,7 +891,15 @@ fn inspect_authorized_repository(
                     head_oid,
                     GraphAncestryQueryOptions::default(),
                 )) {
-                    Ok(report) => report.is_ancestor,
+                    Ok(report) => {
+                        if report.authority_head != authority_head_id {
+                            return Err(NodeOrgImpactRefusal::Authority(format!(
+                                "repository {} head advanced concurrently during ancestry check",
+                                spec.repository_id
+                            )));
+                        }
+                        report.is_ancestor
+                    }
                     Err(GraphAncestryRefusal::ObjectInvalid { .. }) => false,
                     Err(err) => {
                         return Err(NodeOrgImpactRefusal::Authority(format!(
@@ -884,16 +946,26 @@ fn inspect_authorized_repository(
             oid: head_oid,
         });
 
-        // Read canonical FG-060 releases & release assets from this repository.
-        let mut releases = repo_node
+        // Read canonical FG-060 releases & release assets at the EXACT same
+        // authenticated `PublicationBasis` as `visible_refs` and `head_oid`.
+        let cancelled = || !req.is_live();
+        let mut releases: Vec<_> = repo_node
             .runtime()
-            .block_on(repo_node.list_releases_in(&req, false))
+            .block_on(fgit_admission::merge::native::releases::read_all_at(
+                &repo_node.authority,
+                req.authority(),
+                materialized.basis(),
+                &cancelled,
+            ))
             .map_err(|err| {
                 NodeOrgImpactRefusal::Authority(format!(
                     "list canonical releases for repo {}: {err}",
                     spec.repository_id
                 ))
-            })?;
+            })?
+            .into_iter()
+            .filter(|r| r.is_live() && !hidden_refs.hides(r.tag_name.as_bytes()))
+            .collect();
         releases.sort_by_key(|r| r.number.get());
 
         let mut latest_by_asset_name: BTreeMap<String, (Digest, ImpactNodeKey)> = BTreeMap::new();

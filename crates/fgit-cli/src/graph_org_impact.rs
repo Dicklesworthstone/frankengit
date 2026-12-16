@@ -11,6 +11,8 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use fgit_forge::aggregate::OrganisationNumber;
 use fgit_node::org_impact::{
@@ -75,9 +77,13 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let mut checkpoint_in: Option<PathBuf> = None;
     let mut checkpoint_out: Option<PathBuf> = None;
     let mut budget = OrgImpactWorkBudget::default();
+    let mut max_depth: Option<u32> = None;
+    let mut max_paths: Option<u32> = None;
+    let mut max_visited_edges: Option<u64> = None;
+    let mut max_output_bytes: Option<u64> = None;
     let mut max_edges_per_step: Option<u64> = None;
     let mut repeat: Option<usize> = None;
-    let mut require_retained_generation = true;
+    let mut allow_unindexed = false;
 
     let mut idx = 3;
     while idx < args.len() {
@@ -91,7 +97,10 @@ pub fn run(args: &[String]) -> Result<u8, String> {
                 trusted_local = true;
             }
             "--allow-unindexed" => {
-                require_retained_generation = false;
+                if allow_unindexed {
+                    return Err("duplicate --allow-unindexed".to_owned());
+                }
+                allow_unindexed = true;
             }
             "--identity-object-format" => {
                 let value = args
@@ -147,34 +156,38 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             "--max-depth" => {
                 let value = args.get(idx).ok_or("missing value for --max-depth")?;
                 idx += 1;
-                budget.max_depth = value
+                let parsed: u32 = value
                     .parse()
                     .map_err(|_| format!("invalid --max-depth '{value}'"))?;
+                set_once(&mut max_depth, parsed, flag)?;
             }
             "--max-paths" => {
                 let value = args.get(idx).ok_or("missing value for --max-paths")?;
                 idx += 1;
-                budget.max_paths = value
+                let parsed: u32 = value
                     .parse()
                     .map_err(|_| format!("invalid --max-paths '{value}'"))?;
+                set_once(&mut max_paths, parsed, flag)?;
             }
             "--max-visited-edges" => {
                 let value = args
                     .get(idx)
                     .ok_or("missing value for --max-visited-edges")?;
                 idx += 1;
-                budget.max_total_visited_edges = value
+                let parsed: u64 = value
                     .parse()
                     .map_err(|_| format!("invalid --max-visited-edges '{value}'"))?;
+                set_once(&mut max_visited_edges, parsed, flag)?;
             }
             "--max-output-bytes" => {
                 let value = args
                     .get(idx)
                     .ok_or("missing value for --max-output-bytes")?;
                 idx += 1;
-                budget.max_output_bytes = value
+                let parsed: u64 = value
                     .parse()
                     .map_err(|_| format!("invalid --max-output-bytes '{value}'"))?;
+                set_once(&mut max_output_bytes, parsed, flag)?;
             }
             "--max-edges-per-step" => {
                 let value = args
@@ -225,12 +238,25 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         organisation_number,
         principal,
         repositories,
-        require_retained_generation,
+        require_retained_generation: !allow_unindexed,
     };
 
     if let Some(cp_in_path) = checkpoint_in {
         if seed.is_some() {
             return Err("cannot specify --seed alongside --checkpoint-in".to_owned());
+        }
+        if repeat.is_some() {
+            return Err("cannot specify --repeat alongside --checkpoint-in".to_owned());
+        }
+        if max_depth.is_some()
+            || max_paths.is_some()
+            || max_visited_edges.is_some()
+            || max_output_bytes.is_some()
+        {
+            return Err(
+                "cannot override pinned traversal budgets alongside --checkpoint-in; use --max-edges-per-step"
+                    .to_owned(),
+            );
         }
         let bundle_bytes = read_bounded_bytes(&cp_in_path)?;
         let step_budget = max_edges_per_step.unwrap_or(budget.max_total_visited_edges);
@@ -239,6 +265,19 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             Err(err) => return emit_refusal(&err),
         };
         return emit_outcome(outcome, checkpoint_out.as_deref(), None);
+    }
+
+    if let Some(v) = max_depth {
+        budget.max_depth = v;
+    }
+    if let Some(v) = max_paths {
+        budget.max_paths = v;
+    }
+    if let Some(v) = max_visited_edges {
+        budget.max_total_visited_edges = v;
+    }
+    if let Some(v) = max_output_bytes {
+        budget.max_output_bytes = v;
     }
 
     let seed = seed.ok_or("missing required --seed (or --checkpoint-in)")?;
@@ -784,9 +823,15 @@ fn parse_format(value: &str) -> Result<GitHashAlgorithm, String> {
 }
 
 fn parse_node_spec(spec: &str) -> Result<ImpactNodeKey, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    match parts.as_slice() {
-        ["commit", repo_hex, alg_str, oid_hex] => {
+    let Some((kind, rest)) = spec.split_once(':') else {
+        return Err(format!("invalid --seed node spec '{spec}'"));
+    };
+    match kind {
+        "commit" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let [repo_hex, alg_str, oid_hex] = parts.as_slice() else {
+                return Err(format!("invalid --seed node spec '{spec}'"));
+            };
             let repo = RepositoryId::from_hex(repo_hex)
                 .map_err(|e| format!("invalid seed commit repo id: {e}"))?;
             let alg = parse_format(alg_str)?;
@@ -794,27 +839,53 @@ fn parse_node_spec(spec: &str) -> Result<ImpactNodeKey, String> {
                 .map_err(|e| format!("invalid seed commit oid: {e}"))?;
             Ok(ImpactNodeKey::SourceCommit { repo, oid })
         }
-        ["artifact", repo_hex, digest_hex, label] => {
+        "artifact" => {
+            // Labels may contain colons (e.g. `linux:x86_64.tar.gz`); preserve
+            // the trailing label verbatim while rejecting empty labels.
+            let mut parts = rest.splitn(3, ':');
+            let (Some(repo_hex), Some(digest_hex), Some(label)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(format!("invalid --seed node spec '{spec}'"));
+            };
+            if label.is_empty() {
+                return Err("seed artifact label must not be empty".to_owned());
+            }
             let repo = RepositoryId::from_hex(repo_hex)
                 .map_err(|e| format!("invalid seed artifact repo id: {e}"))?;
             let artifact_id = parse_sha256_digest(digest_hex)?;
             Ok(ImpactNodeKey::Artifact {
                 repo,
                 artifact_id,
-                label: (*label).to_owned(),
+                label: label.to_owned(),
             })
         }
-        ["package", repo_hex, pkg_name, digest_hex] => {
+        "package" => {
+            // Package names may contain colons (e.g. `com.acme:core`), while
+            // the leading repo ID and trailing 64-hex SHA-256 digest cannot.
+            let Some((repo_hex, after_repo)) = rest.split_once(':') else {
+                return Err(format!("invalid --seed node spec '{spec}'"));
+            };
+            let Some((pkg_name, digest_hex)) = after_repo.rsplit_once(':') else {
+                return Err(format!("invalid --seed node spec '{spec}'"));
+            };
+            if pkg_name.is_empty() {
+                return Err("seed package name must not be empty".to_owned());
+            }
             let repo = RepositoryId::from_hex(repo_hex)
                 .map_err(|e| format!("invalid seed package repo id: {e}"))?;
             let artifact_id = parse_sha256_digest(digest_hex)?;
             Ok(ImpactNodeKey::PackageDependency {
                 repo,
-                package_name: (*pkg_name).to_owned(),
+                package_name: pkg_name.to_owned(),
                 artifact_id,
             })
         }
-        ["release", repo_hex, digest_hex] => {
+        "release" => {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let [repo_hex, digest_hex] = parts.as_slice() else {
+                return Err(format!("invalid --seed node spec '{spec}'"));
+            };
             let repo = RepositoryId::from_hex(repo_hex)
                 .map_err(|e| format!("invalid seed release repo id: {e}"))?;
             let digest = parse_sha256_digest(digest_hex)?;
@@ -899,7 +970,44 @@ fn hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
+static CHECKPOINT_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn same_regular_file(
+    before: &fs::Metadata,
+    after: &fs::Metadata,
+    path: &Path,
+) -> Result<(), String> {
+    if !before.file_type().is_file()
+        || !after.file_type().is_file()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(format!(
+            "checkpoint file {} changed while reading",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.dev() != after.dev()
+            || before.ino() != after.ino()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err(format!(
+                "checkpoint file {} identity changed while reading",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now()
+        .checked_add(fgit_cli::command_timeout_duration())
+        .ok_or_else(|| "command timeout is not representable".to_owned())?;
     let link_meta = fs::symlink_metadata(path)
         .map_err(|e| format!("cannot stat checkpoint file {}: {e}", path.display()))?;
     if !link_meta.file_type().is_file() {
@@ -908,30 +1016,58 @@ fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(path)
+    if link_meta.len() > MAX_CHECKPOINT_FILE_BYTES {
+        return Err(format!(
+            "checkpoint file {} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let mut file = fs::File::open(path)
         .map_err(|e| format!("cannot open checkpoint file {}: {e}", path.display()))?;
-    let meta = file
+    let opened = file
         .metadata()
         .map_err(|e| format!("cannot stat open checkpoint file {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "checkpoint path {} must be a regular file",
-            path.display()
-        ));
+    same_regular_file(&link_meta, &opened, path)?;
+    let max_bytes = usize::try_from(MAX_CHECKPOINT_FILE_BYTES).unwrap_or(usize::MAX);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(usize::try_from(opened.len()).unwrap_or(0))
+        .map_err(|_| format!("cannot allocate buffer for checkpoint {}", path.display()))?;
+    let mut chunk = [0_u8; 64 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "reading checkpoint file {} exceeded command deadline",
+                path.display()
+            ));
+        }
+        let wanted = (max_bytes.saturating_add(1).saturating_sub(buf.len())).min(chunk.len());
+        let read = file
+            .read(&mut chunk[..wanted])
+            .map_err(|e| format!("cannot read checkpoint file {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if buf.len() as u64 > MAX_CHECKPOINT_FILE_BYTES {
+            return Err(format!(
+                "checkpoint file {} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes",
+                path.display()
+            ));
+        }
     }
-    if meta.len() > MAX_CHECKPOINT_FILE_BYTES {
-        return Err(format!(
-            "checkpoint file {} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes",
+    let after_fd = file.metadata().map_err(|e| {
+        format!(
+            "cannot re-stat open checkpoint file {}: {e}",
             path.display()
-        ));
-    }
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    std::io::Read::take(file, MAX_CHECKPOINT_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read checkpoint file {}: {e}", path.display()))?;
-    if buf.len() as u64 > MAX_CHECKPOINT_FILE_BYTES {
+        )
+    })?;
+    same_regular_file(&opened, &after_fd, path)?;
+    let after_path = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot re-stat checkpoint path {}: {e}", path.display()))?;
+    same_regular_file(&opened, &after_path, path)?;
+    if buf.len() as u64 != opened.len() {
         return Err(format!(
-            "checkpoint file {} exceeds {MAX_CHECKPOINT_FILE_BYTES} bytes",
+            "checkpoint file {} length changed while reading",
             path.display()
         ));
     }
@@ -939,12 +1075,26 @@ fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && !existing.file_type().is_file()
+    {
+        return Err(format!(
+            "checkpoint destination {} must be a regular file, not a symlink or directory",
+            path.display()
+        ));
+    }
+    let nonce = CHECKPOINT_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    tmp_os.push(format!(".tmp.{}.{nonce}", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(&tmp)
         .map_err(|e| format!("create temp checkpoint {}: {e}", tmp.display()))?;
     let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
@@ -957,4 +1107,152 @@ fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
         format!("rename checkpoint {}: {e}", path.display())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let seq = CHECKPOINT_TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fg-org-impact-cli-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test scratch dir");
+        dir
+    }
+
+    #[test]
+    fn parse_node_spec_handles_colon_labels_and_rejects_empty_components() {
+        let repo = "11".repeat(16);
+        let digest = "ab".repeat(32);
+        let sha1 = "cd".repeat(20);
+
+        let commit = parse_node_spec(&format!("commit:{repo}:sha1:{sha1}")).expect("commit");
+        assert_eq!(
+            format_node_key(&commit),
+            format!("commit:{repo}:sha1:{sha1}")
+        );
+
+        let artifact = parse_node_spec(&format!("artifact:{repo}:{digest}:linux:x86_64.tar.gz"))
+            .expect("artifact with colon in label");
+        assert_eq!(
+            format_node_key(&artifact),
+            format!("artifact:{repo}:{digest}:linux:x86_64.tar.gz")
+        );
+
+        let package = parse_node_spec(&format!("package:{repo}:com.acme:core:{digest}"))
+            .expect("package with colon in name");
+        assert_eq!(
+            format_node_key(&package),
+            format!("package:{repo}:com.acme:core:{digest}")
+        );
+
+        let release = parse_node_spec(&format!("release:{repo}:{digest}")).expect("release");
+        assert_eq!(
+            format_node_key(&release),
+            format!("release:{repo}:{digest}")
+        );
+
+        assert!(parse_node_spec(&format!("artifact:{repo}:{digest}:")).is_err());
+        assert!(parse_node_spec(&format!("package:{repo}::{digest}")).is_err());
+        assert!(parse_node_spec(&format!("commit:{repo}:sha512:{sha1}")).is_err());
+        assert!(parse_node_spec("unknown:spec").is_err());
+    }
+
+    #[test]
+    fn cli_rejects_duplicate_and_conflicting_checkpoint_resume_flags() {
+        let tenant = "11".repeat(16);
+        let id_repo = "22".repeat(16);
+        let principal = "33".repeat(16);
+        let repo = "44".repeat(16);
+        let base = vec![
+            "/nonexistent".to_owned(),
+            tenant,
+            id_repo,
+            "--trusted-local".to_owned(),
+            "--org".to_owned(),
+            "1".to_owned(),
+            "--principal".to_owned(),
+            principal,
+            "--repo".to_owned(),
+            repo,
+        ];
+
+        // Duplicate --max-depth refuses.
+        let mut dup_depth = base.clone();
+        dup_depth.extend([
+            "--max-depth".to_owned(),
+            "4".to_owned(),
+            "--max-depth".to_owned(),
+            "8".to_owned(),
+        ]);
+        assert!(run(&dup_depth).is_err());
+
+        // Duplicate --allow-unindexed refuses.
+        let mut dup_unindexed = base.clone();
+        dup_unindexed.extend([
+            "--allow-unindexed".to_owned(),
+            "--allow-unindexed".to_owned(),
+        ]);
+        assert!(run(&dup_unindexed).is_err());
+
+        // --checkpoint-in combined with --repeat refuses.
+        let mut cp_repeat = base.clone();
+        cp_repeat.extend([
+            "--checkpoint-in".to_owned(),
+            "cp.bin".to_owned(),
+            "--repeat".to_owned(),
+            "2".to_owned(),
+        ]);
+        let err = run(&cp_repeat).expect_err("--repeat alongside --checkpoint-in must refuse");
+        assert!(err.contains("--repeat"), "unexpected error: {err}");
+
+        // --checkpoint-in combined with --max-depth refuses.
+        let mut cp_depth = base;
+        cp_depth.extend([
+            "--checkpoint-in".to_owned(),
+            "cp.bin".to_owned(),
+            "--max-depth".to_owned(),
+            "2".to_owned(),
+        ]);
+        let err = run(&cp_depth).expect_err("--max-depth alongside --checkpoint-in must refuse");
+        assert!(err.contains("--checkpoint-in"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn checkpoint_io_enforces_private_mode_and_refuses_symlinks() {
+        let dir = scratch_dir("checkpoint-io");
+        let target = dir.join("state.bundle");
+        write_atomic_file(&target, b"first-payload").expect("initial atomic write");
+        assert_eq!(read_bounded_bytes(&target).expect("read"), b"first-payload");
+
+        // Second write in the same process succeeds without temp-name collision.
+        write_atomic_file(&target, b"second-payload").expect("second atomic write");
+        assert_eq!(
+            read_bounded_bytes(&target).expect("read overwritten"),
+            b"second-payload"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, symlink};
+            let mode = fs::symlink_metadata(&target).expect("stat").mode() & 0o777;
+            assert_eq!(mode, 0o600, "checkpoint bundle must be private (0600)");
+
+            let link = dir.join("state.link");
+            symlink(&target, &link).expect("create symlink");
+            assert!(
+                read_bounded_bytes(&link).is_err(),
+                "symlink input must be refused"
+            );
+            assert!(
+                write_atomic_file(&link, b"nope").is_err(),
+                "symlink destination must be refused"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
