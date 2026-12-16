@@ -5,8 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -511,38 +510,60 @@ fn queued_pack_request() -> (TcpListener, NonEmptyRepository, TcpStream) {
     (listener, repository, client)
 }
 
-#[test]
-fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
+fn completed_pack_exchange(
+    budget: GitDaemonSessionTimeout,
+    build_time: Duration,
+    payload: &[u8],
+) -> (
+    Result<GitDaemonSessionOutcome, GitDaemonServeError<Infallible>>,
+    Vec<u8>,
+) {
     let (listener, repository, mut client) = queued_pack_request();
-    let builder_started = Arc::new(AtomicBool::new(false));
-    let worker_started = Arc::clone(&builder_started);
-    let worker = thread::spawn(move || {
-        serve_git_daemon_tcp_once(
-            &listener,
-            &repository,
-            Capabilities::default(),
-            WireLimits::default(),
-            timeout(25),
-            move |_request, _pack_request| -> Result<MarkerPayload, Infallible> {
-                worker_started.store(true, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(100));
-                Ok(MarkerPayload {
-                    bytes: Some(b"PACK\0late".to_vec()),
-                })
-            },
-        )
-    });
-
+    // The complete request is already buffered and the fixed advertisement
+    // and marker fit in the loopback socket. Serve both cases on this thread
+    // through the same instantiation of the generic upload-pack adapter.
+    let mut builder_started = false;
+    let result = serve_git_daemon_tcp_once(
+        &listener,
+        &repository,
+        Capabilities::default(),
+        WireLimits::default(),
+        budget,
+        |_request, _pack_request| -> Result<MarkerPayload, Infallible> {
+            builder_started = true;
+            thread::sleep(build_time);
+            Ok(MarkerPayload {
+                bytes: Some(payload.to_vec()),
+            })
+        },
+    );
+    assert!(
+        builder_started,
+        "session ended before pack construction: {result:?}"
+    );
     let mut response = Vec::new();
     client
         .read_to_end(&mut response)
-        .expect("refused session closes its write half");
+        .expect("completed negotiation reaches write-half EOF");
+    (result, response)
+}
 
-    let result = worker.join().expect("daemon worker does not panic");
-    assert!(
-        builder_started.load(Ordering::Relaxed),
-        "session ended before the slow builder ran: {result:?}"
-    );
+fn assert_timely_pack() {
+    let (result, response) =
+        completed_pack_exchange(timeout(250), Duration::from_millis(1), b"PACK\0timely");
+    let outcome = result.expect("under-budget pack construction is admitted");
+    assert!(matches!(outcome, GitDaemonSessionOutcome::Pack(_)));
+    assert!(response.ends_with(b"PACK\0timely"));
+}
+
+#[test]
+fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
+    // On a cold test binary even a pre-queued request could spend 25 ms
+    // paging in negotiation code. Require a successful control first. The
+    // slow session gets its own socket, clock and single builder attempt.
+    assert_timely_pack();
+    let (result, response) =
+        completed_pack_exchange(timeout(25), Duration::from_millis(100), b"PACK\0late");
     assert!(matches!(
         result,
         Err(GitDaemonServeError::Transport(
@@ -561,34 +582,7 @@ fn completed_negotiation_refuses_a_slow_pack_before_raw_pack_output() {
 
 #[test]
 fn completed_negotiation_under_the_same_deadline_profile_emits_its_pack() {
-    let (listener, repository, mut client) = queued_pack_request();
-    let worker = thread::spawn(move || {
-        serve_git_daemon_tcp_once(
-            &listener,
-            &repository,
-            Capabilities::default(),
-            WireLimits::default(),
-            timeout(250),
-            |_request, _pack_request| -> Result<MarkerPayload, Infallible> {
-                thread::sleep(Duration::from_millis(1));
-                Ok(MarkerPayload {
-                    bytes: Some(b"PACK\0timely".to_vec()),
-                })
-            },
-        )
-    });
-
-    let mut response = Vec::new();
-    client
-        .read_to_end(&mut response)
-        .expect("complete session reaches write-half EOF");
-
-    let outcome = worker
-        .join()
-        .expect("daemon worker does not panic")
-        .expect("under-budget pack construction is admitted");
-    assert!(matches!(outcome, GitDaemonSessionOutcome::Pack(_)));
-    assert!(response.ends_with(b"PACK\0timely"));
+    assert_timely_pack();
 }
 
 #[test]
