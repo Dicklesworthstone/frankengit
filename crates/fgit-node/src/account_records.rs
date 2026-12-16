@@ -2768,7 +2768,7 @@ impl OneNode {
             .await
     }
 
-    pub(crate) async fn is_any_principal_deprovisioned_in_configured_identity_in(
+    async fn is_any_principal_deprovisioned_in_configured_identity_in(
         &self,
         request: &NodeRequestContext,
         principals: &[PrincipalId],

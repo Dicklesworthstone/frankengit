@@ -480,12 +480,6 @@ impl OneNode {
                 &[state.grant.sponsor, state.grant.agent],
             )
             .await?
-            || self
-                .is_any_principal_deprovisioned_in_configured_identity_in(
-                    request,
-                    &[state.grant.sponsor, state.grant.agent],
-                )
-                .await?
         {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
