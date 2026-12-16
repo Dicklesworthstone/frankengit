@@ -740,6 +740,84 @@ class PerfTargetsUnitTests(unittest.TestCase):
             with self.assertRaisesRegex(transport.Incomplete, "workload"):
                 pt.load_performance_targets(registry)
 
+    def test_registry_cannot_relabel_an_executed_workload_or_raise_its_claim(self):
+        lines = (REPO_ROOT / pt.REGISTRY).read_text().splitlines()
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = Path(tmp) / "targets.tsv"
+
+            def change(target, field, value):
+                i = next(i for i, line in enumerate(lines) if line.startswith(target + "\t"))
+                cells = lines[i].split("\t")
+                cells[pt.REQUIRED_COLUMNS.index(field)] = value
+                registry.write_text("\n".join([*lines[:i], "\t".join(cells), *lines[i+1:]]) + "\n")
+                return pt.load_performance_targets(registry, expected_sha256=transport.digest(registry))
+
+            for target, field, value in (
+                ("PERF-002", "object_format", "sha256"),
+                ("PERF-005", "object_format", "sha1"),
+                ("PERF-002", "hot_cold_state", "warm"),
+                ("PERF-003", "hot_cold_state", "cold"),
+                ("PERF-002", "corpus", "dogfood_fgit_graph_64commits_sha1"),
+                ("PERF-010", "corpus", "dogfood_fgit_graph_12commits_sha1"),
+                ("PERF-002", "workload", "stock_git_fetch_1commit_over_smart_http"),
+                ("PERF-002", "metric", "fetch_incremental_latency_ms"),
+                ("PERF-002", "claim_class", "CLAIM-005"),
+                ("PERF-002", "owning_suite", "scripts/e2e/suites/storage/delta_prototype_smoke.sh"),
+                ("PERF-002", "status", "actve"),
+            ):
+                with self.subTest(target=target, field=field), self.assertRaisesRegex(transport.Incomplete, field):
+                    change(target, field, value)
+            for field, value in (("threshold", "<= 165 pct"), ("status", "active"), ("percentile", "p99")):
+                rows = change("PERF-002", field, value)
+                self.assertEqual(getattr(next(r for r in rows if r.row_id == "PERF-002"), field), value)
+
+    def test_script_digest_must_describe_the_running_driver_and_imports(self):
+        original = pt.input_digests(REPO_ROOT)
+        pt.check_driver_inputs(original)
+        for name in ("scripts/bench/amplification_ladder.py", "scripts/e2e/oracle/oracle.sh",
+                     "scripts/e2e/suites/benchmark/perf_targets.py",
+                     "scripts/e2e/suites/benchmark/perf_transport.py"):
+            with self.subTest(name=name), self.assertRaisesRegex(transport.Incomplete, "driver"):
+                pt.check_driver_inputs({**original, name: hashlib.sha256(b"other revision").hexdigest()})
+
+    def test_concurrent_rate_preserves_one_nanosecond_miss_and_both_bounds(self):
+        rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)}
+        writer = replace(rows["PERF-006"], threshold=">= 12 pushes/min and p99 <= 15000 ms")
+        for offset in (-1, 0, 1):
+            rate = pt.writer_rate(4, 20_000_000_000 + offset)
+            for p99 in (15_000, 15_001):
+                result, _ = pt.evaluate_threshold(writer, {"p99": p99}, {"accepted_pushes_per_min": rate})
+                self.assertEqual(result, offset <= 0 and p99 <= 15_000)
+        for bad in (0, -1, True, 1.5):
+            with self.assertRaises(transport.Incomplete):
+                pt.writer_rate(4, bad)
+            with self.assertRaises(transport.Incomplete):
+                pt.writer_rate(bad, 1)
+        for name, percentile in (("PERF-006", "p99"), ("PERF-008", "p95")):
+            with self.assertRaises(transport.Incomplete):
+                pt.evaluate_threshold(replace(rows[name], threshold="<= 15000 ms"), {percentile: 1}, {})
+
+    def test_smoke_samples_identify_the_measured_hash_and_population(self):
+        rows = {r.row_id: r for r in pt.load_performance_targets(REPO_ROOT / pt.REGISTRY)}
+        expected = {
+            "PERF-002": "dogfood_fgit_graph_12commits_sha1",
+            "PERF-005": "dogfood_fgit_graph_12commits_sha256",
+            "PERF-007": "synthetic_forge_16_issues_2_prs_bounded_under_16384_state_entries",
+        }
+        observations = [pt.RowMeasurement(rows[k], pt.WORKLOADS[k].unit, [1], [1], True, "control")
+                        for k in expected]
+        args = Namespace(smoke=True, strict_thresholds=False, fg="fg")
+        report, raw = pt.prepare_report(args, observations, "control", False, "0"*64, {}, "", {},
+                                        {"os": "linux", "arch": "x86_64", "nvme_observed": False})
+        for row, line in zip(report["rows"], raw.splitlines(), strict=True):
+            sample = json.loads(line)
+            target = rows[row["id"]]
+            self.assertEqual(row["corpus"], target.corpus)
+            self.assertEqual(row["measured_corpus"], expected[row["id"]])
+            self.assertEqual(sample["verdict"], "DIAGNOSTIC")
+            for name in ("measured_corpus", "hot_cold_state", "object_format"):
+                self.assertEqual(sample[name], row[name])
+
     def test_live_registry_loads_and_covers_minimum_rows(self) -> None:
         rows = pt.load_performance_targets(REPO_ROOT / "registries/performance_targets.tsv")
         self.assertGreaterEqual(len(rows), 10)

@@ -67,18 +67,53 @@ REQUIRED_COLUMNS = [
 ALLOWED_CLAIM_CLASSES = {"CLAIM-006", "CLAIM-005"}
 
 REGISTRY = "registries/performance_targets.tsv"
-# Workloads implemented by measure_all_targets, even if their registry is unreadable.
-TARGET_UNITS = {
-    "PERF-001": "ms",
-    "PERF-002": "pct",
-    "PERF-003": "ms",
-    "PERF-004": "ms",
-    "PERF-005": "ms",
-    "PERF-006": "ms",
-    "PERF-007": "ms",
-    "PERF-008": "ms",
-    "PERF-009": "ms",
-    "PERF-010": "pct",
+WRITERS = 4
+
+
+@dataclass(frozen=True)
+class CorpusSize:
+    commits: int
+    issues: int
+    pull_requests: int
+
+
+FULL = CorpusSize(24, 32, 4)
+SMOKE = CorpusSize(12, 16, 2)
+
+
+@dataclass(frozen=True)
+class Workload:
+    """What the runner actually executes. Bounds and percentiles come from the registry."""
+    metric: str
+    workload: str
+    hot_cold_state: str
+    unit: str = "ms"
+    object_format: str = "sha1"
+    corpus_template: str = "dogfood_fgit_graph_{size.commits}commits_{fmt}"
+
+    def corpus(self, size: CorpusSize) -> str:
+        return self.corpus_template.format(size=size, fmt=self.object_format)
+
+
+WORKLOADS = {
+    "PERF-001": Workload("clone_latency_ms", "stock_git_clone_over_smart_http", "cold"),
+    "PERF-002": Workload("clone_bytes_ratio_x100", "stock_git_clone_egress_bytes_vs_upstream", "cold", "pct"),
+    "PERF-003": Workload("fetch_incremental_latency_ms", "stock_git_fetch_1commit_over_smart_http", "warm"),
+    "PERF-004": Workload("push_admission_latency_ms_sha1", "stock_git_push_single_commit_smart_http", "warm"),
+    "PERF-005": Workload("push_admission_latency_ms_sha256", "stock_git_push_single_commit_smart_http", "warm",
+                         object_format="sha256"),
+    "PERF-006": Workload("concurrent_writer_throughput_and_p99",
+                         f"{WRITERS}_concurrent_disjoint_ref_pushes_smart_http", "warm"),
+    "PERF-007": Workload(
+        "forge_pr_issue_read_latency_ms", "canonical_issue_pr_page_read_near_finite_bound_plus_overbound_refusal",
+        "warm", corpus_template="synthetic_forge_{size.issues}_issues_{size.pull_requests}_prs_bounded_under_16384_state_entries",
+    ),
+    "PERF-008": Workload("search_latency_and_freshness_lag_ms",
+                         "lexical_and_symbol_index_build_plus_search_context_packet", "warm",
+                         corpus_template="dogfood_fgit_graph_src_rust_corpus"),
+    "PERF-009": Workload("backup_restore_rto_ms", "fg_backup_export_verify_and_clean_node_restore", "cold"),
+    "PERF-010": Workload("storage_footprint_amplification_x100",
+                         "stored_bytes_over_packed_git_bytes_via_fg_import_and_estimate", "cold", "pct"),
 }
 
 TENANT_HEX = "70707070707070707070707070707070"
@@ -154,8 +189,18 @@ def load_performance_targets(tsv_path: Path, *, expected_sha256: str | None = No
             )
         seen_ids.add(row.row_id)
         rows.append(row)
-    if seen_ids != TARGET_UNITS.keys():
+    if seen_ids != WORKLOADS.keys():
         raise transport.Incomplete("target registry differs from implemented workloads")
+    for row in rows:
+        actual = WORKLOADS[row.row_id]
+        expected = dict(metric=actual.metric, workload=actual.workload, corpus=actual.corpus(FULL),
+                        object_format=actual.object_format, hot_cold_state=actual.hot_cold_state,
+                        owning_suite="scripts/e2e/suites/benchmark/perf_targets.sh", claim_class="CLAIM-006")
+        for name, value in expected.items():
+            if getattr(row, name) != value:
+                raise transport.Incomplete(f"{row.row_id}: {name} differs from the implemented benchmark")
+        if row.status not in ("specified", "active", "verified"):
+            raise transport.Incomplete(f"{row.row_id}: unsupported target status")
     return rows
 
 
@@ -164,6 +209,13 @@ def byte_percent(observed: int, reference: int) -> Fraction:
     if any(type(n) is not int or not 0 < n < 1 << 64 for n in (observed, reference)):
         raise transport.Incomplete("missing or out-of-range byte measurement")
     return Fraction(100 * observed, reference)
+
+
+def writer_rate(pushes: int, elapsed_ns: int) -> int:
+    """Floor against the integer minimum without rounding up a slower run."""
+    if any(type(n) is not int or n <= 0 for n in (pushes, elapsed_ns)):
+        raise transport.Incomplete("invalid writer count or elapsed time")
+    return pushes * 60_000_000_000 // elapsed_ns
 
 
 def paired_upload_percent(observation: dict) -> Fraction:
@@ -239,6 +291,8 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra:
 
     # Compound PERF-006: throughput + p99 latency
     m_writer = re.fullmatch(r">=\s*(\d+)\s+pushes/min\s+and\s+p99\s*<=\s*(\d+)\s+ms", spec)
+    if row.row_id in WORKLOADS and (row.row_id == "PERF-006") != bool(m_writer):
+        raise transport.Incomplete(f"{row.row_id}: writer threshold differs from measured workload")
     if m_writer:
         if stat_key != "p99" or "accepted_pushes_per_min" not in extra:
             raise transport.Incomplete(f"{row.row_id}: missing writer throughput or p99")
@@ -252,6 +306,8 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra:
 
     # Compound PERF-008: index freshness lag + query latency
     m_search = re.fullmatch(r"<=\s*(\d+)\s+ms\s+index\s+lag\s+and\s*<=\s*(\d+)\s+ms\s+query", spec)
+    if row.row_id in WORKLOADS and (row.row_id == "PERF-008") != bool(m_search):
+        raise transport.Incomplete(f"{row.row_id}: search threshold differs from measured workload")
     if m_search:
         if stat_key != "p95" or "index_freshness_lag_p95_ms" not in extra:
             raise transport.Incomplete(f"{row.row_id}: missing index lag or p95")
@@ -268,7 +324,7 @@ def evaluate_threshold(row: TargetRow, combined_stats: dict[str, Sample], extra:
     if not m_single:
         raise ValueError(f"Row {row.row_id}: unsupported threshold syntax {spec!r}")
     op, bound_str, unit = m_single.group(1), m_single.group(2), m_single.group(3)
-    if row.row_id in TARGET_UNITS and unit != TARGET_UNITS[row.row_id]:
+    if row.row_id in WORKLOADS and unit != WORKLOADS[row.row_id].unit:
         raise transport.Incomplete(f"{row.row_id}: threshold unit differs from measured unit")
     bound = int(bound_str)
     observed = combined_stats[stat_key]
@@ -346,6 +402,19 @@ INPUT_FILES = [
 
 def input_digests(repo: Path) -> dict[str, str]:
     return {p: transport.digest(repo / p) for p in INPUT_FILES}
+
+
+def check_driver_inputs(inputs: dict[str, str]) -> None:
+    """A supplied corpus root must describe the code loaded by this process."""
+    scripts = Path(__file__).resolve().parents[3]
+    for name, path in (
+        ("scripts/e2e/suites/benchmark/perf_targets.py", Path(__file__)),
+        ("scripts/e2e/suites/benchmark/perf_transport.py", Path(transport.__file__)),
+        ("scripts/bench/amplification_ladder.py", Path(ladder.__file__)),
+        ("scripts/e2e/oracle/oracle.sh", scripts / "e2e/oracle/oracle.sh"),
+    ):
+        if inputs.get(name) != transport.digest(path):
+            raise transport.Incomplete(f"recorded driver differs from running code: {name}")
 
 
 def capture_corpus(repo: Path, inputs: dict[str, str]) -> Corpus:
@@ -829,7 +898,8 @@ def measure_all_targets(
     """Run two full A-A sweeps over all 10 target rows on real fg + git."""
     by_id = {r.row_id: r for r in rows}
     iters = 2 if smoke else 3
-    commits = 12 if smoke else 24
+    size = SMOKE if smoke else FULL
+    commits = size.commits
 
     # Prepare deterministic SHA-1 and SHA-256 dogfood Git corpora once.
     src_sha1_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha1", "sha1", commits)
@@ -1009,7 +1079,7 @@ def measure_all_targets(
             oracle_detail["PERF-005"] = "SHA-256 push committed + fresh clone round-trip tip parity + git/fg fsck verified"
 
             # PERF-006 (wired to frankengit-root-doctrine-x2mv.4.9): 4 concurrent disjoint-ref writers.
-            writers = 4
+            writers = WRITERS
             writer_clones: list[tuple[int, Path, str]] = []
             expected_branches: dict[str, str] = {}
             expected_post_push_oids = main_oids.copy()
@@ -1041,8 +1111,10 @@ def measure_all_targets(
                     if expected_branches[branch] != tip:
                         raise transport.Incomplete("concurrent writer tip changed during push")
                     bucket["PERF-006"].append(ms)
-            conc_wall_ms = max(1, (time.monotonic_ns() - t_conc_start) // 1_000_000)
-            ppm = int(round((writers * 60_000.0) / conc_wall_ms))
+            conc_wall_ns = time.monotonic_ns() - t_conc_start
+            ppm = writer_rate(writers, conc_wall_ns)
+            extra["PERF-006"]["writers"] = writers
+            extra["PERF-006"][f"pass_a{pass_idx}_wall_ns"] = conc_wall_ns
             extra["PERF-006"][f"pass_a{pass_idx}_pushes_per_min"] = ppm
             extra["PERF-006"]["accepted_pushes_per_min"] = min(
                 extra["PERF-006"].get("accepted_pushes_per_min", ppm), ppm
@@ -1055,7 +1127,7 @@ def measure_all_targets(
             verify_client(git, verify_clone, push_tip, expected_post_push_oids, writers=expected_branches)
             aa_tips.append({"sha1": push_tip, "sha256": tip256, "updates_sha1": updates, "updates_sha256": updates256,
                             "writers": expected_branches})
-            oracle_detail["PERF-006"] = f"4/4 disjoint refs converged at exact tips (wall={conc_wall_ms}ms, {ppm} pushes/min)"
+            oracle_detail["PERF-006"] = f"{writers} disjoint refs converged at exact tips in both passes"
 
         # Both servers have drained. Require the complete selected graph,
         # including the exact payload and reference counts for each domain.
@@ -1074,9 +1146,11 @@ def measure_all_targets(
                 })
 
         # PERF-007: Forge issue + PR read latency within current finite bounds + paired over-bound refusals.
-        issue_count = 16 if smoke else 32
+        issue_count = size.issues
         pr_branches = list(expected_branches.items())
-        pr_count = min(2 if smoke else 4, len(pr_branches))
+        pr_count = size.pull_requests
+        if len(pr_branches) < pr_count:
+            raise transport.Incomplete("too few distinct branches for declared PR corpus")
         for n in range(1, issue_count + 1):
             run_cmd(
                 [
@@ -1231,7 +1305,7 @@ def measure_all_targets(
     return [
         RowMeasurement(
             row=by_id[row.row_id],
-            unit=TARGET_UNITS[row.row_id],
+            unit=WORKLOADS[row.row_id].unit,
             pass_a1_samples=samples_a1[row.row_id],
             pass_a2_samples=samples_a2[row.row_id],
             oracle_ok=oracle_ok[row.row_id],
@@ -1335,6 +1409,7 @@ def run_campaign(args: argparse.Namespace) -> int:
     try:
         inputs = input_digests(args.repo_root)
         rows = load_performance_targets(args.repo_root / REGISTRY, expected_sha256=inputs[REGISTRY])
+        check_driver_inputs(inputs)
         # Execute the same file we fingerprint even for a bare filename.
         args.fg = args.fg.resolve(strict=True)
         fg_sha256 = transport.digest(args.fg)
@@ -1349,6 +1424,7 @@ def run_campaign(args: argparse.Namespace) -> int:
             hw = detect_hardware_profile(work)
             corpus = capture_corpus(args.repo_root, inputs)
             measurements = measure_all_targets(corpus, args.fg, git, rows, work, smoke=args.smoke)
+            check_driver_inputs(inputs)
             if (git.metadata()[0] != sha or transport.digest(args.fg) != fg_sha256
                     or inputs != input_digests(args.repo_root)):
                 raise transport.Incomplete("candidate or source revision changed during measurement")
@@ -1360,7 +1436,7 @@ def run_campaign(args: argparse.Namespace) -> int:
         if isinstance(error, FileNotFoundError):
             reason = "measurement input missing: " + Path(error.filename).name
         failures = [dict(id=row_id, verdict="INCOMPLETE", oracle_ok=False,
-                         threshold_ok=None, reason=reason) for row_id in TARGET_UNITS]
+                         threshold_ok=None, reason=reason) for row_id in WORKLOADS]
         report = dict(sha=sha, fg_sha256=fg_sha256, rows_measured=0, oracle_failures=len(failures), rows=failures)
         publish_report(args, report, "".join(json.dumps(r) + "\n" for r in failures))
         print(f"Measurement incomplete: {reason}", file=sys.stderr)
@@ -1414,6 +1490,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             limits.append("pending full semantic comparison on frankengit-nb4f")
         if verdict == "PASS" and limits:
             verdict = "DIAGNOSTIC"
+        actual_corpus = WORKLOADS[m.row.row_id].corpus(SMOKE if args.smoke else FULL)
         rec = {
             "limits": limits,
             "hardware_class": m.row.hardware_class,
@@ -1421,6 +1498,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
             "metric": m.row.metric,
             "workload": m.row.workload,
             "corpus": m.row.corpus,
+            "measured_corpus": actual_corpus,
             "object_format": m.row.object_format,
             "hot_cold_state": m.row.hot_cold_state,
             "claim_class": m.row.claim_class,
@@ -1447,6 +1525,9 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
                     "sha": sha,
                     "fg_sha256": fg_sha256,
                     "row_id": m.row.row_id,
+                    "measured_corpus": actual_corpus,
+                    "object_format": m.row.object_format,
+                    "hot_cold_state": m.row.hot_cold_state,
                     "limits": limits,
                     "raw_samples_a1": m.pass_a1_samples,
                     "raw_samples_a2": m.pass_a2_samples,
@@ -1485,7 +1566,7 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "cache": ("fresh client and fg process per cold clone, import fsck before serving, "
                   "per-request upstream CGI, OS cache uncontrolled"),
         "input_sha256": inputs,
-        "corpus_commits": 12 if args.smoke else 24,
+        "corpus_commits": (SMOKE if args.smoke else FULL).commits,
         "hardware": hw,
         "smoke_mode": args.smoke,
         "rows_measured": len(row_reports),
