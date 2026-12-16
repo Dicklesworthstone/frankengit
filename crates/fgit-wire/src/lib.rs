@@ -3193,20 +3193,35 @@ impl V2UploadPack {
                 &mut used_bytes,
                 &self.limits,
             )?;
+            let single_want = self.wanted_refs.is_empty() && request.wants.len() == 1;
             let mut any_common = false;
+            let mut ready = false;
             for &have in self.haves.as_slice() {
                 repository.negotiation_checkpoint()?;
-                if repository.is_common(have) {
-                    let line = format!("ACK {}\n", oid_hex(have)).into_bytes();
-                    let count = line.len() + 4;
-                    add_output_packet(
-                        &mut output,
-                        line_packet(line),
-                        count,
-                        &mut used_bytes,
-                        &self.limits,
-                    )?;
+                // V2 permits omitting ACKs alongside ready. Keep the first
+                // common ID in wire order and still check every later have.
+                if !repository.is_common(have) || (single_want && ready) {
+                    continue;
+                }
+                let line = format!("ACK {}\n", oid_hex(have)).into_bytes();
+                let count = line.len() + 4;
+                add_output_packet(
+                    &mut output,
+                    line_packet(line),
+                    count,
+                    &mut used_bytes,
+                    &self.limits,
+                )?;
+                if !any_common {
                     any_common = true;
+                    // The whole command is available at flush. A later have
+                    // may prove the cut even if this first ACK is unrelated.
+                    ready = !self.negotiation.wait_for_done
+                        && self.shallows.is_empty()
+                        && self.deepen.is_none()
+                        && self.deepen_since.is_none()
+                        && self.deepen_not.is_empty()
+                        && negotiation::ready(repository, &request.wants, &self.haves)?;
                 }
             }
             if !any_common {
@@ -3218,15 +3233,6 @@ impl V2UploadPack {
                     &self.limits,
                 )?;
             }
-            // Prove readiness from the same repository view that authorized the
-            // ACKs. An unrelated common have cannot select a pack.
-            let ready = !self.negotiation.wait_for_done
-                && any_common
-                && self.shallows.is_empty()
-                && self.deepen.is_none()
-                && self.deepen_since.is_none()
-                && self.deepen_not.is_empty()
-                && negotiation::ready(repository, self.wants.as_slice(), &self.haves)?;
             if !ready {
                 add_output_packet(&mut output, Packet::Flush, 4, &mut used_bytes, &self.limits)?;
                 validate_response_packet_sizes(&output, &self.limits)?;

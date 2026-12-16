@@ -110,6 +110,13 @@ filters and options while preserving the connection decoder and deadline.
 Shallow information and wanted-ref receipts remain deferred until pack
 selection.
 
+For a ready round with one distinct explicit want and no `want-ref`, the
+server returns the first common have in request order. Git's [v2 fetch
+specification](https://github.com/git/git/blob/94f057755b7941b321fd11fec1b2e3ca5313a4e0/Documentation/gitprotocol-v2.adoc#fetch)
+allows redundant ACKs to be omitted alongside `ready`. The readiness proof
+and pack selection still use the complete have list. Other negotiation
+rounds retain the full ordered ACK list or NAK when no have is common.
+
 The expectations follow pinned Git 2.54.0's
 [`send_acks` / `ok_to_give_up`](https://github.com/git/git/blob/94f057755b7941b321fd11fec1b2e3ca5313a4e0/upload-pack.c).
 On 2026-11-26, the full `cargo test --locked -p fgit-wire --all-targets --jobs 2`

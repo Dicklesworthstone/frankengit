@@ -8,6 +8,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use fgit_wire::smart_http::rpc::UploadRpc;
+use fgit_wire::smart_http::{HttpLimits, ProtocolVersion, parse_head};
 use fgit_wire::{
     AdvertisedRef, AnyGitOid, Capabilities, GitObjectFormat, ObjectType, PackOptions, PackRequest,
     Packet, Transition, UploadPackRepository, V2UploadPack, WireError, WireEvent, WireLimits,
@@ -29,6 +31,7 @@ struct Repository {
     common: Vec<AnyGitOid>,
     history: BTreeMap<AnyGitOid, Vec<(AnyGitOid, ObjectType)>>,
     expire_on_history: Cell<bool>,
+    expire_on_have: Option<AnyGitOid>,
     live: Cell<bool>,
     shallow_reads: Cell<usize>,
 }
@@ -47,6 +50,7 @@ impl Repository {
             common: (1..=3).map(|value| oid(format, value)).collect(),
             history: BTreeMap::new(),
             expire_on_history: Cell::new(false),
+            expire_on_have: None,
             live: Cell::new(true),
             shallow_reads: Cell::new(0),
         }
@@ -75,6 +79,9 @@ impl UploadPackRepository for Repository {
     }
 
     fn is_common(&self, id: AnyGitOid) -> bool {
+        if self.expire_on_have == Some(id) {
+            self.live.set(false);
+        }
         self.common.contains(&id)
     }
 
@@ -111,19 +118,25 @@ impl UploadPackRepository for Repository {
     }
 }
 
-fn machine(repo: &Repository, http: bool) -> V2UploadPack {
-    let limits = WireLimits::default();
-    let capabilities = Capabilities::parse_v2_advertisement(
+fn capabilities(repo: &Repository) -> Capabilities {
+    Capabilities::parse_v2_advertisement(
         &[
             data(b"version 2\n"),
             data(b"fetch=shallow filter ref-in-want wait-for-done\n"),
             data(format!("object-format={}\n", repo.format.as_str())),
             Packet::Flush,
         ],
-        &limits,
+        &WireLimits::default(),
     )
-    .unwrap();
-    let request = V2UploadPack::new(capabilities, limits)
+    .unwrap()
+}
+
+fn machine(repo: &Repository, http: bool) -> V2UploadPack {
+    limited_machine(repo, http, WireLimits::default())
+}
+
+fn limited_machine(repo: &Repository, http: bool, limits: WireLimits) -> V2UploadPack {
+    let request = V2UploadPack::new(capabilities(repo), limits)
         .unwrap()
         .with_shallow_updates();
     if http {
@@ -172,6 +185,151 @@ fn assert_round(machine: &V2UploadPack, http: bool) {
     assert_eq!(machine.is_http_negotiation_complete(), http);
     assert_eq!(machine.is_awaiting_command(), !http);
     assert!(!machine.has_ended());
+}
+
+fn ready_prefix(ids: &[AnyGitOid]) -> Vec<Packet> {
+    let mut prefix = acknowledgments(ids);
+    assert_eq!(prefix.pop(), Some(Packet::Flush));
+    prefix.extend([data(b"ready\n"), Packet::Delimiter, data(b"packfile\n")]);
+    prefix
+}
+
+#[test]
+fn ready_single_want_reduces_wire_bytes_without_trimming_pack_inputs() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        let mut repo = Repository::new(format);
+        let id = |value| oid(format, value);
+        // The last common have proves readiness. The first one in request
+        // order is unrelated and the unknown ID must never be acknowledged.
+        repo.common = (2..18).rev().map(id).collect();
+        repo.history
+            .insert(id(1), vec![(id(2), ObjectType::Commit)]);
+        let mut args = vec![repo.want(1), repo.have(90), repo.have(17)];
+        args.extend((2..18).rev().map(|value| repo.have(value)));
+        let expected = ready_prefix(&[id(17)]);
+        let limits = WireLimits::default();
+        let full = encode_packets(&ready_prefix(&repo.common), &limits).unwrap();
+        let compact = encode_packets(&expected, &limits).unwrap();
+        assert_eq!(
+            full.len() - compact.len(),
+            15 * (9 + 2 * format.digest_len())
+        );
+
+        let response = submit(&mut machine(&repo, false), &repo, &args);
+        assert_eq!(response.output, expected);
+        let pack = selected(&response);
+        assert_eq!(pack.wants, [id(1)]);
+        let mut haves = vec![id(90)];
+        haves.extend_from_slice(&repo.common);
+        assert_eq!(pack.haves, haves);
+        args.push(data(b"done\n"));
+        let done = submit(&mut machine(&repo, false), &repo, &args);
+        assert_eq!(done.output, [data(b"packfile\n")]);
+        assert_eq!(selected(&done), pack);
+        args.pop();
+
+        let body = encode_packets(&request(&repo, &args), &limits).unwrap();
+        let header = format!(
+            "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let head = parse_head(header.as_bytes(), HttpLimits::default())
+            .unwrap()
+            .unwrap();
+        let mut rpc = UploadRpc::new(
+            &head,
+            ProtocolVersion::V2,
+            capabilities(&repo),
+            &repo,
+            limits,
+            HttpLimits::default(),
+        )
+        .unwrap();
+        for chunk in body.chunks(3) {
+            rpc.push(chunk, &mut || true).unwrap();
+        }
+        let reply = rpc.finish(&mut || true).unwrap();
+        assert_eq!(reply.prefix(), compact);
+        assert_eq!(reply.pack_request(), Some(pack));
+    }
+}
+
+#[test]
+fn only_a_ready_single_explicit_want_can_omit_additional_acks() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        let repo = Repository::new(format);
+        let common = [oid(format, 3), oid(format, 2)];
+        for http in [false, true] {
+            let mut controls = shallow_controls(&repo);
+            controls.push(vec![data(b"wait-for-done\n")]);
+            for control in controls {
+                let mut args = vec![repo.want(3), repo.have(3), repo.have(2)];
+                args.extend(control);
+                let reply = submit(&mut machine(&repo, http), &repo, &args);
+                assert_eq!(reply.output, acknowledgments(&common));
+                assert!(reply.events.is_empty());
+            }
+            let mut args = vec![repo.want(1), repo.have(3), repo.have(2)];
+            let reply = submit(&mut machine(&repo, http), &repo, &args);
+            assert_eq!(reply.output, acknowledgments(&common));
+            assert!(reply.events.is_empty());
+            // Even two selectors resolving to the same tip retain the full
+            // acknowledgment sequence and the wanted-ref receipt.
+            args[0] = repo.want(3);
+            args.push(data(b"want-ref refs/heads/topic\n"));
+            let reply = submit(&mut machine(&repo, http), &repo, &args);
+            let mut expected = ready_prefix(&common);
+            assert_eq!(expected.pop(), Some(data(b"packfile\n")));
+            expected.extend([
+                data(b"wanted-refs\n"),
+                data(format!("{} refs/heads/topic\n", common[0])),
+                Packet::Delimiter,
+                data(b"packfile\n"),
+            ]);
+            assert_eq!(reply.output, expected);
+            assert_eq!(selected(&reply).haves, common);
+        }
+    }
+}
+
+#[test]
+fn ready_prefix_charges_emitted_bytes_and_still_checks_late_haves() {
+    for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+        for http in [false, true] {
+            let mut repo = Repository::new(format);
+            let args = [repo.want(1), repo.have(1), repo.have(2), repo.have(3)];
+            let expected = ready_prefix(&[oid(format, 1)]);
+            let exact = encode_packets(&expected, &WireLimits::default())
+                .unwrap()
+                .len();
+            let limited = |limit| WireLimits {
+                max_outbound_bytes: limit,
+                ..WireLimits::default()
+            };
+            let input = encode_packets(&request(&repo, &args), &WireLimits::default()).unwrap();
+            let mut short = limited_machine(&repo, http, limited(exact - 1));
+            assert_eq!(
+                short.push_bytes(&input, &repo),
+                Err(WireError::OutboundBytesExceeded { limit: exact - 1 })
+            );
+            let mut upload = limited_machine(&repo, http, limited(exact));
+            let mut packets = request(&repo, &args);
+            assert_eq!(packets.pop(), Some(Packet::Flush));
+            for packet in packets {
+                upload.push_packet(&packet, &repo).unwrap();
+            }
+            repo.expire_on_have = Some(oid(format, 2));
+            assert_eq!(
+                upload.push_packet(&Packet::Flush, &repo),
+                Err(WireError::PackSourceRefused)
+            );
+            repo.expire_on_have = None;
+            repo.live.set(true);
+            let reply = upload.push_packet(&Packet::Flush, &repo).unwrap();
+            assert_eq!(reply.output, expected);
+            assert_eq!(selected(&reply).haves, repo.common);
+        }
+    }
 }
 
 #[test]
