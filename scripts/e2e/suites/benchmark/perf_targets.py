@@ -334,15 +334,18 @@ MAX_CORPUS_FILE_BYTES = 1 << 20
 Corpus = tuple[tuple[str, bytes], ...]
 
 
+INPUT_FILES = [
+    *CORPUS_FILES, "Cargo.lock", "rust-toolchain.toml", REGISTRY,
+    "scripts/bench/amplification_ladder.py",
+    "scripts/e2e/oracle/oracle.sh", "scripts/e2e/oracle/pins.tsv",
+    "scripts/e2e/suites/benchmark/perf_targets.py",
+    "scripts/e2e/suites/benchmark/perf_transport.py",
+    "scripts/e2e/suites/benchmark/perf_targets.sh",
+]
+
+
 def input_digests(repo: Path) -> dict[str, str]:
-    paths = CORPUS_FILES + [
-        "Cargo.lock", "rust-toolchain.toml", REGISTRY,
-        "scripts/bench/amplification_ladder.py",
-        "scripts/e2e/suites/benchmark/perf_targets.py",
-        "scripts/e2e/suites/benchmark/perf_transport.py",
-        "scripts/e2e/suites/benchmark/perf_targets.sh",
-    ]
-    return {p: transport.digest(repo / p) for p in paths}
+    return {p: transport.digest(repo / p) for p in INPUT_FILES}
 
 
 def capture_corpus(repo: Path, inputs: dict[str, str]) -> Corpus:
@@ -1267,6 +1270,45 @@ def detect_hardware_profile(work: Path) -> dict[str, Any]:
     }
 
 
+def check_outputs(args: argparse.Namespace) -> None:
+    """Failure reports must respect the same input boundaries as measurements."""
+    oracle = Path(os.environ.get("FGIT_ORACLE_ROOT") or Path.home() / ".cache/frankengit/git-oracle")
+    protected = {args.fg.resolve(), oracle.resolve()}
+    for repo in (args.repo_root, Path(__file__).resolve().parents[4]):
+        protected.update((repo / name).resolve() for name in INPUT_FILES)
+    if manifest := os.environ.get("FGIT_ORACLE_PIN_MANIFEST"):
+        protected.add(Path(manifest).resolve())
+    for output in (args.out_json, args.out_ndjson):
+        ladder.check_output(output)
+        path = output.resolve()
+        if any(path.is_relative_to(p) or p.is_relative_to(path) for p in protected):
+            raise ladder.LadderError(f"output overlaps another input or output: {output}")
+        protected.add(path)
+
+
+def publish_report(args: argparse.Namespace, report: dict, samples: str) -> None:
+    """Stage both files before replacing either. Publish the digest-bearing report last."""
+    check_outputs(args)
+    data = samples.encode("utf-8")
+    summary = dict(report, samples_sha256=hashlib.sha256(data).hexdigest())
+    with ExitStack() as stack:
+        def stage(path: Path, contents: bytes) -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            directory = stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent, prefix=".perf-"))
+            pending = Path(directory) / "pending"
+            pending.write_bytes(contents)
+            return pending
+
+        rows = stage(args.out_ndjson, data)
+        body = (json.dumps(summary, indent=2, sort_keys=True, default=json_percent) + "\n").encode("utf-8")
+        final = stage(args.out_json, body)
+        check_outputs(args)
+        rows.replace(args.out_ndjson)
+        final.replace(args.out_json)
+    if transport.digest(args.out_ndjson) != summary["samples_sha256"] or args.out_json.read_bytes() != body:
+        raise ladder.LadderError("measurement outputs replaced during publication")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Measure registries/performance_targets.tsv with A-A controls.")
     parser.add_argument("--repo-root", type=Path, required=True)
@@ -1276,11 +1318,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--strict-thresholds", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        check_outputs(args)
+        return run_campaign(args)
+    except (OSError, ladder.LadderError, RuntimeError) as error:
+        print(f"Invalid output or publication failure: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Report publication interrupted", file=sys.stderr)
+        return 130
 
+
+def run_campaign(args: argparse.Namespace) -> int:
     fg_sha256 = None
     sha = None
-    args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_ndjson.parent.mkdir(parents=True, exist_ok=True)
     try:
         inputs = input_digests(args.repo_root)
         rows = load_performance_targets(args.repo_root / REGISTRY, expected_sha256=inputs[REGISTRY])
@@ -1289,7 +1340,11 @@ def main(argv: list[str] | None = None) -> int:
         fg_sha256 = transport.digest(args.fg)
         with tempfile.TemporaryDirectory(prefix="fgit-perf-targets-") as tmp:
             work = Path(tmp).resolve()
+            if os.environ.get("FGIT_GIT_ORACLE_BIN"):
+                raise transport.Incomplete("custom Git is not a pinned benchmark oracle")
             git = transport.PinnedGit(args.repo_root, work, TOKEN_HEX)
+            version = git.run(["--version"])[1].strip()
+            ladder.check_offline_source(args.repo_root, git.identity, version)
             sha, dirty = git.metadata()
             hw = detect_hardware_profile(work)
             corpus = capture_corpus(args.repo_root, inputs)
@@ -1297,23 +1352,28 @@ def main(argv: list[str] | None = None) -> int:
             if (git.metadata()[0] != sha or transport.digest(args.fg) != fg_sha256
                     or inputs != input_digests(args.repo_root)):
                 raise transport.Incomplete("candidate or source revision changed during measurement")
-        return write_report(args, measurements, sha, dirty, fg_sha256, git.identity, inputs, hw)
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        report, samples = prepare_report(args, measurements, sha, dirty, fg_sha256, git.identity, version, inputs, hw)
+    except (OSError, RuntimeError, ladder.LadderError, ValueError, KeyError,
+            subprocess.TimeoutExpired, KeyboardInterrupt) as error:
         # A campaign without two complete passes must never reuse a previous report.
-        reason = str(error)[:512] if isinstance(error, transport.Incomplete) else type(error).__name__
+        reason = str(error)[:512] if isinstance(error, (transport.Incomplete, ladder.LadderError)) else type(error).__name__
         if isinstance(error, FileNotFoundError):
             reason = "measurement input missing: " + Path(error.filename).name
         failures = [dict(id=row_id, verdict="INCOMPLETE", oracle_ok=False,
                          threshold_ok=None, reason=reason) for row_id in TARGET_UNITS]
-        args.out_json.write_text(json.dumps(dict(sha=sha, fg_sha256=fg_sha256, rows_measured=0,
-            oracle_failures=len(failures), rows=failures), indent=2) + "\n")
-        args.out_ndjson.write_text("".join(json.dumps(r) + "\n" for r in failures))
+        report = dict(sha=sha, fg_sha256=fg_sha256, rows_measured=0, oracle_failures=len(failures), rows=failures)
+        publish_report(args, report, "".join(json.dumps(r) + "\n" for r in failures))
         print(f"Measurement incomplete: {reason}", file=sys.stderr)
         return 1
+    # A publication error (including replacement by another writer) must
+    # never trigger a second write over the other writer's results.
+    publish_report(args, report, samples)
+    print_report(report)
+    return int(report["oracle_failures"] > 0 or report["active_threshold_failures"] > 0)
 
 
-def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], sha: str, dirty: bool,
-                 fg_sha256: str, git_identity: dict, inputs: dict[str, str], hw: dict) -> int:
+def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement], sha: str, dirty: bool,
+                   fg_sha256: str, git_identity: dict, version: str, inputs: dict[str, str], hw: dict) -> tuple[dict, str]:
     row_reports: list[dict[str, Any]] = []
     ndjson_lines: list[str] = []
     oracle_failures = 0
@@ -1418,7 +1478,7 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
         "fg_binary": str(args.fg),
         "fg_sha256": fg_sha256,
         "git_provenance": git_identity,
-        "git_version": "git version 2.54.0",
+        "git_version": version,
         "clone_boundary": "HTTP response octets including headers and transfer framing, TCP retransmits unmeasured",
         "fetch_boundary": ("Direct warm fetch for PERF-003 latency. Separate retained clients measure HTTP "
                            "response octets for the same one-commit update using matched upload requests."),
@@ -1435,11 +1495,11 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
         "rows": row_reports,
     }
 
-    args.out_json.write_text(json.dumps(report, indent=2, sort_keys=True, default=json_percent) + "\n",
-                             encoding="utf-8")
-    args.out_ndjson.write_text("\n".join(ndjson_lines) + "\n", encoding="utf-8")
+    return report, "\n".join(ndjson_lines) + "\n"
 
-    # Human-readable table on stdout for direct operator review.
+
+def print_report(report: dict) -> None:
+    sha, fg_sha256, hw = report["sha"], report["fg_sha256"], report["hardware"]
     print(
         f"FrankenGit single-node perf targets at {sha[:12]} "
         f"(fg sha256={fg_sha256[:12]}, git={transport.PIN}, hw={hw['cpu_cores']}c/{hw['ram_gib']}GiB):"
@@ -1447,7 +1507,7 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
     def display(value):
         return f"{float(value):.4f}" if isinstance(value, Fraction) else str(value)
 
-    for rec in row_reports:
+    for rec in report["rows"]:
         s = {key: display(value) for key, value in rec["stats"].items()}
         aa = {key: display(value) for key, value in rec["aa_control"].items()}
         print(
@@ -1477,10 +1537,6 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
                     f" Git {cost['after_repack']['allocated_bytes']} -> {packed['allocated_bytes']}"
                     f" over {cost['git_interval_ms']} ms"
                 )
-
-    if oracle_failures > 0 or active_threshold_failures > 0:
-        return 1
-    return 0
 
 
 if __name__ == "__main__":

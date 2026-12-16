@@ -82,3 +82,8 @@ fge_assert_contains PERF-LANE-008 "$REPORT_BODY" '"claim_class": "CLAIM-006"' \
   "Report claim class never exceeds CLAIM-006 (benchmark)"
 fge_assert_contains PERF-LANE-009 "$REPORT_BODY" '"owner_bead": "frankengit-root-doctrine-x2mv.4.9"' \
   "Writer-throughput row PERF-006 is wired to frankengit-root-doctrine-x2mv.4.9"
+fge_assert_cmd PERF-LANE-010 "Report binds the exact NDJSON samples from this campaign" \
+  python3 -c 'import hashlib, json, pathlib, sys
+report, samples = map(pathlib.Path, sys.argv[1:])
+sys.exit(json.loads(report.read_bytes())["samples_sha256"] != hashlib.sha256(samples.read_bytes()).hexdigest())' \
+  "$REPORT_JSON" "$SAMPLES_NDJSON"

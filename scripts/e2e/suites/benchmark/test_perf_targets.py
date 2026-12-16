@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
@@ -302,11 +303,11 @@ class PerfTargetsUnitTests(unittest.TestCase):
             root = Path(d)
             report = root / "report"
             samples = root / "samples"
-            for custom in ("", "/usr/bin/git"):
+            for custom, other in (("", ""), ("/usr/bin/git", ""), ("", "/usr/bin/git")):
                 report.write_text('{"oracle_failures":0}')
                 samples.write_text("stale data")
                 with patch.dict(os.environ, FGIT_ORACLE_ROOT=str(root / "absent"),
-                                GIT_ORACLE_BIN=custom):
+                                GIT_ORACLE_BIN=custom, FGIT_GIT_ORACLE_BIN=other):
                     rc = pt.main(["--repo-root", str(REPO_ROOT), "--fg", __file__,
                                   "--out-json", str(report), "--out-ndjson", str(samples)])
                 self.assertEqual(rc, 1)
@@ -314,8 +315,9 @@ class PerfTargetsUnitTests(unittest.TestCase):
                 self.assertEqual(result["rows_measured"], 0)
                 self.assertEqual(result["oracle_failures"], 10)
                 self.assertEqual(result["rows"], [json.loads(s) for s in samples.read_text().splitlines()])
+                self.assertEqual(result["samples_sha256"], hashlib.sha256(samples.read_bytes()).hexdigest())
                 self.assertTrue(all(r["verdict"] == "INCOMPLETE" for r in result["rows"]))
-                self.assertIn("custom Git" if custom else "pin verification", result["rows"][0]["reason"])
+                self.assertIn("custom Git" if custom or other else "pin verification", result["rows"][0]["reason"])
 
     def test_multiple_responses_count_actual_framing_and_repeated_requests(self):
         header = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"
@@ -632,6 +634,71 @@ class PerfTargetsUnitTests(unittest.TestCase):
                     str(pid)], timeout=1)
             with self.assertRaises(ProcessLookupError):
                 os.kill(int(pid.read_text()), 0)
+
+    def test_output_overlaps_refused_before_even_a_failure_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fg = root / "candidate"
+            registry = root / pt.REGISTRY
+            registry.parent.mkdir()
+            oracle = root / "oracle"
+            oracle.mkdir()
+            data = b"existing data"
+            report, samples = root / "report", root / "samples"
+            for path in (fg, registry, report, samples):
+                path.write_bytes(data)
+            alias = root / "alias"
+            alias.symlink_to(fg)
+            link = root / "link"
+            os.link(registry, link)
+            sub = root / "dir"
+            sub.mkdir()
+            parent_alias = root / "via"
+            parent_alias.symlink_to(root, target_is_directory=True)
+            before = sorted(root.rglob("*"))
+            for left, right in ((fg, samples), (report, registry), (alias, samples), (report, link),
+                                (report, report), (report, parent_alias / report.name),
+                                (root / "future", root / "future" / "child"), (sub, samples),
+                                (report, oracle / "tool"), (root / pt.CORPUS_FILES[0], samples)):
+                with self.subTest(outputs=(left, right)), patch.dict(os.environ, FGIT_ORACLE_ROOT=str(oracle)):
+                    self.assertEqual(pt.main(["--repo-root", str(root), "--fg", str(fg),
+                                              "--out-json", str(left), "--out-ndjson", str(right)]), 1)
+                    self.assertEqual(sorted(root.rglob("*")), before)
+                    for path in (fg, registry, report, samples):
+                        self.assertEqual(path.read_bytes(), data)
+
+    def test_report_is_published_last_and_detects_interrupted_sample_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report, samples = root / "reports" / "report", root / "data" / "samples"
+            args = Namespace(out_json=report, out_ndjson=samples, fg=root / "fg", repo_root=root)
+            pt.publish_report(args, {"rows_measured": 1}, '{"id":"first"}\n')
+            first = report.read_bytes()
+            self.assertEqual(json.loads(first)["samples_sha256"], hashlib.sha256(samples.read_bytes()).hexdigest())
+            replace_path = Path.replace
+
+            def interrupt(path, dest):
+                if dest == report:
+                    raise KeyboardInterrupt
+                return replace_path(path, dest)
+
+            with patch.object(Path, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+                pt.publish_report(args, {"rows_measured": 1}, '{"id":"second"}\n')
+            self.assertEqual(report.read_bytes(), first)
+            self.assertNotEqual(json.loads(first)["samples_sha256"], hashlib.sha256(samples.read_bytes()).hexdigest())
+            pt.publish_report(args, {"rows_measured": 1}, '{"id":"second"}\n')
+            self.assertEqual(json.loads(report.read_bytes())["samples_sha256"], hashlib.sha256(samples.read_bytes()).hexdigest())
+            self.assertEqual(list(report.parent.iterdir()), [report])
+            self.assertEqual(list(samples.parent.iterdir()), [samples])
+
+            def compete(path, dest):
+                replace_path(path, dest)
+                if dest == report:
+                    samples.write_bytes(b"other run\n")
+
+            with patch.object(Path, "replace", compete), self.assertRaisesRegex(pt.ladder.LadderError, "replaced"):
+                pt.publish_report(args, {"rows_measured": 1}, '{"id":"third"}\n')
+            self.assertEqual(samples.read_bytes(), b"other run\n")
 
     def test_missing_or_invalid_registry_replaces_both_previous_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
