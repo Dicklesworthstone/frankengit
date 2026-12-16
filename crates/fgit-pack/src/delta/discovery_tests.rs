@@ -1,6 +1,8 @@
 use super::*;
-use crate::{NativeChecksumVerifier, read_verified_pack};
+use crate::delta::{DeltaObject, PackObject};
+use crate::{EntryKind, NativeChecksumVerifier, PackLimits, read_verified_pack};
 use fgit_crypto::git_object_id;
+use fgit_git_object::ObjectType;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]

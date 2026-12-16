@@ -8,7 +8,7 @@ use crate::{AnyGitOid, ObjectType, RequestObjectIds, UploadPackRepository, WireE
 // in a round, even if they name independent roots or a many-parent merge.
 const MAX_ANCESTRY_EDGES: usize = 8192;
 
-pub(super) fn ready(
+pub fn ready(
     repository: &impl UploadPackRepository,
     wants: &[AnyGitOid],
     haves: &RequestObjectIds,

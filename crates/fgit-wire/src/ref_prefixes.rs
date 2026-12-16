@@ -8,12 +8,12 @@
 
 use crate::WireError;
 
-pub(crate) struct RefPrefixes<'a> {
+pub struct RefPrefixes<'a> {
     prefixes: Vec<&'a [u8]>,
 }
 
 impl<'a> RefPrefixes<'a> {
-    pub(crate) fn new(arguments: &'a [Vec<u8>]) -> Result<Self, WireError> {
+    pub fn new(arguments: &'a [Vec<u8>]) -> Result<Self, WireError> {
         let mut prefixes = Vec::new();
         prefixes
             .try_reserve_exact(arguments.len())
@@ -33,7 +33,7 @@ impl<'a> RefPrefixes<'a> {
         Ok(Self { prefixes })
     }
 
-    pub(crate) fn matches(&self, name: &[u8]) -> bool {
+    pub fn matches(&self, name: &[u8]) -> bool {
         if self.prefixes.is_empty() {
             return true;
         }

@@ -318,10 +318,11 @@ impl<'repo, R: UploadPackRepository> UploadRpc<'repo, R> {
         let Some((prefix, payload)) = self.probe.push(payload) else {
             return Ok(());
         };
-        for bytes in [prefix, payload] {
-            if !bytes.is_empty() {
-                self.accept_command_payload(bytes, cancellation)?;
-            }
+        if !prefix.is_empty() {
+            self.accept_command_payload(prefix, cancellation)?;
+        }
+        if !payload.is_empty() {
+            self.accept_command_payload(payload, cancellation)?;
         }
         Ok(())
     }
@@ -591,16 +592,19 @@ impl ReceiveRpc {
                 }
                 // The parsed request stays private until HTTP and pack
                 // validation, and is disclosed only to report a refusal.
-                for bytes in [prefix, fragment] {
+                let mut feed = |bytes: &[u8]| -> Result<(), RpcError> {
                     if bytes.is_empty() {
-                        continue;
+                        return Ok(());
                     }
                     for event in machine.push_bytes(bytes).map_err(RpcError::from)?.events {
                         if let ReceiveEvent::RequestReady(request) = event {
                             self.request = Some(request);
                         }
                     }
-                }
+                    Ok(())
+                };
+                feed(prefix)?;
+                feed(fragment)?;
             }
         }
         checkpoint(cancellation)?;

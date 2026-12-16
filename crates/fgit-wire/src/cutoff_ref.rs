@@ -97,10 +97,14 @@ fn resolve_sorted(
             }
         }
         repository.negotiation_checkpoint()?;
-        for index in lower..references.len().min(lower.saturating_add(2)) {
-            if !compare(&references[index]).is_eq() {
+        for (offset, reference) in references[lower..references.len().min(lower.saturating_add(2))]
+            .iter()
+            .enumerate()
+        {
+            if !compare(reference).is_eq() {
                 break;
             }
+            let index = lower + offset;
             if index < first {
                 second = first;
                 first = index;

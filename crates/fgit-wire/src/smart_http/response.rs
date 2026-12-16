@@ -248,7 +248,7 @@ impl PendingUploadResponse {
         })
     }
 
-    fn usable(&self) -> Result<(), RpcError> {
+    const fn usable(&self) -> Result<(), RpcError> {
         if self.failed {
             return Err(RpcError::FailedRequest);
         }

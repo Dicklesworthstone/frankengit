@@ -99,12 +99,14 @@ pub struct SparsePatterns {
 impl SparsePatterns {
     /// State of the unnamed root directory. Basename rules such as `*/` can
     /// match it; anchored pathname rules cannot. Each tree walk starts here.
+    #[must_use]
     pub const fn root_included(&self) -> bool {
         self.root_included
     }
 
     /// Number of compiled rules, for a caller's aggregate document budget.
-    pub fn pattern_count(&self) -> usize {
+    #[must_use]
+    pub const fn pattern_count(&self) -> usize {
         self.rules.len()
     }
 
@@ -250,7 +252,7 @@ impl SparsePatterns {
     }
 }
 
-fn unsupported<E>(line: usize, feature: &'static str) -> SparseError<E> {
+const fn unsupported<E>(line: usize, feature: &'static str) -> SparseError<E> {
     SparseError::Unsupported { line, feature }
 }
 
@@ -339,7 +341,7 @@ fn compile_class<E>(
                 }
             }
             // Wildcards never match a path separator, even in a negative class.
-            bits[usize::from(b'/') / 64] &= !(1_u64 << (b'/' % 64));
+            bits[usize::from(b'/') / 64] &= !(1_u64 << b'/');
             return Ok((bits, position));
         }
         first = false;

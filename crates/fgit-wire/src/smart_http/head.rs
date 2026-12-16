@@ -324,7 +324,7 @@ pub(super) fn parse_with<'a, T>(
 
 // Range and Tus are endpoint policy, not message framing. Remember ambiguity
 // without rejecting requests to endpoints which previously ignored these fields.
-fn deferred_unique<'a>(field: &mut Result<Option<&'a str>, HttpError>, value: &'a str) {
+const fn deferred_unique<'a>(field: &mut Result<Option<&'a str>, HttpError>, value: &'a str) {
     *field = match *field {
         Ok(None) => Ok(Some(value)),
         _ => Err(HttpError::DuplicateHeader),
@@ -375,7 +375,8 @@ mod tests {
             "POST /repo.git/info/lfs/uploads/id/13 HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer top-secret\r\nContent-Length: 3\r\n",
         );
         for (name, value) in TUS_HEADERS.iter().zip(values) {
-            input.push_str(&format!("{}: \t{value}\t \r\n", name.to_ascii_lowercase()));
+            use std::fmt::Write as _;
+            let _ = write!(input, "{}: \t{value}\t \r\n", name.to_ascii_lowercase());
         }
         input.push_str("\r\n");
         let header_len = input.len();
@@ -451,7 +452,8 @@ mod tests {
             "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: local\r\n",
         );
         for (name, value) in TUS_HEADERS.iter().zip(values) {
-            bytes.push_str(&format!("{name}: {value}\r\n"));
+            use std::fmt::Write as _;
+            let _ = write!(bytes, "{name}: {value}\r\n");
         }
         bytes.push_str("\r\n");
         let limits = HttpLimits {

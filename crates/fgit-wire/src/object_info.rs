@@ -10,7 +10,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ObjectInfoRequest {
+pub struct ObjectInfoRequest {
     // Unlike want/have sets, object-info echoes every OID in request order.
     // Repeated IDs count against both the input and output resource ceilings.
     objects: Vec<AnyGitOid>,
@@ -18,7 +18,7 @@ pub(crate) struct ObjectInfoRequest {
 }
 
 impl ObjectInfoRequest {
-    pub(crate) fn accept(
+    pub fn accept(
         &mut self,
         line: &[u8],
         format: GitObjectFormat,
@@ -47,7 +47,7 @@ impl ObjectInfoRequest {
         Ok(())
     }
 
-    pub(crate) fn finish(
+    pub fn finish(
         &self,
         repository: &impl UploadPackRepository,
         limits: &WireLimits,

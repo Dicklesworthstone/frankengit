@@ -92,10 +92,7 @@ fn oracle(repository: &Repository, name: &[u8]) -> Result<AnyGitOid, WireError> 
     };
     let mut found = None;
     for reference in &repository.refs {
-        if candidates
-            .iter()
-            .any(|candidate| *candidate == reference.name)
-        {
+        if candidates.contains(&reference.name) {
             if found.is_some() {
                 return Err(unknown());
             }
@@ -208,7 +205,7 @@ fn sorted_lookups_obey_a_logarithmic_checkpoint_work_bound() {
         .map(|index| reference(format!("refs/heads/topic-{index:05}"), oid(format, 1)))
         .collect();
     let repository = Repository::new(format, refs, true);
-    let levels = usize::BITS - count.leading_zeros();
+    let levels = count.bit_width();
     for name in [b"topic-00000".as_slice(), b"topic-16383", b"not-present"] {
         repository.checks.set(0);
         assert_eq!(
@@ -229,7 +226,7 @@ fn sorted_lookups_obey_a_logarithmic_checkpoint_work_bound() {
         resolve(&repository, b"topic-00000", &limits),
         Err(WireError::TooManyAdvertisedRefs { limit: count - 1 })
     );
-    let mut fallback = repository.clone();
+    let mut fallback = repository;
     fallback.sorted = false;
     fallback.checks.set(0);
     resolve(&fallback, b"topic-00000", &WireLimits::default()).unwrap();

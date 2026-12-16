@@ -460,7 +460,7 @@ pub struct StoredZipBuilder {
 impl StoredZipBuilder {
     /// Starts an empty derived archive under explicit byte and member bounds.
     #[must_use]
-    pub fn new(limits: ZipLimits) -> Self {
+    pub const fn new(limits: ZipLimits) -> Self {
         Self {
             limits,
             bytes: Vec::new(),

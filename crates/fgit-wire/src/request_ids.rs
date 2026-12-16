@@ -10,28 +10,28 @@ use crate::{AnyGitOid, WireError};
 /// Its per-instance hash keys resist client-chosen collision sets; the existing
 /// distinct-ID limit bounds both collections, including duplicate-heavy input.
 #[derive(Clone, Default)]
-pub(super) struct RequestObjectIds {
+pub struct RequestObjectIds {
     ordered: Vec<AnyGitOid>,
     members: HashSet<AnyGitOid>,
 }
 
 impl RequestObjectIds {
-    pub(super) fn as_slice(&self) -> &[AnyGitOid] {
+    pub fn as_slice(&self) -> &[AnyGitOid] {
         &self.ordered
     }
 
-    pub(super) const fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.ordered.is_empty()
     }
 
-    pub(super) fn contains(&self, oid: &AnyGitOid) -> bool {
+    pub fn contains(&self, oid: &AnyGitOid) -> bool {
         self.members.contains(oid)
     }
 
     /// Repeated wants/haves/shallow cutoffs are idempotent even at the limit.
     /// Reserve both bounded collections before changing either membership or
     /// order, so an allocation failure cannot leave their contents divergent.
-    pub(super) fn insert(
+    pub fn insert(
         &mut self,
         field: &'static str,
         oid: AnyGitOid,

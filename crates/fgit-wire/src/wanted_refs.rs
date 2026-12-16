@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[derive(Clone, Default)]
-pub(crate) struct WantedRefs {
+pub struct WantedRefs {
     // Preserve first-seen request order; the set is only a membership index.
     requested: Vec<AdvertisedRef>,
     names: HashSet<Vec<u8>>,
@@ -34,20 +34,20 @@ impl fmt::Debug for WantedRefs {
             .field("requested", &self.requested)
             .field("advertised_order", &self.advertised_order)
             .field("response_bytes", &self.response_bytes)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl WantedRefs {
-    pub(crate) const fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.requested.len()
     }
 
-    pub(crate) const fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.requested.is_empty()
     }
 
-    pub(crate) fn accept(
+    pub fn accept(
         &mut self,
         text: &[u8],
         repository: &impl UploadPackRepository,
@@ -177,7 +177,7 @@ impl WantedRefs {
     /// Revalidate all saved pairs before producing even an ACK-only response.
     /// A caller substituting a different view cannot mix names from one
     /// snapshot with pack selection from another.
-    pub(crate) fn validate(&self, repository: &impl UploadPackRepository) -> Result<(), WireError> {
+    pub fn validate(&self, repository: &impl UploadPackRepository) -> Result<(), WireError> {
         if self.is_empty() {
             return Ok(());
         }
@@ -196,7 +196,7 @@ impl WantedRefs {
         repository.ref_in_want_checkpoint()
     }
 
-    pub(crate) fn append_response(
+    pub fn append_response(
         &self,
         repository: &impl UploadPackRepository,
         output: &mut Vec<Packet>,

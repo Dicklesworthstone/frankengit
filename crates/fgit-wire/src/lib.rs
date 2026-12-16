@@ -2572,6 +2572,13 @@ impl LsRefsOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct V2NegotiationFlags {
+    done: bool,
+    wait_for_done: bool,
+    completed_negotiation: bool,
+}
+
 /// SANS-I/O protocol-v2 machine for `ls-refs`, `fetch` and `object-info`.
 #[derive(Clone, Debug)]
 pub struct V2UploadPack {
@@ -2592,13 +2599,11 @@ pub struct V2UploadPack {
     deepen_not: RequestObjectIds,
     filter: Option<ObjectFilter>,
     options: PackOptions,
-    done: bool,
     ref_prefixes: Vec<Vec<u8>>,
     ls_refs: LsRefsOptions,
     automatic_shallow_updates: bool,
     framing: RequestFraming,
-    wait_for_done: bool,
-    completed_negotiation: bool,
+    negotiation: V2NegotiationFlags,
     object_info: object_info::ObjectInfoRequest,
 }
 
@@ -2647,13 +2652,11 @@ impl V2UploadPack {
             deepen_not: RequestObjectIds::default(),
             filter: None,
             options: PackOptions::NONE,
-            done: false,
             ref_prefixes: Vec::new(),
             ls_refs: LsRefsOptions::default(),
             automatic_shallow_updates: false,
             framing: RequestFraming::Connection,
-            wait_for_done: false,
-            completed_negotiation: false,
+            negotiation: V2NegotiationFlags::default(),
             object_info: object_info::ObjectInfoRequest::default(),
         })
     }
@@ -2663,7 +2666,7 @@ impl V2UploadPack {
     /// Pair with `is_awaiting_command` and `finish` before accepting EOF.
     #[must_use]
     pub const fn has_completed_negotiation(&self) -> bool {
-        self.completed_negotiation
+        self.negotiation.completed_negotiation
     }
 
     /// Whether no command is in progress. Pair with `finish` to detect a
@@ -2995,24 +2998,24 @@ impl V2UploadPack {
         if line == b"wait-for-done" {
             self.require_fetch_feature(b"wait-for-done")?;
             repository.negotiation_checkpoint()?;
-            if self.wait_for_done {
+            if self.negotiation.wait_for_done {
                 return Err(WireError::MalformedRequestLine {
                     line: line.to_vec(),
                 });
             }
-            self.wait_for_done = true;
+            self.negotiation.wait_for_done = true;
             return Ok(Transition::empty());
         }
         if line == b"done" {
             if self.wants.is_empty() {
                 return Err(WireError::MissingWant);
             }
-            if self.done {
+            if self.negotiation.done {
                 return Err(WireError::MalformedRequestLine {
                     line: line.to_vec(),
                 });
             }
-            self.done = true;
+            self.negotiation.done = true;
             return Ok(Transition::empty());
         }
         Err(WireError::MalformedRequestLine {
@@ -3163,7 +3166,7 @@ impl V2UploadPack {
     ) -> Result<Transition, WireError> {
         // Have-only negotiation is an explicit wait-for-done operation. A
         // pack-producing request still requires at least one authorized want.
-        if self.wants.is_empty() && (!self.wait_for_done || self.done) {
+        if self.wants.is_empty() && (!self.negotiation.wait_for_done || self.negotiation.done) {
             return Err(WireError::MissingWant);
         }
         repository.negotiation_checkpoint()?;
@@ -3182,7 +3185,7 @@ impl V2UploadPack {
         self.wanted_refs.validate(repository)?;
         let mut output = Vec::new();
         let mut used_bytes = 0;
-        if !self.done && (!self.haves.is_empty() || self.wait_for_done) {
+        if !self.negotiation.done && (!self.haves.is_empty() || self.negotiation.wait_for_done) {
             add_output_packet(
                 &mut output,
                 line_packet(b"acknowledgments\n"),
@@ -3217,7 +3220,7 @@ impl V2UploadPack {
             }
             // Prove readiness from the same repository view that authorized the
             // ACKs. An unrelated common have cannot select a pack.
-            let ready = !self.wait_for_done
+            let ready = !self.negotiation.wait_for_done
                 && any_common
                 && self.shallows.is_empty()
                 && self.deepen.is_none()
@@ -3228,7 +3231,7 @@ impl V2UploadPack {
                 add_output_packet(&mut output, Packet::Flush, 4, &mut used_bytes, &self.limits)?;
                 validate_response_packet_sizes(&output, &self.limits)?;
                 repository.negotiation_checkpoint()?;
-                self.completed_negotiation = true;
+                self.negotiation.completed_negotiation = true;
                 if self.framing.is_stateless_http() {
                     self.framing.complete_round();
                     self.state = V2State::Complete;
@@ -3299,8 +3302,8 @@ impl V2UploadPack {
         self.deepen_not = RequestObjectIds::default();
         self.filter = None;
         self.options = PackOptions::NONE;
-        self.done = false;
-        self.wait_for_done = false;
+        self.negotiation.done = false;
+        self.negotiation.wait_for_done = false;
         self.state = V2State::AwaitCommand;
     }
 }
