@@ -36,13 +36,16 @@ use fgit_ssh::wire::{WireReader, WireWriter, decode_cleartext_packet, encode_cle
 
 const CLIENT_IDENT: &[u8] = b"SSH-2.0-FrankenOS-UCR22-Test\r\n";
 
+type SignOracle = Box<dyn Fn(&[u8; 32]) -> Vec<u8> + Send + Sync>;
+type HandshakeResult = (Peer, Vec<Vec<u8>>, Option<Vec<(String, String)>>);
+
 /// Isolated external host signer: holds ONLY the public key and a signing oracle
 /// callback so the SSH server never receives or stores raw host-key bytes.
 struct ExternalOracleSigner {
     public_blob: Vec<u8>,
     fail_signing: AtomicBool,
     sign_calls: AtomicUsize,
-    oracle: Box<dyn Fn(&[u8; 32]) -> Vec<u8> + Send + Sync>,
+    oracle: SignOracle,
 }
 
 impl ExternalOracleSigner {
@@ -359,7 +362,7 @@ fn handshake(
     expected_host_pub: &[u8; 32],
     strict: bool,
     offer_ext_info: bool,
-) -> (Peer, Vec<Vec<u8>>, Option<Vec<(String, String)>>) {
+) -> HandshakeResult {
     session.start();
     let banner = session.take_outgoing_bytes();
     assert_eq!(banner, format!("{SERVER_IDENTIFICATION}\r\n").as_bytes());

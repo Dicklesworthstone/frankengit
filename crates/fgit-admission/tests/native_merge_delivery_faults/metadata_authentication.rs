@@ -127,7 +127,7 @@ impl NativeMergeProjection<Model> for AuthenticationProjection {
     }
 }
 
-pub(super) fn sponsored(fixture: &Fixture) -> AdmissionAuthentication {
+pub fn sponsored(fixture: &Fixture) -> AdmissionAuthentication {
     use fgit_admission::evidence::AgentAuthentication;
     use fgit_forge::event::agent_credential::{AgentCredentialId, SponsorKind};
     AdmissionAuthentication::AgentCredential(
@@ -145,7 +145,7 @@ pub(super) fn sponsored(fixture: &Fixture) -> AdmissionAuthentication {
     )
 }
 
-pub(super) fn declared_agent_fixture(revoked: bool) -> Fixture {
+pub fn declared_agent_fixture(revoked: bool) -> Fixture {
     use fgit_codec::{CanonicalForgePositionState, CanonicalOutboxState, ForgePositionStateEntry};
     use fgit_forge::event::agent_credential::{
         AgentCredentialAction, AgentCredentialCommand, AgentCredentialGrant, AgentCredentialId,
@@ -461,16 +461,18 @@ fn sponsored_agent_cannot_merge_without_protection_and_terminal_recovery_still_w
 impl fgit_admission::merge::native::pull_request::reviews::ReviewProjection<Model>
     for AuthenticationProjection
 {
-    async fn validate_review_async<'a>(
+    fn validate_review_async<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a (),
+        (): &'a (),
         _: &'a PublicationBasis,
         _: &'a AuthenticatedHead,
         _: &'a fgit_forge::event::review::ReviewCommand,
         _: Option<fgit_forge::event::review::CandidateBinding>,
-    ) -> Result<ValidatedClosure, ProjectionFailure> {
-        panic!("a refused sponsored review must never validate a candidate")
+    ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a {
+        std::future::poll_fn(|_| {
+            panic!("a refused sponsored review must never validate a candidate")
+        })
     }
 }
 

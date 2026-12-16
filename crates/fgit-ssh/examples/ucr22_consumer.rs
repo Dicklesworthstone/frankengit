@@ -39,11 +39,13 @@ use fgit_ssh::{
 
 const CLIENT_IDENT: &[u8] = b"SSH-2.0-FrankenOS-Consumer-0.1\r\n";
 
+type HostSignFn = Box<dyn Fn(&[u8; 32]) -> Vec<u8> + Send + Sync>;
+
 struct ExternalServiceSigner {
     public_blob: Vec<u8>,
     tamper_signature: bool,
     calls: AtomicUsize,
-    sign_fn: Box<dyn Fn(&[u8; 32]) -> Vec<u8> + Send + Sync>,
+    sign_fn: HostSignFn,
 }
 
 impl ExternalServiceSigner {
@@ -75,10 +77,10 @@ impl SshHostSigner for ExternalServiceSigner {
     fn sign(&self, exchange_hash: &[u8; 32]) -> Result<Vec<u8>, CryptoError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut sig = (self.sign_fn)(exchange_hash);
-        if self.tamper_signature {
-            if let Some(last) = sig.last_mut() {
-                *last ^= 0xff;
-            }
+        if self.tamper_signature
+            && let Some(last) = sig.last_mut()
+        {
+            *last ^= 0xff;
         }
         Ok(sig)
     }

@@ -2,7 +2,7 @@
 //! faultable reference authority is non-durable; persisted reopen has a node test.
 use super::*;
 
-fn strict(version: u64, action: DiscussionAction) -> Mutation {
+const fn strict(version: u64, action: DiscussionAction) -> Mutation {
     Mutation::Strict(DiscussionCommand {
         number: DiscussionNumber::FIRST,
         expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(version).unwrap()),

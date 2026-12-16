@@ -18,7 +18,7 @@ fn addition(labels: &[&str]) -> Mutation {
         labels: labels.iter().map(|label| (*label).into()).collect(),
     })
 }
-fn strict(action: IssueAction) -> Mutation {
+const fn strict(action: IssueAction) -> Mutation {
     Mutation::Strict(IssueCommand {
         number: IssueNumber::FIRST,
         expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),

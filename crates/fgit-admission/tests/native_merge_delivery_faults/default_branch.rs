@@ -53,13 +53,12 @@ fn refs_at(fixture: &Fixture, head: &RepositoryAuthorityHeadBody) -> CanonicalRe
     decode_body(&frame, DecodeLimits::DEFAULT).unwrap()
 }
 
-impl AsyncAdmissionProjection<Model> for HeadProjection {
-    async fn snapshot_async<'a>(
-        &'a self,
-        store: &'a Model,
-        _: &'a (),
-        basis: &'a PublicationBasis,
-        authenticated: &'a AuthenticatedHead,
+impl HeadProjection {
+    fn snapshot_sync(
+        &self,
+        store: &Model,
+        basis: &PublicationBasis,
+        authenticated: &AuthenticatedHead,
     ) -> Result<AdmissionSnapshot, ProjectionFailure> {
         self.snapshots.fetch_add(1, Ordering::Relaxed);
         assert_eq!(authenticated.body().unwrap(), *basis.body());
@@ -99,23 +98,10 @@ impl AsyncAdmissionProjection<Model> for HeadProjection {
         })
     }
 
-    async fn materialize_commit_async<'a>(
-        &'a self,
-        _: &'a Model,
-        _: &'a (),
-        _: &'a PublicationBasis,
-        _: &'a TransactionRequest,
-        _: &'a fgit_txn::TransactionFoldReport,
-        _: &'a ValidatedClosure,
-    ) -> Result<CommitMaterialization, ProjectionFailure> {
-        panic!("HEAD must not be lowered to an ordinary direct-ref fold")
-    }
-
-    async fn materialize_refusal_async<'a>(
-        &'a self,
-        store: &'a Model,
-        _: &'a (),
-        basis: &'a PublicationBasis,
+    fn materialize_refusal_sync(
+        &self,
+        store: &Model,
+        basis: &PublicationBasis,
         tx_id: TxId,
         code: RefusalCode,
     ) -> Result<RefusalMaterialization, ProjectionFailure> {
@@ -145,29 +131,9 @@ impl AsyncAdmissionProjection<Model> for HeadProjection {
                 .map_err(ProjectionFailure::Unavailable)?,
         })
     }
-}
 
-impl NativeMergeProjection<Model> for HeadProjection {
-    fn admission_authentication(&self) -> Option<AdmissionAuthentication> {
-        self.authentication
-    }
-
-    fn merge_publication_checkpoint(&self, _: &()) -> Result<(), RefusalCode> {
-        let at = self.publication_checks.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.cancel_publication == Some(at) {
-            Err(RefusalCode::CancellationInProgress)
-        } else {
-            Ok(())
-        }
-    }
-
-    async fn validate_default_branch_target_async<'a>(
-        &'a self,
-        _: &'a Model,
-        _: &'a (),
-        _: &'a PublicationBasis,
-        _: &'a AuthenticatedHead,
-        _: &'a RefName,
+    fn validate_default_branch_target_sync(
+        &self,
         expected_tip: GitOid,
     ) -> Result<(), ProjectionFailure> {
         self.targets.fetch_add(1, Ordering::Relaxed);
@@ -193,16 +159,78 @@ impl NativeMergeProjection<Model> for HeadProjection {
         );
         Ok(())
     }
+}
 
-    async fn validate_merge_async<'a>(
+impl AsyncAdmissionProjection<Model> for HeadProjection {
+    fn snapshot_async<'a>(
+        &'a self,
+        store: &'a Model,
+        (): &'a (),
+        basis: &'a PublicationBasis,
+        authenticated: &'a AuthenticatedHead,
+    ) -> impl Future<Output = Result<AdmissionSnapshot, ProjectionFailure>> + Send + 'a {
+        std::future::ready(self.snapshot_sync(store, basis, authenticated))
+    }
+
+    fn materialize_commit_async<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a (),
+        (): &'a (),
+        _: &'a PublicationBasis,
+        _: &'a TransactionRequest,
+        _: &'a fgit_txn::TransactionFoldReport,
+        _: &'a ValidatedClosure,
+    ) -> impl Future<Output = Result<CommitMaterialization, ProjectionFailure>> + Send + 'a {
+        std::future::poll_fn(|_| panic!("HEAD must not be lowered to an ordinary direct-ref fold"))
+    }
+
+    fn materialize_refusal_async<'a>(
+        &'a self,
+        store: &'a Model,
+        (): &'a (),
+        basis: &'a PublicationBasis,
+        tx_id: TxId,
+        code: RefusalCode,
+    ) -> impl Future<Output = Result<RefusalMaterialization, ProjectionFailure>> + Send + 'a {
+        std::future::ready(self.materialize_refusal_sync(store, basis, tx_id, code))
+    }
+}
+
+impl NativeMergeProjection<Model> for HeadProjection {
+    fn admission_authentication(&self) -> Option<AdmissionAuthentication> {
+        self.authentication
+    }
+
+    fn merge_publication_checkpoint(&self, (): &()) -> Result<(), RefusalCode> {
+        let at = self.publication_checks.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.cancel_publication == Some(at) {
+            Err(RefusalCode::CancellationInProgress)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_default_branch_target_async<'a>(
+        &'a self,
+        _: &'a Model,
+        (): &'a (),
+        _: &'a PublicationBasis,
+        _: &'a AuthenticatedHead,
+        _: &'a RefName,
+        expected_tip: GitOid,
+    ) -> impl Future<Output = Result<(), ProjectionFailure>> + Send + 'a {
+        std::future::ready(self.validate_default_branch_target_sync(expected_tip))
+    }
+
+    fn validate_merge_async<'a>(
+        &'a self,
+        _: &'a Model,
+        (): &'a (),
         _: &'a PublicationBasis,
         _: &'a AuthenticatedHead,
         _: &'a NativeMergeIntent,
-    ) -> Result<ValidatedClosure, ProjectionFailure> {
-        panic!("default-branch commands cannot invoke merge validation")
+    ) -> impl Future<Output = Result<ValidatedClosure, ProjectionFailure>> + Send + 'a {
+        std::future::poll_fn(|_| panic!("default-branch commands cannot invoke merge validation"))
     }
 }
 

@@ -110,7 +110,10 @@ struct EquivalentAuthorityProjection {
 }
 
 impl EquivalentAuthorityProjection {
-    fn new(inner: CanonicalAdmissionProjection<StagingStore, StubEvidence>, race: bool) -> Self {
+    const fn new(
+        inner: CanonicalAdmissionProjection<StagingStore, StubEvidence>,
+        race: bool,
+    ) -> Self {
         Self {
             inner,
             observed: Mutex::new(None),

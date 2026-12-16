@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use fgit_admission::ProjectionFailure;
 use fgit_admission::merge::native::objects::MergeObjectLimits;
@@ -46,7 +47,7 @@ impl Objects {
     fn commit(&mut self, tree: GitOid, parent: Option<GitOid>, label: &str) -> GitOid {
         let mut body = format!("tree {tree}\n");
         if let Some(parent) = parent {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = writeln!(body, "parent {parent}");
         }
         body.push_str("author Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\n");
         body.push_str(label);
