@@ -191,7 +191,7 @@ impl LfsStore {
             .seek(SeekFrom::Start(expected_offset))
             .map_err(|e| io_error("seek LFS upload offset", e))?;
         let mut offset = expected_offset;
-        let mut buffer = [0_u8; CHUNK_BYTES];
+        let mut buffer = vec![0_u8; CHUNK_BYTES];
         while offset < object.size {
             if let Err(error) = op.checkpoint() {
                 session.save_progress(offset, &hash)?;
@@ -629,7 +629,7 @@ impl Session {
         op.checkpoint()?;
         Ok(())
     }
-    fn check_offset(&self, expected: u64) -> Result<(), UploadError> {
+    const fn check_offset(&self, expected: u64) -> Result<(), UploadError> {
         if self.checkpoint.offset == expected {
             return Ok(());
         }
@@ -654,7 +654,7 @@ impl Session {
             .map_err(|e| io_error("rewind LFS prefix", e))?;
         let mut remaining = self.checkpoint.offset;
         let mut hash = Sha256Hasher::new();
-        let mut buffer = [0_u8; CHUNK_BYTES];
+        let mut buffer = vec![0_u8; CHUNK_BYTES];
         while remaining != 0 {
             op.checkpoint()?;
             let count = remaining.min(buffer.len() as u64) as usize;

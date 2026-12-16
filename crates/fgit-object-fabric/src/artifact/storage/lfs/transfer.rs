@@ -61,7 +61,7 @@ impl Default for TransferLimits {
     }
 }
 impl TransferLimits {
-    fn validate(self) -> Result<(), TransferError> {
+    const fn validate(self) -> Result<(), TransferError> {
         if self.max_objects == 0
             || self.max_objects > MAX_OBJECTS
             || self.max_object_bytes == 0
@@ -270,7 +270,7 @@ impl<W: Write> Encoder<W> {
         self.write(&object.oid.0, live)?;
         self.write(&object.size.to_be_bytes(), live)?;
         let mut hash = Sha256Hasher::new();
-        let mut chunk = [0_u8; CHUNK_BYTES];
+        let mut chunk = vec![0_u8; CHUNK_BYTES];
         let mut remaining = object.size;
         while remaining != 0 {
             let length = remaining.min(CHUNK_BYTES as u64) as usize;
@@ -477,7 +477,7 @@ pub fn verify(
     let mut bytes = HEADER_BYTES as u64;
     let mut payload = 0_u64;
     let mut previous = None;
-    let mut chunk = [0; CHUNK_BYTES];
+    let mut chunk = vec![0_u8; CHUNK_BYTES];
     for _ in 0..count {
         let mut header = [0; RECORD_BYTES as usize];
         read_exact(input, &mut header, live)?;

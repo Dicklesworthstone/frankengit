@@ -245,7 +245,7 @@ fn phase_ordering_automaton_permits_valid_flows_and_refuses_out_of_order_and_mis
     let mut empty = ProgressiveRefinementStream::new();
     assert_eq!(empty.phase(), StreamPhase::Idle);
     let dummy_failed = RefinementFailedFrame {
-        identity: id.clone(),
+        identity: id,
         initial_frame_digest: initial.frame_digest,
         initial_preserved: true,
         drained: true,
@@ -1013,7 +1013,8 @@ fn budget_exhaustion_is_typed_across_candidates_graph_fanout_tokens_memory_and_w
         weight: GraphRefinementWeight::default(),
     };
 
-    let cases: [(&str, fn(&mut RefinementBudget), BudgetDimension); 5] = [
+    type BudgetCase<'a> = (&'a str, fn(&mut RefinementBudget), BudgetDimension);
+    let cases: [BudgetCase<'_>; 5] = [
         (
             "candidates",
             |b| b.max_candidates = 2,
@@ -2027,10 +2028,10 @@ fn planted_tampered_graph_vertices_edges_or_direction_fail_closed_against_genera
     let cands = fixture_candidates(GitHashAlgorithm::Sha256);
 
     let valid_graph = GraphRefinementInput {
-        generation: gbody.clone(),
+        generation: gbody,
         directed: true,
-        nodes: valid_nodes.clone(),
-        edges: valid_edges.clone(),
+        nodes: valid_nodes,
+        edges: valid_edges,
         pagerank: PageRankConfig::new(8, 850_000),
         resource_receipt_root: test_digest(b"rr-103"),
         weight: GraphRefinementWeight::default(),

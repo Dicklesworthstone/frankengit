@@ -114,6 +114,18 @@ pub struct SyncedSegment {
     entries: Vec<SegmentObjectEntry>,
 }
 
+type StagedSegmentParts = (
+    Option<String>,
+    Option<StageFile>,
+    BTreeMap<GitOid, CompactedObjectLocation>,
+    BTreeSet<GitOid>,
+    BTreeSet<PathBuf>,
+);
+
+/// Verified batch-segment inventory candidate returned by
+/// [`LocalFilesystemFabric::list_batch_segment_candidates`].
+pub type BatchSegmentCandidate = (String, PathBuf, u64, Vec<GitOid>);
+
 impl std::fmt::Debug for SyncedSegment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncedSegment")
@@ -122,7 +134,7 @@ impl std::fmt::Debug for SyncedSegment {
             .field("segment_digest_hex", &self.segment_digest_hex)
             .field("staged_locations", &self.locations.len())
             .field("already_present", &self.already_present.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -249,16 +261,7 @@ impl LocalFilesystemFabric {
         budget: &mut BudgetGrant,
         entries: &mut Vec<SegmentObjectEntry>,
         live: &mut impl FnMut() -> bool,
-    ) -> Result<
-        (
-            Option<String>,
-            Option<StageFile>,
-            BTreeMap<GitOid, CompactedObjectLocation>,
-            BTreeSet<GitOid>,
-            BTreeSet<PathBuf>,
-        ),
-        StoreRefusal,
-    > {
+    ) -> Result<StagedSegmentParts, StoreRefusal> {
         let required = self.preflight_segment_batch(objects, live)?;
         if let Some(error) = budget.amount().first_deficit(&required) {
             return Err(StoreRefusal::Resource(error));
@@ -644,8 +647,8 @@ impl LocalFilesystemFabric {
             cache.corrupt_filenames.remove(&filename);
             cache.indexed_filenames.insert(filename);
             for (oid, mut loc) in locations {
-                loc.segment_path = final_path.clone();
-                loc.open_file = cached_file.clone();
+                loc.segment_path.clone_from(&final_path);
+                loc.open_file.clone_from(&cached_file);
                 cache.locations.entry(oid).or_insert(loc);
             }
         }
@@ -849,7 +852,11 @@ impl LocalFilesystemFabric {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name.starts_with('.') || !name.ends_with(".seg") {
+            if name.starts_with('.')
+                || !Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("seg"))
+            {
                 continue;
             }
             present_filenames.insert(name.clone());
@@ -940,7 +947,7 @@ impl LocalFilesystemFabric {
     fn open_batch_segment_locations(
         &self,
         name: &str,
-        path: &PathBuf,
+        path: &Path,
         seg_limits: &crate::SegmentLimits,
         allow_cached_handle: bool,
     ) -> Result<Vec<(GitOid, CompactedObjectLocation)>, StoreRefusal> {
@@ -1068,7 +1075,7 @@ impl LocalFilesystemFabric {
     pub fn list_batch_segment_candidates(
         &self,
         max_entries: usize,
-    ) -> Result<Vec<(String, PathBuf, u64, Vec<GitOid>)>, StoreRefusal> {
+    ) -> Result<Vec<BatchSegmentCandidate>, StoreRefusal> {
         let seg_dir = self.batch_segments_dir();
         if !self.managed_directory_exists(&seg_dir, StorageOperation::ReadBody)? {
             return Ok(Vec::new());

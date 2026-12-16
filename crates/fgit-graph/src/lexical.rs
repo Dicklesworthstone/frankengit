@@ -67,7 +67,7 @@ pub const MAX_SEGMENT_BYTES: usize = 1024 * 1024;
 pub(crate) const SEGMENT_FRAME_BYTES: usize = 131;
 /// One document: ID 8, length-prefixed path 4 + len, native blob 20 or 32,
 /// content size 4.
-pub(crate) fn document_frame_bytes(path: &[u8], blob: &GitOid) -> usize {
+pub(crate) const fn document_frame_bytes(path: &[u8], blob: &GitOid) -> usize {
     16 + path.len() + blob.as_bytes().len()
 }
 /// One dictionary term: channel 1, length-prefixed term 4 + len, posting

@@ -735,6 +735,7 @@ pub const fn refuse_authority_promotion(
 
 /// Convenience helper for testing/proving all five forbidden authority targets
 /// fail closed through [`refuse_authority_promotion`].
+#[must_use]
 pub const fn check_forbidden_authority_target(target: ForbiddenTarget) -> DecisionRefusal {
     match refuse_authority_promotion(ProposedTarget::Forbidden(target)) {
         Err(refusal) => refusal,

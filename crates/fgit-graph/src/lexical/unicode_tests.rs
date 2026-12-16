@@ -52,7 +52,7 @@ fn search(segment: &LexicalSegment, words: &[&str]) -> LexicalReport {
 #[test]
 fn multilingual_content_and_paths_roundtrip_original_spans_in_both_git_formats() {
     let path = "src/搜索/ПРИВЕТ.rs".as_bytes();
-    let bytes = "// K İ Привет ΚΌΣΜΟΣ 搜索 café cafe\u{301}".as_bytes();
+    let bytes = "// \u{212A} İ Привет ΚΌΣΜΟΣ 搜索 café cafe\u{301}".as_bytes();
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let segment = build(format, path, bytes);
         let q = query(
@@ -135,8 +135,8 @@ fn scalar_lowercase_has_explicit_normalization_and_word_boundaries() {
     assert!(!UNICODE.matches_span(decomposed, 0, 4, b"cafe"));
     assert!(!UNICODE.matches_span("界alpha".as_bytes(), 3, 5, b"alpha"));
     assert!(!UNICODE.matches_span("alpha界".as_bytes(), 0, 5, b"alpha"));
-    assert!(!UNICODE.matches_span("K".as_bytes(), 0, 1, b"k"));
-    assert!(UNICODE.matches_span("K".as_bytes(), 0, 3, b"k"));
+    assert!(!UNICODE.matches_span("\u{212A}".as_bytes(), 0, 1, b"k"));
+    assert!(UNICODE.matches_span("\u{212A}".as_bytes(), 0, 3, b"k"));
 }
 
 #[test]
@@ -240,7 +240,7 @@ fn unicode_long_word_scan_remains_bounded_and_cancellable() {
 
 #[test]
 fn case_equivalent_source_spellings_do_not_disappear_at_the_query_input_bound() {
-    let kelvin = "K".repeat(43); // 129 original bytes, representable by 43 ASCII bytes.
+    let kelvin = "\u{212A}".repeat(43); // 129 original bytes, representable by 43 ASCII bytes.
     let decomposed = "i\u{307}".repeat(64); // 192 original bytes, named by 128-byte İ query.
     let bytes = format!("{kelvin} {decomposed}").into_bytes();
     let segment = build(GitHashAlgorithm::Sha256, b"a", &bytes);

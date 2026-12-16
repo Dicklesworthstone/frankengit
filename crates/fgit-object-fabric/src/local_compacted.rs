@@ -71,7 +71,7 @@ impl Drop for ActivationLockGuard {
 /// Limits covering both Tier-1 microsegments (`<= 64 KiB`) and Tier-2 medium
 /// segments (`<= 4 MiB` payloads, `<= 16 MiB` total segment bytes).
 #[must_use]
-pub fn compacted_segment_limits(base: &SegmentLimits) -> SegmentLimits {
+pub const fn compacted_segment_limits(base: &SegmentLimits) -> SegmentLimits {
     SegmentLimits {
         max_segment_bytes: COMPACTED_MAX_SEGMENT_BYTES,
         max_records: COMPACTED_MAX_RECORDS,
@@ -81,6 +81,12 @@ pub fn compacted_segment_limits(base: &SegmentLimits) -> SegmentLimits {
         max_record_bytes: COMPACTED_MAX_RECORD_BYTES,
     }
 }
+
+type IndexedManifests = (
+    BTreeMap<GitOid, CompactedObjectLocation>,
+    BTreeSet<String>,
+    u64,
+);
 
 /// Verified physical location of one object inside a published compacted `.seg` file.
 #[derive(Debug, Clone)]
@@ -820,14 +826,7 @@ impl LocalFilesystemFabric {
     fn verify_and_index_manifests(
         &self,
         manifest_ids: &[SegmentManifestId],
-    ) -> Result<
-        (
-            BTreeMap<GitOid, CompactedObjectLocation>,
-            BTreeSet<String>,
-            u64,
-        ),
-        StoreRefusal,
-    > {
+    ) -> Result<IndexedManifests, StoreRefusal> {
         let seg_limits = compacted_segment_limits(&self.envelope_limits);
         let manifest_limits = ManifestLimits {
             max_namespace_bytes: self.envelope_limits.max_namespace_bytes,
@@ -1329,7 +1328,7 @@ fn check_hex_64(raw: &str) -> Result<String, StoreRefusal> {
 fn parse_manifest_id_hex_64(raw: &str) -> Result<SegmentManifestId, StoreRefusal> {
     check_hex_64(raw)?;
     let mut bytes = [0_u8; 32];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = nibble(chunk[0]).ok_or(StoreRefusal::CompactionStateCorrupt)?;
         let lo = nibble(chunk[1]).ok_or(StoreRefusal::CompactionStateCorrupt)?;
         bytes[idx] = (hi << 4) | lo;

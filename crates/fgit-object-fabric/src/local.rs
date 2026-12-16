@@ -108,7 +108,7 @@ struct StageFile {
 }
 
 impl StageFile {
-    fn new(path: PathBuf, file: File, staging_lease: Arc<staging::StageLease>) -> Self {
+    const fn new(path: PathBuf, file: File, staging_lease: Arc<staging::StageLease>) -> Self {
         Self {
             path,
             file: Some(file),
@@ -349,7 +349,7 @@ impl LocalFilesystemFabric {
         Self::open_read_only(LocalFilesystemConfig::new(
             root,
             namespace,
-            inspection.clone(),
+            inspection,
             inspection,
             max_stored_object_bytes,
             envelope_limits,
@@ -408,13 +408,10 @@ impl LocalFilesystemFabric {
                 let Some(namespace) = decode_lowercase_hex(&name) else {
                     continue;
                 };
-                if !found.contains(&namespace) {
-                    if found.len() >= max_namespaces {
-                        return Err(StoreRefusal::PhysicalInventoryLimitExceeded {
-                            maximum: max_namespaces,
-                        });
-                    }
-                    found.insert(namespace);
+                if found.insert(namespace) && found.len() > max_namespaces {
+                    return Err(StoreRefusal::PhysicalInventoryLimitExceeded {
+                        maximum: max_namespaces,
+                    });
                 }
             }
         }
@@ -2010,7 +2007,7 @@ fn decode_lowercase_hex(encoded: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = nibble(pair[0])?;
         let lo = nibble(pair[1])?;
         out.push((hi << 4) | lo);

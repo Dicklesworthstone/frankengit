@@ -61,7 +61,7 @@ fn unicode_persistence_ranked_async_cache_and_refresh_keep_original_spans() {
             b"unicode-lifecycle",
         );
         let before = [
-            ("src/a.rs", "K İ Привет"),
+            ("src/a.rs", "\u{212A} İ Привет"),
             ("src/b.rs", "Привет"),
             ("src/c.rs", "搜索"),
         ];
@@ -307,7 +307,7 @@ fn scoped_unicode_refresh_retains_coverage_and_token_semantics() {
     let idx =
         ScopedLexicalIndexStore::new(&store, src.namespace, src.reference.clone(), scope.clone())
             .unwrap();
-    let bytes = "K İ 搜索".as_bytes();
+    let bytes = "\u{212A} İ 搜索".as_bytes();
     let path = "src/搜索/a.rs".as_bytes();
     let blob = git_object_id(format, GitObjectKind::Blob, bytes);
     let segment = LexicalSegment::build_with_profile(

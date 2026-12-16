@@ -88,7 +88,7 @@ impl RefinementCacheKey {
         })
     }
 
-    fn estimated_bytes(&self) -> usize {
+    const fn estimated_bytes() -> usize {
         // Fixed-size identity digests + tenant/repo/principal bytes.
         320
     }
@@ -200,7 +200,7 @@ impl TenantScopedRefinementCache {
         }
     }
 
-    fn partition_id(key: &RefinementCacheKey) -> (TenantId, RepositoryId) {
+    const fn partition_id(key: &RefinementCacheKey) -> (TenantId, RepositoryId) {
         (key.scope.tenant_id, key.scope.repository_id)
     }
 
@@ -293,8 +293,7 @@ impl TenantScopedRefinementCache {
             return;
         }
         frame.receipt.served_from_cache = false;
-        let entry_bytes = key
-            .estimated_bytes()
+        let entry_bytes = RefinementCacheKey::estimated_bytes()
             .saturating_add(estimate_refined_frame_bytes(&frame));
         if entry_bytes > self.max_bytes_per_partition || entry_bytes > self.max_total_bytes {
             return;
@@ -351,8 +350,7 @@ impl TenantScopedRefinementCache {
                 }
             }
 
-            let mut inserted = false;
-            if let Some(partition) = self.partitions.get_mut(&pid)
+            let inserted = if let Some(partition) = self.partitions.get_mut(&pid)
                 && partition.entries.len() < self.max_entries_per_partition
                 && partition.used_bytes.saturating_add(entry_bytes) <= self.max_bytes_per_partition
                 && self.total_bytes.saturating_add(entry_bytes) <= self.max_total_bytes
@@ -361,8 +359,10 @@ impl TenantScopedRefinementCache {
                 partition.order.push_back(key.clone());
                 partition.entries.insert(key, (frame, entry_bytes));
                 self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-                inserted = true;
-            }
+                true
+            } else {
+                false
+            };
             if inserted {
                 self.touch_partition(pid);
             } else if self

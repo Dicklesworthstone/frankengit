@@ -20,7 +20,7 @@ pub struct VerifiedArtifactReader<'operation, 'live> {
 }
 
 impl<'operation, 'live> VerifiedArtifactReader<'operation, 'live> {
-    pub(super) fn new(
+    pub(super) const fn new(
         identity: ArtifactIdentity,
         file: File,
         operation: &'operation ArtifactOperation<'live>,
@@ -85,7 +85,7 @@ impl<'operation, 'live> VerifiedArtifactReader<'operation, 'live> {
         loop {
             self.operation.checkpoint().map_err(stopped)?;
             match self.file.read(output) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 result => return result,
             }
         }
