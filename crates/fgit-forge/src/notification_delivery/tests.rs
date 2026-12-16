@@ -36,9 +36,12 @@ fn ref_name(raw: &str) -> RefName {
     RefName::try_new(raw.as_bytes()).unwrap()
 }
 
-fn smtp_config(policy: SsrfPolicy) -> SmtpRelayConfig {
+fn smtp_relay(
+    relay_url: &str,
+    policy: SsrfPolicy,
+) -> Result<SmtpRelayConfig, NotificationDeliveryRefusal> {
     SmtpRelayConfig::new(SmtpRelayParams {
-        relay_url: "smtp://127.0.0.1:2525",
+        relay_url,
         ssrf_policy: policy,
         ehlo_domain: "frankengit.example".to_owned(),
         from_address: ValidatedEmailAddress::parse("noreply@frankengit.example").unwrap(),
@@ -46,7 +49,107 @@ fn smtp_config(policy: SsrfPolicy) -> SmtpRelayConfig {
         auth: SmtpAuthCredentials::new("fg-notifier", b"s3cr3t-pass".to_vec()).unwrap(),
         require_starttls: false,
     })
-    .unwrap()
+}
+
+#[test]
+fn smtp_rejects_control_bytes_before_trimming_the_relay_url() {
+    let url = "smtp://mail.example.org:587";
+    for policy in [SsrfPolicy::STRICT, SsrfPolicy::PERMISSIVE_FOR_TESTS] {
+        let canonical = smtp_relay(url, policy).unwrap();
+        assert_eq!(
+            smtp_relay("  SMTP://Mail.Example.Org  ", policy).unwrap(),
+            canonical
+        );
+        for byte in (0..=31_u8).chain([127]) {
+            let control = char::from(byte);
+            for raw in [
+                format!("{control}{url}"),
+                format!("{url}{control}"),
+                format!("smtp://mail{control}.example.org:587"),
+            ] {
+                assert!(
+                    matches!(
+                        smtp_relay(&raw, policy),
+                        Err(NotificationDeliveryRefusal::InvalidEndpoint(_))
+                    ),
+                    "control byte {byte} in {raw:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn smtp_and_webhooks_refuse_ambiguous_numeric_hosts_under_both_policies() {
+    use crate::webhook::WebhookRefusal;
+
+    for policy in [SsrfPolicy::STRICT, SsrfPolicy::PERMISSIVE_FOR_TESTS] {
+        for host in [
+            "2130706433",
+            "2852039166",
+            "0x7f000001",
+            "0XA9FEA9FE",
+            "0177.0.0.1",
+            "127.1",
+            "169.254.43518",
+            "127.0x0.0.1",
+            "169.254.0Xa9fe",
+            "169.254.0xa9fe",
+            // Even the public IP used in the permitted case below must
+            // be written in canonical notation.
+            "93.184.0xd8.34",
+            "93.184.0330.34",
+            "93.184.55330",
+        ] {
+            let Err(WebhookRefusal::SsrfBlocked { reason, .. }) =
+                policy.validate_url(&format!("http://{host}/"))
+            else {
+                panic!("expected a blocked webhook host {host}");
+            };
+            for endpoint in [format!("smtp://{host}"), format!("smtp://{host}:2525")] {
+                assert_eq!(
+                    smtp_relay(&endpoint, policy).unwrap_err(),
+                    NotificationDeliveryRefusal::SsrfBlocked { endpoint, reason }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn smtp_keeps_dns_names_distinct_from_canonical_ip_literals() {
+    for host in [
+        "2130706433.example.org",
+        "mail.127.1.example.org",
+        "mail.0x1.example.org",
+    ] {
+        let relay = smtp_relay(&format!("smtp://{host}"), SsrfPolicy::STRICT).unwrap();
+        assert_eq!(relay.host(), host);
+        assert_eq!(relay.ip_literal(), None);
+        assert_eq!(relay.port(), 587);
+        assert_eq!(
+            smtp_relay(relay.raw_url(), SsrfPolicy::STRICT).unwrap(),
+            relay
+        );
+    }
+    for host in ["93.184.216.34", "[2606:2800:220:1:248:1893:25c8:1946]"] {
+        let endpoint = format!("smtp://{host}:2525");
+        let relay = smtp_relay(&endpoint, SsrfPolicy::STRICT).unwrap();
+        assert_eq!(relay.raw_url(), endpoint);
+        assert_eq!(
+            relay.ip_literal(),
+            Some(host.trim_matches(['[', ']']).parse().unwrap())
+        );
+    }
+    for host in ["127.0.0.1", "[::1]"] {
+        let endpoint = format!("smtp://{host}:2525");
+        assert!(matches!(
+            smtp_relay(&endpoint, SsrfPolicy::STRICT),
+            Err(NotificationDeliveryRefusal::SsrfBlocked { .. })
+        ));
+        let relay = smtp_relay(&endpoint, SsrfPolicy::PERMISSIVE_FOR_TESTS).unwrap();
+        assert_eq!(relay.raw_url(), endpoint);
+    }
 }
 
 #[test]
@@ -161,7 +264,7 @@ fn hidden_ref_redaction_blocks_pr_rendering_while_visible_twin_renders() {
     assert_eq!(bundle.items()[0].event_kind, "pull_request.opened");
     let smtp = render_smtp_rfc5322_message(
         &bundle,
-        &smtp_config(SsrfPolicy::PERMISSIVE_FOR_TESTS),
+        &smtp_relay("smtp://127.0.0.1:2525", SsrfPolicy::PERMISSIVE_FOR_TESTS).unwrap(),
         NotificationDeliveryMode::Immediate,
     )
     .unwrap();

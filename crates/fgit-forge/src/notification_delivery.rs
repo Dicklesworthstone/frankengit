@@ -291,6 +291,12 @@ impl SmtpRelayConfig {
             auth,
             require_starttls,
         } = params;
+        // Reject controls before trimming can erase a leading tab or CRLF.
+        if relay_url.bytes().any(|byte| byte.is_ascii_control()) {
+            return Err(NotificationDeliveryRefusal::InvalidEndpoint(
+                "control characters are not permitted in SMTP relay URLs".into(),
+            ));
+        }
         let trimmed = relay_url.trim();
         let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
             return Err(NotificationDeliveryRefusal::InvalidEndpoint(
@@ -316,7 +322,7 @@ impl SmtpRelayConfig {
             || rest.contains('?')
             || rest.contains('#')
             || rest.contains('@')
-            || rest.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || rest.contains(' ')
         {
             return Err(NotificationDeliveryRefusal::InvalidEndpoint(
                 "SMTP relay authority must contain only host[:port] without path, userinfo, or control bytes".into(),
@@ -330,11 +336,19 @@ impl SmtpRelayConfig {
                     reason: "IP literal blocked by SSRF policy",
                 });
             }
-        } else if !ssrf_policy.allows_loopback() && is_local_hostname(&host) {
-            return Err(NotificationDeliveryRefusal::SsrfBlocked {
-                endpoint: trimmed.to_owned(),
-                reason: "localhost/local hostname blocked by SSRF policy",
-            });
+        } else {
+            SsrfPolicy::reject_ambiguous_ipv4(&host).map_err(|reason| {
+                NotificationDeliveryRefusal::SsrfBlocked {
+                    endpoint: trimmed.to_owned(),
+                    reason,
+                }
+            })?;
+            if !ssrf_policy.allows_loopback() && is_local_hostname(&host) {
+                return Err(NotificationDeliveryRefusal::SsrfBlocked {
+                    endpoint: trimmed.to_owned(),
+                    reason: "localhost/local hostname blocked by SSRF policy",
+                });
+            }
         }
         validate_hostname_ascii(&ehlo_domain)
             .map_err(NotificationDeliveryRefusal::InvalidEhloDomain)?;

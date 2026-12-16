@@ -373,6 +373,35 @@ impl SsrfPolicy {
         Ok(())
     }
 
+    /// Check a prospective DNS name after canonical IP parsing failed.
+    /// Resolvers can interpret these spellings as IPv4 literals. Reject them
+    /// even when a test policy permits a canonical loopback address.
+    pub(crate) fn reject_ambiguous_ipv4(host: &str) -> Result<(), &'static str> {
+        if host.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("numeric decimal IP address representation is forbidden");
+        }
+        if host.starts_with("0x") || host.starts_with("0X") {
+            return Err("hexadecimal IP address representation is forbidden");
+        }
+        if host.split('.').any(|part| {
+            part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            return Err("octal IP address notation is forbidden");
+        }
+        if host.contains('.')
+            && host.split('.').all(|part| {
+                !part.is_empty()
+                    && (part.bytes().all(|b| b.is_ascii_digit())
+                        || ((part.starts_with("0x") || part.starts_with("0X"))
+                            && part.len() > 2
+                            && part[2..].bytes().all(|b| b.is_ascii_hexdigit())))
+            })
+        {
+            return Err("shorthand or obfuscated IPv4 address representation is forbidden");
+        }
+        Ok(())
+    }
+
     /// Parse and validate a URL against SSRF rules.
     ///
     /// The request target is copied into HTTP/1.1 framing without decoding.
@@ -474,30 +503,6 @@ impl SsrfPolicy {
             return Err(WebhookRefusal::InvalidUrl("port 0 is not permitted".into()));
         }
 
-        // Check for IP literal obfuscation (e.g. integer IP like 2130706433 or octal like 0177.0.0.1)
-        if host_str.chars().all(|c| c.is_ascii_digit()) {
-            // Pure decimal integer IP address
-            return Err(WebhookRefusal::SsrfBlocked {
-                url: raw.to_string(),
-                reason: "numeric decimal IP address representation is forbidden",
-            });
-        }
-        if host_str.starts_with("0x") || host_str.starts_with("0X") {
-            return Err(WebhookRefusal::SsrfBlocked {
-                url: raw.to_string(),
-                reason: "hexadecimal IP address representation is forbidden",
-            });
-        }
-        // Check for octal dotted components (e.g. 0177.0.0.1)
-        if host_str.split('.').any(|part| {
-            part.len() > 1 && part.starts_with('0') && part.chars().all(|c| c.is_ascii_digit())
-        }) {
-            return Err(WebhookRefusal::SsrfBlocked {
-                url: raw.to_string(),
-                reason: "octal IP address notation is forbidden",
-            });
-        }
-
         // Check if host_str is an IP literal
         let ip_literal = if let Ok(ipv4) = host_str.parse::<Ipv4Addr>() {
             let ip = IpAddr::V4(ipv4);
@@ -518,23 +523,12 @@ impl SsrfPolicy {
             }
             Some(ip)
         } else {
-            // Reject shorthand or mixed-radix dotted IPv4 obfuscations (e.g.
-            // 127.1, 169.254.43518, 127.0x0.0.1) that failed dotted-quad parsing
-            // but would be interpreted as IPv4 literals by OS resolvers.
-            let is_obfuscated_ipv4 = host_str.contains('.')
-                && host_str.split('.').all(|part| {
-                    !part.is_empty()
-                        && (part.chars().all(|c| c.is_ascii_digit())
-                            || ((part.starts_with("0x") || part.starts_with("0X"))
-                                && part.len() > 2
-                                && part[2..].chars().all(|c| c.is_ascii_hexdigit())))
-                });
-            if is_obfuscated_ipv4 {
-                return Err(WebhookRefusal::SsrfBlocked {
+            Self::reject_ambiguous_ipv4(host_str).map_err(|reason| {
+                WebhookRefusal::SsrfBlocked {
                     url: raw.to_string(),
-                    reason: "shorthand or obfuscated IPv4 address representation is forbidden",
-                });
-            }
+                    reason,
+                }
+            })?;
             // Validate hostname syntax
             for label in host_str.split('.') {
                 if label.is_empty() || label.len() > 63 {
