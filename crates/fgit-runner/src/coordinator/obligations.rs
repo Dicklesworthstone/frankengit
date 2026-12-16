@@ -49,7 +49,7 @@ fn coordinator_pool_capacity() -> ResourceVector {
     ])
 }
 
-fn rcr_from_commitment(head: Commitment) -> RepositoryCommitId {
+const fn rcr_from_commitment(head: Commitment) -> RepositoryCommitId {
     let digest = head.digest();
     RepositoryCommitId::from_digest(digest.algorithm(), CANONICAL_CODEC_VERSION, *digest.bytes())
 }
@@ -113,7 +113,7 @@ impl CoordinatorObligationLedger {
         &self.summary
     }
 
-    pub(super) fn ledger(&self) -> &ObligationLedger {
+    pub(super) const fn ledger(&self) -> &ObligationLedger {
         self.ledger
             .as_ref()
             .expect("coordinator obligation ledger exists until close_region consumes self")
@@ -203,7 +203,7 @@ impl CoordinatorObligationLedger {
     }
 
     pub(super) fn reserve_secret_lease(
-        &mut self,
+        &self,
         grant_spec: SecretGrant,
     ) -> Result<ReservedObligation<SecretLease>, CoordinatorRefusal> {
         let amount = ResourceVector::single(Grade::SecretExposureMicros, 1);
@@ -218,7 +218,6 @@ impl CoordinatorObligationLedger {
     }
 
     pub(super) fn abort_secret_lease(
-        &mut self,
         reserved: ReservedObligation<SecretLease>,
         reason: SecretAbortReason,
     ) {
@@ -584,7 +583,10 @@ mod tests {
         // 5. SecretLease: Reserve -> Abort AND Reserve -> Commit -> Acknowledge
         let aborted_secret = ledger.reserve_secret_lease(test_secret_grant()).unwrap();
         let aborted_secret_id = aborted_secret.id();
-        ledger.abort_secret_lease(aborted_secret, SecretAbortReason::AuthorizationWithdrawn);
+        CoordinatorObligationLedger::abort_secret_lease(
+            aborted_secret,
+            SecretAbortReason::AuthorizationWithdrawn,
+        );
         assert_eq!(
             ledger.ledger().handle().state_of(aborted_secret_id),
             Some(ObligationState::Aborted)

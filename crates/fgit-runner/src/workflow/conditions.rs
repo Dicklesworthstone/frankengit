@@ -11,10 +11,7 @@ use std::collections::BTreeMap;
 /// Membership comes from the immutable compiled bindings, never ID spelling.
 /// Callers retain the individual observations in reports, status and check facts;
 /// these derived values do not represent additional executions or green checks.
-pub(crate) fn extend_matrix_results<'a>(
-    jobs: &'a [Job],
-    completed: &mut BTreeMap<&'a str, JobOutcome>,
-) {
+pub fn extend_matrix_results<'a>(jobs: &'a [Job], completed: &mut BTreeMap<&'a str, JobOutcome>) {
     let mut groups = BTreeMap::new();
     for job in jobs {
         let Some(binding) = &job.matrix else { continue };
@@ -45,7 +42,7 @@ fn matrix_result_pair(left: Option<JobOutcome>, right: Option<JobOutcome>) -> Op
 
 /// Shared with the coordinator's independent admission check. Both consumers
 /// see only final job outcomes and exports retained after workspace/log close.
-pub(crate) fn job_condition(
+pub fn job_condition(
     condition: &Condition,
     needs: &[String],
     completed: &BTreeMap<&str, JobOutcome>,

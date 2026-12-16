@@ -40,10 +40,10 @@ impl std::error::Error for WatchPrestartRefusal {
         }
     }
 }
-fn invalid(detail: &'static str) -> WatchPrestartRefusal {
+const fn invalid(detail: &'static str) -> WatchPrestartRefusal {
     WatchPrestartRefusal::Invalid(detail)
 }
-fn io(error: std::io::Error) -> WatchPrestartRefusal {
+const fn io(error: std::io::Error) -> WatchPrestartRefusal {
     WatchPrestartRefusal::Io(error)
 }
 

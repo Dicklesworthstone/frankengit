@@ -477,13 +477,12 @@ impl WorkflowPlan {
                                     remaining -= observed.stdout.len() + observed.stderr.len();
                                     remaining -=
                                         outputs.as_ref().map_or(0, |output| output.captured_bytes);
-                                    if observed.outcome != StepOutcome::Succeeded
+                                    if (observed.outcome != StepOutcome::Succeeded
                                         || !observed.output_complete
-                                        || observed.retain_workspace
+                                        || observed.retain_workspace)
+                                        && let Some(output) = &mut outputs
                                     {
-                                        if let Some(output) = &mut outputs {
-                                            output.values = OutputValues::default();
-                                        }
+                                        output.values = OutputValues::default();
                                     }
                                     let outcome = observed.outcome;
                                     let mut step_report = StepReport {

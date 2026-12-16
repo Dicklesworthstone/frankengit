@@ -301,7 +301,7 @@ fn compound_step_selects_actual_command_from_prior_step_outcome_and_output() {
 
 #[test]
 fn matrix_variants_short_circuit_outputs_from_steps_skipped_in_their_row() {
-    let source = r#"name: conditional packaging
+    let source = "name: conditional packaging
 on: push
 jobs:
   package:
@@ -317,7 +317,7 @@ jobs:
         run: debug-package
       - if: matrix.mode == 'release' && steps.emit.outputs.version == 'ready'
         run: release-package
-"#;
+";
     let mut worker = Executor::new(produced("ready"));
     let report = run(source, &mut worker, 65536);
     assert!(report.succeeded());

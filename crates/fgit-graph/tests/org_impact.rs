@@ -72,22 +72,22 @@ fn policy_snap(seed: u8) -> PrincipalSnapshotId {
     )
 }
 
-fn repo_id(seed: u8) -> RepositoryId {
+const fn repo_id(seed: u8) -> RepositoryId {
     RepositoryId::from_bytes([seed; 16])
 }
 
-fn inc_id(seed: u8) -> RepositoryIncarnationId {
+const fn inc_id(seed: u8) -> RepositoryIncarnationId {
     RepositoryIncarnationId::from_bytes([seed; 16])
 }
 
-fn commit_sha1(repo: RepositoryId, seed: u8) -> ImpactNodeKey {
+const fn commit_sha1(repo: RepositoryId, seed: u8) -> ImpactNodeKey {
     ImpactNodeKey::SourceCommit {
         repo,
         oid: GitOid::Sha1(GitOidSha1::from_bytes([seed; 20])),
     }
 }
 
-fn commit_sha256(repo: RepositoryId, seed: u8) -> ImpactNodeKey {
+const fn commit_sha256(repo: RepositoryId, seed: u8) -> ImpactNodeKey {
     ImpactNodeKey::SourceCommit {
         repo,
         oid: GitOid::Sha256(GitOidSha256::from_bytes([seed; 32])),
@@ -473,7 +473,7 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
         ),
         edge(
             n2.clone(),
-            n2.clone(),
+            n2,
             ImpactEdgeKind::DependsOnPackage,
             ImpactEvidenceClass::E2MeasuredUsage,
             b"c22",
@@ -481,7 +481,7 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
             g2,
         ),
         edge(
-            n3.clone(),
+            n3,
             n4.clone(),
             ImpactEdgeKind::PublishesRelease,
             ImpactEvidenceClass::E4SignedAttestation,
@@ -490,7 +490,7 @@ fn exhaustive_oracle_matches_acyclic_cyclic_tied_and_disconnected_under_edge_per
             g3,
         ),
         edge(
-            n1.clone(),
+            n1,
             n4.clone(),
             ImpactEdgeKind::PublishesRelease,
             ImpactEvidenceClass::E4SignedAttestation,
@@ -670,7 +670,7 @@ fn interrupt_and_resume_with_serialized_checkpoint_matches_uninterrupted_run() {
                 g2,
             ),
             edge(
-                art.clone(),
+                art,
                 dep_b.clone(),
                 ImpactEdgeKind::ConsumesArtifact,
                 ImpactEvidenceClass::E4SignedAttestation,
@@ -679,7 +679,7 @@ fn interrupt_and_resume_with_serialized_checkpoint_matches_uninterrupted_run() {
                 g3,
             ),
             edge(
-                dep_a.clone(),
+                dep_a,
                 rel.clone(),
                 ImpactEdgeKind::PublishesRelease,
                 ImpactEvidenceClass::E1DeterministicDerivation,
@@ -688,8 +688,8 @@ fn interrupt_and_resume_with_serialized_checkpoint_matches_uninterrupted_run() {
                 g3,
             ),
             edge(
-                dep_b.clone(),
-                rel.clone(),
+                dep_b,
+                rel,
                 ImpactEdgeKind::PublishesRelease,
                 ImpactEvidenceClass::E1DeterministicDerivation,
                 b"s5",
@@ -791,7 +791,7 @@ fn mixed_generations_and_invalidation_triggers_fail_closed_with_permitted_twins(
         nodes: vec![c1.clone(), c2.clone()],
         edges: vec![edge(
             c1.clone(),
-            c2.clone(),
+            c2,
             ImpactEdgeKind::DependsOnCommit,
             ImpactEvidenceClass::E1DeterministicDerivation,
             b"prod-cons",
@@ -801,7 +801,7 @@ fn mixed_generations_and_invalidation_triggers_fail_closed_with_permitted_twins(
     };
     let base_live = live_from_snapshot(&base_snapshot);
     let req = OrgImpactRequest {
-        seed: c1.clone(),
+        seed: c1,
         budget: OrgImpactWorkBudget::default(),
     };
 
@@ -905,7 +905,7 @@ fn mixed_generations_and_invalidation_triggers_fail_closed_with_permitted_twins(
     ));
 
     // 8. Policy epoch / revocation change invalidates.
-    let mut revoked_live = base_live.clone();
+    let mut revoked_live = base_live;
     revoked_live.policy_epoch = PolicyEpoch::FIRST.next().unwrap();
     revoked_live.policy_snapshot = policy_snap(4);
     assert!(matches!(
@@ -1163,7 +1163,7 @@ fn authorization_non_interference_and_revocation_leak_zero_paths_bytes_or_counts
         principal,
         policy_snapshot: p_snap_v2,
         policy_epoch: epoch_v2,
-        authorized_repos: restricted_auth_v1.authorized_repos.clone(),
+        authorized_repos: restricted_auth_v1.authorized_repos,
     };
 
     assert!(matches!(
@@ -1264,8 +1264,8 @@ fn work_bounds_emit_explicit_omissions_and_preserve_weakest_authority_class() {
                 g2,
             ),
             edge(
-                n2.clone(),
-                n3.clone(),
+                n2,
+                n3,
                 ImpactEdgeKind::DependsOnCommit,
                 ImpactEvidenceClass::E1DeterministicDerivation,
                 b"w3",
@@ -1302,7 +1302,7 @@ fn work_bounds_emit_explicit_omissions_and_preserve_weakest_authority_class() {
         depth_rep
             .omissions
             .contains(&ImpactOmission::MaxDepthReached {
-                at_node: n1.clone(),
+                at_node: n1,
                 depth: 1,
             })
     );
@@ -1424,7 +1424,7 @@ fn multi_supersession_edges_are_strictly_order_invariant() {
         ),
         edge(
             art_v1.clone(),
-            art_v2a.clone(),
+            art_v2a,
             ImpactEdgeKind::SupersedesArtifact,
             ImpactEvidenceClass::E4SignedAttestation,
             b"sup-a",
@@ -1525,7 +1525,7 @@ fn crafted_checkpoint_and_unauthorized_binding_defects_fail_closed_safely() {
         nodes: vec![c_pub.clone(), c_pub2.clone()],
         edges: vec![edge(
             c_pub.clone(),
-            c_pub2.clone(),
+            c_pub2,
             ImpactEdgeKind::DependsOnCommit,
             ImpactEvidenceClass::E1DeterministicDerivation,
             b"p1",

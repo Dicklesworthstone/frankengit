@@ -70,7 +70,7 @@ impl<'a> Capture<'a> {
         Ok(capture)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(super) const fn path(&self) -> &Path {
         self.selected.path
     }
 

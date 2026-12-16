@@ -308,7 +308,7 @@ fn ids_capture_presence_and_successful_output_claims_are_bound() {
         );
     }
     // Tolerating an exit never makes that step an output producer.
-    let mut bad = receipt.clone();
+    let mut bad = receipt;
     let step = &mut bad.report.jobs[0].steps[0];
     step.observation.outcome = StepOutcome::Failed;
     step.observation.exit_code = Some(1);

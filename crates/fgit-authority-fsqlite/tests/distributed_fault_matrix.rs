@@ -23,6 +23,7 @@
 //!   transactions, never inside SQLite internals.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -126,7 +127,7 @@ fn hex_decode(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     assert!(bytes.len().is_multiple_of(2), "even hex length");
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]);
         let lo = hex_nibble(pair[1]);
         out.push((hi << 4) | lo);
@@ -218,7 +219,9 @@ fn json_string(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -774,7 +777,11 @@ impl ChildCell {
         let payload = read_proto_line(&mut self.stdout, PROTO_RESP);
         let mut parts = payload.splitn(2, ' ');
         let hex = parts.next().expect("response hex");
-        self.last_faults = parts.next().unwrap_or("").trim().to_owned();
+        parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .clone_into(&mut self.last_faults);
         decode_resp_hex(hex.trim())
     }
 
@@ -1269,7 +1276,7 @@ fn multiprocess_real_sigstop_pause_around_cas_rejects_stale_head() {
             key,
             expected: root.token(),
             new_generation: generation(2),
-            new_body: unpaused_body.clone(),
+            new_body: unpaused_body,
         };
         let op_id = rec.invoke(1, op.clone());
         cell.start_hold_op(&op);
@@ -1607,11 +1614,7 @@ fn multiprocess_sigkill_region_loss_and_impaired_placement_durability() {
     let pid_c = cell_c.pid;
     assert_ne!(pid_c, pid_a);
     assert_ne!(pid_c, pid_b);
-    let cold_c = read_receipt(&recorder.exec_cell(
-        &mut cell_c,
-        3,
-        AuthorityOp::ReadHead { key: key.clone() },
-    ));
+    let cold_c = read_receipt(&recorder.exec_cell(&mut cell_c, 3, AuthorityOp::ReadHead { key }));
     assert_eq!(cold_c.generation(), generation(2));
     assert_eq!(cold_c.body(), gen2_body.as_slice());
     assert_ne!(
@@ -1894,7 +1897,7 @@ fn multiprocess_clock_skew_and_rollback_do_not_alter_head_history() {
     );
 
     // Divergent-input negative twin proving equality is non-vacuous.
-    let mut divergent = bodies.clone();
+    let mut divergent = bodies;
     divergent[2] = format!("divergent-{:#x}", rng.next_u64()).into_bytes();
     let other = run_skewed("divergent", 0xF036_B162, [0, 0], &divergent);
     assert_ne!(forward_skew, other);
@@ -1955,7 +1958,7 @@ fn multiprocess_rolling_mixed_version_upgrade_refuses_newer_schema_without_rollb
         AuthorityOp::ReadHead { key: key.clone() },
     ));
     assert_eq!(seen_by_old, published);
-    let authenticated = AuthenticatedHead::new(seen_by_old.clone(), instance);
+    let authenticated = AuthenticatedHead::new(seen_by_old, instance);
     let refusal = authenticated
         .body()
         .expect_err("older build must refuse head one schema minor ahead");
@@ -1986,11 +1989,8 @@ fn multiprocess_rolling_mixed_version_upgrade_refuses_newer_schema_without_rollb
         ),
         AuthorityResponse::CompareExchangeHead(CasOutcome::PredecessorMismatch)
     );
-    let survived = read_receipt(&recorder.exec_cell(
-        &mut new_cell,
-        2,
-        AuthorityOp::ReadHead { key: key.clone() },
-    ));
+    let survived =
+        read_receipt(&recorder.exec_cell(&mut new_cell, 2, AuthorityOp::ReadHead { key }));
     assert_eq!(survived.body(), newer_bytes.as_slice());
 
     // Permitted exact-boundary twin on a second key at current SCHEMA_MINOR.

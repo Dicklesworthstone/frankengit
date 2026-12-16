@@ -5,6 +5,7 @@ use crate::coordinator::scoped_workflow::journaled::observations::{
 };
 use crate::workflow::{StepContext, StepExecution, StepOutputCapture, StepOutputObservation};
 use fgit_schema::workflow::OutputValues;
+use std::fmt::Write as _;
 
 const VALUE: &str = "π ${{ secrets.NOT_READ }}";
 const OUTPUT_SOURCE: &str = "name: durable outputs\non: push\njobs:\n  first:\n    runs-on: fgit-trusted-local\n    outputs:\n      artifact: ${{ steps.emit.outputs.value }}\n    steps:\n      - id: emit\n        run: producer\n  second:\n    runs-on: fgit-trusted-local\n    needs: first\n    env:\n      INPUT: ${{ needs.first.outputs.artifact }}\n    steps:\n      - run: consumer\n";
@@ -240,7 +241,7 @@ fn named_step_output_framing_is_reserved_before_the_durable_start() {
         let mut source = "name: bounded capture\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    steps:\n".to_owned();
         for index in 0..32 {
             if named {
-                source.push_str(&format!("      - id: step_{index}\n        run: step\n"));
+                let _ = writeln!(source, "      - id: step_{index}\n        run: step");
             } else {
                 source.push_str("      - run: step\n");
             }

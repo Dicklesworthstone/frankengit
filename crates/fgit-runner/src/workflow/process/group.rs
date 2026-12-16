@@ -322,7 +322,7 @@ fn proc_group(root: &Path, pid: u32) -> io::Result<u32> {
         .ok_or(rustix::io::Errno::INVAL)?;
     // Kernel entries can have group zero. Procfs can represent that value;
     // rustix's getpgid API returns a strictly positive Pid.
-    let mut bytes = [0; MAX_STATUS_BYTES + 1];
+    let mut bytes = vec![0; MAX_STATUS_BYTES + 1];
     let path = root.join(pid.to_string()).join("status");
     let group = read_proc_file(&path, &mut bytes, "process status limit exceeded")
         .and_then(|len| status_group(&bytes[..len], pid));
@@ -376,7 +376,7 @@ fn read_proc_file(path: &Path, bytes: &mut [u8], limit: &'static str) -> io::Res
         match file.read(&mut bytes[len..]) {
             Ok(0) => return Ok(len),
             Ok(count) => len += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }

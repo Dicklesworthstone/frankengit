@@ -389,8 +389,10 @@ impl WorkflowCoordinator {
                 Ok(reserved) => reserved_secrets.push(reserved),
                 Err(error) => {
                     for prior in reserved_secrets {
-                        self.ledger
-                            .abort_secret_lease(prior, SecretAbortReason::Cancelled);
+                        super::obligations::CoordinatorObligationLedger::abort_secret_lease(
+                            prior,
+                            SecretAbortReason::Cancelled,
+                        );
                     }
                     self.ledger
                         .abort_runner_slot(reserved_slot, RunnerAbortReason::Cancelled);
@@ -410,8 +412,10 @@ impl WorkflowCoordinator {
             Ok(admitted) => admitted,
             Err(error) => {
                 for secret in reserved_secrets {
-                    self.ledger
-                        .abort_secret_lease(secret, SecretAbortReason::AuthorizationWithdrawn);
+                    super::obligations::CoordinatorObligationLedger::abort_secret_lease(
+                        secret,
+                        SecretAbortReason::AuthorizationWithdrawn,
+                    );
                 }
                 self.ledger
                     .abort_runner_slot(reserved_slot, RunnerAbortReason::NoCapacity);
@@ -449,8 +453,10 @@ impl WorkflowCoordinator {
             Ok(receipt) => receipt,
             Err(error) => {
                 for secret in reserved_secrets {
-                    self.ledger
-                        .abort_secret_lease(secret, SecretAbortReason::Cancelled);
+                    super::obligations::CoordinatorObligationLedger::abort_secret_lease(
+                        secret,
+                        SecretAbortReason::Cancelled,
+                    );
                 }
                 self.ledger
                     .abort_runner_slot(reserved_slot, RunnerAbortReason::Cancelled);
@@ -473,8 +479,10 @@ impl WorkflowCoordinator {
             .settle_runner_slot(reserved_slot, &receipt, containment_ok)
         {
             for secret in reserved_secrets {
-                self.ledger
-                    .abort_secret_lease(secret, SecretAbortReason::Cancelled);
+                super::obligations::CoordinatorObligationLedger::abort_secret_lease(
+                    secret,
+                    SecretAbortReason::Cancelled,
+                );
             }
             self.sync_obligations();
             return Err(error);
@@ -486,8 +494,10 @@ impl WorkflowCoordinator {
                 Ok(committed) => committed,
                 Err(error) => {
                     for remaining in secret_iter {
-                        self.ledger
-                            .abort_secret_lease(remaining, SecretAbortReason::Cancelled);
+                        super::obligations::CoordinatorObligationLedger::abort_secret_lease(
+                            remaining,
+                            SecretAbortReason::Cancelled,
+                        );
                     }
                     self.sync_obligations();
                     return Err(error);

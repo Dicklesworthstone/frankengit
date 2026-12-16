@@ -4,13 +4,19 @@ use super::*;
 
 const SOURCE: &str = "name: failure policy\non: push\njobs:\n  build:\n    runs-on: fgit-trusted-local\n    strategy:\n      matrix:\n        mode: [first, last]\n    steps:\n      - run: build\n  independent:\n    runs-on: fgit-trusted-local\n    steps:\n      - run: independent\n  package:\n    runs-on: fgit-trusted-local\n    needs: build\n    steps:\n      - run: package\n";
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FaultMode {
+    None,
+    RetainWorkspace,
+    OversizedStdout,
+    RefuseBegin,
+    RefuseClose,
+}
+
 struct Executor {
     outcome: StepOutcome,
-    retained: bool,
+    fault: FaultMode,
     first: bool,
-    oversized: bool,
-    refuse_begin: bool,
-    refuse_close: bool,
     current: Option<String>,
     started: Vec<String>,
     closed: Vec<bool>,
@@ -20,11 +26,8 @@ impl Executor {
     fn new(outcome: StepOutcome) -> Self {
         Self {
             outcome,
-            retained: false,
+            fault: FaultMode::None,
             first: true,
-            oversized: false,
-            refuse_begin: false,
-            refuse_close: false,
             current: None,
             started: Vec::new(),
             closed: Vec::new(),
@@ -41,7 +44,7 @@ impl WorkflowExecutor for Executor {
     ) -> Result<(), WorkerFailure> {
         assert!(self.current.is_none());
         self.started.push(job.id.clone());
-        if self.refuse_begin && self.first {
+        if self.fault == FaultMode::RefuseBegin && self.first {
             self.first = false;
             return Err(WorkerFailure::new("fixture pre-launch refusal", false));
         }
@@ -64,7 +67,7 @@ impl WorkflowExecutor for Executor {
         Ok(StepObservation {
             outcome,
             exit_code: Some(i32::from(outcome != StepOutcome::Succeeded)),
-            stdout: if self.oversized {
+            stdout: if self.fault == FaultMode::OversizedStdout {
                 vec![b'x'; limits.stream_bytes + 1]
             } else {
                 Vec::new()
@@ -72,13 +75,13 @@ impl WorkflowExecutor for Executor {
             stderr: Vec::new(),
             elapsed_millis: 1,
             output_complete: true,
-            retain_workspace: first && self.retained,
+            retain_workspace: first && self.fault == FaultMode::RetainWorkspace,
         })
     }
     fn finish_job(&mut self, retain: bool) -> Result<(), WorkerFailure> {
         assert!(self.current.take().is_some());
         self.closed.push(retain);
-        if self.refuse_close {
+        if self.fault == FaultMode::RefuseClose {
             Err(WorkerFailure::new("fixture unresolved close", true))
         } else {
             Ok(())
@@ -128,7 +131,7 @@ fn clean_failure_timeout_output_and_refusal_suppress_the_group_without_cancellin
         );
     }
     let mut worker = Executor::new(StepOutcome::Succeeded);
-    worker.refuse_begin = true;
+    worker.fault = FaultMode::RefuseBegin;
     let report = run(&mut worker, SOURCE, WorkflowLimits::default());
     assert_eq!(report.jobs[0].outcome, JobOutcome::Refused);
     assert_eq!(report.jobs[1].outcome, JobOutcome::Skipped);
@@ -138,15 +141,14 @@ fn clean_failure_timeout_output_and_refusal_suppress_the_group_without_cancellin
 
 #[test]
 fn caller_cancellation_and_unresolved_containment_cannot_become_matrix_local_skips() {
-    for (outcome, retained, bad_close) in [
-        (StepOutcome::Cancelled, false, false),
-        (StepOutcome::ContainmentFailure, false, false),
-        (StepOutcome::TimedOut, true, false),
-        (StepOutcome::Succeeded, false, true),
+    for (outcome, fault) in [
+        (StepOutcome::Cancelled, FaultMode::None),
+        (StepOutcome::ContainmentFailure, FaultMode::None),
+        (StepOutcome::TimedOut, FaultMode::RetainWorkspace),
+        (StepOutcome::Succeeded, FaultMode::RefuseClose),
     ] {
         let mut worker = Executor::new(outcome);
-        worker.retained = retained;
-        worker.refuse_close = bad_close;
+        worker.fault = fault;
         let report = run(&mut worker, SOURCE, WorkflowLimits::default());
         assert_eq!(worker.started, ["build__matrix_000"]);
         assert!(
@@ -162,7 +164,7 @@ fn caller_cancellation_and_unresolved_containment_cannot_become_matrix_local_ski
 #[test]
 fn fail_fast_never_resets_the_shared_output_allowance() {
     let mut worker = Executor::new(StepOutcome::Succeeded);
-    worker.oversized = true;
+    worker.fault = FaultMode::OversizedStdout;
     let report = run(
         &mut worker,
         SOURCE,

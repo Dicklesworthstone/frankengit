@@ -968,7 +968,7 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
 
     /// Name of this workspace's slot beneath its private broker parent.
     #[must_use]
-    pub fn slot_name(&self) -> &TreePath {
+    pub const fn slot_name(&self) -> &TreePath {
         &self.name
     }
 
@@ -1174,7 +1174,7 @@ impl<A: GitHashAlgorithm> SparseWorkspace<A> {
                 RESOLVE,
             ) {
                 Ok(fd) => break (candidate, File::from(fd)),
-                Err(rustix::io::Errno::EXIST) => continue,
+                Err(rustix::io::Errno::EXIST) => {}
                 Err(error) => return Err(io_error("create copy-up file", error)),
             }
         };
@@ -1578,7 +1578,7 @@ struct WorkspaceRoot {
 }
 
 impl WorkspaceRoot {
-    fn new(file: File) -> Self {
+    const fn new(file: File) -> Self {
         Self { file, owner: None }
     }
 

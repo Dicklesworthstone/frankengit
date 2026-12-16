@@ -26,7 +26,7 @@ impl Fixture {
             ));
             match DirBuilder::new().mode(0o700).create(&root) {
                 Ok(()) => break root,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("private fixture: {error}"),
             }
         };

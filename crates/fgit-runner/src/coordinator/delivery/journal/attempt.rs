@@ -181,7 +181,7 @@ impl FileWorkflowAttempt {
         Self::open_locked(
             path,
             file,
-            binding,
+            &binding,
             minimum,
             MAX_ATTEMPT_RECEIPT_BYTES,
             live,
@@ -241,7 +241,7 @@ impl FileWorkflowAttempt {
         };
         file.seek(SeekFrom::Start(0)).map_err(storage)?;
         let mut owner =
-            Self::open_locked(path, file, binding, minimum, maximum_receipt_bytes, live)?;
+            Self::open_locked(path, file, &binding, minimum, maximum_receipt_bytes, live)?;
         if !live() {
             return Err(CheckDeliveryRefusal::Cancelled.into());
         }
@@ -257,7 +257,7 @@ impl FileWorkflowAttempt {
     fn open_locked(
         path: &Path,
         mut file: File,
-        binding: WorkflowAttemptBinding,
+        binding: &WorkflowAttemptBinding,
         minimum: Option<WorkflowAttemptPin>,
         maximum_receipt_bytes: usize,
         live: &dyn Fn() -> bool,
@@ -276,7 +276,7 @@ impl FileWorkflowAttempt {
         if header.as_slice() != binding.bytes().as_slice() {
             return Err(WorkflowAttemptRefusal::IdentityMismatch);
         }
-        let mut owner = Self::empty(file, &binding);
+        let mut owner = Self::empty(file, binding);
         let mut witnessed = minimum.is_none() || minimum == Some(owner.pin);
         while owner.pin.bytes < end {
             if !live() {
