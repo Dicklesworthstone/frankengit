@@ -375,11 +375,35 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(first["pack_sha256"], al.digest(next((bare / "objects/pack").glob("*.pack"))))
             self.assertEqual(list(sizing.iterdir()), [])
             root = tdp / "segmented" / "storage-tiny-delta"
+
+            def allocations():
+                return {p: p.stat().st_blocks * 512 for p in root.rglob("*") if p.is_file()}
+
+            before = allocations()
             self.assertEqual(al.main(["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
                                       "--offline", "--bare-cache-dir", str(cache), "--existing-root",
                                       f"{batch.repo}={root}", "--output", str(out_b)]), 0)
+            after = allocations()
             existing = json.loads(out_b.read_text())
-            self.assertEqual(existing["components"], measured["components"])
+            # ZFS can update st_blocks after close, even for unchanged bytes.
+            # Compare logical sizes and counts across time, and reconcile exact
+            # allocation against each sample and stable per-file stat readings.
+            self.assertEqual(before.keys(), after.keys())
+            for name in al.STORAGE_COMPONENTS:
+                paths = [p for p in before if al.classify_storage_path(p.relative_to(root).as_posix()) == name]
+                logical = sum(p.stat().st_size for p in paths)
+                for sample in (measured, existing):
+                    component = sample["components"][name]
+                    self.assertEqual(component["file_count"], len(paths))
+                    self.assertEqual(component["apparent_bytes"], logical)
+                if all(before[p] == after[p] for p in paths):
+                    self.assertEqual(existing["components"][name]["allocated_bytes"], sum(after[p] for p in paths))
+            for sample in (measured, existing):
+                sizes = {name: c["allocated_bytes"] for name, c in sample["components"].items()}
+                self.assertEqual(sample["allocated_bytes"], sum(sizes.values()))
+                self.assertEqual(sample["a_obj_allocated"], round(sizes["objects"] / sample["packed_bytes"], 6))
+                self.assertEqual(sample["a_total_without_index_allocated"],
+                                 round((sum(sizes.values()) - sizes["derived_index"]) / sample["packed_bytes"], 6))
             self.assertEqual(existing["index_outcome"], "unobserved")
             self.assertIsNone(existing["a_total_with_index"])
             self.assertIsNone(existing["a_total_with_index_allocated"])
