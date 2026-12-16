@@ -42,7 +42,7 @@ from urllib.parse import quote_from_bytes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/suites/benchmark"))
 try:
-    from perf_transport import USER_AGENT, Incomplete, PinnedGit, capture, digest
+    from perf_transport import PIN, USER_AGENT, Incomplete, PinnedGit, capture, digest
 finally:
     sys.path.pop(0)
 
@@ -377,19 +377,36 @@ def load_manifest(path: Path) -> List[ManifestRow]:
     return rows
 
 
-def load_oracle_pins(repo_root: Path) -> List[Tuple[str, str]]:
-    """Return list of (pin_id, version) pairs from scripts/e2e/oracle/pins.tsv."""
+def oracle_sources(repo_root: Path):
+    """Read pin id, version, commit and archive digest from the oracle registry."""
     pins_path = repo_root / "scripts" / "e2e" / "oracle" / "pins.tsv"
-    pins: List[Tuple[str, str]] = []
     if pins_path.is_file():
         for raw in pins_path.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
             parts = line.split("\t")
-            if len(parts) >= 2:
-                pins.append((parts[0], parts[1]))
-    return pins
+            if len(parts) == 7:
+                yield parts[0], parts[1], parts[3], parts[5]
+
+
+def load_oracle_pins(repo_root: Path) -> List[Tuple[str, str]]:
+    return [(pin, version) for pin, version, _, _ in oracle_sources(repo_root)]
+
+
+def check_offline_source(repo_root: Path, identity: dict, version: str) -> None:
+    """Check recorded source identity. Only PinnedGit verifies installed executables."""
+    if not isinstance(identity, dict) or not any(
+        identity.get("pin") == pin == PIN and version == f"git version {number}"
+        and identity.get("commit") == commit and identity.get("source_sha256") == source
+        for pin, number, commit, source in oracle_sources(repo_root)
+    ):
+        raise LadderError("unexpected offline Git source or version")
+    for key in ("receipt_sha256", "git_sha256", "git-remote-http_sha256", "git-http-backend_sha256"):
+        if not isinstance(identity.get(key), str) or not re.fullmatch("[0-9a-f]{64}", identity[key]):
+            raise LadderError(f"invalid offline Git {key}")
+    if not isinstance(identity.get("build_flags"), str) or not identity["build_flags"].strip():
+        raise LadderError("missing offline Git build flags")
 
 
 def git_env_for_bin(git_bin: str) -> Dict[str, str]:
@@ -1482,8 +1499,7 @@ def offline_oracle(repo_root: Path, sandbox: Path) -> tuple[PinnedGit, str]:
     version = subprocess.check_output(
         [*git.file_command(git.work), "--version"], text=True, timeout=30,
     ).strip()
-    if (git.identity["pin"], version.removeprefix("git version ")) not in load_oracle_pins(repo_root):
-        raise LadderError(f"unexpected offline Git version: {version}")
+    check_offline_source(repo_root, git.identity, version)
     return git, version
 
 

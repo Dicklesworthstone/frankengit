@@ -148,6 +148,35 @@ def source_summary(group: list[dict]) -> dict:
     return info
 
 
+def run_context(git, version, revision, dirty, bench_sha256, threads):
+    return dict(git_provenance=git.identity, git_version=version, bench_sha256=bench_sha256,
+                host=al.host_description(), threads=threads, driver_sha=revision, dirty=dirty)
+
+
+def checked_context(rows: list[dict], selected: int) -> dict:
+    """Legacy native rows predate source attribution. Never downgrade a partial receipt."""
+    shared = ("run_id", "bench_sha256", "git_provenance", "git_version", "driver_sha", "dirty", "host", "threads")
+    fields = (*shared, "run_rows", "selected_repositories", "source_kind", "source_sha256",
+              "pack_sha256", "fg_sha256", "source_audit", "live_object_bytes", "live_total_bytes")
+    if not any(key in row for row in rows for key in fields):
+        return {"run_id": None}
+    first = rows[0]
+    for key, pattern in (("run_id", "[0-9a-f]{32}"), ("bench_sha256", "[0-9a-f]{64}"),
+                         ("driver_sha", "[0-9a-f]{40}(?:[0-9a-f]{24})?")):
+        if not isinstance(first.get(key), str) or not re.fullmatch(pattern, first[key]):
+            raise al.LadderError(f"missing or invalid delta {key}")
+    if (type(first.get("dirty")) is not bool or type(first.get("threads")) is not int or first["threads"] < 1
+            or not isinstance(first.get("host"), str) or not first["host"].strip()):
+        raise al.LadderError("invalid delta execution context")
+    al.check_offline_source(ROOT, first.get("git_provenance"), first.get("git_version"))
+    for row in rows:
+        if (type(row.get("run_rows")) is not int or row["run_rows"] != len(rows)
+                or type(row.get("selected_repositories")) is not int or row["selected_repositories"] != selected
+                or any(type(row.get(k)) is not type(first[k]) or row[k] != first[k] for k in shared)):
+            raise al.LadderError("incomplete or mixed delta runs")
+    return {k: first[k] for k in shared}
+
+
 def summarize_ndjson(ndjson_path: Path, manifest: Path = DEFAULT_LADDER_TSV) -> dict:
     rows = al.read_samples(ndjson_path)
     sources = {s.repo: s for s in al.load_manifest(manifest)}
@@ -157,16 +186,7 @@ def summarize_ndjson(ndjson_path: Path, manifest: Path = DEFAULT_LADDER_TSV) -> 
         if r["repo"] not in sources:
             raise al.LadderError(f"unknown delta repository {r['repo']}")
         groups.setdefault(r["repo"], []).append(r)
-    # The original published v1 corpus predates the per-run receipt.
-    if any("run_id" in r or "run_rows" in r or "selected_repositories" in r for r in rows):
-        if not isinstance(first.get("run_id"), str) or not re.fullmatch("[0-9a-f]{32}", first["run_id"]):
-            raise al.LadderError("missing delta run identity")
-        shared = ("run_id", "bench_sha256", "git_provenance", "git_version", "driver_sha", "host", "threads")
-        for r in rows:
-            if (type(r.get("run_rows")) is not int or r["run_rows"] != len(rows)
-                    or type(r.get("selected_repositories")) is not int or r["selected_repositories"] != len(groups)
-                    or any(not r.get(k) or r[k] != first.get(k) for k in shared)):
-                raise al.LadderError("incomplete or mixed delta runs")
+    context = checked_context(rows, len(groups))
     for name, group in groups.items():
         base = group[0]
         check_candidates(group, sources[name], first.get("sha"), first.get("aa_passes"),
@@ -176,7 +196,7 @@ def summarize_ndjson(ndjson_path: Path, manifest: Path = DEFAULT_LADDER_TSV) -> 
         key = (str(r["encoding"]), str(r["params"]))
         by_key.setdefault(key, []).append(r)
 
-    summary: dict = {"total_rows": len(rows), "candidates": [], "run_id": first.get("run_id"),
+    summary: dict = {"total_rows": len(rows), "candidates": [], **context,
                      "sha": first["sha"], "sources": {name: source_summary(group) for name, group in groups.items()}}
     for (enc, params), items in by_key.items():
         by_class: dict[str, list[float]] = {}
@@ -272,6 +292,8 @@ def execute(args):
     with tempfile.TemporaryDirectory(prefix="fg-delta-") as sandbox:
         git, version = al.offline_oracle(ROOT, Path(sandbox))
         revision, dirty = git.metadata()
+        if args.cmd == "run":
+            context = run_context(git, version, revision, dirty, identities[args.bench_bin], args.threads)
         for row in rows:
             mirror, size, stats = al.prepared_source(git, version, row, cache, local, cache)
             print(f"[ready] {row.repo} commit={row.pinned_commit} packed={size} path={mirror}",
@@ -282,9 +304,7 @@ def execute(args):
             items = measure(args.bench_bin.resolve(), row, store or mirror, size, stats,
                             sha=args.sha or revision, threads=args.threads, passes=args.aa_passes,
                             timeout=args.timeout_secs, fg_bin=args.fg_bin if store else None)
-            records.extend(dict(r, git_provenance=git.identity, git_version=version,
-                                bench_sha256=identities[args.bench_bin], host=al.host_description(),
-                                threads=args.threads, driver_sha=revision, dirty=dirty) for r in items)
+            records.extend(dict(r, **context) for r in items)
             if row != rows[-1]:
                 al.write_snapshot(args.out, records, run_id, len(rows), complete=False)
         if args.cmd == "materialize":

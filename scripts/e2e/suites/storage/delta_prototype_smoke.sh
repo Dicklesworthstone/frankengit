@@ -105,10 +105,13 @@ with tempfile.TemporaryDirectory(prefix="fg-delta-smoke-") as sandbox:
     if git.metadata()[0] != revision or any(al.digest(p) != sha for p, sha in identities.items()):
         raise al.LadderError("source revision or native executable changed during smoke test")
 
+context = dpr.run_context(git, version, revision, dirty, identities[FG_BENCH_BIN], 4)
 for filename, records in (("thiserror-fg-root.ndjson", rows_fg), ("anyhow-mirror.ndjson", rows_git)):
-    with (WORK / filename).open("x", encoding="utf-8") as out:
-        for record in records:
-            print(json.dumps(record, sort_keys=True), file=out)
+    path = WORK / filename
+    run_id = os.urandom(16).hex()
+    al.write_snapshot(path, [dict(r, **context) for r in records], run_id, 1, complete=True)
+    if dpr.summarize_ndjson(path)["run_id"] != run_id:
+        raise al.LadderError(f"smoke output replaced during validation: {filename}")
 all_rows = rows_fg + rows_git
 
 req_fields = {

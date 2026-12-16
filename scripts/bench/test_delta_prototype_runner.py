@@ -1,6 +1,7 @@
 """Storage evidence checks on the original ADR-0004 measurements."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,10 +55,17 @@ class DeltaRunnerTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(al.LadderError):
                 self.summarize([dict(original, **{key: value}), *self.data[1:]])
 
+    def mirror_group(self):
+        identity = dict(pin="git-2.54.0", commit="94f057755b7941b321fd11fec1b2e3ca5313a4e0",
+                        source_sha256="f689162364c10de79ef89aa8dbf48731eb057e34edbbd20aca510ce0154681a3",
+                        build_flags="unit", receipt_sha256="4" * 64, git_sha256="5" * 64)
+        identity.update({"git-http-backend_sha256": "6" * 64, "git-remote-http_sha256": "7" * 64})
+        return [dict(r, source_kind="git-mirror", source_sha256="1" * 64, pack_sha256="2" * 64,
+                     bench_sha256="3" * 64, git_provenance=identity, git_version="git version 2.54.0",
+                     driver_sha=r["sha"], dirty=False, threads=2, host="unit") for r in self.data[:9]]
+
     def test_partial_progress_is_not_a_completed_selection(self):
-        group = [dict(r, source_kind="git-mirror", source_sha256="1" * 64, pack_sha256="2" * 64,
-                      bench_sha256="3" * 64, git_provenance={"pin": "git-2.54.0"}, git_version="git version 2.54.0",
-                      driver_sha=r["sha"], threads=2, host="unit") for r in self.data[:9]]
+        group = self.mirror_group()
         for complete in (False, True):
             al.write_snapshot(self.path, group, "a" * 32, 2, complete=complete)
             with self.assertRaises(al.LadderError):
@@ -65,9 +73,30 @@ class DeltaRunnerTests(unittest.TestCase):
         al.write_snapshot(self.path, group, "a" * 32, 1, complete=True)
         self.assertEqual(runner.summarize_ndjson(self.path)["run_id"], "a" * 32)
         complete_rows = al.read_samples(self.path)
-        for field in ("run_id", "bench_sha256", "pack_sha256", "source_sha256", "git_provenance"):
+        for field in ("run_id", "bench_sha256", "pack_sha256", "source_sha256", "git_provenance", "dirty"):
             with self.subTest(field=field), self.assertRaises(al.LadderError):
                 self.summarize([dict(complete_rows[0], **{field: "c" * 64}), *complete_rows[1:]])
+
+    def test_recount_keeps_build_identity_and_rejects_stripped_or_inconsistent_receipts(self):
+        group = self.mirror_group()
+        with self.assertRaises(al.LadderError):
+            self.summarize(group)
+        al.write_snapshot(self.path, group, "a" * 32, 1, complete=True)
+        rows = al.read_samples(self.path)
+        report = runner.summarize_ndjson(self.path)
+        for key in ("bench_sha256", "git_provenance", "git_version", "driver_sha", "dirty", "host", "threads"):
+            self.assertEqual(report[key], rows[0][key])
+        with self.assertRaises(al.LadderError):
+            self.summarize([dict(rows[0], dirty=True), *rows[1:]])
+        identity = rows[0]["git_provenance"]
+        for change in (dict(bench_sha256="unknown"), dict(threads=True), dict(dirty=0),
+                       dict(git_version="git version 2.46.4"), dict(driver_sha="unknown"),
+                       dict(git_provenance=dict(identity, source_sha256="0" * 64)),
+                       dict(git_provenance=dict(identity, commit="0" * 40)),
+                       dict(git_provenance=dict(identity, git_sha256="")),
+                       dict(git_provenance={k: v for k, v in identity.items() if k != "git-http-backend_sha256"})):
+            with self.subTest(change=change), self.assertRaises(al.LadderError):
+                self.summarize([dict(r, **change) for r in rows])
 
     def test_root_requires_verified_tip_graph_counts_and_apparent_bytes(self):
         r = self.data[0]
@@ -110,6 +139,56 @@ class DeltaRunnerTests(unittest.TestCase):
             self.assertNotEqual(p.returncode, 0)
             self.assertNotIn("arguments are required", p.stderr)
             self.assertEqual(self.path.read_text(), "previous result\n")
+
+    @unittest.skipUnless(os.getenv("FG_BIN") and os.getenv("FG_BENCH_BIN"), "requires native fg and fgit-benchmark")
+    def test_native_comparison_pins_the_corpus_even_when_main_does_not_move(self):
+        work = self.path.parent
+        oracle, version = al.offline_oracle(self.repo, work)
+        source = oracle.work / "tiny"
+        source.mkdir()
+        git = oracle.file_command(source, readonly=False)
+
+        def command(*args):
+            return subprocess.check_output([*git, *args], text=True, timeout=30).strip()
+
+        command("init", "-q", "-b", "main")
+        for i in range(2):
+            (source / "journal").write_text("entry\n" * 1000 + str(i))
+            command("add", "journal")
+            command("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", str(i))
+        tip = command("rev-parse", "HEAD")
+        row = al.ManifestRow("tiny", "agent_driven_small_write", "agent_written", tip, "https://example.invalid/tiny", "")
+        manifest = work / "test.tsv"
+        manifest.write_text("\t".join(al.MANIFEST_COLUMNS) + "\n"
+                            + f"tiny\t{row.corpus_class}\t{row.history_kind}\t{tip}\t{row.source_url}\t\n")
+        cache = work / "prepared"
+        bare, _, stats = al.prepared_source(oracle, version, row, cache, oracle.work, cache)
+        root = work / "storage"
+        fg = Path(os.environ["FG_BIN"])
+        self.assertIsNone(al.import_for_measurement(row, fg, bare, root, 120, 512))
+        before = runner.recursive_digest(root)
+        cmd = [sys.executable, "-B", str(Path(runner.__file__)), "run", "--manifest", manifest,
+               "--mirror-root", cache, "--output", self.path, "--bench-bin", os.environ["FG_BENCH_BIN"],
+               "--fg-bin", fg, "--existing-root", f"tiny={root}", "--threads", "2", "--aa-passes", "2"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary, runner.summarize_ndjson(self.path, manifest))
+        self.assertEqual(summary["total_rows"], 9)
+        self.assertEqual(summary["git_provenance"], oracle.identity)
+        self.assertEqual(summary["bench_sha256"], al.digest(Path(os.environ["FG_BENCH_BIN"])))
+        self.assertEqual(summary["sources"]["tiny"]["source_audit"]["objects_verified"], stats["objects"])
+        completed = self.path.read_bytes()
+        writable = oracle.file_command(bare, readonly=False)
+        subprocess.run([*writable, "hash-object", "-w", "--stdin"], input=b"unreachable", check=True,
+                       stdout=subprocess.PIPE, timeout=30)
+        self.assertEqual(subprocess.check_output([*writable, "rev-parse", "refs/heads/main"],
+                                                 text=True, timeout=30).strip(), tip)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("object set differs from pinned closure", result.stderr)
+        self.assertEqual(self.path.read_bytes(), completed)
+        self.assertEqual(runner.recursive_digest(root), before)
 
 
 if __name__ == "__main__":
