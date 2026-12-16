@@ -7191,7 +7191,13 @@ fn artifact_pattern_matches(pattern: &str, candidate: &str) -> bool {
         return candidate
             .strip_prefix(prefix)
             .and_then(|tail| tail.strip_prefix('/'))
-            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/') && tail.ends_with(".yml"));
+            .is_some_and(|tail| {
+                !tail.is_empty()
+                    && !tail.contains('/')
+                    && Path::new(tail)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("yml"))
+            });
     }
     if let Some(prefix) = pattern.strip_suffix("/*") {
         return candidate
@@ -7203,7 +7209,10 @@ fn artifact_pattern_matches(pattern: &str, candidate: &str) -> bool {
 }
 
 fn is_patch_transport_debris_name(name: &str) -> bool {
-    if name.ends_with(".b64") {
+    if Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("b64"))
+    {
         return true;
     }
     for prefix in ["part", "chunk"] {
@@ -7260,7 +7269,11 @@ fn check_forbidden_artifacts(root: &Path, report: &mut Report) {
         }
         if let Some(tail) = display.strip_prefix(".github/") {
             let valid_workflow = tail.strip_prefix("workflows/").is_some_and(|file| {
-                !file.is_empty() && !file.contains('/') && file.ends_with(".yml")
+                !file.is_empty()
+                    && !file.contains('/')
+                    && Path::new(file)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("yml"))
             });
             let valid_template = tail
                 .strip_prefix("ISSUE_TEMPLATE/")
@@ -7290,7 +7303,9 @@ fn check_forbidden_artifacts(root: &Path, report: &mut Report) {
                 "patch-transport debris artifact {display}; register legitimate inputs in registries/artifact_inventory.tsv"
             ));
         }
-        if name.ends_with(".py")
+        if Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
             && !display.starts_with("scripts/")
             && !display.starts_with("crates/")
         {

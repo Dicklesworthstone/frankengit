@@ -162,7 +162,7 @@ const ADDITIONS: &[McpToolEntry] = &[
     tags::DELETE,
     tags::INSPECT,
 ];
-const fn assemble() -> [McpToolEntry; core::REGISTRY.len() + ADDITIONS.len()] {
+static REGISTRY_ITEMS: [McpToolEntry; core::REGISTRY.len() + ADDITIONS.len()] = {
     let mut result = [TRANSACTION; core::REGISTRY.len() + ADDITIONS.len()];
     let mut source = 0;
     let mut extra = 0;
@@ -181,9 +181,9 @@ const fn assemble() -> [McpToolEntry; core::REGISTRY.len() + ADDITIONS.len()] {
         target += 1;
     }
     result
-}
+};
 /// The single public registry consumed by discovery, validation and generators.
-pub static REGISTRY: &[McpToolEntry] = &assemble();
+pub static REGISTRY: &[McpToolEntry] = &REGISTRY_ITEMS;
 #[must_use]
 pub fn find_tool(name: &str) -> Option<&'static McpToolEntry> {
     ADDITIONS

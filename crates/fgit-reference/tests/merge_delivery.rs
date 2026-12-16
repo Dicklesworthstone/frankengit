@@ -55,8 +55,8 @@ fn empty_basis(repository_id: RepositoryId) -> (CanonicalForgePositionState, Can
     )
 }
 
-fn another_stream(
-    original: MergeDeliveryInput,
+const fn another_stream(
+    original: &MergeDeliveryInput,
     stream: &'static str,
     position: u64,
     count: u32,
@@ -81,7 +81,7 @@ fn multi_stream_merge_delivery_uses_one_obligation_and_exact_independent_positio
     let repository = RepositoryId::from_bytes([0x71; 16]);
     let (forge, outbox) = empty_basis(repository);
     let pull = input(repository, 0x61);
-    let queue = another_stream(pull, "queue/1", 0, 2);
+    let queue = another_stream(&pull, "queue/1", 0, 2);
     let transition = apply_batch_delivery_transition(&forge, &outbox, &[queue, pull]).unwrap();
     assert_eq!(transition.forge_positions().entries().len(), 2);
     assert_eq!(transition.outbox().entries().len(), 1);
@@ -99,8 +99,8 @@ fn multi_stream_merge_delivery_uses_one_obligation_and_exact_independent_positio
         apply_batch_delivery_transition(&forge, &outbox, &[pull]).unwrap(),
         apply_merge_delivery_transition(&forge, &outbox, pull).unwrap(),
     );
-    let next_pull = another_stream(input(repository, 0x62), "pull-requests", 1, 1);
-    let next_queue = another_stream(next_pull, "queue/1", 2, 2);
+    let next_pull = another_stream(&input(repository, 0x62), "pull-requests", 1, 1);
+    let next_queue = another_stream(&next_pull, "queue/1", 2, 2);
     let next = apply_batch_delivery_transition(
         transition.forge_positions(),
         transition.outbox(),
@@ -122,22 +122,22 @@ fn multi_stream_merge_delivery_rejects_duplicates_mixed_bindings_and_stale_secon
     let repository = RepositoryId::from_bytes([0x72; 16]);
     let (forge, outbox) = empty_basis(repository);
     let pull = input(repository, 0x61);
-    let queue = another_stream(pull, "queue/1", 0, 2);
+    let queue = another_stream(&pull, "queue/1", 0, 2);
     for inputs in [
         vec![],
         vec![pull, pull],
         vec![
             pull,
-            another_stream(input(repository, 0x62), "queue/1", 0, 2),
+            another_stream(&input(repository, 0x62), "queue/1", 0, 2),
         ],
-        vec![pull, another_stream(pull, "queue/1", 1, 2)],
-        vec![pull, another_stream(pull, "queue/1", 0, 0)],
+        vec![pull, another_stream(&pull, "queue/1", 1, 2)],
+        vec![pull, another_stream(&pull, "queue/1", 0, 0)],
     ] {
         assert!(apply_batch_delivery_transition(&forge, &outbox, &inputs).is_err());
     }
     let first = apply_batch_delivery_transition(&forge, &outbox, &[pull, queue]).unwrap();
-    let updated_pull = another_stream(input(repository, 0x62), "pull-requests", 1, 1);
-    let stale_queue = another_stream(updated_pull, "queue/1", 0, 2);
+    let updated_pull = another_stream(&input(repository, 0x62), "pull-requests", 1, 1);
+    let stale_queue = another_stream(&updated_pull, "queue/1", 0, 2);
     assert!(matches!(
         apply_batch_delivery_transition(first.forge_positions(), first.outbox(), &[updated_pull, stale_queue]),
         Err(MergeDeliveryTransitionRefusal::ForgePositionMismatch { stream, .. }) if stream == queue.stream()

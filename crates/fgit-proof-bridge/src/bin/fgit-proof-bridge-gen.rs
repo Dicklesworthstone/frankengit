@@ -42,16 +42,17 @@ fn main() -> ExitCode {
         return usage();
     };
     if command == "authority-diff" {
-        let mut planted: Option<fgit_proof_bridge::PlantedDivergence> = None;
-        if args.next_if(|arg| arg == "--planted-divergence").is_some() {
+        let planted = if args.next_if(|arg| arg == "--planted-divergence").is_some() {
             let Some(kind) = args
                 .next()
                 .and_then(|value| fgit_proof_bridge::PlantedDivergence::parse_flag(&value))
             else {
                 return usage();
             };
-            planted = Some(kind);
-        }
+            Some(kind)
+        } else {
+            None
+        };
         if args.next().is_some() {
             return usage();
         }

@@ -241,7 +241,7 @@ fn a_head_cannot_select_a_layout_through_a_wrong_slot() {
     };
     let legacy_alias = fgit_codec::RepositoryConfigurationBody {
         hidden_ref_rules: vec![b"refs/private/".to_vec()],
-        ..legacy.clone()
+        ..legacy
     };
     for root in [
         store_at_selected_key(&backing, &current, &current_alias),

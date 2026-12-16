@@ -311,7 +311,7 @@ fn complete_canonical_frames_and_object_answers_are_required() {
     for length in [0, 1, bytes.len() / 2, bytes.len() - 1] {
         assert!(decode_verified_object_envelope(&bytes[..length]).is_err());
     }
-    let mut trailing = bytes.clone();
+    let mut trailing = bytes;
     trailing.push(0);
     assert!(decode_verified_object_envelope(&trailing).is_err());
     assert!(

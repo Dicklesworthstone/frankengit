@@ -12,9 +12,9 @@ use fgit_types::{DecisionOutcome, RefusalCode};
 #[path = "race_retry.rs"]
 mod retry;
 
-pub(super) const BUDGET: ExplorationBudget = ExplorationBudget::new(4, 32);
+pub const BUDGET: ExplorationBudget = ExplorationBudget::new(4, 32);
 
-pub(super) fn explore(
+pub fn explore(
     seed: &GoldenTrace,
     budget: ExplorationBudget,
 ) -> Result<Vec<ProjectedTrace>, String> {
@@ -26,7 +26,7 @@ pub(super) fn explore(
         .collect()
 }
 
-pub(super) fn explore_with_ref_conflict(
+pub fn explore_with_ref_conflict(
     seed: &GoldenTrace,
     budget: ExplorationBudget,
 ) -> Result<Vec<ProjectedTrace>, String> {

@@ -4,11 +4,11 @@
 
 use super::{Limits, Node, Span, WorkflowRefusal, charge_node, check_nesting, refuse, scalar};
 
-pub(super) fn starts(text: &str) -> bool {
+pub(super) const fn starts(text: &str) -> bool {
     matches!(text.as_bytes().first(), Some(b'[' | b'{'))
 }
 
-fn space(byte: u8) -> bool {
+const fn space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t')
 }
 
@@ -201,7 +201,9 @@ impl Parser<'_, '_> {
         self.at += 1;
         self.whitespace();
         let mut items = Vec::new();
-        if self.peek() != Some(b']') {
+        if self.peek() == Some(b']') {
+            self.at += 1;
+        } else {
             loop {
                 self.entries(items.len(), false)?;
                 items.push(self.node(depth + 1)?);
@@ -209,8 +211,6 @@ impl Parser<'_, '_> {
                     break;
                 }
             }
-        } else {
-            self.at += 1;
         }
         Ok(Node::Sequence {
             items,
@@ -223,7 +223,9 @@ impl Parser<'_, '_> {
         self.at += 1;
         self.whitespace();
         let mut entries: Vec<(String, Node, Span)> = Vec::new();
-        if self.peek() != Some(b'}') {
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+        } else {
             loop {
                 self.entries(entries.len(), true)?;
                 let (key, key_span, quoted) = self.scalar_token(true)?;
@@ -255,8 +257,6 @@ impl Parser<'_, '_> {
                     break;
                 }
             }
-        } else {
-            self.at += 1;
         }
         Ok(Node::Mapping {
             entries,

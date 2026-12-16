@@ -521,11 +521,11 @@ mod tests {
             (order, trace.canonical_bytes(), trace.fingerprint())
         };
 
-        let first = run(0xC0FFEE_47);
-        let second = run(0xC0FFEE_47);
+        let first = run(0xC0FF_EE47);
+        let second = run(0xC0FF_EE47);
         assert_eq!(first, second, "same seed must yield byte-identical trace");
 
-        let other = run(0xC0FFEE_48);
+        let other = run(0xC0FF_EE48);
         assert_ne!(
             first.1, other.1,
             "distinct seeds must explore distinct schedules"

@@ -480,7 +480,7 @@ mod tests {
             }
             let state = cache.state.lock().unwrap();
             assert_eq!(state.clock, 1);
-            let expected_entries = if operation == 2 { 1 } else { 0 };
+            let expected_entries = usize::from(operation == 2);
             assert_eq!(state.bodies.len(), expected_entries);
             drop(state);
             assert_bounded(&cache);

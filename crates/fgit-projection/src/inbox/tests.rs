@@ -868,33 +868,34 @@ fn property_wipe_and_rebuild_matches_incremental_sync_across_randomized_inbox_st
                 step_binding.forge_position_root = digest((step as u8).wrapping_add(50));
                 step_binding.outbox_root = digest((step as u8).wrapping_add(90));
 
-                let thread_count = ((next_rand(&mut rng) % 12) + 1) as u64;
+                let thread_count = (next_rand(&mut rng) % 12) + 1;
                 let mut rows = Vec::with_capacity(thread_count as usize);
                 for offset in 0..thread_count {
                     let thread_number = offset * 2 + 1 + (next_rand(&mut rng) % 2);
                     let thread_version = (next_rand(&mut rng) % 20) + 1;
-                    let latest_other_version = if next_rand(&mut rng) % 4 == 0 {
+                    let latest_other_version = if next_rand(&mut rng).is_multiple_of(4) {
                         None
                     } else {
                         Some((next_rand(&mut rng) % thread_version) + 1)
                     };
-                    let pref_version = if next_rand(&mut rng) % 3 == 0 {
+                    let pref_version = if next_rand(&mut rng).is_multiple_of(3) {
                         None
                     } else {
                         Some((next_rand(&mut rng) % 5) + 1)
                     };
-                    let read_through = if pref_version.is_some() && next_rand(&mut rng) % 2 == 0 {
-                        Some((next_rand(&mut rng) % thread_version) + 1)
-                    } else {
-                        None
-                    };
-                    let muted = pref_version.is_some() && next_rand(&mut rng) % 4 == 0;
+                    let read_through =
+                        if pref_version.is_some() && next_rand(&mut rng).is_multiple_of(2) {
+                            Some((next_rand(&mut rng) % thread_version) + 1)
+                        } else {
+                            None
+                        };
+                    let muted = pref_version.is_some() && next_rand(&mut rng).is_multiple_of(4);
                     let mut reasons = Vec::new();
                     for reason in all_reasons {
                         if reason == InboxReason::Subscribed && (pref_version.is_none() || muted) {
                             continue;
                         }
-                        if next_rand(&mut rng) % 3 == 0 {
+                        if next_rand(&mut rng).is_multiple_of(3) {
                             reasons.push(reason);
                         }
                     }

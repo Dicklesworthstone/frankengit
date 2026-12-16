@@ -1494,7 +1494,7 @@ impl<'a> OperationRetry<'a> {
         }
     }
 
-    fn start_attempt(&mut self) {
+    const fn start_attempt(&mut self) {
         self.attempts_started += 1;
     }
 

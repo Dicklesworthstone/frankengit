@@ -746,7 +746,7 @@ fn historical_replay_rejects_stale_unchanged_roots_and_every_carried_fact_drift(
             9 => altered_configuration.policy_root = None,
             10 => {
                 altered_configuration.repository_incarnation_id =
-                    RepositoryIncarnationId::from_bytes([0xff; 16])
+                    RepositoryIncarnationId::from_bytes([0xff; 16]);
             }
             11 => altered_configuration.capability_revocation_root = None,
             _ => {}
@@ -893,7 +893,7 @@ impl AsyncAuthorityStore for AsyncMirror<'_> {
     }
     fn put_if_absent(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
         body: &[u8],
     ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
@@ -901,14 +901,14 @@ impl AsyncAuthorityStore for AsyncMirror<'_> {
     }
     fn read_immutable(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
         core::future::ready(self.0.read_immutable(key))
     }
     fn initialize_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         generation: HeadGeneration,
         body: &[u8],
@@ -917,14 +917,14 @@ impl AsyncAuthorityStore for AsyncMirror<'_> {
     }
     fn read_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
     ) -> impl Future<Output = Result<HeadRead, AuthorityFailure>> + Send {
         core::future::ready(self.0.read_head(key))
     }
     fn compare_exchange_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
@@ -937,7 +937,7 @@ impl AsyncAuthorityStore for AsyncMirror<'_> {
     }
     fn authenticate_head_receipt(
         &self,
-        _: &(),
+        (): &(),
         receipt: &fgit_authority::HeadReadReceipt,
     ) -> impl Future<Output = Result<AuthenticatedHead, AuthorityFailure>> + Send {
         core::future::ready(self.0.authenticate_head_receipt(receipt))

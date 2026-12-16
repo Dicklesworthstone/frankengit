@@ -762,22 +762,22 @@ impl AdaptiveRetryController {
             SequenceWindow::try_new(first_seq, last_seq).map_err(AdaptiveRetryRefusal::Binding)?;
         let regime = RegimeBinding::from_detector(self.epoch.get(), &self.cusum);
         let evidence = StatisticalEvidenceBody {
-            population: self.static_identity.population.clone(),
-            selection: self.static_identity.selection.clone(),
+            population: self.static_identity.population,
+            selection: self.static_identity.selection,
             window,
             regime,
             policy: selection,
             assumptions: self.static_identity.assumptions.clone(),
-            fingerprint: self.static_identity.fingerprint.clone(),
+            fingerprint: self.static_identity.fingerprint,
         };
         let encoded = encode_body(&evidence)
             .expect("StatisticalEvidenceBody with bounded slugs encodes within canonical limits");
         let evidence_canonical_sha256 = sha256_digest(&encoded);
         Ok(AdaptiveRetryEpochLog {
             epoch: self.epoch,
-            metric: self.static_identity.metric.clone(),
-            candidate_policy: self.static_identity.candidate_policy.clone(),
-            fallback_policy: self.static_identity.fallback_policy.clone(),
+            metric: self.static_identity.metric,
+            candidate_policy: self.static_identity.candidate_policy,
+            fallback_policy: self.static_identity.fallback_policy,
             e_process_wealth_ppm: self.e_process.wealth_parts_per_million(),
             e_process_alarmed: self.e_process.alarmed(),
             decision,

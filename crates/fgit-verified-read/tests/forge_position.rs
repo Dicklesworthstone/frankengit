@@ -201,7 +201,7 @@ fn refuses_unsupported_layouts_oversized_frames_deep_proofs_and_cancellation() {
     );
     let deep_env = VerifiedReadEnvelopeV2::new_with_exact_configuration(
         head.clone(),
-        Some(cfg.clone()),
+        Some(cfg),
         VerifiedReadAnswerV2::ForgePositionMembership {
             entry: bound,
             proof: Box::new(deep),

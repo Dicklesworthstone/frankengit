@@ -40,7 +40,7 @@ fn name(bytes: &[u8]) -> RefName {
     RefName::try_new(bytes).unwrap()
 }
 
-fn oid(format: GitHashAlgorithm, byte: u8) -> GitOid {
+const fn oid(format: GitHashAlgorithm, byte: u8) -> GitOid {
     match format {
         GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::from_bytes([byte; 20])),
         GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::from_bytes([byte; 32])),
@@ -356,7 +356,7 @@ fn ordered_absence_neighbours_must_be_disclosed_in_both_layouts() {
     let last = name(b"refs/heads/last");
     let entries = vec![
         (first.clone(), oid(GitHashAlgorithm::Sha1, 1)),
-        (last.clone(), oid(GitHashAlgorithm::Sha1, 2)),
+        (last, oid(GitHashAlgorithm::Sha1, 2)),
     ];
     for query in [
         name(b"refs/heads/aaa"),

@@ -234,13 +234,13 @@ pub(super) fn validate_job(job: &Job) -> Result<(), WorkflowRefusal> {
                 ));
             }
         }
-        if let Some(id) = &step.id {
-            if !valid_output_identifier(id) || !ids.insert(id.as_str()) {
-                return Err(invalid(
-                    "distinct 1..64-byte ASCII step identifiers within a job",
-                    step.span,
-                ));
-            }
+        if let Some(id) = &step.id
+            && (!valid_output_identifier(id) || !ids.insert(id.as_str()))
+        {
+            return Err(invalid(
+                "distinct 1..64-byte ASCII step identifiers within a job",
+                step.span,
+            ));
         }
     }
     for reference in job.outputs.values() {

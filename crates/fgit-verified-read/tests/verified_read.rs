@@ -469,7 +469,7 @@ fn an_object_envelope_verifies_only_when_witnessed_by_the_pinned_commit_record()
     );
 
     // Forged commit record whose object_closure_root was tampered is rejected by head-bound RCR ID.
-    let mut forged_rcr = rcr.clone();
+    let mut forged_rcr = rcr;
     forged_rcr.object_closure_root =
         object_closure_merkle_root(&[oid(0x99)]).expect("forged object closure root");
     let forged_proof =

@@ -39,10 +39,17 @@ impl DefaultsScope {
 }
 
 #[derive(Clone, Copy, Default)]
+enum WorkingDirectoryDefault<'a> {
+    #[default]
+    Inherit,
+    Root,
+    Relative(&'a str),
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct RunDefaults<'a> {
     shell: Option<StepShell>,
-    // Absent inherits; an explicit root (Some(None)) clears its parent path.
-    working_directory: Option<Option<&'a str>>,
+    working_directory: WorkingDirectoryDefault<'a>,
 }
 
 impl<'a> RunDefaults<'a> {
@@ -70,26 +77,37 @@ impl<'a> RunDefaults<'a> {
                 })
             })
             .transpose()?;
-        let working_directory = run
-            .get("working-directory")
-            .map(|directory| {
+        let working_directory = match run.get("working-directory") {
+            None => WorkingDirectoryDefault::Inherit,
+            Some(directory) => {
                 let text = scalar(directory, scope.directory_path(), "a relative path scalar")?;
-                context::normalize_directory_ref(text).map_err(|error| WorkflowRefusal::Malformed {
-                    expected: error.description(),
-                    span: directory.span(),
-                })
-            })
-            .transpose()?;
+                match context::normalize_directory_ref(text).map_err(|error| {
+                    WorkflowRefusal::Malformed {
+                        expected: error.description(),
+                        span: directory.span(),
+                    }
+                })? {
+                    None => WorkingDirectoryDefault::Root,
+                    Some(relative) => WorkingDirectoryDefault::Relative(relative),
+                }
+            }
+        };
         Ok(Self {
             shell,
             working_directory,
         })
     }
 
-    pub(super) fn inherit(self, parent: Self) -> Self {
+    pub(super) const fn inherit(self, parent: Self) -> Self {
         Self {
-            shell: self.shell.or(parent.shell),
-            working_directory: self.working_directory.or(parent.working_directory),
+            shell: match self.shell {
+                Some(shell) => Some(shell),
+                None => parent.shell,
+            },
+            working_directory: match self.working_directory {
+                WorkingDirectoryDefault::Inherit => parent.working_directory,
+                explicit => explicit,
+            },
         }
     }
 
@@ -102,17 +120,17 @@ impl<'a> RunDefaults<'a> {
         expanded_bytes: &mut usize,
         span: Span,
     ) -> Result<Option<String>, WorkflowRefusal> {
-        self.working_directory
-            .flatten()
-            .map(|directory| {
+        match self.working_directory {
+            WorkingDirectoryDefault::Inherit | WorkingDirectoryDefault::Root => Ok(None),
+            WorkingDirectoryDefault::Relative(directory) => {
                 matrix::charge_allocation(
                     expanded_bytes,
                     directory.len().saturating_add(128),
                     span,
                 )?;
-                Ok(directory.to_owned())
-            })
-            .transpose()
+                Ok(Some(directory.to_owned()))
+            }
+        }
     }
 }
 

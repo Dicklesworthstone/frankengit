@@ -36,7 +36,7 @@ struct MemorySource<A: fgit_crypto::GitHashAlgorithm> {
 }
 
 impl<A: fgit_crypto::GitHashAlgorithm> MemorySource<A> {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             objects: BTreeMap::new(),
             _marker: core::marker::PhantomData,

@@ -1354,7 +1354,8 @@ where
     }
 
     // Re-derive the exact deterministic TxIds and verify resolve_outcome across reopen.
-    let checks: &[(&str, u8, &[u8], &str, u8, u64, DecisionOutcome)] = &[
+    type ReopenOutcomeCheck<'a> = (&'a str, u8, &'a [u8], &'a str, u8, u64, DecisionOutcome);
+    let checks: &[ReopenOutcomeCheck<'_>] = &[
         (
             "interrupted-pub",
             0x61,

@@ -383,8 +383,8 @@ fn sigkill_mid_fold_and_mid_schema_rebuild_recover_to_exact_canonical_state() {
 
         // Reopen must show either gen-1 complete OR gen-2 atomic prefix (or torn
         // disposable store requiring wipe/rebuild); never mixed generations.
-        let canonical_ref = canonical.clone();
-        let expected_pages = oracle_pages.clone();
+        let canonical_ref = canonical;
+        let expected_pages = oracle_pages;
         run_async(|cx| async move {
             match FrankenConnection::open_file(&db).map_err(ProjectionError::Sql) {
                 Ok(conn) => {

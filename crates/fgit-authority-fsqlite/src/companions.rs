@@ -48,7 +48,10 @@ pub fn validate_closed_image(directory: &Path) -> io::Result<()> {
         if !image_files().any(|known| name == known) || !entry.file_type()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unrecognized authority image entry or file type: {name:?}"),
+                format!(
+                    "unrecognized authority image entry or file type: {}",
+                    name.to_string_lossy()
+                ),
             ));
         }
     }
