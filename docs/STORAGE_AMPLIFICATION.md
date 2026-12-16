@@ -47,6 +47,8 @@ Each new import records the apparent bytes before indexing. A whole-tree build m
 
 An existing root supplied for read-only measurement has no build receipt. Its index status is `unobserved` and the component counts remain available.
 
+Use a fresh `--work-dir` to retain the test stores for inspection. If publication is uncertain, the ladder stops and preserves the candidate token from the native error. Use [index recovery](NATIVE_SOURCE_INDEX.md) with that exact token on the retained store. Without a work directory the per-repository stores are temporary.
+
 `--import-timeout-secs` passes a separate native time budget to import, estimation and index construction. A cancellation, uncertain publication, shutdown failure or invalid receipt stops the measurement. Only an explicit lexical limit can count as an index capacity refusal. These rules apply to new measurements. The historical rows below retain their original labels.
 
 ### Reading current forecasts

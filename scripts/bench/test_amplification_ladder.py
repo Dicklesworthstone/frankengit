@@ -418,6 +418,11 @@ class AmplificationLadderUnitTests(unittest.TestCase):
                 result(json.dumps(invalid))
         limit = 'Operation failed: node workspace refused: SourceIndex(Lexical(Limit("segment bytes")))'
         self.assertEqual(result("", 1, limit), ("refused", limit, None))
+        token = full["index_token"]
+        uncertain = (f"Index publication was not confirmed: Cancelled\nCandidate: {token}\n"
+                     "Recover this candidate; this error does not establish rollback.")
+        with self.assertRaisesRegex(al.LadderError, f"publication was not confirmed.*Candidate: {token}"):
+            result("", 1, uncertain)
         for body, code, error in [("", 0, ""), ("", -9, limit), ("", 2, limit),
                                   ("", 1, "Operation failed: node workspace refused: SourceIndex(Lexical(Cancelled))"),
                                   ("", 1, "Operation failed: node workspace refused: Cancelled"),

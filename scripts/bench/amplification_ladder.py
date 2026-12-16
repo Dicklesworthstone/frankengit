@@ -776,6 +776,12 @@ def index_result(result: subprocess.CompletedProcess, commit: str):
             reason,
         ):
             return "refused", reason, None
+        # The last line alone advises recovery but omits the exact candidate.
+        if reason.startswith("Index publication was not confirmed:"):
+            candidate = re.search(r"^Candidate: alg:[1-9][0-9]*:[0-9a-f]{64}$", reason, re.MULTILINE)
+            if candidate:
+                raise LadderError(f"Index publication was not confirmed. {candidate[0]}. "
+                                  "Use index recover on the retained store. Do not infer rollback.")
         detail = parse_import_refusal_cause(result.stdout, result.stderr)
         raise LadderError(f"fg index failed (exit {result.returncode}): {detail}")
     try:
