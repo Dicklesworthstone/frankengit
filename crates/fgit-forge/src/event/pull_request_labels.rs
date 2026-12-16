@@ -274,7 +274,7 @@ mod tests {
             validate_labels(&labels).unwrap();
         }
         for labels in [
-            vec!["".into()],
+            vec![String::new()],
             vec![" \t".into()],
             vec!["x\0y".into()],
             vec!["a".into(), "a".into()],
@@ -317,7 +317,7 @@ mod tests {
         for length in 0..frame.len() {
             assert!(decode_body::<ForgeEvent>(&frame[..length], DecodeLimits::DEFAULT).is_err());
         }
-        let mut empty = intent.clone();
+        let mut empty = intent;
         empty.labels.clear();
         assert!(empty.commitment_event(actor).is_err());
         for mutation in 0..4 {
@@ -337,7 +337,7 @@ mod tests {
                     _ => {
                         change.labels = (0..=MAX_LABELS).map(|n| format!("label-{n:02}")).collect();
                     }
-                };
+                }
             }
             assert!(encode_body(&changed).is_err(), "mutation {mutation}");
         }

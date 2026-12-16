@@ -30,7 +30,7 @@ pub(super) struct Changes<'a> {
     after_stack: Vec<GitOid>,
 }
 impl<'a> Changes<'a> {
-    pub(super) fn new(
+    pub(super) const fn new(
         tree: GitOid,
         commit: GitOid,
         seeds: &'a BTreeSet<Vec<u8>>,

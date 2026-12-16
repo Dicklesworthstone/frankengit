@@ -280,9 +280,10 @@ mod tests {
     }
 
     fn lines(count: usize, prefix: &str) -> Vec<u8> {
+        use std::fmt::Write as _;
         let mut out = String::new();
         for i in 0..count {
-            out.push_str(&format!("{prefix}-{i}\n"));
+            let _ = writeln!(out, "{prefix}-{i}");
         }
         out.into_bytes()
     }
@@ -388,7 +389,7 @@ mod tests {
         assert!(matches!(err, ReviewError::Budget("file lines")));
 
         // One line below total limit refuses with Budget("total lines").
-        let mut over_total = exact_file_opts.clone();
+        let mut over_total = exact_file_opts;
         over_total.limits.max_total_lines = 14;
         let err = compare_commit_first_parent(
             &source,

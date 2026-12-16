@@ -907,7 +907,7 @@ mod hex {
             }
         };
         let mut bytes = Vec::with_capacity(raw.len() / 2);
-        for chunk in raw.chunks_exact(2) {
+        for chunk in raw.as_chunks::<2>().0 {
             let hi = decode_nibble(chunk[0])?;
             let lo = decode_nibble(chunk[1])?;
             bytes.push((hi << 4) | lo);

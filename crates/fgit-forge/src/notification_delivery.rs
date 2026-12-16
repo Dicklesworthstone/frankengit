@@ -20,7 +20,7 @@
 #[cfg(test)]
 mod tests;
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
@@ -388,17 +388,17 @@ impl SmtpRelayConfig {
     }
 
     #[must_use]
-    pub fn from_address(&self) -> &ValidatedEmailAddress {
+    pub const fn from_address(&self) -> &ValidatedEmailAddress {
         &self.from_address
     }
 
     #[must_use]
-    pub fn recipient_address(&self) -> &ValidatedEmailAddress {
+    pub const fn recipient_address(&self) -> &ValidatedEmailAddress {
         &self.recipient_address
     }
 
     #[must_use]
-    pub fn auth(&self) -> &SmtpAuthCredentials {
+    pub const fn auth(&self) -> &SmtpAuthCredentials {
         &self.auth
     }
 
@@ -455,12 +455,12 @@ impl PushDigestConfig {
     }
 
     #[must_use]
-    pub fn url(&self) -> &ValidatedWebhookUrl {
+    pub const fn url(&self) -> &ValidatedWebhookUrl {
         &self.url
     }
 
     #[must_use]
-    pub fn signing_secret(&self) -> &WebhookSecret {
+    pub const fn signing_secret(&self) -> &WebhookSecret {
         &self.signing_secret
     }
 }
@@ -881,23 +881,21 @@ fn event_touches_hidden_ref(
     // 2. Any aggregate belonging to a pull request must also verify ALL
     // current and historical `disclosure_refs` of that PR (fail closed when
     // absent, because comments/labels/close events do not repeat branch names).
-    if let Some(pr_num) = pull_request_number_for_aggregate(event.aggregate) {
-        if pr_disclosure_is_hidden_or_missing(pr_num, ctx, is_hidden_ref) {
-            return true;
-        }
+    if let Some(pr_num) = pull_request_number_for_aggregate(event.aggregate)
+        && pr_disclosure_is_hidden_or_missing(pr_num, ctx, is_hidden_ref)
+    {
+        return true;
     }
 
     // 3. Any thread snapshot loaded for this event's target also gets checked.
-    if let Some(target) = target_for_aggregate(event.aggregate) {
-        if let Some(pref) = ctx.threads.get(&target) {
-            if pref
-                .disclosure_refs
-                .iter()
-                .any(|r| is_hidden_ref(r.as_bytes()))
-            {
-                return true;
-            }
-        }
+    if let Some(target) = target_for_aggregate(event.aggregate)
+        && let Some(pref) = ctx.threads.get(&target)
+        && pref
+            .disclosure_refs
+            .iter()
+            .any(|r| is_hidden_ref(r.as_bytes()))
+    {
+        return true;
     }
 
     false
@@ -1104,15 +1102,15 @@ fn evaluate_single_event(event: &ForgeEvent, ctx: &NotificationRedactionContext<
     if mode == NotificationMode::Muted {
         return EventEval::Suppressed(NotificationSuppressionReason::RecipientMuted);
     }
-    if let Some(p) = pref {
-        if let Some(read_through) = p.read_through {
-            let effective_version = match target {
-                NotificationTarget::PullRequest(_) => p.latest_version.unwrap_or(event.version),
-                NotificationTarget::Issue(_) | NotificationTarget::Discussion(_) => event.version,
-            };
-            if read_through.get() >= effective_version.get() {
-                return EventEval::Suppressed(NotificationSuppressionReason::AlreadyRead);
-            }
+    if let Some(p) = pref
+        && let Some(read_through) = p.read_through
+    {
+        let effective_version = match target {
+            NotificationTarget::PullRequest(_) => p.latest_version.unwrap_or(event.version),
+            NotificationTarget::Issue(_) | NotificationTarget::Discussion(_) => event.version,
+        };
+        if read_through.get() >= effective_version.get() {
+            return EventEval::Suppressed(NotificationSuppressionReason::AlreadyRead);
         }
     }
 
@@ -1362,12 +1360,7 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
         if out.chars().count() >= max_chars {
             break;
         }
-        if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else if ch == ' ' {
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() || ch == ' ' {
             if !prev_space && !out.is_empty() {
                 out.push(' ');
                 prev_space = true;
@@ -1394,7 +1387,7 @@ fn push_json_str(out: &mut String, value: &str) {
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
                 let code = c as u32;
-                out.push_str(&format!("\\u{code:04x}"));
+                let _ = write!(out, "\\u{code:04x}");
             }
             c => out.push(c),
         }
@@ -1484,24 +1477,25 @@ fn parse_port(raw: &str) -> Result<u16, NotificationDeliveryRefusal> {
 
 fn is_local_hostname(host: &str) -> bool {
     host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
+        || host
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| matches!(tld, "localhost" | "local" | "internal"))
 }
 
 /// Pure-Rust RFC 4648 standard Base64 encoder (zero external dependencies).
+#[must_use]
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut chunks = input.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = input.as_chunks::<3>();
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
         out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
         out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
         out.push(char::from(TABLE[(n & 0x3f) as usize]));
     }
-    match chunks.remainder() {
+    match remainder {
         [a] => {
             let n = u32::from(*a) << 16;
             out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));

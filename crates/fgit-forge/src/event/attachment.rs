@@ -48,7 +48,7 @@ pub enum AttachmentTarget {
 }
 
 impl AttachmentTarget {
-    pub fn validate(self) -> Result<(), CodecRefusal> {
+    pub const fn validate(self) -> Result<(), CodecRefusal> {
         match self {
             Self::Issue(_) | Self::PullRequest(_) => Ok(()),
             Self::IssueComment { comment_index, .. }

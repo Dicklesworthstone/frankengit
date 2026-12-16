@@ -251,7 +251,8 @@ pub enum PreparationError {
 impl PreparationError {
     /// Cancellation retains the same meaning across source, ancestry and
     /// content work; transport adapters must not lose that boundary.
-    pub fn is_cancelled(&self) -> bool {
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
         matches!(
             self,
             Self::Source(MergeSourceError::Cancelled)
@@ -266,7 +267,8 @@ impl PreparationError {
 
     /// Explicit planner, source, graph, content and diff resource refusals.
     /// Malformed input and unavailable objects remain distinct from exhaustion.
-    pub fn is_resource_limit(&self) -> bool {
+    #[must_use]
+    pub const fn is_resource_limit(&self) -> bool {
         matches!(
             self,
             Self::Budget(_)
@@ -408,7 +410,7 @@ impl<'a, S> Cancellation<'a, S> {
         }
     }
 
-    fn into_result(self) -> Result<(), MergeSourceError> {
+    const fn into_result(self) -> Result<(), MergeSourceError> {
         self.result.into_inner()
     }
 }

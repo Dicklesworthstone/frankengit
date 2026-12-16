@@ -228,7 +228,7 @@ fn synthesize<H: MergeObjectSource, S: MergeObjectSource>(
     Ok(current)
 }
 
-fn graph_error(
+const fn graph_error(
     error: MergeBaseError<Node, MergeSourceError>,
     limits: PreparationLimits,
 ) -> PreparationError {

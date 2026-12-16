@@ -47,7 +47,9 @@ fn read(bytes: &[u8]) -> Result<NativeProtectionEvent, CodecRefusal> {
 }
 fn hex(text: &str) -> Vec<u8> {
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -321,7 +323,7 @@ fn candidate_trust_replacement_still_needs_original_owner_version_and_epoch() {
         validate_transition(Some(&previous), &next, PolicyEpoch::FIRST),
         Err(RefusalCode::EvidenceStale)
     );
-    let mut unauthorized = next.clone();
+    let mut unauthorized = next;
     let ForgeEventPayload::ReviewProtectionChanged(change) = &mut unauthorized.payload else {
         panic!("protection fixture")
     };

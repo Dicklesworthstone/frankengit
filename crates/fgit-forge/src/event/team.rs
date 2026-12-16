@@ -61,15 +61,14 @@ impl TeamAction {
                 {
                     return Err(invalid_native("team.initial_members"));
                 }
-                Ok(())
             }
             Self::AddMember { principal } | Self::RemoveMember { principal } => {
                 if principal.as_bytes() == &[0; 16] {
                     return Err(invalid_native("team.member"));
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {

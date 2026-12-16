@@ -261,11 +261,10 @@ fn parse<S: MergeObjectSource>(
             if index == ASSIGNMENTS {
                 return Err(PreparationError::Budget("attribute assignments"));
             }
-            let Some(assignment) = assignment(word) else {
-                return Ok(Rules::Unsupported);
-            };
-            if let Some(assignment) = assignment {
-                assignments.push(assignment);
+            match assignment(word) {
+                ParsedAssignment::Unsupported => return Ok(Rules::Unsupported),
+                ParsedAssignment::Metadata => {}
+                ParsedAssignment::Supported(assignment) => assignments.push(assignment),
             }
         }
         rules.push(Rule {
@@ -277,11 +276,20 @@ fn parse<S: MergeObjectSource>(
     Ok(Rules::Parsed(rules))
 }
 
-/// None is unsupported syntax, Some(None) is ordinary metadata. Ignoring a
+enum ParsedAssignment {
+    Unsupported,
+    Metadata,
+    Supported(Assignment),
+}
+
+/// `Unsupported` is unsupported syntax, `Metadata` is ordinary metadata. Ignoring a
 /// conversion attribute here never normalizes or converts the native blobs.
-fn assignment(word: &[u8]) -> Option<Option<Assignment>> {
-    let (prefix, word) = match word.first()? {
-        b'-' | b'!' => (Some(word[0]), &word[1..]),
+fn assignment(word: &[u8]) -> ParsedAssignment {
+    let Some(&first) = word.first() else {
+        return ParsedAssignment::Unsupported;
+    };
+    let (prefix, word) = match first {
+        b'-' | b'!' => (Some(first), &word[1..]),
         _ => (None, word),
     };
     let split = word.iter().position(|byte| *byte == b'=');
@@ -293,7 +301,7 @@ fn assignment(word: &[u8]) -> Option<Option<Assignment>> {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(byte))
         || (prefix.is_some() && value.is_some())
     {
-        return None;
+        return ParsedAssignment::Unsupported;
     }
     if name == b"merge" {
         let driver = match (prefix, value) {
@@ -301,13 +309,11 @@ fn assignment(word: &[u8]) -> Option<Option<Assignment>> {
             (Some(b'!'), None) | (None, None | Some(b"text")) => Driver::Text,
             _ => Driver::Unsupported,
         };
-        Some(Some(Assignment::Merge(driver)))
+        ParsedAssignment::Supported(Assignment::Merge(driver))
     } else if name == b"binary" {
-        Some(Some(Assignment::Binary(
-            prefix.is_none() && value.is_none(),
-        )))
+        ParsedAssignment::Supported(Assignment::Binary(prefix.is_none() && value.is_none()))
     } else {
-        Some(None)
+        ParsedAssignment::Metadata
     }
 }
 

@@ -289,7 +289,7 @@ pub struct CanonicalDeprovisionReceipt {
 
 impl CanonicalDeprovisionReceipt {
     #[must_use]
-    pub fn is_complete(&self) -> bool {
+    pub const fn is_complete(&self) -> bool {
         self.containment_failures.is_empty()
     }
 
@@ -751,8 +751,9 @@ pub fn apply_event(
             // removes any additional memberships while already deprovisioned;
             // replace cleanly if transitioning from Active -> Deprovisioned.
             if prev.status == PrincipalLifecycleStatus::Active {
-                next.restorable_organisations = receipt.removed_organisations.clone();
-                next.restorable_teams = receipt.removed_teams.clone();
+                next.restorable_organisations
+                    .clone_from(&receipt.removed_organisations);
+                next.restorable_teams.clone_from(&receipt.removed_teams);
             } else {
                 for org in &receipt.removed_organisations {
                     if !next.restorable_organisations.contains(org) {

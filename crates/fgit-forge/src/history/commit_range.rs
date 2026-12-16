@@ -33,7 +33,7 @@ impl Default for CommitRangeOptions {
 }
 
 impl CommitRangeOptions {
-    pub fn validate(self) -> Result<(), HistoryError> {
+    pub const fn validate(self) -> Result<(), HistoryError> {
         if self.limit == 0
             || self.limit > MAX_COMMIT_RANGE_LIMIT
             || self.max_metadata_bytes == 0
@@ -198,12 +198,16 @@ mod tests {
         let tree =
             GitOid::from_hex(GitHashAlgorithm::Sha1, &format!("{tree_seed:040x}")).expect("tree");
         let mut body = format!("tree {tree}\n");
-        for p in &parents {
-            body.push_str(&format!("parent {p}\n"));
+        {
+            use std::fmt::Write as _;
+            for p in &parents {
+                let _ = writeln!(body, "parent {p}");
+            }
+            let _ = writeln!(
+                body,
+                "author Ada <ada@example.com> 1700000000 +0000\ncommitter Ada <ada@example.com> 1700000000 +0000\n\n{msg}"
+            );
         }
-        body.push_str(&format!(
-            "author Ada <ada@example.com> 1700000000 +0000\ncommitter Ada <ada@example.com> 1700000000 +0000\n\n{msg}\n"
-        ));
         let bytes = body.into_bytes();
         let id = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Commit, &bytes);
         store

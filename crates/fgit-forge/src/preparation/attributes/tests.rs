@@ -91,13 +91,15 @@ impl Source {
     }
 
     fn add_commit(&mut self, tree: GitOid, parent: Option<GitOid>, message: &str) -> GitOid {
+        use std::fmt::Write as _;
         let mut bytes = format!("tree {tree}\n");
         if let Some(parent) = parent {
-            bytes.push_str(&format!("parent {parent}\n"));
+            let _ = writeln!(bytes, "parent {parent}");
         }
-        bytes.push_str(&format!(
-            "author T <t@x> 1 +0000\ncommitter T <t@x> 1 +0000\n\n{message}\n"
-        ));
+        let _ = writeln!(
+            bytes,
+            "author T <t@x> 1 +0000\ncommitter T <t@x> 1 +0000\n\n{message}"
+        );
         let oid = git_object_id(self.format, GitObjectKind::Commit, bytes.as_bytes());
         self.commits.insert(
             oid,

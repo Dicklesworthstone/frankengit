@@ -539,27 +539,37 @@ impl ReviewProtection {
 }
 
 #[derive(Clone, Copy)]
-struct ProtectionFeatures {
-    checks: bool,
-    quorum: bool,
-    queue: bool,
-    candidates: bool,
-    paths: bool,
-    merge_policy: bool,
-    authenticated_reviewers: bool,
-}
+struct ProtectionFeatures(u8);
 
 impl ProtectionFeatures {
+    const CHECKS: u8 = 1 << 0;
+    const QUORUM: u8 = 1 << 1;
+    const QUEUE: u8 = 1 << 2;
+    const CANDIDATES: u8 = 1 << 3;
+    const PATHS: u8 = 1 << 4;
+    const MERGE_POLICY: u8 = 1 << 5;
+    const AUTHENTICATED_REVIEWERS: u8 = 1 << 6;
+
     const fn base(checks: bool, quorum: bool, queue: bool) -> Self {
-        Self {
-            checks,
-            quorum,
-            queue,
-            candidates: false,
-            paths: false,
-            merge_policy: false,
-            authenticated_reviewers: false,
+        let mut bits = 0;
+        if checks {
+            bits |= Self::CHECKS;
         }
+        if quorum {
+            bits |= Self::QUORUM;
+        }
+        if queue {
+            bits |= Self::QUEUE;
+        }
+        Self(bits)
+    }
+
+    const fn with(self, flag: u8) -> Self {
+        Self(self.0 | flag)
+    }
+
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
     }
 }
 
@@ -740,28 +750,20 @@ impl NativeProtectionEvent {
             13 => ProtectionFeatures::base(true, false, false),
             14 => ProtectionFeatures::base(true, true, false),
             19 => ProtectionFeatures::base(true, true, true),
-            21 => ProtectionFeatures {
-                candidates: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
-            26 => ProtectionFeatures {
-                candidates: true,
-                paths: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
-            30 => ProtectionFeatures {
-                candidates: true,
-                paths: true,
-                merge_policy: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
-            35 => ProtectionFeatures {
-                candidates: true,
-                paths: true,
-                merge_policy: true,
-                authenticated_reviewers: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
+            21 => ProtectionFeatures::base(true, true, true).with(ProtectionFeatures::CANDIDATES),
+            26 => ProtectionFeatures::base(true, true, true)
+                .with(ProtectionFeatures::CANDIDATES | ProtectionFeatures::PATHS),
+            30 => ProtectionFeatures::base(true, true, true).with(
+                ProtectionFeatures::CANDIDATES
+                    | ProtectionFeatures::PATHS
+                    | ProtectionFeatures::MERGE_POLICY,
+            ),
+            35 => ProtectionFeatures::base(true, true, true).with(
+                ProtectionFeatures::CANDIDATES
+                    | ProtectionFeatures::PATHS
+                    | ProtectionFeatures::MERGE_POLICY
+                    | ProtectionFeatures::AUTHENTICATED_REVIEWERS,
+            ),
             _ => return Err(invalid_native("review_protection.base_kind")),
         };
         let mut value = Self::read_profile(input, features)?;
@@ -790,31 +792,24 @@ impl NativeProtectionEvent {
     ) -> Result<Self, CodecRefusal> {
         Self::read_profile(
             input,
-            ProtectionFeatures {
-                candidates: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
+            ProtectionFeatures::base(true, true, true).with(ProtectionFeatures::CANDIDATES),
         )
     }
     pub(super) fn read_with_path_reviews(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         Self::read_profile(
             input,
-            ProtectionFeatures {
-                candidates: true,
-                paths: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
+            ProtectionFeatures::base(true, true, true)
+                .with(ProtectionFeatures::CANDIDATES | ProtectionFeatures::PATHS),
         )
     }
     pub(super) fn read_with_merge_policy(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         Self::read_profile(
             input,
-            ProtectionFeatures {
-                candidates: true,
-                paths: true,
-                merge_policy: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
+            ProtectionFeatures::base(true, true, true).with(
+                ProtectionFeatures::CANDIDATES
+                    | ProtectionFeatures::PATHS
+                    | ProtectionFeatures::MERGE_POLICY,
+            ),
         )
     }
     pub(super) fn read_with_authenticated_reviewers(
@@ -822,28 +817,25 @@ impl NativeProtectionEvent {
     ) -> Result<Self, CodecRefusal> {
         Self::read_profile(
             input,
-            ProtectionFeatures {
-                candidates: true,
-                paths: true,
-                merge_policy: true,
-                authenticated_reviewers: true,
-                ..ProtectionFeatures::base(true, true, true)
-            },
+            ProtectionFeatures::base(true, true, true).with(
+                ProtectionFeatures::CANDIDATES
+                    | ProtectionFeatures::PATHS
+                    | ProtectionFeatures::MERGE_POLICY
+                    | ProtectionFeatures::AUTHENTICATED_REVIEWERS,
+            ),
         )
     }
     fn read_profile(
         input: &mut Decoder<'_>,
         features: ProtectionFeatures,
     ) -> Result<Self, CodecRefusal> {
-        let ProtectionFeatures {
-            checks: with_checks,
-            quorum: with_quorum,
-            queue: with_queue,
-            candidates: with_candidates,
-            paths: with_paths,
-            merge_policy: with_merge_policy,
-            authenticated_reviewers: with_auth_reviewers,
-        } = features;
+        let with_checks = features.has(ProtectionFeatures::CHECKS);
+        let with_quorum = features.has(ProtectionFeatures::QUORUM);
+        let with_queue = features.has(ProtectionFeatures::QUEUE);
+        let with_candidates = features.has(ProtectionFeatures::CANDIDATES);
+        let with_paths = features.has(ProtectionFeatures::PATHS);
+        let with_merge_policy = features.has(ProtectionFeatures::MERGE_POLICY);
+        let with_auth_reviewers = features.has(ProtectionFeatures::AUTHENTICATED_REVIEWERS);
         fn count(
             input: &mut Decoder<'_>,
             field: &'static str,

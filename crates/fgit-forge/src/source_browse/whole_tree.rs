@@ -138,7 +138,7 @@ pub fn cmp_path_components(a: &[u8], b: &[u8]) -> Ordering {
     loop {
         match (left.next(), right.next()) {
             (Some(l), Some(r)) => match l.cmp(r) {
-                Ordering::Equal => continue,
+                Ordering::Equal => {}
                 non_eq => return non_eq,
             },
             (None, Some(_)) => return Ordering::Less,
@@ -164,7 +164,7 @@ fn is_path_prefix_of(prefix: &[u8], path: &[u8]) -> bool {
             .is_some_and(|rest| rest.starts_with(b"/"))
 }
 
-fn entry_kind(mode: u32) -> Result<SourceEntryKind, WholeTreeError> {
+const fn entry_kind(mode: u32) -> Result<SourceEntryKind, WholeTreeError> {
     match mode {
         0o040000 => Ok(SourceEntryKind::Directory),
         0o100644 => Ok(SourceEntryKind::File),

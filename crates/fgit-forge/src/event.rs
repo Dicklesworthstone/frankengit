@@ -823,7 +823,7 @@ fn write_event(out: &mut Encoder, event: &ForgeEvent) -> Result<(), CodecRefusal
         ForgeEventPayload::EvidenceExchangePolicyChangedNative(change) => change.write(out)?,
         ForgeEventPayload::ForeignEvidenceImportedNative(change) => change.write(out)?,
         ForgeEventPayload::DiscussionChangedNative(change) => change.write(out)?,
-        ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out)?,
+        ForgeEventPayload::NotificationPreferenceChangedNative(change) => change.write(out),
         ForgeEventPayload::ReviewProtectionChanged(change) => change.write(out)?,
         ForgeEventPayload::PullRequestReviewedNative(review) => {
             validate_review(event, review)?;

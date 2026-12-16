@@ -110,7 +110,6 @@ impl OrganisationAction {
                 {
                     return Err(invalid_native("organisation.initial_owners"));
                 }
-                Ok(())
             }
             Self::AddMember { principal, .. }
             | Self::SetRole { principal, .. }
@@ -118,9 +117,9 @@ impl OrganisationAction {
                 if principal.as_bytes() == &[0; 16] {
                     return Err(invalid_native("organisation.member"));
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {

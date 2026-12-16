@@ -331,10 +331,10 @@ pub fn apply_event(
             }
         }
         MilestoneAction::Close if previous.state == MilestoneState::Open => {
-            next.state = MilestoneState::Closed
+            next.state = MilestoneState::Closed;
         }
         MilestoneAction::Reopen if previous.state == MilestoneState::Closed => {
-            next.state = MilestoneState::Open
+            next.state = MilestoneState::Open;
         }
         _ => return Err(RefusalCode::ProtectedRefTransitionDenied),
     }

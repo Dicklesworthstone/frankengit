@@ -48,7 +48,7 @@ pub(super) struct Paths<'a, S> {
     cached: usize,
 }
 impl<'a, S: HistorySource> Paths<'a, S> {
-    pub(super) fn new(
+    pub(super) const fn new(
         source: &'a S,
         format: GitHashAlgorithm,
         path: &'a [u8],
@@ -65,11 +65,11 @@ impl<'a, S: HistorySource> Paths<'a, S> {
         }
     }
 
-    pub(super) fn tree_entries(&self) -> usize {
+    pub(super) const fn tree_entries(&self) -> usize {
         self.entries
     }
 
-    pub(super) fn cached_bytes(&self) -> usize {
+    pub(super) const fn cached_bytes(&self) -> usize {
         self.cached
     }
 

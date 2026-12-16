@@ -280,12 +280,11 @@ pub(super) fn validate_event(event: &ForgeEvent) -> Result<(), CodecRefusal> {
         }
         _ => None,
     };
-    if let Some(id) = id {
-        if event.version != AggregateVersion::FIRST
-            || event.aggregate != AggregateId::WorkflowCheck(id)
-        {
-            return Err(super::invalid_native("workflow_check.aggregate_version"));
-        }
+    if let Some(id) = id
+        && (event.version != AggregateVersion::FIRST
+            || event.aggregate != AggregateId::WorkflowCheck(id))
+    {
+        return Err(super::invalid_native("workflow_check.aggregate_version"));
     }
     Ok(())
 }

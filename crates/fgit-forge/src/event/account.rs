@@ -960,7 +960,7 @@ pub fn apply_event(
                     login: current_login,
                     ..
                 } => {
-                    *current_login = login.clone();
+                    current_login.clone_from(login);
                 }
                 AccountIdentityKey::VerifiedEmail { .. }
                 | AccountIdentityKey::OperatorHandle { .. } => {
@@ -1045,7 +1045,7 @@ pub fn apply_event(
             for session in next.sessions.values_mut() {
                 if !session.revoked {
                     session.revoked = true;
-                    session.revoke_reason = reason_opt.clone();
+                    session.revoke_reason.clone_from(&reason_opt);
                 }
             }
             next.version = event.version;
@@ -1224,13 +1224,13 @@ pub fn apply_event(
             for session in next.sessions.values_mut() {
                 if !session.revoked {
                     session.revoked = true;
-                    session.revoke_reason = revoke_reason.clone();
+                    session.revoke_reason.clone_from(&revoke_reason);
                 }
             }
             for key in next.ssh_keys.values_mut() {
                 if !key.revoked {
                     key.revoked = true;
-                    key.revoke_reason = revoke_reason.clone();
+                    key.revoke_reason.clone_from(&revoke_reason);
                 }
             }
             next.lifecycle = AccountLifecycleState::Deleted {

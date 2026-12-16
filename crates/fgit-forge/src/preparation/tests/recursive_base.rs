@@ -180,20 +180,20 @@ fn nested_cross(source: &mut Source) -> Cross {
         source.store_tree(entries)
     };
     let r_tree = tree(source, b"000000");
-    let r = source.store_commit(r_tree, &[], "root");
+    let root = source.store_commit(r_tree, &[], "root");
     let a_tree = tree(source, b"100000");
     let b_tree = tree(source, b"010000");
-    let a = source.store_commit(a_tree, &[r], "a");
-    let b = source.store_commit(b_tree, &[r], "b");
+    let commit_a = source.store_commit(a_tree, &[root], "a");
+    let commit_b = source.store_commit(b_tree, &[root], "b");
     let c_tree = tree(source, b"111000");
     let d_tree = tree(source, b"110100");
-    let c = source.store_commit(c_tree, &[a, b], "c");
-    let d = source.store_commit(d_tree, &[b, a], "d");
+    let commit_c = source.store_commit(c_tree, &[commit_a, commit_b], "c");
+    let commit_d = source.store_commit(d_tree, &[commit_b, commit_a], "d");
     let left_tree = tree(source, b"110110");
     let right_tree = tree(source, b"111001");
-    let target = source.store_commit(left_tree, &[c, d], "revert c add e");
-    let incoming = source.store_commit(right_tree, &[d, c], "revert d add f");
-    let mut bases = vec![c, d];
+    let target = source.store_commit(left_tree, &[commit_c, commit_d], "revert c add e");
+    let incoming = source.store_commit(right_tree, &[commit_d, commit_c], "revert d add f");
+    let mut bases = vec![commit_c, commit_d];
     bases.sort();
     let comparison = tree(source, b"111100");
     let result = tree(source, b"110011");
@@ -258,28 +258,28 @@ fn three_bases_use_all_virtual_parents_and_are_independent_of_parent_order() {
         let u_tree = tree(&mut source, b"100");
         let v_tree = tree(&mut source, b"010");
         let w_tree = tree(&mut source, b"001");
-        let u = source.store_commit(u_tree, &[root], "u");
-        let v = source.store_commit(v_tree, &[root], "v");
-        let w = source.store_commit(w_tree, &[root], "w");
+        let base_u = source.store_commit(u_tree, &[root], "u");
+        let base_v = source.store_commit(v_tree, &[root], "v");
+        let base_w = source.store_commit(w_tree, &[root], "w");
         let a_tree = tree(&mut source, b"110");
         let b_tree = tree(&mut source, b"011");
         let c_tree = tree(&mut source, b"101");
-        let a = source.store_commit(a_tree, &[u, v], "a");
-        let b = source.store_commit(b_tree, &[v, w], "b");
-        let c = source.store_commit(c_tree, &[w, u], "c");
+        let merge_a = source.store_commit(a_tree, &[base_u, base_v], "a");
+        let merge_b = source.store_commit(b_tree, &[base_v, base_w], "b");
+        let merge_c = source.store_commit(c_tree, &[base_w, base_u], "c");
         let comparison = tree(&mut source, b"111");
         source.trees.remove(&comparison);
         let left_tree = tree(&mut source, b"011");
         let right_tree = tree(&mut source, b"100");
-        let target = source.store_commit(left_tree, &[a, b, c], "revert a");
-        let incoming = source.store_commit(right_tree, &[c, b, a], "revert b c");
+        let target = source.store_commit(left_tree, &[merge_a, merge_b, merge_c], "revert a");
+        let incoming = source.store_commit(right_tree, &[merge_c, merge_b, merge_a], "revert b c");
         let plan = clean(recursive(
             &source,
             target,
             incoming,
             PreparationLimits::default(),
         ));
-        let mut bases = vec![a, b, c];
+        let mut bases = vec![merge_a, merge_b, merge_c];
         bases.sort();
         assert_eq!(plan.tree, root_tree);
         assert_eq!(

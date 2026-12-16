@@ -5,8 +5,7 @@ use crate::event::pull_request::NativePullRequestEvent;
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use fgit_types::{CANONICAL_CODEC_VERSION, GitHashAlgorithm, GitOid};
 use std::future::ready;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Row {
@@ -100,12 +99,7 @@ fn matches(query: PullRequestQuery, row: &Row) -> bool {
 // These engine fixtures return only Ready futures. One safe poll verifies the
 // entire bounded engine without importing a foreign runtime into forge.
 fn complete<F: Future>(future: F) -> F::Output {
-    struct Noop;
-    impl Wake for Noop {
-        fn wake(self: Arc<Self>) {}
-    }
-    let waker = Waker::from(Arc::new(Noop));
-    let mut context = Context::from_waker(&waker);
+    let mut context = Context::from_waker(Waker::noop());
     match std::pin::pin!(future).as_mut().poll(&mut context) {
         Poll::Ready(value) => value,
         Poll::Pending => panic!("in-memory source unexpectedly suspended"),
@@ -258,7 +252,7 @@ fn literals_fold_ascii_only_and_never_join_title_to_body() {
             expected
         );
     }
-    let mut adversarial = row.clone();
+    let mut adversarial = row;
     let body = format!("{}b", "a".repeat(65_535));
     adversarial.data.as_mut().unwrap().body.clone_from(&body);
     if let ForgeEventPayload::PullRequestChangedNative(change) = &mut adversarial.event.payload {
@@ -324,7 +318,7 @@ fn malformed_snapshots_refuse_even_when_inexpensive_filters_do_not_match() {
     no_opener.opened_by = None;
     let mut wrong_aggregate = original.clone();
     wrong_aggregate.number = PullRequestNumber::try_new(2).unwrap();
-    let mut invalid_text = original.clone();
+    let mut invalid_text = original;
     set_title(&mut invalid_text, "bad\ntext");
     let mut invented_opener = merged(GitHashAlgorithm::Sha1, false);
     invented_opener.opened_by = Some(actor(1));
@@ -535,7 +529,7 @@ fn malformed_pages_and_unpinned_continuations_refuse_without_extra_reads() {
         (vec![first.clone(), first.clone()], None),
         (vec![first.clone(), second.clone()], Some(1)),
         (vec![first.clone(), second.clone()], Some(u64::MAX)),
-        (vec![first.clone(), second.clone(), second.clone()], None),
+        (vec![first.clone(), second.clone(), second], None),
     ] {
         let error = complete(search(
             &query,

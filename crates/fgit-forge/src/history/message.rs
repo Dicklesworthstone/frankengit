@@ -30,7 +30,7 @@ impl MessageLogOptions {
     }
 }
 
-pub(super) fn validate_needle(needle: &[u8]) -> Result<(), HistoryError> {
+pub(super) const fn validate_needle(needle: &[u8]) -> Result<(), HistoryError> {
     if needle.is_empty() || needle.len() > MAX_MESSAGE_CONTAINS_BYTES {
         return Err(HistoryError::InvalidOptions);
     }

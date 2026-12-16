@@ -168,7 +168,7 @@ pub fn last_changes_window<S: MergeObjectSource>(
         }
         let is_merge = commit.parents.len() > 1;
         let mut next_prefetched = None;
-        if !(options.skip_merges && is_merge) {
+        if !options.skip_merges || !is_merge {
             let parent_tree = match first_parent {
                 Some(parent) => {
                     let parent_commit = source.commit(parent)?;
@@ -200,10 +200,7 @@ pub fn last_changes_window<S: MergeObjectSource>(
                         tree_entries_visited = tentative_tree_entries;
                         prev_old_trees = next_old_trees;
                     }
-                    Err(
-                        err @ (HistoryError::Budget("tree entries")
-                        | HistoryError::Budget("last-changes entries")),
-                    ) => {
+                    Err(err @ HistoryError::Budget("tree entries" | "last-changes entries")) => {
                         if commits_scanned > 0 {
                             // Stop cleanly at this commit boundary so the caller
                             // receives all completed commits and continues at

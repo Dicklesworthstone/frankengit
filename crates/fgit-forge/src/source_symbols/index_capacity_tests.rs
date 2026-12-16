@@ -207,7 +207,7 @@ fn fresh_large_tree_and_verified_refresh_have_identical_complete_roots_and_queri
     assert_eq!(unchanged.source().files_read, 0);
     assert_eq!(original.objects.blob_reads.get(), 0);
     let (same, fresh, same_directory) = unchanged
-        .finish_with_directory(original.source.clone(), &|| false)
+        .finish_with_directory(original.source, &|| false)
         .unwrap();
     assert!(fresh.is_empty());
     assert_eq!(same.encode(&|| false).unwrap().bytes, encoded.bytes);
@@ -227,7 +227,7 @@ fn fresh_large_tree_and_verified_refresh_have_identical_complete_roots_and_queri
         .finish_with_directory(current.source.clone(), &|| false)
         .unwrap();
     let (refreshed, fresh, refreshed_directory) = refreshed
-        .finish_with_directory(current.source.clone(), &|| false)
+        .finish_with_directory(current.source, &|| false)
         .unwrap();
     assert_eq!(refreshed.declarations(), 24_001);
     assert_eq!(refreshed.omissions().len(), 1);
@@ -277,7 +277,7 @@ fn repository_limit_counts_verified_reuse_and_directory_size_fallback_retains_al
     assert_eq!(prepared.reused_files(), files.len());
     assert_eq!(fixture.objects.blob_reads.get(), 0);
     let (complete, fresh, directory) = prepared
-        .finish_with_directory(fixture.source.clone(), &|| false)
+        .finish_with_directory(fixture.source, &|| false)
         .unwrap();
     assert!(fresh.is_empty());
     assert!(
@@ -316,7 +316,7 @@ fn repository_limit_counts_verified_reuse_and_directory_size_fallback_retains_al
     let (last_doc, last_table) = document(Format::Sha1, &last.0, &last.1);
     let before = Fixture::new(&files);
     let mut below = manifest;
-    below.source = before.source.clone();
+    below.source = before.source;
     *below.documents.last_mut().unwrap() = last_doc;
     let below_reuse = verified_reuse(&below, &[table, last_table]);
     files.push((b"z_broken.rs".to_vec(), b"fn Discarded() {}\n(".to_vec()));
@@ -324,7 +324,7 @@ fn repository_limit_counts_verified_reuse_and_directory_size_fallback_retains_al
     let after = Fixture::new(&files);
     let prepared = after.prepare(Some(&below_reuse)).unwrap();
     assert_eq!(prepared.source().files_read, 2);
-    let (complete, _) = prepared.finish(after.source.clone(), &|| false).unwrap();
+    let (complete, _) = prepared.finish(after.source, &|| false).unwrap();
     assert_eq!(complete.declarations(), MAX_INDEX_DECLARATIONS);
     assert_eq!(complete.omissions().len(), 1);
     assert_eq!(
@@ -366,7 +366,7 @@ fn per_file_declaration_limit_omits_only_that_file_and_cannot_be_forged_in_a_man
     let prepared = fixture
         .prepare(None)
         .expect("single over-limit declaration file must omit itself, not the whole snapshot");
-    let (manifest, tables) = prepared.finish(fixture.source.clone(), &|| false).unwrap();
+    let (manifest, tables) = prepared.finish(fixture.source, &|| false).unwrap();
     assert_eq!(manifest.documents().len(), 1);
     assert_eq!(manifest.documents()[0].path, b"b_kept.rs");
     assert_eq!(manifest.declarations(), 1);

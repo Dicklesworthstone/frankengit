@@ -2,12 +2,12 @@
 //! of runtime dependencies so the exact production matcher is independently
 //! executable with `rustc --test` as well as the owning crate's test suite.
 
-pub(crate) struct Matcher<'a> {
+pub struct Matcher<'a> {
     needle: &'a [u8],
     prefix: Vec<usize>,
 }
 impl<'a> Matcher<'a> {
-    pub(crate) fn new(needle: &'a [u8]) -> Option<Self> {
+    pub fn new(needle: &'a [u8]) -> Option<Self> {
         if needle.is_empty() {
             return None;
         }
@@ -25,7 +25,7 @@ impl<'a> Matcher<'a> {
         Some(Self { needle, prefix })
     }
 
-    pub(crate) fn contains<E>(
+    pub fn contains<E>(
         &self,
         body: &[u8],
         mut checkpoint: impl FnMut() -> Result<(), E>,

@@ -821,7 +821,7 @@ mod tests {
         assert!(decoded.verify_bytes());
 
         // Tampering with old v1 bytes fails verification before upcasting.
-        let mut tampered = decoded.clone();
+        let mut tampered = decoded;
         tampered.payload_bytes[0] ^= 0xff;
         assert!(!tampered.verify_bytes());
         assert_eq!(
@@ -842,12 +842,7 @@ mod tests {
         .unwrap();
         let v2_link = VersionedForgeEventEnvelope::from_issue_v2(&v2_link_event).unwrap();
 
-        let mixed = vec![
-            (1, v1_open.clone()),
-            (2, v1_comment.clone()),
-            (3, v1_edit.clone()),
-            (4, v2_link.clone()),
-        ];
+        let mixed = vec![(1, v1_open), (2, v1_comment), (3, v1_edit), (4, v2_link)];
         let mixed_snap =
             project_versioned_issue_stream(&mixed, ProjectionMode::Authoritative).unwrap();
         assert_eq!(

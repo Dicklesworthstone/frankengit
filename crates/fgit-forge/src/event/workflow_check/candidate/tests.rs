@@ -86,7 +86,7 @@ fn candidate_and_branch_profiles_share_one_immutable_execution_identity() {
         match field {
             0 => {
                 changed.subject.pull_request_version =
-                    changed.subject.pull_request_version.next().unwrap()
+                    changed.subject.pull_request_version.next().unwrap();
             }
             1 => changed.subject.policy_epoch = changed.subject.policy_epoch.next().unwrap(),
             2 => changed.subject.source_tip = oid(GitHashAlgorithm::Sha1, 10),
@@ -136,7 +136,7 @@ fn candidate_coordinates_and_original_subjects_are_not_interchangeable() {
                             GitHashAlgorithm::Sha1
                         },
                         6,
-                    )
+                    );
                 }
             }
             assert!(invalid.validate().is_err(), "field {field}");
@@ -194,7 +194,8 @@ fn decoder_rejects_truncation_invalid_counters_and_forged_execution_identity() {
         match field {
             0 => invalid.aggregate = AggregateId::PullRequest(PullRequestNumber::FIRST),
             1 => {
-                invalid.aggregate = AggregateId::WorkflowCheck(WorkflowCheckId::from_bytes([0; 32]))
+                invalid.aggregate =
+                    AggregateId::WorkflowCheck(WorkflowCheckId::from_bytes([0; 32]));
             }
             _ => invalid.version = AggregateVersion::FIRST.next().unwrap(),
         }
@@ -215,7 +216,7 @@ fn decoder_rejects_truncation_invalid_counters_and_forged_execution_identity() {
                 .is_err()
         );
     }
-    let mut unknown = body.clone();
+    let mut unknown = body;
     let offset = unknown.len() - change.record.check.evidence.len() - 8;
     unknown[offset..offset + 4].copy_from_slice(&6_u32.to_be_bytes());
     assert!(

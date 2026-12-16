@@ -15,6 +15,7 @@ pub enum NotificationTargetKind {
     PullRequest,
 }
 impl NotificationTargetKind {
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Issue => "issue",
@@ -32,6 +33,7 @@ pub enum NotificationTarget {
     PullRequest(PullRequestNumber),
 }
 impl NotificationTarget {
+    #[must_use]
     pub const fn kind(self) -> NotificationTargetKind {
         match self {
             Self::Issue(_) => NotificationTargetKind::Issue,
@@ -39,6 +41,7 @@ impl NotificationTarget {
             Self::PullRequest(_) => NotificationTargetKind::PullRequest,
         }
     }
+    #[must_use]
     pub const fn number(self) -> u64 {
         match self {
             Self::Issue(number) => number.get(),
@@ -46,6 +49,7 @@ impl NotificationTarget {
             Self::PullRequest(number) => number.get(),
         }
     }
+    #[must_use]
     pub const fn aggregate(self) -> AggregateId {
         match self {
             Self::Issue(number) => AggregateId::Issue(number),
@@ -53,6 +57,7 @@ impl NotificationTarget {
             Self::PullRequest(number) => AggregateId::PullRequest(number),
         }
     }
+    #[must_use]
     pub const fn preference_aggregate(self, principal: PrincipalId) -> AggregateId {
         match self {
             Self::Issue(issue) => AggregateId::NotificationPreference { principal, issue },
@@ -66,6 +71,7 @@ impl NotificationTarget {
             },
         }
     }
+    #[must_use]
     pub const fn from_preference_aggregate(aggregate: AggregateId) -> Option<(PrincipalId, Self)> {
         match aggregate {
             AggregateId::NotificationPreference { principal, issue } => {
@@ -91,6 +97,7 @@ pub enum NotificationMode {
     Muted,
 }
 impl NotificationMode {
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Participating => "participating",
@@ -110,6 +117,7 @@ pub enum NotificationAction {
     SetReadThrough(Option<AggregateVersion>),
 }
 impl NotificationAction {
+    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::SetMode(_) => "set_mode",
@@ -182,10 +190,9 @@ pub struct NativeNotificationEvent {
     pub action: NotificationAction,
 }
 impl NativeNotificationEvent {
-    pub(super) fn write(&self, out: &mut Encoder) -> Result<(), CodecRefusal> {
+    pub(super) fn write(&self, out: &mut Encoder) {
         out.write_opaque_id(self.actor.as_bytes());
         self.action.write(out);
-        Ok(())
     }
     pub(super) fn read(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         Ok(Self {
@@ -243,10 +250,9 @@ pub(super) fn validate_event(event: &ForgeEvent) -> Result<(), CodecRefusal> {
     if let (Some((principal, _)), ForgeEventPayload::NotificationPreferenceChangedNative(change)) = (
         NotificationTarget::from_preference_aggregate(event.aggregate),
         &event.payload,
-    ) {
-        if principal != change.actor {
-            return Err(invalid_native("notification.actor"));
-        }
+    ) && principal != change.actor
+    {
+        return Err(invalid_native("notification.actor"));
     }
     Ok(())
 }

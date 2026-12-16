@@ -488,7 +488,7 @@ fn commit_tree_blob_line_cache_and_metadata_limits_have_permitted_twins() {
             "{field}"
         );
     }
-    let mut limited = opts.clone();
+    let mut limited = opts;
     limited.limits.max_cached_bytes = 1;
     assert_eq!(
         blame_frontier(&source, source.format, tip, &limited),

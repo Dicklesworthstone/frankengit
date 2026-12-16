@@ -76,7 +76,9 @@ fn decode_payload(bytes: &[u8]) -> Result<ForgeEvent, fgit_codec::CodecRefusal> 
 }
 fn from_hex(text: &str) -> Vec<u8> {
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -220,7 +222,7 @@ fn every_changed_old_coordinate_and_withdrawn_predecessor_refuses() {
             2 => changed.subject.pull_request = PullRequestNumber::try_new(18).unwrap(),
             3 => {
                 changed.subject.pull_request_version =
-                    changed.subject.pull_request_version.next().unwrap()
+                    changed.subject.pull_request_version.next().unwrap();
             }
             4 => changed.subject.source_ref = RefName::try_new(b"refs/heads/other-source").unwrap(),
             5 => changed.subject.target_ref = RefName::try_new(b"refs/heads/other-target").unwrap(),
@@ -281,7 +283,7 @@ fn dismissal_reason_domains_and_version_bounds_refuse_with_permitted_twins() {
     let initial = dismissal(&original(format, true));
     assert!(initial.proposed_event(administrator(), format).is_ok());
     for reason in [
-        "".into(),
+        String::new(),
         " \n\t".into(),
         "a\0b".into(),
         "x".repeat(MAX_REVIEW_REASON_BYTES + 1),

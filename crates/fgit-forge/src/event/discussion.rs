@@ -315,10 +315,10 @@ pub fn apply_event(
                 .ok_or(RefusalCode::ResourceBudgetExceeded)?;
         }
         DiscussionAction::Close if previous.state == DiscussionState::Open => {
-            next.state = DiscussionState::Closed
+            next.state = DiscussionState::Closed;
         }
         DiscussionAction::Reopen if previous.state == DiscussionState::Closed => {
-            next.state = DiscussionState::Open
+            next.state = DiscussionState::Open;
         }
         DiscussionAction::Lock if !previous.locked => next.locked = true,
         DiscussionAction::Unlock if previous.locked => next.locked = false,

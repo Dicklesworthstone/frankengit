@@ -85,7 +85,7 @@ fn modes_and_read_prefix_change_independently_and_require_contiguous_self_stream
         )
         .is_err()
     );
-    let mut other = unread.clone();
+    let mut other = unread;
     other.principal = PrincipalId::from_bytes([4; 16]);
     assert!(
         apply_event(

@@ -249,7 +249,7 @@ mod tests {
             (1536, 0o777, 0, b'2'),
         ] {
             let head = &bytes[at..at + BLOCK];
-            assert_eq!(&head[257..265], b"ustar\000");
+            assert_eq!(&head[257..265], b"ustar\x0000");
             assert_eq!(number(&head[100..108]), mode);
             assert_eq!(number(&head[124..136]), size);
             assert_eq!(head[156], flag);

@@ -119,7 +119,7 @@ impl FirstParentMessagePage {
 
     /// The root, requested match count, or maximum authenticated prefix that ended this page.
     #[must_use]
-    pub fn stop_reason(&self, options: &FirstParentMessageOptions) -> &'static str {
+    pub const fn stop_reason(&self, options: &FirstParentMessageOptions) -> &'static str {
         if self.root_reached {
             "root_reached"
         } else if self.visited_commits == options.limits.max_commits {
@@ -211,15 +211,14 @@ impl FirstParentMessagePage {
                 return Err(HistoryError::InvalidObject(commit.id));
             }
         }
-        if self.commits.len() == scanned {
-            if (self.after == 0 && self.commits.first().map(|row| row.id) != Some(self.tip))
+        if self.commits.len() == scanned
+            && ((self.after == 0 && self.commits.first().map(|row| row.id) != Some(self.tip))
                 || self
                     .commits
                     .windows(2)
-                    .any(|pair| pair[0].parents.first() != Some(&pair[1].id))
-            {
-                return Err(HistoryError::InvalidOptions);
-            }
+                    .any(|pair| pair[0].parents.first() != Some(&pair[1].id)))
+        {
+            return Err(HistoryError::InvalidOptions);
         }
         if (self.commits.len() == scanned || self.commits.len() == options.limit)
             && self

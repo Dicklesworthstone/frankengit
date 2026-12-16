@@ -241,7 +241,7 @@ fn snapshot_repository_path_parent_object_and_file_kind_changes_refuse() {
                                 DigestAlgorithmId::try_new(2).unwrap(),
                                 CANONICAL_CODEC_VERSION,
                                 DigestBytes::try_new(&[7; 32]).unwrap(),
-                            )
+                            );
                         }
                         1 => result.source_commit = oid(format, 20),
                         2 => {
@@ -249,7 +249,7 @@ fn snapshot_repository_path_parent_object_and_file_kind_changes_refuse() {
                                 DigestAlgorithmId::try_new(2).unwrap(),
                                 CANONICAL_CODEC_VERSION,
                                 DigestBytes::try_new(&[7; 32]).unwrap(),
-                            )
+                            );
                         }
                         3 => result.root_tree = oid(format, 21),
                         4 => result.repository_id = RepositoryId::from_bytes([22; 16]),
@@ -480,7 +480,7 @@ fn empty_directory_and_header_only_symlink_fit_their_exact_transport_ceilings() 
 
 #[test]
 fn source_errors_keep_their_type_and_are_not_reclassified_as_profile_failures() {
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum ReadFailure {
         Cancelled,
         HiddenReference,
@@ -488,10 +488,7 @@ fn source_errors_keep_their_type_and_are_not_reclassified_as_profile_failures() 
     let format = GitHashAlgorithm::Sha1;
     let request = options(format, 1000);
     for failure in [ReadFailure::Cancelled, ReadFailure::HiddenReference] {
-        let expected = match failure {
-            ReadFailure::Cancelled => ReadFailure::Cancelled,
-            ReadFailure::HiddenReference => ReadFailure::HiddenReference,
-        };
+        let expected = failure;
         let mut failure = Some(failure);
         let result = super::collect(request.repository, format, &request.query, |_| {
             Err(failure.take().unwrap())
@@ -622,10 +619,9 @@ fn utf8_report(format: GitHashAlgorithm, query: &SourceBrowseQuery) -> SourceBro
     if let SourceBrowseAction::List {
         after: Some(after), ..
     } = &mut original.action
+        && after.as_slice() == UTF8_NAME
     {
-        if after.as_slice() == UTF8_NAME {
-            *after = b"\xff".to_vec();
-        }
+        *after = b"\xff".to_vec();
     }
     let mut result = report(format, &original);
     result.path = query.path.clone();
