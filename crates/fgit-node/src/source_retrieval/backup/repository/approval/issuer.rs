@@ -2,10 +2,10 @@
 //! The canonical statement, decoder, PAE verifier and trust binding stay shared.
 
 use super::{
-    ApprovalOptions, Deadline, DigestHasher, ED25519_SPKI_PREFIX, GitHashAlgorithm, Identity,
-    MAX_KEY_BYTES, MAX_TIME_MILLIS, PAYLOAD_TYPE, PathBuf, Policy, Read, RepositoryId,
-    RepositoryIncarnationId, Seal, Statement, StreamHeader, TenantId, VerifiedApproval, base64,
-    decimal, hex, instant, now_millis, object_format, set_once, sha256, unhex,
+    ApprovalOptions, Deadline, ED25519_SPKI_PREFIX, GitHashAlgorithm, Identity, MAX_KEY_BYTES,
+    MAX_TIME_MILLIS, PAYLOAD_TYPE, PathBuf, Policy, RepositoryId, RepositoryIncarnationId, Seal,
+    Statement, StreamHeader, TenantId, VerifiedApproval, base64, decimal, hex, instant, now_millis,
+    object_format, set_once, sha256, unhex,
 };
 use fgit_crypto::DsseEd25519SigningKey;
 

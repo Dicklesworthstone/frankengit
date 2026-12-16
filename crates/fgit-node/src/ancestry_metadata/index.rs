@@ -522,7 +522,7 @@ impl AncestryMetadataAccess<'_> {
             Err(MergeBaseError::Source(VisitStop::BudgetExceeded)) => {
                 AdmissionIndexedOutcome::BudgetExceeded
             }
-            Err(MergeBaseError::Source(VisitStop::Fallback)) | Err(_) => {
+            Err(MergeBaseError::Source(VisitStop::Fallback) | _) => {
                 AdmissionIndexedOutcome::Fallback
             }
         }

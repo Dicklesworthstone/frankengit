@@ -103,7 +103,7 @@ pub(super) fn reconstruct(
         Some(merge_queue::QueueSelection {
             number,
             version,
-            source: source,
+            source,
         })
     } else {
         if source != *reference

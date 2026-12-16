@@ -3,9 +3,9 @@
 //! Only explicit eligibility conversion produces a native recovery approval.
 
 use super::{
-    ApprovalFlags, Deadline, DigestHasher, Identity, MAX_ENVELOPE_BYTES, MAX_KEY_BYTES,
-    MAX_SIGNED_ARCHIVE_BYTES, Path, PathBuf, Policy, Statement, VerifiedApproval, VerifyingKey,
-    authenticated_statement, binding, hex, public_key, read_control, sha256,
+    ApprovalFlags, Deadline, Identity, MAX_ENVELOPE_BYTES, MAX_KEY_BYTES, MAX_SIGNED_ARCHIVE_BYTES,
+    Path, PathBuf, Policy, Statement, VerifiedApproval, VerifyingKey, authenticated_statement,
+    binding, hex, public_key, read_control, sha256,
 };
 
 /// The independent trust inputs shared by every supplied candidate. There is

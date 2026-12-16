@@ -4,16 +4,14 @@ use std::mem::size_of;
 use std::path::Path;
 
 use fgit_crypto::{DigestHasher, Sha256Hasher};
-use fgit_object_fabric::fabric::ManifestEntry;
 use fgit_raptorq::ProtectedKeyMetadata;
 
 use super::custody::BundleStamp;
 use super::{
     AuthenticatedScrubBatch, AuthenticatedScrubTarget, BTreeSet, GitOid, ManifestLimits,
-    NodeRepairCursor, NodeScrubSource, OneNode, PlacementReceipt, ProtectedInventory,
-    RaptorRefusal, RepositoryAuthorityHeadId, ScopedSymbol, ScrubRefusal, SegmentManifest,
-    SegmentManifestId, StorageMaintenanceRefusal, StoreRefusal, hex_encode, sha256_digest,
-    unwrap_protected_bundle,
+    NodeRepairCursor, NodeScrubSource, OneNode, ProtectedInventory, RaptorRefusal,
+    RepositoryAuthorityHeadId, ScrubRefusal, SegmentManifest, SegmentManifestId,
+    StorageMaintenanceRefusal, StoreRefusal, hex_encode, sha256_digest, unwrap_protected_bundle,
 };
 
 pub(super) const MAX_PAGE_TARGETS: usize = 512;
