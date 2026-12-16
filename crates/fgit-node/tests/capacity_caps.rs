@@ -3081,8 +3081,12 @@ fn branch_default_branch_and_bundle_imports_enforce_capacity_caps_with_zero_drif
         "expected WriteCeiling refusal on branch update, got {branch_err:?}"
     );
 
+    let (_, current_head, _) = src
+        .runtime()
+        .block_on(src.read_default_branch_in(&req_src, &RefVisibility::new()))
+        .expect("read current default branch");
     let default_cmd = DefaultBranchCommand {
-        expected_head: None,
+        expected_head: current_head,
         target: RefName::try_new(b"refs/heads/main").unwrap(),
         expected_target_tip: commit_oid,
     };
@@ -3139,10 +3143,10 @@ fn branch_default_branch_and_bundle_imports_enforce_capacity_caps_with_zero_drif
             AdmissionLimits::default(),
         ))
         .expect("permitted default branch update must succeed");
-    assert!(matches!(
-        default_ok.outcome,
-        DecisionOutcome::Committed { .. }
-    ));
+    assert!(
+        matches!(default_ok.outcome, DecisionOutcome::Committed { .. }),
+        "expected default branch commit, got {default_ok:?}"
+    );
     assert_eq!(
         store.read_account_usage(ALICE).unwrap().writes_in_window,
         writes_after_seed + 2
