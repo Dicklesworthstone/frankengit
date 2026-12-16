@@ -330,29 +330,32 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     );
 
     // 2. Register authenticated SMTP route and signed HTTP push-digest route.
-    let reg_smtp = fixture.fg(&[
-        "notification",
-        "register-smtp",
-        storage,
-        TENANT,
-        REPO,
-        "--trusted-local",
-        "--id",
-        "1",
-        "--recipient",
-        ALICE,
-        "--relay",
-        &smtp_url,
-        "--from",
-        "noreply@frankengit.example",
-        "--to",
-        "alice@example.org",
-        "--auth-user",
-        "fg",
-        "--auth-secret",
-        "top-secret-password",
-        "--permissive-for-tests",
-    ]);
+    let register_smtp = |relay: &str| {
+        fixture.fg(&[
+            "notification",
+            "register-smtp",
+            storage,
+            TENANT,
+            REPO,
+            "--trusted-local",
+            "--id",
+            "1",
+            "--recipient",
+            ALICE,
+            "--relay",
+            relay,
+            "--from",
+            "noreply@frankengit.example",
+            "--to",
+            "alice@example.org",
+            "--auth-user",
+            "fg",
+            "--auth-secret",
+            "top-secret-password",
+            "--permissive-for-tests",
+        ])
+    };
+    let reg_smtp = register_smtp(&smtp_url);
     assert!(
         reg_smtp.status.success(),
         "stderr={}",
@@ -381,6 +384,25 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
         String::from_utf8_lossy(&reg_push.stderr)
     );
 
+    // A failed replacement must leave both routes intact. Even the loopback
+    // test profile requires the canonical address used by the live receiver.
+    let routes = fixture.node_dir.join("notifications/routes.v1");
+    let before = fs::read(&routes).unwrap();
+    for (relay, reason) in [
+        (format!("smtp://127.1:{}", smtp.addr.port()), "SSRF blocked"),
+        (format!("\t{smtp_url}"), "control characters"),
+        (format!("{smtp_url}\r\n"), "control characters"),
+    ] {
+        let refused = register_smtp(&relay);
+        assert_eq!(refused.status.code(), Some(2), "relay {relay:?}");
+        assert!(refused.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&refused.stderr);
+        assert!(diagnostic.contains(reason), "relay {relay:?}");
+        assert!(!diagnostic.contains("top-secret-password"));
+        // Avoid printing the credential-bearing store if this assertion fails.
+        assert!(fs::read(&routes).unwrap() == before, "relay {relay:?}");
+    }
+
     // 3. `fg notification list` redacts both secrets!
     let list_out = fixture.fg(&[
         "notification",
@@ -392,6 +414,8 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     ]);
     assert!(list_out.status.success());
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert_eq!(list_stdout.lines().count(), 2);
+    assert!(list_stdout.contains(&smtp_url));
     assert!(list_stdout.contains("\"channel\":\"smtp_email\""));
     assert!(list_stdout.contains("\"channel\":\"push_digest_http\""));
     assert!(!list_stdout.contains("top-secret-password"));

@@ -48,6 +48,12 @@ usage: fg notification receipt <storage-root> <tenant-id> <repository-id> --trus
          --delivery-id <delivery-id> --destination <canonical-destination>
          [--object-format sha1|sha256]
 
+Use a DNS name, dotted-decimal IPv4 or bracketed IPv6 for the SMTP relay. Control
+bytes and ambiguous numeric hosts are refused even with --permissive-for-tests.
+Before upgrading a store with ambiguous numeric relays, use the previous version
+to list routes and re-register each affected ID with a verified canonical host.
+An invalid stored route prevents loading or replacing routes.
+
 Outbound notifications evaluate CURRENT canonical hidden-ref policy and recipient
 preferences before rendering. TLS transports (smtps://, https://) refuse with
 TlsTransportNotAdmitted until a pure-Rust TLS client is admitted; no plaintext fallback.
