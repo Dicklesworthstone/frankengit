@@ -4,7 +4,7 @@ use super::super::super::{hex, json};
 use super::*;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_identity::agent::{AgentCredentialId, SOURCE_READ};
-use fgit_types::{DecisionOutcome, GitOid, RefName};
+use fgit_types::{DecisionOutcome, GitOid, PrincipalId, RefName};
 
 mod indexed;
 mod maintenance;

@@ -145,7 +145,16 @@ pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
         .agent
         .as_ref()
         .and_then(|profile| profile.request.as_ref())
-        .map(|req| req.authentication.sponsor())
+        .and_then(|req| {
+            req.authenticated_session()
+                .authenticated_session()
+                .map(|session| match session.authentication() {
+                    fgit_admission::evidence::AdmissionAuthentication::AgentCredential(witness) => {
+                        witness.sponsor()
+                    }
+                    _ => session.principal_id(),
+                })
+        })
         .or(backend.options.principal);
 
     let mut query = GraphViewRequest::new(view, principal)
