@@ -14,11 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
-use fgit_forge::aggregate::{IssueNumber, ReleaseNumber};
+use fgit_forge::aggregate::{AttachmentNumber, IssueNumber, PullRequestNumber, ReleaseNumber};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
+use fgit_forge::event::attachment::AttachmentTarget;
 use fgit_forge::event::issue::cross_reference::CrossReferenceTarget;
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
 use fgit_forge::event::organisation::{OrganisationAction, OrganisationCommand, OrganisationRole};
+use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
 use fgit_forge::event::release::{ReleaseAction, ReleaseAssetMeta, ReleaseCommand};
 use fgit_forge::event::repository_ownership::{
     RepositoryOwnershipAction, RepositoryOwnershipCommand,
@@ -32,8 +34,8 @@ use fgit_node::storage_maintenance::raptorq_repair::{
     RaptorProtectOptions, RaptorSegmentProfileMode,
 };
 use fgit_node::{
-    DeprovisionPrincipalRequest, IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig,
-    OneNode,
+    CreateAttachmentInput, DeprovisionPrincipalRequest, IdentityAuthorityConfig,
+    LoopbackReceiveSession, NodeConfig, OneNode,
 };
 use fgit_types::{
     CANONICAL_CODEC_VERSION, DecisionOutcome, DigestAlgorithmId, DigestBytes, GitHashAlgorithm,
@@ -797,9 +799,11 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
         GitHashAlgorithm::Sha1,
         Some(id_cfg),
     );
-    let (git_dir, _main_tip, secret_tip) =
+    let (git_dir, main_tip, secret_tip) =
         seed_multi_commit_repo(temp.path(), GitHashAlgorithm::Sha1, 3, true);
-    let secret_oid = secret_tip.expect("secret branch tip").to_string();
+    let secret_tip = secret_tip.expect("secret branch tip");
+    let secret_oid = secret_tip.to_string();
+    let main_oid = main_tip.to_string();
     let import_req = node.import_request_context(None);
     node.runtime()
         .block_on(node.import_loose_git_directory_durable_in(
@@ -811,7 +815,110 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
         .expect("import repo with secret branch");
 
     let req = node.request_context();
-    // Anonymous and outsider MUST be refused before disclosure across all 5 views.
+    // Seed a PR sourced from `refs/heads/secret-draft`, a PR attachment, and an issue
+    // cross-referencing that hidden PR, the hidden commit, and the visible `main_tip` commit.
+    let (_, pr_term) = node
+        .runtime()
+        .block_on(node.admit_pull_request_durable_in(
+            &req,
+            &op_session(ALICE, "hidden-pr-open"),
+            &PullRequestCommand {
+                number: PullRequestNumber::try_new(1).expect("pr 1"),
+                expected_version: ExpectedVersion::NewStream,
+                action: PullRequestAction::Open,
+                data: PullRequestData {
+                    source_ref: RefName::try_new(b"refs/heads/secret-draft").expect("secret ref"),
+                    target_ref: RefName::try_new(b"refs/heads/main").expect("main ref"),
+                    source_tip: secret_tip,
+                    target_tip: main_tip,
+                    title: "Secret draft PR".to_owned(),
+                    body: "Must not leak when secret-draft is hidden".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open hidden-ref PR");
+    assert!(matches!(pr_term.outcome, DecisionOutcome::Committed { .. }));
+
+    let secret_att_bytes = b"confidential-design-payload";
+    let _ = node
+        .runtime()
+        .block_on(node.create_attachment_bytes_in(
+            &req,
+            &op_session(ALICE, "hidden-pr-attachment"),
+            CreateAttachmentInput {
+                number: AttachmentNumber::try_new(1).expect("att 1"),
+                target: AttachmentTarget::PullRequest(PullRequestNumber::try_new(1).expect("pr 1")),
+                filename: "secret-design-doc.pdf".to_owned(),
+                media_type: "application/pdf".to_owned(),
+                byte_length: secret_att_bytes.len() as u64,
+                sha256: sha256_digest(secret_att_bytes),
+            },
+            secret_att_bytes,
+            AdmissionLimits::default(),
+        ))
+        .expect("create hidden-ref PR attachment");
+
+    let (_, issue_open) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &req,
+            &op_session(ALICE, "hidden-xref-issue-open"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).expect("issue 1"),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Tracker issue".to_owned(),
+                    body: "Cross-references hidden and visible targets".to_owned(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open tracker issue");
+    assert!(matches!(
+        issue_open.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    for (ver, target, key) in [
+        (
+            1_u64,
+            CrossReferenceTarget::PullRequest(PullRequestNumber::try_new(1).expect("pr 1")),
+            "hidden-xref-pr",
+        ),
+        (
+            2_u64,
+            CrossReferenceTarget::Commit(secret_tip),
+            "hidden-xref-secret-commit",
+        ),
+        (
+            3_u64,
+            CrossReferenceTarget::Commit(main_tip),
+            "hidden-xref-main-commit",
+        ),
+    ] {
+        let (_, term) = node
+            .runtime()
+            .block_on(node.admit_issue_durable_in(
+                &req,
+                &op_session(ALICE, key),
+                &IssueCommand {
+                    number: IssueNumber::try_new(1).expect("issue 1"),
+                    expected_version: ExpectedVersion::Exactly(
+                        AggregateVersion::try_new(ver).expect("version"),
+                    ),
+                    action: IssueAction::AddCrossReference {
+                        target,
+                        note: "linked".to_owned(),
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .expect("add issue cross reference");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Anonymous and outsider MUST be refused before disclosure across all 8 views.
     for view in GraphViewKind::ALL {
         assert!(matches!(
             node.runtime()
@@ -832,8 +939,9 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
         assert!(ok.authority_grant_forbidden);
     }
 
-    // Hidden ref filtering: hiding `refs/heads/secret-draft` must suppress its name, commit OID, and path
-    // in GRAPH-002, GRAPH-008, and GRAPH-009 (paired with visible twin that DOES include them).
+    // Hidden ref filtering: hiding `refs/heads/secret-draft` must suppress its name, commit OID,
+    // path, PR attachment (`GRAPH-006`), and hidden PR/commit cross-references (`GRAPH-007`),
+    // paired with visible twins that DO include them.
     let mut hidden_vis = RefVisibility::new();
     hidden_vis
         .push_rule(b"refs/heads/secret-draft", &WireLimits::default())
@@ -841,6 +949,8 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
 
     for view in [
         GraphViewKind::ObjectClosure,
+        GraphViewKind::BuildProvenance,
+        GraphViewKind::AgentCoordination,
         GraphViewKind::PlacementRepair,
         GraphViewKind::ChangeRisk,
     ] {
@@ -855,7 +965,9 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
         assert!(
             !hidden_json.contains("secret-draft")
                 && !hidden_json.contains(&secret_oid)
-                && !hidden_json.contains("secret_leak.txt"),
+                && !hidden_json.contains("secret_leak.txt")
+                && !hidden_json.contains("secret-design-doc.pdf")
+                && !hidden_json.contains("\"pr:1\""),
             "{view:?} leaked hidden ref data: {hidden_json}"
         );
 
@@ -869,6 +981,38 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
                 assert!(
                     visible_json.contains(&secret_oid),
                     "{view:?} visible twin must contain secret commit"
+                );
+            }
+            GraphViewKind::BuildProvenance => {
+                assert!(
+                    matches!(
+                        hidden_report.analysis,
+                        GraphViewAnalysis::BuildProvenance { attachments: 0, .. }
+                    ),
+                    "GRAPH-006 hidden view must suppress hidden-PR attachment count: {:?}",
+                    hidden_report.analysis
+                );
+                assert!(
+                    visible_json.contains("secret-design-doc.pdf"),
+                    "GRAPH-006 visible twin must contain PR attachment"
+                );
+                assert!(
+                    matches!(
+                        visible_report.analysis,
+                        GraphViewAnalysis::BuildProvenance { attachments: 1, .. }
+                    ),
+                    "GRAPH-006 visible twin must count PR attachment: {:?}",
+                    visible_report.analysis
+                );
+            }
+            GraphViewKind::AgentCoordination => {
+                assert!(
+                    hidden_json.contains(&main_oid),
+                    "GRAPH-007 hidden view must retain visible main_tip commit cross-reference"
+                );
+                assert!(
+                    visible_json.contains("\"pr:1\"") && visible_json.contains(&secret_oid),
+                    "GRAPH-007 visible twin must contain PR #1 and secret commit cross-reference"
                 );
             }
             GraphViewKind::ChangeRisk => {

@@ -52,7 +52,9 @@ use fgit_authority::{AsyncAuthorityStore, HeadRead, authority_head_identity};
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_chronicle::PublicationBasis;
 use fgit_crypto::{DigestHasher, GitObjectKind, Sha256Hasher, git_object_id, sha256_digest};
+use fgit_forge::PullRequestNumber;
 use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
+use fgit_forge::event::attachment::AttachmentTarget;
 use fgit_forge::event::issue::cross_reference::CrossReferenceTarget;
 use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
 use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
@@ -1058,6 +1060,7 @@ impl OneNode {
             GraphViewKind::AgentCoordination => {
                 self.build_graph_007_agent_coordination(
                     request,
+                    &selected,
                     basis,
                     &ref_visible,
                     query.limits,
@@ -1546,10 +1549,34 @@ impl OneNode {
             attachments::read_all_at(&self.authority, request.authority(), basis, &cancelled)
                 .await
                 .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
+        let pr_visible = |source: &RefName, target: &RefName| -> bool {
+            ref_visible(source) && ref_visible(target)
+        };
+        let mut pr_vis_cache: BTreeMap<PullRequestNumber, bool> = BTreeMap::new();
         let mut attachments_count = 0_usize;
         for att in &all_attachments {
             check_live(request)?;
             if !att.is_live() {
+                continue;
+            }
+            let target_pr = match att.target {
+                AttachmentTarget::PullRequest(n)
+                | AttachmentTarget::PullRequestComment {
+                    pull_request: n, ..
+                } => Some(n),
+                AttachmentTarget::Issue(_) | AttachmentTarget::IssueComment { .. } => None,
+            };
+            if let Some(pr_num) = target_pr
+                && !self
+                    .is_pull_request_visible_at(
+                        request,
+                        basis,
+                        pr_num,
+                        &pr_visible,
+                        &mut pr_vis_cache,
+                    )
+                    .await?
+            {
                 continue;
             }
             attachments_count += 1;
@@ -1622,6 +1649,7 @@ impl OneNode {
     async fn build_graph_007_agent_coordination(
         &self,
         request: &NodeRequestContext,
+        selected: &crate::MaterializedAdmission,
         basis: &PublicationBasis,
         ref_visible: &(impl Fn(&RefName) -> bool + Sync),
         limits: GraphLimits,
@@ -1664,6 +1692,12 @@ impl OneNode {
             }
         }
 
+        let pr_visible = |source: &RefName, target: &RefName| -> bool {
+            ref_visible(source) && ref_visible(target)
+        };
+        let mut pr_vis_cache: BTreeMap<PullRequestNumber, bool> = BTreeMap::new();
+        let mut visible_objects: Option<BTreeSet<GitOid>> = None;
+
         let issue_page = issues::read_page_at(
             &self.authority,
             request.authority(),
@@ -1692,12 +1726,35 @@ impl OneNode {
                         acc.ensure_node("issue", &format!("issue:{}", n.get()))?
                     }
                     CrossReferenceTarget::PullRequest(n) => {
+                        if !self
+                            .is_pull_request_visible_at(
+                                request,
+                                basis,
+                                *n,
+                                &pr_visible,
+                                &mut pr_vis_cache,
+                            )
+                            .await?
+                        {
+                            continue;
+                        }
                         acc.ensure_node("pull_request", &format!("pr:{}", n.get()))?
                     }
                     CrossReferenceTarget::Discussion(n) => {
                         acc.ensure_node("discussion", &format!("discussion:{}", n.get()))?
                     }
                     CrossReferenceTarget::Commit(oid) => {
+                        let visible = match &visible_objects {
+                            Some(set) => set,
+                            None => {
+                                let computed =
+                                    self.collect_visible_objects(request, selected, ref_visible)?;
+                                visible_objects.insert(computed)
+                            }
+                        };
+                        if !visible.contains(oid) {
+                            continue;
+                        }
                         acc.ensure_node("commit", &oid.to_string())?
                     }
                 };
@@ -1705,9 +1762,6 @@ impl OneNode {
             }
         }
 
-        let pr_visible = |source: &RefName, target: &RefName| -> bool {
-            ref_visible(source) && ref_visible(target)
-        };
         let pr_page = pull_request::read_page_at(
             &self.authority,
             request.authority(),
@@ -1846,6 +1900,7 @@ impl OneNode {
         let mut unverified_placements_excluded = 0_usize;
         let mut covered_objects: BTreeSet<GitOid> = BTreeSet::new();
         let mut manifest_nodes: BTreeMap<String, GraphNodeId> = BTreeMap::new();
+        let mut hidden_only_manifests: BTreeSet<String> = BTreeSet::new();
 
         let manifest_limits = ManifestLimits {
             max_namespace_bytes: 256,
@@ -1872,6 +1927,18 @@ impl OneNode {
                     &manifest_limits,
                 ) {
                     Ok(manifest) => {
+                        let visible_entries: Vec<GitOid> = manifest
+                            .entries()
+                            .iter()
+                            .map(|entry| entry.object_identity())
+                            .filter(|oid| closure_objects.contains(oid))
+                            .collect();
+                        if visible_entries.is_empty() {
+                            // Never disclose existence or failure-domain placement of
+                            // segments containing exclusively hidden-ref objects.
+                            hidden_only_manifests.insert(hex_digest.to_owned());
+                            continue;
+                        }
                         verified_manifests += 1;
                         let seg_node =
                             acc.ensure_node("segment_manifest", &format!("segment:{hex_digest}"))?;
@@ -1884,11 +1951,7 @@ impl OneNode {
                                 acc.ensure_node("failure_domain", &format!("domain:{domain}"))?;
                             acc.add_edge(seg_node, dom_node, 1, "placed_in_domain")?;
                         }
-                        for entry in manifest.entries() {
-                            let oid = entry.object_identity();
-                            if !closure_objects.contains(&oid) {
-                                continue;
-                            }
+                        for oid in visible_entries {
                             covered_objects.insert(oid);
                             let obj_node = acc.ensure_node("object", &format!("object:{oid}"))?;
                             acc.add_edge(seg_node, obj_node, 1, "segment_contains_object")?;
@@ -1910,6 +1973,9 @@ impl OneNode {
                 let Some(hex_digest) = name.strip_suffix(".rq") else {
                     continue;
                 };
+                if hidden_only_manifests.contains(hex_digest) {
+                    continue;
+                }
                 if parse_manifest_id_hex(hex_digest).is_err() {
                     unverified_placements_excluded += 1;
                     continue;
@@ -2354,6 +2420,37 @@ impl OneNode {
             }
         }
         None
+    }
+
+    async fn is_pull_request_visible_at(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        number: PullRequestNumber,
+        pr_visible: &(impl Fn(&RefName, &RefName) -> bool + Sync),
+        cache: &mut BTreeMap<PullRequestNumber, bool>,
+    ) -> Result<bool, GraphViewRefusal> {
+        if let Some(&cached) = cache.get(&number) {
+            return Ok(cached);
+        }
+        let cancelled = || check_live(request).is_err();
+        let page = pull_request::read_page_at(
+            &self.authority,
+            request.authority(),
+            basis,
+            number.get().saturating_sub(1),
+            1,
+            pr_visible,
+            &cancelled,
+        )
+        .await
+        .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
+        let visible = page
+            .pull_requests
+            .first()
+            .is_some_and(|view| view.number == number);
+        cache.insert(number, visible);
+        Ok(visible)
     }
 
     fn collect_visible_objects(
