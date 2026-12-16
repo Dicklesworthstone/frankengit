@@ -56,7 +56,10 @@ use fgit_node::releases_attachments::{
 };
 use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
 use fgit_node::storage_maintenance::NodeGcOptions;
-use fgit_node::{CanonicalDeployKeyAuthorizer, LoopbackReceiveSession, NodeConfig, OneNode};
+use fgit_node::{
+    CanonicalDeployKeyAuthorizer, GitDaemonSessionTimeout, LoopbackReceiveSession, NodeConfig,
+    OneNode,
+};
 use fgit_ssh::command::SshGitService;
 use fgit_ssh::{AuthRefusal, SshCommandAuthorizer, StaticDeployKeyAuthorizer};
 use fgit_types::{
@@ -1910,11 +1913,16 @@ fn paginated_gc_and_deletion_exceed_former_65536_object_physical_scan_cap() {
         }
     }
 
+    // Use a command-sized 120 s deadline rather than the 15 s Database default
+    // (`request_context()`) so 66,000-object paginated GC sweeps never flake
+    // `Cancelled` on loaded hosts (matching `fg gc` via `command_request_context`).
+    let gc_timeout = GitDaemonSessionTimeout::try_new(Duration::from_secs(120)).unwrap();
+
     // 1. Dry-run paginated GC across all 66,000+ objects MUST succeed with >= 17 pages (no PhysicalInventoryLimitExceeded!).
     let dry = node
         .runtime()
         .block_on(node.run_gc_in(
-            &node.request_context(),
+            &node.command_request_context(Some(gc_timeout)),
             NodeGcOptions {
                 apply: false,
                 grace_generations: 0,
@@ -1937,7 +1945,7 @@ fn paginated_gc_and_deletion_exceed_former_65536_object_physical_scan_cap() {
     let applied = node
         .runtime()
         .block_on(node.run_gc_in(
-            &node.request_context(),
+            &node.command_request_context(Some(gc_timeout)),
             NodeGcOptions {
                 apply: true,
                 grace_generations: 0,
@@ -1977,7 +1985,7 @@ fn paginated_gc_and_deletion_exceed_former_65536_object_physical_scan_cap() {
     let g1 = node
         .runtime()
         .block_on(node.run_gc_in(
-            &node.request_context(),
+            &node.command_request_context(Some(gc_timeout)),
             NodeGcOptions {
                 apply: true,
                 grace_generations: 1,
@@ -2004,7 +2012,7 @@ fn paginated_gc_and_deletion_exceed_former_65536_object_physical_scan_cap() {
     let g2 = node
         .runtime()
         .block_on(node.run_gc_in(
-            &node.request_context(),
+            &node.command_request_context(Some(gc_timeout)),
             NodeGcOptions {
                 apply: true,
                 grace_generations: 1,
