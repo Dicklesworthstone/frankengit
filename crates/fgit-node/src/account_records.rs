@@ -2653,6 +2653,15 @@ impl OneNode {
                 }
                 continue;
             }
+            if self
+                .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[account.principal])
+                .await?
+            {
+                for key in account.ssh_keys.values() {
+                    owner_revoked_keys.insert(key.public_key);
+                }
+                continue;
+            }
             if !account.lifecycle.permits_writes() {
                 owner_read_only = true;
             }
@@ -2690,6 +2699,12 @@ impl OneNode {
                 if !dk.is_active()
                     || rows.contains_key(&dk.public_key)
                     || owner_revoked_keys.contains(&dk.public_key)
+                {
+                    continue;
+                }
+                if self
+                    .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[dk.principal])
+                    .await?
                 {
                     continue;
                 }

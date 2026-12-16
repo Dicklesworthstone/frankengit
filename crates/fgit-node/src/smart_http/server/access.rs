@@ -393,6 +393,55 @@ pub(super) fn read_live_access_and_owner_context(
     result.map_err(|_| Status::Unavailable)
 }
 
+/// Check live canonical `PrincipalLifecycleStatus::Deprovisioned` state for
+/// `principal` against `profile.identity_lanes()` so restored/stale file or
+/// static HTTP credentials cannot resurrect a deprovisioned principal.
+pub(super) fn is_principal_deprovisioned(
+    profile: &Profile,
+    principal: PrincipalId,
+    transport_deadline: &GitDaemonSessionDeadline,
+) -> Result<bool, Status> {
+    if !identity_authority_exists(profile) {
+        return Ok(false);
+    }
+    let deadline =
+        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+    let lanes = profile.identity_lanes();
+    let node = lanes
+        .lease_with_cancel(&|| !deadline.expired() && !transport_deadline.expired())
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+            _ => Status::Unavailable,
+        })?;
+    let context = node.session_request_context(&deadline);
+    let result = drive_request_while(
+        &node,
+        &context,
+        node.is_any_principal_deprovisioned_in(&context, &[principal]),
+        &mut || !deadline.expired() && !transport_deadline.expired(),
+    );
+    drop(context);
+    let cleanup = if result.is_ok() {
+        lanes.restore(node)
+    } else {
+        node.shutdown()
+    };
+    if let Err(error) = cleanup {
+        super::log_cleanup(&error);
+        return Err(Status::Unavailable);
+    }
+    result.map_err(|_| Status::Unavailable)
+}
+
+fn is_agent_bearer(authorization: &str) -> bool {
+    authorization
+        .split_once(' ')
+        .is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && token.starts_with(crate::agent_credentials::TOKEN_PREFIX)
+        })
+}
+
 fn inspect_agent_sponsor(
     profile: &Profile,
     bearer_token: &str,
@@ -460,6 +509,18 @@ pub(super) fn enforce_route_access(
         read_live_access_and_owner_context(profile, transport_deadline)?;
     if effective_visibility(ownership.as_ref(), access.as_ref()).is_none() {
         // Legacy uncontrolled repository (no canonical ownership or access).
+        // Even without canonical ownership/visibility records, a restored or
+        // stale file/static HTTP credential for a canonically deprovisioned
+        // principal must fail closed with 401 Unauthorized.
+        if !canonical_authenticated
+            && identity_authority_exists(profile)
+            && let Some(auth) = envelope.authorization()
+            && !is_agent_bearer(auth)
+            && let Ok(grant) = profile.credentials.authenticate_head(Some(auth), raw_head)
+            && is_principal_deprovisioned(profile, grant.principal, transport_deadline)?
+        {
+            return Err(Status::Unauthorized);
+        }
         return Ok(RouteAccessOutcome::Continue(None));
     }
 
@@ -486,6 +547,9 @@ pub(super) fn enforce_route_access(
     } else if let Some(auth) = envelope.authorization() {
         match profile.credentials.authenticate_head(Some(auth), raw_head) {
             Ok(grant) => {
+                if is_principal_deprovisioned(profile, grant.principal, transport_deadline)? {
+                    return Err(Status::Unauthorized);
+                }
                 let principal = grant.principal;
                 file_grant = Some(grant);
                 Some(principal)

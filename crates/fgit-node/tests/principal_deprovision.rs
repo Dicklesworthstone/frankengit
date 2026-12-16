@@ -2206,3 +2206,481 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
     repo_b.shutdown().unwrap();
     id_node.shutdown().unwrap();
 }
+
+#[test]
+fn deprovisioned_principal_cannot_be_resurrected_via_stale_fallback_files_split_deploy_keys_or_ssh_export()
+ {
+    use fgit_identity::deploy_key::DeployKeyRefusal;
+    use fgit_ssh::AuthRefusal;
+
+    const ID_REPO: RepositoryId = RepositoryId::from_bytes([0x60; 16]);
+    const PRIV_REPO: RepositoryId = RepositoryId::from_bytes([0x61; 16]);
+    const PUB_REPO: RepositoryId = RepositoryId::from_bytes([0x62; 16]);
+    const UNCONTROLLED_REPO: RepositoryId = RepositoryId::from_bytes([0x63; 16]);
+    const PRIV_ROUTE: &str = "/acme/priv-fallback.git";
+    const PUB_ROUTE: &str = "/acme/pub-fallback.git";
+    const UNCONTROLLED_ROUTE: &str = "/acme/uncontrolled-fallback.git";
+    const ABSENT_ROUTE: &str = "/acme/absent-fallback.git";
+
+    let raw_http = |addr: SocketAddr, path: &str, bearer: Option<&str>| -> (u16, Vec<u8>, String) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let auth_line = match bearer {
+            Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+            None => String::new(),
+        };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_line}Content-Length: 0\r\nConnection: close\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, b)| b.to_owned());
+        (status, raw, body)
+    };
+
+    let dir = TempDir::new("fallback-resurrection").unwrap();
+    let fmt = GitHashAlgorithm::Sha1;
+    let limits = AdmissionLimits::default();
+
+    let id_root = dir.path().join("id");
+    let priv_root = dir.path().join("priv");
+    let pub_root = dir.path().join("pub");
+    let unc_root = dir.path().join("uncontrolled");
+
+    let id_node = init_serving_node(&id_root, ID_REPO, fmt);
+    let priv_node = init_serving_node(&priv_root, PRIV_REPO, fmt);
+    let pub_node = init_serving_node(&pub_root, PUB_REPO, fmt);
+    let unc_node = init_serving_node(&unc_root, UNCONTROLLED_REPO, fmt);
+
+    let alice_acct_ssh = test_pubkey(0xA1);
+    let bob_acct_ssh = test_pubkey(0xB1);
+    let alice_dk_pk = test_pubkey(0xA2);
+    let bob_dk_pk = test_pubkey(0xB2);
+    let alice_fb_pk = test_pubkey(0xA3);
+    let bob_fb_pk = test_pubkey(0xB3);
+
+    // 1. Provision Alice (owner) & Bob (Write collaborator) in shared identity authority.
+    let id_req = id_node.request_context();
+    id_node.runtime().block_on(async {
+        for (num, principal, handle, ssh_pk) in [
+            (1_u64, ALICE, "alice", alice_acct_ssh),
+            (2_u64, BOB, "bob", bob_acct_ssh),
+        ] {
+            let (_, out) = id_node
+                .admit_account_durable_in(
+                    &id_req,
+                    &op_session(ADMIN, &format!("create-acct-{num}")),
+                    &AccountCommand {
+                        number: AccountNumber::try_new(num).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: AccountAction::Create {
+                            principal,
+                            kind: AccountKind::Human,
+                            identity: AccountIdentityKey::OperatorHandle {
+                                handle: handle.to_owned(),
+                            },
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+            let (_, out) = id_node
+                .admit_account_durable_in(
+                    &id_req,
+                    &op_session(ADMIN, &format!("add-ssh-{num}")),
+                    &AccountCommand {
+                        number: AccountNumber::try_new(num).unwrap(),
+                        expected_version: ExpectedVersion::Exactly(
+                            fgit_forge::AggregateVersion::FIRST,
+                        ),
+                        action: AccountAction::AddSshKey {
+                            key_id: 1,
+                            public_key: ssh_pk,
+                            label: format!("{handle}-ssh"),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+        // Assign PRIV_REPO (Private) & PUB_REPO (Public) to Alice, grant Bob Write on both.
+        // Intentionally leave UNCONTROLLED_REPO unassigned (no ownership/access record).
+        for (repo, route, key) in [
+            (PRIV_REPO, PRIV_ROUTE, "own-priv"),
+            (PUB_REPO, PUB_ROUTE, "own-pub"),
+        ] {
+            let (_, out) = id_node
+                .assign_repository_owner_in(
+                    &id_req,
+                    &op_session(ADMIN, key),
+                    repo,
+                    AccountNumber::FIRST,
+                    route.into(),
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+            let (_, out) = id_node
+                .grant_repository_collaborator_in(
+                    &id_req,
+                    &op_session(ALICE, &format!("grant-bob-{key}")),
+                    repo,
+                    AccountNumber::try_new(2).unwrap(),
+                    CollaboratorPermission::Write,
+                    None,
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+        let (_, out) = id_node
+            .set_repository_visibility_in(
+                &id_req,
+                &op_session(ALICE, "pub-vis"),
+                PUB_REPO,
+                RepositoryVisibility::Public,
+                None,
+                limits,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    });
+    drop(id_req);
+
+    // 2. Plant repo-local canonical deploy keys on priv_node for Alice and Bob.
+    let priv_req = priv_node.request_context();
+    priv_node.runtime().block_on(async {
+        for (num, principal, pk, label) in [
+            (1_u64, ALICE, alice_dk_pk, "alice-dk"),
+            (2_u64, BOB, bob_dk_pk, "bob-dk"),
+        ] {
+            let (_, out) = priv_node
+                .admit_deploy_key_durable_in(
+                    &priv_req,
+                    &op_session(ADMIN, label),
+                    &DeployKeyCommand {
+                        number: DeployKeyNumber::try_new(num).unwrap(),
+                        expected_version: ExpectedVersion::NewStream,
+                        action: DeployKeyAction::Create {
+                            principal,
+                            public_key: pk,
+                            scope_bits: DEPLOY_KEY_SCOPE_ALL,
+                            ref_scope_spec: "all".to_owned(),
+                            label: label.to_owned(),
+                        },
+                    },
+                    limits,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        }
+    });
+    drop(priv_req);
+
+    // 3. Write stale/restored fallback SSH deploy-keys file and HTTP credentials files
+    //    containing BOTH Alice and Bob (intentionally NOT passed to deprovision!).
+    let ssh_fallback_path = dir.path().join("stale_ssh_deploy_keys");
+    let ssh_fallback_body = format!(
+        "frankengit-ssh-deploy-keys-v2\n{} {} read,write all\n{} {} read,write all\n",
+        hex_bytes(&alice_fb_pk),
+        ALICE,
+        hex_bytes(&bob_fb_pk),
+        BOB,
+    );
+    write_private_derived_file_atomic(&ssh_fallback_path, ssh_fallback_body.as_bytes()).unwrap();
+
+    let alice_http_tok = "a".repeat(64);
+    let bob_http_tok = "b".repeat(64);
+    let write_http_creds = |name: &str, node: &OneNode| -> PathBuf {
+        let p = dir.path().join(name);
+        let body = format!(
+            "frankengit-http-credentials-v1 {} {} {}\n{} {} read\n{} {} read\n",
+            TENANT,
+            node.repository_id(),
+            node.repository_incarnation_id(),
+            hex_bytes(&sha256_digest(alice_http_tok.as_bytes())),
+            ALICE,
+            hex_bytes(&sha256_digest(bob_http_tok.as_bytes())),
+            BOB,
+        );
+        write_private_derived_file_atomic(&p, body.as_bytes()).unwrap();
+        p
+    };
+    let priv_creds = write_http_creds("priv.creds", &priv_node);
+    let pub_creds = write_http_creds("pub.creds", &pub_node);
+    let unc_creds = write_http_creds("unc.creds", &unc_node);
+
+    let id_cfg = IdentityAuthorityConfig {
+        storage_root: id_root.clone(),
+        tenant_id: TENANT,
+        repository_id: ID_REPO,
+        object_format: fmt,
+        expected_incarnation: None,
+    };
+
+    // Build SSH CanonicalDeployKeyAuthorizer with fallback file AND `.with_identity_authority`.
+    let fallback_auth = Arc::new(
+        FileDeployKeyAuthorizer::try_new(ssh_fallback_path, PRIV_REPO, PRIV_REPO).unwrap(),
+    );
+    let ssh_auth = CanonicalDeployKeyAuthorizer::new(
+        NodeConfig::new(priv_root.clone(), TENANT, PRIV_REPO).with_object_format(fmt),
+        PRIV_REPO,
+        PRIV_REPO,
+        Some(fallback_auth),
+    )
+    .with_identity_authority(id_cfg.clone());
+
+    // Start live multi-repo Smart HTTP server mounting all three repos.
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let route_priv =
+        HttpRepositoryRoute::try_new(PRIV_ROUTE.into(), &priv_node, &priv_creds, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_pub = HttpRepositoryRoute::try_new(PUB_ROUTE.into(), &pub_node, &pub_creds, services)
+        .unwrap()
+        .with_identity_authority(id_cfg.clone());
+    let route_unc =
+        HttpRepositoryRoute::try_new(UNCONTROLLED_ROUTE.into(), &unc_node, &unc_creds, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        let res = priv_node.serve_http_repositories_until_stopped(
+            &listener,
+            4,
+            vec![route_priv, route_pub, route_unc],
+            &|| Ok(stop_srv.load(Ordering::Acquire)),
+        );
+        let _ = priv_node.shutdown();
+        let _ = pub_node.shutdown();
+        let _ = unc_node.shutdown();
+        res
+    });
+
+    // === BEFORE DEPROVISION: prove BOTH Alice & Bob work across every surface ===
+    assert_eq!(
+        ssh_auth
+            .authorize_command(&alice_dk_pk, PRIV_REPO, SshGitService::UploadPack)
+            .unwrap(),
+        ALICE
+    );
+    assert_eq!(
+        ssh_auth
+            .authorize_command(&alice_fb_pk, PRIV_REPO, SshGitService::UploadPack)
+            .unwrap(),
+        ALICE
+    );
+    assert_eq!(
+        ssh_auth
+            .authorize_command(&bob_dk_pk, PRIV_REPO, SshGitService::UploadPack)
+            .unwrap(),
+        BOB
+    );
+    assert_eq!(
+        ssh_auth
+            .authorize_command(&bob_fb_pk, PRIV_REPO, SshGitService::UploadPack)
+            .unwrap(),
+        BOB
+    );
+    for route in [PRIV_ROUTE, PUB_ROUTE, UNCONTROLLED_ROUTE] {
+        let path = format!("{route}/info/refs?service=git-upload-pack");
+        assert_eq!(raw_http(addr, &path, Some(&alice_http_tok)).0, 200);
+        assert_eq!(raw_http(addr, &path, Some(&bob_http_tok)).0, 200);
+    }
+    let (disc_alice_before, _, disc_alice_body) =
+        raw_http(addr, "/api/v1/repositories", Some(&alice_http_tok));
+    assert_eq!(disc_alice_before, 200);
+    assert!(disc_alice_body.contains(PRIV_ROUTE));
+    assert!(disc_alice_body.contains(PUB_ROUTE));
+    assert!(disc_alice_body.contains(UNCONTROLLED_ROUTE));
+
+    // === DEPROVISION ALICE in shared identity authority ONLY (leaving stale files & priv_node untouched) ===
+    let id_req = id_node.request_context();
+    let deprov = id_node
+        .runtime()
+        .block_on(id_node.deprovision_principal_in(
+            &id_req,
+            &op_session(ADMIN, "deprov-alice-fallback-test"),
+            &DeprovisionPrincipalRequest {
+                target_principal: ALICE,
+                reason: "fallback resurrection test".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
+            },
+            limits,
+        ))
+        .unwrap();
+    assert!(deprov.receipt.is_complete());
+
+    // === IMMEDIATELY AFTER DEPROVISION: ZERO RESURRECTION FOR ALICE, ALL BOB TWINS PERMITTED ===
+    // 1. SSH: split-authority repo-local deploy key AND stale fallback file deploy key BOTH fail closed with Revoked!
+    assert_eq!(
+        ssh_auth.authorize_command(&alice_dk_pk, PRIV_REPO, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked)),
+        "split-authority repo-local canonical deploy key for deprovisioned Alice must fail closed"
+    );
+    assert_eq!(
+        ssh_auth.authorize_command(&alice_fb_pk, PRIV_REPO, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked)),
+        "stale fallback file SSH deploy key for deprovisioned Alice must fail closed"
+    );
+    assert_eq!(
+        ssh_auth
+            .authorize_command(&bob_dk_pk, PRIV_REPO, SshGitService::UploadPack)
+            .unwrap(),
+        BOB,
+        "active Bob canonical deploy key permitted twin"
+    );
+    assert_eq!(
+        ssh_auth
+            .authorize_command(&bob_fb_pk, PRIV_REPO, SshGitService::UploadPack)
+            .unwrap(),
+        BOB,
+        "active Bob fallback file SSH deploy key permitted twin"
+    );
+
+    // 2. HTTP: stale file HTTP token for Alice refused 401 on Private (byte-identical to absent!),
+    //    Public (no silent fallback to anonymous read!), Uncontrolled, AND /api/v1/repositories!
+    let (priv_st, priv_raw, _) = raw_http(
+        addr,
+        &format!("{PRIV_ROUTE}/info/refs?service=git-upload-pack"),
+        Some(&alice_http_tok),
+    );
+    let (absent_st, absent_raw, _) = raw_http(
+        addr,
+        &format!("{ABSENT_ROUTE}/info/refs?service=git-upload-pack"),
+        Some(&alice_http_tok),
+    );
+    assert_eq!(priv_st, 401);
+    assert_eq!(absent_st, 401);
+    assert_eq!(
+        priv_raw, absent_raw,
+        "deprovisioned Alice file token on private repo must match absent route byte-for-byte"
+    );
+    assert_eq!(
+        raw_http(
+            addr,
+            &format!("{PUB_ROUTE}/info/refs?service=git-upload-pack"),
+            Some(&alice_http_tok),
+        )
+        .0,
+        401,
+        "deprovisioned Alice file token on public repo must refuse 401, not fall back to anonymous"
+    );
+    assert_eq!(
+        raw_http(
+            addr,
+            &format!("{PUB_ROUTE}/info/refs?service=git-upload-pack"),
+            None,
+        )
+        .0,
+        200,
+        "anonymous read permitted twin on public repo must remain 200"
+    );
+    assert_eq!(
+        raw_http(
+            addr,
+            &format!("{UNCONTROLLED_ROUTE}/info/refs?service=git-upload-pack"),
+            Some(&alice_http_tok),
+        )
+        .0,
+        401,
+        "deprovisioned Alice file token on uncontrolled repo must refuse 401"
+    );
+    let (disc_alice_after, _, disc_alice_after_body) =
+        raw_http(addr, "/api/v1/repositories", Some(&alice_http_tok));
+    assert_eq!(
+        disc_alice_after, 401,
+        "deprovisioned Alice file token on /api/v1/repositories must refuse 401: {disc_alice_after_body}"
+    );
+
+    // Permitted twins for Bob across every HTTP surface & discovery!
+    for route in [PRIV_ROUTE, PUB_ROUTE, UNCONTROLLED_ROUTE] {
+        let path = format!("{route}/info/refs?service=git-upload-pack");
+        let (st, _, body) = raw_http(addr, &path, Some(&bob_http_tok));
+        assert_eq!(st, 200, "active Bob file token on {route}: {body}");
+    }
+    let (disc_bob_after, _, disc_bob_body) =
+        raw_http(addr, "/api/v1/repositories", Some(&bob_http_tok));
+    assert_eq!(disc_bob_after, 200);
+    assert!(disc_bob_body.contains(PRIV_ROUTE));
+    assert!(disc_bob_body.contains(PUB_ROUTE));
+    assert!(disc_bob_body.contains(UNCONTROLLED_ROUTE));
+
+    // 3. SSH derived-file export (`render_ssh_deploy_keys_v2_in`) excludes deprovisioned Alice
+    //    for BOTH account SSH keys and repo-local deploy keys while retaining active Bob!
+    let exported_id_ssh = id_node
+        .runtime()
+        .block_on(id_node.render_ssh_deploy_keys_v2_in(&id_req, PRIV_REPO))
+        .unwrap();
+    assert!(
+        !exported_id_ssh.contains(&hex_bytes(&alice_acct_ssh)),
+        "deprovisioned owner Alice's account SSH key must be omitted from SSH export: {exported_id_ssh}"
+    );
+    let mut priv_export_node = OneNode::open_existing(
+        NodeConfig::new(priv_root, TENANT, PRIV_REPO)
+            .with_object_format(fmt)
+            .with_identity_authority(id_cfg),
+    )
+    .unwrap();
+    priv_export_node
+        .bring_into_service_at_current_head()
+        .unwrap();
+    let priv_export_req = priv_export_node.request_context();
+    let exported_dk_ssh = priv_export_node
+        .runtime()
+        .block_on(priv_export_node.render_ssh_deploy_keys_v2_in(&priv_export_req, PRIV_REPO))
+        .unwrap();
+    assert!(
+        !exported_dk_ssh.contains(&hex_bytes(&alice_dk_pk)),
+        "deprovisioned Alice's deploy key must be omitted from SSH export: {exported_dk_ssh}"
+    );
+    assert!(
+        exported_dk_ssh.contains(&hex_bytes(&bob_dk_pk)),
+        "active Bob's deploy key permitted twin must remain in SSH export: {exported_dk_ssh}"
+    );
+
+    drop(priv_export_req);
+    priv_export_node.shutdown().unwrap();
+    drop(id_req);
+    drop(ssh_auth);
+    stop_flag.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server_handle.join().unwrap();
+    id_node.shutdown().unwrap();
+}

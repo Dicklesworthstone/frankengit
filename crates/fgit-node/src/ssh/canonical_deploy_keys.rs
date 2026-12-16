@@ -212,6 +212,41 @@ impl CanonicalDeployKeyAuthorizer {
         }
         outcome
     }
+
+    fn check_principal_not_deprovisioned_in_lanes(
+        lanes: &NodeLanes,
+        principal: PrincipalId,
+    ) -> Result<(), AuthRefusal> {
+        let node = lanes
+            .lease()
+            .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
+        let request = node.request_context();
+        let outcome = node
+            .runtime()
+            .block_on(node.is_any_principal_deprovisioned_in(&request, &[principal]));
+        drop(request);
+        let cleanup = if outcome.is_ok() {
+            lanes.restore(node)
+        } else {
+            node.shutdown()
+        };
+        if let Err(error) = cleanup {
+            eprintln!("SSH canonical principal-deprovision cleanup failed: {error}");
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
+        let deprovisioned = outcome.map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        if deprovisioned {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+        }
+        Ok(())
+    }
+
+    fn check_principal_not_deprovisioned(&self, principal: PrincipalId) -> Result<(), AuthRefusal> {
+        if let Some(identity_lanes) = &self.identity_lanes {
+            Self::check_principal_not_deprovisioned_in_lanes(identity_lanes, principal)?;
+        }
+        Self::check_principal_not_deprovisioned_in_lanes(&self.lanes, principal)
+    }
 }
 
 impl Drop for CanonicalDeployKeyAuthorizer {
@@ -258,12 +293,17 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
             Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)) => {}
             Err(other) => return Err(other),
         }
-        // 2. Check repository-local canonical deploy keys, enforcing the owning
-        //    account's canonical lifecycle against pooled `identity_lanes` when
-        //    identity state lives in a separate authority store.
+        // 2. Check repository-local canonical deploy keys, enforcing principal
+        //    deprovisioning and the owning account's canonical lifecycle
+        //    against pooled `identity_lanes` when identity state lives in a
+        //    separate authority store.
         match self.check_deploy_keys(authenticated_key, repository_id, service) {
             Ok(grant) => {
-                if self.identity_lanes.is_some() {
+                if let Some(identity_lanes) = &self.identity_lanes {
+                    Self::check_principal_not_deprovisioned_in_lanes(
+                        identity_lanes,
+                        grant.principal(),
+                    )?;
                     self.check_owner_lifecycle(service)?;
                 }
                 Ok(grant)
@@ -275,8 +315,10 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
                         repository_id,
                         service,
                     )?;
-                    // File-based / static deploy keys for an owned repository
-                    // must also honor the owner's ReadOnly/Closing/Deleted state.
+                    // Restored/stale file-based or static deploy keys must
+                    // never resurrect a canonically deprovisioned principal,
+                    // and must honor the owner's ReadOnly/Closing/Deleted state.
+                    self.check_principal_not_deprovisioned(grant.principal())?;
                     self.check_owner_lifecycle(service)?;
                     Ok(grant)
                 } else {

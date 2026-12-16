@@ -360,9 +360,10 @@ pub(super) fn authenticate_routes<'a>(
                 );
                 let (ownership, access, owner_account) =
                     super::access::read_live_access_and_owner_context(profile, &deadline)?;
-                if owner_account
-                    .as_ref()
-                    .is_some_and(|owner| owner.lifecycle.is_deleted())
+                if super::access::is_principal_deprovisioned(profile, grant.principal, &deadline)?
+                    || owner_account
+                        .as_ref()
+                        .is_some_and(|owner| owner.lifecycle.is_deleted())
                     || !evaluate_repository_access(
                         ownership.as_ref(),
                         access.as_ref(),
