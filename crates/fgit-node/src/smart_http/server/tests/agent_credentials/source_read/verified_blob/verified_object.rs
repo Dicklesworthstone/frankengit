@@ -290,8 +290,8 @@ fn sponsored_object_proofs_keep_exact_egress_deadline_and_current_revocation_bou
         GitDaemonSessionWorkScaling::FLAT,
     );
     elapsed.started = std::time::Instant::now()
-        - node.git_daemon_session_timeout.duration()
-        - Duration::from_secs(1);
+        .checked_sub(node.git_daemon_session_timeout.duration() + Duration::from_secs(1))
+        .unwrap();
     assert_eq!(
         source::execute(
             &node,

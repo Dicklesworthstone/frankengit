@@ -26,7 +26,10 @@ fn upload_fabric_time_is_greeting_anchored_and_bounded_by_both_clocks() {
     // Reading a slow greeting consumed all but two seconds of the Database
     // allowance before the first context is minted. Transport ingress and
     // selected bytes never count as delivered canonical reads.
-    deadline.started -= base.checked_sub(Duration::from_secs(2)).unwrap();
+    deadline.started = deadline
+        .started
+        .checked_sub(base.checked_sub(Duration::from_secs(2)).unwrap())
+        .unwrap();
     deadline.note_admitted(1_000_000);
     assert!(deadline.note_selected_upload_work(20_000_000));
     let request = node.upload_request_context(&deadline);

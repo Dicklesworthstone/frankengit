@@ -530,14 +530,14 @@ fn malformed_check_history_refuses_before_unrelated_selector_filtering() {
                 0 => event.version = AggregateVersion::try_new(2).unwrap(),
                 1 => {
                     event.aggregate =
-                        AggregateId::WorkflowCheck(WorkflowCheckId::from_bytes([0xff; 32]))
+                        AggregateId::WorkflowCheck(WorkflowCheckId::from_bytes([0xff; 32]));
                 }
                 2 => event.aggregate = AggregateId::Issue(fgit_forge::IssueNumber::FIRST),
                 3 => observation_mut(event).record.job.clear(),
                 4 => observation_mut(event).record.evidence.clear(),
                 5 => {
                     observation_mut(event).record.source_ref =
-                        RefName::try_new(b"refs/tags/release").unwrap()
+                        RefName::try_new(b"refs/tags/release").unwrap();
                 }
                 6 => observation_mut(event).record.source_commit = oid(format, '0'),
                 _ => {
@@ -548,7 +548,7 @@ fn malformed_check_history_refuses_before_unrelated_selector_filtering() {
                             GitHashAlgorithm::Sha1
                         },
                         '1',
-                    )
+                    );
                 }
             }
             assert_eq!(

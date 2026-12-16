@@ -172,10 +172,12 @@ fn commitment(kind: GitObjectKind, body: &[u8]) -> [u8; 32] {
 
 /// Independent wire source: generate one record header/body at a time, in the
 /// same native-ID order. The encoder's digest authenticates this actual stream.
+type GeneratedRecord<'a> = Chain<Cursor<Vec<u8>>, Cursor<Cow<'a, [u8]>>>;
+
 struct GeneratedArchive<'a> {
     inventory: &'a Inventory,
     prefix: Cursor<Vec<u8>>,
-    record: Option<Chain<Cursor<Vec<u8>>, Cursor<Cow<'a, [u8]>>>>,
+    record: Option<GeneratedRecord<'a>>,
     opened: &'a Cell<usize>,
 }
 impl<'a> GeneratedArchive<'a> {

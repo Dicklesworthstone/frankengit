@@ -9,8 +9,8 @@ use fgit_schema::json::{self, Value};
 use std::time::Duration;
 
 const UNICODE: LexicalTokenProfile = LexicalTokenProfile::UnicodeWordV1;
-const PATH: &str = "src/K/İ-搜索.rs";
-const SOURCE: &str = "// K İ Привет 搜索\n";
+const PATH: &str = "src/\u{212a}/İ-搜索.rs";
+const SOURCE: &str = "// \u{212a} İ Привет 搜索\n";
 
 fn add_unicode_file(fixture: &mut Fixture) {
     let node = fixture.node();

@@ -500,7 +500,8 @@ mod native {
             let node = self.node();
             let request = node.request_context();
             committed(
-                node.runtime()
+                &node
+                    .runtime()
                     .block_on(node.admit_pull_request_durable_in(
                         &request,
                         &session("open-pull"),
@@ -554,7 +555,8 @@ mod native {
             let node = self.node();
             let request = node.request_context();
             committed(
-                node.runtime()
+                &node
+                    .runtime()
                     .block_on(node.admit_pull_request_comment_durable_in(
                         &request,
                         &session(key),
@@ -573,7 +575,8 @@ mod native {
             let node = self.node();
             let request = node.request_context();
             committed(
-                node.runtime()
+                &node
+                    .runtime()
                     .block_on(node.admit_discussion_durable_in(
                         &request,
                         &session(key),
@@ -587,7 +590,8 @@ mod native {
             let node = self.node();
             let request = node.request_context();
             committed(
-                node.runtime()
+                &node
+                    .runtime()
                     .block_on(node.admit_milestone_durable_in(
                         &request,
                         &session("milestone"),
@@ -637,7 +641,7 @@ mod native {
             IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
         )
     }
-    fn committed(result: (TxId, TerminalOutcome)) {
+    fn committed(result: &(TxId, TerminalOutcome)) {
         assert!(
             matches!(result.1.outcome, DecisionOutcome::Committed { .. }),
             "{result:?}"
@@ -826,7 +830,8 @@ mod native {
         assert!(hidden_review.reviews.is_empty());
 
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_pull_request_durable_in(
                     &request,
                     &session("update-pull"),

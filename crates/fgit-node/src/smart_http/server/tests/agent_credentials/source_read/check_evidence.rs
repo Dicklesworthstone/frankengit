@@ -624,7 +624,7 @@ fn sponsored_failed_check_http_preserves_provenance_output_bound_and_original_de
             &selected,
             session,
             BodyFraming::ContentLength(0),
-            &mut b"",
+            &mut b"".as_slice(),
             HttpLimits::default(),
             maximum,
             &deadline,

@@ -81,7 +81,7 @@ fn queue_event_invalidates_each_semantic_guard_but_not_unrelated_authority_progr
                 DigestAlgorithm::Sha256.id(),
                 CANONICAL_CODEC_VERSION,
                 DigestBytes::try_new(&[16; 32]).unwrap(),
-            )
+            );
         },
     ];
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {

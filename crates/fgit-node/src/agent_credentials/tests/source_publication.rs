@@ -378,18 +378,19 @@ fn source_publication_retains_original_context_and_cannot_refresh_expired_reques
     let mut run = authentication(&node, &token, "bounded-source", SOURCE_PUBLISH);
     let original = node.command_request_context(None);
     original.cancel();
-    let proof = run.source_publication(&node).unwrap();
-    let cancelled = node
-        .runtime()
-        .block_on(node.apply_agent_workspace_bundle_in(
-            &original,
-            &proof,
-            &reference(),
-            base,
-            candidate.candidate_commit,
-            candidate.bundle_bytes(),
-        ))
-        .unwrap_err();
+    let cancelled = {
+        let proof = run.source_publication(&node).unwrap();
+        node.runtime()
+            .block_on(node.apply_agent_workspace_bundle_in(
+                &original,
+                &proof,
+                &reference(),
+                base,
+                candidate.candidate_commit,
+                candidate.bundle_bytes(),
+            ))
+            .unwrap_err()
+    };
     assert!(
         matches!(
             cancelled,
@@ -397,7 +398,6 @@ fn source_publication_retains_original_context_and_cannot_refresh_expired_reques
         ),
         "{cancelled:?}"
     );
-    drop(proof);
     run.constrain_deadline(Instant::now());
     assert!(run.source_publication(&node).is_err());
     assert_eq!(tip(&node), base);
@@ -443,7 +443,7 @@ fn source_deadline_cancels_and_drains_pending_work_in_the_original_longer_contex
             drained.set(true);
             // A valid ordinary publication cannot escape this exact cancelled
             // context when the awaited phase resumes; the future is not dropped.
-            node.apply_workspace_bundle_durable_in(
+            Box::pin(node.apply_workspace_bundle_durable_in(
                 &original,
                 actor(1),
                 b"after-pending-expiry",
@@ -451,7 +451,7 @@ fn source_deadline_cancels_and_drains_pending_work_in_the_original_longer_contex
                 base,
                 candidate.candidate_commit,
                 candidate.bundle_bytes(),
-            )
+            ))
             .await
         }));
     assert!(drained.get(), "the pending operation must be drained");

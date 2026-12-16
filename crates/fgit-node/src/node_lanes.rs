@@ -2040,9 +2040,7 @@ mod tests {
         {
             let flag = Arc::clone(&panicked_once);
             *lanes.before_open_hook.lock().unwrap() = Some(Arc::new(move || {
-                if !flag.swap(true, Ordering::AcqRel) {
-                    panic!("simulated waker panic");
-                }
+                assert!(flag.swap(true, Ordering::AcqRel), "simulated waker panic");
             }));
         }
 

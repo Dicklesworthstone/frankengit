@@ -39,7 +39,7 @@ fn durable_slots(scratch: &Scratch) -> Vec<PathBuf> {
             let entry = entry.unwrap();
             let name = entry.file_name();
             let name = name.to_str().unwrap();
-            if name.starts_with("slot-") && name.ends_with(".rpack") {
+            if name.starts_with("slot-") && name.as_bytes().ends_with(b".rpack") {
                 assert!(entry.file_type().unwrap().is_file());
                 slots.push(entry.path());
             }

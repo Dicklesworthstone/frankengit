@@ -33,15 +33,15 @@ fn witness(file: &mut PlannedFile, channel: ContextChannel, at: usize, expected:
 #[test]
 fn unicode_witnesses_revalidate_original_lengths_and_boundaries_for_content_and_paths() {
     let profile = LexicalTokenProfile::UnicodeWordV1;
-    let bytes = "// K İ 搜索\n".as_bytes();
-    let path = "src/K/İ-搜索.rs".as_bytes();
+    let bytes = "// \u{212a} İ 搜索\n".as_bytes();
+    let path = "src/\u{212a}/İ-搜索.rs".as_bytes();
     let mut planned = file(path, bytes);
     for (channel, source) in [
         (ContextChannel::Content, bytes),
         (ContextChannel::Path, path),
     ] {
         let text = std::str::from_utf8(source).unwrap();
-        for original in ["K", "İ", "搜索"] {
+        for original in ["\u{212a}", "İ", "搜索"] {
             planned
                 .push_with_profile(
                     profile,
@@ -72,7 +72,7 @@ fn unicode_witnesses_revalidate_original_lengths_and_boundaries_for_content_and_
         ("界alpha", 3, 5, "alpha"),
         ("alpha界", 0, 5, "alpha"),
         ("cafe\u{301}", 0, 4, "cafe"),
-        ("K", 0, 1, "k"),
+        ("\u{212a}", 0, 1, "k"),
         ("İ", 0, 3, "i\u{307}"),
     ] {
         let mut planned = file(b"a", source.as_bytes());
@@ -109,7 +109,7 @@ fn unicode_witnesses_revalidate_original_lengths_and_boundaries_for_content_and_
 fn unicode_hydration_keeps_long_original_spellings_of_bounded_query_terms() {
     let profile = LexicalTokenProfile::UnicodeWordV1;
     for (original, query) in [
-        ("K".repeat(43), "k".repeat(43)),
+        ("\u{212a}".repeat(43), "k".repeat(43)),
         ("i\u{307}".repeat(64), "İ".repeat(64)),
     ] {
         assert!(original.len() > 128);

@@ -108,12 +108,11 @@ fn credential(
         ))
         .unwrap()
 }
-fn committed(value: (TxId, TerminalOutcome)) -> (TxId, TerminalOutcome) {
+fn committed(value: &(TxId, TerminalOutcome)) {
     assert!(
         matches!(value.1.outcome, DecisionOutcome::Committed { .. }),
         "{value:?}"
     );
-    value
 }
 fn denied(value: &(TxId, TerminalOutcome), expected: RefusalCode) {
     assert!(
@@ -197,7 +196,8 @@ fn install_administrators(node: &OneNode) {
         },
     };
     committed(
-        node.runtime()
+        &node
+            .runtime()
             .block_on(node.admit_review_protection_durable_in(
                 &request,
                 &operator(actor(1), "install-administrators"),
@@ -216,7 +216,7 @@ fn agent_materialization_preserves_interruption_availability_and_integrity() {
         let scratch = Scratch::new();
         let node = scratch.node(format);
         let token = bearer('a');
-        committed(credential(
+        committed(&credential(
             &node,
             &issue_command(&token, grant(&node)),
             actor(1),
@@ -301,12 +301,8 @@ fn sponsored_issue_rotation_revocation_and_restart_keep_original_canonical_prove
         let original_grant = grant(&node);
         let original_command = issue_command(&original_token, original_grant);
         // Bootstrap is a trusted-local operator action before a policy exists.
-        let issuance = committed(credential(
-            &node,
-            &original_command,
-            actor(1),
-            "issue-original",
-        ));
+        let issuance = credential(&node, &original_command, actor(1), "issue-original");
+        committed(&issuance);
         let run = authentication(&node, &original_token, "agent-opens-issue", ISSUES_WRITE);
         run.check(4096, 8192).unwrap();
         let witness = run.authentication;
@@ -315,7 +311,8 @@ fn sponsored_issue_rotation_revocation_and_restart_keep_original_canonical_prove
         assert_eq!(witness.credential_id(), original_command.id);
         assert_ne!(*witness.run_commitment(), [0; 32]);
         let command = issue(1);
-        let published = committed(publish(&node, &run, "agent-opens-issue", &command));
+        let published = publish(&node, &run, "agent-opens-issue", &command);
+        committed(&published);
         let recorded = provenance(&node, actor(2), "agent-opens-issue");
         assert!(matches!(recorded, PrincipalSnapshotRecord::Agent(_)));
         assert_eq!(recorded.agent_provenance(), Some(&witness));
@@ -345,7 +342,8 @@ fn sponsored_issue_rotation_revocation_and_restart_keep_original_canonical_prove
             expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
             action: AgentCredentialAction::Revoke(original_grant),
         };
-        let revoked = committed(credential(&node, &revocation, actor(3), "revoke-original"));
+        let revoked = credential(&node, &revocation, actor(3), "revoke-original");
+        committed(&revoked);
         let refused = publish(&node, &inflight, "pending-at-revocation", &issue(2));
         denied(&refused, RefusalCode::CapabilityScopeViolation);
         assert_eq!(
@@ -373,7 +371,7 @@ fn sponsored_issue_rotation_revocation_and_restart_keep_original_canonical_prove
 
         let replacement_token = bearer('b');
         let replacement = issue_command(&replacement_token, original_grant);
-        committed(credential(
+        committed(&credential(
             &node,
             &replacement,
             actor(1),
@@ -441,7 +439,7 @@ fn canonical_binding_current_administrators_and_identity_roles_refuse_forbidden_
     let node = scratch.node(GitHashAlgorithm::Sha256);
     let valid_grant = grant(&node);
     let command = issue_command(&bearer('a'), valid_grant);
-    committed(credential(&node, &command, actor(1), "bootstrap"));
+    committed(&credential(&node, &command, actor(1), "bootstrap"));
     for (index, (changed, expected_code)) in [
         (
             AgentCredentialGrant {
@@ -553,7 +551,7 @@ fn canonical_binding_current_administrators_and_identity_roles_refuse_forbidden_
             .is_err()
     );
     // Another current administrator may revoke, retaining the original sponsor.
-    committed(credential(
+    committed(&credential(
         &node,
         &revoke,
         actor(3),
@@ -575,7 +573,7 @@ fn authentication_enforces_scope_expiry_binding_request_budgets_and_cancellation
     let node = scratch.node(GitHashAlgorithm::Sha1);
     let token = bearer('d');
     let live_grant = grant(&node);
-    committed(credential(
+    committed(&credential(
         &node,
         &issue_command(&token, live_grant),
         actor(1),
@@ -641,7 +639,7 @@ fn authentication_enforces_scope_expiry_binding_request_budgets_and_cancellation
         );
     }
     let live_run = authentication(&node, &token, "live-run-deadline", ISSUES_WRITE);
-    committed(publish(&node, &live_run, "live-run-deadline", &issue(90)));
+    committed(&publish(&node, &live_run, "live-run-deadline", &issue(90)));
     for (operation, input, output) in [
         (PULLS_WRITE, 4096, 8192),
         (0, 4096, 8192),
@@ -699,7 +697,7 @@ fn authentication_enforces_scope_expiry_binding_request_budgets_and_cancellation
             },
         ),
     ] {
-        committed(credential(
+        committed(&credential(
             &node,
             &issue_command(&token, modified),
             actor(1),
@@ -748,7 +746,7 @@ fn adapter_api_keeps_the_original_key_and_only_shortens_request_authority() {
     let scratch = Scratch::new();
     let node = scratch.node(GitHashAlgorithm::Sha256);
     let token = bearer('c');
-    committed(credential(
+    committed(&credential(
         &node,
         &issue_command(&token, grant(&node)),
         actor(1),
@@ -791,7 +789,7 @@ fn history_requests_keep_independent_finite_authority_across_reopen_and_revocati
             ..grant(&node)
         };
         let command = issue_command(&token, original);
-        committed(credential(&node, &command, actor(1), "issue-history"));
+        committed(&credential(&node, &command, actor(1), "issue-history"));
         let mut history = authentication(&node, &token, "read-history", SOURCE_HISTORY_READ);
         for class in OperationClass::ALL {
             assert_eq!(
@@ -841,7 +839,7 @@ fn history_requests_keep_independent_finite_authority_across_reopen_and_revocati
         authentication(&reopened, &token, "reopened-history", SOURCE_HISTORY_READ)
             .check(0, 0)
             .unwrap();
-        committed(credential(
+        committed(&credential(
             &reopened,
             &AgentCredentialCommand {
                 id: command.id,
@@ -878,7 +876,7 @@ fn candidate_requests_bind_native_scope_namespace_budget_and_original_deadline()
         operations: SOURCE_CANDIDATES,
         ..grant(&node)
     };
-    committed(credential(
+    committed(&credential(
         &node,
         &issue_command(&token, candidate),
         actor(1),
@@ -932,7 +930,7 @@ fn mcp_source_bridge_keeps_verified_scope_namespace_sponsorship_and_deadline() {
         let scratch = Scratch::new();
         let mut node = scratch.node(format);
         let token = bearer('a');
-        committed(credential(
+        committed(&credential(
             &node,
             &issue_command(
                 &token,
@@ -1014,7 +1012,7 @@ fn feedback_requests_preserve_explicit_read_authority_across_reopen_and_revocati
             ..grant(&node)
         };
         let command = issue_command(&token, original);
-        committed(credential(&node, &command, actor(1), "issue-feedback"));
+        committed(&credential(&node, &command, actor(1), "issue-feedback"));
 
         // Retain every pre-feedback scope except publication, which requires
         // its own extended source ceiling. No upgrade grants feedback to it.
@@ -1023,7 +1021,7 @@ fn feedback_requests_preserve_explicit_read_authority_across_reopen_and_revocati
             operations: 0x6fff,
             ..original
         };
-        committed(credential(
+        committed(&credential(
             &node,
             &issue_command(&old_token, old),
             actor(1),
@@ -1110,7 +1108,7 @@ fn feedback_requests_preserve_explicit_read_authority_across_reopen_and_revocati
         authentication(&reopened, &token, "reopened-feedback", PULLS_FEEDBACK_READ)
             .check_operation(&reopened, PULLS_FEEDBACK_READ)
             .unwrap();
-        committed(credential(
+        committed(&credential(
             &reopened,
             &AgentCredentialCommand {
                 id: command.id,

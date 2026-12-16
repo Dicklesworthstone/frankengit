@@ -226,12 +226,12 @@ fn waiting_tail_returns_delayed_visible_and_hidden_canonical_progress() {
                 ),
                 async {
                     after_initial_tail_read(&node, previous_hits).await;
-                    node.admit_issue_durable_in(
+                    Box::pin(node.admit_issue_durable_in(
                         &node.request_context(),
                         &session("delayed-wait-close"),
                         &change(1, IssueAction::Close),
                         AdmissionLimits::default(),
-                    )
+                    ))
                     .await
                 },
             ));
@@ -281,12 +281,12 @@ fn waiting_exact_head_remains_pinned_when_a_later_publication_arrives() {
             ),
             async {
                 after_initial_tail_read(&node, previous_hits).await;
-                node.admit_issue_durable_in(
+                Box::pin(node.admit_issue_durable_in(
                     &node.request_context(),
                     &session("pinned-wait-close"),
                     &change(1, IssueAction::Close),
                     AdmissionLimits::default(),
-                )
+                ))
                 .await
             },
         ));

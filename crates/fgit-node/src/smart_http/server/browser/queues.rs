@@ -145,7 +145,7 @@ mod tests {
                 media,
                 if suffix.is_empty() {
                     "text/html; charset=utf-8"
-                } else if suffix.ends_with(".css") {
+                } else if suffix.as_bytes().ends_with(b".css") {
                     "text/css; charset=utf-8"
                 } else {
                     "text/javascript; charset=utf-8"

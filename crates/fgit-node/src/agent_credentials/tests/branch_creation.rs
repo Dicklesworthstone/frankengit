@@ -329,8 +329,14 @@ fn task_branch_deadline_cancels_and_drains_the_original_pending_operation() {
         .block_on(proof.drive_in(&node, &original, async {
             pending.await;
             drained.set(true);
-            node.create_agent_branch_in(&original, &proof, &task(), base, Default::default())
-                .await
+            Box::pin(node.create_agent_branch_in(
+                &original,
+                &proof,
+                &task(),
+                base,
+                Default::default(),
+            ))
+            .await
         }));
     assert!(drained.get());
     assert!(original.authority().is_cancel_requested());

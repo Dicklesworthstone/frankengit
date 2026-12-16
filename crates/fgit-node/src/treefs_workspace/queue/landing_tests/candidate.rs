@@ -105,7 +105,7 @@ fn fixture(
         .unwrap();
     assert!(!imported.commands.is_empty());
     for result in imported.commands {
-        committed((result.tx_id, result.terminal));
+        committed(&(result.tx_id, result.terminal));
     }
     let pulls = [7, 9].map(|number| PullRequestCommand {
         number: PullRequestNumber::try_new(number).unwrap(),
@@ -193,12 +193,11 @@ fn publish(
         ))
 }
 
-fn committed(result: (TxId, TerminalOutcome)) -> (TxId, TerminalOutcome) {
+fn committed(result: &(TxId, TerminalOutcome)) {
     assert!(
         matches!(result.1.outcome, DecisionOutcome::Committed { .. }),
         "{result:?}"
     );
-    result
 }
 
 fn refused(
@@ -240,15 +239,14 @@ fn divergent_queue_head_prepares_real_objects_and_lands_as_one_recoverable_decis
         assert_ne!(offered.merge.merge_commit, offered.merge.target_tip_before);
         assert!(node.read_git_object(offered.merge.merge_commit).is_err());
         let pinned = read(&node, 1, None);
-        let original = committed(
-            publish(
-                &node,
-                &offered,
-                prepared.bundle.as_deref().unwrap(),
-                "land-divergent",
-            )
-            .unwrap(),
-        );
+        let original = publish(
+            &node,
+            &offered,
+            prepared.bundle.as_deref().unwrap(),
+            "land-divergent",
+        )
+        .unwrap();
+        committed(&original);
         let after = snapshot(&node);
         let mut expected_refs = before.snapshot().refs.clone();
         expected_refs.insert(offered.merge.target_ref.clone(), offered.merge.merge_commit);
@@ -501,7 +499,7 @@ fn malformed_unauthenticated_and_cancelled_candidates_never_escape_private_quara
                 .count(),
             0
         );
-        committed(publish(&node, &offered, &bytes, "permitted-twin").unwrap());
+        committed(&publish(&node, &offered, &bytes, "permitted-twin").unwrap());
         node.shutdown().unwrap();
     }
 }
@@ -575,7 +573,7 @@ fn candidate_landing_preserves_queue_pr_policy_and_live_target_guards() {
         ))
         .unwrap();
     for result in changed.commands {
-        committed((result.tx_id, result.terminal));
+        committed(&(result.tx_id, result.terminal));
     }
     refused(
         &node,
@@ -659,7 +657,7 @@ fn candidate_landing_requires_an_approval_for_the_actual_prepared_merge() {
             missing,
             "later approval cannot rewrite the original terminal refusal"
         );
-        committed(publish(&node, &offered, &bytes, "candidate-reviewed-land").unwrap());
+        committed(&publish(&node, &offered, &bytes, "candidate-reviewed-land").unwrap());
         assert_eq!(
             snapshot(&node).snapshot().refs[&offered.merge.target_ref],
             offered.merge.merge_commit
@@ -704,17 +702,17 @@ fn candidate_landing_preserves_authenticated_policy_evidence_and_exact_retry() {
             )
             .with_authentication(AdmissionAuthentication::HttpToken),
         );
-        let original = committed(
-            node.runtime()
-                .block_on(node.land_queue_head_bundle_durable_in(
-                    &node.request_context(),
-                    &verified,
-                    &offered,
-                    &bytes,
-                    AdmissionLimits::default(),
-                ))
-                .unwrap(),
-        );
+        let original = node
+            .runtime()
+            .block_on(node.land_queue_head_bundle_durable_in(
+                &node.request_context(),
+                &verified,
+                &offered,
+                &bytes,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        committed(&original);
         assert_authenticated_landing_evidence(&node, original.0);
         let head = snapshot(&node).basis().id();
         node.shutdown().unwrap();

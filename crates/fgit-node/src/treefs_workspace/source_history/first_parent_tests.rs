@@ -451,7 +451,7 @@ fn recent_native_history_above_4096_commits_succeeds_without_raising_the_dag_lim
 #[test]
 fn native_message_search_resumes_an_empty_window_on_the_same_visible_branch() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let (_scratch, mut node, tip, _) = super::super::super::tests::fixture(format, false);
+        let (_scratch, node, tip, _) = super::super::super::tests::fixture(format, false);
         let reference = RefName::try_new(b"refs/heads/main").unwrap();
         let mut query = FirstParentMessageOptions {
             message_contains: b"base".to_vec(),

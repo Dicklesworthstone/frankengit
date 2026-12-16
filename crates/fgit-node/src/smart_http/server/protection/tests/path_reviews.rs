@@ -49,7 +49,7 @@ fn hostile_path_fields_counts_and_branch_bounds_fail_closed() {
         selector(b"src/\0", "exact", 1),
         selector(b"src", "exact", 0),
         selector(b"src", "exact", 3),
-        selector(b"src", "exact", 1).replace(&person(3).to_string(), &person(2).to_string()),
+        selector(b"src", "exact", 1).replace(&person(3), &person(2)),
         selector(b"src", "exact", 1) + ":extra",
     ] {
         assert!(

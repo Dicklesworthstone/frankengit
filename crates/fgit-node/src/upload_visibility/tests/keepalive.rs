@@ -305,19 +305,21 @@ fn refused_during_preparation(
     (refusal, response.bytes)
 }
 
+type RefusedTwiceEntry = (
+    (u8, &'static str, bool),
+    NodeSmartHttpRefusal,
+    Vec<u8>,
+    NodeSmartHttpRefusal,
+    Vec<u8>,
+);
+
 /// Serves the two sideband fetches once with keepalives off and once with an
 /// eager interval, under a configuration whose preparation is refused.
 fn refused_twice(
     config: &NodeConfig,
     format: GitHashAlgorithm,
     public: GitOid,
-) -> Vec<(
-    (u8, &'static str, bool),
-    NodeSmartHttpRefusal,
-    Vec<u8>,
-    NodeSmartHttpRefusal,
-    Vec<u8>,
-)> {
+) -> Vec<RefusedTwiceEntry> {
     let cases = [(2, "HTTP/1.1", true), (0, "HTTP/1.1", true)];
     let quiet = reopen(config.clone());
     discover(&quiet);

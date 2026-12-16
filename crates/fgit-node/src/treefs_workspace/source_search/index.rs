@@ -653,7 +653,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [1, 2, 3]
             );
-            assert_eq!(twin, [inventory.clone()]);
+            assert_eq!(twin, std::slice::from_ref(&inventory));
             // Over capacity but not the blob it names: the whole build refuses.
             let mut forged = tree(over);
             forged[1].blob = git_object_id(format, GitObjectKind::Blob, b"other");

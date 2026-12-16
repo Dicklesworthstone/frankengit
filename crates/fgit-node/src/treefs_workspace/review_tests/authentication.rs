@@ -1,7 +1,9 @@
 //! Committed review provenance is read back through the original authority
 //! decision, including actual HTTP ingress and recovery after restart.
 
-#[path = "../../../tests/review_merge_http/support.rs"]
+#[path = "../../../tests/pull_request_http/wire.rs"]
+mod base;
+#[path = "../../../tests/review_merge_http/wire.rs"]
 mod http;
 
 use super::*;
@@ -255,9 +257,9 @@ fn http_vote(
     key: &str,
     form: &str,
     bundle: Option<&[u8]>,
-) -> http::Reply {
+) -> base::Reply {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = http::Endpoint {
+    let endpoint = base::Endpoint {
         address: listener.local_addr().unwrap(),
         route: String::from_utf8(node.git_daemon_repository_path().as_bytes().to_vec()).unwrap(),
     };
@@ -286,25 +288,21 @@ fn actual_http_review_decisions_retain_token_authentication_after_rotation_and_r
         let scratch = Scratch::new();
         let f = fixture(&scratch, format);
         let credentials = scratch.0.join("credentials");
-        let header = http::header(&f.node);
+        let header = base::header(&f.node);
         let scopes = "outcomes-read,reviews-read,reviews-write";
-        http::replace(
+        base::replace(
             &credentials,
-            &(header.clone() + &http::row('b', actor(3), scopes)),
+            &(header.clone() + &base::row('b', actor(3), scopes)),
         );
-        let candidate = http::Candidate {
-            data: f.data.clone(),
-            binding: f.command.candidate,
-            epoch: f.command.review.subject.policy_epoch,
-            bundle: f.bundle.clone(),
-        };
+        let binding = f.command.candidate;
+        let epoch = f.command.review.subject.policy_epoch;
         let mut originals = Vec::new();
         for (version, action, key) in [
             (0, "reviews/approve", "http-approve"),
             (1, "reviews/request-changes", "http-request-changes"),
             (2, "reviews/withdraw", "http-withdraw"),
         ] {
-            let form = http::review_form(&candidate, version);
+            let form = http::review_form_parts(&f.data, binding, epoch, version);
             let bundle = (version != 2).then_some(f.bundle.as_slice());
             let reply = http_vote(&f.node, &credentials, action, 'b', key, &form, bundle);
             http::accepted(&reply);
@@ -316,8 +314,8 @@ fn actual_http_review_decisions_retain_token_authentication_after_rotation_and_r
             );
             originals.push((key, original));
         }
-        let form = http::review_form(&candidate, 0);
-        http::replace(&credentials, &(header + &http::row('c', actor(3), scopes)));
+        let form = http::review_form_parts(&f.data, binding, epoch, 0);
+        base::replace(&credentials, &(header + &base::row('c', actor(3), scopes)));
         let revoked = http_vote(
             &f.node,
             &credentials,
@@ -327,7 +325,7 @@ fn actual_http_review_decisions_retain_token_authentication_after_rotation_and_r
             &form,
             None,
         );
-        http::status(&revoked, 401);
+        base::status(&revoked, 401);
         let retry = http_vote(
             &f.node,
             &credentials,

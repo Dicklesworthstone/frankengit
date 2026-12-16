@@ -118,25 +118,27 @@ impl NativeMergeProjection<FsqliteAuthorityStore> for RacingProjection<'_> {
                         let request = node.request_context();
                         node.runtime().block_on(async {
                             match competing {
-                                CompetingPublication::RevokeAdministrator(command) => node
-                                    .admit_review_protection_durable_in(
+                                CompetingPublication::RevokeAdministrator(command) => {
+                                    Box::pin(node.admit_review_protection_durable_in(
                                         &request,
                                         &session(9, "race-revoke-administrator"),
                                         command,
                                         AdmissionLimits::default(),
-                                    )
+                                    ))
                                     .await
-                                    .unwrap(),
-                                CompetingPublication::OtherReview(command, bundle) => node
-                                    .admit_candidate_review_durable_in(
+                                    .unwrap()
+                                }
+                                CompetingPublication::OtherReview(command, bundle) => {
+                                    Box::pin(node.admit_candidate_review_durable_in(
                                         &request,
                                         &session(4, "race-other-review"),
                                         command,
                                         Some(bundle),
                                         AdmissionLimits::default(),
-                                    )
+                                    ))
                                     .await
-                                    .unwrap(),
+                                    .unwrap()
+                                }
                             }
                         })
                     })

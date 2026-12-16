@@ -560,13 +560,6 @@ fn fixture_with_configuration(
     )
 }
 
-fn fixture_with_public_blob(
-    format: GitHashAlgorithm,
-    public_blob: impl FnOnce(&OneNode) -> GitOid,
-) -> Fixture {
-    fixture_with_configured_public_blob(format, public_blob, |config| config)
-}
-
 fn fixture_with_configured_public_blob(
     format: GitHashAlgorithm,
     public_blob: impl FnOnce(&OneNode) -> GitOid,

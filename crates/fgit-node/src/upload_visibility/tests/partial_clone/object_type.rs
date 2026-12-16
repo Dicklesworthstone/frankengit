@@ -292,9 +292,8 @@ fn object_type_fetches_serve_exact_native_packs_over_daemon_and_http_after_reope
             ] {
                 let expected = metadata
                     .iter()
-                    .filter_map(|(id, (kind, body))| {
-                        (*id == public || *kind == selected_kind).then(|| body.clone())
-                    })
+                    .filter(|&(id, (kind, _))| *id == public || *kind == selected_kind)
+                    .map(|(_, (_, body))| body.clone())
                     .collect::<BTreeSet<_>>();
                 let (returned, result, response) =
                     exchange_filtered(node, version, &[public], None, Some(filter), false);

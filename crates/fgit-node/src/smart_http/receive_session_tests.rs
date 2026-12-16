@@ -243,10 +243,11 @@ impl AsyncAdmissionProjection<FsqliteAuthorityStore> for Probe<'_> {
         fold: &'a TransactionFoldReport,
         closure: &'a ValidatedClosure,
     ) -> Result<CommitMaterialization, ProjectionFailure> {
-        let prepared = self
-            .inner
-            .materialize_commit_async(authority, cx, basis, request, fold, closure)
-            .await?;
+        let prepared = Box::pin(
+            self.inner
+                .materialize_commit_async(authority, cx, basis, request, fold, closure),
+        )
+        .await?;
         let index = self.commits.fetch_add(1, Ordering::SeqCst);
         if matches!(self.mode, Mode::RaceSecondCommit) && index == 1 {
             // The second candidate is staged but has not attempted CAS.

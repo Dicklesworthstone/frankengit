@@ -289,23 +289,23 @@ impl AsyncAuthorityStore for ReadProbe<'_> {
         AsyncAuthorityStore::read_immutable(&self.node.authority, cx, key).await
     }
 
-    async fn put_if_absent(
+    fn put_if_absent(
         &self,
         _: &FsqliteCx,
         _: &ImmutableKey,
         _: &[u8],
-    ) -> Result<PutOutcome, AuthorityFailure> {
-        panic!("ref selection must not write immutable objects")
+    ) -> impl std::future::Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        std::future::poll_fn(|_| panic!("ref selection must not write immutable objects"))
     }
 
-    async fn initialize_head(
+    fn initialize_head(
         &self,
         _: &FsqliteCx,
         _: &HeadKey,
         _: HeadGeneration,
         _: &[u8],
-    ) -> Result<HeadInit, AuthorityFailure> {
-        panic!("ref selection must not initialize authority")
+    ) -> impl std::future::Future<Output = Result<HeadInit, AuthorityFailure>> + Send {
+        std::future::poll_fn(|_| panic!("ref selection must not initialize authority"))
     }
 
     async fn read_head(&self, cx: &FsqliteCx, key: &HeadKey) -> Result<HeadRead, AuthorityFailure> {
@@ -313,15 +313,15 @@ impl AsyncAuthorityStore for ReadProbe<'_> {
         AsyncAuthorityStore::read_head(&self.node.authority, cx, key).await
     }
 
-    async fn compare_exchange_head(
+    fn compare_exchange_head(
         &self,
         _: &FsqliteCx,
         _: &HeadKey,
         _: AuthorityVersionToken,
         _: HeadGeneration,
         _: &[u8],
-    ) -> Result<CasOutcome, AuthorityFailure> {
-        panic!("ref selection must not publish authority")
+    ) -> impl std::future::Future<Output = Result<CasOutcome, AuthorityFailure>> + Send {
+        std::future::poll_fn(|_| panic!("ref selection must not publish authority"))
     }
 
     async fn authenticate_head_receipt(

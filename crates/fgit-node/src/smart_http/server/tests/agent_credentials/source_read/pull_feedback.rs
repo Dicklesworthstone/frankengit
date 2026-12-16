@@ -282,7 +282,7 @@ fn sponsored_feedback_http_preserves_witness_original_deadline_and_output_ceilin
                 &selected,
                 session,
                 BodyFraming::ContentLength(0),
-                &mut b"",
+                &mut b"".as_slice(),
                 HttpLimits::default(),
                 maximum,
                 &deadline,

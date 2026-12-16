@@ -248,7 +248,7 @@ mod tests {
                 ISSUES_WRITE,
             ),
         ] {
-            let length = if method == "GET" { 0 } else { 1 };
+            let length = usize::from(method != "GET");
             let raw = format!(
                 "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {length}\r\n\r\n"
             );
@@ -416,7 +416,7 @@ mod tests {
             ("PUT", "/repo/api/v1/releases", None),
             ("POST", "/repo/api/v1/source/tree/api/v1/releases/1", None),
         ] {
-            let length = if method == "POST" { 1 } else { 0 };
+            let length = usize::from(method == "POST");
             let raw = format!(
                 "{method} {path} HTTP/1.1\r\nHost: local\r\nContent-Length: {length}\r\n\r\n"
             );

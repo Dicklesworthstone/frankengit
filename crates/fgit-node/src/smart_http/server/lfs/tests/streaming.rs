@@ -76,8 +76,9 @@ impl Received {
 impl Write for Received {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         assert!(bytes.len() <= DOWNLOAD_CHUNK_BYTES);
-        let mut payload = bytes;
-        if !self.body_started {
+        let payload = if self.body_started {
+            bytes
+        } else {
             let mut consumed = 0;
             while consumed < bytes.len() && !self.body_started {
                 self.head.push(bytes[consumed]);
@@ -85,8 +86,8 @@ impl Write for Received {
                 consumed += 1;
                 self.body_started = self.head.ends_with(b"\r\n\r\n");
             }
-            payload = &bytes[consumed..];
-        }
+            &bytes[consumed..]
+        };
         self.bytes += payload.len() as u64;
         self.hash.update(payload);
         Ok(bytes.len())

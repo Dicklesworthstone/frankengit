@@ -742,7 +742,9 @@ fn a_fresh_process_configuration_reuses_valid_cold_cache_and_rebuilds_when_corru
                     if path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("slot-") && name.ends_with(".rpack"))
+                        .is_some_and(|name| {
+                            name.starts_with("slot-") && name.as_bytes().ends_with(b".rpack")
+                        })
                     {
                         let mut bytes = std::fs::read(&path).unwrap();
                         *bytes.last_mut().unwrap() ^= 1;

@@ -3,7 +3,7 @@
 use super::*;
 use crate::NodeConfig;
 
-#[path = "../../../tests/candidate_thin_frontier/support.rs"]
+#[path = "../../../tests/candidate_thin_frontier/core.rs"]
 mod thin_fixture;
 
 fn decode(
@@ -230,7 +230,7 @@ fn local_ref_chain_keeps_the_existing_depth_and_pass_ceiling() {
 fn independent_external_tree_and_blob_stages_fit_depth_one_and_exact_graph_budget() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = thin_fixture::Scratch::new();
-        let (node, history) = thin_fixture::fixture(&root, format);
+        let (node, history, _, _, _) = thin_fixture::build_fixture(&root, format, None);
         thin_fixture::corrupt_object(&root.0, history.sibling);
         let limits = MergeObjectLimits {
             max_objects: 8,
@@ -294,7 +294,7 @@ fn independent_external_tree_and_blob_stages_fit_depth_one_and_exact_graph_budge
 fn staged_external_bases_share_one_cache_and_resolution_work_allowance() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = thin_fixture::Scratch::new();
-        let (node, history) = thin_fixture::fixture(&root, format);
+        let (node, history, _, _, _) = thin_fixture::build_fixture(&root, format, None);
         let bytes = thin_fixture::pack(format, &history.thin_entries(history.leaf));
         let external_bytes = history.external_bytes();
         assert!(external_bytes > history.uploaded.values().map(|(_, body)| body.len()).sum());
