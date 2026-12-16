@@ -289,7 +289,10 @@ impl RefStore {
             let Some(name_str) = file_name.to_str() else {
                 continue;
             };
-            if name_str.ends_with(".lock") {
+            if Path::new(name_str)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            {
                 continue;
             }
             let full_name = format!("{prefix}/{name_str}");
@@ -360,7 +363,8 @@ impl RefStore {
         let lock = self.git_dir.join("packed-refs.lock");
         let mut out = String::from("# pack-refs with: peeled fully-peeled sorted \n");
         for (name, oid) in refs {
-            out.push_str(&format!("{oid} {}\n", name.as_str_lossy()));
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "{oid} {}", name.as_str_lossy());
         }
         write_atomic_lock(&lock, &target, out.as_bytes())
     }

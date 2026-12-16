@@ -207,8 +207,9 @@ impl GitConfig {
     /// Renders canonical Git INI config text.
     #[must_use]
     pub fn render(&self) -> String {
+        type SectionGroup<'a> = ((&'a str, Option<&'a str>), Vec<(&'a str, &'a str)>);
         let mut out = String::new();
-        let mut grouped: Vec<((&str, Option<&str>), Vec<(&str, &str)>)> = Vec::new();
+        let mut grouped: Vec<SectionGroup<'_>> = Vec::new();
         for entry in &self.entries {
             let group_key = (entry.section.as_str(), entry.subsection.as_deref());
             if let Some((_, vars)) = grouped.iter_mut().find(|(k, _)| *k == group_key) {
@@ -455,7 +456,7 @@ fn unescape_config_value(raw: &str, line_no: usize) -> Result<String, PorcelainE
     let mut out = String::new();
     let mut trimmed_len = 0_usize;
     let mut in_quotes = false;
-    let mut chars = raw.chars().peekable();
+    let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '"' => {

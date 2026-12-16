@@ -71,7 +71,7 @@ impl RepoPath {
 
     /// Returns the validated UTF-8 path bytes.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
+    pub const fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
 

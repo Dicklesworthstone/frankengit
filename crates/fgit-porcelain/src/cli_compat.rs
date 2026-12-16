@@ -342,7 +342,8 @@ fn execute_repo_command(
             let report = push_remote(repo, &transport, &remote, &updates)?;
             let mut stdout = String::new();
             for (r, oid) in &report.accepted_refs {
-                stdout.push_str(&format!("{oid} {r}\n"));
+                use std::fmt::Write as _;
+                let _ = writeln!(stdout, "{oid} {r}");
             }
             Ok(GitCommandOutput {
                 exit_code: 0,
@@ -360,7 +361,8 @@ fn execute_repo_command(
             if list {
                 let mut stdout = String::new();
                 for entry in cfg.entries() {
-                    stdout.push_str(&format!("{}={}\n", entry.canonical_key(), entry.value));
+                    use std::fmt::Write as _;
+                    let _ = writeln!(stdout, "{}={}", entry.canonical_key(), entry.value);
                 }
                 return Ok(GitCommandOutput {
                     exit_code: 0,
@@ -445,7 +447,8 @@ fn execute_repo_command(
                             HeadTarget::Symbolic(h) if h == name => "* ",
                             _ => "  ",
                         };
-                        stdout.push_str(&format!("{marker}{branch}\n"));
+                        use std::fmt::Write as _;
+                        let _ = writeln!(stdout, "{marker}{branch}");
                     }
                 }
                 Ok(GitCommandOutput {
@@ -636,7 +639,7 @@ fn resolve_commit_timestamp() -> Result<(i64, String), PorcelainError> {
             let tz = match (parts.next(), parts.next()) {
                 (None, None) => "+0000".to_owned(),
                 (Some(tz_str), None) => tz_str.to_owned(),
-                (Some(_), Some(_)) | (None, Some(_)) => {
+                (Some(_) | None, Some(_)) => {
                     return Err(PorcelainError::InvalidArguments {
                         detail: format!("invalid {var} timestamp '{trimmed}'"),
                     });
@@ -709,10 +712,10 @@ fn parse_init(args: &[&str]) -> Result<GitCommand, PorcelainError> {
         match args[i] {
             "--bare" => bare = true,
             "-b" | "--initial-branch" => {
-                initial_branch = next_arg(args, &mut i, "--initial-branch")?.to_owned();
+                next_arg(args, &mut i, "--initial-branch")?.clone_into(&mut initial_branch);
             }
             tok if tok.starts_with("--initial-branch=") => {
-                initial_branch = tok["--initial-branch=".len()..].to_owned();
+                tok["--initial-branch=".len()..].clone_into(&mut initial_branch);
             }
             "--object-format=sha1" => object_format = GitHashAlgorithm::Sha1,
             "--object-format=sha256" => object_format = GitHashAlgorithm::Sha256,
@@ -752,7 +755,7 @@ fn parse_clone(args: &[&str]) -> Result<GitCommand, PorcelainError> {
     let mut i = 0;
     while i < args.len() {
         match args[i] {
-            "-o" | "--origin" => remote_name = next_arg(args, &mut i, "--origin")?.to_owned(),
+            "-o" | "--origin" => next_arg(args, &mut i, "--origin")?.clone_into(&mut remote_name),
             "-b" | "--branch" => branch = Some(next_arg(args, &mut i, "--branch")?.to_owned()),
             tok if tok.starts_with('-') => {
                 return Err(PorcelainError::UnsupportedCommand {

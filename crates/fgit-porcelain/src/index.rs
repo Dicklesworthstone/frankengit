@@ -131,6 +131,7 @@ impl IndexEntry {
     /// Populates POSIX stat metadata from a host file's metadata using Git's
     /// low-32-bit truncation semantics (`read-cache.c`).
     #[cfg(unix)]
+    #[must_use]
     pub fn with_host_metadata(mut self, meta: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         let low32_u64 = |v: u64| u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0);
@@ -242,13 +243,15 @@ impl GitIndex {
     pub fn format_ls_files_stage(&self) -> String {
         let mut out = String::new();
         for entry in &self.entries {
-            out.push_str(&format!(
-                "{:06o} {} {}\t{}\n",
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "{:06o} {} {}\t{}",
                 entry.mode.to_u32(),
                 entry.oid,
                 entry.stage,
                 entry.path
-            ));
+            );
         }
         out
     }
@@ -296,9 +299,7 @@ impl GitIndex {
 
             let total_before_nul = fixed_before_path + path_bytes.len();
             let pad = 8 - (total_before_nul % 8);
-            for _ in 0..pad {
-                out.push(0);
-            }
+            out.extend(std::iter::repeat_n(0, pad));
         }
 
         match self.format {

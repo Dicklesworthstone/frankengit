@@ -296,11 +296,14 @@ fn run_fixture(root: &Path, format: GitHashAlgorithm, failing_control: bool) -> 
 
     // Compute deterministic fixture digest over canonical outputs.
     let mut transcript = String::new();
-    transcript.push_str(&format!("c1={c1}\n"));
-    transcript.push_str(&format!("c_client={c_client}\n"));
-    transcript.push_str(&format!("c_peer={c_peer}\n"));
-    transcript.push_str(&format!("status={status_out}"));
-    transcript.push_str(&format!("ls_stage={ls_stage_out}"));
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(transcript, "c1={c1}");
+        let _ = writeln!(transcript, "c_client={c_client}");
+        let _ = writeln!(transcript, "c_peer={c_peer}");
+        let _ = write!(transcript, "status={status_out}");
+        let _ = write!(transcript, "ls_stage={ls_stage_out}");
+    }
     let digest_hex = hex_bytes(&sha256_digest(transcript.as_bytes()));
 
     // Write status & ls-files snapshots to workdir for external E2E oracle diff.

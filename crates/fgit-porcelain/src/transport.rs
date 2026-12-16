@@ -436,7 +436,7 @@ pub fn clone_repository(
     fs::create_dir_all(dest_dir).map_err(|err| PorcelainError::io("create clone dest", &err))?;
 
     let adv = transport.discover_refs()?;
-    let target_branch = select_clone_branch(&adv, options.branch.as_deref())?;
+    let target_branch = select_clone_branch(&adv, options.branch.as_deref());
     let repo = Repository::init(dest_dir, adv.format, &target_branch)?
         .with_hook_policy(options.hook_policy.clone());
 
@@ -643,26 +643,23 @@ pub fn push_remote(
     })
 }
 
-fn select_clone_branch(
-    adv: &RemoteAdvertisement,
-    requested: Option<&str>,
-) -> Result<String, PorcelainError> {
+fn select_clone_branch(adv: &RemoteAdvertisement, requested: Option<&str>) -> String {
     if let Some(branch) = requested {
-        return Ok(branch.to_owned());
+        return branch.to_owned();
     }
     if let Some(sym) = &adv.head_symref {
         let s = sym.to_string();
         if let Some(branch) = s.strip_prefix("refs/heads/") {
-            return Ok(branch.to_owned());
+            return branch.to_owned();
         }
     }
     for r in &adv.refs {
         let s = r.to_string_name();
         if let Some(branch) = s.strip_prefix("refs/heads/") {
-            return Ok(branch.to_owned());
+            return branch.to_owned();
         }
     }
-    Ok("main".to_owned())
+    "main".to_owned()
 }
 
 trait AdvertisedRefExt {

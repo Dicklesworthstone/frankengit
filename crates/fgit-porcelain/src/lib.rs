@@ -324,7 +324,9 @@ pub(crate) fn validate_remote_name(name: &str) -> Result<(), PorcelainError> {
         || name.contains("@{")
         || name.starts_with('.')
         || name.ends_with('.')
-        || name.ends_with(".lock")
+        || std::path::Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
         || name.bytes().any(|b| {
             b <= 0x20
                 || b == 0x7f

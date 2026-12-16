@@ -464,12 +464,15 @@ impl Repository {
         }
 
         let mut body = String::new();
-        body.push_str(&format!("tree {tree_oid}\n"));
-        if let Some(parent) = parent_oid {
-            body.push_str(&format!("parent {parent}\n"));
+        {
+            use std::fmt::Write as _;
+            let _ = writeln!(body, "tree {tree_oid}");
+            if let Some(parent) = parent_oid {
+                let _ = writeln!(body, "parent {parent}");
+            }
+            let _ = writeln!(body, "author {}", author.format_git_line());
+            let _ = writeln!(body, "committer {}\n", committer.format_git_line());
         }
-        body.push_str(&format!("author {}\n", author.format_git_line()));
-        body.push_str(&format!("committer {}\n\n", committer.format_git_line()));
         body.push_str(&final_msg);
         if !final_msg.ends_with('\n') {
             body.push('\n');
@@ -489,7 +492,7 @@ impl Repository {
         let expected = parent_oid.map_or(ExpectedOldOid::MustNotExist, ExpectedOldOid::Exact);
         match head_target {
             HeadTarget::Symbolic(ref_name) => {
-                refs.update_ref_cas(&ref_name, expected, commit_oid)?
+                refs.update_ref_cas(&ref_name, expected, commit_oid)?;
             }
             HeadTarget::Detached(_) => refs.write_detached_head(commit_oid)?,
         }
