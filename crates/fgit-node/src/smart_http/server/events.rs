@@ -175,8 +175,19 @@ fn read_error(code: &'static str) -> ApiError {
     ApiError::new(status, code)
 }
 
-/// A bounded wait can span credential rotation. Do not disclose a page selected
-/// under a different principal or effective grant, even if the new grant is
+pub(super) struct ServeRequest<'a> {
+    pub base_profile: &'a Profile,
+    pub profile: &'a Profile,
+    pub envelope: &'a Envelope<'a>,
+    pub raw_head: &'a [u8],
+    pub read_ahead: &'a [u8],
+    pub deadline: &'a GitDaemonSessionDeadline,
+}
+
+/// A bounded wait can span credential rotation, PAT/collaborator revocation,
+/// visibility flips, owner deletion, or principal deprovisioning. Do not
+/// disclose a page (or snapshot movement) selected under a different principal,
+/// revoked authority, or changed effective grant, even if the new grant is
 /// broader: the caller must explicitly restart with the new cursor contract.
 #[cfg(test)]
 fn revalidate_wait_grant(
@@ -185,24 +196,46 @@ fn revalidate_wait_grant(
     request: &Request<'_>,
     original: ReadGrant,
 ) -> Result<(), ApiError> {
+    let deadline =
+        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
     revalidate_wait_grant_head(
         profile,
         envelope,
         b"GET / HTTP/1.1\r\n\r\n",
         request,
         original,
+        &deadline,
     )
 }
 
 fn revalidate_wait_grant_head(
-    profile: &Profile,
+    base_profile: &Profile,
     envelope: &Envelope<'_>,
     raw_head: &[u8],
     request: &Request<'_>,
     original: ReadGrant,
+    deadline: &GitDaemonSessionDeadline,
 ) -> Result<(), ApiError> {
-    if request.wait_ms != 0 && authenticate_head(profile, envelope, raw_head, request)? != original
-    {
+    if request.wait_ms == 0 {
+        return Ok(());
+    }
+    // Re-evaluate live canonical PAT auth and canonical repository access,
+    // visibility, owner lifecycle, and deprovisioning from the unattenuated
+    // route profile rather than trusting a pre-wait cached `CredentialSource`.
+    let refreshed_canonical =
+        super::canonical_tokens::authenticate(base_profile, envelope, deadline)
+            .map_err(|status| ApiError::from_status(status, false))?;
+    let live_profile = refreshed_canonical.as_ref().unwrap_or(base_profile);
+    let refreshed_access = super::access::revalidate_live_route_access(
+        live_profile,
+        refreshed_canonical.is_some(),
+        envelope,
+        raw_head,
+        deadline,
+    )
+    .map_err(|status| ApiError::from_status(status, false))?;
+    let effective_profile = refreshed_access.as_ref().unwrap_or(live_profile);
+    if authenticate_head(effective_profile, envelope, raw_head, request)? != original {
         return Err(ApiError::new(Status::Forbidden, "event_grant_changed"));
     }
     Ok(())
@@ -216,57 +249,80 @@ fn prepare(
     profile: &Profile,
     envelope: &Envelope<'_>,
     read_ahead: &[u8],
-) -> Result<(OneNode, String), ApiError> {
-    prepare_head(profile, envelope, b"GET / HTTP/1.1\r\n\r\n", read_ahead)
+) -> Result<String, ApiError> {
+    let deadline =
+        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+    prepare_head(&ServeRequest {
+        base_profile: profile,
+        profile,
+        envelope,
+        raw_head: b"GET / HTTP/1.1\r\n\r\n",
+        read_ahead,
+        deadline: &deadline,
+    })
 }
 
-fn prepare_head(
-    profile: &Profile,
-    envelope: &Envelope<'_>,
-    raw_head: &[u8],
-    read_ahead: &[u8],
-) -> Result<(OneNode, String), ApiError> {
-    let request = Request::parse(envelope)?;
-    let grant = authenticate_head(profile, envelope, raw_head, &request)?;
-    if !read_ahead.is_empty() {
+fn prepare_head(req: &ServeRequest<'_>) -> Result<String, ApiError> {
+    let request = Request::parse(req.envelope)?;
+    let grant = authenticate_head(req.profile, req.envelope, req.raw_head, &request)?;
+    if !req.read_ahead.is_empty() {
         return Err(ApiError::bad("body_not_allowed"));
     }
-    profile
+    req.profile
         .source_quota
         .evaluate(&grant.principal)
         .map_err(|_| ApiError::new(Status::RateLimited, "rate_limited"))?;
     let lease_deadline =
-        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
-    let node = profile
+        GitDaemonSessionDeadline::new(req.profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+    let node = req
+        .profile
         .nodes
-        .lease_with_cancel(&|| !lease_deadline.expired())
+        .lease_with_cancel(&|| !lease_deadline.expired() && !req.deadline.expired())
         .map_err(|error| match error {
             crate::node_lanes::NodeLaneRefusal::Cancelled => {
                 ApiError::new(Status::Timeout, "event_read_cancelled")
             }
             _ => ApiError::unavailable(),
         })?;
-    let result = execute(&node, &request, grant, profile.maximum_response_bytes);
-    // Recheck even a refused read: snapshot movement itself reveals repository
-    // activity and must not outlive the credential that authorized the wait.
-    let result =
-        revalidate_wait_grant_head(profile, envelope, raw_head, &request, grant).and(result);
-    match result {
-        Ok(body) => Ok((node, body)),
-        Err(error) => {
-            if let Err(cleanup) = node.shutdown() {
-                super::log_cleanup(&cleanup);
-                return Err(ApiError::unavailable());
-            }
-            Err(error)
-        }
+    let result = execute(
+        &node,
+        &request,
+        grant,
+        req.profile.maximum_response_bytes,
+        req.deadline,
+    );
+    // Release or close the repository lane BEFORE post-wait revalidation so
+    // single-node deployments (where `identity_lanes()` shares `profile.nodes`,
+    // even with pool size 1) can lease a lane to re-verify live authority state
+    // without deadlocking.
+    let cleanup = if result.is_ok() {
+        req.profile.nodes.restore(node)
+    } else {
+        node.shutdown()
+    };
+    if let Err(error) = cleanup {
+        super::log_cleanup(&error);
+        return Err(ApiError::unavailable());
     }
+    // Recheck even a refused read: snapshot movement itself reveals repository
+    // activity and must not outlive the credential, visibility, collaborator,
+    // owner-lifecycle, or deprovisioning state that authorized the wait.
+    revalidate_wait_grant_head(
+        req.base_profile,
+        req.envelope,
+        req.raw_head,
+        &request,
+        grant,
+        req.deadline,
+    )?;
+    result
 }
 fn execute(
     node: &OneNode,
     query: &Request<'_>,
     grant: ReadGrant,
     maximum_response: u64,
+    transport_deadline: &GitDaemonSessionDeadline,
 ) -> Result<String, ApiError> {
     let deadline = GitDaemonSessionDeadline::new(
         node.git_daemon_session_timeout,
@@ -285,7 +341,7 @@ fn execute(
             grant.grants,
             query.wait_ms,
         ),
-        &mut || !deadline.expired(),
+        &mut || !deadline.expired() && !transport_deadline.expired(),
     )
     .map_err(|error| read_error(error.public_code()))?;
     let body = page
@@ -298,8 +354,8 @@ fn execute(
 }
 
 /// The outer connection already tracks whether a final response has started.
-/// A refusal is serialized here before returning Err; a failed success write or
-/// post-response cleanup never emits a contradictory second HTTP response.
+/// A refusal is serialized here before returning Err; a failed success write
+/// never emits a contradictory second HTTP response.
 #[cfg(test)]
 pub(super) fn serve(
     profile: &Profile,
@@ -307,44 +363,34 @@ pub(super) fn serve(
     read_ahead: &[u8],
     writer: &mut impl Write,
 ) -> Result<(), Status> {
+    let deadline =
+        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
     serve_head(
-        profile,
-        envelope,
-        b"GET / HTTP/1.1\r\n\r\n",
-        read_ahead,
+        &ServeRequest {
+            base_profile: profile,
+            profile,
+            envelope,
+            raw_head: b"GET / HTTP/1.1\r\n\r\n",
+            read_ahead,
+            deadline: &deadline,
+        },
         writer,
     )
 }
 
-pub(super) fn serve_head(
-    profile: &Profile,
-    envelope: &Envelope<'_>,
-    raw_head: &[u8],
-    read_ahead: &[u8],
-    writer: &mut impl Write,
-) -> Result<(), Status> {
-    let (node, body) = match prepare_head(profile, envelope, raw_head, read_ahead) {
-        Ok(prepared) => prepared,
+pub(super) fn serve_head(req: &ServeRequest<'_>, writer: &mut impl Write) -> Result<(), Status> {
+    let body = match prepare_head(req) {
+        Ok(body) => body,
         Err(error) => {
             let body = format!(
                 "{{\"type\":\"event_error\",\"schema_version\":1,\"code\":{},\"read_only\":true,\"outcome_unknown\":false}}",
                 issues::quote(error.code),
             );
-            let _ = send(writer, envelope.version, error.status, &body);
+            let _ = send(writer, req.envelope.version, error.status, &body);
             return Err(error.status);
         }
     };
-    let sent = send(writer, envelope.version, Status::Success, &body);
-    let cleanup = if sent.is_ok() {
-        profile.nodes.restore(node)
-    } else {
-        node.shutdown()
-    };
-    if let Err(error) = cleanup {
-        super::log_cleanup(&error);
-        return Err(Status::Unavailable);
-    }
-    sent.map_err(|_| Status::Unavailable)
+    send(writer, req.envelope.version, Status::Success, &body).map_err(|_| Status::Unavailable)
 }
 fn send(
     writer: &mut impl Write,

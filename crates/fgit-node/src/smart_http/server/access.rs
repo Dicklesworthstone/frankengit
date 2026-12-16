@@ -674,6 +674,39 @@ pub(super) fn enforce_route_access(
     }
 }
 
+/// Re-evaluate live canonical repository visibility, collaborator grants, owner
+/// lifecycle, and principal deprovisioning for an already-admitted long-poll
+/// wait (such as `GET /api/v1/events?wait_ms=...`) starting from the
+/// unattenuated route `profile`.
+///
+/// Returns `Ok(None)` without opening storage when neither canonical PAT auth
+/// nor an authority database exists (preserving isolated file-credential unit
+/// tests), `Ok(adjusted)` when access remains permitted, or `Err(Status)` on
+/// revocation, privacy flip, deprovisioning, or owner account deletion.
+pub(super) fn revalidate_live_route_access(
+    profile: &Profile,
+    canonical_authenticated: bool,
+    envelope: &Envelope<'_>,
+    raw_head: &[u8],
+    transport_deadline: &GitDaemonSessionDeadline,
+) -> Result<Option<Profile>, Status> {
+    if !canonical_authenticated && !identity_authority_exists(profile) {
+        return Ok(None);
+    }
+    let mut sink = Vec::new();
+    match enforce_route_access(
+        profile,
+        canonical_authenticated,
+        envelope,
+        raw_head,
+        &mut sink,
+        transport_deadline,
+    )? {
+        RouteAccessOutcome::Continue(adjusted) => Ok(adjusted),
+        RouteAccessOutcome::RefusedWritten => Err(Status::Forbidden),
+    }
+}
+
 fn write_lifecycle_refusal_if_blocked(
     writer: &mut impl Write,
     version: HttpVersion,

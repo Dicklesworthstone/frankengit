@@ -2671,3 +2671,594 @@ fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_d
     let _ = server_handle.join().unwrap();
     let _ = id_node.shutdown();
 }
+
+#[cfg(unix)]
+#[test]
+fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    use fgit_node::DeprovisionPrincipalRequest;
+
+    const FILE_WAIT_REPO: RepositoryId = RepositoryId::from_bytes([0x24; 16]);
+    const FILE_WAIT_ROUTE: &str = "/acme/file-wait-repo.git";
+
+    fn extract_json_string(body: &str, key: &str) -> String {
+        let needle = format!("\"{key}\":\"");
+        let start = body
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {needle} in {body}"))
+            + needle.len();
+        let end = body[start..].find('"').unwrap();
+        body[start..start + end].to_owned()
+    }
+
+    fn spawn_wait_get(
+        addr: SocketAddr,
+        path: String,
+        bearer: Option<String>,
+    ) -> (mpsc::Receiver<()>, std::thread::JoinHandle<RawHttpResponse>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let auth_line = match &bearer {
+                Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+                None => String::new(),
+            };
+            let head_bytes = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_line}Content-Length: 0\r\nConnection: close\r\n\r\n",
+                addr.port(),
+            );
+            stream.write_all(head_bytes.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = tx.send(());
+            let mut raw = Vec::new();
+            stream
+                .read_to_end(&mut raw)
+                .unwrap_or_else(|err| panic!("wait read_to_end failed on GET {path}: {err}"));
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(0);
+            let (head, body_text) = text
+                .split_once("\r\n\r\n")
+                .map_or((text.as_str(), ""), |pair| pair);
+            RawHttpResponse {
+                raw,
+                status,
+                head: head.to_owned(),
+                body: body_text.to_owned(),
+            }
+        });
+        (rx, handle)
+    }
+
+    let dir = TempDir::new("events-wait-reval").unwrap();
+    let format = GitHashAlgorithm::Sha1;
+    let now = now_secs();
+
+    // 1. Shared identity authority with owner Alice (1), collaborator Bob (2),
+    //    and collaborator Carol (3).
+    let id_node = init_serving_node(&dir.path().join("id"), IDENTITY_REPO, format, None, None);
+    let (pat_alice, _, _) = create_account_with_pat_and_ssh(&id_node, 1, ALICE, "alice", 0x71);
+    let (pat_bob, _, _) = create_account_with_pat_and_ssh(&id_node, 2, BOB, "bob", 0x72);
+    let (_pat_carol_base, _, _) =
+        create_account_with_pat_and_ssh(&id_node, 3, CAROL, "carol", 0x73);
+
+    let id_req = id_node.request_context();
+    let mint_pat = |num: u64, tag: &str| {
+        let issued = id_node
+            .runtime()
+            .block_on(id_node.create_account_token_in(
+                &id_req,
+                &op_session(ADMIN, tag),
+                CreateAccountTokenRequest {
+                    account_number: AccountNumber::try_new(num).unwrap(),
+                    explicit_number: None,
+                    scopes: vec!["read".into(), "issues-read".into()],
+                    ref_scope_spec: String::new(),
+                    expires_at: None,
+                    label: tag.to_owned(),
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            issued.outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        issued
+    };
+    let carol_pat_1 = mint_pat(3, "carol-wait-pat-1");
+    let carol_pat_2 = mint_pat(3, "carol-wait-pat-2");
+
+    for (repo_id, route, key) in [
+        (PRIVATE_REPO, PRIVATE_ROUTE, "wait-own-priv"),
+        (PUBLIC_REPO, PUBLIC_ROUTE, "wait-own-pub"),
+        (FILE_WAIT_REPO, FILE_WAIT_ROUTE, "wait-own-file"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.assign_repository_owner_in(
+                &id_req,
+                &op_session(ADMIN, key),
+                repo_id,
+                AccountNumber::FIRST,
+                route.into(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.set_repository_visibility_in(
+            &id_req,
+            &op_session(ALICE, "wait-vis-pub"),
+            PUBLIC_REPO,
+            RepositoryVisibility::Public,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    for (repo_id, acct, key) in [
+        (PRIVATE_REPO, 2, "wait-grant-bob-priv"),
+        (PRIVATE_REPO, 3, "wait-grant-carol-priv"),
+        (FILE_WAIT_REPO, 3, "wait-grant-carol-file"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.grant_repository_collaborator_in(
+                &id_req,
+                &op_session(ALICE, key),
+                repo_id,
+                AccountNumber::try_new(acct).unwrap(),
+                CollaboratorPermission::Read,
+                None,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    drop(id_req);
+
+    // 2. Provision PRIVATE_REPO, PUBLIC_REPO, and FILE_WAIT_REPO (file-based
+    //    token for Read collaborator Carol -> ingress wraps in AttenuatedGrant).
+    let private_node =
+        init_serving_node(&dir.path().join("priv"), PRIVATE_REPO, format, None, None);
+    let public_node = init_serving_node(&dir.path().join("pub"), PUBLIC_REPO, format, None, None);
+    let file_wait_node = init_serving_node(
+        &dir.path().join("file-wait"),
+        FILE_WAIT_REPO,
+        format,
+        None,
+        None,
+    );
+
+    let file_carol_token = "c".repeat(64);
+    let file_alice_token = "a".repeat(64);
+    let file_creds_path = dir.path().join("file_wait.creds");
+    let file_creds_body = format!(
+        "frankengit-http-credentials-v1 {} {} {}\n{} {} issues-read\n{} {} issues-read\n",
+        hex_bytes(TENANT.as_bytes()),
+        hex_bytes(FILE_WAIT_REPO.as_bytes()),
+        hex_bytes(file_wait_node.repository_incarnation_id().as_bytes()),
+        hex_bytes(&sha256_digest(file_carol_token.as_bytes())),
+        hex_bytes(CAROL.as_bytes()),
+        hex_bytes(&sha256_digest(file_alice_token.as_bytes())),
+        hex_bytes(ALICE.as_bytes()),
+    );
+    fs::write(&file_creds_path, file_creds_body).unwrap();
+    fs::set_permissions(&file_creds_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let id_cfg = IdentityAuthorityConfig::for_node(&id_node);
+    let services = HttpRepositoryServices::ALL;
+    let route_private =
+        HttpRepositoryRoute::try_new_canonical(PRIVATE_ROUTE.into(), &private_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_public =
+        HttpRepositoryRoute::try_new_canonical(PUBLIC_ROUTE.into(), &public_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_file_wait = HttpRepositoryRoute::try_new(
+        FILE_WAIT_ROUTE.into(),
+        &file_wait_node,
+        &file_creds_path,
+        services,
+    )
+    .unwrap()
+    .with_identity_authority(id_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        let res = private_node.serve_http_repositories_until_stopped(
+            &listener,
+            6,
+            vec![route_private, route_public, route_file_wait],
+            &|| Ok(stop_srv.load(Ordering::Acquire)),
+        );
+        let _ = private_node.shutdown();
+        let _ = public_node.shutdown();
+        let _ = file_wait_node.shutdown();
+        res
+    });
+
+    let open_issue = |route: &str, num: u64, key: &str, title: &str| {
+        let resp = http_raw(
+            addr,
+            "POST",
+            &format!("{route}/api/v1/issues/{num}/open"),
+            Some(&pat_alice),
+            Some("application/x-www-form-urlencoded"),
+            &format!("Idempotency-Key: {key}\r\n"),
+            Some(&format!(
+                "expected_version=0&title={title}&body=body+{title}"
+            )),
+        );
+        assert_eq!(
+            resp.status, 200,
+            "open issue {num} on {route}: {}",
+            resp.body
+        );
+    };
+
+    // Seed baseline issue #1 on each repo and capture tail cursors.
+    open_issue(PRIVATE_ROUTE, 1, "seed-priv-1", "SEED_PRIV_1");
+    open_issue(PUBLIC_ROUTE, 1, "seed-pub-1", "SEED_PUB_1");
+    open_issue(FILE_WAIT_ROUTE, 1, "seed-file-1", "SEED_FILE_1");
+
+    let tail_for = |route: &str, tok: Option<&str>| -> String {
+        let resp = http_raw(
+            addr,
+            "GET",
+            &format!("{route}/api/v1/events"),
+            tok,
+            None,
+            "",
+            None,
+        );
+        assert_eq!(resp.status, 200, "tail read {route}: {}", resp.body);
+        extract_json_string(&resp.body, "resume_after")
+    };
+
+    let mut priv_tail = tail_for(PRIVATE_ROUTE, Some(&carol_pat_1.raw_token));
+    let mut pub_tail = tail_for(PUBLIC_ROUTE, None);
+    let file_tail = tail_for(FILE_WAIT_ROUTE, Some(&file_carol_token));
+
+    // =========================================================================
+    // 1. Permitted twin: active collaborator Carol on Private repo wakes with
+    //    200 OK when Alice opens issue #2 during wait_ms.
+    // =========================================================================
+    let (rx, waiter) = spawn_wait_get(
+        addr,
+        format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
+        Some(carol_pat_1.raw_token.clone()),
+    );
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    open_issue(PRIVATE_ROUTE, 2, "wait-priv-2", "WAIT_PERMITTED_PRIV_TWIN");
+    let twin = waiter.join().unwrap();
+    assert_eq!(twin.status, 200, "active collaborator wait: {}", twin.body);
+    assert!(
+        twin.body.contains(&hex_bytes(b"WAIT_PERMITTED_PRIV_TWIN")),
+        "expected permitted event payload: {}",
+        twin.body
+    );
+    priv_tail = extract_json_string(&twin.body, "resume_after");
+
+    // =========================================================================
+    // 2. Revoked collaborator Bob during wait_ms on Private repo -> 401 and
+    //    ZERO disclosure of issue #3 (Carol twin still sees issue #3!).
+    // =========================================================================
+    let (rx, waiter) = spawn_wait_get(
+        addr,
+        format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
+        Some(pat_bob.clone()),
+    );
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.revoke_repository_collaborator_in(
+            &id_req,
+            &op_session(ALICE, "wait-revoke-bob"),
+            PRIVATE_REPO,
+            AccountNumber::try_new(2).unwrap(),
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    open_issue(
+        PRIVATE_ROUTE,
+        3,
+        "wait-priv-3",
+        "WAIT_REVOKED_COLLAB_SECRET",
+    );
+    let revoked_collab = waiter.join().unwrap();
+    assert_eq!(
+        revoked_collab.status, 401,
+        "revoked collaborator during wait_ms must get 401: {}",
+        revoked_collab.body
+    );
+    assert!(revoked_collab.body.contains("\"type\":\"event_error\""));
+    assert!(
+        !revoked_collab
+            .body
+            .contains(&hex_bytes(b"WAIT_REVOKED_COLLAB_SECRET"))
+    );
+    let carol_twin = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}"),
+        Some(&carol_pat_1.raw_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(carol_twin.status, 200);
+    assert!(
+        carol_twin
+            .body
+            .contains(&hex_bytes(b"WAIT_REVOKED_COLLAB_SECRET"))
+    );
+    priv_tail = extract_json_string(&carol_twin.body, "resume_after");
+
+    // =========================================================================
+    // 3. Revoked canonical PAT during wait_ms on Private repo -> 401 and ZERO
+    //    disclosure of issue #4 (Carol's second PAT twin still sees issue #4!).
+    // =========================================================================
+    let (rx, waiter) = spawn_wait_get(
+        addr,
+        format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
+        Some(carol_pat_1.raw_token.clone()),
+    );
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.revoke_account_token_in(
+            &id_req,
+            &op_session(CAROL, "wait-revoke-carol-pat1"),
+            AccountNumber::try_new(3).unwrap(),
+            carol_pat_1.number,
+            None,
+            "revoke during wait".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    open_issue(PRIVATE_ROUTE, 4, "wait-priv-4", "WAIT_REVOKED_PAT_SECRET");
+    let revoked_pat = waiter.join().unwrap();
+    assert_eq!(
+        revoked_pat.status, 401,
+        "revoked PAT during wait_ms must get 401: {}",
+        revoked_pat.body
+    );
+    assert!(revoked_pat.body.contains("\"type\":\"event_error\""));
+    assert!(
+        !revoked_pat
+            .body
+            .contains(&hex_bytes(b"WAIT_REVOKED_PAT_SECRET"))
+    );
+    let carol_pat2_twin = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}"),
+        Some(&carol_pat_2.raw_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(carol_pat2_twin.status, 200);
+    assert!(
+        carol_pat2_twin
+            .body
+            .contains(&hex_bytes(b"WAIT_REVOKED_PAT_SECRET"))
+    );
+    priv_tail = extract_json_string(&carol_pat2_twin.body, "resume_after");
+
+    // =========================================================================
+    // 4. PublicAnonymousRead: permitted twin while Public -> 200 OK; then
+    //    Public -> Private flip during wait_ms -> 401 and ZERO disclosure!
+    // =========================================================================
+    let (rx, waiter) = spawn_wait_get(
+        addr,
+        format!("{PUBLIC_ROUTE}/api/v1/events?after={pub_tail}&wait_ms=5000"),
+        None,
+    );
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    open_issue(PUBLIC_ROUTE, 2, "wait-pub-2", "WAIT_PERMITTED_PUB_ANON");
+    let pub_twin = waiter.join().unwrap();
+    assert_eq!(pub_twin.status, 200, "public anon wait: {}", pub_twin.body);
+    assert!(
+        pub_twin
+            .body
+            .contains(&hex_bytes(b"WAIT_PERMITTED_PUB_ANON"))
+    );
+    pub_tail = extract_json_string(&pub_twin.body, "resume_after");
+
+    let (rx, waiter) = spawn_wait_get(
+        addr,
+        format!("{PUBLIC_ROUTE}/api/v1/events?after={pub_tail}&wait_ms=5000"),
+        None,
+    );
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.set_repository_visibility_in(
+            &id_req,
+            &op_session(ALICE, "wait-flip-pub-private"),
+            PUBLIC_REPO,
+            RepositoryVisibility::Private,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    open_issue(PUBLIC_ROUTE, 3, "wait-pub-3", "WAIT_FLIPPED_PRIVATE_SECRET");
+    let flipped = waiter.join().unwrap();
+    assert_eq!(
+        flipped.status, 401,
+        "public->private flip during anonymous wait_ms must get 401: {}",
+        flipped.body
+    );
+    assert!(flipped.body.contains("\"type\":\"event_error\""));
+    assert!(
+        !flipped
+            .body
+            .contains(&hex_bytes(b"WAIT_FLIPPED_PRIVATE_SECRET"))
+    );
+
+    // =========================================================================
+    // 5. Principal deprovisioning during wait_ms across BOTH canonical PAT AND
+    //    file-based Read-collaborator credential (`AttenuatedGrant`) -> 401!
+    // =========================================================================
+    let (rx_pat, wait_pat) = spawn_wait_get(
+        addr,
+        format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
+        Some(carol_pat_2.raw_token.clone()),
+    );
+    let (rx_file, wait_file) = spawn_wait_get(
+        addr,
+        format!("{FILE_WAIT_ROUTE}/api/v1/events?after={file_tail}&wait_ms=5000"),
+        Some(file_carol_token.clone()),
+    );
+    rx_pat.recv().unwrap();
+    rx_file.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let id_req = id_node.request_context();
+    let deprov = id_node
+        .runtime()
+        .block_on(id_node.deprovision_principal_in(
+            &id_req,
+            &op_session(ADMIN, "wait-deprov-carol"),
+            &DeprovisionPrincipalRequest {
+                target_principal: CAROL,
+                reason: "deprovision during wait_ms".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(deprov.receipt.is_complete());
+    drop(id_req);
+    open_issue(PRIVATE_ROUTE, 5, "wait-priv-5", "WAIT_DEPROV_PAT_SECRET");
+    open_issue(FILE_WAIT_ROUTE, 2, "wait-file-2", "WAIT_DEPROV_FILE_SECRET");
+    let deprov_pat = wait_pat.join().unwrap();
+    let deprov_file = wait_file.join().unwrap();
+    assert_eq!(
+        deprov_pat.status, 401,
+        "deprovisioned PAT during wait_ms must get 401: {}",
+        deprov_pat.body
+    );
+    assert!(
+        !deprov_pat
+            .body
+            .contains(&hex_bytes(b"WAIT_DEPROV_PAT_SECRET"))
+    );
+    assert_eq!(
+        deprov_file.status, 401,
+        "deprovisioned AttenuatedGrant file token during wait_ms must get 401: {}",
+        deprov_file.body
+    );
+    assert!(
+        !deprov_file
+            .body
+            .contains(&hex_bytes(b"WAIT_DEPROV_FILE_SECRET"))
+    );
+
+    // =========================================================================
+    // 6. Owner account transitions to Deleted during wait_ms -> refuses even on
+    //    an empty-tail wait timeout (401 for canonical PAT; 403 for file token)!
+    // =========================================================================
+    priv_tail = tail_for(PRIVATE_ROUTE, Some(&pat_alice));
+    let file_tail_alice = tail_for(FILE_WAIT_ROUTE, Some(&file_alice_token));
+    let (rx_del_pat, wait_del_pat) = spawn_wait_get(
+        addr,
+        format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=600"),
+        Some(pat_alice.clone()),
+    );
+    let (rx_del_file, wait_del_file) = spawn_wait_get(
+        addr,
+        format!("{FILE_WAIT_ROUTE}/api/v1/events?after={file_tail_alice}&wait_ms=600"),
+        Some(file_alice_token),
+    );
+    rx_del_pat.recv().unwrap();
+    rx_del_file.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &op_session(ALICE, "wait-del-close"),
+            AccountNumber::FIRST,
+            now,
+            now + 3_600,
+            3_600,
+            "wait delete".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &op_session(ADMIN, "wait-del-commit"),
+            AccountNumber::FIRST,
+            now + 3_600,
+            sha256_digest(b"wait delete retention root"),
+            "wait delete".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    let deleted_wait_pat = wait_del_pat.join().unwrap();
+    let deleted_wait_file = wait_del_file.join().unwrap();
+    assert_eq!(
+        deleted_wait_pat.status, 401,
+        "deleted owner PAT during wait_ms must get 401: {}",
+        deleted_wait_pat.body
+    );
+    assert!(deleted_wait_pat.body.contains("\"type\":\"event_error\""));
+    assert!(!deleted_wait_pat.body.contains("forge_event_page"));
+    assert_eq!(
+        deleted_wait_file.status, 403,
+        "deleted owner file token during wait_ms must get 403 Forbidden: {}",
+        deleted_wait_file.body
+    );
+    assert!(deleted_wait_file.body.contains("\"type\":\"event_error\""));
+    assert!(!deleted_wait_file.body.contains("forge_event_page"));
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server_handle.join().unwrap();
+    let _ = id_node.shutdown();
+}

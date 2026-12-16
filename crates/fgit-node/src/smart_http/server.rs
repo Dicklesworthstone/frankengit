@@ -2257,10 +2257,11 @@ fn serve_connection_with_routes_and_metrics(
                 service_class = metrics::ServiceClass::GitUpload;
             }
         }
-        let profile = match routes {
+        let base_profile = match routes {
             Some(routes) => routes.select(envelope.target).ok_or(Status::Unauthorized)?,
             None => ingress,
         };
+        let profile = base_profile;
         // The catalog's header parser admits the largest configured body
         // envelope only for routing. The selected repository's own tighter
         // limits apply before any authentication, redirect, or body read.
@@ -2424,10 +2425,14 @@ fn serve_connection_with_routes_and_metrics(
             // The read-only adapter owns its typed response and pooled-node
             // cleanup. It never enters Git receive or takes a writer slot.
             return events::serve_head(
-                profile,
-                &envelope,
-                &bytes[..envelope.consumed],
-                &bytes[envelope.consumed..],
+                &events::ServeRequest {
+                    base_profile,
+                    profile,
+                    envelope: &envelope,
+                    raw_head: &bytes[..envelope.consumed],
+                    read_ahead: &bytes[envelope.consumed..],
+                    deadline: &admission_deadline,
+                },
                 &mut writer,
             );
         }
