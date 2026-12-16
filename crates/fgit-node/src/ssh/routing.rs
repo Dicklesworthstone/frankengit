@@ -111,7 +111,7 @@ impl SshRepositoryRoute {
             .with_expected_repository_incarnation(incarnation);
         // Opening a route never follows a subsequently changed relative path
         // or a replaced symlink that named the original repository root.
-        configuration.storage_root = root.clone();
+        configuration.storage_root.clone_from(&root);
         Ok(Self {
             path,
             configuration,

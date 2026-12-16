@@ -17,10 +17,14 @@ fn form(format: GitHashAlgorithm, count: usize) -> String {
         count,
     );
     for index in 0..count {
-        body.push_str(&format!(
-            "&pull_request_{index}={}&expected_pull_request_version_{index}=5&source_ref_{index}=refs/heads/topic-{index}&expected_source_tip_{index}={}",
-            index + 1, format!("{:02x}", index + 1).repeat(format.digest_len()),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "&pull_request_{index}={}&expected_pull_request_version_{index}=5&source_ref_{index}=refs/heads/topic-{index}&expected_source_tip_{index}={}",
+                index + 1,
+                format!("{:02x}", index + 1).repeat(format.digest_len()),
+            ),
+        );
     }
     body
 }

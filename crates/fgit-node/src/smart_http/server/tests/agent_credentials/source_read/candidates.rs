@@ -118,7 +118,8 @@ fn raw_head_with_key(
     let mut head = raw_head(profile, token, action, length);
     if let Some(key) = key {
         head.truncate(head.len() - 2);
-        head.push_str(&format!("Idempotency-Key: {key}\r\n\r\n"));
+        let _ =
+            std::fmt::Write::write_fmt(&mut head, format_args!("Idempotency-Key: {key}\r\n\r\n"));
     }
     head
 }

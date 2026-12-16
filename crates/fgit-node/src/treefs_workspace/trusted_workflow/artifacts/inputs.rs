@@ -218,7 +218,10 @@ impl TrustedWorkflowArtifactInputReceipt {
         );
         if let Some(producer) = &self.retained_producer {
             json.pop();
-            json.push_str(&format!(",\"retained_producer\":{}}}", producer.to_json()));
+            let _ = std::fmt::Write::write_fmt(
+                &mut json,
+                format_args!(",\"retained_producer\":{}}}", producer.to_json()),
+            );
         }
         json
     }

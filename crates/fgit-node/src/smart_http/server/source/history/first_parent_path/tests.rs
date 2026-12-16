@@ -20,7 +20,7 @@ fn record(format: GitHashAlgorithm, parents: Vec<GitOid>, message: &str) -> Hist
     let tree = git_object_id(format, GitObjectKind::Tree, &[]);
     let mut body = format!("tree {tree}\n");
     for parent in &parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
     body.push_str("author Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\n");
     body.push_str(message);

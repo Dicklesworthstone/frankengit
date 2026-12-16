@@ -186,11 +186,14 @@ fn commit(format: GitHashAlgorithm, parents: &[GitOid], message: &str) -> (GitOi
     let tree = fgit_crypto::git_object_id(format, ObjectType::Tree, b"");
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!(
-        "author Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\n{message}\n"
-    ));
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\n{message}\n"
+        ),
+    );
     object(format, ObjectType::Commit, body.into_bytes())
 }
 fn limits(format: GitHashAlgorithm) -> ParseLimits {

@@ -1637,7 +1637,7 @@ impl OneNode {
                         &ledger,
                         page_budget,
                         &health_ledger,
-                        &resolve_target_security,
+                        resolve_target_security,
                         after,
                     );
                     let report = match outcome {

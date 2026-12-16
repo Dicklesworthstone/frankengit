@@ -49,15 +49,15 @@ pub use routing::{
     serve_http_catalog_bounded_with_residency, serve_http_catalog_until_stopped_with_reload,
     serve_http_catalog_until_stopped_with_residency,
 };
-pub(crate) mod archive_encoders {
-    pub(crate) use super::discussions::{
+pub mod archive_encoders {
+    pub use super::discussions::{
         encode_discussion_history_page_for_archive, encode_discussion_list_page_for_archive,
     };
-    pub(crate) use super::issues::{
+    pub use super::issues::{
         ApiError, encode_issue_history_page_for_archive, encode_issue_list_page_for_archive,
         encode_milestone_history_page_for_archive, encode_milestone_list_page_for_archive,
     };
-    pub(crate) use super::pulls::{
+    pub use super::pulls::{
         encode_pull_comments_page_for_archive, encode_pull_list_page_for_archive,
         encode_pull_reviews_page_for_archive, encode_pull_show_page_for_archive,
     };
@@ -1329,7 +1329,7 @@ fn serve_smart_http_profiles_on_runtime(
             None => error,
         });
     }
-    for retired in retired_profiles.drain(..) {
+    for retired in retired_profiles.into_iter() {
         if let Err(error) = retired.close() {
             log_cleanup(&error);
             failure.get_or_insert_with(|| {

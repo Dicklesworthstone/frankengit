@@ -394,10 +394,13 @@ impl Prepared {
                 .sha256(&mut live)
                 .map_err(|error| invalid_owned(error.to_string()))?;
             json.pop();
-            json.push_str(&format!(
-                ",\"landing_bundle\":\"landing.bundle\",\"landing_bundle_sha256\":\"{}\"}}",
-                hex(&digest),
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut json,
+                format_args!(
+                    ",\"landing_bundle\":\"landing.bundle\",\"landing_bundle_sha256\":\"{}\"}}",
+                    hex(&digest),
+                ),
+            );
         }
         Ok(json)
     }

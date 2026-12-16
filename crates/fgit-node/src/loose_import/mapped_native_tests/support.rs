@@ -106,11 +106,14 @@ impl Source {
     pub(super) fn commit(&mut self, parents: &[GitOid], label: &str) -> GitOid {
         let mut body = format!("tree {}\n", self.tree);
         for parent in parents {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
         }
-        body.push_str(&format!(
-            "author Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\n{label}\n",
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "author Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\n\n{label}\n",
+            ),
+        );
         self.put(ObjectType::Commit, body.into_bytes())
     }
     pub(super) fn reference(&self, reference: &[u8], target: GitOid) {

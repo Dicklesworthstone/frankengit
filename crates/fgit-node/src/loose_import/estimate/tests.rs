@@ -116,7 +116,7 @@ fn make_tree_body(entries: &[(&str, &str, GitOid)]) -> Vec<u8> {
 fn make_commit_body(tree: GitOid, parent: Option<GitOid>, msg: &str) -> Vec<u8> {
     let mut out = format!("tree {tree}\n");
     if let Some(p) = parent {
-        out.push_str(&format!("parent {p}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("parent {p}\n"));
     }
     out.push_str("author Test <t@example.invalid> 1700000000 +0000\n");
     out.push_str("committer Test <t@example.invalid> 1700000000 +0000\n\n");
@@ -977,7 +977,10 @@ fn over_ref_limit_repository_still_returns_full_estimate_with_command_limit_refu
 
     let mut packed_refs = String::from("# pack-refs with: peeled fully-peeled sorted\n");
     for idx in 0..4_098 {
-        packed_refs.push_str(&format!("{c} refs/tags/t-{idx:05}\n"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut packed_refs,
+            format_args!("{c} refs/tags/t-{idx:05}\n"),
+        );
     }
     fs::write(repo.join("packed-refs"), packed_refs).unwrap();
 
@@ -1076,9 +1079,12 @@ fn integration_estimate_matches_real_import_and_index_on_rewritten_large_file_re
     // Generate 50 revisions of a ~140 KiB JSONL file (~7 MiB expanded), packed with OFS_DELTA.
     let mut big = String::new();
     for line in 0..2_200 {
-        big.push_str(&format!(
-            "{{\"id\":\"bead-{line:05}\",\"title\":\"task {line}\",\"status\":\"open\"}}\n"
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut big,
+            format_args!(
+                "{{\"id\":\"bead-{line:05}\",\"title\":\"task {line}\",\"status\":\"open\"}}\n"
+            ),
+        );
     }
     let src_bytes = b"pub fn main() { println!(\"ok\"); }\n".to_vec();
     let src_oid = git_object_id(fmt, ObjectType::Blob, &src_bytes);
@@ -1089,9 +1095,12 @@ fn integration_estimate_matches_real_import_and_index_on_rewritten_large_file_re
     let mut parent: Option<GitOid> = None;
 
     for rev in 0..50 {
-        big.push_str(&format!(
-            "{{\"id\":\"bead-rev-{rev:03}\",\"title\":\"update {rev}\",\"status\":\"closed\"}}\n"
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut big,
+            format_args!(
+                "{{\"id\":\"bead-rev-{rev:03}\",\"title\":\"update {rev}\",\"status\":\"closed\"}}\n"
+            ),
+        );
         let b_bytes = big.as_bytes().to_vec();
         let b_oid = git_object_id(fmt, ObjectType::Blob, &b_bytes);
         let t_bytes = make_tree_body(&[

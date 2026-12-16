@@ -306,9 +306,9 @@ fn read_target(
     let target_bytes = size_of::<AuthenticatedScrubTarget>()
         + scope.namespace().len()
         + manifest.namespace().len()
-        + manifest.entries().len() * size_of::<ManifestEntry>()
-        + manifest.placements().len() * size_of::<PlacementReceipt>()
-        + protected.symbols().len() * size_of::<ScopedSymbol>()
+        + std::mem::size_of_val(manifest.entries())
+        + std::mem::size_of_val(manifest.placements())
+        + std::mem::size_of_val(protected.symbols())
         + protected
             .symbols()
             .iter()

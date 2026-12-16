@@ -43,7 +43,7 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
 }
 
 fn private(metadata: &Metadata) -> bool {
-    metadata.mode() & 0o077 == 0
+    metadata.mode().trailing_zeros() >= 6
 }
 
 pub(super) fn physical_directory(path: &Path) -> Result<PathBuf, String> {

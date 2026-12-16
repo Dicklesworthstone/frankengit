@@ -89,7 +89,7 @@ pub struct IbltPeelResult {
 impl IbltSummary {
     /// Creates an empty IBLT with `cell_count` cells (`IBLT_HASH_COUNT..=MAX_IBLT_CELLS`).
     pub fn empty(format: GitHashAlgorithm, cell_count: usize) -> Result<Self, AtpWireError> {
-        if cell_count < IBLT_HASH_COUNT || cell_count > MAX_IBLT_CELLS {
+        if !(IBLT_HASH_COUNT..=MAX_IBLT_CELLS).contains(&cell_count) {
             return Err(AtpWireError::LimitExceeded("iblt cell count"));
         }
         let mut cells = Vec::new();
@@ -251,7 +251,7 @@ impl IbltSummary {
         }
         let cell_count = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
         let entry_count = usize::from(u16::from_be_bytes([raw[2], raw[3]]));
-        if cell_count < IBLT_HASH_COUNT || cell_count > MAX_IBLT_CELLS || entry_count > cell_count {
+        if !(IBLT_HASH_COUNT..=MAX_IBLT_CELLS).contains(&cell_count) || entry_count > cell_count {
             return Err(AtpWireError::LimitExceeded("iblt wire bounds"));
         }
         let oid_len = format.digest_len();

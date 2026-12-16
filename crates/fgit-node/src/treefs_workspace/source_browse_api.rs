@@ -161,7 +161,7 @@ fn process_cursor_key() -> &'static [u8; 32] {
         }
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
-        for chunk in key.chunks_exact_mut(8) {
+        for chunk in key.as_chunks_mut::<8>().0 {
             let state = RandomState::new();
             let mut hasher = state.build_hasher();
             hasher.write_u32(std::process::id());

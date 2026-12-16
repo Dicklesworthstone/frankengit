@@ -771,6 +771,7 @@ pub fn decode_repair_package(
 }
 
 /// Computes a stable SHA-256 digest of a canonical `TransferManifest` for admission provenance.
+#[must_use]
 pub fn manifest_digest(manifest: &TransferManifest) -> [u8; 32] {
     let mut out = Vec::new();
     out.extend_from_slice(b"fgit.atp.manifest.v1\0");

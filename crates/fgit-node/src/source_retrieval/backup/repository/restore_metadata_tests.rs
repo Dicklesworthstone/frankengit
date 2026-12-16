@@ -228,7 +228,7 @@ fn streamed_blobs_do_not_fragment_the_ordered_metadata_group() {
                 assert_eq!(node.read_git_object(record.oid).unwrap().payload(), bytes);
             } else {
                 if pending.len() == MAX_RECORDS {
-                    for oid in pending.drain(..) {
+                    for oid in pending.into_iter() {
                         assert!(node.read_git_object(oid).is_ok());
                     }
                 }

@@ -276,7 +276,10 @@ fn pulls_read_search_filters_and_retained_continuations_cross_the_real_http_boun
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            table.push_str(&format!("{digest} {} {scope} none\n", principal()));
+            let _ = std::fmt::Write::write_fmt(
+                &mut table,
+                format_args!("{digest} {} {scope} none\n", principal()),
+            );
         }
         fs::write(&path, table).unwrap();
         #[cfg(unix)]

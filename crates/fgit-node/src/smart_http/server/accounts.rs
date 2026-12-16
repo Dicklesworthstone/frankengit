@@ -2006,7 +2006,7 @@ mod tests {
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut b64 = String::new();
         for chunk in blob.as_chunks::<3>().0 {
-            let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
             b64.push(char::from(alphabet[((n >> 18) & 63) as usize]));
             b64.push(char::from(alphabet[((n >> 12) & 63) as usize]));
             b64.push(char::from(alphabet[((n >> 6) & 63) as usize]));

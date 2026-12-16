@@ -129,7 +129,7 @@ fn stage(
     let root = temp.0.join("source");
     let mut body = format!("tree {}\n", run.source_tree);
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
     body.push_str("author Fixture <fixture@example.invalid> 2 +0000\ncommitter Fixture <fixture@example.invalid> 2 +0000\n\n");
     body.push_str(message);

@@ -72,10 +72,10 @@ fn table(binding: Binding, grants: &[(&str, &str)]) -> String {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        contents.push_str(&format!(
-            "{digest} {} {scopes}\n",
-            PrincipalId::from_bytes([4; 16])
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut contents,
+            format_args!("{digest} {} {scopes}\n", PrincipalId::from_bytes([4; 16])),
+        );
     }
     contents
 }

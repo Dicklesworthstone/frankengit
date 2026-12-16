@@ -335,7 +335,7 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
                     pending
                         .try_reserve(trees.len())
                         .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;
-                    pending.extend(trees.drain(..).rev());
+                    pending.extend(trees.into_iter().rev());
                     continue;
                 }
                 if !snapshots {
@@ -352,7 +352,7 @@ impl<'a, 'node> OriginalFrontier<'a, 'node> {
                         deadline,
                     )?;
                 }
-                for group in history.drain(..).rev() {
+                for group in history.into_iter().rev() {
                     pending
                         .try_reserve(group.len())
                         .map_err(|_| RefusalCode::ResourceBudgetExceeded)?;

@@ -306,7 +306,7 @@ impl PrometheusEncoder {
         self.push_metric_prefix(name, labels);
         let secs = micros / 1_000_000;
         let frac = micros % 1_000_000;
-        self.out.push_str(&format!("{secs}.{frac:06}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut self.out, format_args!("{secs}.{frac:06}\n"));
     }
 
     fn push_metric_prefix(&mut self, name: &str, labels: &[(&str, &str)]) {

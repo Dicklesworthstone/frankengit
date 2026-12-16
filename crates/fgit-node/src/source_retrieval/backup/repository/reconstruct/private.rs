@@ -134,7 +134,7 @@ impl Directory {
         let named = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
         let same = |right: &Metadata| {
             right.is_dir()
-                && right.mode() & 0o077 == 0
+                && right.mode().trailing_zeros() >= 6
                 && self.identity.dev() == right.dev()
                 && self.identity.ino() == right.ino()
                 && self.identity.uid() == right.uid()

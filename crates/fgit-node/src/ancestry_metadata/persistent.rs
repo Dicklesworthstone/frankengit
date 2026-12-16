@@ -433,8 +433,8 @@ fn encode_persistent_graph(
 
     let per_commit = oid_len * 2 + 1 + 8 + 8 + 4 + 4 + 4 + 4;
     let total_est = HEADER_FIXED_BYTES
-        .checked_add(commit_count.checked_mul(per_commit).unwrap_or(usize::MAX))
-        .and_then(|n| n.checked_add(edge_count.checked_mul(4).unwrap_or(usize::MAX)))
+        .checked_add(commit_count.saturating_mul(per_commit))
+        .and_then(|n| n.checked_add(edge_count.saturating_mul(4)))
         .and_then(|n| n.checked_add(TRAILER_SHA256_BYTES))
         .ok_or_else(|| GraphAncestryRefusal::BudgetExceeded {
             detail: "persistent GRAPH-001 size overflow".into(),

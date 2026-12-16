@@ -256,7 +256,7 @@ fn proxy_credential_rotation_and_corrupt_replacement_fail_closed_without_fallbac
     let req_with = |hdr: Option<&str>, extra: &str| -> Vec<u8> {
         let mut s = String::from("GET /repo.git/info/refs HTTP/1.1\r\nHost: internal:8080\r\n");
         if let Some(v) = hdr {
-            s.push_str(&format!("X-FG-Proxy: {v}\r\n"));
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!("X-FG-Proxy: {v}\r\n"));
         }
         s.push_str(extra);
         s.push_str("\r\n");

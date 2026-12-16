@@ -37,7 +37,7 @@ use crate::{
     OneNode, admission_immutable_key, decode_body,
 };
 
-pub(crate) use fence::{ObjectPublicationFenceRefusal, ObjectPublicationLease};
+pub use fence::{ObjectPublicationFenceRefusal, ObjectPublicationLease};
 
 /// One projection's lease and the exact node-owned physical storage it protects.
 #[derive(Debug)]

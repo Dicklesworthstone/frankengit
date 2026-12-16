@@ -1378,7 +1378,7 @@ impl CapacityReservationGuard {
                 st.prune_writes(now_ms);
                 st.write_timestamps_ms.push(now_ms);
                 if st.daily_writes_date != today {
-                    st.daily_writes_date = today.clone();
+                    st.daily_writes_date.clone_from(&today);
                     st.daily_writes_count = 0;
                 }
                 st.daily_writes_count = st.daily_writes_count.saturating_add(1);
@@ -1415,7 +1415,7 @@ impl CapacityReservationGuard {
                     wst.prune_writes(now_ms);
                     wst.write_timestamps_ms.push(now_ms);
                     if wst.daily_writes_date != today {
-                        wst.daily_writes_date = today.clone();
+                        wst.daily_writes_date.clone_from(&today);
                         wst.daily_writes_count = 0;
                     }
                     wst.daily_writes_count = wst.daily_writes_count.saturating_add(1);
@@ -1928,7 +1928,7 @@ impl CapacityQuotaStore {
                 .add_assign(delta);
             st.write_timestamps_ms.push(now_ms);
             if st.daily_writes_date != today {
-                st.daily_writes_date = today.clone();
+                st.daily_writes_date.clone_from(&today);
                 st.daily_writes_count = 0;
             }
             st.daily_writes_count = st.daily_writes_count.saturating_add(1);

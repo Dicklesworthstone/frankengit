@@ -567,7 +567,7 @@ impl StreamedPack<'_> {
     ) -> Result<(), LooseGitImportRefusal> {
         control.checkpoint()?;
         let entry = streamed.entry;
-        let Some(row) = self.rows.get(&entry.offset).cloned() else {
+        let Some(row) = self.rows.get(&entry.offset).copied() else {
             return Err(pack_refusal(
                 self.index_path.to_path_buf(),
                 PackError::ObjectCountMismatch {
@@ -759,7 +759,7 @@ impl StreamedPack<'_> {
                 let row = self
                     .rows
                     .get(&offset)
-                    .cloned()
+                    .copied()
                     .ok_or_else(Self::invariant)?;
                 let programs = self.programs.as_mut().ok_or_else(Self::invariant)?;
                 let program = programs.read_unverified(held, control)?;

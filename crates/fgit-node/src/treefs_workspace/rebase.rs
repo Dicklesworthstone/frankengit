@@ -52,21 +52,27 @@ pub enum RebasePreparationRefusal {
 }
 impl RebasePreparationRefusal {
     /// Transport classification without exposing backend details or object IDs.
+    #[must_use]
     pub const fn is_snapshot_moved(&self) -> bool {
         matches!(self, Self::SnapshotMoved)
     }
+    #[must_use]
     pub const fn is_tip_moved(&self) -> bool {
         matches!(self, Self::TipMoved)
     }
+    #[must_use]
     pub const fn is_unavailable(&self) -> bool {
         matches!(self, Self::RefUnavailable)
     }
+    #[must_use]
     pub const fn is_invalid_input(&self) -> bool {
         matches!(self, Self::InvalidInput(_))
     }
+    #[must_use]
     pub fn is_resource_refusal(&self) -> bool {
         self.read_refusal_class() == Some(ReadRefusalClass::Resource)
     }
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.read_refusal_class() == Some(ReadRefusalClass::Cancelled)
     }
@@ -87,12 +93,14 @@ impl RebasePreparationRefusal {
             _ => None,
         }
     }
+    #[must_use]
     pub fn preparation_refusal(&self) -> Option<&RebaseError> {
         match self {
             Self::Preparation(error) => Some(error),
             _ => None,
         }
     }
+    #[must_use]
     pub const fn source_refusal(&self) -> Option<&MergeSourceError> {
         match self {
             Self::Source(error) => Some(error),

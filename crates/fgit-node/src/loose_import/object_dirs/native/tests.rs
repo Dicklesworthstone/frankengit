@@ -132,7 +132,7 @@ fn aggregate_control_bytes_share_one_exact_allowance() {
     for ordinal in 0..16 {
         let name = format!("donor-{ordinal}");
         donors.push(scratch.directory(&name));
-        listing.push_str(&format!("../{name}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut listing, format_args!("../{name}\n"));
     }
     alternates(&primary, &listing);
     let mut remaining = MAX_TOTAL_CONTROL_BYTES as usize - listing.len();

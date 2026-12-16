@@ -558,7 +558,7 @@ fn retained_signatures_and_independent_key_namespace_are_rechecked_on_every_open
     } else {
         "A"
     };
-    forged.replace_range(at..at + 1, replacement);
+    forged.replace_range(at..=at, replacement);
     let forged_state = String::from_utf8(original.clone()).unwrap().replace(
         &state::encode_base64(&encoded),
         &state::encode_base64(forged.as_bytes()),

@@ -441,7 +441,10 @@ pub(super) fn source_identity(value: &str) -> Result<Option<Digest>, String> {
         .split_once('.')
         .ok_or("invalid retained RCR codec")?;
     for part in [major, minor] {
-        if json::decimal(part).ok().is_none_or(|n| n > u16::MAX as u64) {
+        if json::decimal(part)
+            .ok()
+            .is_none_or(|n| n > u64::from(u16::MAX))
+        {
             return Err("invalid retained RCR codec".into());
         }
     }
@@ -450,7 +453,7 @@ pub(super) fn source_identity(value: &str) -> Result<Option<Digest>, String> {
             .strip_prefix("alg:")
             .ok_or("invalid retained RCR algorithm")?,
     )?;
-    if code == 0 || code > u16::MAX as u64 {
+    if code == 0 || code > u64::from(u16::MAX) {
         return Err("invalid retained RCR algorithm".into());
     }
     let bytes = unhex(digest, 64)?;

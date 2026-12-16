@@ -81,7 +81,10 @@ impl Catalog {
             return Err("backup chunk catalog does not match its original signed archive".into());
         }
         let mut catalog = Self::new(original)?;
-        for hash in bytes[HEADER_BYTES..bytes.len() - DIGEST_BYTES].chunks_exact(DIGEST_BYTES) {
+        for hash in bytes[HEADER_BYTES..bytes.len() - DIGEST_BYTES]
+            .as_chunks::<DIGEST_BYTES>()
+            .0
+        {
             let mut value = [0; DIGEST_BYTES];
             value.copy_from_slice(hash);
             catalog.hashes.push(value);

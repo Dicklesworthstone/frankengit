@@ -321,19 +321,25 @@ impl RaptorKeyRing {
         for entry in &self.entries {
             match entry.root_secret {
                 Some(secret) => {
-                    out.push_str(&format!(
-                        "epoch {} {} {}\n",
-                        entry.epoch.get(),
-                        entry.lifecycle.token(),
-                        lowercase_hex(&secret)
-                    ));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!(
+                            "epoch {} {} {}\n",
+                            entry.epoch.get(),
+                            entry.lifecycle.token(),
+                            lowercase_hex(&secret)
+                        ),
+                    );
                 }
                 None => {
-                    out.push_str(&format!(
-                        "epoch {} {} -\n",
-                        entry.epoch.get(),
-                        entry.lifecycle.token()
-                    ));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!(
+                            "epoch {} {} -\n",
+                            entry.epoch.get(),
+                            entry.lifecycle.token()
+                        ),
+                    );
                 }
             }
         }

@@ -19,6 +19,7 @@ use crate::{
 
 /// Fixed-size summary for whole-index build and refresh. Preserve the original
 /// complete response and keep the per-path inventory on the bounded query path.
+#[must_use]
 pub fn index_coverage_fields(coverage: super::IndexCoverage) -> String {
     if coverage.omitted_files == 0 {
         return String::new();
@@ -36,6 +37,7 @@ fn omission_fields(coverage: super::IndexCoverage) -> String {
 /// Keep scoped and whole-index operator reads and writes on the same
 /// version for a given lexical generation. Legacy complete whole-index
 /// output omits the explicit v1 field.
+#[must_use]
 pub const fn lexical_schema_version(profile: LexicalTokenProfile, complete: bool) -> u8 {
     match (profile, complete) {
         (LexicalTokenProfile::AsciiWordV1, true) => 1,
@@ -45,6 +47,7 @@ pub const fn lexical_schema_version(profile: LexicalTokenProfile, complete: bool
     }
 }
 
+#[must_use]
 pub fn lexical_coverage_fields(
     coverage: super::IndexCoverage,
     profile: LexicalTokenProfile,
@@ -76,6 +79,7 @@ fn snapshot_limit(cause: impl std::fmt::Display, limit: usize, unit: &str) -> St
 
 /// Explain aggregate lexical limits without converting a per-file failure
 /// or an uncertain publication into a suggestion to retry.
+#[must_use]
 pub fn lexical_writer_diagnostic(error: &NodeWorkspaceRefusal) -> String {
     let NodeWorkspaceRefusal::SourceSearch(cause) = error else {
         return error.to_string();
@@ -94,6 +98,7 @@ pub fn lexical_writer_diagnostic(error: &NodeWorkspaceRefusal) -> String {
 }
 
 /// The symbol scanner charges all regular files, including non-Rust files.
+#[must_use]
 pub fn symbol_writer_diagnostic(
     error: &symbols::AccessError<NodeWorkspaceRefusal, GenerationAuthorityError>,
 ) -> String {
@@ -140,6 +145,7 @@ pub fn split_index_blob_limit(
 
 /// Match a serving node's framed storage allowance before opening the
 /// existing fabric. Neither the buffered object nor indexing limits change.
+#[must_use]
 pub fn index_node_config(
     root: &Path,
     tenant: TenantId,

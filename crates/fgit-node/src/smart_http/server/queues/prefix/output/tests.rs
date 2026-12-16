@@ -20,8 +20,8 @@ fn fixture(format: GitHashAlgorithm) -> PreparedQueuePrefixBundle {
     let entries = (0..2)
         .map(|index| QueuePrefixEntry {
             subject: ReviewSubject {
-                pull_request: PullRequestNumber::try_new(index as u64 + 1).unwrap(),
-                pull_request_version: AggregateVersion::try_new(3 + index as u64).unwrap(),
+                pull_request: PullRequestNumber::try_new(u64::from(index) + 1).unwrap(),
+                pull_request_version: AggregateVersion::try_new(3 + u64::from(index)).unwrap(),
                 source_ref: RefName::try_new(format!("refs/heads/topic-{index}").as_bytes())
                     .unwrap(),
                 target_ref: RefName::try_new(b"refs/heads/main").unwrap(),

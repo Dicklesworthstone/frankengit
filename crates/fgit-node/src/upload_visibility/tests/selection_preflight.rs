@@ -146,7 +146,7 @@ fn slow_blob_headers_fund_the_next_read_but_stalled_and_repeated_walks_do_not() 
         node,
         ..
     } = fixture(GitHashAlgorithm::Sha1);
-    let ids = [b'a', b'b', b'c'].map(|byte| {
+    let ids = *b"abc".map(|byte| {
         node.put_git_object(ObjectType::Blob, vec![byte])
             .unwrap()
             .identity()

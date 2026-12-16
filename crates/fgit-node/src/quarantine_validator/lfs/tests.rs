@@ -159,7 +159,7 @@ impl Objects {
     fn commit(&mut self, format: GitHashAlgorithm, tree: GitOid, parent: Option<GitOid>) -> GitOid {
         let mut body = format!("tree {tree}\n");
         if let Some(parent) = parent {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
         }
         body.push_str(
             "author A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\n\nLFS policy\n",

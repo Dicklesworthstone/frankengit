@@ -63,7 +63,7 @@ fn source(path: &Path, maximum: u64) -> Result<File, String> {
     let valid = |metadata: &fs::Metadata| {
         metadata.is_file()
             && !metadata.file_type().is_symlink()
-            && metadata.mode() & 0o077 == 0
+            && metadata.mode().trailing_zeros() >= 6
             && metadata.uid() == owner
             && metadata.len() <= maximum
     };

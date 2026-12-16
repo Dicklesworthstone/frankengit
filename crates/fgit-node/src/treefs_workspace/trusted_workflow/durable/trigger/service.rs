@@ -1410,7 +1410,7 @@ impl Custody {
             }
             error => custody(error),
         };
-        for entry in reporting::event_entries(&events).map_err(custody)? {
+        for entry in reporting::event_entries(events).map_err(custody)? {
             if control.is_stopped() {
                 return Err(WorkflowWatchError::StoppedBeforeReadiness);
             }

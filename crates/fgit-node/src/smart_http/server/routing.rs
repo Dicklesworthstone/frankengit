@@ -253,7 +253,7 @@ impl HttpRepositoryRoute {
             services.into(),
             0,
         )?;
-        profile.config.storage_root = root.clone();
+        profile.config.storage_root.clone_from(&root);
         profile.config.git_daemon_repository_path = GitDaemonRepositoryPath::parse(path.as_bytes())
             .map_err(|_| invalid_configuration("invalid HTTP repository route"))?;
         profile.route = path.as_bytes().to_vec();
@@ -308,7 +308,7 @@ impl HttpRepositoryRoute {
             services.into(),
             0,
         )?;
-        profile.config.storage_root = root.clone();
+        profile.config.storage_root.clone_from(&root);
         profile.config.git_daemon_repository_path = GitDaemonRepositoryPath::parse(path.as_bytes())
             .map_err(|_| invalid_configuration("invalid HTTP repository route"))?;
         profile.route = path.as_bytes().to_vec();

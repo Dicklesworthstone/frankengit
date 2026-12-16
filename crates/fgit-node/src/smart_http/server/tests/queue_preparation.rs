@@ -86,7 +86,10 @@ fn exercise_preparation_grants(operation: &str) {
             .collect();
         // All rows deliberately share a principal. Their grants cannot union,
         // and even the successful reader has no reference-write ceiling.
-        table.push_str(&format!("{digest} {principal} {scopes} none\n"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut table,
+            format_args!("{digest} {principal} {scopes} none\n"),
+        );
     }
     let path = credentials.0.join("tokens");
     let mut file = OpenOptions::new()
@@ -172,7 +175,10 @@ fn queue_refresh_requires_queue_and_pull_writes_from_one_credential_before_body_
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        table.push_str(&format!("{digest} {principal} {scopes} none\n"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut table,
+            format_args!("{digest} {principal} {scopes} none\n"),
+        );
     }
     let path = credentials.0.join("refresh-tokens");
     let mut file = OpenOptions::new()

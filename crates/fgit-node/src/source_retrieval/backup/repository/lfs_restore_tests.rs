@@ -104,9 +104,8 @@ impl Source {
         )
         .unwrap();
         let op = ArtifactOperation::new(1024 * 1024, Duration::from_secs(30), &|| true).unwrap();
-        for bytes in [CURRENT_PAYLOAD]
-            .into_iter()
-            .chain(include_historical.then_some(OLD_PAYLOAD))
+        for bytes in
+            std::iter::once(CURRENT_PAYLOAD).chain(include_historical.then_some(OLD_PAYLOAD))
         {
             store
                 .put(lfs_object(bytes), &mut Cursor::new(bytes), &op)

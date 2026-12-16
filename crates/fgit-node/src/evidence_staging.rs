@@ -401,10 +401,7 @@ impl<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> EvidenceBatch<
                 RefusalCode::InternalInvariantBreach,
             ));
         }
-        if outcomes
-            .iter()
-            .any(|outcome| *outcome == PutOutcome::Conflict)
-        {
+        if outcomes.contains(&PutOutcome::Conflict) {
             return Err(AdmissionMaterializationRefusal::ImmutableConflict);
         }
         self.check()

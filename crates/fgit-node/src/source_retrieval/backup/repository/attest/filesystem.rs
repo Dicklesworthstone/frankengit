@@ -501,7 +501,7 @@ pub(super) fn read_private_key(
     let valid = |metadata: &Metadata| {
         metadata.is_file()
             && metadata.uid() == owner
-            && metadata.mode() & 0o077 == 0
+            && metadata.mode().trailing_zeros() >= 6
             && metadata.nlink() == 1
             && metadata.len() > 0
             && metadata.len() <= MAX_KEY as u64

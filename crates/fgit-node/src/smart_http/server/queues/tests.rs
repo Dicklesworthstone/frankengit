@@ -220,7 +220,7 @@ fn exact_reorder_is_nonempty_unique_bounded_and_keeps_the_supplied_order() {
     );
     let mut full = prefix;
     for number in 1..=1024 {
-        full.push_str(&format!("&entry={number}"));
+        let _ = std::fmt::Write::write_fmt(&mut full, format_args!("&entry={number}"));
     }
     assert!(
         request

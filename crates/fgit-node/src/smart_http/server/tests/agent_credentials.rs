@@ -266,10 +266,13 @@ fn canonical_agent_http_metadata_scope_revocation_and_original_outcome_provenanc
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        table.push_str(&format!(
-            "{digest} {} read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,reviews-read,reviews-write,merges-write,protection-read,protection-write,discussions-read,discussions-write\n",
-            actor(4),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut table,
+            format_args!(
+                "{digest} {} read,receive,issues-read,issues-write,outcomes-read,pulls-read,pulls-write,reviews-read,reviews-write,merges-write,protection-read,protection-write,discussions-read,discussions-write\n",
+                actor(4),
+            ),
+        );
     }
     fs::write(&path, table).unwrap();
     #[cfg(unix)]

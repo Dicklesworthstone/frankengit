@@ -372,11 +372,14 @@ fn inventory_json(inventory: &Inventory, deadline: Deadline) -> Result<String, S
         if index != 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"oid\":{},\"size\":{}}}",
-            quote(&object.oid.to_string()),
-            object.size
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"oid\":{},\"size\":{}}}",
+                quote(&object.oid.to_string()),
+                object.size
+            ),
+        );
         if out.len() > 16 * 1024 * 1024 {
             return Err("LFS inventory output limit".into());
         }

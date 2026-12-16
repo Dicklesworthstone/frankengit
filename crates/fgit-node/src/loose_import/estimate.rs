@@ -261,13 +261,16 @@ impl FootprintEstimate {
             if idx > 0 {
                 refusals_json.push(',');
             }
-            refusals_json.push_str(&format!(
-                "{{\"cause\":{},\"observed\":{},\"limit\":{},\"message\":{}}}",
-                json_quote(r.cause),
-                r.observed,
-                r.limit,
-                json_quote(&r.message),
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut refusals_json,
+                format_args!(
+                    "{{\"cause\":{},\"observed\":{},\"limit\":{},\"message\":{}}}",
+                    json_quote(r.cause),
+                    r.observed,
+                    r.limit,
+                    json_quote(&r.message),
+                ),
+            );
         }
         refusals_json.push(']');
 
@@ -321,58 +324,82 @@ impl FootprintEstimate {
             GitHashAlgorithm::Sha256 => "sha256",
         };
         let mut out = String::new();
-        out.push_str(&format!(
-            "object_format: {format_str}\nobjects: {} (commit={} tree={} blob={} tag={})\n",
-            self.objects.count,
-            self.objects.by_kind.commit,
-            self.objects.by_kind.tree,
-            self.objects.by_kind.blob,
-            self.objects.by_kind.tag,
-        ));
-        out.push_str(&format!(
-            "expanded_bytes: {}\nenvelope_bytes: {}\npacked_bytes: {}\nrefs: {}\ncommits: {}\ntip_tree_bytes: {}\n",
-            self.objects.expanded_bytes,
-            self.objects.envelope_bytes,
-            self.packed_bytes,
-            self.refs,
-            self.commits,
-            self.tip_tree_bytes,
-        ));
-        out.push_str(&format!(
-            "components:\n  objects: {}\n  authority_db: {}\n  derived_index: {}\n  other: {}\n",
-            self.components.objects,
-            self.components.authority_db,
-            self.components.derived_index,
-            self.components.other,
-        ));
-        out.push_str(&format!(
-            "totals:\n  without_index: {}\n  with_index: {}\n",
-            self.totals.without_index, self.totals.with_index,
-        ));
-        out.push_str(&format!(
-            "amplification:\n  a_obj: {}\n  a_total_without_index: {}\n  a_total_with_index: {}\n",
-            format_optional_ratio_ppm(self.a_obj_ppm),
-            format_optional_ratio_ppm(self.a_total_without_index_ppm),
-            format_optional_ratio_ppm(self.a_total_with_index_ppm),
-        ));
-        out.push_str(&format!(
-            "import_admission: {}\n",
-            if self.import_admission.admitted {
-                "admitted"
-            } else {
-                "refused"
-            }
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "object_format: {format_str}\nobjects: {} (commit={} tree={} blob={} tag={})\n",
+                self.objects.count,
+                self.objects.by_kind.commit,
+                self.objects.by_kind.tree,
+                self.objects.by_kind.blob,
+                self.objects.by_kind.tag,
+            ),
+        );
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "expanded_bytes: {}\nenvelope_bytes: {}\npacked_bytes: {}\nrefs: {}\ncommits: {}\ntip_tree_bytes: {}\n",
+                self.objects.expanded_bytes,
+                self.objects.envelope_bytes,
+                self.packed_bytes,
+                self.refs,
+                self.commits,
+                self.tip_tree_bytes,
+            ),
+        );
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "components:\n  objects: {}\n  authority_db: {}\n  derived_index: {}\n  other: {}\n",
+                self.components.objects,
+                self.components.authority_db,
+                self.components.derived_index,
+                self.components.other,
+            ),
+        );
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "totals:\n  without_index: {}\n  with_index: {}\n",
+                self.totals.without_index, self.totals.with_index,
+            ),
+        );
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "amplification:\n  a_obj: {}\n  a_total_without_index: {}\n  a_total_with_index: {}\n",
+                format_optional_ratio_ppm(self.a_obj_ppm),
+                format_optional_ratio_ppm(self.a_total_without_index_ppm),
+                format_optional_ratio_ppm(self.a_total_with_index_ppm),
+            ),
+        );
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "import_admission: {}\n",
+                if self.import_admission.admitted {
+                    "admitted"
+                } else {
+                    "refused"
+                }
+            ),
+        );
         for refusal in &self.import_admission.refusals {
-            out.push_str(&format!(
-                "  - {}: {} (observed={}, limit={})\n",
-                refusal.cause, refusal.message, refusal.observed, refusal.limit
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "  - {}: {} (observed={}, limit={})\n",
+                    refusal.cause, refusal.message, refusal.observed, refusal.limit
+                ),
+            );
         }
-        out.push_str(&format!(
-            "model_version: {}\nelapsed_ms: {}\n",
-            self.model_version, self.elapsed_ms
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "model_version: {}\nelapsed_ms: {}\n",
+                self.model_version, self.elapsed_ms
+            ),
+        );
         out
     }
 }
@@ -1185,7 +1212,9 @@ fn json_quote(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
             c => out.push(c),
         }
     }
