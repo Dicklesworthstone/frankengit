@@ -204,6 +204,21 @@ bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh \
 
 New A/A comparisons bind the host, executable digests, oracle provenance and per-repository pack digest. Compare two fresh artifacts from the same build. Without `--offline` the original mirror acquisition path can access the network and never earns verified oracle credit. Supply `--fg-sha` for prebuilt binaries since the default revision comes from the checkout.
 
+### Finding the file histories that account for the most bytes
+
+Add `--top-paths 10` to a `run` command, including `--estimate-only` or a read-only store measurement. It requires the pinned offline oracle. Use the same option for both runs of an A/A pair. For example, to inspect a prepared repository before import, run
+
+```bash
+python3 scripts/bench/amplification_ladder.py run --estimate-only --top-paths 10 \
+  --fg-bin "$FG_BIN" --fg-sha "$FG_SHA" --bare-cache-dir /path/to/prepared \
+  --repos frankengit --output /tmp/fg-paths.ndjson
+python3 scripts/bench/amplification_ladder.py summarize /tmp/fg-paths.ndjson
+```
+
+Each repository row gains `top_blob_paths`. The limit is 1 to 100. The default omits paths. Enabling it discloses file names in the report and summary. The driver reads Git's NUL-delimited traversal and percent-encodes path bytes for display. It counts a shared blob once under the first path Git reports for that object. A rename or copy can therefore affect the name used. Ranking uses descending expanded bytes, then ascending raw path bytes.
+
+The table compares uncompressed Git blob payloads with their actual entries in the source pack, including delta encoding. The driver checks all object kinds and sizes against the inspected corpus and reconciles the pack including its header and trailer. The displayed paths are a subset. Their costs describe the Git input and cannot establish physical FrankenGit allocation or achievable savings.
+
 ### Reading progress and retrying a failed run
 
 With `--bare-cache-dir`, the driver fetches, repacks and verifies each missing source in a private directory. It writes `fg-amplification.stats.json` inside that repository before renaming the directory to `<repo>-<commit-prefix>.bare`. Concurrent preparations can duplicate work. The first complete entry wins and the other driver reinspects it. A hard stop can leave a private `.fg-prepare-*` directory. Retries ignore those directories, which may belong to active writers.

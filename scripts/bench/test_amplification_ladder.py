@@ -187,6 +187,30 @@ class AmplificationLadderUnitTests(unittest.TestCase):
         histories = {r.history_kind for r in rows}
         self.assertEqual(histories, {"agent_written", "conventional"})
 
+    def test_path_costs_reconcile_the_pack_and_rank_distinct_blobs(self) -> None:
+        ids = [bytes([ch]) * 40 for ch in b"abcdef"]
+        paths = [b"", b"x", b"b", b"x", b"a", b"line\n|\xff%"]
+        traversal = b"".join(oid + b"\0" + (b"path=" + path + b"\0" if path else b"")
+                             for oid, path in zip(ids, paths, strict=True))
+        entries = [b"commit 130 90", b"blob 80 75", b"blob 90 12", b"blob 90 13", b"blob 90 11", b"blob 0 9"]
+        sizes = b"".join(oid + b" " + spec + b"\n" for oid, spec in reversed(list(zip(ids, entries, strict=True))))
+        stats = dict(objects=6, by_kind=dict(commit=1, blob=5, tree=0, tag=0), expanded_bytes=480)
+        packed = 32 + 90 + 75 + 12 + 13 + 11 + 9
+        top = al.rank_blob_paths(traversal, sizes, packed, stats, 4)
+        self.assertEqual([item["path"] for item in top], ["x", "a", "b", "line%0A%7C%FF%25"])
+        self.assertEqual(top[0], dict(path="x", blobs=2, expanded_bytes=170, packed_bytes=88))
+        self.assertEqual(al.rank_blob_paths(traversal, sizes, packed, stats, 2), top[:2])
+        for names, listing, size in [
+            (traversal[:-1], sizes, packed), (traversal + ids[0] + b"\0", sizes, packed),
+            (traversal.replace(b"path=b\0", b""), sizes, packed),
+            (traversal.replace(b"path=b\0", b"path=b\0path=c\0"), sizes, packed),
+            (traversal, sizes.replace(ids[2], ids[1]), packed), (traversal, sizes, packed + 1),
+            (traversal, sizes.replace(b"90 13", b"91 13"), packed),
+            (traversal, sizes.replace(b"90 13", b"90 -1"), packed),
+        ]:
+            with self.subTest(names=names, size=size, listing=listing), self.assertRaises(al.LadderError):
+                al.rank_blob_paths(names, listing, size, stats, 4)
+
     def test_cold_cache_interruption_and_competing_fill(self) -> None:
         fg = os.getenv("FG_BIN")
         if not fg or not Path(fg).is_file():
@@ -492,6 +516,23 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(first["git_provenance"], oracle.identity)
             self.assertEqual(first["fg_sha256"], al.digest(fg_bin))
             self.assertEqual(first["pack_sha256"], al.digest(next((bare / "objects/pack").glob("*.pack"))))
+            self.assertNotIn("top_blob_paths", first)
+            for invalid in ("0", "-1", "101"):
+                prior = out_a.read_bytes()
+                self.assertEqual(al.main([*args, "--top-paths", invalid]), 1)
+                self.assertEqual(out_a.read_bytes(), prior)
+            self.assertEqual(al.main([*args, "--top-paths", "5", "--output", str(out_b)]), 0)
+            explained = json.loads(out_b.read_bytes())
+            self.assertEqual(explained["prediction"], first["prediction"])
+            self.assertEqual(explained["pack_sha256"], first["pack_sha256"])
+            path, = explained["top_blob_paths"]
+            self.assertEqual(path["path"], "journal.jsonl")
+            self.assertEqual(path["blobs"], 24)
+            self.assertEqual(path["expanded_bytes"], sum(len(base_payload + f"entry-{n}\n") for n in range(24)))
+            self.assertLess(path["packed_bytes"], path["expanded_bytes"])
+            self.assertEqual(meta.read_bytes(), clean)
+            with self.assertRaisesRegex(al.LadderError, "top_blob_paths"):
+                al.compare_aa_runs(out_a, out_b)
             self.assertEqual(list(sizing.iterdir()), [])
             root = tdp / "segmented" / "storage-tiny-delta"
 

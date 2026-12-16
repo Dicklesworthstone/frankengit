@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import errno
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -37,6 +38,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote_from_bytes
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/suites/benchmark"))
 try:
@@ -713,6 +715,75 @@ def inspect_bare_repo(git_bin: GitCommand, row: ManifestRow, bare_dest: Path) ->
     return packed_bytes, stats
 
 
+def rank_blob_paths(traversal: bytes, sizes: bytes, packed_bytes: int, stats: dict, limit: int) -> list[dict]:
+    """Charge each distinct blob once, to the first name reported by rev-list -z."""
+    names: dict[bytes, bytes | None] = {}
+    current = None
+    if not traversal.endswith(b"\0"):
+        raise LadderError("truncated source traversal")
+    for record in traversal[:-1].split(b"\0"):
+        if re.fullmatch(rb"[0-9a-f]{40}", record) and record not in names:
+            names[record] = None
+            current = record
+        elif current is not None and record.startswith(b"path=") and len(record) > 5:
+            names[current] = record[5:]
+            current = None
+        else:
+            raise LadderError("invalid or duplicate source traversal entry")
+
+    by_kind = dict(commit=0, tree=0, blob=0, tag=0)
+    expanded = 0
+    # This manifest admits SHA-1 only. Pack entries exclude the header and trailer.
+    packed = 12 + 20
+    paths: dict[bytes, list[int]] = {}
+    for line in sizes.splitlines():
+        fields = line.split()
+        if (len(fields) != 4 or fields[0] not in names or not fields[2].isdigit()
+                or not fields[3].isdigit() or len(fields[2]) > 20 or len(fields[3]) > 20):
+            raise LadderError("invalid or duplicate source pack entry")
+        name = names.pop(fields[0])
+        kind = fields[1].decode("ascii", errors="replace")
+        raw, disk = int(fields[2]), int(fields[3])
+        if kind not in by_kind or disk == 0:
+            raise LadderError("invalid packed object type or length")
+        by_kind[kind] += 1
+        expanded += raw
+        packed += disk
+        if kind == "blob":
+            if name is None:
+                raise LadderError("missing source path for blob")
+            totals = paths.setdefault(name, [0, 0, 0])
+            totals[0] += 1
+            totals[1] += raw
+            totals[2] += disk
+    if (names or by_kind != stats["by_kind"] or sum(by_kind.values()) != stats["objects"]
+            or expanded != stats["expanded_bytes"] or packed != packed_bytes):
+        raise LadderError("source path costs do not reconcile with the verified pack")
+    ranked = heapq.nsmallest(limit, paths.items(), key=lambda item: (-item[1][1], item[0]))
+    return [dict(path=quote_from_bytes(name), blobs=count, expanded_bytes=raw, packed_bytes=disk)
+            for name, (count, raw, disk) in ranked]
+
+
+def source_path_costs(git: PinnedGit, row: ManifestRow, bare: Path, size: int, stats: dict, limit: int) -> list[dict]:
+    """Keep optional source paths out of the reusable cache metadata."""
+    command = git.file_command(bare)
+
+    def read(*args):
+        result = capture([*command, *args], timeout=1800)
+        if result.returncode:
+            raise LadderError(f"cannot read {row.repo} path costs: {result.stderr.decode(errors='replace')[:512]}")
+        return result.stdout
+
+    traversal = read("rev-list", "--objects", "-z", row.pinned_commit)
+    sizes = read("cat-file", "--batch-all-objects",
+                 "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)")
+    costs = rank_blob_paths(traversal, sizes, size, stats, limit)
+    packs = list((bare / "objects" / "pack").glob("pack-*.pack"))
+    if len(packs) != 1 or digest(packs[0]) != stats["pack_sha256"]:
+        raise LadderError(f"source pack changed during path accounting for {row.repo}")
+    return costs
+
+
 def parse_import_refusal_cause(stdout: str, stderr: str) -> str:
     for text in (stdout, stderr):
         for line in reversed(text.splitlines()):
@@ -1018,6 +1089,7 @@ def measure_manifest_row(
     import_timeout_secs: int = 1800,
     skip_index: bool = False,
     estimate_only: bool = False,
+    top_paths: int = 0,
 ) -> Dict[str, object]:
     if import_timeout_secs <= 0:
         raise LadderError("expected a positive timeout")
@@ -1026,6 +1098,8 @@ def measure_manifest_row(
     oracle_pin_matched = oracle_pin_matched and isinstance(git_bin, PinnedGit)
     if existing_root is not None and not oracle_pin_matched:
         raise LadderError("existing storage requires the verified offline oracle")
+    if top_paths and (not oracle_pin_matched or not 1 <= top_paths <= 100):
+        raise LadderError("path accounting requires the pinned offline oracle and a limit of 1 to 100")
     t0 = time.monotonic()
     t_repack = time.monotonic()
     if bare_cache_dir is not None:
@@ -1039,6 +1113,8 @@ def measure_manifest_row(
         packed_bytes, pack_stats = prepare_exact_closure_bare_repo(
             git_bin, row, bare_dir, local_mirror_dir, mirror_cache_dir
         )
+    if top_paths:
+        pack_stats["top_blob_paths"] = source_path_costs(git_bin, row, bare_dir, packed_bytes, pack_stats, top_paths)
     repack_ms = int((time.monotonic() - t_repack) * 1000)
     objects_count = int(pack_stats["objects"])
     expanded_bytes = int(pack_stats["expanded_bytes"])
@@ -1259,6 +1335,7 @@ def _build_record(
         "history_kind": row.history_kind,
         "mode": mode,
         "pack_sha256": pack_stats["pack_sha256"],
+        **({"top_blob_paths": pack_stats["top_blob_paths"]} if "top_blob_paths" in pack_stats else {}),
         "objects": objects_count,
         "by_kind": pack_stats["by_kind"],
         "expanded_bytes": expanded_bytes,
@@ -1461,7 +1538,7 @@ def compare_aa_runs(
         for key in ("commit", "source_url", "corpus_class", "history_kind", "fg_sha256",
                     "git_provenance", "git_version", "oracle_pin_matched", "host",
                     "repack_profile", "pack_sha256", "objects", "expanded_bytes", "by_kind", "prediction",
-                    "index_coverage", "index_refusal_cause", "member_repos"):
+                    "index_coverage", "index_refusal_cause", "member_repos", "top_blob_paths"):
             if ra.get(key) != rb.get(key):
                 raise LadderError(f"A-A {key} mismatch for {repo}")
         # Independent imports create different authority heads. The selected
@@ -1575,6 +1652,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                        help="Require the verified Git oracle and use only local mirrors or prepared packs")
     p_run.add_argument("--estimate-only", action="store_true",
                        help="Forecast the verified local corpus without initializing or importing a store (implies --offline)")
+    p_run.add_argument("--top-paths", type=int, metavar="N",
+                       help="Include the top 1–100 source paths by expanded Git blob bytes (implies --offline)")
     p_run.add_argument("--repos", nargs="*", default=None, help="Subset of manifest repo names")
     p_run.add_argument("--local-mirror-dir", type=Path, default=None)
     p_run.add_argument("--mirror-cache-dir", type=Path, default=None)
@@ -1653,6 +1732,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"| `{r['repo']}` | `{r['corpus_class']}` | `{r['mode']}` | {index} | {r['objects']:,} "
                     f"| {p_mib:.2f} | {e_mib:.2f} | {a_obj} | {a_no} | {a_wi} |"
                 )
+            if any(r.get("top_blob_paths") for r in rows):
+                print("\n### Source history by expanded Git blob bytes\n")
+                print("| Repo | First Git path | Distinct blobs | Expanded bytes | Packed bytes |")
+                print("| --- | --- | ---: | ---: | ---: |")
+                for row in rows:
+                    for item in row.get("top_blob_paths", []):
+                        print(f"| `{row['repo']}` | `{item['path']}` | {item['blobs']:,} | "
+                              f"{item['expanded_bytes']:,} | {item['packed_bytes']:,} |")
             forecasts = [r for r in rows if r.get("prediction")]
             if forecasts:
                 print("\n### Forecasts in bytes\n")
@@ -1674,6 +1761,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # Hash, execute and mount the same file even when --fg-bin has
             # no directory component and another fg is available on PATH.
             args.fg_bin = args.fg_bin.resolve(strict=True)
+            if args.top_paths is not None:
+                if not 1 <= args.top_paths <= 100:
+                    raise LadderError("--top-paths must be between 1 and 100")
+                args.offline = True
             if args.estimate_only:
                 if args.existing_root or args.max_expanded_mib != IMPORT_MAX_EXPANDED_MIB_DEFAULT:
                     raise LadderError("--estimate-only conflicts with --existing-root and custom --max-expanded-mib")
@@ -1770,6 +1861,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             import_timeout_secs=args.import_timeout_secs,
                             skip_index=args.skip_index,
                             estimate_only=args.estimate_only,
+                            top_paths=args.top_paths or 0,
                         )
                     rec.update(identity)
                     records.append(rec)
