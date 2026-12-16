@@ -218,7 +218,13 @@ fn seed_main_and_topic(dir: &TempDir, node: &OneNode) -> (GitOid, GitOid) {
         "commit",
         &commit_bytes(empty_tree, &[], "base commit\n"),
     );
-    let blob = write_loose(&src, format, GitObjectKind::Blob, "blob", b"topic content\n");
+    let blob = write_loose(
+        &src,
+        format,
+        GitObjectKind::Blob,
+        "blob",
+        b"topic content\n",
+    );
     let tree_body = [b"100644 topic.txt\0".as_slice(), blob.as_bytes()].concat();
     let topic_tree = write_loose(&src, format, GitObjectKind::Tree, "tree", &tree_body);
     let topic_oid = write_loose(
@@ -233,16 +239,14 @@ fn seed_main_and_topic(dir: &TempDir, node: &OneNode) -> (GitOid, GitOid) {
     let req = node.request_context();
     let imported = node
         .runtime()
-        .block_on(node.import_loose_git_directory_durable_in(
-            &req,
-            &src,
-            ADMIN,
-            b"seed-import",
-        ))
+        .block_on(node.import_loose_git_directory_durable_in(&req, &src, ADMIN, b"seed-import"))
         .unwrap();
     assert_eq!(imported.commands.len(), 2);
     for cmd in imported.commands {
-        assert!(matches!(cmd.terminal.outcome, DecisionOutcome::Committed { .. }));
+        assert!(matches!(
+            cmd.terminal.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
     }
     (main_oid, topic_oid)
 }
@@ -458,9 +462,15 @@ fn canonical_ssh_deploy_key_revocation_and_rotation_take_immediate_effect() {
     let node = init_node(&dir);
     let req = node.request_context();
 
-    let k1 = SigningKey::from_bytes(&[0x1a; 32]).verifying_key().to_bytes();
-    let k2 = SigningKey::from_bytes(&[0x2b; 32]).verifying_key().to_bytes();
-    let k2_rotated = SigningKey::from_bytes(&[0x3c; 32]).verifying_key().to_bytes();
+    let k1 = SigningKey::from_bytes(&[0x1a; 32])
+        .verifying_key()
+        .to_bytes();
+    let k2 = SigningKey::from_bytes(&[0x2b; 32])
+        .verifying_key()
+        .to_bytes();
+    let k2_rotated = SigningKey::from_bytes(&[0x3c; 32])
+        .verifying_key()
+        .to_bytes();
 
     for (num, pubkey, key) in [
         (DeployKeyNumber::FIRST, k1, "create-dk-1"),
@@ -788,10 +798,7 @@ fn org_team_membership_governs_ref_policy_and_is_visible_at_historical_heads() {
     assert_eq!(teams_during.len(), 1);
     assert!(teams_during[0].members.contains(&BOB));
 
-    let teams_now = node
-        .runtime()
-        .block_on(node.read_teams_in(&req))
-        .unwrap();
+    let teams_now = node.runtime().block_on(node.read_teams_in(&req)).unwrap();
     assert!(!teams_now[0].members.contains(&BOB));
 
     node.shutdown().unwrap();
@@ -799,7 +806,7 @@ fn org_team_membership_governs_ref_policy_and_is_visible_at_historical_heads() {
 
 #[test]
 fn protected_merge_requiring_authenticated_reviewers_refuses_operator_asserted_and_admits_http_token()
-{
+ {
     let dir = TempDir::new().unwrap();
     let node = init_node(&dir);
     let req = node.request_context();
@@ -1079,13 +1086,17 @@ fn protected_merge_requiring_authenticated_reviewers_refuses_operator_asserted_a
             Default::default(),
         ))
         .unwrap();
-    assert!(matches!(self_revoke.outcome, DecisionOutcome::Committed { .. }));
     assert!(matches!(
-        node.runtime().block_on(node.authenticate_principal_token_in(
-            &req,
-            reviewer_token.as_bytes(),
-            1_700_000_000,
-        )),
+        self_revoke.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    assert!(matches!(
+        node.runtime()
+            .block_on(node.authenticate_principal_token_in(
+                &req,
+                reviewer_token.as_bytes(),
+                1_700_000_000,
+            )),
         Err(fgit_node::NodeReceiveTransportRefusal::Unauthenticated)
     ));
 

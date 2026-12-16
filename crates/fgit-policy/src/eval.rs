@@ -617,12 +617,12 @@ fn holds(predicate: &Predicate, facts: &Facts<'_>) -> bool {
             operator.holds(facts.authentication.rank(), value.rank())
         }
         Predicate::LabelContains { selector, label } => match selector {
-            Selector::ActorTeams => facts
-                .actor_teams
-                .is_some_and(|teams| teams.contains(label))
-                || facts
-                    .input
-                    .is_some_and(|input| input.principal().teams().contains(label)),
+            Selector::ActorTeams => {
+                facts.actor_teams.is_some_and(|teams| teams.contains(label))
+                    || facts
+                        .input
+                        .is_some_and(|input| input.principal().teams().contains(label))
+            }
             Selector::ActorCapabilities => facts
                 .input
                 .is_some_and(|input| input.principal().capabilities().contains(label)),

@@ -62,16 +62,12 @@ impl Drop for Scratch {
 }
 
 fn write_test_release_key(scratch: &Scratch, name: &str, seed_hex: &str) -> PathBuf {
-    let body = format!(
-        "FGIT_RELEASE_KEY_V1\npurpose=package-release\nepoch=1\nroot-secret={seed_hex}\n"
-    );
+    let body =
+        format!("FGIT_RELEASE_KEY_V1\npurpose=package-release\nepoch=1\nroot-secret={seed_hex}\n");
     scratch.write_file(name, body.as_bytes(), 0o600)
 }
 
-fn sign_test_binary(
-    scratch: &Scratch,
-    binary_bytes: &[u8],
-) -> (PathBuf, PathBuf, PathBuf) {
+fn sign_test_binary(scratch: &Scratch, binary_bytes: &[u8]) -> (PathBuf, PathBuf, PathBuf) {
     let key_file = write_test_release_key(scratch, "rc-test.key", &"42".repeat(32));
     let bin_file = scratch.write_file("bin/fg", binary_bytes, 0o755);
     let manifest_file = scratch.0.join("release/manifest.signed");
@@ -127,7 +123,11 @@ fn build_healthy_installation(scratch: &Scratch) -> (PathBuf, PathBuf, PathBuf, 
         "{{\"type\":\"single_node_backup_receipt\",\"schema_version\":1,\"created_at_unix\":{},\"repositories\":1}}\n",
         BASE_NOW - 60
     );
-    scratch.write_file("backups/latest-receipt.json", receipt_json.as_bytes(), 0o600);
+    scratch.write_file(
+        "backups/latest-receipt.json",
+        receipt_json.as_bytes(),
+        0o600,
+    );
     (
         config_dir,
         data_dir,
@@ -185,13 +185,9 @@ fn signed_release_manifest_accepts_untampered_and_refuses_tampered_binary_or_wro
         .unwrap(),
         0
     );
-    let wrong_key = verify_binary_against_signed_manifest(
-        &manifest_file,
-        &other_pubkey,
-        &bin_file,
-        Some("fg"),
-    )
-    .unwrap_err();
+    let wrong_key =
+        verify_binary_against_signed_manifest(&manifest_file, &other_pubkey, &bin_file, Some("fg"))
+            .unwrap_err();
     assert_eq!(wrong_key.cause, "artifact_manifest_signature_invalid");
 
     // Failing twin 2: tampered binary (1 byte changed) refused by both library and CLI.
@@ -399,7 +395,9 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
     {
         fs::write(&bin_file, b"tampered-binary-bytes").unwrap();
         let report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
-        let check = report.operational_check("binary_manifest_checksum").unwrap();
+        let check = report
+            .operational_check("binary_manifest_checksum")
+            .unwrap();
         assert_eq!(check.status, DoctorCheckStatus::Fail);
         assert_eq!(check.refusal_cause, Some("binary_checksum_mismatch"));
         assert_eq!(
@@ -420,7 +418,9 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o755)).unwrap();
         let report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
-        let check = report.operational_check("storage_root_permissions").unwrap();
+        let check = report
+            .operational_check("storage_root_permissions")
+            .unwrap();
         assert_eq!(check.status, DoctorCheckStatus::Fail);
         assert_eq!(check.refusal_cause, Some("storage_root_unsafe_mode"));
         fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -443,7 +443,9 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
         fs::remove_file(&setup_path).unwrap();
         std::os::unix::fs::symlink(scratch.0.join("nonexistent-target"), &setup_path).unwrap();
         let sym_report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
-        let sym_check = sym_report.operational_check("credential_file_modes").unwrap();
+        let sym_check = sym_report
+            .operational_check("credential_file_modes")
+            .unwrap();
         assert_eq!(sym_check.status, DoctorCheckStatus::Fail);
         assert_eq!(sym_check.refusal_cause, Some("credential_file_symlink"));
         fs::remove_file(&setup_path).unwrap();
@@ -507,7 +509,10 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
         let original = fs::read_to_string(&conf_path).unwrap();
         fs::write(
             &conf_path,
-            original.replace("min_free_bytes = 1024", &format!("min_free_bytes = {}", u64::MAX)),
+            original.replace(
+                "min_free_bytes = 1024",
+                &format!("min_free_bytes = {}", u64::MAX),
+            ),
         )
         .unwrap();
         let report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
@@ -525,7 +530,9 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
         )
         .unwrap();
         let report = inspect_installation_dir(&config_dir, &verifier, BASE_NOW).unwrap();
-        let check = report.operational_check("latest_backup_receipt_age").unwrap();
+        let check = report
+            .operational_check("latest_backup_receipt_age")
+            .unwrap();
         assert_eq!(check.status, DoctorCheckStatus::Fail);
         assert_eq!(check.refusal_cause, Some("backup_receipt_stale"));
         assert_eq!(check.backup_age_secs, Some(100_000));
@@ -551,8 +558,7 @@ fn doctor_installation_every_check_has_passing_and_failing_twin() {
 #[test]
 fn shipping_single_node_catalog_template_parses_through_real_validator() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let template = manifest_dir
-        .join("../../ops/packaging/single-node/repositories.table.example");
+    let template = manifest_dir.join("../../ops/packaging/single-node/repositories.table.example");
     let bytes = fs::read(&template).expect("repositories.table.example must exist");
     let records = parse_http_catalog(&bytes).expect("template must pass real HTTP catalog parser");
     assert_eq!(records.len(), 1);
