@@ -13,7 +13,7 @@ use fgit_types::{CANONICAL_CODEC_VERSION, DigestBytes, TenantId, TxId};
 mod tests_retained;
 
 impl Fixture {
-    fn key(&self) -> HeadKey {
+    fn key() -> HeadKey {
         HeadKey::new(b"aggregate-history-index/head".to_vec()).unwrap()
     }
 
@@ -98,7 +98,7 @@ impl Fixture {
             &outbox,
         ))
         .unwrap();
-        let key = self.key();
+        let key = Self::key();
         let HeadRead::Present(receipt) = self.store.backend.read_head(&key).unwrap() else {
             panic!("fixture head absent")
         };
@@ -154,7 +154,7 @@ impl Fixture {
     }
 
     fn checkpoint(&mut self) {
-        let key = self.key();
+        let key = Self::key();
         let HeadRead::Present(receipt) = self.store.backend.read_head(&key).unwrap() else {
             panic!("fixture head absent")
         };
@@ -488,17 +488,15 @@ fn old_index_with_insufficient_retention_budget_keeps_the_canonical_result() {
 
 #[test]
 fn catch_up_and_fork_fallback_share_exact_scan_byte_budget() {
+    type SelectedHistoryPage = (
+        BTreeMap<(AggregateId, AggregateVersion), ForgeEvent>,
+        HistoryReadSummary,
+    );
     fn limited(
         fixture: &Fixture,
         prior: &VerifiedAggregateHistory,
         scan_bytes: usize,
-    ) -> Result<
-        (
-            BTreeMap<(AggregateId, AggregateVersion), ForgeEvent>,
-            HistoryReadSummary,
-        ),
-        AdmissionError,
-    > {
+    ) -> Result<SelectedHistoryPage, AdmissionError> {
         let mut events = BTreeMap::new();
         let (summary, _) = run(visit_selected_indexed_at(
             &fixture.store,

@@ -80,7 +80,7 @@ fn sealed_self_preferences_bind_every_action_identity_and_exact_predecessor() {
                     2 => scope.principal_id = PrincipalId::from_bytes([9; 16]),
                     3 => {
                         scope.idempotency_key =
-                            IdempotencyKey::new(b"another-key".to_vec()).unwrap()
+                            IdempotencyKey::new(b"another-key".to_vec()).unwrap();
                     }
                     _ => scope.object_format = GitHashAlgorithm::Sha256,
                 }
@@ -178,7 +178,7 @@ fn discussion_seals_bind_kind_number_owner_predecessor_and_action() {
                 match changed {
                     0 => {
                         different.target =
-                            NotificationTarget::Discussion(DiscussionNumber::try_new(2).unwrap())
+                            NotificationTarget::Discussion(DiscussionNumber::try_new(2).unwrap());
                     }
                     1 => scope.principal_id = PrincipalId::from_bytes([4; 16]),
                     2 => different.expected_version = ExpectedVersion::Exactly(event.version),
@@ -218,16 +218,16 @@ fn pull_request_activity_seal_never_aliases_an_issue_discussion_or_other_recipie
             1 => command.target = NotificationTarget::Discussion(DiscussionNumber::FIRST),
             2 => {
                 command.target =
-                    NotificationTarget::PullRequest(PullRequestNumber::try_new(2).unwrap())
+                    NotificationTarget::PullRequest(PullRequestNumber::try_new(2).unwrap());
             }
             3 => owner.principal_id = PrincipalId::from_bytes([7; 16]),
             4 => {
                 command.expected_version =
-                    ExpectedVersion::Exactly(AggregateVersion::try_new(4).unwrap())
+                    ExpectedVersion::Exactly(AggregateVersion::try_new(4).unwrap());
             }
             _ => {
                 command.action =
-                    NotificationAction::SetReadThrough(Some(AggregateVersion::try_new(9).unwrap()))
+                    NotificationAction::SetReadThrough(Some(AggregateVersion::try_new(9).unwrap()));
             }
         }
         let (other, seal) = proposal(&owner, &command).unwrap();

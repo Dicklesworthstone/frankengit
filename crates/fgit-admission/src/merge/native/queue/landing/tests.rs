@@ -144,7 +144,7 @@ fn landing_seal_freezes_both_streams_policy_candidate_actor_and_method() {
                 0 => changed.expected_version = changed.expected_version.next().unwrap(),
                 1 => {
                     changed.expected_pull_request_version =
-                        changed.expected_pull_request_version.next().unwrap()
+                        changed.expected_pull_request_version.next().unwrap();
                 }
                 2 => changed.expected_policy_epoch = PolicyEpoch::try_new(2).unwrap(),
                 3 => changed.number = QueueNumber::try_new(2).unwrap(),
@@ -152,11 +152,11 @@ fn landing_seal_freezes_both_streams_policy_candidate_actor_and_method() {
                 5 => changed.source_ref = RefName::try_new(b"refs/heads/other").unwrap(),
                 6 => {
                     changed.head_tip =
-                        GitOid::from_hex(format, &"33".repeat(format.digest_len())).unwrap()
+                        GitOid::from_hex(format, &"33".repeat(format.digest_len())).unwrap();
                 }
                 _ => {
                     changed.expected_target_tip =
-                        GitOid::from_hex(format, &"44".repeat(format.digest_len())).unwrap()
+                        GitOid::from_hex(format, &"44".repeat(format.digest_len())).unwrap();
                 }
             }
             assert_ne!(
@@ -346,7 +346,7 @@ fn landing_shared_fold_rejects_changed_or_omitted_guards_and_event_substitution(
             Some(RefusalCode::EvidenceInvalid)
         );
     }
-    let mut actor = context.clone();
+    let mut actor = context;
     actor.principal_id = PrincipalId::from_bytes([8; 16]);
     assert_eq!(
         prepare_landing(
@@ -375,11 +375,11 @@ fn landing_shared_fold_checks_frozen_versions_policy_tips_and_object_closure() {
             2 => altered.expected_policy_epoch = PolicyEpoch::try_new(2).unwrap(),
             3 => {
                 altered.head_tip =
-                    GitOid::from_hex(context.object_format, &"33".repeat(32)).unwrap()
+                    GitOid::from_hex(context.object_format, &"33".repeat(32)).unwrap();
             }
             _ => {
                 altered.expected_target_tip =
-                    GitOid::from_hex(context.object_format, &"44".repeat(32)).unwrap()
+                    GitOid::from_hex(context.object_format, &"44".repeat(32)).unwrap();
             }
         }
         let (events, seal) = landing_proposal(&context, &altered).unwrap();
@@ -479,7 +479,8 @@ fn landing_rejects_exhausted_queue_or_pr_versions_and_nonmoving_candidates() {
             0 => changed.expected_version = AggregateVersion::try_new(u64::MAX - 1).unwrap(),
             1 => changed.expected_version = AggregateVersion::try_new(u64::MAX).unwrap(),
             2 => {
-                changed.expected_pull_request_version = AggregateVersion::try_new(u64::MAX).unwrap()
+                changed.expected_pull_request_version =
+                    AggregateVersion::try_new(u64::MAX).unwrap();
             }
             _ => changed.head_tip = changed.expected_target_tip,
         }

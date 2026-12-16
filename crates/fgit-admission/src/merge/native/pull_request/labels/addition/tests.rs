@@ -72,7 +72,7 @@ fn additive_seal_binds_the_original_intent_and_cannot_be_a_replacement() {
                 2 => changed_context.principal_id = PrincipalId::from_bytes([4; 16]),
                 3 => {
                     changed_context.idempotency_key =
-                        IdempotencyKey::new(b"other-key".to_vec()).unwrap()
+                        IdempotencyKey::new(b"other-key".to_vec()).unwrap();
                 }
                 4 => {
                     changed_context.object_format = match format {

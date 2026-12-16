@@ -279,7 +279,7 @@ fn retarget_does_not_relax_exact_withdrawal_subject_candidate_or_reviewer_predec
             withdrawn.reason = "Retract original review".into();
             match mismatch {
                 "target" => {
-                    withdrawn.subject.target_ref = RefName::try_new(b"refs/heads/release").unwrap()
+                    withdrawn.subject.target_ref = RefName::try_new(b"refs/heads/release").unwrap();
                 }
                 "candidate" => withdrawn.candidate = None,
                 "already-withdrawn" => {

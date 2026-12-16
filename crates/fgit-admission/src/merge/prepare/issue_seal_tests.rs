@@ -304,14 +304,14 @@ fn only_the_explicit_label_addition_seal_admits_a_fresh_position_with_identical_
                 change.action = IssueAction::Edit(IssueEdit {
                     labels: Some(intent.labels.clone()),
                     ..Default::default()
-                })
+                });
             }
             5 => changed_context.repository_id = RepositoryId::from_bytes([5; 16]),
             6 => changed_context.tenant_id = TenantId::from_bytes([6; 16]),
             7 => changed_context.object_format = GitHashAlgorithm::Sha256,
             _ => {
                 changed_context.idempotency_key =
-                    IdempotencyKey::new(b"changed-key".to_vec()).unwrap()
+                    IdempotencyKey::new(b"changed-key".to_vec()).unwrap();
             }
         }
         assert_eq!(

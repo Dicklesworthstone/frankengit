@@ -78,7 +78,7 @@ fn label_seal_binds_all_semantics_and_is_distinct_from_exact_addition_and_replac
             2 => changed_context.principal_id = PrincipalId::from_bytes([4; 16]),
             3 => {
                 changed_context.idempotency_key =
-                    IdempotencyKey::new(b"other-key".to_vec()).unwrap()
+                    IdempotencyKey::new(b"other-key".to_vec()).unwrap();
             }
             4 => changed_context.object_format = GitHashAlgorithm::Sha256,
             5 => changed_context.repository_id = RepositoryId::from_bytes([5; 16]),
@@ -148,7 +148,7 @@ fn non_addition_templates_and_altered_actor_or_coordinate_refuse() {
                 change.action = IssueAction::Edit(IssueEdit {
                     labels: Some(intent().labels),
                     ..Default::default()
-                })
+                });
             }
             3 => changed.aggregate = AggregateId::ReviewProtection,
             4 => change.action = IssueAction::AddLabels { labels: vec![] },

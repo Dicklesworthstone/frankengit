@@ -258,7 +258,7 @@ fn a_conflicting_duplicate_in_another_authenticated_payload_is_not_ignored() {
     };
     *body = "conflicting original body".into();
     let history = [ForgeEventBatch {
-        events: vec![original.clone()],
+        events: vec![original],
     }];
     let fixture = Fixture::new(
         &history,

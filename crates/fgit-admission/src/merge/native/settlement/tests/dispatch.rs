@@ -445,14 +445,16 @@ impl AsyncAdmissionProjection<Store> for AdvanceBeforeReplayCas<'_> {
             let mut context = self.fixture.context.clone();
             context.idempotency_key =
                 fgit_authority::IdempotencyKey::new(b"competing-replay".to_vec()).unwrap();
-            let key = crate::merge::native::dispatch::replay::enqueue_replay_async(
-                store,
-                cx,
-                &context,
-                &replay_intent(self.fixture),
-                &self.fixture.projection(MaterializationFault::None),
-                Default::default(),
-                &|| Ok(()),
+            let key = Box::pin(
+                crate::merge::native::dispatch::replay::enqueue_replay_async(
+                    store,
+                    cx,
+                    &context,
+                    &replay_intent(self.fixture),
+                    &self.fixture.projection(MaterializationFault::None),
+                    Default::default(),
+                    &|| Ok(()),
+                ),
             )
             .await
             .map_err(unavailable_projection)?;

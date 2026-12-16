@@ -195,15 +195,17 @@ fn candidate_seal_binds_every_guard_native_coordinate_actor_scope_and_method() {
                 3 => changed.pull_request = PullRequestNumber::try_new(2).unwrap(),
                 4 => {
                     changed.expected_pull_request_version =
-                        changed.expected_pull_request_version.next().unwrap()
+                        changed.expected_pull_request_version.next().unwrap();
                 }
                 5 => {
-                    changed.merge.source_ref = RefName::try_new(b"refs/heads/other-source").unwrap()
+                    changed.merge.source_ref =
+                        RefName::try_new(b"refs/heads/other-source").unwrap();
                 }
                 6 => changed.merge.source_tip = oid(format, 0x55),
                 7 => changed.merge.base_tip = oid(format, 0x66),
                 8 => {
-                    changed.merge.target_ref = RefName::try_new(b"refs/heads/other-target").unwrap()
+                    changed.merge.target_ref =
+                        RefName::try_new(b"refs/heads/other-target").unwrap();
                 }
                 9 => changed.merge.target_tip_before = oid(format, 0x77),
                 _ => changed.merge.merge_commit = oid(format, 0x88),
@@ -227,7 +229,7 @@ fn candidate_seal_binds_every_guard_native_coordinate_actor_scope_and_method() {
                 2 => changed.repository_id = RepositoryId::from_bytes([9; 16]),
                 _ => {
                     changed.idempotency_key =
-                        IdempotencyKey::new(b"different-request".to_vec()).unwrap()
+                        IdempotencyKey::new(b"different-request".to_vec()).unwrap();
                 }
             }
             assert_ne!(
@@ -388,7 +390,7 @@ fn candidate_rejects_wrong_shape_extra_members_and_cross_profile_aliases() {
             4 => altered.events[2].version = altered.events[0].version,
             5 => {
                 altered.events[1].aggregate =
-                    AggregateId::PullRequest(PullRequestNumber::try_new(2).unwrap())
+                    AggregateId::PullRequest(PullRequestNumber::try_new(2).unwrap());
             }
             6 => {
                 let ForgeEventPayload::MergeQueueChangedNative(change) =
@@ -551,7 +553,7 @@ fn candidate_fold_rechecks_stream_versions_policy_live_tips_and_all_native_roots
             0 => changed.expected_version = changed.expected_version.next().unwrap(),
             1 => {
                 changed.expected_pull_request_version =
-                    changed.expected_pull_request_version.next().unwrap()
+                    changed.expected_pull_request_version.next().unwrap();
             }
             2 => changed.expected_policy_epoch = PolicyEpoch::try_new(2).unwrap(),
             3 => changed.merge.source_tip = oid(context.object_format, 0x55),
@@ -612,7 +614,7 @@ fn candidate_proposal_refuses_aliases_exhaustion_zero_and_mixed_hashes() {
                 1 => changed.expected_version = AggregateVersion::try_new(u64::MAX).unwrap(),
                 2 => {
                     changed.expected_pull_request_version =
-                        AggregateVersion::try_new(u64::MAX).unwrap()
+                        AggregateVersion::try_new(u64::MAX).unwrap();
                 }
                 3 => changed.merge.source_ref = changed.merge.target_ref.clone(),
                 4 => changed.merge.source_tip = changed.merge.target_tip_before,
@@ -628,7 +630,7 @@ fn candidate_proposal_refuses_aliases_exhaustion_zero_and_mixed_hashes() {
                             GitHashAlgorithm::Sha1
                         },
                         0x55,
-                    )
+                    );
                 }
             }
             assert!(

@@ -78,7 +78,7 @@ fn exact_discussion_seals_bind_every_action_actor_and_predecessor() {
                     2 => scope.principal_id = PrincipalId::from_bytes([9; 16]),
                     3 => {
                         scope.idempotency_key =
-                            IdempotencyKey::new(b"changed-key".to_vec()).unwrap()
+                            IdempotencyKey::new(b"changed-key".to_vec()).unwrap();
                     }
                     _ => {
                         scope.object_format = if format == GitHashAlgorithm::Sha1 {
@@ -224,7 +224,8 @@ fn append_seals_independently_reject_substituted_content_scope_and_profile() {
             match field {
                 0 => change.actor = PrincipalId::from_bytes([4; 16]),
                 1 => {
-                    event.aggregate = AggregateId::Discussion(DiscussionNumber::try_new(2).unwrap())
+                    event.aggregate =
+                        AggregateId::Discussion(DiscussionNumber::try_new(2).unwrap());
                 }
                 2 => {
                     change.action = DiscussionAction::Comment {
@@ -236,7 +237,7 @@ fn append_seals_independently_reject_substituted_content_scope_and_profile() {
                 5 => changed_context.tenant_id = TenantId::from_bytes([5; 16]),
                 6 => {
                     changed_context.idempotency_key =
-                        IdempotencyKey::new(b"other-key".to_vec()).unwrap()
+                        IdempotencyKey::new(b"other-key".to_vec()).unwrap();
                 }
                 7 => {
                     changed_context.object_format = if format == GitHashAlgorithm::Sha1 {

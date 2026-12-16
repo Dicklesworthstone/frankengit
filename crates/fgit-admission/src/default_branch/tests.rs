@@ -96,7 +96,7 @@ fn request_profile_binds_all_semantics_without_a_direct_ref_or_authority_basis()
             identity
         );
     }
-    let mut routed = context.clone();
+    let mut routed = context;
     routed.head_key = HeadKey::new(b"same-repository-new-node/head".to_vec()).unwrap();
     assert_eq!(proposal(&routed, &command).unwrap(), original);
     let mut out = Encoder::new();
@@ -141,7 +141,7 @@ fn malformed_branch_zero_tip_and_foreign_native_hash_refuse_before_sealing() {
         (
             DefaultBranchCommand {
                 expected_target_tip: GitOid::Sha256(GitOidSha256::from_bytes([8; 32])),
-                ..delta.command.clone()
+                ..delta.command
             },
             RefusalCode::HashAlgorithmDomainMismatch,
         ),

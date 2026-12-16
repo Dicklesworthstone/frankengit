@@ -336,12 +336,14 @@ impl crate::microbatch::RefBatchStaging for ObservedRefBatch<'_> {
             .await
     }
 
-    async fn flush(&mut self) -> Result<(), RefusalCode> {
+    fn flush(&mut self) -> impl Future<Output = Result<(), RefusalCode>> + Send {
         let ordinal = self.projection.flushes.fetch_add(1, Ordering::SeqCst) + 1;
-        if ordinal == self.projection.fail_flush_at {
-            return Err(RefusalCode::CancellationInProgress);
-        }
-        Ok(())
+        let result = if ordinal == self.projection.fail_flush_at {
+            Err(RefusalCode::CancellationInProgress)
+        } else {
+            Ok(())
+        };
+        std::future::ready(result)
     }
 }
 
@@ -349,7 +351,7 @@ impl AsyncAdmissionProjection<AsyncMemory> for Projection {
     fn begin_ref_batch<'a>(
         &'a self,
         store: &'a AsyncMemory,
-        _: &'a (),
+        (): &'a (),
     ) -> impl crate::microbatch::RefBatchStaging + 'a {
         ObservedRefBatch {
             projection: self,

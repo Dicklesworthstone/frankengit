@@ -87,7 +87,7 @@ fn every_exact_subject_coordinate_and_configured_selector_is_required() {
                 2 => record.subject.source_ref = RefName::try_new(b"refs/heads/other").unwrap(),
                 3 => {
                     record.subject.target_ref =
-                        RefName::try_new(b"refs/heads/other-target").unwrap()
+                        RefName::try_new(b"refs/heads/other-target").unwrap();
                 }
                 4 => record.subject.source_tip = oid(format, "5"),
                 5 => record.subject.target_tip = oid(format, "6"),

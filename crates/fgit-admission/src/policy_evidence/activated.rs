@@ -314,102 +314,6 @@ fn native_merge_target(
     Ok(target)
 }
 
-#[cfg(test)]
-mod merge_shape_tests {
-    use super::*;
-    use fgit_reference::intent::{ForgeEntityId, ForgeEventKind, ForgeStreamId};
-    use fgit_types::AsciiSlug;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn native_policy_accepts_only_one_merge_and_its_exact_same_target_queue_pair() {
-        let target = RefName::try_new(b"refs/heads/main").unwrap();
-        let pull = ForgeEntityId::new(AsciiSlug::from_static("pull-request/1"));
-        let queue = ForgeEntityId::new(AsciiSlug::from_static("queue/1"));
-        let merged = ForgeEventKind::PullRequestMerged {
-            pull_request: pull,
-            target: target.clone(),
-        };
-        let changed = ForgeEventKind::MergeQueueChanged {
-            queue,
-            target: target.clone(),
-        };
-        let single = BTreeMap::from([(ForgeStreamId::new(pull.label()), vec![merged.clone()])]);
-        assert_eq!(native_merge_target(&single), Ok(&target));
-        let mut landing = single;
-        landing.insert(
-            ForgeStreamId::new(queue.label()),
-            vec![changed.clone(), changed.clone()],
-        );
-        assert_eq!(native_merge_target(&landing), Ok(&target));
-        for change in 0..7 {
-            let mut invalid = landing.clone();
-            match change {
-                0 => {
-                    invalid
-                        .get_mut(&ForgeStreamId::new(queue.label()))
-                        .unwrap()
-                        .pop();
-                }
-                1 => {
-                    invalid
-                        .get_mut(&ForgeStreamId::new(queue.label()))
-                        .unwrap()
-                        .push(changed.clone());
-                }
-                2 => {
-                    invalid.insert(
-                        ForgeStreamId::new(queue.label()),
-                        vec![
-                            ForgeEventKind::MergeQueueChanged {
-                                queue,
-                                target: RefName::try_new(b"refs/heads/other").unwrap(),
-                            },
-                            changed.clone(),
-                        ],
-                    );
-                }
-                3 => {
-                    invalid.insert(
-                        ForgeStreamId::new(AsciiSlug::from_static("pull-request/2")),
-                        vec![merged.clone()],
-                    );
-                }
-                4 => {
-                    invalid.remove(&ForgeStreamId::new(queue.label()));
-                    invalid.insert(
-                        ForgeStreamId::new(AsciiSlug::from_static("queue/2")),
-                        vec![changed.clone(), changed.clone()],
-                    );
-                }
-                5 => {
-                    invalid.remove(&ForgeStreamId::new(pull.label()));
-                }
-                _ => {
-                    let other = ForgeEntityId::new(AsciiSlug::from_static("queue/2"));
-                    invalid.insert(
-                        ForgeStreamId::new(other.label()),
-                        vec![
-                            ForgeEventKind::MergeQueueChanged {
-                                queue: other,
-                                target: target.clone(),
-                            },
-                            ForgeEventKind::MergeQueueChanged {
-                                queue: other,
-                                target: target.clone(),
-                            },
-                        ],
-                    );
-                }
-            }
-            assert_eq!(
-                native_merge_target(&invalid),
-                Err(RefusalCode::EvidenceInvalid)
-            );
-        }
-    }
-}
-
 impl ActivatedPolicyDecisionEvidence {
     pub(super) fn write_fields(
         &self,
@@ -535,5 +439,101 @@ impl CanonicalBody for ActivatedPolicyDecisionEvidence {
     }
     fn read_payload(input: &mut Decoder<'_>) -> Result<Self, CodecRefusal> {
         Self::read_fields(input, Profile::RepositoryRefV1, None)
+    }
+}
+
+#[cfg(test)]
+mod merge_shape_tests {
+    use super::*;
+    use fgit_reference::intent::{ForgeEntityId, ForgeEventKind, ForgeStreamId};
+    use fgit_types::AsciiSlug;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn native_policy_accepts_only_one_merge_and_its_exact_same_target_queue_pair() {
+        let target = RefName::try_new(b"refs/heads/main").unwrap();
+        let pull = ForgeEntityId::new(AsciiSlug::from_static("pull-request/1"));
+        let queue = ForgeEntityId::new(AsciiSlug::from_static("queue/1"));
+        let merged = ForgeEventKind::PullRequestMerged {
+            pull_request: pull,
+            target: target.clone(),
+        };
+        let changed = ForgeEventKind::MergeQueueChanged {
+            queue,
+            target: target.clone(),
+        };
+        let single = BTreeMap::from([(ForgeStreamId::new(pull.label()), vec![merged.clone()])]);
+        assert_eq!(native_merge_target(&single), Ok(&target));
+        let mut landing = single;
+        landing.insert(
+            ForgeStreamId::new(queue.label()),
+            vec![changed.clone(), changed.clone()],
+        );
+        assert_eq!(native_merge_target(&landing), Ok(&target));
+        for change in 0..7 {
+            let mut invalid = landing.clone();
+            match change {
+                0 => {
+                    invalid
+                        .get_mut(&ForgeStreamId::new(queue.label()))
+                        .unwrap()
+                        .pop();
+                }
+                1 => {
+                    invalid
+                        .get_mut(&ForgeStreamId::new(queue.label()))
+                        .unwrap()
+                        .push(changed.clone());
+                }
+                2 => {
+                    invalid.insert(
+                        ForgeStreamId::new(queue.label()),
+                        vec![
+                            ForgeEventKind::MergeQueueChanged {
+                                queue,
+                                target: RefName::try_new(b"refs/heads/other").unwrap(),
+                            },
+                            changed.clone(),
+                        ],
+                    );
+                }
+                3 => {
+                    invalid.insert(
+                        ForgeStreamId::new(AsciiSlug::from_static("pull-request/2")),
+                        vec![merged.clone()],
+                    );
+                }
+                4 => {
+                    invalid.remove(&ForgeStreamId::new(queue.label()));
+                    invalid.insert(
+                        ForgeStreamId::new(AsciiSlug::from_static("queue/2")),
+                        vec![changed.clone(), changed.clone()],
+                    );
+                }
+                5 => {
+                    invalid.remove(&ForgeStreamId::new(pull.label()));
+                }
+                _ => {
+                    let other = ForgeEntityId::new(AsciiSlug::from_static("queue/2"));
+                    invalid.insert(
+                        ForgeStreamId::new(other.label()),
+                        vec![
+                            ForgeEventKind::MergeQueueChanged {
+                                queue: other,
+                                target: target.clone(),
+                            },
+                            ForgeEventKind::MergeQueueChanged {
+                                queue: other,
+                                target: target.clone(),
+                            },
+                        ],
+                    );
+                }
+            }
+            assert_eq!(
+                native_merge_target(&invalid),
+                Err(RefusalCode::EvidenceInvalid)
+            );
+        }
     }
 }

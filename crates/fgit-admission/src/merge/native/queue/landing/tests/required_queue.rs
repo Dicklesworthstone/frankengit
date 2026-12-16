@@ -79,7 +79,7 @@ fn queue_proof_cannot_move_across_basis_actor_method_intent_or_prepared_publicat
                 0 => changed.principal_id = PrincipalId::from_bytes([8; 16]),
                 1 => {
                     changed.idempotency_key =
-                        IdempotencyKey::new(b"different-request".to_vec()).unwrap()
+                        IdempotencyKey::new(b"different-request".to_vec()).unwrap();
                 }
                 _ => changed.head_key = HeadKey::new(b"different-authority".to_vec()).unwrap(),
             }

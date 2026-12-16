@@ -77,82 +77,100 @@ impl AsyncAuthorityStore for Store<'_> {
         self.backend.limits()
     }
 
-    async fn put_if_absent(
+    fn put_if_absent(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
         body: &[u8],
-    ) -> Result<PutOutcome, AuthorityFailure> {
-        if let Some(Failure::Interrupted(reason)) =
+    ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        let result = if let Some(Failure::Interrupted(reason)) =
             self.fault.and_then(|fault| fault.select(true, body))
         {
             // The immutable write may have completed before its reply was lost.
-            self.backend.put_if_absent(key, body)?;
-            return Err(AuthorityFailure::Ambiguous(reason));
-        }
-        self.backend.put_if_absent(key, body)
+            match self.backend.put_if_absent(key, body) {
+                Ok(_) => Err(AuthorityFailure::Ambiguous(reason)),
+                Err(err) => Err(err),
+            }
+        } else {
+            self.backend.put_if_absent(key, body)
+        };
+        std::future::ready(result)
     }
 
-    async fn read_immutable(
+    fn read_immutable(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
-    ) -> Result<ImmutableRead, AuthorityFailure> {
-        let result = self.backend.read_immutable(key)?;
-        if let ImmutableRead::Present(bytes) = &result
-            && let Some(failure) = self.fault.and_then(|fault| fault.select(false, bytes))
-        {
-            return match failure {
-                Failure::Interrupted(reason) => Err(AuthorityFailure::Ambiguous(reason)),
-                Failure::Missing => Ok(ImmutableRead::Absent),
-                Failure::Corrupt => Ok(ImmutableRead::Present(b"corrupt generation".to_vec())),
-            };
-        }
-        Ok(result)
+    ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
+        let result = match self.backend.read_immutable(key) {
+            Ok(ImmutableRead::Present(bytes)) => {
+                if let Some(failure) = self.fault.and_then(|fault| fault.select(false, &bytes)) {
+                    match failure {
+                        Failure::Interrupted(reason) => Err(AuthorityFailure::Ambiguous(reason)),
+                        Failure::Missing => Ok(ImmutableRead::Absent),
+                        Failure::Corrupt => {
+                            Ok(ImmutableRead::Present(b"corrupt generation".to_vec()))
+                        }
+                    }
+                } else {
+                    Ok(ImmutableRead::Present(bytes))
+                }
+            }
+            other => other,
+        };
+        std::future::ready(result)
     }
 
-    async fn initialize_head(
+    fn initialize_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         generation: HeadGeneration,
         body: &[u8],
-    ) -> Result<HeadInit, AuthorityFailure> {
-        self.backend.initialize_head(key, generation, body)
+    ) -> impl Future<Output = Result<HeadInit, AuthorityFailure>> + Send {
+        std::future::ready(self.backend.initialize_head(key, generation, body))
     }
-    async fn read_head(&self, _: &(), key: &HeadKey) -> Result<HeadRead, AuthorityFailure> {
-        self.backend.read_head(key)
-    }
-    async fn compare_exchange_head(
+    fn read_head(
         &self,
-        _: &(),
+        (): &(),
+        key: &HeadKey,
+    ) -> impl Future<Output = Result<HeadRead, AuthorityFailure>> + Send {
+        std::future::ready(self.backend.read_head(key))
+    }
+    fn compare_exchange_head(
+        &self,
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
         body: &[u8],
-    ) -> Result<CasOutcome, AuthorityFailure> {
-        self.backend
-            .compare_exchange_head(key, expected, generation, body)
+    ) -> impl Future<Output = Result<CasOutcome, AuthorityFailure>> + Send {
+        std::future::ready(
+            self.backend
+                .compare_exchange_head(key, expected, generation, body),
+        )
     }
-    async fn publish_head_with_outcomes(
+    fn publish_head_with_outcomes(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
         body: &[u8],
         outcomes: &[(ImmutableKey, Vec<u8>)],
         witness: &DuplicateAbsenceWitness,
-    ) -> Result<CasOutcome, AuthorityFailure> {
-        self.backend
-            .publish_head_with_outcomes(key, expected, generation, body, outcomes, witness)
+    ) -> impl Future<Output = Result<CasOutcome, AuthorityFailure>> + Send {
+        std::future::ready(
+            self.backend
+                .publish_head_with_outcomes(key, expected, generation, body, outcomes, witness),
+        )
     }
-    async fn authenticate_head_receipt(
+    fn authenticate_head_receipt(
         &self,
-        _: &(),
+        (): &(),
         receipt: &HeadReadReceipt,
-    ) -> Result<AuthenticatedHead, AuthorityFailure> {
-        self.backend.authenticate_head_receipt(receipt)
+    ) -> impl Future<Output = Result<AuthenticatedHead, AuthorityFailure>> + Send {
+        std::future::ready(self.backend.authenticate_head_receipt(receipt))
     }
 }
 

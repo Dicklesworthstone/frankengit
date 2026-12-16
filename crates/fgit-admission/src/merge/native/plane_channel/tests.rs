@@ -256,12 +256,12 @@ fn coupled_plane_seal_rejects_changed_message_actor_command_and_sequence_stream(
             }
             2 => {
                 substituted.events[1].aggregate =
-                    AggregateId::Account(AccountNumber::try_new(2).unwrap())
+                    AggregateId::Account(AccountNumber::try_new(2).unwrap());
             }
             3 => {
                 substituted.events[0].aggregate = AggregateId::PlaneChannelKey(
                     PlaneKeyId::from_key_id("different-sender").unwrap(),
-                )
+                );
             }
             4 => substituted.events.swap(0, 1),
             _ => unreachable!(),
@@ -317,7 +317,7 @@ fn original_revocation_wrapper_preserves_seal_and_rotation_stays_unavailable() {
                         ScopedEntry::new(
                             AsciiSlug::from_static("forge"),
                             AsciiSlug::from_static("plane-channel.message-sha256.v1"),
-                            &record.message_sha256,
+                            record.message_sha256,
                         )
                         .unwrap(),
                         ScopedEntry::new(
