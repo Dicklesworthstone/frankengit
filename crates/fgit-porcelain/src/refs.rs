@@ -10,6 +10,10 @@ use fgit_types::{GitHashAlgorithm, GitOid, RefName};
 
 use crate::PorcelainError;
 
+const MAX_REF_FILE_BYTES: usize = 16 * 1024;
+const MAX_PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REFS_DIR_DEPTH: usize = 64;
+
 /// Expected predecessor value for an atomic compare-and-swap ref mutation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExpectedOldOid {
@@ -50,8 +54,12 @@ impl RefStore {
     /// Reads `.git/HEAD` as either a symbolic reference or detached OID.
     pub fn read_head(&self) -> Result<HeadTarget, PorcelainError> {
         let head_path = self.git_dir.join("HEAD");
-        let text =
-            fs::read_to_string(&head_path).map_err(|err| PorcelainError::io("read HEAD", &err))?;
+        let text = crate::read_regular_file_string_bounded(
+            &head_path,
+            MAX_REF_FILE_BYTES,
+            "git_ref_bytes",
+            "read HEAD",
+        )?;
         let trimmed = text.trim();
         if let Some(target) = trimmed.strip_prefix("ref:") {
             let ref_str = target.trim();
@@ -78,6 +86,7 @@ impl RefStore {
     /// Writes `.git/HEAD` atomically as `ref: <target>\n`.
     pub fn write_symbolic_head(&self, target: &RefName) -> Result<(), PorcelainError> {
         let head_path = self.git_dir.join("HEAD");
+        crate::ensure_no_symlink_components_under(&self.git_dir, &head_path)?;
         let lock_path = self.git_dir.join("HEAD.lock");
         let payload = format!("ref: {}\n", target.as_str_lossy());
         write_atomic_lock(&lock_path, &head_path, payload.as_bytes())
@@ -87,6 +96,7 @@ impl RefStore {
     pub fn write_detached_head(&self, oid: GitOid) -> Result<(), PorcelainError> {
         self.check_domain(&oid)?;
         let head_path = self.git_dir.join("HEAD");
+        crate::ensure_no_symlink_components_under(&self.git_dir, &head_path)?;
         let lock_path = self.git_dir.join("HEAD.lock");
         let payload = format!("{oid}\n");
         write_atomic_lock(&lock_path, &head_path, payload.as_bytes())
@@ -97,9 +107,17 @@ impl RefStore {
         let mut current = ref_name.clone();
         for _ in 0..8 {
             let loose_path = self.loose_ref_path(&current);
-            if loose_path.is_file() {
-                let text = fs::read_to_string(&loose_path)
-                    .map_err(|err| PorcelainError::io("read loose ref", &err))?;
+            crate::ensure_no_symlink_components_under(&self.git_dir, &loose_path)?;
+            if let Some(raw_bytes) = crate::read_optional_regular_file_bounded(
+                &loose_path,
+                MAX_REF_FILE_BYTES,
+                "git_ref_bytes",
+                "read loose ref",
+            )? {
+                let text = String::from_utf8(raw_bytes).map_err(|err| PorcelainError::Io {
+                    operation: "read loose ref",
+                    detail: format!("loose ref is not valid UTF-8: {err}"),
+                })?;
                 let trimmed = text.trim();
                 if let Some(sym) = trimmed.strip_prefix("ref:") {
                     current = parse_ref_name(sym.trim())?;
@@ -125,8 +143,18 @@ impl RefStore {
     pub fn list_refs(&self) -> Result<BTreeMap<RefName, GitOid>, PorcelainError> {
         let mut refs = self.read_packed_refs()?;
         let refs_root = self.git_dir.join("refs");
-        if refs_root.is_dir() {
-            self.collect_loose_refs(&refs_root, "refs", &mut refs)?;
+        match fs::symlink_metadata(&refs_root) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: refs_root.display().to_string(),
+                        reason: "refusing symlinked or non-directory refs root",
+                    });
+                }
+                self.collect_loose_refs(&refs_root, "refs", 0, &mut refs)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(PorcelainError::io("stat refs dir", &err)),
         }
         Ok(refs)
     }
@@ -141,7 +169,11 @@ impl RefStore {
         new_oid: GitOid,
     ) -> Result<(), PorcelainError> {
         self.check_domain(&new_oid)?;
+        if let ExpectedOldOid::Exact(exp) = expected {
+            self.check_domain(&exp)?;
+        }
         let target_path = self.loose_ref_path(ref_name);
+        crate::ensure_no_symlink_components_under(&self.git_dir, &target_path)?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| PorcelainError::io("create ref parent dir", &err))?;
@@ -171,7 +203,11 @@ impl RefStore {
         ref_name: &RefName,
         expected: ExpectedOldOid,
     ) -> Result<(), PorcelainError> {
+        if let ExpectedOldOid::Exact(exp) = expected {
+            self.check_domain(&exp)?;
+        }
         let target_path = self.loose_ref_path(ref_name);
+        crate::ensure_no_symlink_components_under(&self.git_dir, &target_path)?;
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| PorcelainError::io("create ref parent dir", &err))?;
@@ -189,9 +225,19 @@ impl RefStore {
                 observed,
             });
         }
-        if target_path.is_file() {
-            fs::remove_file(&target_path)
-                .map_err(|err| PorcelainError::io("remove loose ref", &err))?;
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: target_path.display().to_string(),
+                        reason: "refusing to delete symlink or non-regular loose ref",
+                    });
+                }
+                fs::remove_file(&target_path)
+                    .map_err(|err| PorcelainError::io("remove loose ref", &err))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(PorcelainError::io("stat loose ref", &err)),
         }
         let mut packed = self.read_packed_refs()?;
         if packed.remove(ref_name).is_some() {
@@ -222,8 +268,16 @@ impl RefStore {
         &self,
         dir: &Path,
         prefix: &str,
+        depth: usize,
         out: &mut BTreeMap<RefName, GitOid>,
     ) -> Result<(), PorcelainError> {
+        if depth > MAX_REFS_DIR_DEPTH {
+            return Err(PorcelainError::ResourceLimit {
+                resource: "refs_dir_depth",
+                limit: MAX_REFS_DIR_DEPTH,
+                observed: depth,
+            });
+        }
         let mut entries: Vec<_> = fs::read_dir(dir)
             .map_err(|err| PorcelainError::io("read refs dir", &err))?
             .collect::<Result<Vec<_>, _>>()
@@ -242,8 +296,14 @@ impl RefStore {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|err| PorcelainError::io("stat ref entry", &err))?;
+            if meta.file_type().is_symlink() {
+                return Err(PorcelainError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: "refusing symlink inside refs directory",
+                });
+            }
             if meta.file_type().is_dir() {
-                self.collect_loose_refs(&path, &full_name, out)?;
+                self.collect_loose_refs(&path, &full_name, depth + 1, out)?;
             } else if meta.file_type().is_file() {
                 let ref_name = parse_ref_name(&full_name)?;
                 if let Some(oid) = self.resolve_ref(&ref_name)? {
@@ -256,19 +316,32 @@ impl RefStore {
 
     fn read_packed_refs(&self) -> Result<BTreeMap<RefName, GitOid>, PorcelainError> {
         let path = self.git_dir.join("packed-refs");
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(err) => return Err(PorcelainError::io("read packed-refs", &err)),
+        let Some(raw) = crate::read_optional_regular_file_bounded(
+            &path,
+            MAX_PACKED_REFS_BYTES,
+            "packed_refs_bytes",
+            "read packed-refs",
+        )?
+        else {
+            return Ok(BTreeMap::new());
         };
+        let text = String::from_utf8(raw).map_err(|err| PorcelainError::Io {
+            operation: "read packed-refs",
+            detail: format!("packed-refs is not valid UTF-8: {err}"),
+        })?;
         let mut out = BTreeMap::new();
-        for line in text.lines() {
+        for (line_idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
                 continue;
             }
             let Some((oid_str, ref_str)) = trimmed.split_once(' ') else {
-                continue;
+                return Err(PorcelainError::CorruptObject {
+                    detail: format!(
+                        "malformed packed-refs line {}: missing space separator",
+                        line_idx + 1
+                    ),
+                });
             };
             let oid = GitOid::from_hex(self.format, oid_str.trim()).map_err(|err| {
                 PorcelainError::InvalidOid {
@@ -283,6 +356,7 @@ impl RefStore {
 
     fn write_packed_refs(&self, refs: &BTreeMap<RefName, GitOid>) -> Result<(), PorcelainError> {
         let target = self.git_dir.join("packed-refs");
+        crate::ensure_no_symlink_components_under(&self.git_dir, &target)?;
         let lock = self.git_dir.join("packed-refs.lock");
         let mut out = String::from("# pack-refs with: peeled fully-peeled sorted \n");
         for (name, oid) in refs {

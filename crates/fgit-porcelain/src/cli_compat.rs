@@ -112,7 +112,14 @@ pub fn parse_git_args(args: &[&str]) -> Result<ParsedGitInvocation, PorcelainErr
         let tok = args[i];
         if tok == "-C" {
             let dir = next_arg(args, &mut i, "-C")?;
-            global.cwd = Some(PathBuf::from(dir));
+            let path = PathBuf::from(dir);
+            if path.is_absolute() {
+                global.cwd = Some(path);
+            } else if let Some(existing) = &mut global.cwd {
+                existing.push(path);
+            } else {
+                global.cwd = Some(path);
+            }
         } else if let Some(val) = tok.strip_prefix("--git-dir=") {
             global.git_dir = Some(PathBuf::from(val));
         } else if tok == "--git-dir" {
@@ -220,7 +227,7 @@ pub fn run_git_command(
             let dest = match directory {
                 Some(dir) if dir.is_absolute() => dir,
                 Some(dir) => base_dir.join(dir),
-                None => base_dir.join(derive_clone_dir(&url)),
+                None => base_dir.join(derive_clone_dir(&url)?),
             };
             let transport = LocalTransport::from_url(&url)?;
             let opts = CloneOptions {
@@ -289,8 +296,9 @@ fn execute_repo_command(
             allow_empty,
         } => {
             let cfg = repo.load_config()?;
-            let sig = resolve_signature(author.as_deref(), &cfg, overrides)?;
-            let oid = repo.commit(&message, &sig, &sig, allow_empty)?;
+            let author_sig = resolve_signature(author.as_deref(), &cfg, overrides)?;
+            let committer_sig = resolve_signature(None, &cfg, overrides)?;
+            let oid = repo.commit(&message, &author_sig, &committer_sig, allow_empty)?;
             Ok(GitCommandOutput {
                 exit_code: 0,
                 stdout: format!("{oid}\n"),
@@ -613,20 +621,28 @@ fn resolve_commit_timestamp() -> Result<(i64, String), PorcelainError> {
     for var in ["GIT_COMMITTER_DATE", "GIT_AUTHOR_DATE"] {
         if let Ok(raw) = std::env::var(var) {
             let trimmed = raw.trim();
-            if let Some((secs_str, tz)) = trimmed.split_once(' ') {
-                let secs = secs_str.trim().parse::<i64>().map_err(|_| {
-                    PorcelainError::InvalidArguments {
-                        detail: format!("invalid {var} timestamp '{trimmed}'"),
-                    }
-                })?;
-                return Ok((secs, tz.trim().to_owned()));
-            }
-            let secs = trimmed
+            let normalized = trimmed.strip_prefix('@').unwrap_or(trimmed);
+            let mut parts = normalized.split_whitespace();
+            let Some(secs_str) = parts.next() else {
+                return Err(PorcelainError::InvalidArguments {
+                    detail: format!("invalid {var} timestamp '{trimmed}'"),
+                });
+            };
+            let secs = secs_str
                 .parse::<i64>()
                 .map_err(|_| PorcelainError::InvalidArguments {
                     detail: format!("invalid {var} timestamp '{trimmed}'"),
                 })?;
-            return Ok((secs, "+0000".to_owned()));
+            let tz = match (parts.next(), parts.next()) {
+                (None, None) => "+0000".to_owned(),
+                (Some(tz_str), None) => tz_str.to_owned(),
+                (Some(_), Some(_)) | (None, Some(_)) => {
+                    return Err(PorcelainError::InvalidArguments {
+                        detail: format!("invalid {var} timestamp '{trimmed}'"),
+                    });
+                }
+            };
+            return Ok((secs, tz));
         }
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| {
@@ -652,10 +668,26 @@ fn apply_config_overrides(
     repo.save_config(&cfg)
 }
 
-fn derive_clone_dir(url: &str) -> String {
+fn derive_clone_dir(url: &str) -> Result<String, PorcelainError> {
     let trimmed = url.trim_end_matches('/');
-    let base = trimmed.rsplit('/').next().unwrap_or("repo");
-    base.strip_suffix(".git").unwrap_or(base).to_owned()
+    let base = trimmed.rsplit('/').next().unwrap_or("");
+    let derived = base.strip_suffix(".git").unwrap_or(base);
+    if derived.is_empty()
+        || derived == "."
+        || derived == ".."
+        || derived.eq_ignore_ascii_case(".git")
+        || derived.contains('/')
+        || derived.contains('\\')
+        || derived.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(PorcelainError::InvalidArguments {
+            detail: format!(
+                "cannot derive safe clone target directory from '{}'",
+                crate::redact_url_credentials(url)
+            ),
+        });
+    }
+    Ok(derived.to_owned())
 }
 
 fn next_arg<'a>(args: &[&'a str], idx: &mut usize, flag: &str) -> Result<&'a str, PorcelainError> {
@@ -773,11 +805,13 @@ fn parse_status(args: &[&str]) -> Result<GitCommand, PorcelainError> {
 
 fn parse_add(args: &[&str]) -> Result<GitCommand, PorcelainError> {
     let mut paths = Vec::new();
+    let mut after_double_dash = false;
     for &tok in args {
-        if tok == "--" {
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
             continue;
         }
-        if tok.starts_with('-') {
+        if !after_double_dash && tok.starts_with('-') {
             return Err(PorcelainError::UnsupportedCommand {
                 detail: format!("unsupported add option '{tok}'"),
             });
@@ -795,17 +829,27 @@ fn parse_add(args: &[&str]) -> Result<GitCommand, PorcelainError> {
 fn parse_rm(args: &[&str]) -> Result<GitCommand, PorcelainError> {
     let mut cached = false;
     let mut paths = Vec::new();
+    let mut after_double_dash = false;
     for &tok in args {
-        match tok {
-            "--cached" => cached = true,
-            "--" => {}
-            other if other.starts_with('-') => {
-                return Err(PorcelainError::UnsupportedCommand {
-                    detail: format!("unsupported rm option '{other}'"),
-                });
+        if !after_double_dash {
+            match tok {
+                "--cached" => {
+                    cached = true;
+                    continue;
+                }
+                "--" => {
+                    after_double_dash = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(PorcelainError::UnsupportedCommand {
+                        detail: format!("unsupported rm option '{other}'"),
+                    });
+                }
+                _ => {}
             }
-            p => paths.push(p.to_owned()),
         }
+        paths.push(tok.to_owned());
     }
     if paths.is_empty() {
         return Err(PorcelainError::InvalidArguments {
@@ -871,6 +915,11 @@ fn parse_push(args: &[&str]) -> Result<GitCommand, PorcelainError> {
         if tok == "--force" || tok == "-f" {
             force = true;
         } else if let Some(spec) = tok.strip_prefix("--force-with-lease=") {
+            if force_with_lease.is_some() {
+                return Err(PorcelainError::InvalidArguments {
+                    detail: "duplicate --force-with-lease option".to_owned(),
+                });
+            }
             let Some((r, oid)) = spec.split_once(':') else {
                 return Err(PorcelainError::InvalidArguments {
                     detail: format!("--force-with-lease expects <ref>:<oid>, got '{spec}'"),
@@ -910,12 +959,13 @@ fn parse_push(args: &[&str]) -> Result<GitCommand, PorcelainError> {
 fn parse_config(args: &[&str]) -> Result<GitCommand, PorcelainError> {
     let mut list = false;
     let mut unset = false;
+    let mut get = false;
     let mut positionals = Vec::new();
     for &tok in args {
         match tok {
             "--list" | "-l" => list = true,
             "--unset" => unset = true,
-            "--get" => {}
+            "--get" => get = true,
             other if other.starts_with('-') => {
                 return Err(PorcelainError::UnsupportedCommand {
                     detail: format!("unsupported config option '{other}'"),
@@ -924,7 +974,15 @@ fn parse_config(args: &[&str]) -> Result<GitCommand, PorcelainError> {
             pos => positionals.push(pos),
         }
     }
-    if (list && !positionals.is_empty()) || positionals.len() > 2 {
+    if usize::from(list) + usize::from(unset) + usize::from(get) > 1 {
+        return Err(PorcelainError::InvalidArguments {
+            detail: format!("mutually exclusive config flags: {args:?}"),
+        });
+    }
+    if (list && !positionals.is_empty())
+        || ((unset || get) && positionals.len() != 1)
+        || positionals.len() > 2
+    {
         return Err(PorcelainError::InvalidArguments {
             detail: format!("invalid config arguments: {args:?}"),
         });

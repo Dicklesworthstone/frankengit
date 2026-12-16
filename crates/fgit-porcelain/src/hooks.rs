@@ -120,7 +120,20 @@ impl HookRunner {
 }
 
 fn run_allowlisted_hook_file(ctx: &HookContext) -> Result<(), PorcelainError> {
-    let hook_path = ctx.git_dir.join("hooks").join(ctx.kind.as_str());
+    let hooks_dir = ctx.git_dir.join("hooks");
+    match std::fs::symlink_metadata(&hooks_dir) {
+        Ok(dir_meta) => {
+            if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                return Err(PorcelainError::HookRejected {
+                    hook: ctx.kind,
+                    reason: "refusing symlinked or non-directory hooks directory".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(PorcelainError::io("stat hooks dir", &err)),
+    }
+    let hook_path = hooks_dir.join(ctx.kind.as_str());
     let meta = match std::fs::symlink_metadata(&hook_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -153,10 +166,14 @@ fn run_allowlisted_hook_file(ctx: &HookContext) -> Result<(), PorcelainError> {
 
     if let Some(mut stdin) = child.stdin.take() {
         for line in &ctx.stdin_lines {
-            stdin
+            match stdin
                 .write_all(line.as_bytes())
                 .and_then(|()| stdin.write_all(b"\n"))
-                .map_err(|err| PorcelainError::io("write hook stdin", &err))?;
+            {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+                Err(err) => return Err(PorcelainError::io("write hook stdin", &err)),
+            }
         }
     }
     let output = child

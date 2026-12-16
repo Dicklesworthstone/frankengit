@@ -49,17 +49,12 @@ impl GitConfig {
 
     /// Loads and parses a `.git/config` file from disk within bounded size.
     pub fn load(path: &Path) -> Result<Self, PorcelainError> {
-        let meta = fs::metadata(path).map_err(|err| PorcelainError::io("stat config", &err))?;
-        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if len > MAX_CONFIG_BYTES {
-            return Err(PorcelainError::ResourceLimit {
-                resource: "git_config_bytes",
-                limit: MAX_CONFIG_BYTES,
-                observed: len,
-            });
-        }
-        let text =
-            fs::read_to_string(path).map_err(|err| PorcelainError::io("read config", &err))?;
+        let text = crate::read_regular_file_string_bounded(
+            path,
+            MAX_CONFIG_BYTES,
+            "git_config_bytes",
+            "read config",
+        )?;
         Self::parse(&text)
     }
 
@@ -174,6 +169,7 @@ impl GitConfig {
 
     /// Replaces any existing entries for `full_key` with a single new value.
     pub fn set(&mut self, full_key: &str, value: &str) -> Result<(), PorcelainError> {
+        validate_config_value(value)?;
         let (section, subsection, key) = split_full_key(full_key)?;
         self.entries
             .retain(|e| !(e.section == section && e.subsection == subsection && e.key == key));
@@ -188,6 +184,7 @@ impl GitConfig {
 
     /// Appends a multi-valued entry (e.g. multiple `remote.<name>.fetch` refspecs).
     pub fn add(&mut self, full_key: &str, value: &str) -> Result<(), PorcelainError> {
+        validate_config_value(value)?;
         let (section, subsection, key) = split_full_key(full_key)?;
         self.entries.push(ConfigEntry {
             section,
@@ -248,6 +245,14 @@ impl GitConfig {
 
     /// Atomically writes config bytes through `<path>.lock` with fsync and rename.
     pub fn save_atomic(&self, path: &Path) -> Result<(), PorcelainError> {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "refusing to overwrite symlink or non-regular config file",
+            });
+        }
         let mut lock_os = path.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = std::path::PathBuf::from(lock_os);
@@ -291,7 +296,7 @@ pub fn redact_url_credentials(raw: &str) -> String {
     };
     let authority_start = scheme_pos + 3;
     let rest = &raw[authority_start..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let Some(at_pos) = authority.rfind('@') else {
         return raw.to_owned();
@@ -352,9 +357,24 @@ fn split_full_key(full: &str) -> Result<(String, Option<String>, String), Porcel
     let subsection = if first_dot == last_dot {
         None
     } else {
-        Some(full[first_dot + 1..last_dot].to_owned())
+        let sub = &full[first_dot + 1..last_dot];
+        if sub.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+            return Err(PorcelainError::InvalidConfig {
+                detail: format!("config subsection '{sub}' contains forbidden control byte"),
+            });
+        }
+        Some(sub.to_owned())
     };
     Ok((section, subsection, key))
+}
+
+fn validate_config_value(value: &str) -> Result<(), PorcelainError> {
+    if value.bytes().any(|b| matches!(b, 0 | b'\r')) {
+        return Err(PorcelainError::InvalidConfig {
+            detail: "config value contains forbidden NUL or CR byte".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn parse_section_header(
@@ -433,11 +453,15 @@ fn validate_var_name(name: &str, line_no: usize) -> Result<(), PorcelainError> {
 
 fn unescape_config_value(raw: &str, line_no: usize) -> Result<String, PorcelainError> {
     let mut out = String::new();
+    let mut trimmed_len = 0_usize;
     let mut in_quotes = false;
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => in_quotes = !in_quotes,
+            '"' => {
+                in_quotes = !in_quotes;
+                trimmed_len = out.len();
+            }
             '\\' => {
                 let Some(next) = chars.next() else {
                     return Err(PorcelainError::InvalidConfig {
@@ -452,9 +476,15 @@ fn unescape_config_value(raw: &str, line_no: usize) -> Result<String, PorcelainE
                     '\\' => out.push('\\'),
                     other => out.push(other),
                 }
+                trimmed_len = out.len();
             }
             '#' | ';' if !in_quotes => break,
-            other => out.push(other),
+            other => {
+                out.push(other);
+                if in_quotes || !matches!(other, ' ' | '\t') {
+                    trimmed_len = out.len();
+                }
+            }
         }
     }
     if in_quotes {
@@ -462,11 +492,7 @@ fn unescape_config_value(raw: &str, line_no: usize) -> Result<String, PorcelainE
             detail: format!("line {line_no}: unterminated quoted value"),
         });
     }
-    if !raw.ends_with('"') {
-        while out.ends_with(' ') || out.ends_with('\t') {
-            out.pop();
-        }
-    }
+    out.truncate(trimmed_len);
     Ok(out)
 }
 
@@ -478,6 +504,7 @@ fn escape_config_string(raw: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
             other => out.push(other),
         }
     }
@@ -487,12 +514,15 @@ fn escape_config_string(raw: &str) -> String {
 fn format_config_value(raw: &str) -> String {
     let needs_quotes = raw.starts_with(' ')
         || raw.ends_with(' ')
+        || raw.starts_with('\t')
+        || raw.ends_with('\t')
         || raw.contains('#')
         || raw.contains(';')
         || raw.contains('"')
         || raw.contains('\\')
         || raw.contains('\n')
-        || raw.contains('\t');
+        || raw.contains('\t')
+        || raw.contains('\u{0008}');
     if needs_quotes {
         format!("\"{}\"", escape_config_string(raw))
     } else {

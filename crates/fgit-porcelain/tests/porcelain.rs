@@ -602,3 +602,496 @@ fn fresh_eyes_hardening_refuses_bad_signatures_duplicate_pushes_and_invalid_cli_
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn config_hardening_url_redaction_quoted_trailing_space_and_control_bytes() {
+    // Query/fragment delimiters MUST terminate authority so `@` in query/fragment
+    // does NOT redact the hostname.
+    assert_eq!(
+        redact_url_credentials("https://example.invalid?email=a@b"),
+        "https://example.invalid?email=a@b"
+    );
+    assert_eq!(
+        redact_url_credentials("https://example.invalid#frag@x"),
+        "https://example.invalid#frag@x"
+    );
+    assert_eq!(
+        redact_url_credentials("https://alice:secret@example.invalid?k=v@w"),
+        "https://alice:[REDACTED]@example.invalid?k=v@w"
+    );
+    assert_eq!(
+        redact_url_credentials("https://tok@example.invalid#sec@ref"),
+        "https://[REDACTED]@example.invalid#sec@ref"
+    );
+
+    // Quoted trailing whitespace before a comment MUST be preserved.
+    let parsed = GitConfig::parse(
+        "[user]\n\tname = \"hello \" # trailing comment\n\tplain = hi   # comment\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.get_string("user.name").unwrap(), Some("hello "));
+    assert_eq!(parsed.get_string("user.plain").unwrap(), Some("hi"));
+
+    // Backspace (\b) round-trips cleanly; NUL/CR in values and newlines in subsections refuse.
+    let mut cfg = GitConfig::new();
+    cfg.set("custom.bs", "a\u{0008}b").unwrap();
+    let reparsed = GitConfig::parse(&cfg.render()).unwrap();
+    assert_eq!(
+        reparsed.get_string("custom.bs").unwrap(),
+        Some("a\u{0008}b")
+    );
+
+    assert!(matches!(
+        cfg.set("custom.bad", "has\0nul"),
+        Err(PorcelainError::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        cfg.set("custom.bad", "has\rcr"),
+        Err(PorcelainError::InvalidConfig { .. })
+    ));
+    assert!(matches!(
+        cfg.set("remote.bad\nsub.url", "https://example.invalid"),
+        Err(PorcelainError::InvalidConfig { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_metadata_and_hooks_directory_hardening() {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = scratch_dir("symlink-hardening");
+    let outside = root.join("outside-secret.txt");
+    fs::write(&outside, b"TOP_SECRET_HOST_DATA\n").unwrap();
+
+    // 1. Symlinked .git/config refuses load & save_atomic.
+    let wt1 = root.join("repo1");
+    let repo1 = Repository::init(&wt1, GitHashAlgorithm::Sha1, "main").unwrap();
+    let cfg_path = repo1.git_dir().join("config");
+    fs::remove_file(&cfg_path).unwrap();
+    symlink(&outside, &cfg_path).unwrap();
+    assert!(matches!(
+        repo1.load_config(),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        repo1.save_config(&GitConfig::new()),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+
+    // 2. Symlinked .git/HEAD, .git/index, .git/packed-refs, and .git/COMMIT_EDITMSG all refuse.
+    let wt2 = root.join("repo2");
+    let repo2 = Repository::init(&wt2, GitHashAlgorithm::Sha1, "main").unwrap();
+    let idx_path = repo2.git_dir().join("index");
+    symlink(&outside, &idx_path).unwrap();
+    assert!(matches!(
+        repo2.load_index(),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    fs::remove_file(&idx_path).unwrap();
+
+    let packed_path = repo2.git_dir().join("packed-refs");
+    symlink(&outside, &packed_path).unwrap();
+    assert!(matches!(
+        repo2.refs().list_refs(),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    fs::remove_file(&packed_path).unwrap();
+
+    let editmsg = repo2.git_dir().join("COMMIT_EDITMSG");
+    symlink(&outside, &editmsg).unwrap();
+    assert!(matches!(
+        repo2.commit("attempt", &sig("A", 1), &sig("A", 1), true),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(fs::read(&outside).unwrap(), b"TOP_SECRET_HOST_DATA\n");
+    fs::remove_file(&editmsg).unwrap();
+
+    let head_path = repo2.git_dir().join("HEAD");
+    fs::remove_file(&head_path).unwrap();
+    symlink(&outside, &head_path).unwrap();
+    assert!(matches!(
+        Repository::open(&wt2),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+
+    // 3. Symlinked .git/hooks dir refuses allowlisted execution.
+    let wt3 = root.join("repo3");
+    let repo3 = Repository::init(&wt3, GitHashAlgorithm::Sha1, "main").unwrap();
+    let hooks_dir = repo3.git_dir().join("hooks");
+    fs::remove_dir_all(&hooks_dir).unwrap();
+    let evil_hooks = root.join("evil-hooks");
+    fs::create_dir_all(&evil_hooks).unwrap();
+    symlink(&evil_hooks, &hooks_dir).unwrap();
+    let mut allowed = BTreeSet::new();
+    allowed.insert(HookKind::PreCommit);
+    let runner = fgit_porcelain::HookRunner::new(HookPolicy::AllowlistFiles(allowed.clone()));
+    assert!(matches!(
+        runner.execute(&HookContext {
+            kind: HookKind::PreCommit,
+            git_dir: repo3.git_dir().to_path_buf(),
+            worktree: Some(wt3.clone()),
+            args: Vec::new(),
+            stdin_lines: Vec::new(),
+        }),
+        Err(PorcelainError::HookRejected {
+            hook: HookKind::PreCommit,
+            ..
+        })
+    ));
+
+    // 4. Early-exiting allowlisted hook that does not read stdin returns HookRejected
+    //    (or Ok on exit 0), NEVER BrokenPipe I/O error.
+    let wt4 = root.join("repo4");
+    let repo4 = Repository::init(&wt4, GitHashAlgorithm::Sha1, "main").unwrap();
+    let pre_push = repo4.git_dir().join("hooks").join("pre-push");
+    fs::write(&pre_push, "#!/bin/sh\necho 'denied early' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&pre_push, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut allow_push = BTreeSet::new();
+    allow_push.insert(HookKind::PrePush);
+    let push_runner = fgit_porcelain::HookRunner::new(HookPolicy::AllowlistFiles(allow_push));
+    let big_stdin =
+        vec!["refs/heads/main 0000000000000000000000000000000000000000".repeat(200); 200];
+    let err = push_runner
+        .execute(&HookContext {
+            kind: HookKind::PrePush,
+            git_dir: repo4.git_dir().to_path_buf(),
+            worktree: Some(wt4.clone()),
+            args: vec!["origin".to_owned(), "/tmp/x".to_owned()],
+            stdin_lines: big_stdin.clone(),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PorcelainError::HookRejected {
+                hook: HookKind::PrePush,
+                ref reason
+            } if reason.contains("denied early")
+        ),
+        "expected HookRejected with stderr, got {err:?}"
+    );
+    // Permitted twin: exits 0 without reading stdin.
+    fs::write(&pre_push, "#!/bin/sh\nexit 0\n").unwrap();
+    push_runner
+        .execute(&HookContext {
+            kind: HookKind::PrePush,
+            git_dir: repo4.git_dir().to_path_buf(),
+            worktree: Some(wt4),
+            args: vec!["origin".to_owned(), "/tmp/x".to_owned()],
+            stdin_lines: big_stdin,
+        })
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn refs_index_tree_and_transport_hardening() {
+    use fgit_git_object::{AcceptanceProfile, ParseLimits, TreeEntry, emit_tree};
+    use fgit_porcelain::ObjectType;
+    use fgit_porcelain::transport::{
+        AdvertisedRef, RemoteAdvertisement, decode_advertisement_pkt_lines,
+        encode_advertisement_pkt_lines,
+    };
+    use fgit_types::GitOid;
+
+    let root = scratch_dir("domain-and-tree");
+    let wt = root.join("wt");
+    let bare = root.join("bare.git");
+    let _ = Repository::init_bare(&bare, GitHashAlgorithm::Sha1, "main").unwrap();
+    let repo = Repository::init(&wt, GitHashAlgorithm::Sha1, "main").unwrap();
+
+    fs::write(wt.join("keep.txt"), b"must survive failed checkout\n").unwrap();
+    let keep_blob = repo
+        .add_path(&RepoPath::try_new("keep.txt").unwrap())
+        .unwrap();
+    let c1 = repo
+        .commit("seed", &sig("A", 10), &sig("A", 10), false)
+        .unwrap();
+
+    // 1. Cross-domain ExpectedOldOid::Exact and is_ancestor MUST return HashDomainMismatch.
+    let sha256_oid = GitOid::from_hex(GitHashAlgorithm::Sha256, &"a".repeat(64)).unwrap();
+    let main_ref = parse_ref_name("refs/heads/main").unwrap();
+    assert!(matches!(
+        repo.refs()
+            .update_ref_cas(&main_ref, ExpectedOldOid::Exact(sha256_oid), c1),
+        Err(PorcelainError::HashDomainMismatch { .. })
+    ));
+    assert!(matches!(
+        repo.refs()
+            .delete_ref_cas(&main_ref, ExpectedOldOid::Exact(sha256_oid)),
+        Err(PorcelainError::HashDomainMismatch { .. })
+    ));
+    assert!(matches!(
+        repo.is_ancestor(&sha256_oid, &sha256_oid),
+        Err(PorcelainError::HashDomainMismatch { .. })
+    ));
+    assert!(repo.is_ancestor(&c1, &c1).unwrap());
+
+    // 2. Malformed packed-refs line fails closed instead of silently skipping.
+    let packed = repo.git_dir().join("packed-refs");
+    fs::write(&packed, "corrupt_line_without_space\n").unwrap();
+    assert!(matches!(
+        repo.refs().list_refs(),
+        Err(PorcelainError::CorruptObject { .. })
+    ));
+    fs::remove_file(&packed).unwrap();
+
+    // 3. Tree with 100644 entry pointing to a Commit (not Blob) refuses in from_tree.
+    let bad_tree_body = emit_tree(
+        &[TreeEntry {
+            mode: b"100644".to_vec(),
+            name: b"not-a-blob.txt".to_vec(),
+            object_id: c1.as_bytes().to_vec(),
+        }],
+        AcceptanceProfile::StrictCreate,
+        &ParseLimits::default(),
+    )
+    .unwrap();
+    let bad_tree_oid = repo
+        .objects()
+        .write_object(ObjectType::Tree, &bad_tree_body)
+        .unwrap();
+    assert!(matches!(
+        GitIndex::from_tree(&repo.objects(), &bad_tree_oid),
+        Err(PorcelainError::CorruptObject { .. })
+    ));
+
+    // 4. checkout_tree refuses an unsupported symlink entry BEFORE deleting keep.txt!
+    let sym_tree_body = emit_tree(
+        &[TreeEntry {
+            mode: b"120000".to_vec(),
+            name: b"link.txt".to_vec(),
+            object_id: keep_blob.as_bytes().to_vec(),
+        }],
+        AcceptanceProfile::StrictCreate,
+        &ParseLimits::default(),
+    )
+    .unwrap();
+    let sym_tree_oid = repo
+        .objects()
+        .write_object(ObjectType::Tree, &sym_tree_body)
+        .unwrap();
+    assert!(matches!(
+        repo.checkout_tree(&sym_tree_oid),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(wt.join("keep.txt")).unwrap(),
+        "must survive failed checkout\n"
+    );
+
+    // 5. Transport pkt-line refuses unknown object-format and duplicate refs.
+    let bad_fmt_pkt =
+        b"005b0000000000000000000000000000000000000000 capabilities^{}\0object-format=blake3\n0000";
+    assert!(matches!(
+        decode_advertisement_pkt_lines(bad_fmt_pkt),
+        Err(PorcelainError::CorruptObject { .. })
+    ));
+    let dup_adv = RemoteAdvertisement {
+        format: GitHashAlgorithm::Sha1,
+        head_symref: Some(main_ref.clone()),
+        refs: vec![
+            AdvertisedRef {
+                name: main_ref.clone(),
+                oid: c1,
+            },
+            AdvertisedRef {
+                name: main_ref.clone(),
+                oid: c1,
+            },
+        ],
+    };
+    let dup_bytes = encode_advertisement_pkt_lines(&dup_adv).unwrap();
+    assert!(matches!(
+        decode_advertisement_pkt_lines(&dup_bytes),
+        Err(PorcelainError::CorruptObject { .. })
+    ));
+
+    // 6. Invalid remote_name is refused on clone/fetch/push.
+    let transport = LocalTransport::open(&bare).unwrap();
+    assert!(matches!(
+        fetch_remote(&repo, &transport, "origin/evil"),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+    assert!(matches!(
+        push_remote(&repo, &transport, "..", &[]),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+    assert!(matches!(
+        clone_repository(
+            &transport,
+            &root.join("bad-remote-clone"),
+            &CloneOptions {
+                remote_name: "bad name".to_owned(),
+                branch: None,
+                hook_policy: HookPolicy::Disabled,
+            }
+        ),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_compat_hardening_chained_cwd_double_dash_author_and_config_flags() {
+    let root = scratch_dir("cli-hardening");
+    let sub = root.join("nested").join("repo");
+    fs::create_dir_all(&sub).unwrap();
+    let root_s = root.display().to_string();
+
+    // 1. Chained `-C` flags join relative directories cleanly.
+    run_git_command(
+        &[
+            "-C",
+            &root_s,
+            "-C",
+            "nested/repo",
+            "-c",
+            "user.name=Committer Name",
+            "-c",
+            "user.email=committer@example.invalid",
+            "init",
+            "-b",
+            "main",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+
+    // 2. `--` allows staging and unstaging dash-prefixed filenames.
+    fs::write(sub.join("-leading-dash.txt"), b"dash file\n").unwrap();
+    run_git_command(
+        &[
+            "-C",
+            &root_s,
+            "-C",
+            "nested/repo",
+            "add",
+            "--",
+            "-leading-dash.txt",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    let ls = run_git_command(
+        &["-C", &root_s, "-C", "nested/repo", "ls-files"],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(ls.stdout, "-leading-dash.txt\n");
+
+    // 3. `--author` overrides ONLY author, keeping config committer intact!
+    let commit_out = run_git_command(
+        &[
+            "-C",
+            &root_s,
+            "-C",
+            "nested/repo",
+            "commit",
+            "--author",
+            "Other Author <other@example.invalid>",
+            "-m",
+            "dash commit",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    let repo = Repository::open(&sub).unwrap();
+    let commit_oid = repo.rev_parse("HEAD").unwrap();
+    assert_eq!(commit_out.stdout.trim(), commit_oid.to_string());
+    let (_, raw_commit) = repo.objects().read_object(&commit_oid).unwrap();
+    let commit_text = String::from_utf8(raw_commit).unwrap();
+    assert!(commit_text.contains("author Other Author <other@example.invalid> "));
+    assert!(commit_text.contains("committer Committer Name <committer@example.invalid> "));
+
+    run_git_command(
+        &[
+            "-C",
+            &root_s,
+            "-C",
+            "nested/repo",
+            "rm",
+            "--cached",
+            "--",
+            "-leading-dash.txt",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+
+    // 4. `config --get <key> <extra>` MUST refuse and NEVER overwrite `<key>`!
+    assert!(matches!(
+        run_git_command(
+            &[
+                "-C",
+                &root_s,
+                "-C",
+                "nested/repo",
+                "config",
+                "--get",
+                "user.name",
+                "OVERWRITTEN",
+            ],
+            HookPolicy::Disabled,
+        ),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+    let got = run_git_command(
+        &[
+            "-C",
+            &root_s,
+            "-C",
+            "nested/repo",
+            "config",
+            "--get",
+            "user.name",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(got.stdout, "Committer Name\n");
+    assert!(matches!(
+        run_git_command(
+            &[
+                "-C",
+                &root_s,
+                "-C",
+                "nested/repo",
+                "config",
+                "--list",
+                "--unset",
+            ],
+            HookPolicy::Disabled,
+        ),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+
+    // 5. Duplicate `--force-with-lease` and unsafe implicit clone dirs refuse.
+    assert!(matches!(
+        run_git_command(
+            &[
+                "-C",
+                &root_s,
+                "-C",
+                "nested/repo",
+                "push",
+                "--force-with-lease=main:",
+                "--force-with-lease=other:",
+                "origin",
+                "main",
+            ],
+            HookPolicy::Disabled,
+        ),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+    assert!(matches!(
+        run_git_command(&["-C", &root_s, "clone", ".git"], HookPolicy::Disabled),
+        Err(PorcelainError::InvalidArguments { .. })
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

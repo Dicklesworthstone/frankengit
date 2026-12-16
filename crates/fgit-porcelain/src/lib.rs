@@ -194,3 +194,146 @@ impl fmt::Display for PorcelainError {
 }
 
 impl std::error::Error for PorcelainError {}
+
+pub(crate) fn ensure_no_symlink_components_under(
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), PorcelainError> {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: target.display().to_string(),
+                        reason: "symlink encountered inside repository metadata path",
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(PorcelainError::io("symlink_metadata", &err)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_optional_regular_file_bounded(
+    path: &std::path::Path,
+    limit: usize,
+    resource: &'static str,
+    op: &'static str,
+) -> Result<Option<Vec<u8>>, PorcelainError> {
+    use std::io::Read;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(PorcelainError::io(op, &err)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PorcelainError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "refusing symlink or non-regular file",
+        });
+    }
+    let stat_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if stat_len > limit {
+        return Err(PorcelainError::ResourceLimit {
+            resource,
+            limit,
+            observed: stat_len,
+        });
+    }
+
+    let file = std::fs::File::open(path).map_err(|err| PorcelainError::io(op, &err))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|err| PorcelainError::io(op, &err))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(PorcelainError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "file replaced by non-regular entry during read",
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+            return Err(PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "file changed identity between stat and open",
+            });
+        }
+    }
+
+    let mut buf = Vec::with_capacity(stat_len.min(64 * 1024));
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|err| PorcelainError::io(op, &err))?;
+    if buf.len() > limit {
+        return Err(PorcelainError::ResourceLimit {
+            resource,
+            limit,
+            observed: buf.len(),
+        });
+    }
+    Ok(Some(buf))
+}
+
+pub(crate) fn read_regular_file_bounded(
+    path: &std::path::Path,
+    limit: usize,
+    resource: &'static str,
+    op: &'static str,
+) -> Result<Vec<u8>, PorcelainError> {
+    match read_optional_regular_file_bounded(path, limit, resource, op)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(PorcelainError::io(
+            op,
+            &std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("file not found: {}", path.display()),
+            ),
+        )),
+    }
+}
+
+pub(crate) fn read_regular_file_string_bounded(
+    path: &std::path::Path,
+    limit: usize,
+    resource: &'static str,
+    op: &'static str,
+) -> Result<String, PorcelainError> {
+    let bytes = read_regular_file_bounded(path, limit, resource, op)?;
+    String::from_utf8(bytes).map_err(|err| PorcelainError::Io {
+        operation: op,
+        detail: format!("stream did not contain valid UTF-8: {err}"),
+    })
+}
+
+pub(crate) fn validate_remote_name(name: &str) -> Result<(), PorcelainError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+        || name.contains("@{")
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.ends_with(".lock")
+        || name.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(b, b'/' | b'\\' | b'~' | b'^' | b':' | b'?' | b'*' | b'[')
+        })
+    {
+        return Err(PorcelainError::InvalidArguments {
+            detail: format!("invalid remote name '{name}'"),
+        });
+    }
+    Ok(())
+}

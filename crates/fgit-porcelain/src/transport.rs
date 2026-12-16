@@ -102,6 +102,7 @@ pub fn decode_advertisement_pkt_lines(bytes: &[u8]) -> Result<RemoteAdvertisemen
     let mut format = GitHashAlgorithm::Sha1;
     let mut head_symref = None;
     let mut refs = Vec::new();
+    let mut seen_refs = BTreeSet::new();
     for (idx, packet) in boundary.packets.into_iter().enumerate() {
         let Packet::Data(raw) = packet else {
             continue;
@@ -113,10 +114,21 @@ pub fn decode_advertisement_pkt_lines(bytes: &[u8]) -> Result<RemoteAdvertisemen
         if idx == 0
             && let Some(caps_raw) = caps_part
         {
-            let caps_str = std::str::from_utf8(caps_raw).unwrap_or("");
+            let caps_str =
+                std::str::from_utf8(caps_raw).map_err(|_| PorcelainError::CorruptObject {
+                    detail: "non-UTF8 capabilities in ref advertisement".to_owned(),
+                })?;
             for cap in caps_str.split_whitespace() {
-                if cap == "object-format=sha256" {
-                    format = GitHashAlgorithm::Sha256;
+                if let Some(fmt_val) = cap.strip_prefix("object-format=") {
+                    format = match fmt_val {
+                        "sha1" => GitHashAlgorithm::Sha1,
+                        "sha256" => GitHashAlgorithm::Sha256,
+                        other => {
+                            return Err(PorcelainError::CorruptObject {
+                                detail: format!("unsupported advertised object-format '{other}'"),
+                            });
+                        }
+                    };
                 } else if let Some(sym) = cap.strip_prefix("symref=HEAD:") {
                     head_symref = Some(parse_ref_name(sym)?);
                 }
@@ -132,13 +144,18 @@ pub fn decode_advertisement_pkt_lines(bytes: &[u8]) -> Result<RemoteAdvertisemen
                 detail: format!("malformed ref advertisement line '{line}'"),
             });
         };
-        if name_str == "capabilities^{}" {
+        if idx == 0 && name_str == "capabilities^{}" {
             continue;
         }
         let oid = GitOid::from_hex(format, oid_str).map_err(|err| PorcelainError::InvalidOid {
             detail: format!("invalid advertised OID '{oid_str}': {err}"),
         })?;
         let name = parse_ref_name(name_str)?;
+        if !seen_refs.insert(name.clone()) {
+            return Err(PorcelainError::CorruptObject {
+                detail: format!("duplicate advertised ref '{name}'"),
+            });
+        }
         refs.push(AdvertisedRef { name, oid });
     }
     Ok(RemoteAdvertisement {
@@ -315,6 +332,14 @@ impl RemoteTransport for LocalTransport {
                     observed: update.local_oid.algorithm(),
                 });
             }
+            if let ExpectedOldOid::Exact(exp) = update.expected_old
+                && exp.algorithm() != remote.format()
+            {
+                return Err(PorcelainError::HashDomainMismatch {
+                    expected: remote.format(),
+                    observed: exp.algorithm(),
+                });
+            }
             let observed = remote_refs.resolve_ref(&update.remote_ref)?;
             match update.expected_old {
                 ExpectedOldOid::Any => {}
@@ -389,14 +414,24 @@ pub fn clone_repository(
     dest_dir: &Path,
     options: &CloneOptions,
 ) -> Result<Repository, PorcelainError> {
-    if dest_dir.exists() {
-        let mut iter =
-            fs::read_dir(dest_dir).map_err(|err| PorcelainError::io("read clone dest", &err))?;
-        if iter.next().is_some() {
-            return Err(PorcelainError::DestinationExists {
-                path: dest_dir.display().to_string(),
-            });
+    crate::validate_remote_name(&options.remote_name)?;
+    match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(PorcelainError::DestinationExists {
+                    path: dest_dir.display().to_string(),
+                });
+            }
+            let mut iter = fs::read_dir(dest_dir)
+                .map_err(|err| PorcelainError::io("read clone dest", &err))?;
+            if iter.next().is_some() {
+                return Err(PorcelainError::DestinationExists {
+                    path: dest_dir.display().to_string(),
+                });
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(PorcelainError::io("stat clone dest", &err)),
     }
     fs::create_dir_all(dest_dir).map_err(|err| PorcelainError::io("create clone dest", &err))?;
 
@@ -462,6 +497,7 @@ pub fn fetch_remote(
     transport: &dyn RemoteTransport,
     remote_name: &str,
 ) -> Result<FetchReport, PorcelainError> {
+    crate::validate_remote_name(remote_name)?;
     let adv = transport.discover_refs()?;
     if adv.format != repo.format() {
         return Err(PorcelainError::HashDomainMismatch {
@@ -526,12 +562,29 @@ pub fn push_remote(
     remote_name: &str,
     updates: &[PushRefUpdate],
 ) -> Result<PushReport, PorcelainError> {
+    crate::validate_remote_name(remote_name)?;
     if updates.is_empty() {
         return Ok(PushReport {
             accepted_refs: Vec::new(),
             objects_transferred: 0,
             pack_bytes: 0,
         });
+    }
+    for u in updates {
+        if u.local_oid.algorithm() != repo.format() {
+            return Err(PorcelainError::HashDomainMismatch {
+                expected: repo.format(),
+                observed: u.local_oid.algorithm(),
+            });
+        }
+        if let ExpectedOldOid::Exact(exp) = u.expected_old
+            && exp.algorithm() != repo.format()
+        {
+            return Err(PorcelainError::HashDomainMismatch {
+                expected: repo.format(),
+                observed: exp.algorithm(),
+            });
+        }
     }
 
     let adv = transport.discover_refs()?;

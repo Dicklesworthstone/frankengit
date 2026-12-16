@@ -18,6 +18,9 @@ use crate::path::RepoPath;
 use crate::refs::{ExpectedOldOid, HeadTarget, RefStore, parse_ref_name};
 
 const MAX_WORKTREE_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COMMIT_MSG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WORKTREE_DEPTH: usize = 128;
+const MAX_WORKTREE_FILES: usize = 250_000;
 
 /// Git author or committer identity timestamp line.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,14 +180,43 @@ impl Repository {
     /// Opens an existing bare or non-bare Git repository at `path`.
     pub fn open(path: &Path) -> Result<Self, PorcelainError> {
         let dot_git = path.join(".git");
-        let (git_dir, default_worktree) = if dot_git.is_dir() && dot_git.join("HEAD").is_file() {
-            (dot_git, Some(path.to_path_buf()))
-        } else if path.join("HEAD").is_file() && path.join("objects").is_dir() {
-            (path.to_path_buf(), None)
-        } else {
-            return Err(PorcelainError::NotARepository {
-                path: path.display().to_string(),
-            });
+        let (git_dir, default_worktree) = match fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PorcelainError::InvalidPath {
+                    path: dot_git.display().to_string(),
+                    reason: "refusing symlinked .git directory",
+                });
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                ensure_regular_head(&dot_git)?;
+                (dot_git, Some(path.to_path_buf()))
+            }
+            Ok(_) => {
+                return Err(PorcelainError::NotARepository {
+                    path: path.display().to_string(),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let objects_dir = path.join("objects");
+                let objects_ok = match fs::symlink_metadata(&objects_dir) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(PorcelainError::InvalidPath {
+                            path: objects_dir.display().to_string(),
+                            reason: "refusing symlinked objects directory",
+                        });
+                    }
+                    Ok(m) => m.file_type().is_dir(),
+                    Err(_) => false,
+                };
+                if objects_ok && check_regular_head_present(path)? {
+                    (path.to_path_buf(), None)
+                } else {
+                    return Err(PorcelainError::NotARepository {
+                        path: path.display().to_string(),
+                    });
+                }
+            }
+            Err(err) => return Err(PorcelainError::io("stat .git", &err)),
         };
 
         let config = GitConfig::load(&git_dir.join("config"))?;
@@ -210,11 +242,7 @@ impl Repository {
 
     /// Opens a repository with explicit `--git-dir` and optional `--work-tree`.
     pub fn open_explicit(git_dir: &Path, worktree: Option<&Path>) -> Result<Self, PorcelainError> {
-        if !git_dir.join("HEAD").is_file() {
-            return Err(PorcelainError::NotARepository {
-                path: git_dir.display().to_string(),
-            });
-        }
+        ensure_regular_head(git_dir)?;
         let config = GitConfig::load(&git_dir.join("config"))?;
         let format = match config.get_string("extensions.objectformat")? {
             Some("sha256") => GitHashAlgorithm::Sha256,
@@ -304,15 +332,12 @@ impl Repository {
                 reason: "only regular files can be staged via add_path",
             });
         }
-        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if file_len > MAX_WORKTREE_FILE_BYTES {
-            return Err(PorcelainError::ResourceLimit {
-                resource: "worktree_file_bytes",
-                limit: MAX_WORKTREE_FILE_BYTES,
-                observed: file_len,
-            });
-        }
-        let body = fs::read(&full).map_err(|err| PorcelainError::io("read worktree file", &err))?;
+        let body = crate::read_regular_file_bounded(
+            &full,
+            MAX_WORKTREE_FILE_BYTES,
+            "worktree_file_bytes",
+            "read worktree file",
+        )?;
         let oid = self.objects().write_object(ObjectType::Blob, &body)?;
         let mode = host_file_mode(&meta);
         let entry = IndexEntry::new_statless(
@@ -346,9 +371,19 @@ impl Repository {
         rel.verify_no_symlink_prefix(wt)?;
         let removed = self.remove_cached(rel)?;
         let full = rel.join_under(wt);
-        if full.is_file() {
-            fs::remove_file(&full)
-                .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: rel.as_str().to_owned(),
+                        reason: "refusing to remove symlink or non-regular worktree entry",
+                    });
+                }
+                fs::remove_file(&full)
+                    .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(PorcelainError::io("stat worktree file for rm", &err)),
         }
         Ok(removed)
     }
@@ -374,6 +409,22 @@ impl Repository {
         })?;
 
         let msg_path = self.git_dir.join("COMMIT_EDITMSG");
+        crate::ensure_no_symlink_components_under(&self.git_dir, &msg_path)?;
+        if let Ok(meta) = fs::symlink_metadata(&msg_path)
+            && !meta.file_type().is_file()
+        {
+            return Err(PorcelainError::InvalidPath {
+                path: msg_path.display().to_string(),
+                reason: "COMMIT_EDITMSG is not a regular file",
+            });
+        }
+        if message.len() > MAX_COMMIT_MSG_BYTES {
+            return Err(PorcelainError::ResourceLimit {
+                resource: "commit_message_bytes",
+                limit: MAX_COMMIT_MSG_BYTES,
+                observed: message.len(),
+            });
+        }
         fs::write(&msg_path, message.as_bytes())
             .map_err(|err| PorcelainError::io("write COMMIT_EDITMSG", &err))?;
         self.hooks.execute(&HookContext {
@@ -383,8 +434,12 @@ impl Repository {
             args: vec![msg_path.display().to_string()],
             stdin_lines: Vec::new(),
         })?;
-        let final_msg = fs::read_to_string(&msg_path)
-            .map_err(|err| PorcelainError::io("read COMMIT_EDITMSG", &err))?;
+        let final_msg = crate::read_regular_file_string_bounded(
+            &msg_path,
+            MAX_COMMIT_MSG_BYTES,
+            "commit_message_bytes",
+            "read COMMIT_EDITMSG",
+        )?;
 
         let index = self.load_index()?;
         let store = self.objects();
@@ -469,7 +524,7 @@ impl Repository {
             .collect();
 
         let mut worktree_files: BTreeMap<RepoPath, (IndexMode, GitOid)> = BTreeMap::new();
-        scan_worktree_files(wt, wt, &store, &mut worktree_files)?;
+        scan_worktree_files(wt, wt, 0, &store, &mut worktree_files)?;
 
         let mut tracked_paths: BTreeSet<RepoPath> = BTreeSet::new();
         for p in head_entries.keys() {
@@ -559,16 +614,42 @@ impl Repository {
         let old_index = self.load_index()?;
         let target_index = GitIndex::from_tree(&store, tree_oid)?;
 
+        // Pre-validate every target entry BEFORE removing any old tracked files
+        // so unsupported entries (e.g. symlinks) or hostile worktree symlink
+        // prefixes fail closed without leaving the worktree half-deleted.
+        for entry in target_index.entries() {
+            if entry.mode == IndexMode::Symlink {
+                return Err(PorcelainError::InvalidPath {
+                    path: entry.path.as_str().to_owned(),
+                    reason: "symlink checkout is unsupported",
+                });
+            }
+            entry.path.verify_no_symlink_prefix(wt)?;
+        }
+
         let new_paths: BTreeSet<&RepoPath> =
             target_index.entries().iter().map(|e| &e.path).collect();
         for old_entry in old_index.entries() {
             if !new_paths.contains(&old_entry.path) {
                 old_entry.path.verify_no_symlink_prefix(wt)?;
                 let old_path = old_entry.path.join_under(wt);
-                if old_path.is_file() {
-                    fs::remove_file(&old_path)
-                        .map_err(|err| PorcelainError::io("remove old tracked file", &err))?;
-                    prune_empty_parents(&old_path, wt);
+                match fs::symlink_metadata(&old_path) {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        fs::remove_file(&old_path)
+                            .map_err(|err| PorcelainError::io("remove old tracked file", &err))?;
+                        prune_empty_parents(&old_path, wt);
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(PorcelainError::InvalidPath {
+                            path: old_entry.path.as_str().to_owned(),
+                            reason: "refusing to remove symlinked tracked worktree path",
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(PorcelainError::io("stat old tracked file", &err));
+                    }
                 }
             }
         }
@@ -710,6 +791,18 @@ impl Repository {
         ancestor: &GitOid,
         descendant: &GitOid,
     ) -> Result<bool, PorcelainError> {
+        if ancestor.algorithm() != self.format {
+            return Err(PorcelainError::HashDomainMismatch {
+                expected: self.format,
+                observed: ancestor.algorithm(),
+            });
+        }
+        if descendant.algorithm() != self.format {
+            return Err(PorcelainError::HashDomainMismatch {
+                expected: self.format,
+                observed: descendant.algorithm(),
+            });
+        }
         if ancestor == descendant {
             return Ok(true);
         }
@@ -827,12 +920,46 @@ fn init_git_dir(
     Ok(())
 }
 
+fn ensure_regular_head(git_dir: &Path) -> Result<(), PorcelainError> {
+    if !check_regular_head_present(git_dir)? {
+        return Err(PorcelainError::NotARepository {
+            path: git_dir.display().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn check_regular_head_present(git_dir: &Path) -> Result<bool, PorcelainError> {
+    let head = git_dir.join("HEAD");
+    match fs::symlink_metadata(&head) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PorcelainError::InvalidPath {
+                    path: head.display().to_string(),
+                    reason: "refusing symlinked HEAD file",
+                });
+            }
+            Ok(meta.file_type().is_file())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(PorcelainError::io("stat HEAD", &err)),
+    }
+}
+
 fn scan_worktree_files(
     root: &Path,
     dir: &Path,
+    depth: usize,
     store: &ObjectStore,
     out: &mut BTreeMap<RepoPath, (IndexMode, GitOid)>,
 ) -> Result<(), PorcelainError> {
+    if depth > MAX_WORKTREE_DEPTH {
+        return Err(PorcelainError::ResourceLimit {
+            resource: "worktree_depth",
+            limit: MAX_WORKTREE_DEPTH,
+            observed: depth,
+        });
+    }
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|err| PorcelainError::io("read worktree dir", &err))?
         .collect::<Result<Vec<_>, _>>()
@@ -854,8 +981,15 @@ fn scan_worktree_files(
             continue;
         }
         if meta.file_type().is_dir() {
-            scan_worktree_files(root, &path, store, out)?;
+            scan_worktree_files(root, &path, depth + 1, store, out)?;
         } else if meta.file_type().is_file() {
+            if out.len() >= MAX_WORKTREE_FILES {
+                return Err(PorcelainError::ResourceLimit {
+                    resource: "worktree_files",
+                    limit: MAX_WORKTREE_FILES,
+                    observed: out.len() + 1,
+                });
+            }
             let rel = path
                 .strip_prefix(root)
                 .map_err(|_| PorcelainError::InvalidPath {
@@ -867,16 +1001,12 @@ fn scan_worktree_files(
                 reason: "non-UTF8 worktree path",
             })?;
             let repo_path = RepoPath::try_new(rel_str)?;
-            let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            if file_len > MAX_WORKTREE_FILE_BYTES {
-                return Err(PorcelainError::ResourceLimit {
-                    resource: "worktree_file_bytes",
-                    limit: MAX_WORKTREE_FILE_BYTES,
-                    observed: file_len,
-                });
-            }
-            let body =
-                fs::read(&path).map_err(|err| PorcelainError::io("read worktree file", &err))?;
+            let body = crate::read_regular_file_bounded(
+                &path,
+                MAX_WORKTREE_FILE_BYTES,
+                "worktree_file_bytes",
+                "read worktree file",
+            )?;
             let oid = store.hash_object(ObjectType::Blob, &body);
             let mode = host_file_mode(&meta);
             out.insert(repo_path, (mode, oid));

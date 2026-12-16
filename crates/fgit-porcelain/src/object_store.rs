@@ -74,6 +74,7 @@ impl ObjectStore {
     pub fn write_object(&self, kind: ObjectType, body: &[u8]) -> Result<GitOid, PorcelainError> {
         let oid = self.hash_object(kind, body);
         let loose_path = self.loose_path(&oid);
+        crate::ensure_no_symlink_components_under(&self.objects_dir, &loose_path)?;
         if loose_path.exists() {
             // Verify existing loose object matches expected identity rather than trusting blindly.
             let (existing_kind, existing_body) = self.read_loose_path(&loose_path, &oid)?;
@@ -131,8 +132,20 @@ impl ObjectStore {
     /// Returns whether `oid` exists in either loose or packed storage.
     pub fn has_object(&self, oid: &GitOid) -> Result<bool, PorcelainError> {
         self.check_domain(oid)?;
-        if self.loose_path(oid).is_file() {
-            return Ok(true);
+        let loose_path = self.loose_path(oid);
+        crate::ensure_no_symlink_components_under(&self.objects_dir, &loose_path)?;
+        match fs::symlink_metadata(&loose_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: loose_path.display().to_string(),
+                        reason: "refusing symlink or non-regular loose object",
+                    });
+                }
+                return Ok(true);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(PorcelainError::io("stat loose object", &err)),
         }
         match self.read_from_packs(oid) {
             Ok(Some(_)) => Ok(true),
@@ -145,8 +158,19 @@ impl ObjectStore {
     pub fn read_object(&self, oid: &GitOid) -> Result<(ObjectType, Vec<u8>), PorcelainError> {
         self.check_domain(oid)?;
         let loose_path = self.loose_path(oid);
-        if loose_path.is_file() {
-            return self.read_loose_path(&loose_path, oid);
+        crate::ensure_no_symlink_components_under(&self.objects_dir, &loose_path)?;
+        match fs::symlink_metadata(&loose_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: loose_path.display().to_string(),
+                        reason: "refusing symlink or non-regular loose object",
+                    });
+                }
+                return self.read_loose_path(&loose_path, oid);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(PorcelainError::io("stat loose object", &err)),
         }
         if let Some(found) = self.read_from_packs(oid)? {
             return Ok(found);
@@ -426,18 +450,12 @@ impl ObjectStore {
         path: &Path,
         expected_oid: &GitOid,
     ) -> Result<(ObjectType, Vec<u8>), PorcelainError> {
-        let meta =
-            fs::metadata(path).map_err(|err| PorcelainError::io("stat loose object", &err))?;
-        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if len > MAX_LOOSE_FILE_BYTES {
-            return Err(PorcelainError::ResourceLimit {
-                resource: "loose_object_bytes",
-                limit: MAX_LOOSE_FILE_BYTES,
-                observed: len,
-            });
-        }
-        let compressed =
-            fs::read(path).map_err(|err| PorcelainError::io("read loose object", &err))?;
+        let compressed = crate::read_regular_file_bounded(
+            path,
+            MAX_LOOSE_FILE_BYTES,
+            "loose_object_bytes",
+            "read loose object",
+        )?;
         let loose = parse_zlib_loose(&compressed, InflateLimits::GIT_OBJECT, self.parse_limits())
             .map_err(|err| PorcelainError::CorruptObject {
             detail: format!("failed decoding loose object {expected_oid}: {err}"),
@@ -458,6 +476,18 @@ impl ObjectStore {
         oid: &GitOid,
     ) -> Result<Option<(ObjectType, Vec<u8>)>, PorcelainError> {
         let pack_dir = self.objects_dir.join("pack");
+        match fs::symlink_metadata(&pack_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: pack_dir.display().to_string(),
+                        reason: "refusing symlinked or non-directory objects/pack",
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(PorcelainError::io("stat objects/pack", &err)),
+        }
         let dir = match fs::read_dir(&pack_dir) {
             Ok(d) => d,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -477,18 +507,12 @@ impl ObjectStore {
         let limits = PackLimits::default();
         let mut deadline = || true;
         for idx_path in idx_paths {
-            let idx_meta =
-                fs::metadata(&idx_path).map_err(|err| PorcelainError::io("stat pack idx", &err))?;
-            let idx_len = usize::try_from(idx_meta.len()).unwrap_or(usize::MAX);
-            if idx_len > MAX_PACK_FILE_BYTES {
-                return Err(PorcelainError::ResourceLimit {
-                    resource: "pack_idx_bytes",
-                    limit: MAX_PACK_FILE_BYTES,
-                    observed: idx_len,
-                });
-            }
-            let idx_bytes =
-                fs::read(&idx_path).map_err(|err| PorcelainError::io("read pack idx", &err))?;
+            let idx_bytes = crate::read_regular_file_bounded(
+                &idx_path,
+                MAX_PACK_FILE_BYTES,
+                "pack_idx_bytes",
+                "read pack idx",
+            )?;
             let idx = IdxV2::parse_verified(
                 &idx_bytes,
                 self.format,
@@ -503,18 +527,12 @@ impl ObjectStore {
                 continue;
             };
             let pack_path = idx_path.with_extension("pack");
-            let pack_meta = fs::metadata(&pack_path)
-                .map_err(|err| PorcelainError::io("stat packfile", &err))?;
-            let pack_len = usize::try_from(pack_meta.len()).unwrap_or(usize::MAX);
-            if pack_len > MAX_PACK_FILE_BYTES {
-                return Err(PorcelainError::ResourceLimit {
-                    resource: "pack_bytes",
-                    limit: MAX_PACK_FILE_BYTES,
-                    observed: pack_len,
-                });
-            }
-            let pack_bytes =
-                fs::read(&pack_path).map_err(|err| PorcelainError::io("read packfile", &err))?;
+            let pack_bytes = crate::read_regular_file_bounded(
+                &pack_path,
+                MAX_PACK_FILE_BYTES,
+                "pack_bytes",
+                "read packfile",
+            )?;
             let quarantined = read_verified_pack(
                 &pack_bytes,
                 self.format,

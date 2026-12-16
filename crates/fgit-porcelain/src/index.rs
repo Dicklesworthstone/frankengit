@@ -19,6 +19,7 @@ use crate::path::RepoPath;
 const DIRC_MAGIC: &[u8; 4] = b"DIRC";
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INDEX_ENTRIES: usize = 500_000;
+const MAX_TREE_DEPTH: usize = 128;
 
 /// Canonical Git file modes recorded in `.git/index` and tree objects.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -169,10 +170,14 @@ impl GitIndex {
     /// Loads `<git_dir>/index` if present, or returns an empty index if unborn.
     pub fn load_or_empty(git_dir: &Path, format: GitHashAlgorithm) -> Result<Self, PorcelainError> {
         let index_path = git_dir.join("index");
-        let bytes = match fs::read(&index_path) {
-            Ok(b) => b,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::new(format)),
-            Err(err) => return Err(PorcelainError::io("read git index", &err)),
+        let Some(bytes) = crate::read_optional_regular_file_bounded(
+            &index_path,
+            MAX_INDEX_BYTES,
+            "git_index_bytes",
+            "read git index",
+        )?
+        else {
+            return Ok(Self::new(format));
         };
         Self::decode(&bytes, format)
     }
@@ -465,6 +470,16 @@ impl GitIndex {
             entries,
         };
         index.sort_canonical();
+        for pair in index.entries.windows(2) {
+            if pair[0].path == pair[1].path && pair[0].stage == pair[1].stage {
+                return Err(PorcelainError::InvalidIndex {
+                    detail: format!(
+                        "duplicate index entry '{}' at stage {}",
+                        pair[0].path, pair[0].stage
+                    ),
+                });
+            }
+        }
         Ok(index)
     }
 
@@ -472,6 +487,7 @@ impl GitIndex {
     pub fn save_atomic(&self, git_dir: &Path) -> Result<(), PorcelainError> {
         let encoded = self.encode()?;
         let index_path = git_dir.join("index");
+        crate::ensure_no_symlink_components_under(git_dir, &index_path)?;
         let lock_path = git_dir.join("index.lock");
         let mut lock = OpenOptions::new()
             .write(true)
@@ -525,7 +541,7 @@ impl GitIndex {
     /// Reconstructs a clean stage-0 [`GitIndex`] by recursively walking a tree OID.
     pub fn from_tree(store: &ObjectStore, tree_oid: &GitOid) -> Result<Self, PorcelainError> {
         let mut index = Self::new(store.format());
-        walk_tree_into_index(store, tree_oid, "", &mut index.entries)?;
+        walk_tree_into_index(store, tree_oid, "", 0, &mut index.entries)?;
         index.sort_canonical();
         Ok(index)
     }
@@ -610,8 +626,16 @@ fn walk_tree_into_index(
     store: &ObjectStore,
     tree_oid: &GitOid,
     prefix: &str,
+    depth: usize,
     out: &mut Vec<IndexEntry>,
 ) -> Result<(), PorcelainError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(PorcelainError::ResourceLimit {
+            resource: "tree_depth",
+            limit: MAX_TREE_DEPTH,
+            observed: depth,
+        });
+    }
     let (kind, body) = store.read_object(tree_oid)?;
     if kind != ObjectType::Tree {
         return Err(PorcelainError::CorruptObject {
@@ -638,14 +662,28 @@ fn walk_tree_into_index(
         };
         let oid = oid_from_raw_bytes(store.format(), &entry.object_id)?;
         if entry.is_tree() {
-            walk_tree_into_index(store, &oid, &full, out)?;
+            walk_tree_into_index(store, &oid, &full, depth + 1, out)?;
         } else {
+            if out.len() >= MAX_INDEX_ENTRIES {
+                return Err(PorcelainError::ResourceLimit {
+                    resource: "git_index_entries",
+                    limit: MAX_INDEX_ENTRIES,
+                    observed: out.len() + 1,
+                });
+            }
             let mode = IndexMode::from_tree_mode_bytes(&entry.mode)?;
             let path = RepoPath::try_new(&full)?;
             let file_size = if mode == IndexMode::Gitlink {
                 0
             } else {
-                let (_, blob) = store.read_object(&oid)?;
+                let (obj_kind, blob) = store.read_object(&oid)?;
+                if obj_kind != ObjectType::Blob {
+                    return Err(PorcelainError::CorruptObject {
+                        detail: format!(
+                            "tree entry '{full}' points to {obj_kind:?}, expected Blob"
+                        ),
+                    });
+                }
                 u32::try_from(blob.len()).unwrap_or(u32::MAX)
             };
             out.push(IndexEntry::new_statless(path, oid, mode, file_size));
