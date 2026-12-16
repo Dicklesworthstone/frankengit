@@ -133,12 +133,14 @@ fn forge_position_selection_enforces_canonical_hex_slug_and_field_bounds() {
         assert_eq!(err.code, "invalid_hex_bytes");
     }
 
-    // Valid hex encoding an invalid AsciiSlug (uppercase ASCII, leading slash, control byte).
+    // Valid hex encoding bytes outside `AsciiSlug::byte_is_permitted`
+    // (uppercase ASCII, NUL/control byte, space, colon, backslash).
     for bad_slug in [
         b"ISSUE/1".as_slice(),
-        b"/issue/1",
         b"issue/1\x00",
         b"issue 1",
+        b"issue:1",
+        b"issue\\1",
     ] {
         let bad = query(bad_slug);
         let err = Request {
