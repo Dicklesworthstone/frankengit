@@ -2642,7 +2642,7 @@ fn count_files_recursively(root: &Path) -> usize {
     count
 }
 
-fn push_commit_loopback(
+fn push_blob_commit_loopback(
     node: &OneNode,
     principal: PrincipalId,
     key: &str,
@@ -3027,7 +3027,7 @@ fn branch_default_branch_and_bundle_imports_enforce_capacity_caps_with_zero_drif
     // Seed source repo with a real 4 KiB commit on refs/heads/main.
     let blob_payload = vec![0x42_u8; 4_096];
     let (commit_oid, seed_res) =
-        push_commit_loopback(&src, ALICE, "seed-commit", "refs/heads/main", &blob_payload)
+        push_blob_commit_loopback(&src, ALICE, "seed-commit", "refs/heads/main", &blob_payload)
             .expect("seed commit");
     assert!(matches!(
         seed_res.commands[0].terminal.outcome,
