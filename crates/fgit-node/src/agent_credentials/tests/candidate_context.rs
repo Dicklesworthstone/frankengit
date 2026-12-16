@@ -98,7 +98,7 @@ fn candidate_engines_retain_original_context_cancellation_poll_quota_and_deadlin
             DecisionOutcome::Committed { .. }
         ));
         let token = bearer('f');
-        committed(credential(
+        committed(&credential(
             &node,
             &issue_command(
                 &token,

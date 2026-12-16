@@ -1,3 +1,4 @@
+use super::super::{GitObjectKind, GitOid, HistoryCommit, MAX_REPLY_BYTES, git_object_id};
 use super::*;
 use fgit_types::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes};
 

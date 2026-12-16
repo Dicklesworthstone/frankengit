@@ -242,14 +242,14 @@ mod tests {
             ] {
                 assert!(Batch::parse(batch(operation, invalid).as_bytes()).is_err());
             }
-            let exact = format!(r#"[{}]"#, vec![r#""basic""#; 16].join(","));
+            let exact = format!("[{}]", vec![r#""basic""#; 16].join(","));
             assert_eq!(
                 Batch::parse(batch(operation, &exact).as_bytes())
                     .unwrap()
                     .transfer,
                 Transfer::Basic
             );
-            let over = format!(r#"[{}]"#, vec![r#""basic""#; 17].join(","));
+            let over = format!("[{}]", vec![r#""basic""#; 17].join(","));
             assert_eq!(
                 Batch::parse(batch(operation, &over).as_bytes()).unwrap_err(),
                 "unsupported_lfs_transfer"

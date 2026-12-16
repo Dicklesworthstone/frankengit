@@ -177,15 +177,14 @@ fn squash_readiness_waits_without_sealing_and_preserves_the_exact_method() {
         );
         assert_eq!(snapshot(&node).basis(), before.basis());
         super::readiness::assert_unsubmitted(&node, ready.tx_id);
-        let landed = committed(
-            publish(
-                &node,
-                &offered,
-                prepared.bundle.as_deref().unwrap(),
-                "squash-readiness-landing",
-            )
-            .unwrap(),
-        );
+        let landed = publish(
+            &node,
+            &offered,
+            prepared.bundle.as_deref().unwrap(),
+            "squash-readiness-landing",
+        )
+        .unwrap();
+        committed(&landed);
         assert_eq!(landed.0, ready.tx_id);
         assert_eq!(
             snapshot(&node).snapshot().refs[&offered.merge.target_ref],
@@ -248,15 +247,14 @@ fn squash_queue_head_preserves_both_trees_and_lands_as_one_recoverable_decision(
         unchanged_publication(&before, &snapshot(&node));
         assert!(node.read_git_object(offered.merge.merge_commit).is_err());
         let pinned = read(&node, 1, None);
-        let original = committed(
-            publish(
-                &node,
-                &offered,
-                prepared.bundle.as_deref().unwrap(),
-                "land-divergent",
-            )
-            .unwrap(),
-        );
+        let original = publish(
+            &node,
+            &offered,
+            prepared.bundle.as_deref().unwrap(),
+            "land-divergent",
+        )
+        .unwrap();
+        committed(&original);
         let after = snapshot(&node);
         let mut expected_refs = before.snapshot().refs.clone();
         expected_refs.insert(offered.merge.target_ref.clone(), offered.merge.merge_commit);
@@ -408,7 +406,7 @@ fn squash_landing_preserves_queue_pr_policy_and_live_target_guards() {
         ))
         .unwrap();
     for result in changed.commands {
-        committed((result.tx_id, result.terminal));
+        committed(&(result.tx_id, result.terminal));
     }
     refused(
         &node,
@@ -473,7 +471,7 @@ fn malformed_unauthenticated_and_cancelled_squashes_never_escape_private_quarant
                 .count(),
             0
         );
-        committed(publish(&node, &offered, &bytes, "permitted-twin").unwrap());
+        committed(&publish(&node, &offered, &bytes, "permitted-twin").unwrap());
         node.shutdown().unwrap();
     }
 }
@@ -546,7 +544,7 @@ fn squash_landing_requires_an_approval_for_the_actual_prepared_candidate() {
             missing,
             "later approval cannot rewrite the original terminal refusal"
         );
-        committed(publish(&node, &offered, &bytes, "candidate-reviewed-land").unwrap());
+        committed(&publish(&node, &offered, &bytes, "candidate-reviewed-land").unwrap());
         assert_eq!(
             snapshot(&node).snapshot().refs[&offered.merge.target_ref],
             offered.merge.merge_commit
@@ -634,7 +632,7 @@ fn native_parent_shape_and_sealed_method_cannot_be_substituted_in_either_directi
                 assert!(publish(&node, &squash, bundle, "wrong-method").is_err());
                 assert_eq!(snapshot(&node).basis(), refused_at.basis());
                 assert!(node.read_git_object(squash.merge.merge_commit).is_err());
-                committed(publish(&node, &squash, bundle, "correct-method").unwrap());
+                committed(&publish(&node, &squash, bundle, "correct-method").unwrap());
             } else {
                 refused(
                     &node,
@@ -647,7 +645,7 @@ fn native_parent_shape_and_sealed_method_cannot_be_substituted_in_either_directi
                 assert!(super::publish(&node, &two_parent, bundle, "wrong-method").is_err());
                 assert_eq!(snapshot(&node).basis(), refused_at.basis());
                 assert!(node.read_git_object(two_parent.merge.merge_commit).is_err());
-                committed(super::publish(&node, &two_parent, bundle, "correct-method").unwrap());
+                committed(&super::publish(&node, &two_parent, bundle, "correct-method").unwrap());
             }
             assert_eq!(
                 snapshot(&node).snapshot().refs[&squash.merge.target_ref],
@@ -698,7 +696,7 @@ fn squash_required_candidate_checks_refuse_missing_evidence_and_preserve_the_dec
         publish(&node, &original_command, b"", "squash-missing-check").unwrap(),
         denied
     );
-    committed(publish(&node, &offered, bundle, "squash-under-new-policy").unwrap());
+    committed(&publish(&node, &offered, bundle, "squash-under-new-policy").unwrap());
     node.shutdown().unwrap();
 }
 

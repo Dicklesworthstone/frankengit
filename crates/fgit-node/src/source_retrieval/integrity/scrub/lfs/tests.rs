@@ -576,10 +576,8 @@ fn cancellation_deadline_and_exact_head_movement_return_no_receipt() {
                 ..Default::default()
             }
         ),
-        Err(LfsAuditRefusal::Audit(GraphAuditRefusal::Deadline))
-            | Err(LfsAuditRefusal::Selection(ScrubRefusal::Audit(
-                GraphAuditRefusal::Deadline
-            )))
+        Err(LfsAuditRefusal::Audit(GraphAuditRefusal::Deadline)
+            | LfsAuditRefusal::Selection(ScrubRefusal::Audit(GraphAuditRefusal::Deadline)))
     ));
     let request = node.request_context();
     assert!(matches!(

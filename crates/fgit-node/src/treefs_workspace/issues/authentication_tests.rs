@@ -2,8 +2,7 @@
 //! Reuse the existing native-object fixture and TCP client, with no substitute
 //! projection, authority, HTTP parser, or public evidence-access test hook.
 
-#[path = "../../../tests/pull_request_http/shared.rs"]
-mod http;
+use crate::tests::pull_request_http_shared as http;
 
 use crate::{GitDaemonServerLimits, LoopbackReceiveSession, OneNode};
 use fgit_admission::evidence::{

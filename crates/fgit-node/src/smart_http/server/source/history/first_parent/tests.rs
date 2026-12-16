@@ -1,3 +1,6 @@
+use super::super::{
+    GitObjectKind, GitOid, HistoryCommit, HttpLimits, LogOptions, MAX_REPLY_BYTES, git_object_id,
+};
 use super::*;
 use fgit_types::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes};
 use fgit_wire::smart_http::head;

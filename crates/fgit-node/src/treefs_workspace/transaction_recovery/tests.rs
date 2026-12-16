@@ -19,8 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[path = "../../tests/authority_read_fault.rs"]
-mod read_fault;
+use crate::tests::authority_read_fault as read_fault;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Scratch(PathBuf);

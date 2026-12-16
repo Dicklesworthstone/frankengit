@@ -12,7 +12,7 @@ fn check_evidence_requests_keep_exact_identity_read_class_and_original_limits() 
             ..grant(&node)
         };
         let command = issue_command(&token, original);
-        committed(credential(
+        committed(&credential(
             &node,
             &command,
             actor(1),
@@ -26,7 +26,7 @@ fn check_evidence_requests_keep_exact_identity_read_class_and_original_limits() 
             operations: 0xefff,
             ..original
         };
-        committed(credential(
+        committed(&credential(
             &node,
             &issue_command(&old_token, retained),
             actor(1),
@@ -171,7 +171,7 @@ fn check_evidence_requests_keep_exact_identity_read_class_and_original_limits() 
         )
         .check_operation(&reopened, PULLS_CHECK_EVIDENCE_READ)
         .unwrap();
-        committed(credential(
+        committed(&credential(
             &reopened,
             &AgentCredentialCommand {
                 id: command.id,

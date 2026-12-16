@@ -48,7 +48,8 @@ fn queue_only_two_parent_candidate_refuses_plain_merge_then_lands_and_recovers()
         );
         unchanged_publication(&before, &snapshot(&node));
         assert!(node.read_git_object(offered.merge.merge_commit).is_err());
-        let original = committed(publish(&node, &offered, &bundle, "required-candidate").unwrap());
+        let original = publish(&node, &offered, &bundle, "required-candidate").unwrap();
+        committed(&original);
         assert_eq!(
             snapshot(&node).snapshot().refs[&offered.merge.target_ref],
             offered.merge.merge_commit

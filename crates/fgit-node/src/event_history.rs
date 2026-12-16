@@ -125,10 +125,13 @@ impl EventHistoryIndexCache {
         Some(Arc::clone(&entry.index))
     }
 
-    pub(crate) const fn record_hit(&self) {
-        #[cfg(test)]
+    #[cfg(test)]
+    pub(crate) fn record_hit(&self) {
         self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
+    }
+
+    #[cfg(not(test))]
+    pub(crate) const fn record_hit(&self) {
         let _ = self.max_bytes;
     }
 

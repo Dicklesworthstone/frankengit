@@ -1,3 +1,4 @@
+use super::super::{GitObjectKind, HttpLimits, git_object_id};
 use super::*;
 use fgit_forge::history::related::RelatedFile;
 use fgit_types::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes};

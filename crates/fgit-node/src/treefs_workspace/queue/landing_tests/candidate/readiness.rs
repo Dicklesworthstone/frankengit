@@ -92,7 +92,7 @@ pub(super) fn publish_candidate_to_ci(node: &OneNode, prepared: &PreparedQueueHe
         .unwrap();
     assert_eq!(result.commands.len(), 1);
     for command in result.commands {
-        committed((command.tx_id, command.terminal));
+        committed(&(command.tx_id, command.terminal));
     }
     assert_eq!(snapshot(node).snapshot().refs[&ci], plan.commit);
 }
@@ -167,15 +167,14 @@ fn waiting_review_does_not_poison_the_landing_key_and_ready_uses_the_same_admiss
         let ready = observe(&node, &offered, "readiness-landing", None);
         assert_eq!(ready.tx_id, waiting.tx_id);
         assert_ne!(ready.basis, waiting.basis);
-        let landed = committed(
-            publish(
-                &node,
-                &offered,
-                prepared.bundle.as_deref().unwrap(),
-                "readiness-landing",
-            )
-            .unwrap(),
-        );
+        let landed = publish(
+            &node,
+            &offered,
+            prepared.bundle.as_deref().unwrap(),
+            "readiness-landing",
+        )
+        .unwrap();
+        committed(&landed);
         assert_eq!(landed.0, ready.tx_id);
         assert_eq!(
             snapshot(&node).snapshot().refs[&offered.merge.target_ref],
@@ -353,17 +352,17 @@ fn readiness_preserves_verified_authentication_and_only_observes_operator_refusa
     assert_eq!(ready.tx_id, denied.tx_id);
     assert_eq!(snapshot(&node).basis(), before.basis());
     assert_unsubmitted(&node, ready.tx_id);
-    let landed = committed(
-        node.runtime()
-            .block_on(node.land_queue_head_bundle_durable_in(
-                &node.request_context(),
-                &verified,
-                &offered,
-                prepared.bundle.as_deref().unwrap(),
-                AdmissionLimits::default(),
-            ))
-            .unwrap(),
-    );
+    let landed = node
+        .runtime()
+        .block_on(node.land_queue_head_bundle_durable_in(
+            &node.request_context(),
+            &verified,
+            &offered,
+            prepared.bundle.as_deref().unwrap(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    committed(&landed);
     assert_eq!(landed.0, ready.tx_id);
     assert_authenticated_landing_evidence(&node, landed.0);
     node.shutdown().unwrap();

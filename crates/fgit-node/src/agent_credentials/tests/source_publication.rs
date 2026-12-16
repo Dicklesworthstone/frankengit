@@ -97,7 +97,7 @@ fn issue_source(
             Some(scope),
         ),
     };
-    committed(credential(node, &command, actor(1), retry));
+    committed(&credential(node, &command, actor(1), retry));
     command
 }
 
@@ -297,7 +297,7 @@ fn source_publication_reloads_inflight_revocation_and_preserves_normal_protectio
             expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
             action: AgentCredentialAction::revocation(selected.grant, selected.source_scope),
         };
-        committed(credential(&node, &revoke, actor(1), "source-revoke"));
+        committed(&credential(&node, &revoke, actor(1), "source-revoke"));
         let refused = apply(&node, &inflight, &candidate, candidate.bundle_bytes()).unwrap();
         assert_refused(&refused, RefusalCode::CapabilityScopeViolation);
         let retry = apply(&node, &inflight, &candidate, candidate.bundle_bytes()).unwrap();
@@ -339,7 +339,8 @@ fn source_publication_reloads_inflight_revocation_and_preserves_normal_protectio
             },
         };
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_review_protection_durable_in(
                     &node.request_context(),
                     &operator(actor(1), "source-protection"),

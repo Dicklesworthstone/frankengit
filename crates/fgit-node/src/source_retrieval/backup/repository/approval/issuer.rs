@@ -8,6 +8,11 @@ use super::{
     object_format, set_once, sha256, unhex,
 };
 use fgit_crypto::DsseEd25519SigningKey;
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 
 const ED25519_PKCS8_PREFIX: &[u8; 16] =
     b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";

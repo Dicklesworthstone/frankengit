@@ -2,11 +2,15 @@
 //! newer checkpoint remains evidence even if it cannot be used by this attempt.
 //! Only explicit eligibility conversion produces a native recovery approval.
 
+#[cfg(test)]
+use super::Seal;
 use super::{
     ApprovalFlags, Deadline, Identity, MAX_ENVELOPE_BYTES, MAX_KEY_BYTES, MAX_SIGNED_ARCHIVE_BYTES,
     Path, PathBuf, Policy, Statement, VerifiedApproval, VerifyingKey, authenticated_statement,
     binding, hex, public_key, read_control, sha256,
 };
+#[cfg(test)]
+use std::sync::{Arc, atomic::AtomicI64};
 
 /// The independent trust inputs shared by every supplied candidate. There is
 /// intentionally no approval pathname: the selector supplies each candidate.

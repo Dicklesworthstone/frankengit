@@ -24,8 +24,7 @@ mod branch_creation;
 mod candidate_context;
 mod check_evidence;
 mod milestones;
-#[path = "../tests/authority_read_fault.rs"]
-mod read_fault;
+use crate::tests::authority_read_fault as read_fault;
 mod source_publication;
 
 struct Scratch(PathBuf);

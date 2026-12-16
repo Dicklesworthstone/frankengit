@@ -1,7 +1,7 @@
 //! An operator-configured workflow controller is a sibling of HTTP sessions.
 //! It owns no route and receives no request data or credentials from a session.
 
-use super::{RepositoryHttpService, RepositoryHttpServices};
+use super::RepositoryHttpServices;
 use std::io;
 use std::net::TcpListener;
 use std::path::Path;

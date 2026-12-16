@@ -50,7 +50,7 @@ fn native_milestone_admission_rechecks_scope_revocation_and_original_session_dea
                 ..grant(&node)
             };
             let issued = issue_command(&token, grant);
-            committed(credential(
+            committed(&credential(
                 &node,
                 &issued,
                 actor(1),
@@ -74,7 +74,7 @@ fn native_milestone_admission_rechecks_scope_revocation_and_original_session_dea
                 denied(&result, RefusalCode::CapabilityScopeViolation);
                 continue;
             }
-            committed(result);
+            committed(&result);
             assert_eq!(
                 provenance(&node, actor(2), &retry).agent_provenance(),
                 Some(&run.authentication)
@@ -103,7 +103,7 @@ fn native_milestone_admission_rechecks_scope_revocation_and_original_session_dea
             ));
 
             let inflight = authentication(&node, &token, "revoked-milestone", scope);
-            committed(credential(
+            committed(&credential(
                 &node,
                 &AgentCredentialCommand {
                     id: issued.id,

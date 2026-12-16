@@ -34,7 +34,7 @@ fn issue_creator(
             Some(scope(destination, &[b"src"])),
         ),
     };
-    committed(credential(node, &command, actor(1), retry));
+    committed(&credential(node, &command, actor(1), retry));
     command
 }
 
@@ -69,7 +69,7 @@ fn revoke(node: &OneNode, command: &AgentCredentialCommand, retry: &str) {
         .block_on(node.read_agent_credential_in(&node.request_context(), command.id))
         .unwrap()
         .unwrap();
-    committed(credential(
+    committed(&credential(
         node,
         &AgentCredentialCommand {
             id: command.id,
@@ -197,7 +197,7 @@ fn task_creation_requires_independent_scope_and_keeps_generic_branch_admission_c
         // Every formerly assigned operation, including source publication,
         // remains unable to construct the new branch-creation boundary.
         let legacy = bearer('b');
-        committed(credential(
+        committed(&credential(
             &node,
             &AgentCredentialCommand {
                 id: agent_credential_id(legacy.as_bytes()).unwrap(),
@@ -278,7 +278,8 @@ fn task_creation_rechecks_live_revocation_and_ordinary_branch_protection() {
             },
         };
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_review_protection_durable_in(
                     &node.request_context(),
                     &operator(actor(1), "protect-task"),

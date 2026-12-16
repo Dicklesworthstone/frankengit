@@ -1,8 +1,7 @@
 //! Committed review provenance is read back through the original authority
 //! decision, including actual HTTP ingress and recovery after restart.
 
-#[path = "../../../tests/pull_request_http/wire.rs"]
-mod base;
+use crate::tests::pull_request_http_shared as base;
 #[path = "../../../tests/review_merge_http/wire.rs"]
 mod http;
 

@@ -440,7 +440,7 @@ pub(super) fn source_identity(value: &str) -> Result<Option<Digest>, String> {
     let (major, minor) = version
         .split_once('.')
         .ok_or("invalid retained RCR codec")?;
-    let valid_part = |part: &str| json::decimal(part).is_ok_and(|n| n <= u64::from(u16::MAX));
+    let valid_part = |part: &str| json::decimal(part).is_ok_and(|n| u16::try_from(n).is_ok());
     if !valid_part(major) || !valid_part(minor) {
         return Err("invalid retained RCR codec".into());
     }
