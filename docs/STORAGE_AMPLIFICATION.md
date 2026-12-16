@@ -20,8 +20,8 @@ A fresh storage root is initialized (`fg init`), imported with the largest bound
 
 | Component | Paths accounted |
 | --- | --- |
-| `objects` | `objects/**`, `object-publication-v1.lock`, `manifests/**`, `retention/**` |
-| `authority_db` | `authority.fsqlite` plus `-wal`, `-shm`, `-journal`, `-wal-cert`, `-wal-cert-head`, `-fsqlite-ns-gate`, `-fsqlite-ns-use`, `.fsqlite-migration-state`, `authority/**` |
+| `objects` | `objects/**`, `segments/**`, `compacted/**`, `object-publication-v1.lock`, `manifests/**`, `retention/**` |
+| `authority_db` | `authority/**` and the [closed authority image filenames](../crates/fgit-authority-fsqlite/src/companions.rs), including the WAL recovery data and lock |
 | `derived_index` | `derived-index-store/**` (lexical search index), `derived-index-generations/**` (graph index) |
 | `received_pack_cache` | `received-pack-cache/**` |
 | `staging` | `staging/**`, `quarantine/**`, `staging-owner-v1.lock` |
@@ -40,6 +40,14 @@ Ratios are defined over deterministic `packed_bytes` (`pack-*.pack` apparent byt
 - **`A_total (no idx)`** = `(sum(all components apparent_bytes) - derived_index.apparent_bytes) / packed_bytes`
 - **`A_total (with idx)`** = `sum(all components apparent_bytes) / packed_bytes` (recorded as `n/a` / `null` when `fg index` returns a typed refusal or is skipped)
 - **`A_total (with idx, alloc)`** = `sum(all components allocated_bytes) / packed_bytes`
+
+### Reading current forecasts
+
+When the native importer refuses an expanded-byte or single-object size limit before sealing, the ladder runs `fg estimate --json` on that same Git source. It checks the estimate against the packed byte length, commit count, object count and expanded payload, then reconciles the component and framing totals. The estimator accounts for segmented batches and loose objects. The loose-object identity in the historical baseline below applies only to its original layout.
+
+In a `predicted` row, `components.objects.apparent_bytes` and `a_obj` use the forecast. The `prediction` field carries the model version, component estimates and totals. Physical allocation, file counts and observed non-object costs are unknown and remain null. A/A comparison excludes these rows from non-object drift. Operational errors, uncertain publication and invalid estimates stop the run.
+
+PERF-010 captures the estimate before each import. Its `predicted_minus_imported_bytes` compares the forecast without lexical indexing to the complete closed import. A positive value means the estimate was high. The measured ratio still uses the entire packed Git object directory, while the ladder denominator above is the pack file alone.
 
 ## 2. Baseline Results (`c9fec6f14`)
 

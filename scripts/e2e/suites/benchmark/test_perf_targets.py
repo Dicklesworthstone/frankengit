@@ -525,14 +525,21 @@ class PerfTargetsUnitTests(unittest.TestCase):
 
     def test_prediction_must_describe_the_measured_corpus(self):
         estimate = dict(schema="frankengit.estimate.v1", schema_version=1, object_format="sha1",
-                        objects={"count": 151, "expanded_bytes": 264694}, packed_bytes=59424, commits=24,
+                        objects={"count": 151, "expanded_bytes": 264694, "envelope_bytes": 45769},
+                        packed_bytes=59424, commits=24, model_version="fg-estimate-structural-v2",
+                        totals=dict(without_index=721819, with_index=858436),
                         components=dict(objects=310463, authority_db=347419, derived_index=136617, other=63937))
         prediction = pt.storage_prediction(estimate, 151, 59424, 24, 264694)
         self.assertEqual(prediction["components"], estimate["components"])
+        self.assertEqual(prediction["totals"], estimate["totals"])
         for change in (dict(schema="unknown"), dict(schema_version=True), dict(object_format="sha256"),
                        dict(objects=None), dict(objects={"count": 150}), dict(packed_bytes=67986),
                        dict(objects={"count": 151, "expanded_bytes": 264695}),
-                       dict(commits=12), dict(components={}), dict(components=dict(estimate["components"], other=-1))):
+                       dict(commits=12), dict(components={}), dict(components=dict(estimate["components"], other=-1)),
+                       dict(model_version=""), dict(totals={}), dict(totals=dict(estimate["totals"], with_index=True)),
+                       dict(totals=dict(estimate["totals"], without_index=721818)),
+                       dict(totals=dict(estimate["totals"], with_index=858437)),
+                       dict(objects=dict(estimate["objects"], envelope_bytes=45770))):
             with self.assertRaises(transport.Incomplete):
                 pt.storage_prediction(estimate | change, 151, 59424, 24, 264694)
 

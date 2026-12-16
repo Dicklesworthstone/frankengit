@@ -477,22 +477,10 @@ def check_restore_receipts(exported: dict, verified: dict, restored: dict, audit
 
 
 def storage_prediction(estimate: dict, objects: int, packed: int, commits: int, payload: int) -> dict:
-    """Only compare a prediction for the same single-branch packed SHA-1 corpus."""
-    counts = estimate.get("objects")
-    if (estimate.get("schema") != "frankengit.estimate.v1" or estimate.get("object_format") != "sha1"
-            or not isinstance(counts, dict)):
-        raise transport.Incomplete("unexpected storage estimate")
-    actual = (estimate.get("schema_version"), counts.get("count"), counts.get("expanded_bytes"),
-              estimate.get("packed_bytes"), estimate.get("commits"))
-    if any(type(n) is not int for n in actual) or actual != (1, objects, payload, packed, commits):
-        raise transport.Incomplete("estimate differs from measured Git corpus")
-    components = estimate.get("components")
-    keys = ("objects", "authority_db", "derived_index", "other")
-    if not isinstance(components, dict) or any(
-            type(components.get(k)) is not int or not 0 <= components[k] < 1 << 64 for k in keys):
-        raise transport.Incomplete("missing or out-of-range estimated bytes")
-    return dict(objects=objects, expanded_bytes=payload, packed_bytes=packed, commits=commits,
-                components={key: components[key] for key in keys})
+    try:
+        return ladder.storage_prediction(estimate, objects, packed, commits, payload)
+    except ladder.LadderError as error:
+        raise transport.Incomplete(str(error)) from error
 
 
 def build_dogfood_git_repo(corpus: Corpus, git: transport.PinnedGit, dst: Path, obj_format: str, commits: int) -> Path:
@@ -786,8 +774,13 @@ def measure_all_targets(
     for pass_idx in (1, 2):
         store = work / f"pass-a{pass_idx}" / "node-sha1"
         store.parent.mkdir()
+        _, est_out, _, estimate_ms = run_cmd([str(fg_bin), "estimate", str(src_sha1_git), "--json"])
+        estimate = parse_json_line(est_out, "fg estimate")
+        prediction = storage_prediction(estimate, len(expected_sha1_oids), baseline_pack, commits, payload)
+        forecast = dict(prediction=prediction, estimate_fg_sha=estimate.get("fg_sha"),
+                        estimate_schema=estimate["schema"], estimate_ms=estimate_ms)
         inc = import_corpus(fg_bin, store, repo_sha1_id, "sha1", src_sha1_git)
-        imports.append((store, inc, measured_store(store), time.monotonic_ns()))
+        imports.append((store, inc, measured_store(store), time.monotonic_ns(), forecast))
     src_sha256_git = build_dogfood_git_repo(corpus, git, git.work / "corpus-sha256", "sha256", commits)
     expected_tip256 = corpus_tip(git, src_sha256_git)
 
@@ -806,7 +799,7 @@ def measure_all_targets(
     aa_tips = []
 
     for pass_idx, (prepared, bucket) in enumerate(zip(imports, (samples_a1, samples_a2), strict=True), 1):
-        store_sha1, inc1, after_import, import_ns = prepared
+        store_sha1, inc1, after_import, import_ns, forecast = prepared
         pass_dir = store_sha1.parent
         clients = git.work / pass_dir.name
         clients.mkdir()
@@ -825,9 +818,9 @@ def measure_all_targets(
                                             repo_sha1_id, "--trusted-local", "--object-format", "sha1"])
         integrity = parse_json_line(check_out, "fg fsck on import")
         check_import_integrity(integrity, repo_sha1_id, len(expected_sha1_oids), payload)
-        _, est_out, _, _ = run_cmd([str(fg_bin), "estimate", str(src_sha1_git), "--json"])
-        estimate = parse_json_line(est_out, "fg estimate")
-        prediction = storage_prediction(estimate, len(expected_sha1_oids), baseline_pack, commits, payload)
+        # Compare the pre-index prediction to the entire closed import, including
+        # any ancestry projection written by import itself. Keep the sign.
+        error_bytes = forecast["prediction"]["totals"]["without_index"] - stored["logical_bytes"]
         extra["PERF-010"].setdefault("footprints", []).append({
             "pass": pass_idx, "fg_store": stored, "packed_git_objects": baseline,
             "after_import": after_import, "after_repack": after_repack,
@@ -835,9 +828,7 @@ def measure_all_targets(
             "git_interval_ms": (observed_ns - repack_ns) // 1_000_000,
             "fg_allocation_changed": store_changed, "git_allocation_changed": git_changed,
             "import_fsck": integrity, "import_fsck_ms": check_ms,
-            "estimate_fg_sha": estimate.get("fg_sha"),
-            "git_pack_bytes": baseline_pack, "estimate_schema": estimate["schema"],
-            "prediction": prediction,
+            "git_pack_bytes": baseline_pack, **forecast, "predicted_minus_imported_bytes": error_bytes,
         })
         oracle_detail["PERF-010"] = "Closed import over packed Git, native graph and payload audit, fresh clone parity"
 
@@ -1365,6 +1356,8 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
                 fg, packed = cost["fg_store"], cost["packed_git_objects"]
                 print(
                     f"    A{cost['pass']} logical bytes {fg['logical_bytes']} / {packed['logical_bytes']} Git"
+                    f" | pre-index estimate {cost['prediction']['totals']['without_index']}"
+                    f" ({cost['predicted_minus_imported_bytes']:+d} bytes vs import)"
                     f" | observed allocation (bytes) fg {cost['after_import']['allocated_bytes']}"
                     f" -> {fg['allocated_bytes']} over {cost['fg_interval_ms']} ms,"
                     f" Git {cost['after_repack']['allocated_bytes']} -> {packed['allocated_bytes']}"

@@ -42,9 +42,6 @@ IMPORT_MAX_EXPANDED_MIB_DEFAULT = 16384
 # Deterministic repack settings per zy8q.49 specification.
 REPACK_WINDOW = "10"
 REPACK_DEPTH = "50"
-# Measured FGOB per-object framing overhead from crates/fgit-object-fabric/src/local.rs
-# used ONLY when mode == "predicted" for an over-profile refused repository.
-PREDICTED_FGOB_ENVELOPE_BYTES_PER_OBJECT = 187
 
 CORPUS_CLASSES = (
     "agent_driven_small_write",
@@ -93,6 +90,7 @@ DELTA_DEPTH_BUCKETS: Tuple[Tuple[str, int], ...] = (
 )
 
 AUTHORITY_EXACT_ROOT_FILES = frozenset(
+    # Closed image names in fgit-authority-fsqlite/src/companions.rs.
     {
         "authority.fsqlite",
         "authority.fsqlite-wal",
@@ -100,6 +98,12 @@ AUTHORITY_EXACT_ROOT_FILES = frozenset(
         "authority.fsqlite-journal",
         "authority.fsqlite-wal-cert",
         "authority.fsqlite-wal-cert-head",
+        "authority.fsqlite-wal-fec",
+        "authority.fsqlite-wal-fec.lock",
+        "authority.fsqlite-lock-shared",
+        "authority.fsqlite-lock-reserved",
+        "authority.fsqlite-lock-pending",
+        "authority.fsqlite.fsqlite-shm",
         "authority.fsqlite-fsqlite-ns-gate",
         "authority.fsqlite-fsqlite-ns-use",
         "authority.fsqlite.fsqlite-migration-state",
@@ -506,7 +510,7 @@ def parse_verify_pack_delta_depths(output: str) -> Dict[str, object]:
 
 
 def prepare_exact_closure_bare_repo(
-    git_bin: str,
+    git_bin: str | Sequence[str],
     row: ManifestRow,
     bare_dest: Path,
     local_mirror_dir: Optional[Path],
@@ -517,7 +521,10 @@ def prepare_exact_closure_bare_repo(
     Runs deterministic `git -c pack.threads=1 repack -a -d -f --window=10 --depth=50`
     and returns `(packed_bytes, pack_stats)`.
     """
-    env = git_env_for_bin(git_bin)
+    # File-only callers can supply the verified sandbox command, including
+    # its in-sandbox Git path. Keep every subprocess inside the same boundary.
+    command = [git_bin] if isinstance(git_bin, str) else list(git_bin)
+    env = git_env_for_bin(git_bin) if isinstance(git_bin, str) else {}
 
     # Prefer a local mirror with the exact commit if provided, else cache a bare mirror
     # from the pinned public URL.
@@ -527,9 +534,8 @@ def prepare_exact_closure_bare_repo(
             cand = local_mirror_dir / candidate_name
             if cand.exists():
                 chk = subprocess.run(
-                    [git_bin, "-C", str(cand), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
+                    [*command, "-C", str(cand), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
                     env=env,
                 )
                 if chk.returncode == 0:
@@ -540,19 +546,18 @@ def prepare_exact_closure_bare_repo(
         cached = mirror_cache_dir / f"{row.repo}.git"
         if not cached.exists():
             subprocess.run(
-                [git_bin, "clone", "--bare", "--quiet", row.source_url, str(cached)],
+                [*command, "clone", "--bare", "--quiet", row.source_url, str(cached)],
                 check=True,
                 env=env,
             )
         chk = subprocess.run(
-            [git_bin, "-C", str(cached), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
+            [*command, "-C", str(cached), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
             env=env,
         )
         if chk.returncode != 0:
             subprocess.run(
-                [git_bin, "-C", str(cached), "fetch", "--quiet", "origin", row.pinned_commit],
+                [*command, "-C", str(cached), "fetch", "--quiet", "origin", row.pinned_commit],
                 check=True,
                 env=env,
             )
@@ -561,13 +566,13 @@ def prepare_exact_closure_bare_repo(
     # Materialize exact closure of `row.pinned_commit` into a clean bare repo with refs/heads/main.
     bare_dest.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        [git_bin, "init", "--bare", "--quiet", "-b", "main", str(bare_dest)],
+        [*command, "init", "--bare", "--quiet", "-b", "main", str(bare_dest)],
         check=True,
         env=env,
     )
     subprocess.run(
         [
-            git_bin,
+            *command,
             "-C",
             str(bare_dest),
             "fetch",
@@ -582,7 +587,7 @@ def prepare_exact_closure_bare_repo(
     # Deterministic full repack with fixed window, depth, pack.threads=1, and unbounded single pack.
     subprocess.run(
         [
-            git_bin,
+            *command,
             "-C",
             str(bare_dest),
             "-c",
@@ -611,7 +616,7 @@ def prepare_exact_closure_bare_repo(
     packed_bytes = pack_files[0].stat().st_size
     cat_out = subprocess.check_output(
         [
-            git_bin,
+            *command,
             "-C",
             str(bare_dest),
             "cat-file",
@@ -622,7 +627,7 @@ def prepare_exact_closure_bare_repo(
         env=env,
     )
     vpack = subprocess.check_output(
-        [git_bin, "-C", str(bare_dest), "verify-pack", "-v", str(idx_files[0])],
+        [*command, "-C", str(bare_dest), "verify-pack", "-v", str(idx_files[0])],
         text=True,
         env=env,
     )
@@ -659,12 +664,78 @@ def parse_import_refusal_cause(stdout: str, stderr: str) -> str:
     return combined[-1][:240] if combined else "import_refused_unknown"
 
 
+def storage_prediction(estimate: dict, objects: int, packed: int, commits: int, payload: int) -> dict:
+    """Bind native framing and totals to the independently measured SHA-1 pack."""
+    if not isinstance(estimate, dict):
+        raise LadderError("expected a storage estimate object")
+    counts = estimate.get("objects")
+    model = estimate.get("model_version")
+    if (estimate.get("schema") != "frankengit.estimate.v1" or estimate.get("object_format") != "sha1"
+            or not isinstance(counts, dict) or not isinstance(model, str) or not model.strip()):
+        raise LadderError("unexpected storage estimate")
+    actual = (estimate.get("schema_version"), counts.get("count"), counts.get("expanded_bytes"),
+              estimate.get("packed_bytes"), estimate.get("commits"))
+    if any(type(n) is not int for n in actual) or actual != (1, objects, payload, packed, commits):
+        raise LadderError("estimate differs from measured Git corpus")
+
+    def byte_count(fields: dict, key: str) -> int:
+        value = fields.get(key) if isinstance(fields, dict) else None
+        if type(value) is not int or not 0 <= value < 1 << 64:
+            raise LadderError(f"missing or out-of-range estimated bytes for {key}")
+        return value
+
+    components = {key: byte_count(estimate.get("components"), key)
+                  for key in ("objects", "authority_db", "derived_index", "other")}
+    totals = {key: byte_count(estimate.get("totals"), key) for key in ("without_index", "with_index")}
+    if (components["objects"] != payload + byte_count(counts, "envelope_bytes")
+            or totals["with_index"] != sum(components.values())
+            or totals["without_index"] != totals["with_index"] - components["derived_index"]):
+        raise LadderError("estimated object framing or totals disagree with components")
+    return dict(objects=objects, expanded_bytes=payload, packed_bytes=packed, commits=commits,
+                model_version=model, components=components, totals=totals)
+
+
+def import_refusal(result: subprocess.CompletedProcess) -> Optional[str]:
+    """Accept only a closed commit or a definite pre-seal storage bound."""
+    if result.returncode == 0:
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError as error:
+            raise LadderError("missing import decision") from error
+        expected = dict(type="source_import_outcome", schema_version=1, tenant_id=TENANT_HEX,
+                        repository_id=REPO_HEX, principal_id=PRINCIPAL_HEX, atomic=True,
+                        state="committed", terminal=True, node_closed=True, cleanup_error=None)
+        if not isinstance(receipt, dict) or any(
+            key not in receipt or type(receipt[key]) is not type(value) or receipt[key] != value
+            for key, value in expected.items()
+        ):
+            raise LadderError("expected a closed committed source import")
+        return None
+
+    # fg import reports profile limits before sealing on stderr (exit 2).
+    # Usage errors, cleanup failures and uncertain publication share this exit.
+    message = result.stderr.strip()
+    closed = ("; signal observer error: None; shutdown error: None. "
+              "Refused before the import was sealed: nothing was published.")
+    if result.returncode == 2 and not result.stdout.strip() and message.endswith(closed):
+        reason = message.removesuffix(closed)
+        limit = re.match(r"fg: (?:reachable|packed) object bytes ([0-9]{1,20}) exceed import limit ([0-9]{1,20})\b",
+                         reason)
+        if limit is None:
+            limit = re.fullmatch(r"fg: local Git packed object source .+ refused: "
+                                 r"ObjectSizeLimit \{ actual: ([0-9]{1,20}), limit: ([0-9]{1,20}) \}", reason)
+        if limit and 0 < int(limit[2]) < int(limit[1]) < 1 << 64:
+            return reason
+    cause = parse_import_refusal_cause(result.stdout, result.stderr)
+    raise LadderError(f"import did not establish a storage limit (exit {result.returncode}): {cause}")
+
+
 def measure_manifest_row(
     row: ManifestRow,
     *,
     fg_bin: Path,
     fg_sha: str,
-    git_bin: str,
+    git_bin: str | Sequence[str],
     git_version: str,
     oracle_pin_matched: bool,
     host_desc: str,
@@ -785,24 +856,28 @@ def measure_manifest_row(
     )
     imp_ms = int((time.monotonic() - t_imp) * 1000)
 
-    if imp.returncode != 0:
-        # Over-profile or otherwise refused import: record actual typed refusal cause
-        # and emit predicted object bytes clearly labelled mode="predicted".
-        cause = parse_import_refusal_cause(imp.stdout, imp.stderr)
+    cause = import_refusal(imp)
+    if cause is not None:
         print(
             f"[ladder]   {row.repo} fg import refused ({imp_ms}ms, exit {imp.returncode}): {cause}",
             file=sys.stderr,
             flush=True,
         )
-        predicted_obj_bytes = expanded_bytes + (
-            objects_count * PREDICTED_FGOB_ENVELOPE_BYTES_PER_OBJECT
-        )
-        predicted_components = {c: ComponentBytes() for c in STORAGE_COMPONENTS}
-        predicted_components["objects"] = ComponentBytes(
-            apparent_bytes=predicted_obj_bytes,
-            allocated_bytes=predicted_obj_bytes,
-            file_count=objects_count,
-        )
+        # Native estimation accounts for batch segments and oversized loose
+        # objects. Never infer a physical layout or allocation from object count.
+        try:
+            estimate = subprocess.run(
+                [str(fg_bin), "estimate", str(bare_dir), "--json", "--timeout-secs", str(import_timeout_secs)],
+                capture_output=True, text=True, timeout=import_timeout_secs + 5,
+            )
+            if estimate.returncode:
+                detail = parse_import_refusal_cause(estimate.stdout, estimate.stderr)
+                raise LadderError(f"fg estimate failed for {row.repo}: {detail}")
+            prediction = storage_prediction(json.loads(estimate.stdout), objects_count, packed_bytes,
+                                            pack_stats["by_kind"]["commit"], expanded_bytes)
+        except (ValueError, subprocess.TimeoutExpired) as error:
+            raise LadderError(f"invalid or timed-out estimate for {row.repo}") from error
+        predicted_obj_bytes = prediction["components"]["objects"]
         ratios = {
             "a_obj": round(predicted_obj_bytes / packed_bytes, 6),
             "a_total_without_index": None,
@@ -827,7 +902,8 @@ def measure_manifest_row(
             expanded_bytes=expanded_bytes,
             packed_bytes=packed_bytes,
             pack_stats=pack_stats,
-            components=predicted_components,
+            components=None,
+            prediction=prediction,
             ratios=ratios,
             elapsed_ms=elapsed_ms,
             outcome="refused",
@@ -924,22 +1000,24 @@ def _build_record(
     expanded_bytes: int,
     packed_bytes: int,
     pack_stats: Dict[str, object],
-    components: Dict[str, ComponentBytes],
+    components: Optional[Dict[str, ComponentBytes]],
     ratios: Dict[str, object],
     elapsed_ms: int,
     outcome: str,
     refusal_cause: Optional[str],
     index_outcome: str = "pass",
     index_refusal_cause: Optional[str] = None,
+    prediction: Optional[dict] = None,
 ) -> Dict[str, object]:
-    comp_map = {
-        name: {
-            "apparent_bytes": cb.apparent_bytes,
-            "allocated_bytes": cb.allocated_bytes,
-            "file_count": cb.file_count,
-        }
-        for name, cb in components.items()
-    }
+    if prediction is not None:
+        comp_map = {name: dict(apparent_bytes=None, allocated_bytes=None, file_count=None)
+                    for name in STORAGE_COMPONENTS}
+        comp_map["objects"]["apparent_bytes"] = prediction["components"]["objects"]
+    elif components is not None:
+        comp_map = {name: dict(apparent_bytes=cb.apparent_bytes, allocated_bytes=cb.allocated_bytes,
+                               file_count=cb.file_count) for name, cb in components.items()}
+    else:
+        raise LadderError("missing storage measurement or estimate")
     return {
         "schema": SCHEMA,
         "sha": fg_sha,
@@ -966,6 +1044,7 @@ def _build_record(
         "apparent_bytes": ratios["total_apparent_with_index"],
         "allocated_bytes": ratios["total_allocated_with_index"],
         "components": comp_map,
+        **({"prediction": prediction} if prediction is not None else {}),
         "a_obj": ratios["a_obj"],
         "a_total_without_index": ratios["a_total_without_index"],
         "a_total_with_index": ratios["a_total_with_index"],
@@ -1069,24 +1148,35 @@ def compare_aa_runs(
     path_a: Path, path_b: Path, max_non_object_pct_drift: float = 5.0
 ) -> Dict[str, object]:
     """Compare two NDJSON baseline runs at the same fg SHA (A-A reproducibility control)."""
-    rows_a = {
-        r["repo"]: r
-        for r in (json.loads(line) for line in path_a.read_text(encoding="utf-8").splitlines() if line.strip())
-    }
-    rows_b = {
-        r["repo"]: r
-        for r in (json.loads(line) for line in path_b.read_text(encoding="utf-8").splitlines() if line.strip())
-    }
+    def load_rows(path: Path) -> dict:
+        rows = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            repo = record["repo"]
+            if repo in rows:
+                raise LadderError(f"duplicate A-A row for {repo} in {path}")
+            rows[repo] = record
+        if not rows:
+            raise LadderError(f"empty A-A run: {path}")
+        return rows
+
+    rows_a, rows_b = load_rows(path_a), load_rows(path_b)
     if set(rows_a.keys()) != set(rows_b.keys()):
         raise LadderError(
             f"A-A repo set mismatch: {sorted(rows_a.keys())} vs {sorted(rows_b.keys())}"
         )
     diffs = []
-    max_non_obj_pct = 0.0
+    max_non_obj_pct = None
     for repo in sorted(rows_a.keys()):
         ra, rb = rows_a[repo], rows_b[repo]
         if ra["fg_sha"] != rb["fg_sha"]:
             raise LadderError(f"A-A fg_sha mismatch for {repo}: {ra['fg_sha']} vs {rb['fg_sha']}")
+        for key in ("commit", "git_version", "oracle_pin_matched", "repack_profile", "objects",
+                    "expanded_bytes", "by_kind", "prediction"):
+            if ra.get(key) != rb.get(key):
+                raise LadderError(f"A-A {key} mismatch for {repo}")
         if ra.get("mode") != rb.get("mode") or ra.get("outcome") != rb.get("outcome"):
             raise LadderError(
                 f"A-A mode/outcome mismatch for {repo}: "
@@ -1107,6 +1197,12 @@ def compare_aa_runs(
             raise LadderError(
                 f"A-A packed_bytes mismatch for {repo}: {ra['packed_bytes']} vs {rb['packed_bytes']}"
             )
+        if ra["mode"] == "predicted":
+            # No physical non-object cost was observed in either refused run.
+            diffs.append(dict(repo=repo, objects_diff_bytes=0, packed_diff_bytes=0,
+                              non_object_a_bytes=None, non_object_b_bytes=None,
+                              non_object_diff_bytes=None, non_object_diff_pct=None))
+            continue
         non_obj_a = sum(
             int(ra["components"][c]["apparent_bytes"])
             for c in STORAGE_COMPONENTS
@@ -1119,7 +1215,7 @@ def compare_aa_runs(
         )
         delta = abs(non_obj_a - non_obj_b)
         pct = (delta / max(1, non_obj_a)) * 100.0 if non_obj_a > 0 else (0.0 if delta == 0 else 100.0)
-        max_non_obj_pct = max(max_non_obj_pct, pct)
+        max_non_obj_pct = max(max_non_obj_pct or 0.0, pct)
         diffs.append(
             {
                 "repo": repo,
@@ -1131,7 +1227,7 @@ def compare_aa_runs(
                 "non_object_diff_pct": round(pct, 4),
             }
         )
-    if max_non_obj_pct > max_non_object_pct_drift:
+    if max_non_obj_pct is not None and max_non_obj_pct > max_non_object_pct_drift:
         raise LadderError(
             f"A-A non-object drift {max_non_obj_pct:.4f}% exceeded limit {max_non_object_pct_drift:.4f}%"
         )
@@ -1139,7 +1235,7 @@ def compare_aa_runs(
         "repos_compared": len(diffs),
         "objects_exact_match": True,
         "packed_exact_match": True,
-        "max_non_object_diff_pct": round(max_non_obj_pct, 4),
+        "max_non_object_diff_pct": None if max_non_obj_pct is None else round(max_non_obj_pct, 4),
         "per_repo": diffs,
     }
 
