@@ -343,7 +343,7 @@ impl RecoveredEffectJournal {
     /// Exact ordinary seals for responsibility inspection and outcome lookup.
     /// These bindings do not authorize resubmission of an undecided transaction.
     #[must_use]
-    pub fn ref_transactions(
+    pub const fn ref_transactions(
         &self,
     ) -> &BTreeMap<EffectId, crate::ref_publication::RefTransactionBinding> {
         self.replay.ref_transactions()

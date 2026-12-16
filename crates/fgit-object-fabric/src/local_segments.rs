@@ -980,7 +980,7 @@ impl LocalFilesystemFabric {
             locs.push((
                 rec.identity,
                 CompactedObjectLocation {
-                    segment_path: path.clone(),
+                    segment_path: path.to_path_buf(),
                     open_file: cached_file.clone(),
                     record_offset: u64::try_from(rec.record_offset)
                         .map_err(|_| StoreRefusal::LengthOverflow)?,

@@ -2,9 +2,9 @@
 
 use super::{
     DeferralReason, EffectBroker, EffectClass, EffectGrant, EffectJournal, EffectJournalRefusal,
-    EffectJournalSink, EffectRequest, EffectTerminalOutcome, LifecycleEvent, ObligationClass,
-    ObligationState, OperationClass, Rc, RefCell, ReservedObligation, ResourceVector,
-    SettledObligation, UnacknowledgedEffect,
+    EffectRequest, EffectTerminalOutcome, LifecycleEvent, ObligationClass, ObligationState,
+    OperationClass, Rc, RefCell, ReservedObligation, ResourceVector, SettledObligation,
+    UnacknowledgedEffect,
 };
 use fgit_resource::kinds::{
     NoCandidateReason, RefTransactionAborted, RefTransactionObserved, RefTransactionRequest,

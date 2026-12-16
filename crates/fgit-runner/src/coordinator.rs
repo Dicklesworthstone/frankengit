@@ -531,7 +531,7 @@ impl WorkflowCoordinator {
     /// Inspects the region-backed typed obligation ledger owning every runner
     /// slot, workspace scope, outbox proposal, and secret lease.
     #[must_use]
-    pub fn obligation_ledger(&self) -> &ObligationLedger {
+    pub const fn obligation_ledger(&self) -> &ObligationLedger {
         self.ledger.ledger()
     }
 
