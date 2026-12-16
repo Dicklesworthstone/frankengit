@@ -567,20 +567,24 @@ impl ObjectCorpus {
 
     /// Walks ONLY `tree` objects (never loading blobs) to assign every tree and
     /// blob its deterministic `basename_path_hash` for path-history delta ordering.
-    fn populate_path_hashes(&mut self) -> Result<(), String> {
-        let mut oid_to_idx: HashMap<GitOid, usize> = HashMap::with_capacity(self.objects.len());
-        let mut tree_oids: Vec<GitOid> = Vec::new();
+    ///
+    /// A rename can give the same object several basenames. Use the first entry
+    /// in the lowest-OID parent tree, as in an OID-ordered storage root. Keep
+    /// reading mirrors in pack order so delta bases stay hot in the reader.
+    pub(super) fn populate_path_hashes(&mut self) -> Result<(), String> {
+        let mut children = HashMap::with_capacity(self.objects.len());
         for (idx, meta) in self.objects.iter().enumerate() {
-            oid_to_idx.insert(meta.oid, idx);
-            if meta.object_type == ObjectType::Tree {
-                tree_oids.push(meta.oid);
-            }
+            children.insert(meta.oid, (idx, None::<usize>));
         }
         let parse_limits = ParseLimits {
             tree_reference_bytes: self.algorithm.digest_len(),
             ..ParseLimits::default()
         };
-        for tree_oid in tree_oids {
+        for tree_idx in 0..self.objects.len() {
+            if self.objects[tree_idx].object_type != ObjectType::Tree {
+                continue;
+            }
+            let tree_oid = self.objects[tree_idx].oid;
             let (kind, body) = self.load_object(tree_oid)?;
             if kind != ObjectType::Tree {
                 continue;
@@ -594,11 +598,11 @@ impl ObjectCorpus {
                 let Some(target_oid) = oid_from_raw(self.algorithm, &entry.object_id) else {
                     continue;
                 };
-                if let Some(&child_idx) = oid_to_idx.get(&target_oid)
-                    && self.objects[child_idx].path_hash == 0
+                if let Some((child_idx, parent)) = children.get_mut(&target_oid)
+                    && parent.is_none_or(|prev| tree_oid < self.objects[prev].oid)
                 {
-                    let h = basename_path_hash(&entry.name);
-                    self.objects[child_idx].path_hash = if h == 0 { 1 } else { h };
+                    *parent = Some(tree_idx);
+                    self.objects[*child_idx].path_hash = basename_path_hash(&entry.name).max(1);
                 }
             }
         }

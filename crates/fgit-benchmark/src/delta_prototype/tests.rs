@@ -5,7 +5,9 @@ use fgit_types::native::GitHashAlgorithm;
 use super::candidates::{
     DeltaStoredPayload, EncodingSpec, encode_cdc_store, encode_delta_store, measure_candidate,
 };
-use super::codec::{CdcProfile, chunk_boundaries, compress_zlib, decompress_zlib};
+use super::codec::{
+    CdcProfile, chunk_boundaries, compress_zlib, compute_native_oid, decompress_zlib,
+};
 use super::source::ObjectCorpus;
 use super::{PrototypeRunConfig, result_to_ndjson_line, run_all_candidates};
 
@@ -41,6 +43,62 @@ fn build_rewritten_jsonl_corpus(algorithm: GitHashAlgorithm, versions: usize) ->
     }
     // Nominal reference packed size (~50 KiB for 200 incremental JSONL versions)
     ObjectCorpus::from_in_memory(algorithm, entries, 50_000).expect("in-memory corpus")
+}
+
+#[test]
+fn renamed_blob_uses_the_same_delta_group_in_both_tree_orders() {
+    for algorithm in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
+        let body = deterministic_pseudo_random(42, 8_192);
+        let previous = &body[..8_000];
+        let blob = compute_native_oid(algorithm, ObjectType::Blob, &body);
+        let tree = |name: &str| {
+            let mut bytes = format!("100644 {name}\0").into_bytes();
+            bytes.extend_from_slice(blob.as_bytes());
+            // The same tree also contains an alias later in Git entry order.
+            bytes.extend_from_slice(b"100644 z-copy\0");
+            bytes.extend_from_slice(blob.as_bytes());
+            bytes
+        };
+        let old = tree("journal");
+        let new = tree("copy");
+        let name = if compute_native_oid(algorithm, ObjectType::Tree, &old)
+            < compute_native_oid(algorithm, ObjectType::Tree, &new)
+        {
+            "journal"
+        } else {
+            "copy"
+        };
+        let prior = compute_native_oid(algorithm, ObjectType::Blob, previous);
+        let mut history = format!("100644 {name}\0").into_bytes();
+        history.extend_from_slice(prior.as_bytes());
+        let entries = vec![
+            (ObjectType::Blob, body.clone(), 0),
+            (ObjectType::Blob, previous.to_vec(), 0),
+            (ObjectType::Tree, old, 0),
+            (ObjectType::Tree, new, 0),
+            (ObjectType::Tree, history, 0),
+        ];
+        for reverse in [false, true] {
+            let mut corpus = ObjectCorpus::from_in_memory(algorithm, entries.clone(), 512)
+                .expect("alias corpus");
+            if reverse {
+                corpus.objects.reverse();
+            }
+            let order: Vec<_> = corpus.objects.iter().map(|m| m.oid).collect();
+            corpus.populate_path_hashes().expect("assign path groups");
+            assert!(corpus.objects.iter().map(|m| m.oid).eq(order));
+            let shared = corpus.objects.iter().find(|m| m.oid == blob).expect("blob");
+            assert_eq!(shared.path_hash, basename_path_hash(name.as_bytes()));
+            let store = encode_delta_store(&corpus, 10, false, 2).expect("encode history");
+            assert!(matches!(
+                store.entries[&prior].payload,
+                DeltaStoredPayload::Delta { base, .. } if base == blob
+            ));
+            let (decoded, _, depth) = store.reconstruct_and_verify(prior).expect("decode history");
+            assert_eq!(decoded, previous);
+            assert_eq!(depth, 1);
+        }
+    }
 }
 
 #[test]
