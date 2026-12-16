@@ -536,31 +536,49 @@ fn org_owner_maintainer_member_and_outsider_ssh_authorization_with_live_revocati
         ))
         .expect("deprovision alice");
     assert!(receipt.receipt.containment_failures.is_empty());
-    // Alice was removed from org and her SSH key was revoked; next SSH command fails closed.
-    assert!(
-        authorizer
-            .authorize_command_grant(&k_alice, REPO_SHARED, SshGitService::UploadPack)
-            .is_err()
+    // Alice was removed from org and her SSH key was revoked; next SSH command fails closed
+    // with zero private-repo existence oracle (`NoBindingForKey`).
+    assert_eq!(
+        authorizer.authorize_command_grant(&k_alice, REPO_SHARED, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
     );
-    // Even if a fresh SSH key is added to a deprovisioned principal's account,
-    // `PrincipalLifecycleStatus::Deprovisioned` fails closed with `Revoked`.
+    // Attempting to add a fresh SSH key to a deprovisioned principal's account
+    // fails closed at admission (`RefusalCode::AgentIdentityRevoked`) and never
+    // grants SSH access.
     let k_alice_new = pubkey(0x19);
-    admit_account(
-        &id_node,
-        &AccountCommand {
-            number: AccountNumber::try_new(2).unwrap(),
-            expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(3).unwrap()),
-            action: AccountAction::AddSshKey {
-                key_id: 2,
-                public_key: k_alice_new,
-                label: "post-deprov-key".to_owned(),
+    let add_err = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &id_node.request_context(),
+            &op_session(ADMIN, "add-key-alice-while-deprovisioned"),
+            &AccountCommand {
+                number: AccountNumber::try_new(2).unwrap(),
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(3).unwrap()),
+                action: AccountAction::AddSshKey {
+                    key_id: 2,
+                    public_key: k_alice_new,
+                    label: "post-deprov-key".to_owned(),
+                },
             },
-        },
-        "add-key-alice-while-deprovisioned",
+            AdmissionLimits::default(),
+        ))
+        .expect_err("adding an SSH key to a deprovisioned principal must fail closed");
+    assert!(
+        matches!(
+            add_err,
+            fgit_node::NodeReceiveTransportRefusal::Admission(ref err)
+                if matches!(
+                    err.as_ref(),
+                    fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                        fgit_types::RefusalCode::AgentIdentityRevoked
+                    )
+                )
+        ),
+        "expected AgentIdentityRevoked when adding SSH key to deprovisioned principal, got {add_err:?}"
     );
     assert_eq!(
         authorizer.authorize_command_grant(&k_alice_new, REPO_SHARED, SshGitService::UploadPack),
-        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
     );
 
     drop(authorizer);
