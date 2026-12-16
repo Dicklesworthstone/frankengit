@@ -24,7 +24,7 @@ impl SelectedHistoryLimits {
         retained_bytes: 32 * 1024 * 1024,
     };
 
-    fn validate(self) -> Result<(), AdmissionError> {
+    const fn validate(self) -> Result<(), AdmissionError> {
         if self.events == 0
             || self.events > Self::DEFAULT.events
             || self.scan_bytes == 0

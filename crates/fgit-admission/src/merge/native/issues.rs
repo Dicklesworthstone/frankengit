@@ -114,7 +114,7 @@ where
 struct IssueValidation {
     object_format: GitHashAlgorithm,
 }
-fn event_body_text(event: &ForgeEvent) -> Option<&str> {
+const fn event_body_text(event: &ForgeEvent) -> Option<&str> {
     let fgit_forge::ForgeEventPayload::IssueChangedNative(change) = &event.payload else {
         return None;
     };

@@ -762,10 +762,9 @@ pub fn prepare_event(
             if let fgit_forge::event::notification::NotificationAction::SetReadThrough(Some(
                 through,
             )) = change.action
+                && through.get() > current
             {
-                if through.get() > current {
-                    return Err(RefusalCode::EvidenceStale);
-                }
+                return Err(RefusalCode::EvidenceStale);
             }
             (
                 ForgeEventKind::NotificationPreferenceChanged { preference: entity },

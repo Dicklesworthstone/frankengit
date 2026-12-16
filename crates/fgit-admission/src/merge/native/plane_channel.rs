@@ -48,7 +48,7 @@ impl PlaneCommand {
     /// Exact signed intent spelling for this action. Token rotation has no
     /// admitted plane intent and remains unavailable through this channel.
     #[must_use]
-    pub fn intent_kind(&self) -> Option<&'static str> {
+    pub const fn intent_kind(&self) -> Option<&'static str> {
         match self {
             Self::Account(command) => match command.action {
                 AccountAction::Create { .. } => Some("create_account"),
@@ -321,7 +321,7 @@ pub fn proposal(
             ScopedEntry::new(
                 AsciiSlug::from_static("forge"),
                 AsciiSlug::from_static("plane-channel.message-sha256.v1"),
-                &record.message_sha256,
+                record.message_sha256,
             )?,
             ScopedEntry::new(
                 AsciiSlug::from_static("forge"),

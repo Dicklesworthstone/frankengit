@@ -1376,7 +1376,7 @@ where
     .await
 }
 
-fn allows_merge_method(
+const fn allows_merge_method(
     methods: fgit_forge::event::protection::AllowedMergeMethods,
     method: super::NativeMergeMethod,
 ) -> bool {

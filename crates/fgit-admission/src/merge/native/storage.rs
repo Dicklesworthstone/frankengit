@@ -21,7 +21,7 @@ use crate::AdmissionError;
 pub(super) const EVENT_NAMESPACE: &[u8] = b"frankengit/admission/forge-event-batch/v1/";
 pub(super) const POSITION_NAMESPACE: &[u8] = b"frankengit/admission/forge-position-state/v1/";
 pub(super) const INVARIANT_NAMESPACE: &[u8] = b"frankengit/admission/invariant-evidence/v1/";
-pub(crate) const OBJECT_CLOSURE_NAMESPACE: &[u8] = b"frankengit/admission/object-closure/v1/";
+pub const OBJECT_CLOSURE_NAMESPACE: &[u8] = b"frankengit/admission/object-closure/v1/";
 const MAX_BOOTSTRAP_BATCHES: usize = 4096;
 const MAX_EVENTS: usize = 65_536;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -122,7 +122,7 @@ pub(super) async fn aggregate_refusal<S: AsyncAuthorityStore + ?Sized>(
 /// its exact authenticated layout is returned without crossing layout domains.
 /// When no configuration body is present (synthetic unit-test heads), only the
 /// legacy whole-body layout is assumed.
-pub(crate) async fn resolve_forge_position_layout<S: AsyncAuthorityStore + ?Sized>(
+pub async fn resolve_forge_position_layout<S: AsyncAuthorityStore + ?Sized>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
@@ -503,7 +503,7 @@ pub(super) fn root<B: CanonicalBody>(body: &B) -> Result<Digest, AdmissionError>
 /// `AuthorityBoundObjectClosureMerkleV2` (`6`), returns the empty Merkle
 /// commitment at genesis (`latest_committed_rcr_id == None`) or verifies and
 /// reads the latest committed RCR's cumulative closure frame.
-pub(crate) async fn read_carried_object_closure<S: AsyncAuthorityStore + ?Sized>(
+pub async fn read_carried_object_closure<S: AsyncAuthorityStore + ?Sized>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,

@@ -1,6 +1,10 @@
 //! Independently scoped creation of one task branch, with ordinary protection.
 
-use super::*;
+use super::{
+    AdmissionAuthentication, AdmissionContext, AsyncAuthorityStore, GitOid, ProjectionFailure,
+    PublicationBasis, RefName, RefusalCode, direct_decision_evidence_selected_at, infrastructure,
+    live,
+};
 use crate::evidence::AgentAuthentication;
 use fgit_reference::effect::{FoldOutcome, RefEffect};
 use fgit_reference::intent::{Intent, RefIntent, TransactionRequest};

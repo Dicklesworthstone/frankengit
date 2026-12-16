@@ -1,6 +1,13 @@
 //! Version-independent label additions with a sealed original set.
 
-use super::*;
+use super::{
+    AdmissionContext, AdmissionError, AdmissionLimits, AdmissionSnapshot, AggregateId,
+    AggregateVersion, AsciiSlug, AsyncAuthorityStore, AuthenticatedHead, ForgeEvent,
+    ForgeEventBatch, ForgeEventPayload, NativeMergeBasis, NativeMergeProjection,
+    PreparationFailure, ProjectionFailure, PublicationBasis, RefusalCode, ScopedEntry, SealAttempt,
+    SemanticRequest, TerminalOutcome, ValidatedClosure, Validation, frontier, metadata,
+    selected_labels, storage, unavailable, union,
+};
 use fgit_forge::event::admission::ForgeCommandProfile;
 use fgit_forge::event::pull_request_labels::{
     NativePullRequestLabelsAddedEvent, PullRequestLabelsIntent,

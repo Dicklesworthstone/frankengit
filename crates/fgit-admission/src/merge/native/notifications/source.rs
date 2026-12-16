@@ -194,7 +194,7 @@ fn parse_target(
     target.ok_or_else(|| unavailable(RefusalCode::EvidenceInvalid))
 }
 
-fn subject_target(aggregate: AggregateId) -> Option<NotificationTarget> {
+const fn subject_target(aggregate: AggregateId) -> Option<NotificationTarget> {
     match aggregate {
         AggregateId::Issue(number) => Some(NotificationTarget::Issue(number)),
         AggregateId::Discussion(number) => Some(NotificationTarget::Discussion(number)),
@@ -263,10 +263,10 @@ where
             .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
             let participated = previous.is_some_and(|thread| thread.participated)
                 || (actor == principal && participates);
-            let latest_other_version = if actor != principal {
-                Some(event.version)
-            } else {
+            let latest_other_version = if actor == principal {
                 previous.and_then(|thread| thread.latest_other_version)
+            } else {
+                Some(event.version)
             };
             threads.insert(
                 target,

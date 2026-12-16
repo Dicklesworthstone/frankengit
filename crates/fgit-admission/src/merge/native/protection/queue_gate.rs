@@ -3,7 +3,10 @@
 //! replay, never caller evidence. The exact committed triple remains its durable
 //! provenance; generic NativeMerge policy receipts assert no queue privilege.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, GitOid, PrincipalId, ProjectionFailure, PublicationBasis, RefName,
+    RefusalCode, ReviewProtection,
+};
 use crate::merge::native::queue::ValidatedQueueLanding;
 use fgit_reference::effect::RefEffect;
 
@@ -47,7 +50,7 @@ pub(super) fn enforce(
                 .map_err(|_| ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid))?,
             );
         }
-        let effects = BTreeMap::from([(target.clone(), effect.clone())]);
+        let effects = BTreeMap::from([(target.clone(), *effect)]);
         let updates = crate::policy_bridge::ref_updates_from_effects(refs, &effects)
             .map_err(|_| ProjectionFailure::Unavailable(RefusalCode::EvidenceInvalid))?;
         // The closed rule below observes only the update and merge_queue
@@ -99,7 +102,10 @@ pub(super) fn enforce(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BTreeMap, BTreeSet, GitOid, PrincipalId, ProjectionFailure, PublicationBasis, RefName,
+        RefusalCode, ReviewProtection,
+    };
     use fgit_forge::event::protection::ProtectedBranch;
     use fgit_types::GitHashAlgorithm;
 
@@ -145,7 +151,7 @@ mod tests {
                         .map(|oid| (target.clone(), oid))
                         .into_iter()
                         .collect();
-                    let effects = BTreeMap::from([(target.clone(), effect.clone())]);
+                    let effects = BTreeMap::from([(target.clone(), effect)]);
                     assert!(matches!(
                         enforce(&policy, &basis, &refs, &effects, Some(principal), None),
                         Err(ProjectionFailure::Refuse(

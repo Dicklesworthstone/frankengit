@@ -103,7 +103,7 @@ impl RecordIndex {
         let blocks = len / BLOCK_ROWS;
         // During a binary carry, intermediate root counts may exceed the
         // final popcount. This finite logarithmic capacity covers all of them.
-        let root_capacity = (usize::BITS - blocks.leading_zeros()) as usize;
+        let root_capacity = blocks.bit_width() as usize;
         let mut forest = Vec::new();
         forest
             .try_reserve_exact(root_capacity)
@@ -211,7 +211,7 @@ impl RecordIndex {
             }
         } else {
             let start = exact_position(&self.tail, sequence)?;
-            records.roots = [].iter();
+            records.roots = std::slice::Iter::default();
             records.leaf = self.tail[start..].iter();
             records.tail = None;
         }
@@ -244,7 +244,7 @@ pub(super) struct Records<'a> {
 }
 
 impl<'a> Records<'a> {
-    fn push_right(&mut self, tree: &'a Tree) {
+    const fn push_right(&mut self, tree: &'a Tree) {
         self.pending[self.depth] = Some(tree);
         self.depth += 1;
     }
@@ -280,10 +280,9 @@ impl Iterator for Records<'_> {
                 }
             } else if let Some(tree) = self.roots.next() {
                 self.leftmost(tree);
-            } else if let Some(tail) = self.tail.take() {
-                self.leaf = tail.iter();
             } else {
-                return None;
+                let tail = self.tail.take()?;
+                self.leaf = tail.iter();
             }
         }
     }

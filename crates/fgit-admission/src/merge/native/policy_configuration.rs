@@ -42,7 +42,7 @@ pub(super) async fn seal_policy_configuration_async<S>(
     tenant: TenantId,
     authenticated: &AuthenticatedHead,
     plan: PublicationPlan,
-    roots: ResultingRoots,
+    roots: &ResultingRoots,
     event_root: Digest,
     cumulative: &CumulativeOutcomes,
     expected_head_token: AuthorityVersionToken,
@@ -86,7 +86,7 @@ where
             // dependencies still finish before this candidate can reach CAS.
             let publication = plan.seal_with_revocation_epoch_transition(
                 &CryptoBodyIdentity,
-                roots,
+                roots.clone(),
                 cumulative,
                 expected_head_token,
                 &transition,
@@ -94,6 +94,11 @@ where
             transition.stage_async(store, cx).await?;
             Ok(publication)
         }
-        None => Ok(plan.seal(&CryptoBodyIdentity, roots, cumulative, expected_head_token)?),
+        None => Ok(plan.seal(
+            &CryptoBodyIdentity,
+            roots.clone(),
+            cumulative,
+            expected_head_token,
+        )?),
     }
 }

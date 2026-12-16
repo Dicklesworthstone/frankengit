@@ -347,7 +347,7 @@ impl VerifiedEventIndex {
     /// Whether this index has enough history coverage to attempt the request.
     /// The page reader still verifies that the cursor names a committed event.
     #[must_use]
-    pub fn covers_cursor(&self, after: Option<ForgeEventCursor>) -> bool {
+    pub const fn covers_cursor(&self, after: Option<ForgeEventCursor>) -> bool {
         match (self.coverage_start, after) {
             (None, _) => true,
             (Some(start), Some(cursor)) => cursor.repository_sequence >= start,

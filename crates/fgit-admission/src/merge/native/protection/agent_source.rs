@@ -2,7 +2,11 @@
 //! It authorizes one exact native single-parent update at the deciding basis;
 //! ordinary receive, branch, review and merge entrypoints retain their gates.
 
-use super::*;
+use super::{
+    AdmissionAuthentication, AdmissionContext, AsyncAuthorityStore, ProjectionFailure,
+    PublicationBasis, RefName, RefusalCode, direct_decision_evidence_selected_at, infrastructure,
+    live, path_reviews,
+};
 use crate::evidence::AgentAuthentication;
 use fgit_reference::effect::{FoldOutcome, RefEffect};
 use fgit_reference::intent::{Intent, RefIntent, TransactionRequest};

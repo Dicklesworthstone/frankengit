@@ -5,7 +5,11 @@
 //! identities still refuse. A missing optional historical map leaves ordinary
 //! predecessor replay in charge; it never means that the old map was empty.
 
-use super::*;
+use super::{
+    AdmissionError, AsyncAuthorityStore, BTreeMap, CanonicalForgePositionState,
+    CanonicalOutboxState, Digest, ForgeEvent, ForgePositionStateEntry, PublicationBasis,
+    RefusalCode, ReplayEvents, RepositoryId, checkpoint, delivery, storage, unavailable,
+};
 use fgit_codec::{CanonicalBody, DecodeLimits, decode_body};
 
 impl<F: FnMut(&ForgeEvent, usize) -> Result<(), AdmissionError> + Send> ReplayEvents<'_, F> {

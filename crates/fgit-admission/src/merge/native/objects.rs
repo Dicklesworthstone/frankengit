@@ -970,10 +970,10 @@ fn validate_candidate_objects(
                         return Err(invalid());
                     };
                     next_rebase = linear_rebase_parent(&parent_ids, target)?;
-                    if let Some(parent) = next_rebase {
-                        if rebase_seen.contains(&parent) {
-                            return Err(invalid());
-                        }
+                    if let Some(parent) = next_rebase
+                        && rebase_seen.contains(&parent)
+                    {
+                        return Err(invalid());
                     }
                 }
                 if original_member {
@@ -1374,6 +1374,7 @@ impl<S: CanonicalObjectSource> CommitGraph for FrontierCommitGraph<'_, S> {
 /// The single, uncontinued committer header's seconds field, as an untrusted
 /// ancestry order hint only. Historical imports need not have a valid timezone
 /// or identity; caches must preserve this reader's exact hint semantics.
+#[must_use]
 pub fn frontier_commit_order_hint(commit: &fgit_git_object::Commit) -> Option<i64> {
     let mut fields = commit
         .headers()

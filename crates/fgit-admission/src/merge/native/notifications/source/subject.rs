@@ -54,20 +54,23 @@ pub enum NotificationSubjectSnapshot {
 }
 
 impl NotificationSubjectSnapshot {
-    pub fn target(&self) -> NotificationTarget {
+    #[must_use]
+    pub const fn target(&self) -> NotificationTarget {
         match self {
             Self::Issue(issue) => NotificationTarget::Issue(issue.number),
             Self::Discussion(discussion) => NotificationTarget::Discussion(discussion.number),
             Self::PullRequest(pull) => NotificationTarget::PullRequest(pull.number),
         }
     }
-    pub fn version(&self) -> AggregateVersion {
+    #[must_use]
+    pub const fn version(&self) -> AggregateVersion {
         match self {
             Self::Issue(issue) => issue.version,
             Self::Discussion(discussion) => discussion.version,
             Self::PullRequest(pull) => pull.activity_version,
         }
     }
+    #[must_use]
     pub fn title(&self) -> &str {
         match self {
             Self::Issue(issue) => &issue.title,
@@ -75,6 +78,7 @@ impl NotificationSubjectSnapshot {
             Self::PullRequest(pull) => &pull.data.title,
         }
     }
+    #[must_use]
     pub fn is_closed(&self) -> bool {
         match self {
             Self::Issue(issue) => issue.state == IssueState::Closed,
@@ -82,6 +86,7 @@ impl NotificationSubjectSnapshot {
             Self::PullRequest(pull) => pull.state != PullRequestNotificationState::Open,
         }
     }
+    #[must_use]
     pub fn is_merged(&self) -> bool {
         matches!(
             self,
@@ -90,7 +95,8 @@ impl NotificationSubjectSnapshot {
     }
     /// The current PR's branch coordinates. Disclosure additionally covers
     /// historical coordinates through `permits_disclosure`.
-    pub fn pull_request_refs(&self) -> Option<(&RefName, &RefName)> {
+    #[must_use]
+    pub const fn pull_request_refs(&self) -> Option<(&RefName, &RefName)> {
         match self {
             Self::PullRequest(pull) => Some((&pull.data.source_ref, &pull.data.target_ref)),
             _ => None,
@@ -105,13 +111,15 @@ impl NotificationSubjectSnapshot {
             Self::Issue(_) | Self::Discussion(_) => true,
         }
     }
-    pub fn opened_by(&self) -> PrincipalId {
+    #[must_use]
+    pub const fn opened_by(&self) -> PrincipalId {
         match self {
             Self::Issue(issue) => issue.opened_by,
             Self::Discussion(discussion) => discussion.opened_by,
             Self::PullRequest(pull) => pull.opened_by,
         }
     }
+    #[must_use]
     pub fn assigned_to(&self, principal: PrincipalId) -> bool {
         match self {
             Self::Issue(issue) => issue.assignees.contains(&principal),

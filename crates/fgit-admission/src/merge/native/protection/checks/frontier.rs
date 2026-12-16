@@ -70,7 +70,7 @@ where
     live(cancelled).map_err(infrastructure)?;
     if positions.repository_id() != repository
         || crate::forge_position_root(forge_layout, &positions)
-            .map_err(|code| ProjectionFailure::Unavailable(code))?
+            .map_err(ProjectionFailure::Unavailable)?
             != basis.body().forge_position_root
     {
         return Err(invalid());

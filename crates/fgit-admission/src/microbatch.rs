@@ -84,8 +84,8 @@ where
             .await
     }
 
-    async fn flush(&mut self) -> Result<(), RefusalCode> {
-        Ok(())
+    fn flush(&mut self) -> impl Future<Output = Result<(), RefusalCode>> + Send {
+        std::future::ready(Ok(()))
     }
 }
 

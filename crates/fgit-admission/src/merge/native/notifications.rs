@@ -135,10 +135,10 @@ fn validate_current_thread(
     if target != thread.subject.target() || principal != change.actor {
         return Err(RefusalCode::EvidenceInvalid);
     }
-    if let NotificationAction::SetReadThrough(Some(through)) = change.action {
-        if through > thread.subject.version() {
-            return Err(RefusalCode::EvidenceStale);
-        }
+    if let NotificationAction::SetReadThrough(Some(through)) = change.action
+        && through > thread.subject.version()
+    {
+        return Err(RefusalCode::EvidenceStale);
     }
     apply_event(thread.preference.as_ref(), event)?;
     Ok(())

@@ -48,7 +48,7 @@ pub struct VerifiedApprovalDiffs {
 
 impl VerifiedApprovalDiffs {
     #[must_use]
-    pub fn merge(&self) -> &NativeMerge {
+    pub const fn merge(&self) -> &NativeMerge {
         &self.merge
     }
 
@@ -287,7 +287,7 @@ pub fn verify_surviving_approvals(
     })
 }
 
-fn is_non_fatal_survival_refusal(error: &ProjectionFailure) -> bool {
+const fn is_non_fatal_survival_refusal(error: &ProjectionFailure) -> bool {
     matches!(
         error,
         ProjectionFailure::Unavailable(RefusalCode::ResourceBudgetExceeded)
@@ -416,8 +416,10 @@ struct DeltaWalk<'a, S, L> {
     tree_cache: BTreeMap<GitOid, BTreeMap<Vec<u8>, Entry>>,
 }
 
+type TreeDelta = BTreeMap<Vec<u8>, EntryChange>;
+
 impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
-    fn new(
+    const fn new(
         source: &'a S,
         live: &'a mut L,
         format: GitHashAlgorithm,
@@ -661,7 +663,7 @@ impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
             for (name, old_entry) in before_map {
                 checkpoint(self.live)?;
                 let new_entry = after_map.remove(&name);
-                self.visit_entry(
+                Self::visit_entry(
                     &trees,
                     &name,
                     Some(old_entry),
@@ -674,7 +676,7 @@ impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
             }
             for (name, new_entry) in after_map {
                 checkpoint(self.live)?;
-                self.visit_entry(
+                Self::visit_entry(
                     &trees,
                     &name,
                     None,
@@ -690,7 +692,6 @@ impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
     }
 
     fn visit_entry(
-        &mut self,
         trees: &PendingTrees,
         name: &[u8],
         before: Option<Entry>,
@@ -779,7 +780,7 @@ impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
         &mut self,
         base: GitOid,
         tip: GitOid,
-    ) -> Result<Option<Vec<BTreeMap<Vec<u8>, EntryChange>>>, ProjectionFailure> {
+    ) -> Result<Option<Vec<TreeDelta>>, ProjectionFailure> {
         let mut cursor = tip;
         let mut seen = BTreeSet::new();
         let mut commit_bytes = 0usize;
@@ -791,9 +792,7 @@ impl<'a, S: CanonicalObjectSource, L: FnMut() -> bool> DeltaWalk<'a, S, L> {
             }
             let previous_bytes = self.bytes;
             let (tree, parents) = self.commit_info(cursor)?;
-            commit_bytes = commit_bytes
-                .checked_add(self.bytes.saturating_sub(previous_bytes))
-                .unwrap_or(usize::MAX);
+            commit_bytes = commit_bytes.saturating_add(self.bytes.saturating_sub(previous_bytes));
             if commit_bytes > MAX_REBASE_MERGE_COMMIT_BYTES || parents.len() != 1 {
                 return Ok(None);
             }
@@ -948,9 +947,10 @@ mod tests {
     }
 
     fn commit(tree_id: GitOid, parents: &[GitOid], msg: &str) -> Vec<u8> {
+        use std::fmt::Write as _;
         let mut body = format!("tree {tree_id}\n");
         for parent in parents {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = writeln!(body, "parent {parent}");
         }
         body.push_str(
             "author Fixture <t@example.invalid> 1 +0000\ncommitter Fixture <t@example.invalid> 1 +0000\n\n",

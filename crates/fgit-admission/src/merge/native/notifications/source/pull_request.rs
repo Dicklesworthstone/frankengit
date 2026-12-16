@@ -188,10 +188,10 @@ where
                 let preference = previous.and_then(|thread| thread.preference.clone());
                 let participated = previous.is_some_and(|thread| thread.participated)
                     || (change.action == PullRequestAction::Open && change.actor == principal);
-                let latest_other_version = if change.actor != principal {
-                    Some(version)
-                } else {
+                let latest_other_version = if change.actor == principal {
                     previous.and_then(|thread| thread.latest_other_version)
+                } else {
+                    Some(version)
                 };
                 if previous.is_none() && threads.len() >= MAX_THREADS {
                     return Err(unavailable(RefusalCode::ResourceBudgetExceeded));
@@ -406,13 +406,15 @@ fn track_stream(
     Ok(())
 }
 
-fn pull(thread: &NotificationThread) -> Result<&PullRequestNotificationSnapshot, AdmissionError> {
+const fn pull(
+    thread: &NotificationThread,
+) -> Result<&PullRequestNotificationSnapshot, AdmissionError> {
     match &thread.subject {
         NotificationSubjectSnapshot::PullRequest(subject) => Ok(subject),
         _ => Err(unavailable(RefusalCode::EvidenceInvalid)),
     }
 }
-fn pull_mut(
+const fn pull_mut(
     thread: &mut NotificationThread,
 ) -> Result<&mut PullRequestNotificationSnapshot, AdmissionError> {
     match &mut thread.subject {

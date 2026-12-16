@@ -2,7 +2,10 @@
 //! Generation distance only bounds the search; exact authenticated ancestry
 //! establishes whether this prefix belongs to the newly selected head.
 
-use super::*;
+use super::{
+    AdmissionError, AsyncAuthorityStore, PublicationBasis, Record, RefusalCode, VerifiedEventIndex,
+    checkpoint, history, retained_bytes, storage, unavailable,
+};
 use fgit_chronicle::{HistoryStep, read_history_step_async};
 
 /// Optional acceleration may verify at most this many unobserved head edges.

@@ -146,7 +146,7 @@ fn helper_stages_exact_dependencies_before_returning_a_publishable_candidate() {
         TENANT,
         &current.authenticated,
         plan(&current, 0xa1, event),
-        roots(&current, 0xa1),
+        &roots(&current, 0xa1),
         event,
         &current.cumulative,
         current.authenticated.receipt().token(),
@@ -207,7 +207,7 @@ fn explicit_no_root_configuration_keeps_its_bytes_without_enabling_revocation() 
         TENANT,
         &current.authenticated,
         plan(&current, 0xa1, digest(0xa0)),
-        roots(&current, 0xa1),
+        &roots(&current, 0xa1),
         digest(0xa0),
         &current.cumulative,
         current.authenticated.receipt().token(),
@@ -255,7 +255,7 @@ fn no_root_from_another_basis_and_wrong_token_cannot_bypass_carry_forward() {
             TENANT,
             &absent_current.authenticated,
             plan(&required, 0xa1, digest(0xa0)),
-            roots(&required, 0xa1),
+            &roots(&required, 0xa1),
             digest(0xa0),
             &absent_current.cumulative,
             absent_current.authenticated.receipt().token(),
@@ -273,7 +273,7 @@ fn no_root_from_another_basis_and_wrong_token_cannot_bypass_carry_forward() {
             TENANT,
             &absent_current.authenticated,
             plan(&absent_current, 0xa1, digest(0xa0)),
-            roots(&absent_current, 0xa1),
+            &roots(&absent_current, 0xa1),
             digest(0xa0),
             &absent_current.cumulative,
             AuthorityVersionToken::from_opaque_bytes([0xff; 16]),
@@ -299,7 +299,7 @@ fn mismatched_event_refuses_before_placing_new_configuration() {
             TENANT,
             &current.authenticated,
             plan(&current, 0xa1, digest(0xa0)),
-            roots(&current, 0xa1),
+            &roots(&current, 0xa1),
             digest(0xb0),
             &current.cumulative,
             current.authenticated.receipt().token(),
@@ -425,7 +425,7 @@ fn missing_configuration_and_staged_content_conflict_are_not_published_refusals(
         TENANT,
         &current.authenticated,
         plan(&current, 0xa1, digest(0xa0)),
-        roots(&current, 0xa1),
+        &roots(&current, 0xa1),
         digest(0xa0),
         &current.cumulative,
         current.authenticated.receipt().token(),
@@ -445,7 +445,7 @@ fn missing_configuration_and_staged_content_conflict_are_not_published_refusals(
 
     let incomplete = Fixture {
         store: MemoryAuthorityStore::new(StoreInstanceId::from_raw(0x903)),
-        key: fixture.key.clone(),
+        key: fixture.key,
     };
     initialize_repository(&incomplete.store, &incomplete.key, current.basis.body())
         .expect("head fixture with absent selected config");

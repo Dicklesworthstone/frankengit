@@ -56,7 +56,7 @@ pub struct VerifiedMergePaths {
 }
 impl VerifiedMergePaths {
     #[must_use]
-    pub fn merge(&self) -> &NativeMerge {
+    pub const fn merge(&self) -> &NativeMerge {
         &self.merge
     }
 

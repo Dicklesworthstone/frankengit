@@ -271,7 +271,7 @@ where
                 context.tenant_id,
                 &authenticated,
                 plan,
-                prepared.materialization.roots,
+                &prepared.materialization.roots,
                 event_root,
                 &cumulative,
                 receipt.token(),

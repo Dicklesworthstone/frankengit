@@ -15,7 +15,7 @@ use crate::ProjectionFailure;
 
 mod matching;
 
-fn denied() -> ProjectionFailure {
+const fn denied() -> ProjectionFailure {
     ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied)
 }
 

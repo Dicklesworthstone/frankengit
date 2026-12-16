@@ -59,7 +59,7 @@ impl VerifiedAggregateHistory {
 
     /// Inline metadata plus both actual vector allocations, without payloads.
     #[must_use]
-    pub fn retained_bytes(&self) -> usize {
+    pub const fn retained_bytes(&self) -> usize {
         // Construction verifies the same arithmetic and the profile ceilings.
         size_of::<Self>()
             + self.positions.capacity() * size_of::<(AggregateId, ForgePositionStateEntry)>()

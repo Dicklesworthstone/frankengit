@@ -10,7 +10,7 @@ use super::{
 };
 use fgit_types::{Digest, RefusalCode, TxId};
 
-pub(crate) struct HeadChangeEvidence {
+pub struct HeadChangeEvidence {
     pub principal: PrincipalSnapshotRecord,
     pub policy: PolicyDecisionEvidence,
     pub forge: ForgeEventBatch,

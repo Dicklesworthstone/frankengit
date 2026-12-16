@@ -367,7 +367,7 @@ impl BasisBoundValidatedReceive {
     /// one authorized head: this does not change non-atomic continuation after
     /// an earlier command in that session commits.
     #[must_use]
-    pub fn requiring_exact_publication_basis(mut self) -> Self {
+    pub const fn requiring_exact_publication_basis(mut self) -> Self {
         self.validation_authority = None;
         self
     }

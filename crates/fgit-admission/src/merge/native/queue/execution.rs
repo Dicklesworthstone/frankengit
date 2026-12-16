@@ -54,10 +54,10 @@ impl Landing<'_> {
         }
     }
 
-    pub(super) fn validate_shape<'a>(
+    pub(super) fn validate_shape(
         self,
-        events: &'a ForgeEventBatch,
-    ) -> Result<&'a ForgeEvent, RefusalCode> {
+        events: &ForgeEventBatch,
+    ) -> Result<&ForgeEvent, RefusalCode> {
         match self {
             Self::FastForward(_) => landing::validate_landing_shape(events),
             Self::Candidate(_) | Self::Squash(_) | Self::Rebase(_) => {
