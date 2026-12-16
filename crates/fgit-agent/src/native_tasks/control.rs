@@ -357,10 +357,10 @@ impl NativeTaskStore<'_> {
             .map_err(|_| NativeTaskRefusal::Control("confirmed claim cleanup"))?;
         let envelope = TaskProjectionMutationEnvelope::from_parts(before, after, &transition)
             .map_err(|_| NativeTaskRefusal::Control("release envelope"))?;
-        if let Some(entry) = previous_release {
-            if entry.envelope != *envelope.envelope_id().as_bytes() {
-                return Err(NativeTaskRefusal::Generation);
-            }
+        if let Some(entry) = previous_release
+            && entry.envelope != *envelope.envelope_id().as_bytes()
+        {
+            return Err(NativeTaskRefusal::Generation);
         }
         let persistence = execute_task_projection_store(self, &envelope).map_err(|_| {
             self.last_error

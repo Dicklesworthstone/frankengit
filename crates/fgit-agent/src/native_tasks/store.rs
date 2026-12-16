@@ -317,7 +317,7 @@ impl<'a> NativeTaskStore<'a> {
         Ok(())
     }
     #[must_use]
-    pub fn last_error(&self) -> Option<&NativeTaskRefusal> {
+    pub const fn last_error(&self) -> Option<&NativeTaskRefusal> {
         self.last_error.as_ref()
     }
 
@@ -329,10 +329,9 @@ impl<'a> NativeTaskStore<'a> {
     }
 
     pub(super) fn row(&self) -> Row {
-        self.entries.last().map_or_else(
-            || self.header.initial(self.origin),
-            |entry| entry.after.clone(),
-        )
+        self.entries
+            .last()
+            .map_or_else(|| Header::initial(self.origin), |entry| entry.after.clone())
     }
     pub(super) fn reload(&mut self) -> Result<(), NativeTaskRefusal> {
         if self.failed {
@@ -683,7 +682,7 @@ fn load(
     let (header, mut position) = Header::decode(&mut input)?;
     let origin = position.digest;
     let mut matched = anchor.is_none_or(|expected| expected == position);
-    let mut row = header.initial(origin);
+    let mut row = Header::initial(origin);
     let mut last_at = header.created_at;
     let mut entries = Vec::new();
     while !input.0.is_empty() {

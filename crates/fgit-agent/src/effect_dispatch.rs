@@ -320,11 +320,11 @@ impl RevocationCheckedEffectBroker {
 
     pub(crate) fn record_ref_transaction_start(
         &mut self,
-        authorization: CapabilityEffectAuthorization,
+        authorization: &CapabilityEffectAuthorization,
     ) {
         // The outer current-authority facade preflights its aggregate limit
         // before committing a submission, just as the outbox path does here.
-        self.dispatch_authorizations.push(authorization);
+        self.dispatch_authorizations.push(*authorization);
     }
 
     pub(crate) fn owns_ref_transaction(

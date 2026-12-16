@@ -273,7 +273,7 @@ impl Fixture {
             decision_sequence: DecisionSequence::FIRST,
             outcome,
         };
-        let outcome_root = outcome_index_root(&[(tx_id, terminal.clone())]).unwrap();
+        let outcome_root = outcome_index_root(&[(tx_id, terminal)]).unwrap();
         let batch = RepositoryDecisionBatchBody {
             repository_id: REPOSITORY,
             predecessor_head_id: authority_head_identity(&previous).unwrap(),
@@ -282,7 +282,7 @@ impl Fixture {
             decisions: vec![RepositoryDecision {
                 tx_id,
                 decision_sequence: DecisionSequence::FIRST,
-                outcome: terminal.outcome.clone(),
+                outcome: terminal.outcome,
             }],
             committed_rcrs: committed_record.into_iter().collect(),
             resulting_ref_root: previous.ref_root,
@@ -428,7 +428,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn put_if_absent(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
         body: &[u8],
     ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
@@ -438,7 +438,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn read_immutable(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
         let result = match &self.immutable_override {
@@ -456,7 +456,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn initialize_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         generation: HeadGeneration,
         body: &[u8],
@@ -467,7 +467,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn read_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
     ) -> impl Future<Output = Result<HeadRead, AuthorityFailure>> + Send {
         ready(if self.absent_head {
@@ -479,7 +479,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn compare_exchange_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
@@ -494,7 +494,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn publish_head_with_outcomes(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
@@ -511,7 +511,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn authenticate_head_receipt(
         &self,
-        _: &(),
+        (): &(),
         receipt: &HeadReadReceipt,
     ) -> impl Future<Output = Result<AuthenticatedHead, AuthorityFailure>> + Send {
         ready(self.inner.authenticate_head_receipt(receipt))
@@ -755,7 +755,10 @@ fn committed_and_refused_decisions_settle_only_after_authenticated_observation()
             settled.observation().commitment().bytes().as_bytes(),
         );
         // Acknowledgement records a terminal observation, including refusal.
-        assert!(matches!(terminal.outcome, DecisionOutcome::Committed { .. }) == committed);
+        assert_eq!(
+            matches!(terminal.outcome, DecisionOutcome::Committed { .. }),
+            committed
+        );
         assert_eq!(fixture.store.read_head(&fixture.head_key).unwrap(), after);
         view.assert_read_only();
         let recovered = capture.decode(&fixture.run).unwrap();
@@ -1047,12 +1050,19 @@ fn fresh_revocation_and_expiry_refusals_return_the_live_prestart_reservation() {
         };
         // Revocation receipts are clipped to run expiry; at that deadline
         // the existing freshness gate refuses before the run-lifetime gate.
-        assert!(match (case, &*reason) {
-            (0, CapabilityEffectAuthorizationRefusal::CapabilityRevoked { chain_index: 0, .. })
-            | (1, CapabilityEffectAuthorizationRefusal::CapabilityNotValid { .. })
-            | (2, CapabilityEffectAuthorizationRefusal::RevocationReadStale { .. }) => true,
-            _ => false,
-        });
+        assert!(matches!(
+            (case, &*reason),
+            (
+                0,
+                CapabilityEffectAuthorizationRefusal::CapabilityRevoked { chain_index: 0, .. }
+            ) | (
+                1,
+                CapabilityEffectAuthorizationRefusal::CapabilityNotValid { .. }
+            ) | (
+                2,
+                CapabilityEffectAuthorizationRefusal::RevocationReadStale { .. }
+            )
+        ));
         assert_eq!(reservation.initial_authorization(), initial);
         assert_eq!(owner.journal(), history);
         assert!(owner.dispatch_authorizations().is_empty());

@@ -1,6 +1,11 @@
 //! Private shared-ledger mechanics for canonical submission responsibility.
 
-use super::*;
+use super::{
+    DeferralReason, EffectBroker, EffectClass, EffectGrant, EffectJournal, EffectJournalRefusal,
+    EffectJournalSink, EffectRequest, EffectTerminalOutcome, LifecycleEvent, ObligationClass,
+    ObligationState, OperationClass, Rc, RefCell, ReservedObligation, ResourceVector,
+    SettledObligation, UnacknowledgedEffect,
+};
 use fgit_resource::kinds::{
     NoCandidateReason, RefTransactionAborted, RefTransactionObserved, RefTransactionRequest,
     RefTransactionSubmission, RefTransactionSubmitted,
@@ -11,20 +16,20 @@ use crate::ref_publication::{
 };
 
 #[derive(Debug)]
-pub(crate) struct ReservedSubmission {
+pub struct ReservedSubmission {
     binding: RefTransactionBinding,
     obligation: ReservedObligation<RefTransactionSubmission>,
     journal: Rc<RefCell<EffectJournal>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct PendingSubmission {
+pub struct PendingSubmission {
     binding: RefTransactionBinding,
     obligation: UnacknowledgedEffect<RefTransactionSubmission>,
     journal: Rc<RefCell<EffectJournal>>,
 }
 
-pub(crate) enum StartFailure {
+pub enum StartFailure {
     Before {
         reservation: ReservedSubmission,
         reason: RefTransactionEffectRefusal,
@@ -35,7 +40,7 @@ pub(crate) enum StartFailure {
     },
 }
 
-pub(crate) enum AcknowledgementFailure {
+pub enum AcknowledgementFailure {
     Before {
         pending: PendingSubmission,
         reason: EffectJournalRefusal,

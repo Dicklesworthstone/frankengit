@@ -306,7 +306,7 @@ impl EffectJournalReplay {
 
     /// Exact ordinary seals retained for canonical submission recovery.
     #[must_use]
-    pub fn ref_transactions(
+    pub const fn ref_transactions(
         &self,
     ) -> &BTreeMap<EffectId, crate::ref_publication::RefTransactionBinding> {
         &self.ref_transactions

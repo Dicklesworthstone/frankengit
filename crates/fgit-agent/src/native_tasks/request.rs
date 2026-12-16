@@ -166,7 +166,7 @@ impl NativeTaskClaimRequest {
         self.identity
     }
     #[must_use]
-    pub fn expected_run(&self) -> [u8; 32] {
+    pub const fn expected_run(&self) -> [u8; 32] {
         *self.checkpoint.claimed_run_commitment()
     }
     #[must_use]
@@ -240,7 +240,7 @@ impl NativeTaskClaimRequest {
         self.expires_at
     }
     #[must_use]
-    pub fn definition(&self) -> &NativeTaskDefinition {
+    pub const fn definition(&self) -> &NativeTaskDefinition {
         &self.definition
     }
 }

@@ -90,7 +90,14 @@ fn source_grounded_claim_retains_plan_and_original_context_through_reopen_and_cl
     let packet = packet(&run, b"source bytes are untrusted\0\xff", &evidence);
     let mut store = f.create(&clock);
     let legacy = f.prepare(&mut store, &run);
-    let request = prepare(&f, &mut store, &run, &[packet.clone()], &[evidence.clone()]).unwrap();
+    let request = prepare(
+        &f,
+        &mut store,
+        &run,
+        std::slice::from_ref(&packet),
+        std::slice::from_ref(&evidence),
+    )
+    .unwrap();
     assert_eq!(store.position(), request.before_position());
     let legacy_plan = super::super::control::build(&legacy, &run).unwrap().plan;
     let grounded_plan = super::super::control::build(&request, &run).unwrap().plan;
@@ -256,7 +263,13 @@ fn context_from_another_run_head_or_scope_never_prepares_a_claim() {
     let before = store.position();
     for invalid in [foreign_run, foreign_receipt, widened, missing_read] {
         assert_eq!(
-            prepare(&f, &mut store, &run, &[invalid], &[evidence.clone()]),
+            prepare(
+                &f,
+                &mut store,
+                &run,
+                &[invalid],
+                std::slice::from_ref(&evidence),
+            ),
             Err(NativeTaskRefusal::Binding)
         );
         assert_eq!(store.position(), before);
@@ -264,7 +277,13 @@ fn context_from_another_run_head_or_scope_never_prepares_a_claim() {
     let no_reads = f.run(105);
     let invalid = packet(&no_reads, b"no original read grant", &evidence);
     assert_eq!(
-        prepare(&f, &mut store, &no_reads, &[invalid], &[evidence.clone()]),
+        prepare(
+            &f,
+            &mut store,
+            &no_reads,
+            &[invalid],
+            std::slice::from_ref(&evidence),
+        ),
         Err(NativeTaskRefusal::Binding)
     );
     let valid = prepare(&f, &mut store, &run, &[good], &[evidence]).unwrap();
@@ -295,8 +314,22 @@ fn changing_retained_source_evidence_or_whole_packet_cannot_borrow_the_original_
         &evidence,
     );
     let mut store = f.create(&clock);
-    let request = prepare(&f, &mut store, &run, &[one], &[evidence.clone()]).unwrap();
-    let different = prepare(&f, &mut store, &run, &[two], &[evidence.clone()]).unwrap();
+    let request = prepare(
+        &f,
+        &mut store,
+        &run,
+        &[one],
+        std::slice::from_ref(&evidence),
+    )
+    .unwrap();
+    let different = prepare(
+        &f,
+        &mut store,
+        &run,
+        &[two],
+        std::slice::from_ref(&evidence),
+    )
+    .unwrap();
     let before = store.position();
 
     let mut changed_source = request.encode().unwrap();
@@ -373,7 +406,7 @@ fn context_codec_is_canonical_bounded_and_rejects_truncated_or_unpaired_custody(
         &f,
         &mut store,
         &run,
-        &[second.clone(), first.clone()],
+        &[second, first.clone()],
         &[second_evidence.clone(), first_evidence.clone()],
     )
     .unwrap();
@@ -385,18 +418,18 @@ fn context_codec_is_canonical_bounded_and_rejects_truncated_or_unpaired_custody(
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(NativeTaskClaimRequest::decode(&trailing).is_err());
-    let mut unsupported = bytes.clone();
+    let mut unsupported = bytes;
     unsupported[7] = b'3';
     assert!(NativeTaskClaimRequest::decode(&unsupported).is_err());
     assert!(prepare(&f, &mut store, &run, &[], &[]).is_err());
-    assert!(prepare(&f, &mut store, &run, &[first.clone()], &[]).is_err());
+    assert!(prepare(&f, &mut store, &run, std::slice::from_ref(&first), &[]).is_err());
     assert!(
         prepare(
             &f,
             &mut store,
             &run,
-            &[first.clone()],
-            &[second_evidence.clone()]
+            std::slice::from_ref(&first),
+            std::slice::from_ref(&second_evidence),
         )
         .is_err()
     );
@@ -429,7 +462,7 @@ fn context_codec_is_canonical_bounded_and_rejects_truncated_or_unpaired_custody(
             &mut store,
             &run,
             &[oversized],
-            &[first_evidence.clone()]
+            std::slice::from_ref(&first_evidence),
         ),
         Err(NativeTaskRefusal::Limit)
     ));
@@ -453,7 +486,7 @@ fn context_codec_is_canonical_bounded_and_rejects_truncated_or_unpaired_custody(
             &mut store,
             &run,
             &[excessive_sources],
-            &[first_evidence.clone()]
+            std::slice::from_ref(&first_evidence),
         ),
         Err(NativeTaskRefusal::Limit)
     ));
@@ -475,7 +508,7 @@ fn context_codec_is_canonical_bounded_and_rejects_truncated_or_unpaired_custody(
             &mut store,
             &run,
             &[excessive_control],
-            &[first_evidence.clone()]
+            std::slice::from_ref(&first_evidence),
         ),
         Err(NativeTaskRefusal::Limit)
     ));
@@ -532,7 +565,7 @@ fn decoder_rejects_unknown_channel_scope_bits_and_oversized_declared_context() {
         super::super::context::decode(&oversized),
         Err(NativeTaskRefusal::Limit)
     );
-    let mut empty = bytes.clone();
+    let mut empty = bytes;
     empty[0] = 0;
     assert_eq!(
         super::super::context::decode(&empty),

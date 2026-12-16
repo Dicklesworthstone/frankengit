@@ -464,7 +464,7 @@ impl Header {
         bytes.extend_from_slice(self.definition.name().as_bytes());
         WorkTaskId::from_bytes(sha256_digest(&bytes))
     }
-    pub fn initial(&self, origin: [u8; 32]) -> Row {
+    pub const fn initial(origin: [u8; 32]) -> Row {
         Row {
             generation: origin,
             phase: TaskPhase::Open,
@@ -508,7 +508,7 @@ pub(super) fn frame(
     ))
 }
 
-pub(super) fn phase(phase: TaskPhase) -> Result<u8, NativeTaskRefusal> {
+pub(super) const fn phase(phase: TaskPhase) -> Result<u8, NativeTaskRefusal> {
     match phase {
         TaskPhase::Open => Ok(1),
         TaskPhase::InProgress => Ok(2),
@@ -516,7 +516,7 @@ pub(super) fn phase(phase: TaskPhase) -> Result<u8, NativeTaskRefusal> {
         _ => Err(NativeTaskRefusal::Binding),
     }
 }
-pub(super) fn read_phase(byte: u8) -> Result<TaskPhase, NativeTaskRefusal> {
+pub(super) const fn read_phase(byte: u8) -> Result<TaskPhase, NativeTaskRefusal> {
     match byte {
         1 => Ok(TaskPhase::Open),
         2 => Ok(TaskPhase::InProgress),
@@ -577,7 +577,7 @@ impl<'a> Input<'a> {
         }
         Ok(Digest::new(algorithm, bytes))
     }
-    pub fn finish(self) -> Result<(), NativeTaskRefusal> {
+    pub const fn finish(self) -> Result<(), NativeTaskRefusal> {
         if self.0.is_empty() {
             Ok(())
         } else {

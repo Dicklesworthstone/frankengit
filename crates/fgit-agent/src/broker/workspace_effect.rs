@@ -916,10 +916,10 @@ impl StartedWorkspaceEffect {
         outcome: WorkspaceEffectOutcome,
     ) -> Result<WorkspaceEffectReceipt, WorkspaceCompletionRefused> {
         let before =
-            if self.obligation.receipt().input_commitment != self.request.input_commitment() {
-                Err(WorkspaceEffectRefusal::OutputBinding)
-            } else {
+            if self.obligation.receipt().input_commitment == self.request.input_commitment() {
                 outcome.validate(&self.request)
+            } else {
+                Err(WorkspaceEffectRefusal::OutputBinding)
             }
             .and_then(|()| {
                 self.journal

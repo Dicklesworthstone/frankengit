@@ -429,7 +429,7 @@ fn recovered_abort_rejects_malformed_request_kind_receipt_and_lifecycle_evidence
                 record.reconciliation_evidence = Some(crate::ReconciliationEvidence {
                     downstream_idempotency: fgit_resource::DownstreamIdempotency::Strong,
                     transitions: Vec::new(),
-                })
+                });
             }
             12 => record.accepted_at = LogicalTime::new(101),
             13 => record.obligation_state = ObligationState::Aborted,
@@ -683,7 +683,7 @@ fn recovered_abort_only_its_complete_exact_frame_can_confirm_the_candidate_tail(
             "partial frame {end} cannot establish the resulting durable inventory"
         );
     }
-    let mut complete = bytes.clone();
+    let mut complete = bytes;
     complete.extend_from_slice(prepared.frame());
     assert!(
         RecoveredEffectJournal::decode(&fixture.run, &complete, Some(prepared.after_position()))

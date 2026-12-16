@@ -292,7 +292,7 @@ fn read_commitments(input: &mut Input<'_>) -> Result<Vec<[u8; 32]>, NativeTaskRe
     Ok(values)
 }
 
-fn channel_code(channel: RetrievalChannel) -> u8 {
+const fn channel_code(channel: RetrievalChannel) -> u8 {
     match channel {
         RetrievalChannel::Exact => 1,
         RetrievalChannel::Lexical => 2,
@@ -307,7 +307,7 @@ fn channel_code(channel: RetrievalChannel) -> u8 {
     }
 }
 
-fn read_channel(code: u8) -> Result<RetrievalChannel, NativeTaskRefusal> {
+const fn read_channel(code: u8) -> Result<RetrievalChannel, NativeTaskRefusal> {
     match code {
         1 => Ok(RetrievalChannel::Exact),
         2 => Ok(RetrievalChannel::Lexical),

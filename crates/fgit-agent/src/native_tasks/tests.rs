@@ -515,7 +515,7 @@ fn native_lock_child() {
     let expected_busy = std::env::var_os("FGIT_NATIVE_TASK_TEST_BUSY").unwrap() == "1";
     let result = f.open(None, &live);
     if expected_busy {
-        assert!(matches!(result, Err(NativeTaskRefusal::Busy)))
+        assert!(matches!(result, Err(NativeTaskRefusal::Busy)));
     } else {
         assert!(result.is_ok());
     }
@@ -586,7 +586,7 @@ fn native_inherited_descriptor_child() {
         std::io::stdout().flush()?;
         std::io::stdin().read_exact(&mut [0u8; 1])
     })();
-    std::process::exit(if result.is_ok() { 0 } else { 1 });
+    std::process::exit(i32::from(result.is_err()));
 }
 
 #[cfg(unix)]
@@ -780,7 +780,13 @@ mod directory_binding {
                 store.verify_directory_binding(&f.path),
                 Err(NativeTaskRefusal::Path)
             );
-            assert_no_claim_write(&mut store, &request, &run, &[journal.clone()], &before);
+            assert_no_claim_write(
+                &mut store,
+                &request,
+                &run,
+                std::slice::from_ref(&journal),
+                &before,
+            );
             fs::set_permissions(
                 target,
                 fs::Permissions::from_mode(if directory { 0o700 } else { 0o600 }),

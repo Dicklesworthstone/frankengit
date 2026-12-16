@@ -660,7 +660,7 @@ impl CurrentAuthorityRevocationCheckedEffectBroker {
             return Err(RefTransactionEffectRefusal::Binding);
         }
         self.inner
-            .record_ref_transaction_start(authorization.authorization());
+            .record_ref_transaction_start(&authorization.authorization());
         self.dispatch_authorizations.push(authorization);
         pending.started = authorization;
         Ok(authorization)
@@ -758,7 +758,7 @@ impl CurrentAuthorityRevocationCheckedEffectBroker {
         match raw.start(&request.cost) {
             Ok(raw) => {
                 self.inner
-                    .record_ref_transaction_start(started.authorization());
+                    .record_ref_transaction_start(&started.authorization());
                 self.dispatch_authorizations.push(started);
                 Ok(PendingRefTransactionSubmission {
                     run: self.run.clone(),
@@ -783,7 +783,7 @@ impl CurrentAuthorityRevocationCheckedEffectBroker {
                 reason,
             }) => {
                 self.inner
-                    .record_ref_transaction_start(started.authorization());
+                    .record_ref_transaction_start(&started.authorization());
                 self.dispatch_authorizations.push(started);
                 Err(RefTransactionStartRefused::AfterStart {
                     pending: Box::new(PendingRefTransactionSubmission {
