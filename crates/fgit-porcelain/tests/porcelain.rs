@@ -1070,7 +1070,7 @@ fn cli_compat_hardening_chained_cwd_double_dash_author_and_config_flags() {
         Err(PorcelainError::InvalidArguments { .. })
     ));
 
-    // 5. Duplicate `--force-with-lease` and unsafe implicit clone dirs refuse.
+    // 5. Duplicate `--force-with-lease` and untrusted implicit clone dirs refuse.
     assert!(matches!(
         run_git_command(
             &[
