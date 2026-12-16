@@ -17,7 +17,11 @@
 #      with accepted twins) and schema/log completeness (every required field).
 #
 # Usage:
-#   FG_BIN=/abs/path/to/fg bash scripts/e2e/suites/storage/estimate_footprint.sh
+#   Use the pinned offline oracle with a prepared cache or local mirrors.
+#   ESTIMATE_REPOS filters by comma-separated names. EST-007 requires
+#   asupersync and the accuracy checks also require an admitted repository.
+#   ESTIMATE_LOCAL_MIRRORS=/path/to/local/repos FG_BIN=/abs/path/to/fg \
+#     bash scripts/e2e/suites/storage/estimate_footprint.sh
 #   ESTIMATE_MIRROR_ROOT=/path/to/mirrors FG_BIN=/abs/path/to/fg \
 #     bash scripts/e2e/suites/storage/estimate_footprint.sh
 set -euo pipefail
@@ -30,7 +34,7 @@ fge_init storage-estimate-footprint
 fge_kind e2e-binary
 fge_context bead "frankengit-epic-zy8q.47"
 fge_context evidence_class "e2e_binary_storage_estimate"
-fge_context non_claim "Measures fg estimate --json against live fg import and fg index build genesis across all 12 pinned repositories in scripts/bench/amplification_ladder.tsv plus read-only unwritable source+TMPDIR and paired CLI refusal checks; SHA-256 and delta-header edge cases are covered in fgit-node unit tests."
+fge_context non_claim "Measures fg estimate against import and the actual genesis index coverage on the selected SHA-1 ladder entries. A filtered run covers only its selection. A partial index cannot establish full index size."
 
 fge_phase setup
 FG_BIN="${FG_BIN:-}"
@@ -38,7 +42,7 @@ fge_assert_cmd EST-001 "FG_BIN names an executable prebuilt fg binary" \
   test -n "$FG_BIN" -a -x "$FG_BIN"
 fge_context binary_sha256 "$(sha256sum "$FG_BIN" | awk '{print $1}')"
 
-HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 fge_context repo_sha "$HEAD_SHA"
 
 WORK="$(fge_tempdir storage-estimate-footprint)"
@@ -68,13 +72,14 @@ PYTHONDONTWRITEBYTECODE=1 \
 python3 - <<'PY' >"$DRIVER_LOG" 2>&1
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -91,8 +96,24 @@ LOG_NDJSON = Path(os.environ["LOG_NDJSON"])
 SUMMARY_JSON = Path(os.environ["SUMMARY_JSON"])
 REPO_FILTER = {r.strip() for r in os.environ.get("ESTIMATE_REPOS", "").split(",") if r.strip()}
 
-GIT_BIN, GIT_VER, ORACLE_MATCHED = al.resolve_git_bin(REPO_ROOT, os.environ.get("GIT_ORACLE_BIN"))
-GIT_EXEC = al.git_env_for_bin(GIT_BIN).get("GIT_EXEC_PATH")
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.default_int_handler)
+if os.environ.get("FGIT_GIT_ORACLE_BIN"):
+    raise RuntimeError("custom Git is not permitted for offline replay")
+oracle_dir = tempfile.TemporaryDirectory(prefix="fg-estimate-oracle-")
+oracle = al.PinnedGit(REPO_ROOT, Path(oracle_dir.name), "")
+revision, dirty = oracle.metadata()
+if revision != HEAD_SHA:
+    raise RuntimeError("source revision changed during oracle setup")
+version = al.capture([*oracle.file_command(oracle.work), "--version"], timeout=30)
+version.check_returncode()
+GIT_VER = version.stdout.decode().strip()
+pin = oracle.identity["pin"]
+matched = (pin, GIT_VER.removeprefix("git version ")) in al.load_oracle_pins(REPO_ROOT)
+if not matched:
+    raise RuntimeError(f"pinned Git installation returned an unexpected version: {GIT_VER}")
+LOCAL_MIRRORS = Path(os.environ.get("ESTIMATE_LOCAL_MIRRORS", "/data/projects"))
+binary_sha256 = al.digest(Path(FG_BIN))
 
 TENANT = "11" * 16
 REPO_ID = "22" * 16
@@ -145,7 +166,8 @@ def pct_error(predicted: int, actual: int) -> float:
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 1800) -> tuple[subprocess.CompletedProcess[str], int]:
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    result = al.capture(cmd, env=env, timeout=timeout, terminate_grace=5)
+    proc = subprocess.CompletedProcess(cmd, result.returncode, result.stdout.decode(), result.stderr.decode())
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return proc, elapsed_ms
 
@@ -183,9 +205,12 @@ def detect_import_refusal_cause(stderr: str, stdout: str) -> str:
     return al.parse_import_refusal_cause(stdout, stderr)
 
 
-ladder = dpr.load_ladder(REPO_ROOT / "scripts/bench/amplification_ladder.tsv")
+ladder = al.load_manifest(REPO_ROOT / "scripts/bench/amplification_ladder.tsv")
 if REPO_FILTER:
-    ladder = [row for row in ladder if row["repo"] in REPO_FILTER]
+    missing = REPO_FILTER - {row.repo for row in ladder}
+    if missing:
+        raise RuntimeError(f"unknown ladder repositories: {sorted(missing)}")
+    ladder = [row for row in ladder if row.repo in REPO_FILTER]
 if not ladder:
     raise RuntimeError("no ladder repositories selected")
 
@@ -202,14 +227,16 @@ all_admitted_within_5pct = True
 all_objects_within_0_5pct = True
 all_over_bound_matched = True
 
-thiserror_mirror: Path | None = None
+sources = {}
+readonly_row = next((row for row in ladder if row.repo == "thiserror"), ladder[0])
 
 for row in ladder:
-    repo = row["repo"]
-    commit = row["pinned_commit"]
-    mirror = dpr.materialize_mirror(row, MIRROR_ROOT, GIT_BIN, GIT_EXEC)
-    if repo == "thiserror":
-        thiserror_mirror = mirror
+    repo = row.repo
+    commit = row.pinned_commit
+    mirror, size, stats = al.prepared_source(oracle, GIT_VER, row, MIRROR_ROOT, LOCAL_MIRRORS, MIRROR_ROOT)
+    sources[repo] = dict(commit=commit, pack_sha256=stats["pack_sha256"], packed_bytes=size)
+    if row == readonly_row:
+        ro_source_base = mirror
 
     est_proc, est_ms = run_cmd([FG_BIN, "estimate", str(mirror), "--json"])
     if est_proc.returncode != 0:
@@ -217,6 +244,11 @@ for row in ladder:
             f"fg estimate failed on {repo} (rc={est_proc.returncode}): {est_proc.stderr}"
         )
     est = json.loads(est_proc.stdout)
+    al.storage_prediction(est, stats["objects"], size, stats["by_kind"]["commit"], stats["expanded_bytes"])
+    if est["objects"]["by_kind"] != stats["by_kind"] or est["refs"] != 1:
+        raise RuntimeError(f"estimate differs from the single-ref source for {repo}")
+    if row == readonly_row:
+        expected_readonly = est
     for k in REQUIRED_ESTIMATE_KEYS:
         if k not in est:
             schema_valid = False
@@ -263,6 +295,7 @@ for row in ladder:
         )
         if imp_proc.returncode != 0:
             raise RuntimeError(f"fg import failed on admitted repo {repo}: {imp_proc.stderr}")
+        al.import_refusal(imp_proc)
 
         pre_idx_measured = al.measure_storage_root(storage_root)
         actual_without_index = sum(c.apparent_bytes for c in pre_idx_measured.values())
@@ -280,10 +313,14 @@ for row in ladder:
                 DEFAULT_INDEX_NAME,
             ]
         )
-        if idx_proc.returncode != 0:
-            raise RuntimeError(f"fg index build failed on {repo}: {idx_proc.stderr}")
-
-        post_idx_measured = al.measure_storage_root(storage_root)
+        index_outcome, reason, coverage = al.index_result(idx_proc, commit)
+        if coverage is None:
+            raise RuntimeError(f"fg index build refused on {repo}: {reason}")
+        post_idx_measured, audit = al.audited_storage(
+            row, Path(FG_BIN), storage_root, obj_count, expanded_bytes, 1800,
+            json.loads(idx_proc.stdout)["snapshot_token"],
+        )
+        sources[repo].update(source_audit=audit, index_outcome=index_outcome, index_coverage=coverage)
         actual_objects = post_idx_measured["objects"].apparent_bytes
         actual_authority = post_idx_measured["authority_db"].apparent_bytes
         actual_derived_index = post_idx_measured["derived_index"].apparent_bytes
@@ -333,6 +370,8 @@ for row in ladder:
                     "expanded_bytes": expanded_bytes,
                     "packed_bytes": packed_bytes,
                     "component": comp_name,
+                    "index_outcome": index_outcome,
+                    "index_coverage": coverage,
                     "predicted_bytes": pred_b,
                     "actual_bytes": act_b,
                     "error_pct": err,
@@ -345,6 +384,8 @@ for row in ladder:
         admitted_results.append(
             {
                 "repo": repo,
+                "index_outcome": index_outcome,
+                "index_coverage": coverage,
                 "objects_err_pct": obj_err,
                 "total_without_index_err_pct": no_idx_err,
                 "total_with_index_err_pct": with_idx_err,
@@ -381,6 +422,7 @@ for row in ladder:
                 "--json",
             ]
         )
+        al.import_refusal(imp_proc)
         observed_cause = detect_import_refusal_cause(imp_proc.stderr, imp_proc.stdout)
         cause_matched = (
             imp_proc.returncode != 0
@@ -428,7 +470,6 @@ for row in ladder:
         )
 
 # AC5: Read-only run with unwritable source AND unwritable TMPDIR + before/after recursive digest.
-ro_source_base = thiserror_mirror or dpr.materialize_mirror(ladder[0], MIRROR_ROOT, GIT_BIN, GIT_EXEC)
 ro_source = WORK / "readonly-source"
 ro_tmp = WORK / "readonly-tmp"
 shutil.copytree(ro_source_base, ro_source)
@@ -447,7 +488,11 @@ try:
     ro_rc = ro_proc.returncode
     if ro_rc == 0:
         ro_parsed = json.loads(ro_proc.stdout)
-        ro_json_ok = ro_parsed.get("schema") == "frankengit.estimate.v1" and ro_parsed["objects"]["count"] > 0
+        ro_json_ok = (
+            ro_parsed.get("schema") == "frankengit.estimate.v1" and ro_parsed["objects"]["count"] > 0
+            and {k: v for k, v in ro_parsed.items() if k != "elapsed_ms"}
+            == {k: v for k, v in expected_readonly.items() if k != "elapsed_ms"}
+        )
 finally:
     chmod_tree(ro_source, add_write=True)
     chmod_tree(ro_tmp, add_write=True)
@@ -459,7 +504,8 @@ log_records.append(
     {
         "sha": HEAD_SHA,
         "repo": "readonly_invariance",
-        "commit": ladder[0]["pinned_commit"],
+        "commit": readonly_row.pinned_commit,
+        "source_repo": readonly_row.repo,
         "object_format": "sha1",
         "objects": 0,
         "expanded_bytes": 0,
@@ -543,6 +589,10 @@ for name, rc, parsed, ms in (
         }
     )
 
+if oracle.metadata()[0] != revision or al.digest(Path(FG_BIN)) != binary_sha256:
+    raise RuntimeError("source revision or fg binary changed during measurement")
+oracle_dir.cleanup()
+
 # Write NDJSON log and validate every row carries all 14 required fields.
 all_log_fields_present = True
 with LOG_NDJSON.open("w", encoding="utf-8") as fh:
@@ -555,7 +605,12 @@ with LOG_NDJSON.open("w", encoding="utf-8") as fh:
 summary = {
     "head_sha": HEAD_SHA,
     "git_version": GIT_VER,
-    "oracle_pin_matched": ORACLE_MATCHED,
+    "oracle_pin_matched": matched,
+    "git_provenance": oracle.identity,
+    "fg_sha256": binary_sha256,
+    "dirty": dirty,
+    "sources": sources,
+    "readonly_repo": readonly_row.repo,
     "ladder_count": len(ladder),
     "admitted_count": len(admitted_results),
     "over_bound_count": len(over_bound_results),

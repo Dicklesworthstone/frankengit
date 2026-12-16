@@ -67,6 +67,10 @@ In a `predicted` row, `components.objects.apparent_bytes` and `a_obj` use the fo
 
 PERF-010 captures the estimate before each import. Its `predicted_minus_imported_bytes` compares the forecast without lexical indexing to the complete closed import. A positive value means the estimate was high. The measured ratio still uses the entire packed Git object directory, while the ladder denominator above is the pack file alone.
 
+The `scripts/e2e/suites/storage/estimate_footprint.sh` suite uses the same verified offline source and checks the estimate against it before comparing native import and index sizes. Set `ESTIMATE_MIRROR_ROOT` to a prepared cache or `ESTIMATE_LOCAL_MIRRORS` to a directory of local mirrors for missing entries. Missing sources fail without a network fetch. The suite records each pack digest, audit and index coverage. Its post-build error includes the bytes of an actual partial build when files were omitted. Only complete builds can establish a full-index footprint.
+
+Omit `ESTIMATE_REPOS` to run all 12 repositories. For a focused check, include both an admitted repository and the above-limit input, for example `ESTIMATE_REPOS=thiserror,asupersync`. The same error bounds and refusal checks apply to the selection.
+
 ## 2. Baseline Results (`c9fec6f14`)
 
 All 12 manifest rows plus the combined `many_small_repositories_set` aggregate row are recorded in [`docs/evidence/amplification-ladder-2026-12-10.ndjson`](evidence/amplification-ladder-2026-12-10.ndjson):
