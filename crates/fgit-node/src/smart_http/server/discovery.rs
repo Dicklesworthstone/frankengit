@@ -358,15 +358,18 @@ pub(super) fn authenticate_routes<'a>(
                     profile.timeout,
                     GitDaemonSessionWorkScaling::FLAT,
                 );
-                let (ownership, access) =
-                    super::access::read_live_access_context(profile, &deadline)?;
-                if !evaluate_repository_access(
-                    ownership.as_ref(),
-                    access.as_ref(),
-                    Some(grant.principal),
-                    AccessRequirement::Read,
-                )
-                .is_allowed()
+                let (ownership, access, owner_account) =
+                    super::access::read_live_access_and_owner_context(profile, &deadline)?;
+                if owner_account
+                    .as_ref()
+                    .is_some_and(|owner| owner.lifecycle.is_deleted())
+                    || !evaluate_repository_access(
+                        ownership.as_ref(),
+                        access.as_ref(),
+                        Some(grant.principal),
+                        AccessRequirement::Read,
+                    )
+                    .is_allowed()
                 {
                     continue;
                 }

@@ -264,6 +264,26 @@ fn http_raw(
     extra_headers: &str,
     body: Option<&str>,
 ) -> RawHttpResponse {
+    http_raw_bytes(
+        addr,
+        method,
+        path,
+        bearer,
+        content_type,
+        extra_headers,
+        body.map(str::as_bytes),
+    )
+}
+
+fn http_raw_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    content_type: Option<&str>,
+    extra_headers: &str,
+    body: Option<&[u8]>,
+) -> RawHttpResponse {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -271,7 +291,7 @@ fn http_raw(
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let payload = body.unwrap_or("");
+    let payload = body.unwrap_or(&[]);
     let auth_line = match bearer {
         Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
         None => String::new(),
@@ -280,17 +300,20 @@ fn http_raw(
         Some(ct) => format!("Content-Type: {ct}\r\n"),
         None => String::new(),
     };
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_line}{ct_line}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+    let head_bytes = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{auth_line}{ct_line}{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
         addr.port(),
         payload.len()
     );
-    stream.write_all(request.as_bytes()).unwrap();
-    stream.flush().unwrap();
+    let _ = stream.write_all(head_bytes.as_bytes());
+    if !payload.is_empty() {
+        let _ = stream.write_all(payload);
+    }
+    let _ = stream.flush();
     let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .unwrap_or_else(|err| panic!("http_raw read_to_end failed on {method} {path}: {err}"));
+    stream.read_to_end(&mut raw).unwrap_or_else(|err| {
+        panic!("http_raw_bytes read_to_end failed on {method} {path}: {err}")
+    });
     let text = String::from_utf8_lossy(&raw).into_owned();
     let status = text
         .lines()
@@ -1898,4 +1921,765 @@ fn private_repositories_enforce_privacy_collaborators_and_same_publication_flip_
 #[test]
 fn private_repositories_enforce_privacy_collaborators_and_same_publication_flip_sha256() {
     run_private_repositories_matrix(GitHashAlgorithm::Sha256, "sha256");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_deleted_discovery_leaks()
+ {
+    use std::io::Cursor;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use fgit_forge::AggregateVersion;
+    use fgit_node::DeprovisionPrincipalRequest;
+    use fgit_node::TRUSTED_WORKFLOW_ARTIFACT_TRUST;
+    use fgit_node::plane_channel::{
+        MAX_SIGNED_FRAME_BYTES, PLANE_CHANNEL_VERSION, PlaneChannelConfig, PlaneMessage,
+        RevokeAgentCredentialIntent,
+    };
+    use fgit_object_fabric::artifact::storage::{
+        ArtifactOperation, ArtifactScope, LocalArtifactStore,
+    };
+    use fgit_object_fabric::{ArtifactIdentity, ArtifactPayloadKind, MediaType, RetentionProfile};
+    use fgit_types::{Digest, DigestAlgorithmId, DigestBytes};
+
+    const FILE_AUTH_REPO: RepositoryId = RepositoryId::from_bytes([0x23; 16]);
+    const FILE_AUTH_ROUTE: &str = "/acme/file-auth-repo.git";
+    const AGENT_ALICE: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
+    const PRIV_ARTIFACT_CANARY: &[u8] = b"PRIVATE_WORKFLOW_ARTIFACT_CANARY_8822";
+    const PUB_ARTIFACT_CANARY: &[u8] = b"HIDDEN_REF_ARTIFACT_CANARY_9911";
+
+    let dir = TempDir::new("hardening-audit").unwrap();
+    let format = GitHashAlgorithm::Sha1;
+    let now = now_secs();
+
+    // 1. Shared identity authority with owner Alice (1), collaborator Bob (2),
+    //    collaborator Carol (3), and non-collaborator stranger Dave (4).
+    let id_node = init_serving_node(&dir.path().join("id"), IDENTITY_REPO, format, None, None);
+    let (_pat_alice_base, ssh_alice, _) =
+        create_account_with_pat_and_ssh(&id_node, 1, ALICE, "alice", 0x61);
+    let (_pat_bob_base, _ssh_bob, _) =
+        create_account_with_pat_and_ssh(&id_node, 2, BOB, "bob", 0x62);
+    let (_pat_carol_base, _ssh_carol, _) =
+        create_account_with_pat_and_ssh(&id_node, 3, CAROL, "carol", 0x63);
+    let (_pat_dave_base, ssh_dave, _) =
+        create_account_with_pat_and_ssh(&id_node, 4, DAVE, "dave", 0x64);
+
+    // Issue artifact-read-capable canonical PATs for Alice (owner), Bob (Read collaborator on public),
+    // and Dave (authenticated stranger on both public and private).
+    let id_req = id_node.request_context();
+    let mint_art_pat = |num: u64, tag: &str| -> String {
+        let issued = id_node
+            .runtime()
+            .block_on(id_node.create_account_token_in(
+                &id_req,
+                &op_session(ADMIN, tag),
+                CreateAccountTokenRequest {
+                    account_number: AccountNumber::try_new(num).unwrap(),
+                    explicit_number: None,
+                    scopes: vec![
+                        "read".into(),
+                        "receive".into(),
+                        "issues-read".into(),
+                        "issues-write".into(),
+                        "artifact-read".into(),
+                    ],
+                    ref_scope_spec: String::new(),
+                    expires_at: None,
+                    label: tag.to_owned(),
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            issued.outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        issued.raw_token
+    };
+    let pat_alice = mint_art_pat(1, "art-pat-alice");
+    let pat_bob = mint_art_pat(2, "art-pat-bob");
+    let pat_dave = mint_art_pat(4, "art-pat-dave");
+
+    // Assign canonical ownership of PRIVATE_REPO, PUBLIC_REPO, and FILE_AUTH_REPO to Alice.
+    for (repo_id, route, key) in [
+        (PRIVATE_REPO, PRIVATE_ROUTE, "own-priv"),
+        (PUBLIC_REPO, PUBLIC_ROUTE, "own-pub"),
+        (FILE_AUTH_REPO, FILE_AUTH_ROUTE, "own-file"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.assign_repository_owner_in(
+                &id_req,
+                &op_session(ADMIN, key),
+                repo_id,
+                AccountNumber::FIRST,
+                route.into(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    // Flip PUBLIC_REPO -> Public; keep PRIVATE_REPO and FILE_AUTH_REPO fail-closed Private.
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.set_repository_visibility_in(
+            &id_req,
+            &op_session(ALICE, "vis-pub"),
+            PUBLIC_REPO,
+            RepositoryVisibility::Public,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    // Grant Bob explicit Read collaborator on PUBLIC_REPO, and Carol Write collaborator on PRIVATE_REPO.
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.grant_repository_collaborator_in(
+            &id_req,
+            &op_session(ALICE, "grant-bob-pub-read"),
+            PUBLIC_REPO,
+            AccountNumber::try_new(2).unwrap(),
+            CollaboratorPermission::Read,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.grant_repository_collaborator_in(
+            &id_req,
+            &op_session(ALICE, "grant-carol-priv-write"),
+            PRIVATE_REPO,
+            AccountNumber::try_new(3).unwrap(),
+            CollaboratorPermission::Write,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+
+    // 2. Write real 0600 Ed25519 plane key ring bound to TENANT + PRIVATE_REPO.
+    let plane_key = DsseEd25519SigningKey::from_seed([0x77; 32]);
+    let wrong_plane_key = DsseEd25519SigningKey::from_seed([0x78; 32]);
+    let plane_keys_path = dir.path().join("plane.keys");
+    let plane_keys_body = format!(
+        "frankengit-plane-keys-v1 {} {}\nplane-k1 {} {} {} revoke_agent_credential\n",
+        hex_bytes(TENANT.as_bytes()),
+        hex_bytes(PRIVATE_REPO.as_bytes()),
+        hex_bytes(plane_key.verifying_key().as_bytes()),
+        now.saturating_sub(60),
+        now + 3_600,
+    );
+    fs::write(&plane_keys_path, plane_keys_body).unwrap();
+    fs::set_permissions(&plane_keys_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 3. Provision PRIVATE_REPO (with plane channel + workflow artifacts), PUBLIC_REPO
+    //    (with workflow artifacts), and FILE_AUTH_REPO (with file-based hex64 token).
+    let priv_art_root = dir.path().join("priv-artifacts");
+    let pub_art_root = dir.path().join("pub-artifacts");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&priv_art_root)
+        .unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&pub_art_root)
+        .unwrap();
+
+    let (mut private_node, _) = OneNode::init(
+        NodeConfig::new(dir.path().join("priv"), TENANT, PRIVATE_REPO)
+            .with_object_format(format)
+            .with_http_protection_admin()
+            .with_workflow_artifact_root(priv_art_root.clone())
+            .with_plane_channel(PlaneChannelConfig {
+                keys_file: plane_keys_path,
+                staging_root: None,
+            }),
+    )
+    .unwrap();
+    private_node.bring_into_service_at_current_head().unwrap();
+
+    let (mut public_node, _) = OneNode::init(
+        NodeConfig::new(dir.path().join("pub"), TENANT, PUBLIC_REPO)
+            .with_object_format(format)
+            .with_http_protection_admin()
+            .with_workflow_artifact_root(pub_art_root.clone()),
+    )
+    .unwrap();
+    public_node.bring_into_service_at_current_head().unwrap();
+
+    let file_auth_node = init_serving_node(
+        &dir.path().join("file-auth"),
+        FILE_AUTH_REPO,
+        format,
+        None,
+        None,
+    );
+
+    // Store real verified workflow artifacts in BOTH repositories.
+    let store_artifact = |root: &Path, node: &OneNode, payload: &[u8]| -> String {
+        let scope = ArtifactScope::new(
+            TENANT,
+            node.repository_id(),
+            node.repository_incarnation_id(),
+            TRUSTED_WORKFLOW_ARTIFACT_TRUST,
+        )
+        .unwrap();
+        let store = LocalArtifactStore::open(root, scope).unwrap();
+        let digest = Digest::new(
+            DigestAlgorithmId::try_new(2).unwrap(),
+            DigestBytes::try_new(&sha256_digest(payload)).unwrap(),
+        );
+        let identity = ArtifactIdentity::new(
+            digest,
+            payload.len() as u64,
+            MediaType::parse("text/plain").unwrap(),
+            ArtifactPayloadKind::CiArtifact,
+            None,
+            None,
+            None,
+            RetentionProfile::HotEphemeral {
+                ttl_seconds: 86_400,
+            },
+        );
+        store
+            .put_reader(
+                &identity,
+                &mut Cursor::new(payload),
+                &ArtifactOperation::new(4096, Duration::from_secs(10), &|| true).unwrap(),
+            )
+            .unwrap();
+        hex_bytes(digest.bytes().as_bytes())
+    };
+    let priv_art_id = store_artifact(&priv_art_root, &private_node, PRIV_ARTIFACT_CANARY);
+    let pub_art_id = store_artifact(&pub_art_root, &public_node, PUB_ARTIFACT_CANARY);
+
+    // Issue two sponsored agent credentials on private_node:
+    // - alice_agent: revoked via valid signed plane-channel POST (permitted twin)
+    // - carol_agent: deprovisioned via shared identity_authority (verifies inspect_agent_sponsor_in + routing::with_identity_authority)
+    let priv_req = private_node.request_context();
+    for (num, principal, handle) in [(1_u64, ALICE, "alice"), (3_u64, CAROL, "carol")] {
+        let (_, out) = private_node
+            .runtime()
+            .block_on(private_node.admit_account_durable_in(
+                &priv_req,
+                &op_session(ADMIN, &format!("local-acct-{num}")),
+                &AccountCommand {
+                    number: AccountNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.into(),
+                        },
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    let alice_agent = private_node
+        .runtime()
+        .block_on(private_node.create_account_agent_credential_in(
+            &priv_req,
+            &op_session(ALICE, "alice-agent-issue"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::FIRST,
+                agent_principal: AGENT_ALICE,
+                issued_at: now.saturating_sub(10),
+                expires_at: now + 3_600,
+                operations: ISSUES_READ,
+                source_scope: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        alice_agent.outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let carol_agent = private_node
+        .runtime()
+        .block_on(private_node.create_account_agent_credential_in(
+            &priv_req,
+            &op_session(CAROL, "carol-agent-issue"),
+            CreateAccountAgentCredentialRequest {
+                account_number: AccountNumber::try_new(3).unwrap(),
+                agent_principal: AGENT_CAROL,
+                issued_at: now.saturating_sub(10),
+                expires_at: now + 3_600,
+                operations: ISSUES_READ,
+                source_scope: None,
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        carol_agent.outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    drop(priv_req);
+
+    // File-based hex64 credential for Alice on FILE_AUTH_REPO.
+    let file_hex_token = "a".repeat(64);
+    let file_creds_path = dir.path().join("file_auth.creds");
+    let file_creds_body = format!(
+        "frankengit-http-credentials-v1 {} {} {}\n{} {} read\n",
+        hex_bytes(TENANT.as_bytes()),
+        hex_bytes(FILE_AUTH_REPO.as_bytes()),
+        hex_bytes(file_auth_node.repository_incarnation_id().as_bytes()),
+        hex_bytes(&sha256_digest(file_hex_token.as_bytes())),
+        hex_bytes(ALICE.as_bytes()),
+    );
+    fs::write(&file_creds_path, file_creds_body).unwrap();
+    fs::set_permissions(&file_creds_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Start live multi-repo HTTP listener (note: identity_authority is attached ONLY via
+    // HttpRepositoryRoute::with_identity_authority — proving routing.rs rebuilds profile.nodes!).
+    let id_cfg = IdentityAuthorityConfig::for_node(&id_node);
+    let services = HttpRepositoryServices {
+        receive: true,
+        issues: true,
+        outcomes: true,
+        pulls: true,
+        source: true,
+    };
+    let route_private =
+        HttpRepositoryRoute::try_new_canonical(PRIVATE_ROUTE.into(), &private_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_public =
+        HttpRepositoryRoute::try_new_canonical(PUBLIC_ROUTE.into(), &public_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_file_auth = HttpRepositoryRoute::try_new(
+        FILE_AUTH_ROUTE.into(),
+        &file_auth_node,
+        &file_creds_path,
+        services,
+    )
+    .unwrap()
+    .with_identity_authority(id_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        let res = private_node.serve_http_repositories_until_stopped(
+            &listener,
+            4,
+            vec![route_private, route_public, route_file_auth],
+            &|| Ok(stop_srv.load(Ordering::Acquire)),
+        );
+        let _ = private_node.shutdown();
+        let _ = public_node.shutdown();
+        let _ = file_auth_node.shutdown();
+        res
+    });
+
+    // =========================================================================
+    // 1. Plane channel non-empty body existence oracle on Private repo
+    //    + valid Ed25519-signed permitted twin!
+    // =========================================================================
+    let valid_plane_msg = PlaneMessage {
+        channel_version: PLANE_CHANNEL_VERSION,
+        tenant_id: TENANT,
+        repository_id: PRIVATE_REPO,
+        key_id: "plane-k1".to_owned(),
+        sequence: 1,
+        issued_at: now.saturating_sub(5),
+        expires_at: now + 300,
+        intent_kind: "revoke_agent_credential".to_owned(),
+        intent_body: RevokeAgentCredentialIntent {
+            actor: ALICE,
+            credential_id: alice_agent.credential_id,
+            expected_version: AggregateVersion::FIRST,
+        }
+        .encode(),
+        staged_file: None,
+    };
+    let wrong_sig_frame = valid_plane_msg.sign_frame(&wrong_plane_key).unwrap();
+    let oversized_frame = vec![0x42_u8; MAX_SIGNED_FRAME_BYTES + 1];
+
+    for (label, probe_body) in [
+        (
+            "unsigned non-empty body",
+            b"unsigned-plane-probe".as_slice(),
+        ),
+        ("wrong-key signed frame", wrong_sig_frame.as_slice()),
+        ("oversized frame body", oversized_frame.as_slice()),
+    ] {
+        let priv_resp = http_raw_bytes(
+            addr,
+            "POST",
+            &format!("{PRIVATE_ROUTE}/api/v1/plane/intent"),
+            None,
+            Some("application/octet-stream"),
+            "",
+            Some(probe_body),
+        );
+        let absent_resp = http_raw_bytes(
+            addr,
+            "POST",
+            &format!("{ABSENT_ROUTE}/api/v1/plane/intent"),
+            None,
+            Some("application/octet-stream"),
+            "",
+            Some(probe_body),
+        );
+        assert_eq!(
+            priv_resp.status, 401,
+            "plane probe ({label}) must return 401, got {}: {}",
+            priv_resp.status, priv_resp.body
+        );
+        assert_eq!(
+            priv_resp.raw,
+            absent_resp.raw,
+            "plane channel existence oracle on {label}:\nPRIVATE:\n{}\nABSENT:\n{}",
+            String::from_utf8_lossy(&priv_resp.raw),
+            String::from_utf8_lossy(&absent_resp.raw),
+        );
+    }
+
+    // Permitted twin: validly Ed25519-signed plane frame succeeds on Private repo!
+    let valid_plane_frame = valid_plane_msg.sign_frame(&plane_key).unwrap();
+    let plane_ok = http_raw_bytes(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/api/v1/plane/intent"),
+        None,
+        Some("application/octet-stream"),
+        "",
+        Some(&valid_plane_frame),
+    );
+    assert_eq!(
+        plane_ok.status, 200,
+        "validly signed plane frame must succeed on private repo: {}",
+        plane_ok.body
+    );
+    assert!(
+        plane_ok.body.contains("\"outcome\":\"accepted\""),
+        "unexpected plane receipt: {}",
+        plane_ok.body
+    );
+
+    // =========================================================================
+    // 2. Hidden-ref workflow artifact non-disclosure on Private & Public repos
+    //    + owner & explicit Read collaborator permitted twins!
+    // =========================================================================
+    for suffix in [
+        format!("/api/v1/artifacts/{priv_art_id}"),
+        format!("/api/v1/artifacts/{priv_art_id}/content"),
+    ] {
+        for (actor, tok) in [
+            ("anonymous", None),
+            ("stranger_dave", Some(pat_dave.as_str())),
+        ] {
+            let priv_resp = http_raw(
+                addr,
+                "GET",
+                &format!("{PRIVATE_ROUTE}{suffix}"),
+                tok,
+                None,
+                "",
+                None,
+            );
+            let absent_resp = http_raw(
+                addr,
+                "GET",
+                &format!("{ABSENT_ROUTE}{suffix}"),
+                tok,
+                None,
+                "",
+                None,
+            );
+            assert_eq!(priv_resp.status, 401, "{actor} private artifact {suffix}");
+            assert_eq!(
+                priv_resp.raw, absent_resp.raw,
+                "{actor} private artifact oracle"
+            );
+            assert!(
+                !priv_resp
+                    .body
+                    .contains(std::str::from_utf8(PRIV_ARTIFACT_CANARY).unwrap())
+            );
+        }
+    }
+    // Public repo: anonymous MUST receive 401; authenticated stranger Dave (even with
+    // explicit `artifact-read` PAT scope!) MUST receive 403 and ZERO artifact bytes!
+    for suffix in [
+        format!("/api/v1/artifacts/{pub_art_id}"),
+        format!("/api/v1/artifacts/{pub_art_id}/content"),
+    ] {
+        let anon_pub_art = http_raw(
+            addr,
+            "GET",
+            &format!("{PUBLIC_ROUTE}{suffix}"),
+            None,
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            anon_pub_art.status, 401,
+            "anonymous public workflow artifact {suffix} must refuse 401: {}",
+            anon_pub_art.body
+        );
+        assert!(
+            !anon_pub_art
+                .body
+                .contains(std::str::from_utf8(PUB_ARTIFACT_CANARY).unwrap())
+        );
+
+        let dave_pub_art = http_raw(
+            addr,
+            "GET",
+            &format!("{PUBLIC_ROUTE}{suffix}"),
+            Some(&pat_dave),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            dave_pub_art.status, 403,
+            "stranger Dave on public workflow artifact {suffix} must refuse 403: {}",
+            dave_pub_art.body
+        );
+        assert!(
+            dave_pub_art.body.contains("artifact_read_not_granted"),
+            "unexpected refusal body: {}",
+            dave_pub_art.body
+        );
+        assert!(
+            !dave_pub_art
+                .body
+                .contains(std::str::from_utf8(PUB_ARTIFACT_CANARY).unwrap())
+        );
+    }
+    // Permitted twins: owner Alice & explicit Read collaborator Bob CAN read workflow artifacts!
+    for (actor, route, art_id, expected_canary, tok) in [
+        (
+            "owner_alice_public",
+            PUBLIC_ROUTE,
+            pub_art_id.as_str(),
+            PUB_ARTIFACT_CANARY,
+            pat_alice.as_str(),
+        ),
+        (
+            "read_collab_bob_public",
+            PUBLIC_ROUTE,
+            pub_art_id.as_str(),
+            PUB_ARTIFACT_CANARY,
+            pat_bob.as_str(),
+        ),
+        (
+            "owner_alice_private",
+            PRIVATE_ROUTE,
+            priv_art_id.as_str(),
+            PRIV_ARTIFACT_CANARY,
+            pat_alice.as_str(),
+        ),
+    ] {
+        let ok = http_raw(
+            addr,
+            "GET",
+            &format!("{route}/api/v1/artifacts/{art_id}/content"),
+            Some(tok),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            ok.status, 200,
+            "{actor} workflow artifact read: {}",
+            ok.body
+        );
+        assert_eq!(
+            ok.body.as_bytes(),
+            expected_canary,
+            "{actor} workflow artifact payload mismatch"
+        );
+    }
+
+    // =========================================================================
+    // 3. Deprovisioned agent sponsor oracle (`inspect_agent_sponsor_in` +
+    //    `HttpRepositoryRoute::with_identity_authority` node-lane rebuild!)
+    // =========================================================================
+    let carol_agent_before = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+        Some(&carol_agent.raw_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(
+        carol_agent_before.status, 200,
+        "carol agent permitted twin before deprovision: {}",
+        carol_agent_before.body
+    );
+
+    // Deprovision AGENT_CAROL in shared identity authority without restarting HTTP server.
+    let id_req = id_node.request_context();
+    let deprov = id_node
+        .runtime()
+        .block_on(id_node.deprovision_principal_in(
+            &id_req,
+            &op_session(ADMIN, "deprov-agent-carol"),
+            &DeprovisionPrincipalRequest {
+                target_principal: AGENT_CAROL,
+                reason: "audit deprovision".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(deprov.receipt.is_complete());
+    drop(id_req);
+
+    // After deprovisioning: BOTH non-agent routes (`/ui/`, which previously leaked 403!)
+    // and agent routes (`/api/v1/issues`) MUST return 401 byte-identical to absent!
+    for suffix in ["/ui/", "/api/v1/issues"] {
+        let priv_resp = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}{suffix}"),
+            Some(&carol_agent.raw_token),
+            None,
+            "",
+            None,
+        );
+        let absent_resp = http_raw(
+            addr,
+            "GET",
+            &format!("{ABSENT_ROUTE}{suffix}"),
+            Some(&carol_agent.raw_token),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            priv_resp.status, 401,
+            "deprovisioned agent on private {suffix} must return 401, got {}: {}",
+            priv_resp.status, priv_resp.body
+        );
+        assert_eq!(
+            priv_resp.raw, absent_resp.raw,
+            "deprovisioned agent existence oracle on {suffix}"
+        );
+    }
+
+    // =========================================================================
+    // 4. File-based credential discovery hides Deleted-owner repositories AND
+    //    SSH `authorize_account_ssh_key_in` returns NoBindingForKey (no oracle!)
+    //    for strangers probing a Deleted owner's Private repository.
+    // =========================================================================
+    let disc_before = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&file_hex_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(
+        disc_before.status, 200,
+        "file-based discovery permitted twin before owner delete: {}",
+        disc_before.body
+    );
+    assert!(disc_before.body.contains(FILE_AUTH_ROUTE));
+
+    // Close and delete Alice's account in shared identity authority (files still on disk).
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &op_session(ALICE, "del-alice-close"),
+            AccountNumber::FIRST,
+            now,
+            now + 3_600,
+            3_600,
+            "audit delete".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &op_session(ADMIN, "del-alice-commit"),
+            AccountNumber::FIRST,
+            now + 3_600,
+            sha256_digest(b"audit delete retention root"),
+            "audit delete".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+
+    // File-based discovery must immediately hide Deleted-owner FILE_AUTH_REPO!
+    let disc_after = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&file_hex_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(
+        disc_after.status, 401,
+        "file-based discovery must hide deleted-owner repo: {}",
+        disc_after.body
+    );
+    assert!(!disc_after.body.contains(FILE_AUTH_ROUTE));
+
+    // SSH on Deleted owner's Private repo: stranger Dave gets NoBindingForKey (no oracle!),
+    // while owner Alice still receives DeployKeyRefusal::Revoked!
+    assert_eq!(
+        id_node
+            .runtime()
+            .block_on(id_node.authorize_account_ssh_key_in(
+                &id_req,
+                &ssh_dave,
+                PRIVATE_REPO,
+                PRIVATE_REPO,
+                SshGitService::UploadPack,
+            )),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+        "stranger probing deleted owner's private repo over SSH must get NoBindingForKey"
+    );
+    assert_eq!(
+        id_node
+            .runtime()
+            .block_on(id_node.authorize_account_ssh_key_in(
+                &id_req,
+                &ssh_alice,
+                PRIVATE_REPO,
+                PRIVATE_REPO,
+                SshGitService::UploadPack,
+            )),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked)),
+        "deleted owner on own repo over SSH must still receive Revoked"
+    );
+    drop(id_req);
+
+    // Clean shutdown.
+    stop_flag.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server_handle.join().unwrap();
+    let _ = id_node.shutdown();
 }

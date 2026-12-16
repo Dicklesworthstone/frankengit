@@ -541,6 +541,18 @@ pub fn attenuate_scopes_to_read_only(scopes: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Filter a canonical token's scope list strictly to read-only scopes safe for
+/// a non-collaborator stranger on a canonically `Public` repository. Explicitly
+/// excludes `"artifact-read"`, which exposes the complete workflow artifact
+/// custody namespace including hidden-ref outputs.
+#[must_use]
+pub fn attenuate_scopes_to_public_read_only(scopes: &[String]) -> Vec<String> {
+    attenuate_scopes_to_read_only(scopes)
+        .into_iter()
+        .filter(|scope| scope != "artifact-read")
+        .collect()
+}
+
 /// Live verified account session authenticated via `fgit_identity::session::Session`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct AuthenticatedAccountSession {
@@ -1064,9 +1076,12 @@ impl OneNode {
         ) {
             AccessDecision::AllowOwner
             | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => {}
-            AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
-            | AccessDecision::AllowPublicRead => {
+            AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => {
                 effective_scopes = attenuate_scopes_to_read_only(&effective_scopes);
+                effective_ref_write_scope = None;
+            }
+            AccessDecision::AllowPublicRead => {
+                effective_scopes = attenuate_scopes_to_public_read_only(&effective_scopes);
                 effective_ref_write_scope = None;
             }
             AccessDecision::DenyPrivate
@@ -1235,9 +1250,7 @@ impl OneNode {
                 DeployKeyRefusal::NoBindingForKey
             }));
         };
-        if account.lifecycle.is_deleted()
-            || owner_account.is_some_and(|acc| acc.lifecycle.is_deleted())
-        {
+        if account.lifecycle.is_deleted() {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
         }
         let principal_deprovisioned = principal_lifecycle::read_snapshot_at(
@@ -1264,7 +1277,7 @@ impl OneNode {
         };
         // Evaluate repository access BEFORE owner lifecycle state so
         // unauthorized callers on a private repository never get an existence
-        // oracle over SSH (`NoBindingForKey` instead of `ScopeNotGranted`).
+        // oracle over SSH (`NoBindingForKey` instead of `Revoked` or `ScopeNotGranted`).
         let decision = evaluate_repository_access(
             Some(&owner),
             access.as_ref(),
@@ -1273,6 +1286,12 @@ impl OneNode {
         );
         let org_role =
             owner_organisation.and_then(|org| org.members.get(&account.principal).copied());
+        if matches!(decision, AccessDecision::DenyPrivate) && org_role.is_none() {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
+        }
+        if owner_account.is_some_and(|acc| acc.lifecycle.is_deleted()) {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+        }
         let write_restricted = !account.lifecycle.permits_writes()
             || owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes());
         let granted_scopes = resolve_ssh_account_scopes(
@@ -2524,6 +2543,12 @@ impl OneNode {
             if deleted_principals.contains(&token.principal) || owner_is_deleted {
                 continue;
             }
+            if self
+                .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[token.principal])
+                .await?
+            {
+                continue;
+            }
             if target_repository != self.repository_id {
                 if allowed_owner != Some(token.principal) {
                     continue;
@@ -2743,7 +2768,7 @@ impl OneNode {
             .await
     }
 
-    async fn is_any_principal_deprovisioned_in_configured_identity_in(
+    pub(crate) async fn is_any_principal_deprovisioned_in_configured_identity_in(
         &self,
         request: &NodeRequestContext,
         principals: &[PrincipalId],

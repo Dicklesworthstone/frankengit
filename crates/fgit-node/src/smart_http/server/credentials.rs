@@ -345,6 +345,10 @@ impl Scopes {
         Self(Scope::Read.mask() | Scope::Receive.mask())
     }
 
+    /// Read-only scopes eligible for anonymous callers and non-collaborator
+    /// strangers on a canonically `Public` repository. Explicitly excludes
+    /// `Scope::ArtifactRead`, which spans the full workflow artifact custody
+    /// namespace including hidden-ref outputs.
     const fn public_read_only() -> Self {
         Self(
             Scope::Read.mask()
@@ -353,7 +357,6 @@ impl Scopes {
                 | Scope::ReviewsRead.mask()
                 | Scope::ProtectionRead.mask()
                 | Scope::LfsRead.mask()
-                | Scope::ArtifactRead.mask()
                 | Scope::QueuesRead.mask()
                 | Scope::DiscussionsRead.mask()
                 | Scope::SourceRead.mask()
@@ -366,6 +369,14 @@ impl Scopes {
                 | Scope::AttachmentsRead.mask()
                 | Scope::MilestonesRead.mask(),
         )
+    }
+
+    /// Read-only scopes retained when attenuating an explicit `Read`
+    /// collaborator or a `ReadOnly`/`Closing` repository owner. Preserves an
+    /// explicit `artifact-read` grant while stripping every write, receive,
+    /// and administrative scope.
+    const fn collaborator_read_only() -> Self {
+        Self(Self::public_read_only().0 | Scope::ArtifactRead.mask())
     }
 
     const fn contains(self, scope: Scope) -> bool {
@@ -497,10 +508,18 @@ impl Grant {
         }
     }
 
-    /// Attenuate an already-authenticated grant strictly to read-only scopes
-    /// (for `Read`-only collaborators or authenticated strangers on `Public`
-    /// repositories).
+    /// Attenuate an already-authenticated grant strictly to member read-only
+    /// scopes (for explicit `Read` collaborators or a `ReadOnly`/`Closing`
+    /// repository owner).
     pub(super) fn attenuate_to_read_only(&mut self) {
+        self.scopes.0 &= Scopes::collaborator_read_only().0;
+        self.ref_write_scope = None;
+    }
+
+    /// Attenuate an already-authenticated non-collaborator stranger grant on a
+    /// `Public` repository strictly to public read-only scopes (excluding
+    /// `Scope::ArtifactRead`, which includes hidden-ref workflow outputs).
+    pub(super) fn attenuate_to_public_read_only(&mut self) {
         self.scopes.0 &= Scopes::public_read_only().0;
         self.ref_write_scope = None;
     }

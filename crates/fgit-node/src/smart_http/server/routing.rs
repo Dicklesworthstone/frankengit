@@ -348,6 +348,14 @@ impl HttpRepositoryRoute {
         }
         let lanes = Arc::new(NodeLanes::new(id_cfg, 0, "routed Smart HTTP Identity"));
         self.profile.config = self.profile.config.with_identity_authority(identity);
+        // Rebuild `profile.nodes` so leased repository nodes inherit the
+        // attached `identity_authority` (for cross-store deprovisioning,
+        // owner lifecycle, and capacity-account lookups).
+        self.profile.nodes = Arc::new(NodeLanes::new(
+            self.profile.config.clone(),
+            0,
+            "routed Smart HTTP",
+        ));
         self.profile.identity_nodes = Some(lanes);
         self
     }

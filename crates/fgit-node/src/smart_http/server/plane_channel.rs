@@ -39,6 +39,11 @@ pub(super) fn is_route(target: &str, repository_route: &[u8]) -> bool {
 }
 
 /// Handle one inbound signed plane channel HTTP request on the loopback listener.
+///
+/// When `hide_unauthenticated_as_unauthorized` is `true` (a canonically
+/// `Private` repository), every refusal before Ed25519 signature verification
+/// succeeds returns `Err(Status::Unauthorized)` without writing plane-specific
+/// JSON so unauthenticated probes match an absent repository route byte-for-byte.
 pub(super) fn serve(
     profile: &Profile,
     envelope: &Envelope<'_>,
@@ -46,6 +51,7 @@ pub(super) fn serve(
     reader: &mut impl Read,
     writer: &mut impl Write,
     local: Option<SocketAddr>,
+    hide_unauthenticated_as_unauthorized: bool,
 ) -> Result<(), Status> {
     let started = Instant::now();
 
@@ -58,6 +64,9 @@ pub(super) fn serve(
             Some("non_loopback_listener"),
             started,
         );
+        if hide_unauthenticated_as_unauthorized {
+            return Err(Status::Unauthorized);
+        }
         let body = format!(
             "{{\"schema\":{},\"outcome\":\"refused\",\"refusal_cause\":\"non_loopback_listener\",\"error\":\"plane channel requires a loopback listener\"}}",
             json_quote(PLANE_CHANNEL_RESPONSE_SCHEMA),
@@ -67,17 +76,35 @@ pub(super) fn serve(
     }
 
     let Some(plane_cfg) = profile.config.plane_channel() else {
-        return Err(Status::NotFound);
+        return Err(if hide_unauthenticated_as_unauthorized {
+            Status::Unauthorized
+        } else {
+            Status::NotFound
+        });
     };
 
     if envelope.method != "POST" {
-        return Err(Status::Method);
+        return Err(if hide_unauthenticated_as_unauthorized {
+            Status::Unauthorized
+        } else {
+            Status::Method
+        });
     }
 
     if envelope.target.contains('?') {
         let refusal = PlaneChannelRefusal::MalformedMessage {
             detail: "query string is not permitted on plane channel route".to_owned(),
         };
+        if hide_unauthenticated_as_unauthorized {
+            emit_plane_audit_log(
+                BUILD_SHA,
+                &PlaneAuditEnvelope::default(),
+                "refused",
+                Some(refusal.cause_code()),
+                started,
+            );
+            return Err(Status::Unauthorized);
+        }
         return finish_refusal(
             writer,
             envelope.version,
@@ -94,6 +121,16 @@ pub(super) fn serve(
                 observed: usize::try_from(n).unwrap_or(usize::MAX),
                 limit: MAX_SIGNED_FRAME_BYTES,
             };
+            if hide_unauthenticated_as_unauthorized {
+                emit_plane_audit_log(
+                    BUILD_SHA,
+                    &PlaneAuditEnvelope::default(),
+                    "refused",
+                    Some(refusal.cause_code()),
+                    started,
+                );
+                return Err(Status::Unauthorized);
+            }
             return finish_refusal(
                 writer,
                 envelope.version,
@@ -106,6 +143,16 @@ pub(super) fn serve(
             let refusal = PlaneChannelRefusal::MalformedMessage {
                 detail: "empty plane channel body".to_owned(),
             };
+            if hide_unauthenticated_as_unauthorized {
+                emit_plane_audit_log(
+                    BUILD_SHA,
+                    &PlaneAuditEnvelope::default(),
+                    "refused",
+                    Some(refusal.cause_code()),
+                    started,
+                );
+                return Err(Status::Unauthorized);
+            }
             return finish_refusal(
                 writer,
                 envelope.version,
@@ -120,6 +167,16 @@ pub(super) fn serve(
     let raw_frame = match read_bounded_frame(read_ahead, reader, envelope.body, profile.http) {
         Ok(bytes) => bytes,
         Err(refusal) => {
+            if hide_unauthenticated_as_unauthorized {
+                emit_plane_audit_log(
+                    BUILD_SHA,
+                    &PlaneAuditEnvelope::default(),
+                    "refused",
+                    Some(refusal.cause_code()),
+                    started,
+                );
+                return Err(Status::Unauthorized);
+            }
             return finish_refusal(
                 writer,
                 envelope.version,
@@ -140,6 +197,17 @@ pub(super) fn serve(
         Ok(ring) => ring,
         Err(detail) => {
             let refusal = PlaneChannelRefusal::Unavailable { detail };
+            if hide_unauthenticated_as_unauthorized {
+                eprintln!("plane channel unavailable on private repository");
+                emit_plane_audit_log(
+                    BUILD_SHA,
+                    &audit,
+                    "refused",
+                    Some(refusal.cause_code()),
+                    started,
+                );
+                return Err(Status::Unavailable);
+            }
             return finish_refusal(writer, envelope.version, &audit, &refusal, started);
         }
     };
@@ -147,6 +215,16 @@ pub(super) fn serve(
     let now = match now_epoch_seconds() {
         Ok(t) => t,
         Err(refusal) => {
+            if hide_unauthenticated_as_unauthorized {
+                emit_plane_audit_log(
+                    BUILD_SHA,
+                    &audit,
+                    "refused",
+                    Some(refusal.cause_code()),
+                    started,
+                );
+                return Err(Status::Unavailable);
+            }
             return finish_refusal(writer, envelope.version, &audit, &refusal, started);
         }
     };
@@ -158,6 +236,16 @@ pub(super) fn serve(
         match verify_signed_frame(&raw_frame, &keyring, plane_cfg.staging_root.as_deref(), now) {
             Ok(verified) => verified,
             Err(refusal) => {
+                if hide_unauthenticated_as_unauthorized {
+                    emit_plane_audit_log(
+                        BUILD_SHA,
+                        &audit,
+                        "refused",
+                        Some(refusal.cause_code()),
+                        started,
+                    );
+                    return Err(Status::Unauthorized);
+                }
                 return finish_refusal(writer, envelope.version, &audit, &refusal, started);
             }
         };

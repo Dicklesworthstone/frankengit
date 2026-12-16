@@ -158,6 +158,15 @@ fn classify_route_policy(envelope: &Envelope<'_>, repository_route: &[u8]) -> Ro
             allow_anonymous_on_public: false,
         };
     }
+    if suffix == "/api/v1/artifacts" || suffix.starts_with("/api/v1/artifacts/") {
+        // Workflow artifact custody spans the complete repository namespace,
+        // including hidden-ref outputs (`artifacts.rs`), so it is never
+        // granted anonymously even on a `Public` repository.
+        return RoutePolicy {
+            requirement: AccessRequirement::Read,
+            allow_anonymous_on_public: false,
+        };
+    }
     if suffix == "/api/v1/outcomes" || suffix.starts_with("/api/v1/outcomes/") {
         return RoutePolicy {
             requirement: AccessRequirement::Read,
@@ -545,6 +554,19 @@ pub(super) fn enforce_route_access(
         }
         p
     };
+    let attenuate_profile_to_public_read_only = |mut p: Profile, fg: Option<Grant>| -> Profile {
+        match &mut p.credentials {
+            CredentialSource::CanonicalToken { grant, .. }
+            | CredentialSource::AttenuatedGrant { grant } => grant.attenuate_to_public_read_only(),
+            _ => {
+                if let Some(mut g) = fg {
+                    g.attenuate_to_public_read_only();
+                    p.credentials = CredentialSource::AttenuatedGrant { grant: g };
+                }
+            }
+        }
+        p
+    };
 
     match decision {
         AccessDecision::Uncontrolled => Ok(RouteAccessOutcome::Continue(
@@ -579,7 +601,7 @@ pub(super) fn enforce_route_access(
                 Ok(RouteAccessOutcome::Continue(Some(attach_owner(adjusted))))
             } else {
                 Ok(RouteAccessOutcome::Continue(Some(attach_owner(
-                    attenuate_profile_to_read_only(profile.clone(), file_grant),
+                    attenuate_profile_to_public_read_only(profile.clone(), file_grant),
                 ))))
             }
         }
@@ -664,6 +686,10 @@ fn write_lifecycle_refusal_if_blocked(
 /// authorized private-repository access MUST return `Err(Status::Unauthorized)`
 /// before query/method/path parsing or handler-specific 400/401-JSON/404/405
 /// responses, yielding byte-for-byte identical output to an absent repository route.
+/// Returns `Ok(true)` when the repository is canonically `Private` (so
+/// downstream special-route handlers like `plane_channel::serve` also suppress
+/// unauthenticated format/signature diagnostics as `Status::Unauthorized`), and
+/// `Ok(false)` when the repository is `Public` or uncontrolled.
 pub(super) fn enforce_private_special_route_access(
     profile: &Profile,
     is_account_route: bool,
@@ -671,12 +697,12 @@ pub(super) fn enforce_private_special_route_access(
     envelope: &Envelope<'_>,
     local: Option<SocketAddr>,
     transport_deadline: &GitDaemonSessionDeadline,
-) -> Result<(), Status> {
+) -> Result<bool, Status> {
     let (ownership, access, _) = read_live_access_and_owner_context(profile, transport_deadline)?;
     if effective_visibility(ownership.as_ref(), access.as_ref())
         != Some(RepositoryVisibility::Private)
     {
-        return Ok(());
+        return Ok(false);
     }
 
     if is_plane_route {
@@ -691,7 +717,7 @@ pub(super) fn enforce_private_special_route_access(
         {
             return Err(Status::Unauthorized);
         }
-        return Ok(());
+        return Ok(true);
     }
 
     if is_account_route {
@@ -750,12 +776,12 @@ pub(super) fn enforce_private_special_route_access(
             Some(session.principal),
             AccessRequirement::Read,
         ) {
-            AccessDecision::AllowOwner | AccessDecision::AllowCollaborator(_) => return Ok(()),
+            AccessDecision::AllowOwner | AccessDecision::AllowCollaborator(_) => return Ok(true),
             _ => return Err(Status::Unauthorized),
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1538,6 +1564,16 @@ mod tests {
             ),
             (
                 "POST /r.git/api/v1/outcomes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                AccessRequirement::Read,
+                false,
+            ),
+            (
+                "GET /r.git/api/v1/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                AccessRequirement::Read,
+                false,
+            ),
+            (
+                "GET /r.git/api/v1/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/content HTTP/1.1\r\nHost: localhost\r\n\r\n",
                 AccessRequirement::Read,
                 false,
             ),

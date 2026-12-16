@@ -2301,7 +2301,7 @@ fn serve_connection_with_routes_and_metrics(
         // `lfs`, `agent`, and all native/Git handlers so unauthorized requests
         // to a private repository return `Err(Status::Unauthorized)` at the
         // exact same point as an absent repository route.
-        let access_profile = if !is_plane_route && !is_account_route {
+        let (access_profile, private_special_route) = if !is_plane_route && !is_account_route {
             match access::enforce_route_access(
                 profile,
                 canonical_profile.is_some(),
@@ -2310,11 +2310,11 @@ fn serve_connection_with_routes_and_metrics(
                 &mut writer,
                 &admission_deadline,
             )? {
-                access::RouteAccessOutcome::Continue(adjusted) => adjusted,
+                access::RouteAccessOutcome::Continue(adjusted) => (adjusted, false),
                 access::RouteAccessOutcome::RefusedWritten => return Ok(()),
             }
         } else {
-            access::enforce_private_special_route_access(
+            let is_private = access::enforce_private_special_route_access(
                 profile,
                 is_account_route,
                 is_plane_route,
@@ -2322,7 +2322,7 @@ fn serve_connection_with_routes_and_metrics(
                 local,
                 &admission_deadline,
             )?;
-            None
+            (None, is_private)
         };
         let profile = access_profile.as_ref().unwrap_or(profile);
         let Some(bytes) = stock_receive::adapt(bytes, profile, &mut version, &mut writer)? else {
@@ -2368,6 +2368,7 @@ fn serve_connection_with_routes_and_metrics(
                 &mut reader,
                 &mut writer,
                 local,
+                private_special_route,
             );
         }
         let prior_capacity_owner = profile.credentials.capacity_storage_account();

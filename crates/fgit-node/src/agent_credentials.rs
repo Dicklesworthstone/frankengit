@@ -473,6 +473,22 @@ impl OneNode {
             },
         )
         .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?;
+        if self
+            .is_any_principal_deprovisioned_at_basis_in(
+                request,
+                selected.basis(),
+                &[state.grant.sponsor, state.grant.agent],
+            )
+            .await?
+            || self
+                .is_any_principal_deprovisioned_in_configured_identity_in(
+                    request,
+                    &[state.grant.sponsor, state.grant.agent],
+                )
+                .await?
+        {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
         Ok(state.grant.sponsor)
     }
 }
