@@ -53,8 +53,10 @@ struct PackFileState {
     data: Vec<u8>,
 }
 
+type PackCacheEntry = (ObjectType, Arc<Vec<u8>>);
+
 struct PackLruCache {
-    entries: HashMap<(usize, u64), (ObjectType, Arc<Vec<u8>>)>,
+    entries: HashMap<(usize, u64), PackCacheEntry>,
     order: VecDeque<(usize, u64)>,
     total_bytes: usize,
 }
@@ -295,7 +297,7 @@ impl ObjectCorpus {
                 mirror_dir.display()
             ));
         };
-        let algorithm = detect_git_algorithm(&git_dir)?;
+        let algorithm = detect_git_algorithm(&git_dir);
         let fgob_overhead = match algorithm {
             GitHashAlgorithm::Sha1 => SHA1_FGOB_OVERHEAD_BYTES,
             GitHashAlgorithm::Sha256 => SHA256_FGOB_OVERHEAD_BYTES,
@@ -666,7 +668,7 @@ fn append_segment_group_metas(
     }
 }
 
-fn object_kind_to_type(kind: ObjectKind) -> Option<ObjectType> {
+const fn object_kind_to_type(kind: ObjectKind) -> Option<ObjectType> {
     match kind {
         ObjectKind::Commit => Some(ObjectType::Commit),
         ObjectKind::Tree => Some(ObjectType::Tree),
@@ -676,17 +678,17 @@ fn object_kind_to_type(kind: ObjectKind) -> Option<ObjectType> {
     }
 }
 
-fn detect_git_algorithm(git_dir: &Path) -> Result<GitHashAlgorithm, String> {
+fn detect_git_algorithm(git_dir: &Path) -> GitHashAlgorithm {
     let config_path = git_dir.join("config");
     if let Ok(text) = fs::read_to_string(&config_path) {
         for line in text.lines() {
             let trimmed = line.trim().to_ascii_lowercase();
             if trimmed.starts_with("objectformat") && trimmed.contains("sha256") {
-                return Ok(GitHashAlgorithm::Sha256);
+                return GitHashAlgorithm::Sha256;
             }
         }
     }
-    Ok(GitHashAlgorithm::Sha1)
+    GitHashAlgorithm::Sha1
 }
 
 fn parse_oid_hex(algorithm: GitHashAlgorithm, hex: &str) -> Option<GitOid> {
@@ -695,7 +697,7 @@ fn parse_oid_hex(algorithm: GitHashAlgorithm, hex: &str) -> Option<GitOid> {
         return None;
     }
     let mut bytes = Vec::with_capacity(algorithm.digest_len());
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         bytes.push((hi << 4) | lo);

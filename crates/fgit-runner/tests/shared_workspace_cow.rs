@@ -209,7 +209,7 @@ impl<A: GitHashAlgorithm> TreeFixture<A> {
         (plan, capability)
     }
 
-    fn input_payload_bytes(&self) -> u64 {
+    const fn input_payload_bytes(&self) -> u64 {
         (self.large_body.len() * 3 + self.config_body.len()) as u64
     }
 }
@@ -630,7 +630,7 @@ fn adversarial_symlink_hardlink_alias_and_tamper_attacks_refused_with_permitted_
 
         let target = scratch.0.join("adv-tamper-a").join("a_readonly.bin");
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        let mut tampered = fixture.large_body.clone();
+        let mut tampered = fixture.large_body;
         tampered[0] ^= 0xff;
         fs::write(&target, &tampered).unwrap();
         // Even if the attacker restores 0400 mode afterwards, integrity fails closed!

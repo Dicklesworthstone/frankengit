@@ -644,7 +644,7 @@ fn output_and_budget_boundaries<A: GitHashAlgorithm>() {
         ..insufficient
     };
     let exact_plan = SparseWorkspacePlan::new_with_symlink_policy(
-        fixture.manifest.clone(),
+        fixture.manifest,
         vec![],
         &capability(),
         0,

@@ -427,7 +427,7 @@ fn script_interpolation_and_invalid_context_in_any_variant_fail_preflight() {
 
 #[test]
 fn real_matrix_step_conditions_select_variant_commands_and_preserve_failures() {
-    let source = r#"name: targeted matrix steps
+    let source = "name: targeted matrix steps
 on: workflow_dispatch
 jobs:
   prepare:
@@ -450,7 +450,7 @@ jobs:
         run: printf 'server diagnostic'
       - if: matrix.target != 'desktop'
         run: exit 99
-"#;
+";
     let plan = WorkflowPlan::compile(source).unwrap();
     let mut worker = Worker::new();
     let report = plan

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use fgit_git_object::ObjectType;
 use fgit_pack::basename_path_hash;
 use fgit_types::native::GitHashAlgorithm;
@@ -30,15 +32,17 @@ fn build_rewritten_jsonl_corpus(algorithm: GitHashAlgorithm, versions: usize) ->
     let path_hash = basename_path_hash(b"issues.jsonl");
     let mut content = String::with_capacity(versions * 160 + 64_000);
     for seed_row in 0..400usize {
-        content.push_str(&format!(
-            "{{\"id\":\"bead-{seed_row:05}\",\"status\":\"open\",\"title\":\"seeded item {seed_row:05} with realistic text payload\"}}\n"
-        ));
+        let _ = writeln!(
+            content,
+            "{{\"id\":\"bead-{seed_row:05}\",\"status\":\"open\",\"title\":\"seeded item {seed_row:05} with realistic text payload\"}}"
+        );
     }
     let mut entries = Vec::with_capacity(versions);
     for v in 0..versions {
-        content.push_str(&format!(
-            "{{\"id\":\"bead-v{v:05}\",\"status\":\"closed\",\"note\":\"agent revision {v:05} appended to ledger\"}}\n"
-        ));
+        let _ = writeln!(
+            content,
+            "{{\"id\":\"bead-v{v:05}\",\"status\":\"closed\",\"note\":\"agent revision {v:05} appended to ledger\"}}"
+        );
         entries.push((ObjectType::Blob, content.as_bytes().to_vec(), path_hash));
     }
     // Nominal reference packed size (~50 KiB for 200 incremental JSONL versions)
@@ -278,7 +282,7 @@ fn planted_corrupt_delta_and_block_fail_oid_check_next_to_passing_clean_twins() 
     );
 
     // Planted corrupt twin B: flip a byte directly inside the delta program itself.
-    let mut corrupt_delta = clean_delta.clone();
+    let mut corrupt_delta = clean_delta;
     if let Some(entry) = corrupt_delta.entries.get_mut(&target_oid)
         && let DeltaStoredPayload::Delta { program, .. } = &mut entry.payload
     {
@@ -308,7 +312,7 @@ fn planted_corrupt_delta_and_block_fail_oid_check_next_to_passing_clean_twins() 
 
     // Corrupt twin: decode one block, flip 1 bit in plaintext, re-compress validly so
     // inflate succeeds and ONLY the native Git OID commitment check catches the tampering!
-    let mut corrupt_cdc = clean_cdc.clone();
+    let mut corrupt_cdc = clean_cdc;
     let victim_digest = corrupt_cdc.manifests[&cdc_oid].chunks[0];
     let (mut block_plain, _) =
         decompress_zlib(&corrupt_cdc.blocks[&victim_digest]).expect("inflate clean block");
@@ -438,9 +442,10 @@ fn fg_root_corpus_reads_pc9g_batch_microsegments_read_only() {
     let mut records = Vec::new();
     let mut base_lines = String::new();
     for i in 0..16usize {
-        base_lines.push_str(&format!(
-            "line-{i:04}: delta prototype segment test payload\n"
-        ));
+        let _ = writeln!(
+            base_lines,
+            "line-{i:04}: delta prototype segment test payload"
+        );
         let payload = base_lines.as_bytes().to_vec();
         let oid =
             super::codec::compute_native_oid(GitHashAlgorithm::Sha1, ObjectType::Blob, &payload);

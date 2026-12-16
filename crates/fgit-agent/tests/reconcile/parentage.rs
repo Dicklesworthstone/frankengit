@@ -45,7 +45,7 @@ fn reject_without_change(
     let refusal = match broker.request(capability, LogicalTime::new(now), request) {
         Err(refusal) => refusal,
         Ok(grant) => {
-            broker.abort(grant).unwrap();
+            let _ = broker.abort(grant).unwrap();
             panic!("an invalid parent must refuse before an effect is accepted");
         }
     };
@@ -89,7 +89,7 @@ fn effect_parent_self_reference_cannot_poison_recovery_or_consume_budget() {
     let grant = broker
         .request(&capability, LogicalTime::new(20), &request(1, None, 100))
         .unwrap();
-    broker.abort(grant).unwrap();
+    let _ = broker.abort(grant).unwrap();
     assert_eq!(
         recovered_report(&run, &broker).readiness(),
         RunReconciliationReadiness::Ready
@@ -107,8 +107,8 @@ fn effect_parent_missing_reference_cannot_poison_recovery_or_consume_budget() {
     let child = broker
         .request(&capability, LogicalTime::new(20), &request(2, Some(1), 50))
         .unwrap();
-    broker.abort(child).unwrap();
-    broker.abort(parent).unwrap();
+    let _ = broker.abort(child).unwrap();
+    let _ = broker.abort(parent).unwrap();
     let report = recovered_report(&run, &broker);
     assert_eq!(report.readiness(), RunReconciliationReadiness::Ready);
     assert_eq!(report.counts().aborted(), 2);
@@ -126,8 +126,8 @@ fn effect_parent_time_is_checked_without_imposing_numeric_id_order() {
     let child = broker
         .request(&capability, LogicalTime::new(30), &request(1, Some(99), 50))
         .unwrap();
-    broker.abort(parent).unwrap();
-    broker.abort(child).unwrap();
+    let _ = broker.abort(parent).unwrap();
+    let _ = broker.abort(child).unwrap();
     let report = recovered_report(&run, &broker);
     assert_eq!(report.readiness(), RunReconciliationReadiness::Ready);
     assert_eq!(
@@ -143,11 +143,11 @@ fn effect_parent_terminal_parent_remains_valid_and_legacy_complete_replay_is_pre
     let parent = broker
         .request(&capability, LogicalTime::new(20), &request(9, None, 100))
         .unwrap();
-    broker.abort(parent).unwrap();
+    let _ = broker.abort(parent).unwrap();
     let child = broker
         .request(&capability, LogicalTime::new(20), &request(1, Some(9), 100))
         .unwrap();
-    broker.abort(child).unwrap();
+    let _ = broker.abort(child).unwrap();
     let expected = recovered_report(&run, &broker);
     assert_eq!(expected.readiness(), RunReconciliationReadiness::Ready);
 

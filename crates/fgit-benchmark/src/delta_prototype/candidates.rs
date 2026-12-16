@@ -673,9 +673,9 @@ pub fn encode_cdc_store(
 
     for batch in corpus.objects.chunks(batch_size) {
         // Step 1: parallel chunk + digest per object in this batch (bounded memory!)
+        type CdcBatchItem = (CdcObjectManifest, Vec<([u8; 32], Vec<u8>)>);
         let next_idx = Mutex::new(0usize);
-        let batch_out: Mutex<Vec<(CdcObjectManifest, Vec<([u8; 32], Vec<u8>)>)>> =
-            Mutex::new(Vec::with_capacity(batch.len()));
+        let batch_out: Mutex<Vec<CdcBatchItem>> = Mutex::new(Vec::with_capacity(batch.len()));
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         // Snapshot which digests are already stored so workers don't clone already-known chunks
         let known_blocks = &blocks;
@@ -997,6 +997,7 @@ pub fn measure_candidate(
     }
 }
 
+#[derive(Default)]
 struct WorstObject {
     oid: String,
     bytes: u64,
@@ -1004,16 +1005,7 @@ struct WorstObject {
     reconstruct_ns: u64,
 }
 
-impl Default for WorstObject {
-    fn default() -> Self {
-        Self {
-            oid: String::new(),
-            bytes: 0,
-            depth: 0,
-            reconstruct_ns: 0,
-        }
-    }
-}
+type VerifyTimingSummary = (Vec<u64>, Vec<u64>, WorstObject, u64, u64);
 
 struct DeflateOnlyStats {
     stored_bytes: u64,
@@ -1030,10 +1022,10 @@ struct DeflateOnlyStats {
 fn verify_baseline_parallel(
     corpus: &ObjectCorpus,
     threads: usize,
-) -> Result<(Vec<u64>, Vec<u64>, WorstObject, u64, u64), String> {
+) -> Result<VerifyTimingSummary, String> {
     let workers = threads.max(1).min(corpus.objects.len().max(1));
     let next_idx = Mutex::new(0usize);
-    let agg: Mutex<(Vec<u64>, Vec<u64>, WorstObject, u64, u64)> = Mutex::new((
+    let agg: Mutex<VerifyTimingSummary> = Mutex::new((
         Vec::with_capacity(corpus.objects.len()),
         Vec::with_capacity(corpus.objects.len()),
         WorstObject::default(),
@@ -1497,11 +1489,11 @@ fn time_delta_cold_reconstruct(
 fn verify_and_time_cdc_store(
     store: &CdcBlockStore,
     threads: usize,
-) -> Result<(Vec<u64>, Vec<u64>, WorstObject, u64, u64), String> {
+) -> Result<VerifyTimingSummary, String> {
     let oids: Vec<GitOid> = store.manifests.keys().copied().collect();
     let workers = threads.max(1).min(oids.len().max(1));
     let next_idx = Mutex::new(0usize);
-    let agg: Mutex<(Vec<u64>, Vec<u64>, WorstObject, u64, u64)> = Mutex::new((
+    let agg: Mutex<VerifyTimingSummary> = Mutex::new((
         Vec::with_capacity(oids.len()),
         Vec::with_capacity(oids.len()),
         WorstObject::default(),

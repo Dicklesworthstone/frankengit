@@ -346,7 +346,7 @@ fn tolerated_command_failure_remains_evidence_while_the_complete_group_succeeds(
 
 #[test]
 fn skipped_steps_do_not_turn_a_successfully_closed_variant_into_a_skipped_job() {
-    let source = r#"name: selected commands
+    let source = "name: selected commands
 on: workflow_dispatch
 jobs:
   build:
@@ -363,7 +363,7 @@ jobs:
     if: needs.build.result == 'success'
     steps:
       - run: printf packaged
-"#;
+";
     let (worker, report) = execute(source);
     assert_eq!(
         job(&report, "build__matrix_000").outcome,
