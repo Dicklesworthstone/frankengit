@@ -157,7 +157,7 @@ pub async fn load_forge_positions<S: AsyncAuthorityStore + ?Sized>(
 /// Load the exact selected frontier, honoring cancellation between the
 /// authenticated configuration lookup, the selected frontier map read, and
 /// any legacy history bootstrap reads.
-pub(crate) async fn load_forge_positions_in<S, C>(
+pub async fn load_forge_positions_in<S, C>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,
@@ -180,7 +180,7 @@ where
 /// Load the exact selected forge-position frontier under an explicitly
 /// authenticated [`RootLayoutVersion`], honoring cancellation at every
 /// storage read boundary.
-pub(crate) async fn load_forge_positions_for_layout_in<S, C>(
+pub async fn load_forge_positions_for_layout_in<S, C>(
     store: &S,
     cx: &S::Context,
     basis: &PublicationBasis,

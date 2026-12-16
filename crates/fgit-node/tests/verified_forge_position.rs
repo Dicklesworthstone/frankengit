@@ -10,7 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use fgit_authority::{IdempotencyKey, authority_head_identity};
+use fgit_authority::{
+    AuthorityLimits, HeadKey, IdempotencyKey, StoreInstanceId, authority_head_identity,
+};
+use fgit_authority_fsqlite::FsqliteAuthorityStore;
+use fgit_codec::HiddenRefPolicyBody;
 use fgit_crypto::sha256_digest;
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
 use fgit_forge::{ExpectedVersion, IssueNumber};
@@ -18,9 +22,10 @@ use fgit_node::{
     GitDaemonServerLimits, GitDaemonServerReceipt, GitDaemonSessionTimeout, LoopbackReceiveSession,
     NodeConfig, OneNode, VerifiedForgePositionReadRefusal,
 };
+use fgit_runtime::{BudgetClass, RuntimeProfile};
 use fgit_types::{
-    AsciiSlug, DecisionOutcome, GitHashAlgorithm, HeadGeneration, PrincipalId,
-    RepositoryAuthorityHeadId, RepositoryId, RootLayoutVersion, TenantId,
+    AsciiSlug, DecisionOutcome, DigestAlgorithmId, DigestBytes, GitHashAlgorithm, HeadGeneration,
+    PrincipalId, RepositoryAuthorityHeadId, RepositoryId, RootLayoutVersion, TenantId, TxId,
 };
 use fgit_verified_read::{
     decode_verified_read_envelope_v2,
@@ -30,6 +35,7 @@ use fgit_verified_read::{
 };
 use fgit_wire::WireLimits;
 use fgit_wire::visibility::RefVisibility;
+use fsqlite_types::cx::Cx as FsqliteCx;
 
 const OWNER: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
 const FOREIGN: PrincipalId = PrincipalId::from_bytes([0x52; 16]);
@@ -475,4 +481,106 @@ fn unsupported_layouts_and_disabled_source_refuse_verified_forge_position_withou
         assert_eq!(pin(&node), expected);
         node.shutdown().expect("shutdown");
     }
+}
+
+#[test]
+fn canonical_hidden_ref_policy_and_cancelled_request_refuse_forge_position_proofs_uniformly() {
+    let scratch = Scratch::new();
+    let config = scratch.config(RootLayoutVersion::AuthorityBoundForgePositionMerkleV2);
+    let (mut node, _) = OneNode::init(config.clone()).expect("init node");
+    node.bring_into_service(HeadGeneration::FIRST)
+        .expect("active");
+
+    open_issue(&node, 1, b"http-fp-hidden-issue-1");
+    let prior = pin(&node);
+    let issue_1 = AsciiSlug::from_static("issue/1");
+    let issue_2 = AsciiSlug::from_static("issue/2");
+
+    // Cooperative cancellation before lookup returns Cancelled.
+    let cancelled_ctx = node.request_context();
+    cancelled_ctx.cancel();
+    assert!(matches!(
+        node.runtime().block_on(node.verified_forge_position_in(
+            &cancelled_ctx,
+            &RefVisibility::new(),
+            issue_1,
+            prior,
+        )),
+        Err(VerifiedForgePositionReadRefusal::Cancelled)
+    ));
+
+    // Publish a canonical hidden-ref policy (even one matching no current ref).
+    node.shutdown().expect("shutdown before policy publication");
+    {
+        let runtime = RuntimeProfile::production(1).build().expect("runtime");
+        {
+            let cx = FsqliteCx::new();
+            cx.set_native_cx(runtime.request_cx(BudgetClass::Database));
+            let mut store = runtime
+                .block_on(FsqliteAuthorityStore::open(
+                    &cx,
+                    scratch
+                        .0
+                        .join("node")
+                        .join("authority.fsqlite")
+                        .to_str()
+                        .expect("utf8 path")
+                        .to_owned(),
+                    StoreInstanceId::from_raw(1),
+                    AuthorityLimits::default(),
+                ))
+                .expect("open authority store");
+            let mut head_bytes = b"frankengit/node/head/".to_vec();
+            head_bytes.extend_from_slice(RepositoryId::from_bytes([0x54; 16]).as_bytes());
+            let head_key = HeadKey::new(head_bytes).expect("head key");
+            let policy = HiddenRefPolicyBody {
+                rules: vec![b"refs/private/nonexistent".to_vec()],
+            };
+            let tx_id = TxId::from_digest(
+                DigestAlgorithmId::try_new(2).expect("sha256"),
+                fgit_types::CANONICAL_CODEC_VERSION,
+                DigestBytes::try_new(&[0x79; 32]).expect("tx digest"),
+            );
+            runtime
+                .block_on(
+                    fgit_admission::merge::native::protection::publish_hidden_ref_policy_async(
+                        &store,
+                        &cx,
+                        &head_key,
+                        TenantId::from_bytes([0x53; 16]),
+                        Some(&policy),
+                        tx_id,
+                    ),
+                )
+                .expect("publish hidden ref policy");
+            runtime.block_on(store.close(&cx)).expect("close store");
+        }
+        assert!(runtime.join_root(Duration::from_secs(5)));
+    }
+    let node = reopen(&config);
+    let current = pin(&node);
+    let before = generation(&node);
+
+    let creds = scratch.0.join("credentials-hidden");
+    write_credentials(&node, &creds);
+    let server = Server::start(node, &creds, 4, true);
+
+    let baseline = send_http(&server.client, &query(current, issue_1), 'a', "", "GET");
+    assert_eq!(baseline.0, 404);
+    assert!(decode_verified_read_envelope_v2(&baseline.2, Default::default()).is_err());
+
+    // Present stream, absent stream, current head, and prior head must all
+    // yield byte-identical 404 responses under any canonical hidden-ref rule.
+    for (head, stream) in [(current, issue_2), (prior, issue_1), (prior, issue_2)] {
+        let observed = send_http(&server.client, &query(head, stream), 'a', "", "GET");
+        assert_eq!(
+            observed, baseline,
+            "canonical hidden-ref policy must not distinguish membership, absence, or head pin"
+        );
+    }
+    server.finish();
+
+    let node = reopen(&config);
+    assert_eq!(generation(&node), before);
+    node.shutdown().expect("shutdown");
 }

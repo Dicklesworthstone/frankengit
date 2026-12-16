@@ -67,7 +67,10 @@ pub mod settlement;
 pub(crate) mod storage;
 pub mod teams;
 pub mod workflow_checks;
-pub use storage::{legacy_genesis_root, load_forge_positions};
+pub use storage::{
+    legacy_genesis_root, load_forge_positions, load_forge_positions_for_layout_in,
+    load_forge_positions_in,
+};
 mod workspace;
 pub use workspace::{admit_workspace_sealed_native_merge_async, workspace_seal_attempt_for};
 

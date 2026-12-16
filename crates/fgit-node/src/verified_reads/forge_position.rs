@@ -131,6 +131,23 @@ fn proof_refusal(error: VerifiedReadServingRefusal) -> VerifiedForgePositionRead
         VerifiedReadServingRefusal::ForgePositionLayoutUnavailable { .. } => {
             VerifiedForgePositionReadRefusal::UnsupportedLayout
         }
+        VerifiedReadServingRefusal::ObjectDisclosure(_) => {
+            VerifiedForgePositionReadRefusal::Cancelled
+        }
+        VerifiedReadServingRefusal::Materialization(ref refusal)
+            if matches!(
+                refusal.as_ref(),
+                AdmissionMaterializationRefusal::Delivery(err)
+                    if matches!(
+                        err.as_ref(),
+                        fgit_admission::AdmissionError::AsyncProjectionUnavailable(
+                            fgit_types::RefusalCode::CancellationInProgress
+                        )
+                    )
+            ) =>
+        {
+            VerifiedForgePositionReadRefusal::Cancelled
+        }
         other => VerifiedForgePositionReadRefusal::ForgePositionProof(Box::new(other)),
     }
 }
@@ -155,17 +172,58 @@ impl OneNode {
             )));
         }
 
-        let state = fgit_admission::merge::native::load_forge_positions(
-            &self.authority,
-            request.authority(),
-            materialized.basis(),
-        )
-        .await
-        .map_err(|error| {
-            VerifiedReadServingRefusal::Materialization(Box::new(
-                AdmissionMaterializationRefusal::Delivery(Box::new(error)),
-            ))
-        })?;
+        let head = materialized.basis().body().clone();
+        let mode = negotiate_response_mode(capability);
+        let is_cancelled = || !request.is_live();
+
+        // Fail closed on V1 capability and unsupported V2 layouts BEFORE
+        // loading forge positions so legacy repositories never run a bounded
+        // history bootstrap walk only to refuse the proof layout.
+        let (configuration, state) = match mode {
+            VerifiedReadResponseMode::EnvelopeV1 => {
+                return Err(VerifiedReadServingRefusal::VerifiedRead(Box::new(
+                    VerifiedReadRefusal::UnsupportedEnvelopeVersion {
+                        observed: VERIFIED_READ_ENVELOPE_V1,
+                    },
+                )));
+            }
+            VerifiedReadResponseMode::EnvelopeV2 => {
+                let configuration = self
+                    .verified_read_configuration_in(request, &head.configuration_root)
+                    .await?;
+                ensure_forge_position_proof_layout(&configuration)?;
+                object::checkpoint_disclosure(request)?;
+                let state = fgit_admission::merge::native::load_forge_positions_for_layout_in(
+                    &self.authority,
+                    request.authority(),
+                    materialized.basis(),
+                    configuration.root_layout(),
+                    &is_cancelled,
+                )
+                .await
+                .map_err(|error| {
+                    VerifiedReadServingRefusal::Materialization(Box::new(
+                        AdmissionMaterializationRefusal::Delivery(Box::new(error)),
+                    ))
+                })?;
+                (Some(configuration), state)
+            }
+            VerifiedReadResponseMode::Unproven => {
+                let state = fgit_admission::merge::native::load_forge_positions_in(
+                    &self.authority,
+                    request.authority(),
+                    materialized.basis(),
+                    &is_cancelled,
+                )
+                .await
+                .map_err(|error| {
+                    VerifiedReadServingRefusal::Materialization(Box::new(
+                        AdmissionMaterializationRefusal::Delivery(Box::new(error)),
+                    ))
+                })?;
+                (None, state)
+            }
+        };
         object::checkpoint_disclosure(request)?;
 
         let leaves = state
@@ -185,79 +243,54 @@ impl OneNode {
                     VerifiedReadRefusal::ForgePositionLayout(Box::new(refusal)),
                 ))
             })?;
-        let head = materialized.basis().body().clone();
         let found = leaves
             .iter()
             .copied()
             .find(|candidate| candidate.stream() == stream);
 
-        let response = match found {
-            Some(entry) => match negotiate_response_mode(capability) {
-                VerifiedReadResponseMode::Unproven => Ok(ReadResponse::Unproven(Box::new(
-                    UnprovenReadAnswer::ForgePosition {
-                        stream,
-                        entry: Some(entry),
-                    },
-                ))),
-                VerifiedReadResponseMode::EnvelopeV1 => {
-                    Err(VerifiedReadServingRefusal::VerifiedRead(Box::new(
-                        VerifiedReadRefusal::UnsupportedEnvelopeVersion {
-                            observed: VERIFIED_READ_ENVELOPE_V1,
+        let response = match (found, configuration) {
+            (Some(entry), None) => Ok(ReadResponse::Unproven(Box::new(
+                UnprovenReadAnswer::ForgePosition {
+                    stream,
+                    entry: Some(entry),
+                },
+            ))),
+            (Some(entry), Some(configuration)) => {
+                let (bound_entry, proof) = forge_position_membership_proof_v2(&leaves, &stream)
+                    .map_err(|refusal| {
+                        VerifiedReadServingRefusal::VerifiedRead(Box::new(
+                            VerifiedReadRefusal::ForgePositionLayout(Box::new(refusal)),
+                        ))
+                    })?;
+                if bound_entry != entry {
+                    return Err(VerifiedReadServingRefusal::VerifiedRead(Box::new(
+                        VerifiedReadRefusal::ProofRejected,
+                    )));
+                }
+                Ok(ReadResponse::VerifiedV2(Box::new(
+                    VerifiedReadEnvelopeV2::new_with_exact_configuration(
+                        head,
+                        Some(configuration),
+                        VerifiedReadAnswerV2::ForgePositionMembership {
+                            entry: bound_entry,
+                            proof: Box::new(proof),
                         },
-                    )))
-                }
-                VerifiedReadResponseMode::EnvelopeV2 => {
-                    let configuration = self
-                        .verified_read_configuration_in(request, &head.configuration_root)
-                        .await?;
-                    ensure_forge_position_proof_layout(&configuration)?;
-                    let (bound_entry, proof) = forge_position_membership_proof_v2(&leaves, &stream)
-                        .map_err(|refusal| {
-                            VerifiedReadServingRefusal::VerifiedRead(Box::new(
-                                VerifiedReadRefusal::ForgePositionLayout(Box::new(refusal)),
-                            ))
-                        })?;
-                    if bound_entry != entry {
-                        return Err(VerifiedReadServingRefusal::VerifiedRead(Box::new(
-                            VerifiedReadRefusal::ProofRejected,
-                        )));
-                    }
-                    Ok(ReadResponse::VerifiedV2(Box::new(
-                        VerifiedReadEnvelopeV2::new_with_exact_configuration(
-                            head,
-                            Some(configuration),
-                            VerifiedReadAnswerV2::ForgePositionMembership {
-                                entry: bound_entry,
-                                proof: Box::new(proof),
-                            },
-                        ),
-                    )))
-                }
-            },
-            None => {
+                    ),
+                )))
+            }
+            (None, configuration) => {
                 let absence = authorize_forge_position_absence(&disclosed, stream, |requested| {
                     state.entry(*requested).is_some()
                 })
                 .map_err(|refusal| VerifiedReadServingRefusal::VerifiedRead(Box::new(refusal)))?;
-                match negotiate_response_mode(capability) {
-                    VerifiedReadResponseMode::Unproven => Ok(ReadResponse::Unproven(Box::new(
+                match configuration {
+                    None => Ok(ReadResponse::Unproven(Box::new(
                         UnprovenReadAnswer::ForgePosition {
                             stream: *absence.stream(),
                             entry: None,
                         },
                     ))),
-                    VerifiedReadResponseMode::EnvelopeV1 => {
-                        Err(VerifiedReadServingRefusal::VerifiedRead(Box::new(
-                            VerifiedReadRefusal::UnsupportedEnvelopeVersion {
-                                observed: VERIFIED_READ_ENVELOPE_V1,
-                            },
-                        )))
-                    }
-                    VerifiedReadResponseMode::EnvelopeV2 => {
-                        let configuration = self
-                            .verified_read_configuration_in(request, &head.configuration_root)
-                            .await?;
-                        ensure_forge_position_proof_layout(&configuration)?;
+                    Some(configuration) => {
                         let proof =
                             forge_position_non_membership_proof_v2(&leaves, absence.stream())
                                 .map_err(|refusal| {

@@ -247,3 +247,6 @@ impl Reply {
         writer.flush()
     }
 }
+
+#[cfg(test)]
+mod tests;
