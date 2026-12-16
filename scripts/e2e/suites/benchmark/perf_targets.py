@@ -600,11 +600,18 @@ def incremental_pair(git: transport.PinnedGit, clients: Path, exchange, upstream
     for name, backend, options in (("fg", exchange, {"record": sequence}),
                                    ("upstream_same_requests", reference, {"replay": sequence})):
         client = clients / name
-        with transport.CloneMeter(backend, **options) as meter:
+        with transport.CloneMeter(backend, measure_fetch=True, **options) as meter:
             git.run(["remote", "set-url", "origin", meter.url], cwd=client)
             _, _, _, elapsed = git.run(["fetch", "--quiet", "origin"], cwd=client, env=git_env())
         checked = verify_client(git, client, tip, oids, local_tip=base)
-        result[name] = dict(fetch_ms=elapsed, requests_detail=meter.messages, **checked,
+        fetches = [msg["fetch"] for msg in meter.messages if "fetch" in msg]
+        packs = [cost for cost in fetches if cost["pack_objects"] is not None]
+        if len(packs) != 1 or not packs[0]["pack_objects"]:
+            raise transport.Incomplete("expected one nonempty pack for a one-commit update")
+        result[name] = dict(fetch_ms=elapsed, requests_detail=meter.messages,
+                            ack_count=sum(cost["ack_count"] for cost in fetches),
+                            ack_bytes=sum(cost["ack_bytes"] for cost in fetches),
+                            pack_bytes=packs[0]["pack_bytes"], pack_objects=packs[0]["pack_objects"], **checked,
                             **transport.response_totals(meter.messages))
     result["same_request_ratio_pct"] = paired_upload_percent(result)
     return result
@@ -1450,10 +1457,13 @@ def write_report(args: argparse.Namespace, measurements: list[RowMeasurement], s
         )
         if rec["id"] == "PERF-003":
             for update in rec["extra"]["observations"]:
+                served, paired = update["fg"], update["upstream_same_requests"]
                 print(
                     f"    A{update['pass']} update {update['iteration'] + 1} | {len(update['new_objects'])} new objects"
-                    f" | direct {update['direct']['fetch_ms']} ms | matched HTTP response bytes"
-                    f" {update['fg']['http_bytes']} fg / {update['upstream_same_requests']['http_bytes']} Git"
+                    f" | direct {update['direct']['fetch_ms']} ms | fg / Git matched response bytes"
+                    f" {served['http_bytes']} / {paired['http_bytes']}"
+                    f" | pack {served['pack_bytes']} / {paired['pack_bytes']}"
+                    f" | ACK {served['ack_bytes']} / {paired['ack_bytes']}"
                 )
         if rec["id"] == "PERF-010":
             for cost in rec["extra"]["footprints"]:

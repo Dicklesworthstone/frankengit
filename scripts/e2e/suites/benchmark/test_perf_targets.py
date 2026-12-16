@@ -333,6 +333,39 @@ class PerfTargetsUnitTests(unittest.TestCase):
         self.assertEqual(totals["http_bytes"], len(direct) + 2 * len(framed))
         self.assertEqual(totals["header_bytes"], len(header) + 2 * len(chunked))
 
+    def test_fetch_accounting_separates_acknowledgments_from_sideband_pack_bytes(self):
+        def pkt(data):
+            return f"{len(data)+4:04x}".encode() + data
+
+        def measured(data):
+            header = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n"
+            return transport.response_counts(header + data, v2_fetch=True)["fetch"]
+
+        header = b"PACK" + bytes.fromhex("0000000200000000")
+        pack = header + hashlib.sha1(header).digest()
+        ack = pkt(b"ACK " + b"a" * 40 + b"\n")
+        round_only = measured(pkt(b"acknowledgments\n") + ack + b"0000")
+        self.assertIsNone(round_only["pack_objects"])
+        self.assertEqual((round_only["ack_bytes"], round_only["pack_bytes"]), (len(ack), 0))
+        prefix = pkt(b"acknowledgments\n") + ack + pkt(b"ready\n") + b"0001"
+        body = pkt(b"packfile\n") + pkt(b"\x01" + pack[:3]) + pkt(b"\x01" + pack[3:]) + b"0000"
+        base, more = measured(body), measured(prefix + body)
+        self.assertEqual(base["ack_count"], 0)
+        self.assertEqual((more["ack_count"], more["ack_bytes"]), (1, len(ack)))
+        for result, length in [(base, len(body)), (more, len(prefix + body))]:
+            self.assertEqual(result["pack_bytes"], len(pack))
+            self.assertEqual(result["pack_objects"], 0)
+            self.assertEqual(result["pack_bytes"] + result["ack_bytes"] + result["other_bytes"], length)
+        data = prefix + body
+        chunks = b"".join(f"{len(part):x}\r\n".encode() + part + b"\r\n" for part in (data[:7], data[7:]))
+        framed = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunks + b"0\r\n\r\n"
+        self.assertEqual(transport.response_counts(framed, v2_fetch=True)["fetch"], more)
+        for bad in (body[:-1], b"ffff" + body, body + b"0000", body.replace(b"PAC", b"BAD"),
+                    pkt(b"packfile\n") + pkt(b"\x01" + header) + b"0000",
+                    pkt(b"packfile\n") + pkt(b"\x03failure") + b"0000", b"00zz", b"0003"):
+            with self.subTest(bad=bad), self.assertRaises(transport.Incomplete):
+                measured(bad)
+
     def test_incomplete_ambiguous_or_unbounded_response_never_earns_credit(self):
         for response in [b"Content-Length: 4\r\n\r\nPAC",
                          b"Content-Length: 1\r\n\r\nPACK",

@@ -269,7 +269,52 @@ class PinnedGit:
                 + f"\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload)
 
 
-def response_counts(response: bytes) -> dict:
+def fetch_counts(body: bytes | bytearray) -> dict:
+    """Account for the benchmark's protocol-v2 fetch, without sideband-all.
+
+    Count the pack on channel 1 before client unpacking. Packet headers,
+    delimiters, channel selectors and progress are separate from pack data.
+    Git still verifies the actual pack and installed history.
+    """
+    pos = ack_count = ack_bytes = pack_bytes = 0
+    pack_header = bytearray()
+    in_pack = False
+    while True:
+        prefix = body[pos:pos + 4]
+        if not re.fullmatch(rb"[0-9a-fA-F]{4}", prefix):
+            raise Incomplete("missing fetch packet length or flush")
+        length = int(prefix, 16)
+        pos += 4
+        if length == 0:
+            if pos != len(body):
+                raise Incomplete("unexpected data after fetch flush")
+            break
+        if length == 1 and not in_pack:
+            continue
+        if not 5 <= length <= 65520 or pos + length - 4 > len(body):
+            raise Incomplete("invalid fetch packet length")
+        packet = body[pos:pos + length - 4]
+        pos += len(packet)
+        if in_pack:
+            if packet[0] == 1:
+                pack_bytes += len(packet) - 1
+                pack_header.extend(packet[1:1 + 12 - len(pack_header)])
+            elif packet[0] != 2:
+                raise Incomplete("unexpected fetch sideband")
+        elif packet == b"packfile\n":
+            in_pack = True
+        elif packet.startswith(b"ACK "):
+            ack_count += 1
+            ack_bytes += length
+    # Even an empty pack needs the 12-byte header and at least a SHA-1 trailer.
+    if in_pack and (pack_bytes < 32 or pack_header[:4] != b"PACK"):
+        raise Incomplete("truncated or invalid fetch pack")
+    return dict(ack_count=ack_count, ack_bytes=ack_bytes, pack_bytes=pack_bytes,
+                pack_objects=int.from_bytes(pack_header[8:12], "big") if in_pack else None,
+                other_bytes=len(body) - ack_bytes - pack_bytes)
+
+
+def response_counts(response: bytes, *, v2_fetch=False) -> dict:
     """Count octets at HTTP/1.1, before decoding. Reject incomplete messages."""
     head, sep, body = response.partition(b"\r\n\r\n")
     if not sep or len(head) > MAX_HEADER or len(response) > MAX_RESPONSE:
@@ -290,8 +335,10 @@ def response_counts(response: bytes) -> dict:
         if len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,20}", lengths[0]) or int(lengths[0]) != len(body):
             raise Incomplete("ambiguous or incomplete HTTP length")
         size = len(body)
+        decoded = body
     elif not lengths and transfers == [b"chunked"]:
         pos = size = 0
+        decoded = bytearray()
         while True:
             end = body.find(b"\r\n", pos, pos + 18)
             if end < 0 or not re.fullmatch(rb"[0-9a-fA-F]{1,16}", body[pos:end]):
@@ -301,6 +348,8 @@ def response_counts(response: bytes) -> dict:
             pos = end + 2 + n
             if body[pos:pos + 2] != b"\r\n":
                 raise Incomplete("truncated chunk")
+            if v2_fetch:
+                decoded.extend(body[pos - n:pos])
             pos += 2
             if not n:
                 break
@@ -308,8 +357,11 @@ def response_counts(response: bytes) -> dict:
             raise Incomplete("unexpected bytes after chunk terminator")
     else:
         raise Incomplete("ambiguous or unsupported HTTP transfer")
-    return dict(http_bytes=len(response), header_bytes=len(head) + 4,
-                body_bytes=size, transfer_framing_bytes=len(body) - size)
+    counts = dict(http_bytes=len(response), header_bytes=len(head) + 4,
+                  body_bytes=size, transfer_framing_bytes=len(body) - size)
+    if v2_fetch:
+        counts["fetch"] = fetch_counts(decoded)
+    return counts
 
 
 def response_totals(messages: list[dict]) -> dict:
@@ -366,10 +418,11 @@ def fg_response(url: str, token: str):
 
 
 class CloneMeter:
-    """One fresh anonymous loopback clone. Keep no raw header or body logs."""
+    """One anonymous loopback clone or fetch. Keep no raw header or body logs."""
 
-    def __init__(self, exchange, *, record=None, replay=None):
+    def __init__(self, exchange, *, record=None, replay=None, measure_fetch=False):
         self.exchange = exchange
+        self.measure_fetch = measure_fetch
         self.record = record
         self.replay = replay
         self.messages = []
@@ -458,7 +511,11 @@ class CloneMeter:
                 raise Incomplete("different clone request sequence")
             body = self.replay[index][3]
         response = self.exchange(method, suffix, body, protocol)
-        counts = response_counts(response)
+        # A command pkt-line may include a trailing LF. Scope packet costs
+        # to the controlled incremental client, leaving clone timers alone.
+        fetch = (self.measure_fetch and protocol == "version=2"
+                 and body.startswith((b"0011command=fetch", b"0012command=fetch\n")))
+        counts = response_counts(response, v2_fetch=fetch)
         client.sendall(response)
         self.messages.append(dict(method=method, protocol=protocol, request_bytes=len(body),
                                   request_sha256=hashlib.sha256(body).hexdigest(), **counts))
