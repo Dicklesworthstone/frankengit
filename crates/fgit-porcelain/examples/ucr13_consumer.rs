@@ -206,7 +206,7 @@ fn run_fixture(root: &Path, format: GitHashAlgorithm, failing_control: bool) -> 
         "origin",
         &[PushRefUpdate {
             local_oid: c_client,
-            remote_ref: main_ref.clone(),
+            remote_ref: main_ref,
             expected_old: ExpectedOldOid::Exact(c1),
             allow_non_fast_forward: false,
         }],

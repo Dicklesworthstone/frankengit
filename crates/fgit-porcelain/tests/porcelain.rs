@@ -726,12 +726,12 @@ fn symlink_metadata_and_hooks_directory_hardening() {
     symlink(&evil_hooks, &hooks_dir).unwrap();
     let mut allowed = BTreeSet::new();
     allowed.insert(HookKind::PreCommit);
-    let runner = fgit_porcelain::HookRunner::new(HookPolicy::AllowlistFiles(allowed.clone()));
+    let runner = fgit_porcelain::HookRunner::new(HookPolicy::AllowlistFiles(allowed));
     assert!(matches!(
         runner.execute(&HookContext {
             kind: HookKind::PreCommit,
             git_dir: repo3.git_dir().to_path_buf(),
-            worktree: Some(wt3.clone()),
+            worktree: Some(wt3),
             args: Vec::new(),
             stdin_lines: Vec::new(),
         }),
@@ -899,7 +899,7 @@ fn refs_index_tree_and_transport_hardening() {
                 oid: c1,
             },
             AdvertisedRef {
-                name: main_ref.clone(),
+                name: main_ref,
                 oid: c1,
             },
         ],
