@@ -19,6 +19,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import math
@@ -54,6 +55,7 @@ IMPORT_MAX_EXPANDED_MIB_DEFAULT = 16384
 # Deterministic repack settings per zy8q.49 specification.
 REPACK_WINDOW = "10"
 REPACK_DEPTH = "50"
+CACHE_METADATA = "fg-amplification.stats.json"
 
 CORPUS_CLASSES = (
     "agent_driven_small_write",
@@ -942,6 +944,62 @@ def audited_storage(row: ManifestRow, fg_bin: Path, root: Path, objects: int, pa
     return components, {"tip": refs["references"][0]["tip"], **{k: audit[k] for k in fields}}
 
 
+def prepared_source(
+    git_bin: GitCommand, git_version: str, row: ManifestRow, cache: Path,
+    local_mirror_dir: Optional[Path], mirror_cache_dir: Path,
+) -> tuple[Path, int, dict]:
+    """Publish the inspected source and its metadata as one directory."""
+    cache.mkdir(parents=True, exist_ok=True)
+    key = f"{row.repo}-{row.pinned_commit[:12]}"
+    bare = cache / f"{key}.bare"
+    legacy = cache / f"{key}.stats.json"
+
+    if not os.path.lexists(bare) and not os.path.lexists(legacy):
+        with tempfile.TemporaryDirectory(dir=cache, prefix=".fg-prepare-") as staging:
+            candidate = Path(staging) / "source"
+            size, stats = prepare_exact_closure_bare_repo(
+                git_bin, row, candidate, local_mirror_dir, mirror_cache_dir
+            )
+            metadata = dict(repo=row.repo, commit=row.pinned_commit, git_version=git_version,
+                            packed_bytes=size, pack_stats=stats)
+            (candidate / CACHE_METADATA).write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
+            if not os.path.lexists(bare) and not os.path.lexists(legacy):
+                try:
+                    candidate.rename(bare)
+                except OSError as exc:
+                    # A second writer can publish between the check and rename.
+                    # A published Git directory is nonempty and cannot be replaced.
+                    if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                        raise
+                else:
+                    return bare, size, stats
+
+    # A losing writer must read the winner's pack, never its own discarded stats.
+    embedded = bare / CACHE_METADATA
+    if bare.is_symlink() or legacy.is_symlink() or embedded.is_symlink():
+        raise LadderError(f"unexpected bare cache symlink for {key}")
+    if embedded.exists() and legacy.exists():
+        raise LadderError(f"ambiguous bare cache metadata for {key}")
+    metadata_path = embedded if embedded.exists() else legacy
+    if not bare.is_dir() or not metadata_path.is_file():
+        raise LadderError(f"partial bare cache entry for {key}")
+    try:
+        cached = json.loads(metadata_path.read_bytes())
+    except ValueError as exc:
+        raise LadderError(f"invalid bare cache metadata for {key}") from exc
+    if (not isinstance(cached, dict) or cached.get("git_version") != git_version
+            or cached.get("commit") != row.pinned_commit or cached.get("repo") != row.repo):
+        raise LadderError(f"bare cache entry mismatch for {key} in {cache}")
+    size, stats = inspect_bare_repo(git_bin, row, bare)
+    stored = cached.get("pack_stats")
+    # Only historical sidecars can predate pack digests.
+    if metadata_path == legacy and isinstance(stored, dict):
+        stored.setdefault("pack_sha256", stats["pack_sha256"])
+    if cached.get("packed_bytes") != size or stored != stats:
+        raise LadderError(f"bare cache entry mismatch for {key} against measured pack")
+    return bare, size, stats
+
+
 def measure_manifest_row(
     row: ManifestRow,
     *,
@@ -971,47 +1029,9 @@ def measure_manifest_row(
     t0 = time.monotonic()
     t_repack = time.monotonic()
     if bare_cache_dir is not None:
-        bare_cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_key = f"{row.repo}-{row.pinned_commit[:12]}"
-        bare_dir = bare_cache_dir / f"{cache_key}.bare"
-        stats_file = bare_cache_dir / f"{cache_key}.stats.json"
-        if bare_dir.is_symlink() or stats_file.is_symlink():
-            raise LadderError(f"unexpected bare cache symlink for {cache_key}")
-        if bare_dir.is_dir() and stats_file.is_file():
-            try:
-                cached = json.loads(stats_file.read_bytes())
-            except ValueError as exc:
-                raise LadderError(f"invalid bare cache metadata for {cache_key}") from exc
-            if (not isinstance(cached, dict) or cached.get("git_version") != git_version
-                    or cached.get("commit") != row.pinned_commit or cached.get("repo") != row.repo):
-                raise LadderError(f"bare cache entry mismatch for {cache_key} in {bare_cache_dir}")
-            packed_bytes, pack_stats = inspect_bare_repo(git_bin, row, bare_dir)
-            stored_stats = cached.get("pack_stats")
-            # Older entries lack a pack digest. Compare every recorded field
-            # after full reinspection, without rewriting the caller's cache.
-            if isinstance(stored_stats, dict):
-                stored_stats.setdefault("pack_sha256", pack_stats["pack_sha256"])
-            if cached.get("packed_bytes") != packed_bytes or stored_stats != pack_stats:
-                raise LadderError(f"bare cache entry mismatch for {cache_key} against measured pack")
-        else:
-            if bare_dir.exists() or stats_file.exists():
-                raise LadderError(f"partial bare cache entry for {cache_key}")
-            packed_bytes, pack_stats = prepare_exact_closure_bare_repo(
-                git_bin, row, bare_dir, local_mirror_dir, mirror_cache_dir
-            )
-            stats_file.write_text(
-                json.dumps(
-                    {
-                        "repo": row.repo,
-                        "commit": row.pinned_commit,
-                        "git_version": git_version,
-                        "packed_bytes": packed_bytes,
-                        "pack_stats": pack_stats,
-                    },
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
+        bare_dir, packed_bytes, pack_stats = prepared_source(
+            git_bin, git_version, row, bare_cache_dir, local_mirror_dir, mirror_cache_dir
+        )
     else:
         bare_dir = work_dir / f"bare-{row.repo}"
         if bare_dir.exists():
@@ -1685,6 +1705,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.offline = True
 
             check_output(args.output)
+            if args.bare_cache_dir is not None:
+                cache = args.bare_cache_dir.resolve()
+                report = args.output.resolve()
+                if report.is_relative_to(cache):
+                    parts = report.relative_to(cache).parts
+                    if not parts or parts[0].endswith((".bare", ".stats.json")) or parts[0].startswith(".fg-prepare-"):
+                        raise LadderError("output would overwrite a prepared source or its metadata")
             host_desc = host_description()
             with ExitStack() as run:
                 if args.offline:

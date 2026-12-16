@@ -206,6 +206,10 @@ New A/A comparisons bind the host, executable digests, oracle provenance and per
 
 ### Reading progress and retrying a failed run
 
+With `--bare-cache-dir`, the driver fetches, repacks and verifies each missing source in a private directory. It writes `fg-amplification.stats.json` inside that repository before renaming the directory to `<repo>-<commit-prefix>.bare`. Concurrent preparations can duplicate work. The first complete entry wins and the other driver reinspects it. A hard stop can leave a private `.fg-prepare-*` directory. Retries ignore those directories, which may belong to active writers.
+
+Older entries with a separate `<repo>-<commit-prefix>.stats.json` remain readable. Every reuse checks the source ref, object closure, pack, index and recorded statistics. An incomplete or ambiguous entry stops the run without changing the cache. Use another cache directory to retry a legacy partial entry. Keep reports outside prepared repositories and their metadata. These renames provide atomic visibility on the same filesystem without promising power-loss durability.
+
 Use a separate output file for each invocation. The ladder prints its `run_id` and the number of selected repositories to stderr. Each completed repository makes a new NDJSON snapshot visible by rename. While work remains, `run_rows` is null. After cleanup the final snapshot records the total row count, including any tenant aggregate. `selected_repositories` counts only the requested repositories. The rename keeps readers from seeing a half-written file. It gives no power-loss durability guarantee.
 
 If the process stops before the first snapshot, an older file at the same path remains unchanged. Check the exit status and match the run ID to the invocation. Use `summarize` to inspect progress or historical results. `check-aa` requires two distinct completed runs, even when comparing a single requested repository. Two copies of the same run or two runs interrupted at the same repository cannot establish repeatability. The IDs distinguish invocations only. They do not certify independent inputs or reviewers.

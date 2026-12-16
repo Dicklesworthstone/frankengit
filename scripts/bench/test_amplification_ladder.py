@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import amplification_ladder as al
@@ -186,6 +187,97 @@ class AmplificationLadderUnitTests(unittest.TestCase):
         histories = {r.history_kind for r in rows}
         self.assertEqual(histories, {"agent_written", "conventional"})
 
+    def test_cold_cache_interruption_and_competing_fill(self) -> None:
+        fg = os.getenv("FG_BIN")
+        if not fg or not Path(fg).is_file():
+            self.skipTest("FG_BIN not set")
+        with tempfile.TemporaryDirectory(prefix="fg-cache-fill-") as directory:
+            git = al.PinnedGit(Path(__file__).resolve().parents[2], Path(directory), "")
+            mirrors = git.work / "sources"
+            source = mirrors / "one"
+            source.mkdir(parents=True)
+            command = git.file_command(source, readonly=False)
+
+            def run(*args):
+                return subprocess.check_output([*command, *args], text=True, timeout=30).strip()
+
+            run("init", "-q", "-b", "main")
+            (source / "data").write_bytes(b"one\n")
+            run("add", "data")
+            run("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "one")
+            tip = run("rev-parse", "HEAD")
+            row = al.ManifestRow("one", "many_small_repositories", "conventional", tip, "https://example.invalid/one", "")
+            cache = git.work / "prepared"
+            bare = cache / f"one-{tip[:12]}.bare"
+            sidecar = cache / f"one-{tip[:12]}.stats.json"
+            version = run("--version")
+
+            def forecast():
+                return al.measure_manifest_row(
+                    row, fg_bin=Path(fg), fg_sha="test", git_bin=git, git_version=version,
+                    oracle_pin_matched=True, host_desc=al.host_description(), work_dir=git.work,
+                    local_mirror_dir=mirrors, mirror_cache_dir=mirrors, bare_cache_dir=cache, estimate_only=True,
+                )
+
+            # Interrupt after Git has actually fetched, repacked and verified the data.
+            inspect = al.inspect_bare_repo
+
+            def stop(*args):
+                inspect(*args)
+                raise KeyboardInterrupt
+
+            with patch.object(al, "inspect_bare_repo", stop), self.assertRaises(KeyboardInterrupt):
+                forecast()
+            self.assertEqual(list(cache.iterdir()), [])
+
+            # Finish a second real preparation between inspection and publication.
+            inspected = []
+            winner = []
+
+            def interleave(*args):
+                result = inspect(*args)
+                inspected.append(args[-1])
+                if len(inspected) == 1:
+                    self.assertFalse(bare.exists())
+                    winner.append(forecast())
+                    winner.append(bare.stat().st_ino)
+                return result
+
+            with patch.object(al, "inspect_bare_repo", interleave):
+                other = forecast()
+            self.assertEqual(inspected[-1], bare)
+            self.assertEqual(len(inspected), 3)
+            self.assertEqual(bare.stat().st_ino, winner[1])
+            self.assertEqual(other["prediction"], winner[0]["prediction"])
+            self.assertEqual(other["pack_sha256"], winner[0]["pack_sha256"])
+            self.assertEqual(list(cache.iterdir()), [bare])
+            metadata = bare / "fg-amplification.stats.json"
+            original = metadata.read_bytes()
+            digest_free = json.loads(original)
+            del digest_free["pack_stats"]["pack_sha256"]
+            metadata.write_text(json.dumps(digest_free))
+            with self.assertRaisesRegex(al.LadderError, "cache entry mismatch"):
+                forecast()
+            metadata.write_bytes(original)
+            sidecar.write_bytes(original)
+            with self.assertRaisesRegex(al.LadderError, "ambiguous"):
+                forecast()
+            metadata.rename(cache / "saved")
+            # Old two-file cache entries remain readable and are never migrated in place.
+            self.assertEqual(forecast()["prediction"], other["prediction"])
+            self.assertEqual(sidecar.read_bytes(), original)
+            self.assertFalse(metadata.exists())
+            sidecar.write_text(json.dumps(digest_free))
+            self.assertEqual(forecast()["pack_sha256"], other["pack_sha256"])
+            self.assertEqual(json.loads(sidecar.read_bytes()), digest_free)
+            sidecar.rename(cache / "legacy")
+            with self.assertRaisesRegex(al.LadderError, "partial"):
+                forecast()
+            metadata.symlink_to(cache / "saved")
+            with self.assertRaisesRegex(al.LadderError, "symlink"):
+                forecast()
+            self.assertEqual(bare.stat().st_ino, winner[1])
+
     def test_real_fg_tiny_repo_measurement_aa_and_over_profile_refusal(self) -> None:
         fg_bin_env = os.environ.get("FG_BIN")
         if not fg_bin_env or not Path(fg_bin_env).is_file():
@@ -340,8 +432,8 @@ class AmplificationLadderUnitTests(unittest.TestCase):
 
             cache = tdp / "prepared"
             key = f"{batch.repo}-{tip[:12]}"
-            meta = cache / f"{key}.stats.json"
             bare = cache / f"{key}.bare"
+            meta = bare / "fg-amplification.stats.json"
             clean = meta.read_bytes()
             for field in ("packed_bytes", "objects", "repo", "pack_sha256"):
                 stale = json.loads(clean)
@@ -379,6 +471,12 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             sizing = tdp / "sizing"
             args = ["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin), "--estimate-only",
                     "--bare-cache-dir", str(cache), "--work-dir", str(sizing), "--output", str(out_a)]
+            for path in (meta, bare / "HEAD", cache / f"{key}.stats.json"):
+                with self.subTest(output=path):
+                    self.assertEqual(al.main([*args, "--output", str(path)]), 1)
+                    self.assertEqual(meta.read_bytes(), clean)
+                    self.assertEqual((bare / "HEAD").read_bytes(), b"ref: refs/heads/main\n")
+                    self.assertFalse((cache / f"{key}.stats.json").exists())
             self.assertEqual(al.main(args), 0)
             first = json.loads(out_a.read_text())
             self.assertEqual(first["mode"], "predicted")
