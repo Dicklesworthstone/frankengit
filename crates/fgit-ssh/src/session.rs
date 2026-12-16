@@ -207,6 +207,61 @@ struct ChannelSlot {
     teardown: ChannelTeardown,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KexStrictness {
+    Standard,
+    Strict,
+}
+
+impl KexStrictness {
+    const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelClosePolicy {
+    CloseSession,
+    KeepSessionOpen,
+}
+
+impl ChannelClosePolicy {
+    const fn closes_session(self) -> bool {
+        matches!(self, Self::CloseSession)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ExtInfoFlags(u8);
+
+impl ExtInfoFlags {
+    const NONE: Self = Self(0);
+    const PEER_OFFERED: u8 = 1 << 0;
+    const SERVER_SENT: u8 = 1 << 1;
+    const PEER_RECEIVED: u8 = 1 << 2;
+    const PEER_ALLOWED: u8 = 1 << 3;
+
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    const fn enable(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    const fn clear(&mut self, flag: u8) {
+        self.0 &= !flag;
+    }
+
+    const fn set(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.enable(flag);
+        } else {
+            self.clear(flag);
+        }
+    }
+}
+
 /// A server-side SANS-I/O SSH session.
 pub struct SshServerSession {
     phase: SessionPhase,
@@ -215,15 +270,9 @@ pub struct SshServerSession {
     /// Runtime-owned entropy for the ephemeral key, KEXINIT cookie and padding.
     entropy: Arc<dyn EntropySource>,
     /// Whether both sides negotiated OpenSSH strict key exchange.
-    strict_kex: bool,
-    /// Whether the peer offered RFC 8308 `ext-info-c` in its initial KEXINIT.
-    peer_ext_info: bool,
-    /// Whether we emitted RFC 8308 `SSH_MSG_EXT_INFO` after initial NEWKEYS.
-    ext_info_sent: bool,
-    /// Whether the peer already sent an inbound `SSH_MSG_EXT_INFO`.
-    peer_ext_info_received: bool,
-    /// True only for the single packet immediately following the peer's initial `NEWKEYS` (RFC 8308 §2.4).
-    peer_ext_info_allowed: bool,
+    kex_strictness: KexStrictness,
+    /// RFC 8308 `ext-info` negotiation and one-shot receipt flags.
+    ext_info: ExtInfoFlags,
     /// Extensions advertised in our RFC 8308 `SSH_MSG_EXT_INFO`.
     server_extensions: Vec<(String, String)>,
     /// Extensions received in the peer's RFC 8308 `SSH_MSG_EXT_INFO`.
@@ -243,7 +292,7 @@ pub struct SshServerSession {
     auth_attempts: u32,
     /// Single-channel Git mode closes the session when channel 0 closes;
     /// multi-channel pluggable sessions stay open across individual channel closes.
-    close_session_on_last_channel_close: bool,
+    channel_close_policy: ChannelClosePolicy,
     server_ident: String,
     client_ident: Option<String>,
     server_kexinit_payload: Option<Vec<u8>>,
@@ -319,11 +368,8 @@ impl SshServerSession {
             rekey: RekeyState::default(),
             terminal_error: None,
             entropy,
-            strict_kex: false,
-            peer_ext_info: false,
-            ext_info_sent: false,
-            peer_ext_info_received: false,
-            peer_ext_info_allowed: false,
+            kex_strictness: KexStrictness::Standard,
+            ext_info: ExtInfoFlags::NONE,
             server_extensions: vec![("server-sig-algs".to_owned(), sig_alg)],
             peer_extensions: Vec::new(),
             discard_next_kex_packet: false,
@@ -333,7 +379,7 @@ impl SshServerSession {
             connection_handler: None,
             max_auth_attempts: DEFAULT_MAX_AUTH_ATTEMPTS,
             auth_attempts: 0,
-            close_session_on_last_channel_close: true,
+            channel_close_policy: ChannelClosePolicy::CloseSession,
             server_ident: SERVER_IDENTIFICATION.to_owned(),
             client_ident: None,
             server_kexinit_payload: None,
@@ -380,11 +426,8 @@ impl SshServerSession {
             rekey: RekeyState::default(),
             terminal_error: None,
             entropy: config.entropy,
-            strict_kex: false,
-            peer_ext_info: false,
-            ext_info_sent: false,
-            peer_ext_info_received: false,
-            peer_ext_info_allowed: false,
+            kex_strictness: KexStrictness::Standard,
+            ext_info: ExtInfoFlags::NONE,
             server_extensions,
             peer_extensions: Vec::new(),
             discard_next_kex_packet: false,
@@ -394,7 +437,7 @@ impl SshServerSession {
             connection_handler: Some(config.connection),
             max_auth_attempts: config.max_auth_attempts.max(1),
             auth_attempts: 0,
-            close_session_on_last_channel_close: false,
+            channel_close_policy: ChannelClosePolicy::KeepSessionOpen,
             server_ident: config.server_ident,
             client_ident: None,
             server_kexinit_payload: None,
@@ -438,19 +481,19 @@ impl SshServerSession {
     /// Whether OpenSSH strict key exchange (Terrapin mitigation) is in force.
     #[must_use]
     pub const fn strict_kex(&self) -> bool {
-        self.strict_kex
+        self.kex_strictness.is_strict()
     }
 
     /// Whether the client offered RFC 8308 `ext-info-c` in its initial KEXINIT.
     #[must_use]
     pub const fn peer_ext_info(&self) -> bool {
-        self.peer_ext_info
+        self.ext_info.has(ExtInfoFlags::PEER_OFFERED)
     }
 
     /// Whether the server emitted `SSH_MSG_EXT_INFO` after initial `NEWKEYS`.
     #[must_use]
     pub const fn ext_info_sent(&self) -> bool {
-        self.ext_info_sent
+        self.ext_info.has(ExtInfoFlags::SERVER_SENT)
     }
 
     /// Extensions advertised by this server in `SSH_MSG_EXT_INFO`.
@@ -798,7 +841,7 @@ impl SshServerSession {
             writer.write_utf8(value);
         }
         self.send_packet(&writer.into_bytes());
-        self.ext_info_sent = true;
+        self.ext_info.enable(ExtInfoFlags::SERVER_SENT);
     }
 
     /// Handles a decrypted packet payload.
@@ -817,7 +860,7 @@ impl SshServerSession {
         // following the peer's first NEWKEYS; any packet other than NEWKEYS closes
         // that one-shot window permanently.
         if msg_type != msg::NEWKEYS {
-            self.peer_ext_info_allowed = false;
+            self.ext_info.clear(ExtInfoFlags::PEER_ALLOWED);
         }
         if (50..80).contains(&msg_type) && self.authenticated {
             return Ok(());
@@ -826,7 +869,7 @@ impl SshServerSession {
         // Strict KEX: until the client's first NEWKEYS, only key-exchange
         // messages are legal. A stray IGNORE/DEBUG/EXT_INFO injected there is
         // refused to prevent Terrapin sequence-number shifts.
-        if self.strict_kex
+        if self.kex_strictness.is_strict()
             && self.inbound_cipher.is_none()
             && !matches!(
                 msg_type,
@@ -857,7 +900,7 @@ impl SshServerSession {
                     parsed.push((name, value));
                 }
                 self.peer_extensions = parsed;
-                self.peer_ext_info_received = true;
+                self.ext_info.enable(ExtInfoFlags::PEER_RECEIVED);
             }
             msg::KEXINIT => self.accept_kexinit(payload)?,
             msg::KEX_ECDH_INIT => {
@@ -935,7 +978,7 @@ impl SshServerSession {
 
                 // Activate outbound cipher. Strict KEX resets sequence number
                 // to zero after NEWKEYS; otherwise it continues.
-                let outbound_sequence = if self.strict_kex {
+                let outbound_sequence = if self.kex_strictness.is_strict() {
                     0
                 } else {
                     self.outbound_cipher.as_ref().map_or(
@@ -957,7 +1000,7 @@ impl SshServerSession {
                     self.phase = SessionPhase::UserAuth;
                     // RFC 8308 section 2.4: send EXT_INFO immediately after the
                     // first NEWKEYS (under the new cipher) when client offered ext-info-c.
-                    if initial_kex && self.peer_ext_info {
+                    if initial_kex && self.ext_info.has(ExtInfoFlags::PEER_OFFERED) {
                         self.send_ext_info();
                     }
                 }
@@ -965,7 +1008,7 @@ impl SshServerSession {
             msg::NEWKEYS => {
                 if let Some(c_key) = self.pending_inbound_key.take() {
                     let initial_inbound_newkeys = self.inbound_cipher.is_none();
-                    let inbound_sequence = if self.strict_kex {
+                    let inbound_sequence = if self.kex_strictness.is_strict() {
                         0
                     } else {
                         self.inbound_cipher.as_ref().map_or(
@@ -978,10 +1021,10 @@ impl SshServerSession {
                         inbound_sequence,
                     ));
                     if initial_inbound_newkeys {
-                        self.peer_ext_info_allowed = true;
+                        self.ext_info.enable(ExtInfoFlags::PEER_ALLOWED);
                     }
                     self.rekey.phase = RekeyPhase::Idle;
-                    if self.close_session_on_last_channel_close && self.is_channel_closed() {
+                    if self.channel_close_policy.closes_session() && self.is_channel_closed() {
                         self.phase = SessionPhase::Closed;
                     }
                 }
@@ -1050,11 +1093,11 @@ impl SshServerSession {
                         });
                     };
                     slot.teardown.close_received = true;
-                    if !slot.teardown.close_sent {
+                    if slot.teardown.close_sent {
+                        None
+                    } else {
                         slot.teardown.close_sent = true;
                         Some(slot.client_channel_id)
-                    } else {
-                        None
                     }
                 };
                 if let Some(peer_channel) = reply_peer {
@@ -1063,7 +1106,7 @@ impl SshServerSession {
                     close.write_u32(peer_channel);
                     self.send_packet(&close.into_bytes());
                 }
-                if self.close_session_on_last_channel_close {
+                if self.channel_close_policy.closes_session() {
                     if !self.is_rekeying() {
                         self.phase = SessionPhase::Closed;
                     }

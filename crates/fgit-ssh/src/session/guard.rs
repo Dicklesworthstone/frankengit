@@ -55,14 +55,14 @@ impl SshServerSession {
         match kind {
             msg::EXT_INFO => {
                 require(
-                    self.peer_ext_info_allowed
+                    self.ext_info.has(super::ExtInfoFlags::PEER_ALLOWED)
                         && self.rekey.phase == super::RekeyPhase::Idle
                         && self.phase == SessionPhase::UserAuth
                         && self.inbound_cipher.is_some()
                         && self.outbound_cipher.is_some()
                         && self.pending_inbound_key.is_none()
                         && !self.userauth_service_accepted
-                        && !self.peer_ext_info_received,
+                        && !self.ext_info.has(super::ExtInfoFlags::PEER_RECEIVED),
                     "EXT_INFO is only valid once immediately after initial NEWKEYS",
                 )?;
                 let count = reader.read_u32()? as usize;

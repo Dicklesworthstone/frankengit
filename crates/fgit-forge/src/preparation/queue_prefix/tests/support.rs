@@ -24,6 +24,7 @@ pub struct Source {
 }
 
 impl Source {
+    #[must_use]
     pub const fn new(format: GitHashAlgorithm) -> Self {
         Self {
             format,
@@ -203,6 +204,7 @@ impl MergeObjectSource for Source {
     }
 }
 
+#[must_use]
 pub fn metadata() -> MergeMetadata {
     MergeMetadata {
         author: "Queue Author <author@example.invalid>".into(),
@@ -221,6 +223,7 @@ pub const MERGED_FIRST: &[u8] = b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight
 pub const MERGED_SECOND: &[u8] = b"ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\neight\nnine\nten\n";
 pub const MERGED_THIRD: &[u8] = b"ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
 
+#[must_use]
 pub const fn files(text: &[u8]) -> [File<'_>; 2] {
     [
         (b"src/file", text, 0o100644),
@@ -228,6 +231,7 @@ pub const fn files(text: &[u8]) -> [File<'_>; 2] {
     ]
 }
 
+#[must_use]
 pub fn fixture(format: GitHashAlgorithm) -> (Source, GitOid, GitOid, [GitOid; 3]) {
     let mut source = Source::new(format);
     let base = source.write_commit(&files(BASE), &[], "base");
@@ -238,6 +242,7 @@ pub fn fixture(format: GitHashAlgorithm) -> (Source, GitOid, GitOid, [GitOid; 3]
     (source, base, target, [first, second, third])
 }
 
+#[must_use]
 pub fn commit_body(
     tree: GitOid,
     target: GitOid,

@@ -133,7 +133,7 @@ pub enum ChannelOpenKind {
 impl ChannelOpenKind {
     /// Returns the SSH wire channel-type name.
     #[must_use]
-    pub fn as_str(&self) -> &str {
+    pub const fn as_str(&self) -> &str {
         match self {
             Self::Session => "session",
             Self::DirectTcpIp { .. } => "direct-tcpip",

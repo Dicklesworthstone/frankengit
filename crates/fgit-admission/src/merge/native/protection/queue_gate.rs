@@ -103,8 +103,8 @@ pub(super) fn enforce(
 #[cfg(test)]
 mod tests {
     use super::{
-        BTreeMap, BTreeSet, GitOid, PrincipalId, ProjectionFailure, PublicationBasis, RefName,
-        RefusalCode, ReviewProtection,
+        BTreeMap, GitOid, PrincipalId, ProjectionFailure, PublicationBasis, RefEffect, RefName,
+        RefusalCode, ReviewProtection, enforce,
     };
     use fgit_forge::event::protection::ProtectedBranch;
     use fgit_types::GitHashAlgorithm;

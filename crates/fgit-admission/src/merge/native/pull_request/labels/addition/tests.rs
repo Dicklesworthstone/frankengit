@@ -1,3 +1,4 @@
+use super::super::{ExpectedVersion, PullRequestLabelsCommand, PullRequestNumber, proposal};
 use super::*;
 use fgit_authority::{HeadKey, IdempotencyKey};
 use fgit_types::{GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};

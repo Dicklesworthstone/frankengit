@@ -86,7 +86,7 @@ where
             // dependencies still finish before this candidate can reach CAS.
             let publication = plan.seal_with_revocation_epoch_transition(
                 &CryptoBodyIdentity,
-                roots.clone(),
+                *roots,
                 cumulative,
                 expected_head_token,
                 &transition,
@@ -94,11 +94,6 @@ where
             transition.stage_async(store, cx).await?;
             Ok(publication)
         }
-        None => Ok(plan.seal(
-            &CryptoBodyIdentity,
-            roots.clone(),
-            cumulative,
-            expected_head_token,
-        )?),
+        None => Ok(plan.seal(&CryptoBodyIdentity, *roots, cumulative, expected_head_token)?),
     }
 }

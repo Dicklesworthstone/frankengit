@@ -140,7 +140,7 @@ impl SshServerSession {
         self.ephemeral_kex = None;
         self.pending_inbound_key = None;
         self.discard_next_kex_packet = false;
-        self.peer_ext_info_allowed = false;
+        self.ext_info.clear(super::ExtInfoFlags::PEER_ALLOWED);
         self.userauth_service_accepted = false;
         self.authenticated = false;
         self.authenticated_identity = None;

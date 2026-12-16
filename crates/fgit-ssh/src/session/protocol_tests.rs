@@ -500,7 +500,7 @@ fn unsolicited_newkeys_and_rekey_do_not_reset_an_authenticated_session() {
     let (mut session, mut peer) = transport();
     session.inbound_cipher = None;
     session.pending_inbound_key = Some(CLIENT_KEY);
-    session.strict_kex = true;
+    session.kex_strictness = KexStrictness::Strict;
     session
         .handle_incoming_bytes(&encode_cleartext_packet(&[msg::NEWKEYS], &[0; 16]))
         .expect("pending initial NEWKEYS");

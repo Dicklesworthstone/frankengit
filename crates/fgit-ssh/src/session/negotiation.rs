@@ -88,8 +88,15 @@ impl SshServerSession {
             || lists[1].split(',').next() != Some(host_algorithm);
 
         if initial {
-            self.strict_kex = strict;
-            self.peer_ext_info = contains(lists[0], EXT_INFO_CLIENT);
+            self.kex_strictness = if strict {
+                super::KexStrictness::Strict
+            } else {
+                super::KexStrictness::Standard
+            };
+            self.ext_info.set(
+                super::ExtInfoFlags::PEER_OFFERED,
+                contains(lists[0], EXT_INFO_CLIENT),
+            );
         } else {
             // All ten lists and the tail were checked before any new state.
             // A peer's reply to our KEXINIT must not emit a second offer.

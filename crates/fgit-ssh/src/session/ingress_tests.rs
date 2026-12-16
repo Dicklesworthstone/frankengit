@@ -308,7 +308,7 @@ fn newkeys_switches_framing_even_inside_one_burst_or_at_any_split() {
         session.session_id = Some([0x55; 32]);
         session.pending_inbound_key = Some(CLIENT_KEY);
         session.outbound_cipher = Some(OpenSshChaCha20Poly1305::new_with_sequence(&SERVER_KEY, 0));
-        session.strict_kex = true;
+        session.kex_strictness = KexStrictness::Strict;
         session
             .handle_incoming_bytes(&wire[..split])
             .expect("prefix across NEWKEYS");
