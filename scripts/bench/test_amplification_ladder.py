@@ -273,6 +273,8 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             )
             self.assertGreater(rec_a["a_obj"], 1.0)
             self.assertGreater(rec_a["a_total_with_index"], rec_a["a_total_without_index"])
+            rec_a.update(run_id="a" * 32, run_rows=1, selected_repositories=1)
+            rec_b.update(run_id="b" * 32, run_rows=1, selected_repositories=1)
             out_a.write_text(json.dumps(rec_a) + "\n", encoding="utf-8")
             out_b.write_text(json.dumps(rec_b) + "\n", encoding="utf-8")
             aa = al.compare_aa_runs(out_a, out_b)
@@ -321,8 +323,10 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(refused["prediction"]["components"]["objects"], actual["apparent_bytes"])
             self.assertIsNone(refused["components"]["authority_db"]["apparent_bytes"])
             self.assertIsNone(refused["a_total_with_index"])
-            out_a.write_text(json.dumps(refused) + "\n", encoding="utf-8")
             again = measure(batch, "segmented-repeat", 1, segmented=True)
+            refused.update(run_id="c" * 32, run_rows=1, selected_repositories=1)
+            again.update(run_id="d" * 32, run_rows=1, selected_repositories=1)
+            out_a.write_text(json.dumps(refused) + "\n", encoding="utf-8")
             out_b.write_text(json.dumps(again) + "\n", encoding="utf-8")
             report = al.compare_aa_runs(out_a, out_b)
             self.assertIsNone(report["max_non_object_diff_pct"])
@@ -378,6 +382,9 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(al.main(args), 0)
             first = json.loads(out_a.read_text())
             self.assertEqual(first["mode"], "predicted")
+            self.assertEqual(first["selected_repositories"], 1)
+            self.assertEqual(first["run_rows"], 1)
+            self.assertRegex(first["run_id"], r"^[0-9a-f]{32}$")
             self.assertEqual(first["outcome"], "estimated")
             self.assertIsNone(first["refusal_cause"])
             self.assertIsNone(first["allocated_bytes"])
@@ -557,6 +564,72 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             with self.subTest(code=code, message=message), self.assertRaises(al.LadderError):
                 al.import_refusal(subprocess.CompletedProcess(["fg", "import"], code, "", message))
 
+    def test_snapshot_preserves_readable_progress_on_failed_replacement_and_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            report = Path(td) / "run.ndjson"
+            records = [dict(repo="one", mode="measured")]
+            al.write_snapshot(report, records, "a" * 32, 2, complete=False)
+            prefix = report.read_bytes()
+            self.assertIsNone(json.loads(prefix)["run_rows"])
+            self.assertEqual(json.loads(prefix)["selected_repositories"], 2)
+            records.append(dict(repo="two", mode="measured", invalid=object()))
+            with self.assertRaises(TypeError):
+                al.write_snapshot(report, records, "a" * 32, 2, complete=True)
+            self.assertEqual(report.read_bytes(), prefix)
+            self.assertEqual(list(report.parent.iterdir()), [report])
+            del records[1]["invalid"]
+            records.append(dict(repo="many_small_repositories_set", mode="measured_aggregate"))
+            with report.open("rb") as previous:
+                al.write_snapshot(report, records, "b" * 32, 2, complete=True)
+                self.assertEqual(previous.read(), prefix)
+            rows = al.read_samples(report)
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(al.completed_run(rows, report), "b" * 32)
+            for truncated in (rows[:-1], rows[1:], rows[::2]):
+                with self.assertRaises(al.LadderError):
+                    al.completed_run(truncated, report)
+            alias = report.with_suffix(".alias")
+            alias.symlink_to(report)
+            with self.assertRaises(al.LadderError):
+                al.write_snapshot(alias, records, "c" * 32, 2, complete=True)
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(al.read_samples(report), rows)
+
+    def test_aa_requires_distinct_complete_runs_even_when_both_stop_at_the_same_row(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a, b = (Path(td) / name for name in ("a", "b"))
+            sample = dict(mode="measured", outcome="pass", fg_sha="abc123", packed_bytes=1000,
+                          components={c: {"apparent_bytes": 100} for c in al.STORAGE_COMPONENTS})
+
+            def write_pair(*, names=("one", "two"), selected=2, rows=2):
+                for path in (a, b):
+                    with path.open("w") as out:
+                        for name in names:
+                            record = dict(sample, repo=name, run_id=path.name * 32,
+                                          selected_repositories=selected, run_rows=rows)
+                            print(json.dumps(record), file=out)
+
+            write_pair()
+            self.assertEqual(al.compare_aa_runs(a, b)["repos_compared"], 2)
+            for opts in (dict(names=("one",), rows=None), dict(names=("one",)), dict(rows=None),
+                         dict(rows=3), dict(selected=3), dict(selected=True), dict(rows=2.0)):
+                with self.subTest(opts=opts), self.assertRaises(al.LadderError):
+                    write_pair(**opts)
+                    al.compare_aa_runs(a, b)
+            write_pair()
+            first, last = b.read_text().splitlines()
+            for bad in (a.read_text(), first + "\n" + a.read_text().splitlines()[1], first + "\n" + last[:-1]):
+                b.write_text(bad)
+                with self.subTest(bad=bad[:60]), self.assertRaises(al.LadderError):
+                    al.compare_aa_runs(a, b)
+            # A deliberately selected one-repository run remains a useful comparison.
+            write_pair(names=("one",), selected=1, rows=1)
+            self.assertEqual(al.compare_aa_runs(a, b)["repos_compared"], 1)
+            for path in (a, b):
+                path.write_text(json.dumps(dict(sample, repo="old")) + "\n")
+            with self.assertRaisesRegex(al.LadderError, "completion"):
+                al.compare_aa_runs(a, b)
+
     def test_compare_aa_rejects_index_outcome_mismatch_and_accepts_refused_pair(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fg-amp-aa-") as td:
             tdp = Path(td)
@@ -576,7 +649,8 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             p_a = tdp / "a.ndjson"
             p_b = tdp / "b.ndjson"
             p_c = tdp / "c.ndjson"
-            p_a.write_text(json.dumps(base_row) + "\n", encoding="utf-8")
+            base_row.update(run_id="b" * 32, run_rows=1, selected_repositories=1)
+            p_a.write_text(json.dumps(dict(base_row, run_id="a" * 32)) + "\n", encoding="utf-8")
             p_b.write_text(json.dumps(base_row) + "\n", encoding="utf-8")
             mismatched = dict(base_row, index_outcome="pass")
             p_c.write_text(json.dumps(mismatched) + "\n", encoding="utf-8")
@@ -584,6 +658,9 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             report = al.compare_aa_runs(p_a, p_b)
             self.assertTrue(report["objects_exact_match"])
             self.assertEqual(report["max_non_object_diff_pct"], 0.0)
+            for limit in (float("nan"), float("inf"), -1.0):
+                with self.subTest(limit=limit), self.assertRaises(al.LadderError):
+                    al.compare_aa_runs(p_a, p_b, limit)
             with self.assertRaises(al.LadderError):
                 al.compare_aa_runs(p_a, p_c)
             for bad in ("", json.dumps(base_row) + "\n" + json.dumps(base_row),

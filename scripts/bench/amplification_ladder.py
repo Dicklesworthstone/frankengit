@@ -21,10 +21,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1360,25 +1362,76 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
     }
 
 
+def check_output(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise LadderError(f"expected an unshared regular output file: {path}")
+
+
+def write_snapshot(path: Path, records: Sequence[dict], run_id: str, selected: int, *, complete: bool) -> None:
+    """Replace the previous view in one rename. Progress is never an A/A input."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".ladder-") as staging:
+        pending = Path(staging) / "samples"
+        with pending.open("x", encoding="utf-8") as out:
+            for record in records:
+                sample = dict(record, run_id=run_id, selected_repositories=selected,
+                              run_rows=len(records) if complete else None)
+                print(json.dumps(sample, sort_keys=True), file=out)
+        check_output(path)
+        pending.replace(path)
+
+
+def read_samples(path: Path) -> list[dict]:
+    try:
+        samples = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except ValueError as exc:
+        raise LadderError(f"invalid ladder data in {path}") from exc
+    if not samples or any(not isinstance(s, dict) or not isinstance(s.get("repo"), str) for s in samples):
+        raise LadderError(f"empty or invalid ladder run: {path}")
+    return samples
+
+
+def completed_run(samples: Sequence[dict], path: Path) -> str:
+    """A failed pair can have identical prefixes, including all non-aggregate rows."""
+    run_id = samples[0].get("run_id")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise LadderError(f"missing run identity or completion data in {path}")
+    selected = sum(s.get("mode") != "measured_aggregate" for s in samples)
+    if not selected or len(samples) > selected + 1:
+        raise LadderError(f"invalid repository selection in {path}")
+    for sample in samples:
+        if sample.get("run_id") != run_id:
+            raise LadderError(f"mixed ladder runs in {path}")
+        if (type(sample.get("run_rows")) is not int or sample["run_rows"] != len(samples)
+                or type(sample.get("selected_repositories")) is not int
+                or sample["selected_repositories"] != selected):
+            raise LadderError(f"incomplete ladder run in {path} ({selected} repositories present, "
+                              f"{sample.get('selected_repositories')} selected)")
+    return run_id
+
+
 def compare_aa_runs(
     path_a: Path, path_b: Path, max_non_object_pct_drift: float = 5.0
 ) -> Dict[str, object]:
     """Compare two NDJSON baseline runs at the same fg SHA (A-A reproducibility control)."""
-    def load_rows(path: Path) -> dict:
-        rows = {}
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            repo = record["repo"]
-            if repo in rows:
-                raise LadderError(f"duplicate A-A row for {repo} in {path}")
-            rows[repo] = record
-        if not rows:
-            raise LadderError(f"empty A-A run: {path}")
-        return rows
+    if not math.isfinite(max_non_object_pct_drift) or max_non_object_pct_drift < 0:
+        raise LadderError("A-A drift limit must be finite and nonnegative")
 
-    rows_a, rows_b = load_rows(path_a), load_rows(path_b)
+    def load_rows(path: Path):
+        samples = read_samples(path)
+        rows = {record["repo"]: record for record in samples}
+        if len(rows) != len(samples):
+            raise LadderError(f"duplicate A-A row in {path}")
+        return completed_run(samples, path), rows
+
+    id_a, rows_a = load_rows(path_a)
+    id_b, rows_b = load_rows(path_b)
+    if id_a == id_b:
+        raise LadderError("A-A comparison requires two distinct runs")
     if set(rows_a.keys()) != set(rows_b.keys()):
         raise LadderError(
             f"A-A repo set mismatch: {sorted(rows_a.keys())} vs {sorted(rows_b.keys())}"
@@ -1389,7 +1442,8 @@ def compare_aa_runs(
         ra, rb = rows_a[repo], rows_b[repo]
         if ra["fg_sha"] != rb["fg_sha"]:
             raise LadderError(f"A-A fg_sha mismatch for {repo}: {ra['fg_sha']} vs {rb['fg_sha']}")
-        for key in ("commit", "fg_sha256", "git_provenance", "git_version", "oracle_pin_matched", "host",
+        for key in ("commit", "source_url", "corpus_class", "history_kind", "fg_sha256",
+                    "git_provenance", "git_version", "oracle_pin_matched", "host",
                     "repack_profile", "pack_sha256", "objects", "expanded_bytes", "by_kind", "prediction",
                     "index_coverage", "index_refusal_cause", "member_repos"):
             if ra.get(key) != rb.get(key):
@@ -1463,6 +1517,7 @@ def compare_aa_runs(
             f"A-A non-object drift {max_non_obj_pct:.4f}% exceeded limit {max_non_object_pct_drift:.4f}%"
         )
     return {
+        "run_ids": [id_a, id_b],
         "repos_compared": len(diffs),
         "objects_exact_match": True,
         "packed_exact_match": True,
@@ -1561,11 +1616,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.cmd == "summarize":
-            rows = [
-                json.loads(line)
-                for line in args.artifact.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
+            rows = read_samples(args.artifact)
+            try:
+                completed_run(rows, args.artifact)
+            except LadderError as exc:
+                print(f"**Diagnostic only.** {exc}. These rows cannot establish A/A agreement.\n")
             print("| Repo | Class | Mode | Index | Objects | Packed (MiB) | Expanded (MiB) | A_obj | A_total (no idx) | A_total (with idx) |")
             print("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
             for r in rows:
@@ -1630,11 +1685,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 destinations.extend(Path(os.environ[k]) for k in ("TMPDIR", "TEMP", "TMP") if os.getenv(k))
                 if any(path is not None and path.resolve().is_relative_to(root) for path in destinations):
                     raise LadderError(f"output and scratch paths must be outside --existing-root for {name}")
-                if args.output.exists() and args.output.stat().st_nlink > 1:
-                    raise LadderError("expected an unshared output file for --existing-root")
                 existing_map[name] = root
                 args.offline = True
 
+            check_output(args.output)
             host_desc = host_description()
             with ExitStack() as run:
                 if args.offline:
@@ -1664,6 +1718,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     mirror_cache_dir.mkdir(parents=True, exist_ok=True)
                 records: List[Dict[str, object]] = []
                 total_rows = len(manifest_rows)
+                run_id = os.urandom(16).hex()
+                print(f"[ladder] run {run_id}, {total_rows} selected repositories", file=sys.stderr, flush=True)
                 for idx, row in enumerate(manifest_rows, 1):
                     print(
                         f"[ladder] ({idx}/{total_rows}) {row.repo} ({row.corpus_class}) ...",
@@ -1694,12 +1750,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         )
                     rec.update(identity)
                     records.append(rec)
-                    # Flush progress after each repo so long runs expose completed rows immediately.
-                    args.output.parent.mkdir(parents=True, exist_ok=True)
-                    args.output.write_text(
-                        "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
-                        encoding="utf-8",
-                    )
+                    if idx < total_rows:
+                        write_snapshot(args.output, records, run_id, total_rows, complete=False)
                     print(
                         f"[ladder] ({idx}/{total_rows}) {row.repo}: mode={rec['mode']} outcome={rec['outcome']} "
                         f"index={rec.get('index_outcome')} objects={rec['objects']} a_obj={rec['a_obj']} "
@@ -1713,15 +1765,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     if agg is not None:
                         agg.update(identity)
                         records.append(agg)
-                args.output.parent.mkdir(parents=True, exist_ok=True)
-                args.output.write_text(
-                    "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
-                    encoding="utf-8",
-                )
+            # Wait for aggregation and the oracle and scratch directories to close.
+            write_snapshot(args.output, records, run_id, total_rows, complete=True)
             return 0
     except UnknownStoragePathError as exc:
         print(f"amplification_ladder: unknown storage path: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("amplification_ladder: interrupted. Check the run ID before using any earlier output.", file=sys.stderr)
+        return 130
     except (LadderError, Incomplete, OSError, subprocess.SubprocessError) as exc:
         print(f"amplification_ladder: error: {exc}", file=sys.stderr)
         return 1
@@ -1729,4 +1781,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # Let subprocess.run and the sandbox contexts reap their children on cancellation.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
     raise SystemExit(main())

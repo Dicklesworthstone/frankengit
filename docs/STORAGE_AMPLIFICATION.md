@@ -202,7 +202,15 @@ bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh \
   --full --offline --local-mirror-dir /path/to/mirrors
 ```
 
-New A/A comparisons bind the host, executable digests, oracle provenance and per-repository pack digest. Compare two fresh artifacts from the same build. A legacy artifact lacks these identities. Without `--offline` the original mirror acquisition path can access the network and never earns verified oracle credit. Supply `--fg-sha` for prebuilt binaries since the default revision comes from the checkout.
+New A/A comparisons bind the host, executable digests, oracle provenance and per-repository pack digest. Compare two fresh artifacts from the same build. Without `--offline` the original mirror acquisition path can access the network and never earns verified oracle credit. Supply `--fg-sha` for prebuilt binaries since the default revision comes from the checkout.
+
+### Reading progress and retrying a failed run
+
+Use a separate output file for each invocation. The ladder prints its `run_id` and the number of selected repositories to stderr. Each completed repository makes a new NDJSON snapshot visible by rename. While work remains, `run_rows` is null. After cleanup the final snapshot records the total row count, including any tenant aggregate. `selected_repositories` counts only the requested repositories. The rename keeps readers from seeing a half-written file. It gives no power-loss durability guarantee.
+
+If the process stops before the first snapshot, an older file at the same path remains unchanged. Check the exit status and match the run ID to the invocation. Use `summarize` to inspect progress or historical results. `check-aa` requires two distinct completed runs, even when comparing a single requested repository. Two copies of the same run or two runs interrupted at the same repository cannot establish repeatability. The IDs distinguish invocations only. They do not certify independent inputs or reviewers.
+
+For a fresh retry, use a new work directory and reuse the verified bare cache. After an uncertain publication, resolve its outcome before treating the affected store as quiescent. The read-only option below can remeasure completed imports without repeating them. Its rows have a different measurement mode and provide no index activation evidence.
 
 To remeasure a retained ladder import, give each selected repository its own absolute path. Each `--existing-root` implies `--offline` for the whole run. Keep output and scratch directories outside those stores.
 
