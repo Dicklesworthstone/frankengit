@@ -1992,6 +1992,14 @@ impl OneNode {
         self.push_quota
             .evaluate(&authenticated.principal_id())
             .map_err(|e| AtpTransferRefusal::Receive(Box::new(e)))?;
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(
+                request,
+                authenticated,
+                u64::try_from(package_bytes.len()).unwrap_or(u64::MAX),
+            )
+            .await
+            .map_err(|e| AtpTransferRefusal::Receive(Box::new(e)))?;
 
         let materialized = self
             .materialize_admission_in(request)
@@ -2591,7 +2599,7 @@ impl OneNode {
             ),
         )?;
 
-        let stage_admit_step: Result<AdmissionResult, StepOutcomeError> = async {
+        let stage_admit_step: Result<(AdmissionResult, u64), StepOutcomeError> = async {
             if !live() {
                 return Err(StepOutcomeError::Cancelled);
             }
@@ -2608,6 +2616,14 @@ impl OneNode {
                 staging
                     .stage(self, chunk, &mut live)
                     .map_err(|e| AtpTransferRefusal::Node(Box::new(e)))?;
+            }
+
+            let staged_delta_bytes = staging.staged_physical_bytes();
+            if let Some(guard) = capacity_guard.as_mut() {
+                guard
+                    .refine_after_quarantine(staged_delta_bytes)
+                    .map_err(Self::map_capacity_error)
+                    .map_err(|e| AtpTransferRefusal::Receive(Box::new(e)))?;
             }
 
             if !live() {
@@ -2696,13 +2712,21 @@ impl OneNode {
             ))
             .await
             .map_err(admission_err)?;
-            Ok(admission)
+            Ok((admission, staged_delta_bytes))
         }
         .await;
-        let admission = match stage_admit_step {
+        let (admission, staged_delta_bytes) = match stage_admit_step {
             Ok(v) => v,
             Err(err) => return Err(settle_step_error(&mut actor, &mut broker, stage_key, err)),
         };
+        self.settle_object_and_forge_capacity_guard_in(
+            request,
+            capacity_guard,
+            Self::first_committed_rcr_id(&admission),
+            staged_delta_bytes,
+            0,
+        )
+        .await;
 
         let commit_receipt = TransferEffectReceipt::from_bytes(m_digest);
         actor.commit_effect(&mut broker, stage_key, commit_receipt)?;

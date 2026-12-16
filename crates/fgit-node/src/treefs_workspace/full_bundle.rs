@@ -393,6 +393,14 @@ impl OneNode {
         self.push_quota
             .evaluate(&authenticated.principal_id())
             .map_err(receive_error)?;
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(
+                request,
+                authenticated,
+                u64::try_from(receive_limits.pack.max_input_bytes).unwrap_or(u64::MAX),
+            )
+            .await
+            .map_err(receive_error)?;
         let materialized = self
             .materialize_admission_in(request)
             .await
@@ -498,6 +506,13 @@ impl OneNode {
         let validated = handoff
             .validated
             .ok_or_else(|| receive_error(ReceiveError::HandoffProofMissing))?;
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes)
+                .map_err(Self::map_capacity_error)
+                .map_err(receive_error)?;
+        }
         let context = AdmissionContext {
             head_key: self.head_key.clone(),
             tenant_id: self.tenant_id,
@@ -523,7 +538,17 @@ impl OneNode {
             .await
             .map_err(admission_error);
         match &outcome {
-            Ok(_) => joint_permit.complete_full(),
+            Ok(result) => {
+                joint_permit.complete_full();
+                self.settle_object_and_forge_capacity_guard_in(
+                    request,
+                    capacity_guard,
+                    Self::first_committed_rcr_id(result),
+                    staged_delta_bytes,
+                    0,
+                )
+                .await;
+            }
             Err(_) if !request.is_live() => {
                 joint_permit.cancel(fgit_resource::ResourceVector::ZERO);
             }

@@ -6,7 +6,7 @@
 //! `/metrics` non-disclosure (`frankengit-epic-zy8q.38`).
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,7 +14,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fgit_admission::AdmissionLimits;
-use fgit_authority::IdempotencyKey;
+use fgit_admission::default_branch::DefaultBranchCommand;
+use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
 use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE};
@@ -35,16 +36,20 @@ use fgit_forge::{
     MilestoneNumber, PrincipalTokenNumber, PullRequestNumber, ReleaseNumber,
 };
 use fgit_git_object::ParseLimits;
+use fgit_node::releases_attachments::ReleaseAttachmentRefusal;
 use fgit_node::smart_http::server::{HttpRepositoryRoute, HttpRepositoryServices};
 use fgit_node::{
     AccountCapacityCaps, AccountOperationRefusal, AttachReleaseAssetInput, CapacityCapKind,
     CapacityQuotaConfig, CapacityQuotaStore, CreateAccountAgentCredentialRequest,
     CreateAccountTokenRequest, CreateAttachmentInput, CreateReleaseInput, HttpMetricsConfig,
     IdentityAuthorityConfig, LoopbackReceiveSession, NodeConfig, NodeReceiveTransportRefusal,
-    OneNode,
+    NodeWorkspaceRefusal, OneNode, StreamBundleImportQuery, StreamBundleImportRefusal,
 };
-use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RefName, RepositoryId, TenantId};
+use fgit_types::{
+    DecisionOutcome, GitHashAlgorithm, GitOid, PrincipalId, RefName, RepositoryId, TenantId,
+};
 use fgit_wire::receive::{ReceiveContext, ReceiveLimits, SignedPushProfile};
+use fgit_wire::visibility::RefVisibility;
 use fgit_wire::{Capabilities, GitObjectFormat, Packet, WireLimits, encode_packets};
 
 struct TempDir {
@@ -2613,4 +2618,668 @@ fn identity_authority_backed_collaborator_write_charges_canonical_owner_not_coll
 
     node_a.shutdown().unwrap();
     identity_node.shutdown().unwrap();
+}
+
+fn count_files_recursively(root: &Path) -> usize {
+    if !root.exists() {
+        return 0;
+    }
+    let mut count = 0_usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn push_commit_loopback(
+    node: &OneNode,
+    principal: PrincipalId,
+    key: &str,
+    ref_name: &str,
+    blob_body: &[u8],
+) -> Result<(GitOid, fgit_admission::AdmissionResult), NodeReceiveTransportRefusal> {
+    let blob_oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, blob_body);
+    let mut tree_body = b"100644 data.bin\0".to_vec();
+    tree_body.extend_from_slice(blob_oid.as_bytes());
+    let tree_oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Tree, &tree_body);
+    let commit_body = format!(
+        "tree {tree_oid}\nauthor Alice <a@example.com> 1700000000 +0000\ncommitter Alice <a@example.com> 1700000000 +0000\n\ninitial commit\n"
+    )
+    .into_bytes();
+    let commit_oid = git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Commit, &commit_body);
+
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x03".to_vec();
+    pack.extend_from_slice(&object_header(3, blob_body.len()));
+    pack.extend_from_slice(&zlib_stored(blob_body));
+    pack.extend_from_slice(&object_header(2, tree_body.len()));
+    pack.extend_from_slice(&zlib_stored(&tree_body));
+    pack.extend_from_slice(&object_header(1, commit_body.len()));
+    pack.extend_from_slice(&zlib_stored(&commit_body));
+    let trailer = sha1_digest(&pack);
+    pack.extend_from_slice(&trailer);
+
+    let command = format!(
+        "0000000000000000000000000000000000000000 {commit_oid} {ref_name}\0report-status delete-refs\n"
+    )
+    .into_bytes();
+    let mut input = encode_packets(
+        &[Packet::Data(command), Packet::Flush],
+        &WireLimits::default(),
+    )
+    .unwrap();
+    input.extend_from_slice(&pack);
+
+    let req = node.request_context();
+    let materialized = node
+        .runtime()
+        .block_on(node.materialize_admission_in(&req))
+        .expect("materialize admission");
+    let mut live = || true;
+    let result = node
+        .runtime()
+        .block_on(node.receive_loopback_pack_durable_in(
+            &req,
+            &op_session(principal, key),
+            &materialized,
+            receive_context(),
+            &input,
+            ParseLimits::default(),
+            AdmissionLimits::default(),
+            &mut live,
+        ))?;
+    Ok((commit_oid, result))
+}
+
+#[test]
+fn over_cap_release_asset_and_attachment_refuse_before_writing_custody_disk() {
+    let work = TempDir::new("custody-pre-disk-cap");
+    let cap_dir = work.path().join("capacity-state");
+    let repo_dir = work.path().join("repo-a");
+    let node = init_serving_repo(repo_dir.clone(), REPO_A, &cap_dir, Some(ALICE), None, None);
+    let store = CapacityQuotaStore::open(cap_dir).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let req = node.request_context();
+    // Seed a tag, issue #1, and release #1.
+    let _ = push_blob_loopback(
+        &node,
+        ALICE,
+        "tag-seed",
+        "refs/tags/v1.0.0",
+        b"release-seed",
+    )
+    .expect("push release tag");
+    let (_, issue_out) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &req,
+            &op_session(ALICE, "issue-seed"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Attachment target".to_owned(),
+                    body: "Issue for pre-disk quota test".to_owned(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("open issue");
+    assert!(matches!(
+        issue_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, rel_snap) = node
+        .runtime()
+        .block_on(node.create_release_in(
+            &req,
+            &op_session(ALICE, "rel-seed"),
+            CreateReleaseInput {
+                number: ReleaseNumber::try_new(1).unwrap(),
+                tag_name: RefName::try_new(b"refs/tags/v1.0.0").unwrap(),
+                name: "v1.0.0".to_owned(),
+                body: "Seed release".to_owned(),
+                draft: false,
+                prerelease: false,
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("create release");
+
+    let custody_root = repo_dir.join("forge-custody");
+    assert_eq!(
+        count_files_recursively(&custody_root),
+        0,
+        "no custody files should exist before asset/attachment uploads"
+    );
+
+    let before_usage = store.read_account_usage(ALICE).unwrap();
+    let used = before_usage.total_breakdown.total();
+    let writes_before = before_usage.writes_in_window;
+
+    // Tighten account cap to +512 bytes so 2048-byte uploads MUST refuse before disk write.
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used + 512),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let big_asset = vec![0x5A_u8; 2_048];
+    let big_asset_sha = sha256_digest(&big_asset);
+    let err_asset_bytes = node
+        .runtime()
+        .block_on(node.attach_release_asset_bytes_in(
+            &req,
+            &op_session(ALICE, "overcap-asset-bytes"),
+            AttachReleaseAssetInput {
+                number: ReleaseNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::Exactly(rel_snap.version),
+                asset: ReleaseAssetMeta {
+                    name: "over-bytes.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    byte_length: big_asset.len() as u64,
+                    sha256: big_asset_sha,
+                },
+            },
+            &big_asset,
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-cap attach_release_asset_bytes_in must refuse");
+    assert!(
+        matches!(
+            err_asset_bytes,
+            ReleaseAttachmentRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal, got {err_asset_bytes:?}"
+    );
+
+    let mut asset_reader = Cursor::new(big_asset.as_slice());
+    let err_asset_reader = node
+        .runtime()
+        .block_on(node.attach_release_asset_reader_in(
+            &req,
+            &op_session(ALICE, "overcap-asset-reader"),
+            AttachReleaseAssetInput {
+                number: ReleaseNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::Exactly(rel_snap.version),
+                asset: ReleaseAssetMeta {
+                    name: "over-reader.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    byte_length: big_asset.len() as u64,
+                    sha256: big_asset_sha,
+                },
+            },
+            &mut asset_reader,
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-cap attach_release_asset_reader_in must refuse");
+    assert!(
+        matches!(
+            err_asset_reader,
+            ReleaseAttachmentRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal, got {err_asset_reader:?}"
+    );
+    assert_eq!(
+        asset_reader.position(),
+        0,
+        "over-cap reader upload must refuse BEFORE reading a single byte from the stream"
+    );
+
+    let big_att = vec![0xA5_u8; 2_048];
+    let big_att_sha = sha256_digest(&big_att);
+    let err_att_bytes = node
+        .runtime()
+        .block_on(node.create_attachment_bytes_in(
+            &req,
+            &op_session(ALICE, "overcap-att-bytes"),
+            CreateAttachmentInput {
+                number: AttachmentNumber::try_new(1).unwrap(),
+                target: AttachmentTarget::Issue(IssueNumber::try_new(1).unwrap()),
+                filename: "over-bytes.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                byte_length: big_att.len() as u64,
+                sha256: big_att_sha,
+            },
+            &big_att,
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-cap create_attachment_bytes_in must refuse");
+    assert!(
+        matches!(
+            err_att_bytes,
+            ReleaseAttachmentRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal, got {err_att_bytes:?}"
+    );
+
+    let mut att_reader = Cursor::new(big_att.as_slice());
+    let err_att_reader = node
+        .runtime()
+        .block_on(node.create_attachment_reader_in(
+            &req,
+            &op_session(ALICE, "overcap-att-reader"),
+            CreateAttachmentInput {
+                number: AttachmentNumber::try_new(1).unwrap(),
+                target: AttachmentTarget::Issue(IssueNumber::try_new(1).unwrap()),
+                filename: "over-reader.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                byte_length: big_att.len() as u64,
+                sha256: big_att_sha,
+            },
+            &mut att_reader,
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-cap create_attachment_reader_in must refuse");
+    assert!(
+        matches!(
+            err_att_reader,
+            ReleaseAttachmentRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+        ),
+        "expected AccountStoredBytes refusal, got {err_att_reader:?}"
+    );
+    assert_eq!(
+        att_reader.position(),
+        0,
+        "over-cap attachment reader must refuse BEFORE reading a single byte from the stream"
+    );
+
+    // Crucial disk-exhaustion proof: ZERO files created under forge-custody/!
+    assert_eq!(
+        count_files_recursively(&custody_root),
+        0,
+        "over-cap release asset and attachment uploads must write ZERO files to forge-custody/"
+    );
+    let after_refusal = store.read_account_usage(ALICE).unwrap();
+    assert_eq!(after_refusal.active_reserved_bytes, 0);
+    assert_eq!(after_refusal.writes_in_window, writes_before);
+    assert_eq!(after_refusal.total_breakdown.total(), used);
+
+    // Permitted twins: raise cap -> streaming uploads succeed and reconcile with ZERO drift.
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used + 16_384),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+    let mut ok_asset_reader = Cursor::new(big_asset.as_slice());
+    let (_, rel_after) = node
+        .runtime()
+        .block_on(node.attach_release_asset_reader_in(
+            &req,
+            &op_session(ALICE, "ok-asset-reader"),
+            AttachReleaseAssetInput {
+                number: ReleaseNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::Exactly(rel_snap.version),
+                asset: ReleaseAssetMeta {
+                    name: "ok-reader.bin".to_owned(),
+                    media_type: "application/octet-stream".to_owned(),
+                    byte_length: big_asset.len() as u64,
+                    sha256: big_asset_sha,
+                },
+            },
+            &mut ok_asset_reader,
+            AdmissionLimits::default(),
+        ))
+        .expect("permitted release asset reader upload must succeed");
+    assert_eq!(rel_after.assets.len(), 1);
+
+    let small_att = vec![0xB6_u8; 1_024];
+    let mut ok_att_reader = Cursor::new(small_att.as_slice());
+    let _ = node
+        .runtime()
+        .block_on(node.create_attachment_reader_in(
+            &req,
+            &op_session(ALICE, "ok-att-reader"),
+            CreateAttachmentInput {
+                number: AttachmentNumber::try_new(1).unwrap(),
+                target: AttachmentTarget::Issue(IssueNumber::try_new(1).unwrap()),
+                filename: "ok-reader.bin".to_owned(),
+                media_type: "application/octet-stream".to_owned(),
+                byte_length: small_att.len() as u64,
+                sha256: sha256_digest(&small_att),
+            },
+            &mut ok_att_reader,
+            AdmissionLimits::default(),
+        ))
+        .expect("permitted attachment reader upload must succeed");
+
+    assert!(
+        count_files_recursively(&custody_root) >= 2,
+        "permitted uploads must persist custody files on disk"
+    );
+    let rec = node
+        .runtime()
+        .block_on(node.reconcile_capacity_usage_in(&req, ALICE, false))
+        .expect("reconcile custody usage");
+    assert!(
+        rec.is_zero_drift(),
+        "reconcile after permitted streaming custody uploads must have zero drift: {rec:?}"
+    );
+    assert_eq!(rec.store_breakdown.release_attachments_bytes, 2_048 + 1_024);
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn branch_default_branch_and_bundle_imports_enforce_capacity_caps_with_zero_drift() {
+    let work = TempDir::new("workspace-bundle-caps");
+    let cap_dir = work.path().join("capacity-state");
+    let src_dir = work.path().join("repo-src");
+    let dst_dir = work.path().join("repo-dst");
+
+    let src = init_serving_repo(src_dir, REPO_A, &cap_dir, Some(ALICE), None, None);
+    let dst = init_serving_repo(dst_dir.clone(), REPO_B, &cap_dir, Some(ALICE), None, None);
+    let store = CapacityQuotaStore::open(cap_dir).unwrap();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(50),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    // Seed source repo with a real 4 KiB commit on refs/heads/main.
+    let blob_payload = vec![0x42_u8; 4_096];
+    let (commit_oid, seed_res) =
+        push_commit_loopback(&src, ALICE, "seed-commit", "refs/heads/main", &blob_payload)
+            .expect("seed commit");
+    assert!(matches!(
+        seed_res.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let req_src = src.request_context();
+    let usage_after_seed = store.read_account_usage(ALICE).unwrap();
+    let writes_after_seed = usage_after_seed.writes_in_window;
+
+    // 1. Tighten write ceiling to current count -> branch update AND default-branch MUST refuse!
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(writes_after_seed),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let branch_ref = RefName::try_new(b"refs/heads/feature-cap").unwrap();
+    let branch_cmd = RefCommand {
+        name: branch_ref.clone(),
+        expected_old: ExpectedOld::Absent,
+        proposed_new: ProposedNew::Update(commit_oid),
+        force: false,
+    };
+    let branch_err = src
+        .runtime()
+        .block_on(src.admit_branch_updates_durable_in(
+            &req_src,
+            &op_session(ALICE, "branch-over-write-cap"),
+            std::slice::from_ref(&branch_cmd),
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-write-cap branch update must refuse");
+    assert!(
+        matches!(
+            branch_err,
+            NodeWorkspaceRefusal::WorkspacePublication(ref e)
+                if matches!(
+                    e.as_ref(),
+                    NodeReceiveTransportRefusal::CapacityCapExceeded(r)
+                        if r.cap_kind == CapacityCapKind::WriteCeiling
+                )
+        ),
+        "expected WriteCeiling refusal on branch update, got {branch_err:?}"
+    );
+
+    let default_cmd = DefaultBranchCommand {
+        expected_head: None,
+        target: RefName::try_new(b"refs/heads/main").unwrap(),
+        expected_target_tip: commit_oid,
+    };
+    let default_err = src
+        .runtime()
+        .block_on(src.admit_default_branch_trusted_local_in(
+            &req_src,
+            &op_session(ALICE, "default-branch-over-write-cap"),
+            &default_cmd,
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-write-cap default branch update must refuse");
+    assert!(
+        matches!(
+            default_err,
+            NodeReceiveTransportRefusal::CapacityCapExceeded(ref r)
+                if r.cap_kind == CapacityCapKind::WriteCeiling
+        ),
+        "expected WriteCeiling refusal on default branch update, got {default_err:?}"
+    );
+
+    // Permitted twins: raise write ceiling -> branch update and default-branch commit and count writes!
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(1_000_000),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(writes_after_seed + 10),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+    let branch_ok = src
+        .runtime()
+        .block_on(src.admit_branch_updates_durable_in(
+            &req_src,
+            &op_session(ALICE, "branch-ok"),
+            std::slice::from_ref(&branch_cmd),
+            AdmissionLimits::default(),
+        ))
+        .expect("permitted branch update must succeed");
+    assert!(matches!(
+        branch_ok.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, default_ok) = src
+        .runtime()
+        .block_on(src.admit_default_branch_trusted_local_in(
+            &req_src,
+            &op_session(ALICE, "default-branch-ok"),
+            &default_cmd,
+            AdmissionLimits::default(),
+        ))
+        .expect("permitted default branch update must succeed");
+    assert!(matches!(
+        default_ok.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    assert_eq!(
+        store.read_account_usage(ALICE).unwrap().writes_in_window,
+        writes_after_seed + 2
+    );
+
+    // 2. Export full Git bundle from src; tighten ALICE's storage cap so importing into dst exceeds it!
+    let (_, bundle) = src
+        .runtime()
+        .block_on(src.export_full_git_bundle_in(&req_src, &RefVisibility::new(), None))
+        .expect("export full bundle");
+    let bundle_bytes = bundle.into_bytes();
+
+    let usage_before_bundle = store.read_account_usage(ALICE).unwrap();
+    let used_before_bundle = usage_before_bundle.total_breakdown.total();
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used_before_bundle + 64),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(writes_after_seed + 10),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+
+    let req_dst = dst.request_context();
+    let full_err = dst
+        .runtime()
+        .block_on(dst.import_full_git_bundle_durable_in(
+            &req_dst,
+            &op_session(ALICE, "full-bundle-over-cap"),
+            &bundle_bytes,
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-cap buffered full bundle import must refuse");
+    assert!(
+        matches!(
+            full_err,
+            NodeWorkspaceRefusal::WorkspacePublication(ref e)
+                if matches!(
+                    e.as_ref(),
+                    NodeReceiveTransportRefusal::CapacityCapExceeded(r)
+                        if r.cap_kind == CapacityCapKind::AccountStoredBytes
+                )
+        ),
+        "expected AccountStoredBytes refusal on buffered full bundle import, got {full_err:?}"
+    );
+
+    let mut bundle_cursor = Cursor::new(bundle_bytes.as_slice());
+    let stream_err = dst
+        .runtime()
+        .block_on(dst.import_full_git_bundle_reader_durable_in(
+            &req_dst,
+            &op_session(ALICE, "stream-bundle-over-cap"),
+            &mut bundle_cursor,
+            StreamBundleImportQuery::default(),
+            AdmissionLimits::default(),
+        ))
+        .expect_err("over-cap streaming full bundle import must refuse");
+    assert!(
+        matches!(
+            stream_err,
+            StreamBundleImportRefusal::Node(ref ws)
+                if matches!(
+                    ws.as_ref(),
+                    NodeWorkspaceRefusal::WorkspacePublication(e)
+                        if matches!(
+                            e.as_ref(),
+                            NodeReceiveTransportRefusal::CapacityCapExceeded(r)
+                                if r.cap_kind == CapacityCapKind::AccountStoredBytes
+                        )
+                )
+        ),
+        "expected AccountStoredBytes refusal on streaming bundle import, got {stream_err:?}"
+    );
+    assert_eq!(
+        count_files_recursively(&dst_dir.join("objects")),
+        0,
+        "refused bundle imports must leave ZERO files in dst objects/"
+    );
+    assert_eq!(
+        store
+            .read_account_usage(ALICE)
+            .unwrap()
+            .active_reserved_bytes,
+        0
+    );
+
+    // Permitted twin: raise storage cap -> streaming bundle import commits and reconciles with ZERO drift!
+    store
+        .set_account_caps(
+            ALICE,
+            AccountCapacityCaps {
+                account_stored_bytes_cap: Some(used_before_bundle + 65_536),
+                repo_stored_bytes_cap: Some(1_000_000),
+                writes_per_window_cap: Some(writes_after_seed + 10),
+                write_window_secs: 60,
+                active_agent_credentials_cap: Some(4),
+            },
+        )
+        .unwrap();
+    let mut ok_bundle_cursor = Cursor::new(bundle_bytes.as_slice());
+    let stream_ok = dst
+        .runtime()
+        .block_on(dst.import_full_git_bundle_reader_durable_in(
+            &req_dst,
+            &op_session(ALICE, "stream-bundle-ok"),
+            &mut ok_bundle_cursor,
+            StreamBundleImportQuery::default(),
+            AdmissionLimits::default(),
+        ))
+        .expect("permitted streaming bundle import must succeed");
+    assert!(matches!(
+        stream_ok.commands[0].terminal.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let rec_src = src
+        .runtime()
+        .block_on(src.reconcile_capacity_usage_in(&req_src, ALICE, false))
+        .expect("reconcile src");
+    let rec_dst = dst
+        .runtime()
+        .block_on(dst.reconcile_capacity_usage_in(&req_dst, ALICE, false))
+        .expect("reconcile dst");
+    assert!(
+        rec_src.is_zero_drift(),
+        "src reconcile must have zero drift: {rec_src:?}"
+    );
+    assert!(
+        rec_dst.is_zero_drift(),
+        "dst reconcile must have zero drift after streaming bundle import: {rec_dst:?}"
+    );
+    assert!(rec_dst.store_breakdown.objects_bytes > 4_096);
+
+    dst.shutdown().unwrap();
+    src.shutdown().unwrap();
 }

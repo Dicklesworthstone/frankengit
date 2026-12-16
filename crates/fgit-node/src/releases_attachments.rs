@@ -288,16 +288,24 @@ pub struct CreateAttachmentInput {
     pub sha256: [u8; 32],
 }
 
+enum PreparedCustodyAdmission {
+    Decided(TxId, TerminalOutcome),
+    Reserved {
+        tx: TxId,
+        context: AdmissionContext,
+        exact_forge_bytes: u64,
+        before_custody: u64,
+        capacity_guard: Option<crate::capacity_quota::CapacityReservationGuard>,
+    },
+}
+
 impl OneNode {
-    /// Admit one canonical release command through conditional replacement of
-    /// `RepositoryAuthorityHead`, matching `admit_milestone_durable_in`.
-    pub async fn admit_release_durable_in(
+    async fn prepare_release_admission_in(
         &self,
         request: &NodeRequestContext,
         session: &LoopbackReceiveSession,
         command: &ReleaseCommand,
-        limits: AdmissionLimits,
-    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+    ) -> Result<PreparedCustodyAdmission, NodeReceiveTransportRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
@@ -327,13 +335,11 @@ impl OneNode {
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|source| error(source.into()))?;
-            return Ok((tx, terminal));
+            return Ok(PreparedCustodyAdmission::Decided(tx, terminal));
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
-        let exact_forge_bytes =
-            fgit_codec::encode_body(&fgit_forge::event::ForgeEventBatch::of_one(proposed_event))
-                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
         let estimated_custody_delta = match &command.action {
             ReleaseAction::AttachAsset { asset } => asset.byte_length,
             _ => 0,
@@ -345,13 +351,47 @@ impl OneNode {
         } else {
             0
         };
-        let mut capacity_guard = self
+        let capacity_guard = self
             .reserve_exact_capacity_write_in(
                 request,
                 authenticated,
                 exact_forge_bytes.saturating_add(estimated_custody_delta),
             )
             .await?;
+        Ok(PreparedCustodyAdmission::Reserved {
+            tx,
+            context,
+            exact_forge_bytes,
+            before_custody,
+            capacity_guard,
+        })
+    }
+
+    async fn finish_release_admission_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &ReleaseCommand,
+        limits: AdmissionLimits,
+        prepared: PreparedCustodyAdmission,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        let PreparedCustodyAdmission::Reserved {
+            tx,
+            context,
+            exact_forge_bytes,
+            before_custody,
+            mut capacity_guard,
+        } = prepared
+        else {
+            let PreparedCustodyAdmission::Decided(tx, terminal) = prepared else {
+                unreachable!()
+            };
+            return Ok((tx, terminal));
+        };
+        let authenticated = session
+            .authenticated_session()
+            .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
+        let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
         let projection =
             NodeNativeMergeProjection::metadata(self, &context, authenticated).map_err(error)?;
         let terminal = Box::pin(releases::admit_release_async(
@@ -364,22 +404,30 @@ impl OneNode {
         ))
         .await
         .map_err(error)?;
-        if matches!(terminal.outcome, DecisionOutcome::Committed { .. }) {
+        if let DecisionOutcome::Committed {
+            repository_commit_id,
+        } = terminal.outcome
+        {
             if let Some(guard) = capacity_guard.take() {
                 let storage_account = guard.account();
+                let committed_forge_bytes = Box::pin(
+                    self.committed_forge_event_batch_bytes_in(request, repository_commit_id),
+                )
+                .await
+                .unwrap_or(exact_forge_bytes);
                 let after_custody = self
                     .custody_byte_totals_in(request)
                     .await
                     .map_or(before_custody, |totals| totals.total_bytes);
                 if after_custody >= before_custody {
                     let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
-                        forge_records_bytes: exact_forge_bytes,
+                        forge_records_bytes: committed_forge_bytes,
                         release_attachments_bytes: after_custody - before_custody,
                         ..Default::default()
                     });
                 } else {
                     let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
-                        forge_records_bytes: exact_forge_bytes,
+                        forge_records_bytes: committed_forge_bytes,
                         ..Default::default()
                     });
                     if let Ok(Some(store)) = self.open_capacity_quota_store() {
@@ -397,15 +445,12 @@ impl OneNode {
         Ok((tx, terminal))
     }
 
-    /// Admit one canonical attachment command through conditional replacement of
-    /// `RepositoryAuthorityHead`.
-    pub async fn admit_attachment_durable_in(
+    async fn prepare_attachment_admission_in(
         &self,
         request: &NodeRequestContext,
         session: &LoopbackReceiveSession,
         command: &AttachmentCommand,
-        limits: AdmissionLimits,
-    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+    ) -> Result<PreparedCustodyAdmission, NodeReceiveTransportRefusal> {
         let authenticated = session
             .authenticated_session()
             .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
@@ -435,13 +480,11 @@ impl OneNode {
             fgit_authority::seal_request_async(&self.authority, request.authority(), &attempt)
                 .await
                 .map_err(|source| error(source.into()))?;
-            return Ok((tx, terminal));
+            return Ok(PreparedCustodyAdmission::Decided(tx, terminal));
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
-        let exact_forge_bytes =
-            fgit_codec::encode_body(&fgit_forge::event::ForgeEventBatch::of_one(proposed_event))
-                .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
         let estimated_custody_delta = match &command.action {
             AttachmentAction::Create { byte_length, .. } => *byte_length,
             AttachmentAction::Delete => 0,
@@ -453,13 +496,47 @@ impl OneNode {
         } else {
             0
         };
-        let mut capacity_guard = self
+        let capacity_guard = self
             .reserve_exact_capacity_write_in(
                 request,
                 authenticated,
                 exact_forge_bytes.saturating_add(estimated_custody_delta),
             )
             .await?;
+        Ok(PreparedCustodyAdmission::Reserved {
+            tx,
+            context,
+            exact_forge_bytes,
+            before_custody,
+            capacity_guard,
+        })
+    }
+
+    async fn finish_attachment_admission_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &AttachmentCommand,
+        limits: AdmissionLimits,
+        prepared: PreparedCustodyAdmission,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        let PreparedCustodyAdmission::Reserved {
+            tx,
+            context,
+            exact_forge_bytes,
+            before_custody,
+            mut capacity_guard,
+        } = prepared
+        else {
+            let PreparedCustodyAdmission::Decided(tx, terminal) = prepared else {
+                unreachable!()
+            };
+            return Ok((tx, terminal));
+        };
+        let authenticated = session
+            .authenticated_session()
+            .ok_or(NodeReceiveTransportRefusal::Unauthenticated)?;
+        let error = |source| NodeReceiveTransportRefusal::Admission(Box::new(source));
         let projection =
             NodeNativeMergeProjection::metadata(self, &context, authenticated).map_err(error)?;
         let terminal = Box::pin(attachments::admit_attachment_async(
@@ -472,22 +549,30 @@ impl OneNode {
         ))
         .await
         .map_err(error)?;
-        if matches!(terminal.outcome, DecisionOutcome::Committed { .. }) {
+        if let DecisionOutcome::Committed {
+            repository_commit_id,
+        } = terminal.outcome
+        {
             if let Some(guard) = capacity_guard.take() {
                 let storage_account = guard.account();
+                let committed_forge_bytes = Box::pin(
+                    self.committed_forge_event_batch_bytes_in(request, repository_commit_id),
+                )
+                .await
+                .unwrap_or(exact_forge_bytes);
                 let after_custody = self
                     .custody_byte_totals_in(request)
                     .await
                     .map_or(before_custody, |totals| totals.total_bytes);
                 if after_custody >= before_custody {
                     let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
-                        forge_records_bytes: exact_forge_bytes,
+                        forge_records_bytes: committed_forge_bytes,
                         release_attachments_bytes: after_custody - before_custody,
                         ..Default::default()
                     });
                 } else {
                     let _ = guard.commit(crate::capacity_quota::StoredBytesBreakdown {
-                        forge_records_bytes: exact_forge_bytes,
+                        forge_records_bytes: committed_forge_bytes,
                         ..Default::default()
                     });
                     if let Ok(Some(store)) = self.open_capacity_quota_store() {
@@ -503,6 +588,38 @@ impl OneNode {
             guard.release();
         }
         Ok((tx, terminal))
+    }
+
+    /// Admit one canonical release command through conditional replacement of
+    /// `RepositoryAuthorityHead`, matching `admit_milestone_durable_in`.
+    pub async fn admit_release_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &ReleaseCommand,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        let prepared = self
+            .prepare_release_admission_in(request, session, command)
+            .await?;
+        self.finish_release_admission_in(request, session, command, limits, prepared)
+            .await
+    }
+
+    /// Admit one canonical attachment command through conditional replacement of
+    /// `RepositoryAuthorityHead`.
+    pub async fn admit_attachment_durable_in(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        command: &AttachmentCommand,
+        limits: AdmissionLimits,
+    ) -> Result<(TxId, TerminalOutcome), NodeReceiveTransportRefusal> {
+        let prepared = self
+            .prepare_attachment_admission_in(request, session, command)
+            .await?;
+        self.finish_attachment_admission_in(request, session, command, limits, prepared)
+            .await
     }
 
     /// Create a canonical release bound to an existing canonical Git tag (`refs/tags/*`).
@@ -573,45 +690,56 @@ impl OneNode {
                 ceiling,
             });
         }
-        let _custody_fence = self.try_object_publication_custody().map_err(|_| {
-            ReleaseAttachmentRefusal::CustodyIo {
-                operation: "acquire_publication_custody",
-                detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
-            }
-        })?;
-        #[cfg(unix)]
-        {
-            let store = ForgeCustodyStore::open_or_create(
-                self.storage_root(),
-                self.tenant_id,
-                self.repository_id,
-                self.repository_incarnation_id,
-                CustodyDomain::ReleaseAsset,
-                ceiling,
-            )?;
-            let live_check = || request.is_live();
-            store.put_verified_bytes(
-                asset.sha256,
-                asset.byte_length,
-                payload,
-                Duration::from_secs(300),
-                &live_check,
-            )?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = payload;
-            return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
-                "release asset custody requires Unix",
-            ));
-        }
+        let asset_sha256 = asset.sha256;
+        let asset_byte_length = asset.byte_length;
         let cmd = ReleaseCommand {
             number,
             expected_version,
             action: ReleaseAction::AttachAsset { asset },
         };
+        let prepared = self
+            .prepare_release_admission_in(request, session, &cmd)
+            .await
+            .map_err(ReleaseAttachmentRefusal::from_transport)?;
+        let _custody_fence = if matches!(prepared, PreparedCustodyAdmission::Reserved { .. }) {
+            let fence = self.try_object_publication_custody().map_err(|_| {
+                ReleaseAttachmentRefusal::CustodyIo {
+                    operation: "acquire_publication_custody",
+                    detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
+                }
+            })?;
+            #[cfg(unix)]
+            {
+                let store = ForgeCustodyStore::open_or_create(
+                    self.storage_root(),
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id,
+                    CustodyDomain::ReleaseAsset,
+                    ceiling,
+                )?;
+                let live_check = || request.is_live();
+                store.put_verified_bytes(
+                    asset_sha256,
+                    asset_byte_length,
+                    payload,
+                    Duration::from_secs(300),
+                    &live_check,
+                )?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (asset_sha256, asset_byte_length, payload);
+                return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
+                    "release asset custody requires Unix",
+                ));
+            }
+            Some(fence)
+        } else {
+            None
+        };
         let (tx, terminal) = self
-            .admit_release_durable_in(request, session, &cmd, limits)
+            .finish_release_admission_in(request, session, &cmd, limits, prepared)
             .await
             .map_err(ReleaseAttachmentRefusal::from_transport)?;
         match terminal.outcome {
@@ -653,45 +781,56 @@ impl OneNode {
                 ceiling,
             });
         }
-        let _custody_fence = self.try_object_publication_custody().map_err(|_| {
-            ReleaseAttachmentRefusal::CustodyIo {
-                operation: "acquire_publication_custody",
-                detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
-            }
-        })?;
-        #[cfg(unix)]
-        {
-            let store = ForgeCustodyStore::open_or_create(
-                self.storage_root(),
-                self.tenant_id,
-                self.repository_id,
-                self.repository_incarnation_id,
-                CustodyDomain::ReleaseAsset,
-                ceiling,
-            )?;
-            let live_check = || request.is_live();
-            store.put_verified_reader(
-                asset.sha256,
-                asset.byte_length,
-                reader,
-                Duration::from_secs(300),
-                &live_check,
-            )?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = reader;
-            return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
-                "release asset custody requires Unix",
-            ));
-        }
+        let asset_sha256 = asset.sha256;
+        let asset_byte_length = asset.byte_length;
         let cmd = ReleaseCommand {
             number,
             expected_version,
             action: ReleaseAction::AttachAsset { asset },
         };
+        let prepared = self
+            .prepare_release_admission_in(request, session, &cmd)
+            .await
+            .map_err(ReleaseAttachmentRefusal::from_transport)?;
+        let _custody_fence = if matches!(prepared, PreparedCustodyAdmission::Reserved { .. }) {
+            let fence = self.try_object_publication_custody().map_err(|_| {
+                ReleaseAttachmentRefusal::CustodyIo {
+                    operation: "acquire_publication_custody",
+                    detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
+                }
+            })?;
+            #[cfg(unix)]
+            {
+                let store = ForgeCustodyStore::open_or_create(
+                    self.storage_root(),
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id,
+                    CustodyDomain::ReleaseAsset,
+                    ceiling,
+                )?;
+                let live_check = || request.is_live();
+                store.put_verified_reader(
+                    asset_sha256,
+                    asset_byte_length,
+                    reader,
+                    Duration::from_secs(300),
+                    &live_check,
+                )?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (asset_sha256, asset_byte_length, reader);
+                return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
+                    "release asset custody requires Unix",
+                ));
+            }
+            Some(fence)
+        } else {
+            None
+        };
         let (tx, terminal) = self
-            .admit_release_durable_in(request, session, &cmd, limits)
+            .finish_release_admission_in(request, session, &cmd, limits, prepared)
             .await
             .map_err(ReleaseAttachmentRefusal::from_transport)?;
         match terminal.outcome {
@@ -776,45 +915,54 @@ impl OneNode {
                 ceiling,
             });
         }
-        let _custody_fence = self.try_object_publication_custody().map_err(|_| {
-            ReleaseAttachmentRefusal::CustodyIo {
-                operation: "acquire_publication_custody",
-                detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
-            }
-        })?;
-        #[cfg(unix)]
-        {
-            let store = ForgeCustodyStore::open_or_create(
-                self.storage_root(),
-                self.tenant_id,
-                self.repository_id,
-                self.repository_incarnation_id,
-                CustodyDomain::Attachment,
-                ceiling,
-            )?;
-            let live_check = || request.is_live();
-            store.put_verified_bytes(
-                sha256,
-                byte_length,
-                payload,
-                Duration::from_secs(300),
-                &live_check,
-            )?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = payload;
-            return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
-                "attachment custody requires Unix",
-            ));
-        }
         let cmd = AttachmentCommand {
             number,
             expected_version: ExpectedVersion::NewStream,
             action,
         };
+        let prepared = self
+            .prepare_attachment_admission_in(request, session, &cmd)
+            .await
+            .map_err(ReleaseAttachmentRefusal::from_transport)?;
+        let _custody_fence = if matches!(prepared, PreparedCustodyAdmission::Reserved { .. }) {
+            let fence = self.try_object_publication_custody().map_err(|_| {
+                ReleaseAttachmentRefusal::CustodyIo {
+                    operation: "acquire_publication_custody",
+                    detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
+                }
+            })?;
+            #[cfg(unix)]
+            {
+                let store = ForgeCustodyStore::open_or_create(
+                    self.storage_root(),
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id,
+                    CustodyDomain::Attachment,
+                    ceiling,
+                )?;
+                let live_check = || request.is_live();
+                store.put_verified_bytes(
+                    sha256,
+                    byte_length,
+                    payload,
+                    Duration::from_secs(300),
+                    &live_check,
+                )?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = payload;
+                return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
+                    "attachment custody requires Unix",
+                ));
+            }
+            Some(fence)
+        } else {
+            None
+        };
         let (tx, terminal) = self
-            .admit_attachment_durable_in(request, session, &cmd, limits)
+            .finish_attachment_admission_in(request, session, &cmd, limits, prepared)
             .await
             .map_err(ReleaseAttachmentRefusal::from_transport)?;
         match terminal.outcome {
@@ -865,45 +1013,54 @@ impl OneNode {
                 ceiling,
             });
         }
-        let _custody_fence = self.try_object_publication_custody().map_err(|_| {
-            ReleaseAttachmentRefusal::CustodyIo {
-                operation: "acquire_publication_custody",
-                detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
-            }
-        })?;
-        #[cfg(unix)]
-        {
-            let store = ForgeCustodyStore::open_or_create(
-                self.storage_root(),
-                self.tenant_id,
-                self.repository_id,
-                self.repository_incarnation_id,
-                CustodyDomain::Attachment,
-                ceiling,
-            )?;
-            let live_check = || request.is_live();
-            store.put_verified_reader(
-                sha256,
-                byte_length,
-                reader,
-                Duration::from_secs(300),
-                &live_check,
-            )?;
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = reader;
-            return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
-                "attachment custody requires Unix",
-            ));
-        }
         let cmd = AttachmentCommand {
             number,
             expected_version: ExpectedVersion::NewStream,
             action,
         };
+        let prepared = self
+            .prepare_attachment_admission_in(request, session, &cmd)
+            .await
+            .map_err(ReleaseAttachmentRefusal::from_transport)?;
+        let _custody_fence = if matches!(prepared, PreparedCustodyAdmission::Reserved { .. }) {
+            let fence = self.try_object_publication_custody().map_err(|_| {
+                ReleaseAttachmentRefusal::CustodyIo {
+                    operation: "acquire_publication_custody",
+                    detail: "concurrent GC holds exclusive fence; retry upload".to_owned(),
+                }
+            })?;
+            #[cfg(unix)]
+            {
+                let store = ForgeCustodyStore::open_or_create(
+                    self.storage_root(),
+                    self.tenant_id,
+                    self.repository_id,
+                    self.repository_incarnation_id,
+                    CustodyDomain::Attachment,
+                    ceiling,
+                )?;
+                let live_check = || request.is_live();
+                store.put_verified_reader(
+                    sha256,
+                    byte_length,
+                    reader,
+                    Duration::from_secs(300),
+                    &live_check,
+                )?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = reader;
+                return Err(ReleaseAttachmentRefusal::CustodyUnavailable(
+                    "attachment custody requires Unix",
+                ));
+            }
+            Some(fence)
+        } else {
+            None
+        };
         let (tx, terminal) = self
-            .admit_attachment_durable_in(request, session, &cmd, limits)
+            .finish_attachment_admission_in(request, session, &cmd, limits, prepared)
             .await
             .map_err(ReleaseAttachmentRefusal::from_transport)?;
         match terminal.outcome {

@@ -345,6 +345,15 @@ impl OneNode {
         self.push_quota
             .evaluate(&principal_id)
             .map_err(receive_error)?;
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_for_principal_in(
+                request,
+                principal_id,
+                &authentication,
+                u64::try_from(input.len()).unwrap_or(u64::MAX),
+            )
+            .await
+            .map_err(receive_error)?;
         if !workspace_request_live(request) {
             return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
         }
@@ -391,6 +400,13 @@ impl OneNode {
         }
         if !workspace_request_live(request) {
             return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+        }
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes)
+                .map_err(Self::map_capacity_error)
+                .map_err(receive_error)?;
         }
         if let Some(publication) = publication {
             publication.check_context(self, request)?;
@@ -446,7 +462,7 @@ impl OneNode {
                 idempotency_key: key,
                 object_format: self.object_format,
             };
-            return self
+            let result = self
                 .admit_basis_bound_scoped_source_receive_in(
                     request,
                     &context,
@@ -458,21 +474,40 @@ impl OneNode {
                 .await
                 .map_err(|error| {
                     receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)))
-                });
+                })?;
+            self.settle_object_and_forge_capacity_guard_in(
+                request,
+                capacity_guard,
+                Self::first_committed_rcr_id(&result),
+                staged_delta_bytes,
+                0,
+            )
+            .await;
+            return Ok(result);
         }
         let session = LoopbackReceiveSession::Authenticated(
             crate::AuthenticatedReceiveSession::new(principal_id, key)
                 .with_authentication(authentication),
         );
-        self.admit_basis_bound_loopback_receive_publishing_in(
+        let result = self
+            .admit_basis_bound_loopback_receive_publishing_in(
+                request,
+                &session,
+                &validated,
+                AdmissionLimits::default(),
+                Some(&staging),
+            )
+            .await
+            .map_err(receive_error)?;
+        self.settle_object_and_forge_capacity_guard_in(
             request,
-            &session,
-            &validated,
-            AdmissionLimits::default(),
-            Some(&staging),
+            capacity_guard,
+            Self::first_committed_rcr_id(&result),
+            staged_delta_bytes,
+            0,
         )
-        .await
-        .map_err(receive_error)
+        .await;
+        Ok(result)
     }
 
     /// Observe the original terminal outcome of one reviewed workspace update.

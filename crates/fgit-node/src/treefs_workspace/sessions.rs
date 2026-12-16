@@ -631,6 +631,18 @@ impl OneNode {
             .map_err(|e| NodeWorkspaceRefusal::WorkspacePublication(Box::new(e)))?;
         self.receive_publication_admitted()
             .map_err(|e| NodeWorkspaceRefusal::WorkspacePublication(Box::new(e)))?;
+        let before_objects = self
+            .measure_storage_objects_bytes_if_quota_enabled()
+            .map_err(|e| NodeWorkspaceRefusal::WorkspacePublication(Box::new(e)))?;
+        let capacity_guard = self
+            .reserve_exact_capacity_write_for_principal_in(
+                request,
+                context.principal_id,
+                &authentication,
+                0,
+            )
+            .await
+            .map_err(|e| NodeWorkspaceRefusal::WorkspacePublication(Box::new(e)))?;
         let projection = NodeNativeMergeProjection {
             node: self,
             inner: self
@@ -663,6 +675,27 @@ impl OneNode {
                 state
                     .reconcile_publication(tx_id, Some(&outcome))
                     .map_err(state_error)?;
+                let committed_id = match outcome.outcome {
+                    fgit_types::DecisionOutcome::Committed {
+                        repository_commit_id,
+                    } => Some(repository_commit_id),
+                    fgit_types::DecisionOutcome::Refused { .. } => None,
+                };
+                let objects_delta = if committed_id.is_some() {
+                    self.measure_storage_objects_bytes_if_quota_enabled()
+                        .unwrap_or(before_objects)
+                        .saturating_sub(before_objects)
+                } else {
+                    0
+                };
+                self.settle_object_and_forge_capacity_guard_in(
+                    request,
+                    capacity_guard,
+                    committed_id,
+                    objects_delta,
+                    0,
+                )
+                .await;
                 Ok(outcome)
             }
             Err(error) => {

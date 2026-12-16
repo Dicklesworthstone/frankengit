@@ -320,6 +320,10 @@ impl OneNode {
         self.push_quota
             .evaluate(&authenticated.principal_id())
             .map_err(receive_error)?;
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, 0)
+            .await
+            .map_err(receive_error)?;
         let cost = crate::joint_budget::foreground_branch_cost(
             commands.len(),
             &self.joint_budget_profile(),
@@ -595,6 +599,14 @@ impl OneNode {
         match outcome {
             Ok(result) => {
                 joint_permit.complete_full();
+                self.settle_object_and_forge_capacity_guard_in(
+                    request,
+                    capacity_guard,
+                    Self::first_committed_rcr_id(&result),
+                    0,
+                    0,
+                )
+                .await;
                 Ok(result)
             }
             Err(NodeWorkspaceRefusal::Cancelled { exhaustion }) => {

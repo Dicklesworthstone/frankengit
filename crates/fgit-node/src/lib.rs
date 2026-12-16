@@ -12409,11 +12409,27 @@ impl OneNode {
         request: &NodeRequestContext,
         authenticated: &AuthenticatedReceiveSession,
     ) -> Result<(PrincipalId, PrincipalId), NodeReceiveTransportRefusal> {
-        let write_account = match authenticated.authentication() {
+        self.resolve_capacity_accounts_for_principal_in(
+            request,
+            authenticated.principal_id(),
+            authenticated.authentication(),
+            authenticated.capacity_storage_account(),
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_capacity_accounts_for_principal_in(
+        &self,
+        request: &NodeRequestContext,
+        principal_id: PrincipalId,
+        authentication: &AdmissionAuthentication,
+        session_storage_account: Option<PrincipalId>,
+    ) -> Result<(PrincipalId, PrincipalId), NodeReceiveTransportRefusal> {
+        let write_account = match authentication {
             AdmissionAuthentication::AgentCredential(ev) => ev.sponsor(),
-            _ => authenticated.principal_id(),
+            _ => principal_id,
         };
-        if let Some(storage) = authenticated.capacity_storage_account() {
+        if let Some(storage) = session_storage_account {
             return Ok((storage, write_account));
         }
         if let Some(id_cfg) = self.service_config.identity_authority() {
@@ -12577,6 +12593,119 @@ impl OneNode {
         }
         fgit_codec::encode_body(batch)
             .map_or(0, |bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Phase 1 capacity reservation before quarantine for call sites carrying a
+    /// verified principal and authentication evidence without a full
+    /// [`AuthenticatedReceiveSession`] (`frankengit-epic-zy8q.38`).
+    pub(crate) async fn reserve_capacity_before_quarantine_for_principal_in(
+        &self,
+        request: &NodeRequestContext,
+        principal_id: PrincipalId,
+        authentication: &AdmissionAuthentication,
+        receive_envelope_bytes: u64,
+    ) -> Result<Option<capacity_quota::CapacityReservationGuard>, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Ok(None);
+        };
+        let (storage_account, write_account) = self
+            .resolve_capacity_accounts_for_principal_in(request, principal_id, authentication, None)
+            .await?;
+        let guard = store
+            .reserve_before_quarantine_for(
+                storage_account,
+                write_account,
+                self.repository_id,
+                receive_envelope_bytes,
+            )
+            .map_err(Self::map_capacity_error)?;
+        Ok(Some(guard))
+    }
+
+    /// Reserve an exact delta before canonical admission for call sites
+    /// carrying a verified principal and authentication evidence
+    /// (`frankengit-epic-zy8q.38`).
+    pub(crate) async fn reserve_exact_capacity_write_for_principal_in(
+        &self,
+        request: &NodeRequestContext,
+        principal_id: PrincipalId,
+        authentication: &AdmissionAuthentication,
+        exact_delta_bytes: u64,
+    ) -> Result<Option<capacity_quota::CapacityReservationGuard>, NodeReceiveTransportRefusal> {
+        let Some(store) = self.open_capacity_quota_store()? else {
+            return Ok(None);
+        };
+        let (storage_account, write_account) = self
+            .resolve_capacity_accounts_for_principal_in(request, principal_id, authentication, None)
+            .await?;
+        let guard = store
+            .reserve_exact_write_for(
+                storage_account,
+                write_account,
+                self.repository_id,
+                exact_delta_bytes,
+            )
+            .map_err(Self::map_capacity_error)?;
+        Ok(Some(guard))
+    }
+
+    /// Measure physical object-store bytes when capacity quotas are active.
+    pub(crate) fn measure_storage_objects_bytes_if_quota_enabled(
+        &self,
+    ) -> Result<u64, NodeReceiveTransportRefusal> {
+        if self.service_config.capacity_quota().is_none() {
+            return Ok(0);
+        }
+        capacity_quota::measure_storage_root_objects_bytes(&self.service_config.storage_root)
+            .map_err(|_| {
+                NodeReceiveTransportRefusal::Admission(Box::new(
+                    AdmissionError::AsyncProjectionUnavailable(
+                        RefusalCode::DurabilityProfileUnavailable,
+                    ),
+                ))
+            })
+    }
+
+    /// Extract the first committed `RepositoryCommitId` from an admission
+    /// result, if any command committed.
+    pub(crate) fn first_committed_rcr_id(result: &AdmissionResult) -> Option<RepositoryCommitId> {
+        result
+            .commands
+            .iter()
+            .find_map(|c| match c.terminal.outcome {
+                fgit_types::DecisionOutcome::Committed {
+                    repository_commit_id,
+                } => Some(repository_commit_id),
+                fgit_types::DecisionOutcome::Refused { .. } => None,
+            })
+    }
+
+    /// Settle a capacity reservation for a write that may publish newly staged
+    /// Git objects and/or a canonical `ForgeEventBatch`.
+    pub(crate) async fn settle_object_and_forge_capacity_guard_in(
+        &self,
+        request: &NodeRequestContext,
+        mut capacity_guard: Option<capacity_quota::CapacityReservationGuard>,
+        committed_id: Option<RepositoryCommitId>,
+        objects_bytes: u64,
+        fallback_forge_bytes: u64,
+    ) {
+        let Some(guard) = capacity_guard.take() else {
+            return;
+        };
+        let Some(committed_id) = committed_id else {
+            guard.release();
+            return;
+        };
+        let forge_records_bytes =
+            Box::pin(self.committed_forge_event_batch_bytes_in(request, committed_id))
+                .await
+                .unwrap_or(fallback_forge_bytes);
+        let _ = guard.commit(capacity_quota::StoredBytesBreakdown {
+            objects_bytes,
+            forge_records_bytes,
+            ..Default::default()
+        });
     }
 
     /// Settle a forge-record capacity reservation after canonical admission.

@@ -29,7 +29,7 @@ impl OneNode {
             object_format: self.object_format,
         };
         let map_error = |error| NodeReceiveTransportRefusal::Admission(Box::new(error));
-        let (_, attempt) =
+        let (proposed_event, attempt) =
             queue::queue_head_refresh_proposal(&context, command).map_err(map_error)?;
         let tx_id = attempt
             .derive()
@@ -54,6 +54,10 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&authenticated.principal_id())?;
+        let exact_forge_bytes = Self::proposed_forge_event_bytes(proposed_event);
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, exact_forge_bytes)
+            .await?;
         let projection = NodeNativeMergeProjection {
             node: self,
             inner: self
@@ -76,6 +80,8 @@ impl OneNode {
         ))
         .await
         .map_err(map_error)?;
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, exact_forge_bytes)
+            .await;
         Ok((tx_id, terminal))
     }
 }

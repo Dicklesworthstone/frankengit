@@ -272,7 +272,7 @@ impl OneNode {
         };
         let map_admission =
             |error| receive_error(NodeReceiveTransportRefusal::Admission(Box::new(error)));
-        let (_, attempt) = match command {
+        let (proposed_batch, attempt) = match command {
             QueueCandidatePublication::TwoParent(command) => {
                 candidate_landing_proposal(&context, command)
             }
@@ -306,6 +306,17 @@ impl OneNode {
         self.push_quota
             .evaluate(&authenticated.principal_id())
             .map_err(receive_error)?;
+        let exact_forge_bytes = Self::proposed_forge_batch_bytes(&proposed_batch);
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(
+                request,
+                authenticated,
+                u64::try_from(input.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(exact_forge_bytes),
+            )
+            .await
+            .map_err(receive_error)?;
         let staging = ReceiveStaging::default();
         let merge = command.merge();
         let (quarantined, _) = self
@@ -325,6 +336,13 @@ impl OneNode {
         drop(quarantined);
         if !workspace_request_live(request) {
             return Err(NodeWorkspaceRefusal::Cancelled { exhaustion: None });
+        }
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes.saturating_add(exact_forge_bytes))
+                .map_err(Self::map_capacity_error)
+                .map_err(receive_error)?;
         }
         let projection = NodeNativeMergeProjection {
             node: self,
@@ -377,6 +395,20 @@ impl OneNode {
             }
         }
         .map_err(map_admission)?;
+        let committed_id = match terminal.outcome {
+            fgit_types::DecisionOutcome::Committed {
+                repository_commit_id,
+            } => Some(repository_commit_id),
+            fgit_types::DecisionOutcome::Refused { .. } => None,
+        };
+        self.settle_object_and_forge_capacity_guard_in(
+            request,
+            capacity_guard,
+            committed_id,
+            staged_delta_bytes,
+            exact_forge_bytes,
+        )
+        .await;
         Ok((tx_id, terminal))
     }
 }

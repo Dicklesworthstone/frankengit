@@ -199,6 +199,9 @@ impl OneNode {
         }
         self.receive_publication_admitted()?;
         self.push_quota.evaluate(&context.principal_id)?;
+        let capacity_guard = self
+            .reserve_exact_capacity_write_in(request, authenticated, 0)
+            .await?;
         let terminal = match profile {
             AdministrationProfile::TrustedLocal => {
                 Box::pin(default_branch::admit_async(
@@ -224,6 +227,8 @@ impl OneNode {
             }
         }
         .map_err(admission_error)?;
+        self.settle_forge_capacity_guard_in(request, capacity_guard, &terminal, 0)
+            .await;
         Ok((tx_id, terminal))
     }
 }

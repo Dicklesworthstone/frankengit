@@ -349,6 +349,14 @@ impl OneNode {
         self.push_quota
             .evaluate(&authenticated.principal_id())
             .map_err(receive_error)?;
+        let mut capacity_guard = self
+            .reserve_capacity_before_quarantine_in(
+                request,
+                authenticated,
+                u64::try_from(query.limits.pack.max_total_expanded_bytes).unwrap_or(u64::MAX),
+            )
+            .await
+            .map_err(receive_error)?;
         let materialized = self
             .materialize_admission_in(request)
             .await
@@ -454,6 +462,12 @@ impl OneNode {
             let closure = PermittedObjectClosure::new(plan.selected_ids().clone());
             let object_closure_root = permitted_object_closure_root(&closure)
                 .map_err(|_| StreamBundleImportRefusal::InvalidQuery("canonical object closure"))?;
+            if let Some(guard) = capacity_guard.as_mut() {
+                guard
+                    .refine_after_quarantine(plan.total_selected_bytes())
+                    .map_err(Self::map_capacity_error)
+                    .map_err(receive_error)?;
+            }
             stage_selected(
                 self,
                 &mut plan,
@@ -528,6 +542,13 @@ impl OneNode {
             }
         };
         checkpoint(live)?;
+        let staged_delta_bytes = staging.staged_physical_bytes();
+        if let Some(guard) = capacity_guard.as_mut() {
+            guard
+                .refine_after_quarantine(staged_delta_bytes)
+                .map_err(Self::map_capacity_error)
+                .map_err(receive_error)?;
+        }
         if let Some(pending) = captured.and_then(PlacementBoundPack::complete) {
             staging
                 .retain_received_pack(pending.with_persistence(self.durable_received_pack_store()))
@@ -547,7 +568,7 @@ impl OneNode {
             .durable_admission_projection_publishing(&context, Some(&staging))
             .map_err(admission_error)?
             .with_authentication(authenticated.authentication());
-        Box::pin(admit_basis_bound_source_import_async(
+        let result = Box::pin(admit_basis_bound_source_import_async(
             &self.authority,
             request.authority(),
             &context,
@@ -556,7 +577,15 @@ impl OneNode {
             &projection,
         ))
         .await
-        .map_err(admission_error)
-        .map_err(Into::into)
+        .map_err(admission_error)?;
+        self.settle_object_and_forge_capacity_guard_in(
+            request,
+            capacity_guard,
+            Self::first_committed_rcr_id(&result),
+            staged_delta_bytes,
+            0,
+        )
+        .await;
+        Ok(result)
     }
 }
