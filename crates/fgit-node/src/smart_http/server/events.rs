@@ -118,10 +118,7 @@ impl<'a> Request<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ReadGrant {
     principal: PrincipalId,
-    issues: bool,
-    pulls: bool,
-    discussions: bool,
-    reviews: bool,
+    grants: ForgeEventReadGrants,
 }
 #[cfg(test)]
 fn authenticate(
@@ -152,15 +149,17 @@ fn authenticate_head(
         && profile.config.http_discussions_enabled()
         && grant.permits_discussions(false);
     let reviews = collaboration && profile.allow_pulls() && grant.permits_reviews(false);
-    if !issues && !pulls && !discussions && !reviews {
+    let grants = ForgeEventReadGrants::NONE
+        .with_issues(issues)
+        .with_pulls(pulls)
+        .with_discussions(discussions)
+        .with_reviews(reviews);
+    if !grants.any() {
         return Err(ApiError::new(Status::Forbidden, "events_not_granted"));
     }
     Ok(ReadGrant {
         principal: grant.principal,
-        issues,
-        pulls,
-        discussions,
-        reviews,
+        grants,
     })
 }
 
@@ -283,12 +282,7 @@ fn execute(
             query.limit,
             query.expected_head,
             query.disclosure_profile,
-            ForgeEventReadGrants {
-                issues: grant.issues,
-                pulls: grant.pulls,
-                discussions: grant.discussions,
-                reviews: grant.reviews,
-            },
+            grant.grants,
             query.wait_ms,
         ),
         &mut || !deadline.expired(),

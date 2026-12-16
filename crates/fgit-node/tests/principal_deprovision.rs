@@ -757,13 +757,7 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
     // Start a REAL multi-route HTTP server serving `/acme/repo.git` with BOTH
     // derived file credentials (`http_creds_path`) AND live canonical identity authority.
     let srv_node = open_serving_node(&repo_root, REPO_ID, fmt);
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let identity_cfg = IdentityAuthorityConfig {
         storage_root: repo_root.clone(),
         tenant_id: TENANT,
@@ -2455,13 +2449,7 @@ fn deprovisioned_principal_cannot_be_resurrected_via_stale_fallback_files_split_
     .with_identity_authority(id_cfg.clone());
 
     // Start live multi-repo Smart HTTP server mounting all three repos.
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let route_priv =
         HttpRepositoryRoute::try_new(PRIV_ROUTE.into(), &priv_node, &priv_creds, services)
             .unwrap()

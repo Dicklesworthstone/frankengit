@@ -65,18 +65,18 @@ pub fn parse_catalog_services(value: &str) -> Result<HttpRepositoryServices, Str
     }
     let mut previous = 0;
     for name in value.split(',') {
-        let (order, enabled) = match name {
-            "receive" => (1, &mut result.receive),
-            "issues" => (2, &mut result.issues),
-            "outcomes" => (3, &mut result.outcomes),
-            "pulls" => (4, &mut result.pulls),
-            "source" => (5, &mut result.source),
+        let (order, flag) = match name {
+            "receive" => (1, HttpRepositoryServices::NONE.with_receive(true)),
+            "issues" => (2, HttpRepositoryServices::NONE.with_issues(true)),
+            "outcomes" => (3, HttpRepositoryServices::NONE.with_outcomes(true)),
+            "pulls" => (4, HttpRepositoryServices::NONE.with_pulls(true)),
+            "source" => (5, HttpRepositoryServices::NONE.with_source(true)),
             _ => return Err("unknown HTTP repository service".into()),
         };
         if order <= previous {
             return Err("HTTP repository services must be unique and in canonical order".into());
         }
-        *enabled = true;
+        result = result.union(flag);
         previous = order;
     }
     Ok(result)

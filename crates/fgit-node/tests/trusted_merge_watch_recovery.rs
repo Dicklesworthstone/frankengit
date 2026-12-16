@@ -279,7 +279,7 @@ fn service_defers_all_publication_and_execution_until_successful_readiness() {
                 assert_eq!(receipt.pending_execution, 1);
                 assert_eq!(receipt.polls, 0);
                 assert_eq!(receipt.checks_committed, 0);
-                assert!(receipt.node_closed);
+                assert!(receipt.node_closed());
                 assert!(receipt.to_json().contains("\"pending_execution\":1"));
             }
             let stop = WorkflowWatchControl::default();
@@ -313,7 +313,7 @@ fn service_defers_all_publication_and_execution_until_successful_readiness() {
             assert_eq!(receipt.pending_execution, 0);
             assert_eq!(receipt.dispatched, 1);
             assert_eq!(receipt.checks_committed, 1);
-            assert!(!receipt.requires_reconciliation);
+            assert!(!receipt.requires_reconciliation());
             assert_eq!(fs::read(pending.f.root.join("executed")).unwrap(), b"x");
             pending.assert_original_records();
             pending.assert_ci(Some(pending.candidate));

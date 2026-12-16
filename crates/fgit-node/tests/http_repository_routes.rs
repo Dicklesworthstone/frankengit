@@ -21,13 +21,7 @@ use std::time::{Duration, Instant};
 use support::*;
 
 fn writable() -> HttpRepositoryServices {
-    HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    }
+    HttpRepositoryServices::ALL
 }
 
 #[test]

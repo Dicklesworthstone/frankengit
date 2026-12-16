@@ -679,13 +679,7 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
 
     // Start live multi-repo HTTP listener + live /metrics listener.
     let id_cfg = IdentityAuthorityConfig::for_node(&id_node);
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let route_private =
         HttpRepositoryRoute::try_new_canonical(PRIVATE_ROUTE.into(), &private_node, services)
             .unwrap()
@@ -2243,13 +2237,7 @@ fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_d
     // Start live multi-repo HTTP listener (note: identity_authority is attached ONLY via
     // HttpRepositoryRoute::with_identity_authority — proving routing.rs rebuilds profile.nodes!).
     let id_cfg = IdentityAuthorityConfig::for_node(&id_node);
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let route_private =
         HttpRepositoryRoute::try_new_canonical(PRIVATE_ROUTE.into(), &private_node, services)
             .unwrap()

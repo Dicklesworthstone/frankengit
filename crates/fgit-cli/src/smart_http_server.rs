@@ -1284,6 +1284,12 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
             options.allow_source, options.allow_protection, options.allow_queues, options.allow_queue_landings, lfs_enabled, artifacts_enabled, workflow_enabled, quote(&node.repository_incarnation_id().to_string()), quote(mode), quote(if stop.is_some() { "continuous" } else { "bounded" }))
             .and_then(|()| output.flush())
         };
+        let services = fgit_node::smart_http::server::HttpRepositoryServices::NONE
+            .with_receive(options.allow_receive)
+            .with_issues(options.allow_issues)
+            .with_outcomes(options.allow_outcomes)
+            .with_pulls(options.allow_pulls)
+            .with_source(options.allow_source);
         #[cfg(target_os = "linux")]
         if let Some(workflow) = options.workflow_service {
             let CredentialInput::Reloadable(path) = &options.credentials else {
@@ -1296,10 +1302,10 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 |receipt: &fgit_node::workflow_watch::WorkflowWatchReceipt| {
                     workflow_non_green.set(
                         workflow_non_green.get()
-                            || receipt.non_green
-                            || receipt.interrupted
-                            || receipt.requires_reconciliation
-                            || receipt.publication_pending,
+                            || receipt.non_green()
+                            || receipt.interrupted()
+                            || receipt.requires_reconciliation()
+                            || receipt.publication_pending(),
                     );
                     let mut output = io::stdout().lock();
                     writeln!(output, "{}", receipt.to_json()).and_then(|()| output.flush())
@@ -1309,11 +1315,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     &listener,
                     options.limits.max_in_flight(),
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
-                    options.allow_pulls,
-                    options.allow_source,
+                    services,
                     workflow,
                     options.index_maintenance,
                     &|| control.should_stop(),
@@ -1331,10 +1333,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     &listener,
                     options.limits.max_in_flight(),
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
-                    options.allow_pulls,
+                    services,
                     maintenance,
                     &|| control.should_stop(),
                     &report_ready,
@@ -1344,10 +1343,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     &listener,
                     options.limits,
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
-                    options.allow_pulls,
+                    services,
                     options.idle_timeout,
                     maintenance,
                     &report_ready,
@@ -1373,22 +1369,14 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     &listener,
                     options.limits.max_in_flight(),
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
-                    options.allow_pulls,
-                    options.allow_source,
+                    services,
                     &should_stop,
                 ),
                 CredentialInput::CanonicalOnly => node
                     .serve_repository_http_with_canonical_credentials_until_stopped(
                         &listener,
                         options.limits.max_in_flight(),
-                        options.allow_receive,
-                        options.allow_issues,
-                        options.allow_outcomes,
-                        options.allow_pulls,
-                        options.allow_source,
+                        services,
                         &should_stop,
                     ),
                 CredentialInput::HeaderOnly => {
@@ -1411,10 +1399,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     &listener,
                     options.limits,
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
-                    options.allow_pulls,
+                    services,
                     options.idle_timeout,
                 ),
             CredentialInput::Reloadable(path) if options.allow_pulls => node
@@ -1441,11 +1426,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 .serve_repository_http_with_canonical_credentials_bounded(
                     &listener,
                     options.limits,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
-                    options.allow_pulls,
-                    options.allow_source,
+                    services,
                     options.idle_timeout,
                 ),
             CredentialInput::HeaderOnly => return Err("header-only operation cannot serve".into()),

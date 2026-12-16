@@ -260,9 +260,9 @@ fn discovers_initial_and_later_prs_without_replaying_completed_members_on_restar
         let receipt = running.stop();
         assert_eq!(receipt.dispatched, 3);
         assert_eq!(receipt.checks_committed, 3);
-        assert!(receipt.node_closed);
-        assert!(!receipt.publication_pending);
-        assert!(!receipt.requires_reconciliation);
+        assert!(receipt.node_closed());
+        assert!(!receipt.publication_pending());
+        assert!(!receipt.requires_reconciliation());
         let original = inventory(&f);
         f.reopen();
         let recovered = initialize(&f, watch);
@@ -347,7 +347,7 @@ fn cold_start_reconciles_original_closed_member_before_readiness_without_executi
             .unwrap();
         assert_eq!(receipt.checks_committed, 1);
         assert_eq!(receipt.checks_refused, 0);
-        assert!(!receipt.non_green);
+        assert!(!receipt.non_green());
         assert_eq!(receipt.dispatched, 0);
         assert_eq!(fs::read(original.join("check-sources")).unwrap(), handoff);
         assert_eq!(initialize(&f, watch).checks_committed, 0);
@@ -465,15 +465,15 @@ fn collection_stop_drains_active_member_and_never_admits_a_second_child() {
     fs::write(f.root.join("release"), b"continue").unwrap();
     let receipt = running.join();
     assert_eq!(fs::read(f.root.join("finished")).unwrap(), b"done");
-    assert!(receipt.node_closed);
-    assert!(receipt.interrupted);
-    assert!(receipt.non_green);
-    assert!(!receipt.requires_reconciliation);
+    assert!(receipt.node_closed());
+    assert!(receipt.interrupted());
+    assert!(receipt.non_green());
+    assert!(!receipt.requires_reconciliation());
     assert_eq!(receipt.dispatched, 1);
     assert_eq!(f.count(), "x");
     let recovered = initialize(&f, watch);
     assert_eq!(recovered.dispatched, 0);
-    assert!(!recovered.requires_reconciliation);
+    assert!(!recovered.requires_reconciliation());
     assert_eq!(f.count(), "x");
 }
 
@@ -489,8 +489,8 @@ fn immediate_collection_stop_overrides_a_drain_and_preserves_unproved_custody() 
     running.control.request_stop();
     running.control.request_drain();
     let receipt = running.join();
-    assert!(receipt.node_closed && receipt.interrupted && receipt.non_green);
-    assert!(receipt.requires_reconciliation, "{receipt:?}");
+    assert!(receipt.node_closed() && receipt.interrupted() && receipt.non_green());
+    assert!(receipt.requires_reconciliation(), "{receipt:?}");
     assert_eq!(receipt.dispatched, 1);
     assert_eq!(f.count(), "x");
     assert_eq!(reported(&f), 0);

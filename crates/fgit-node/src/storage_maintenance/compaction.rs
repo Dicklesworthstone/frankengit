@@ -127,6 +127,13 @@ pub struct NodeCompactionOptions {
     pub crash_point: CompactionCrashPoint,
 }
 
+/// Root-last publication status of a compaction generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactionPublicationStatus {
+    pub published: bool,
+    pub durable: bool,
+}
+
 /// Receipt emitted after building, verifying, and (when `apply`) publishing
 /// a root-last multi-tier compaction generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,8 +144,7 @@ pub struct NodeCompactionReport {
     pub compaction_generation_link: Digest,
     pub compaction_sequence: Option<u64>,
     pub apply: bool,
-    pub published: bool,
-    pub durable: bool,
+    pub publication: CompactionPublicationStatus,
     pub objects_in_closure: usize,
     pub objects_packed: usize,
     pub objects_documented_oversized: usize,
@@ -516,8 +522,10 @@ impl OneNode {
                 compaction_generation_link,
                 compaction_sequence: None,
                 apply: false,
-                published: false,
-                durable: false,
+                publication: CompactionPublicationStatus {
+                    published: false,
+                    durable: false,
+                },
                 objects_in_closure: closure_ids.len(),
                 objects_packed: packed_oids.len(),
                 objects_documented_oversized: oversized_oids.len(),
@@ -712,8 +720,10 @@ impl OneNode {
             compaction_generation_link,
             compaction_sequence: Some(active_info.sequence),
             apply: true,
-            published: true,
-            durable: true,
+            publication: CompactionPublicationStatus {
+                published: true,
+                durable: true,
+            },
             objects_in_closure: closure_ids.len(),
             objects_packed: packed_oids.len(),
             objects_documented_oversized: oversized_oids.len(),

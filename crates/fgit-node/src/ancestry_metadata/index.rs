@@ -75,7 +75,7 @@ impl CachedAncestry {
     pub(super) const fn from_persistent(
         authority_head: RepositoryAuthorityHeadId,
         root: Digest,
-        source: ClosureSelectionSource,
+        source: &ClosureSelectionSource,
         index: CommitAncestryIndex<GitOid>,
         costs: Vec<ReadCost>,
         retained_bytes: usize,
@@ -83,7 +83,7 @@ impl CachedAncestry {
         Self {
             authority_head: Some(authority_head),
             root,
-            source,
+            source: *source,
             index,
             costs,
             retained_bytes,

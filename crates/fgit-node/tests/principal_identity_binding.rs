@@ -378,11 +378,7 @@ fn canonical_http_token_revocation_and_rotation_take_immediate_effect_and_record
             node.serve_repository_http_with_canonical_credentials_bounded(
                 &listener,
                 GitDaemonServerLimits::try_new(1, 1).unwrap(),
-                true,
-                true,
-                true,
-                true,
-                true,
+                fgit_node::smart_http::server::HttpRepositoryServices::ALL,
                 Duration::from_secs(5),
             )
             .unwrap();

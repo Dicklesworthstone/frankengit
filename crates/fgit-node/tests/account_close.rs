@@ -770,13 +770,7 @@ fn read_only_and_closing_refuse_every_write_surface_while_permitting_reads_clone
     let route = HttpRepositoryRoute::try_new_canonical(
         ROUTE_A.into(),
         &repo_open,
-        HttpRepositoryServices {
-            receive: true,
-            issues: true,
-            outcomes: true,
-            pulls: true,
-            source: true,
-        },
+        HttpRepositoryServices::ALL,
     )
     .unwrap()
     .with_identity_authority(id_cfg);

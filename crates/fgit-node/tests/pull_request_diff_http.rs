@@ -131,10 +131,9 @@ impl PullServer {
                     &listener,
                     limits,
                     &path,
-                    false,
-                    false,
-                    true,
-                    true,
+                    fgit_node::smart_http::server::HttpRepositoryServices::NONE
+                        .with_outcomes(true)
+                        .with_pulls(true),
                     Duration::from_secs(5),
                 )
             } else {

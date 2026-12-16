@@ -193,15 +193,9 @@ fn paths_ids_and_service_sets_have_exact_bounded_spellings() {
         assert!(services(invalid).is_err(), "{invalid}");
     }
     let all = services("receive,issues,outcomes,pulls,source").unwrap();
-    assert!(all.receive && all.issues && all.outcomes && all.pulls && all.source);
+    assert!(all.receive() && all.issues() && all.outcomes() && all.pulls() && all.source());
     let source = services("source").unwrap();
-    assert_eq!(
-        source,
-        HttpRepositoryServices {
-            source: true,
-            ..Default::default()
-        }
-    );
+    assert_eq!(source, HttpRepositoryServices::NONE.with_source(true));
 }
 
 #[test]

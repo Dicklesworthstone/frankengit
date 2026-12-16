@@ -119,9 +119,9 @@ fn ordered_collection_replays_each_original_tree_and_recovers_closed_member_publ
         );
         assert_eq!(caught.checks_committed, 4);
         assert_eq!(caught.checks_refused, 0);
-        assert!(!caught.non_green);
-        assert!(!caught.requires_reconciliation);
-        assert!(caught.node_closed);
+        assert!(!caught.non_green());
+        assert!(!caught.requires_reconciliation());
+        assert!(caught.node_closed());
         assert_eq!(
             f.count(),
             "xx1122",
@@ -214,7 +214,7 @@ fn ordered_empty_collection_refuses_mode_and_source_policy_changes_before_readin
         assert_eq!(caught.dispatched, 2);
         assert_eq!(caught.checks_committed, 2);
         assert_eq!(caught.checks_refused, 0);
-        assert!(!caught.requires_reconciliation);
+        assert!(!caught.requires_reconciliation());
         assert_eq!(f.count(), "234");
         assert!(event_for(&f, 2, first).join("reported").is_file());
         assert!(event_for(&f, 2, second).join("reported").is_file());
@@ -257,8 +257,8 @@ fn existing_collection_upgrades_order_without_rebinding_its_current_tip_publishe
             "existing current-tip policy must remain in force"
         );
         assert_eq!(caught.checks_committed, 1);
-        assert!(caught.non_green);
-        assert!(!caught.requires_reconciliation);
+        assert!(caught.non_green());
+        assert!(!caught.requires_reconciliation());
         assert_eq!(f.count(), "x12");
         assert!(event_for(&f, 2, first).join("reported").is_file());
         assert!(event_for(&f, 2, second).join("reported").is_file());

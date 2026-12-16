@@ -35,10 +35,9 @@ impl BranchServer {
                 &listener,
                 GitDaemonServerLimits::try_new(count, 2).unwrap(),
                 &path,
-                true,
-                false,
-                true,
-                false,
+                fgit_node::smart_http::server::HttpRepositoryServices::NONE
+                    .with_receive(true)
+                    .with_outcomes(true),
                 Duration::from_secs(5),
             );
             node.shutdown().unwrap();

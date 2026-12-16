@@ -120,7 +120,7 @@ fn pending_original_checks_reconcile_before_readiness_without_reexecution() {
             .unwrap();
         assert_eq!(receipt.checks_committed, 1);
         assert_eq!(receipt.polls, 0);
-        assert!(!receipt.publication_pending);
+        assert!(!receipt.publication_pending());
         assert_eq!(f.count(), "x");
         let control = WorkflowWatchControl::default();
         let repeat =
@@ -130,7 +130,7 @@ fn pending_original_checks_reconcile_before_readiness_without_reexecution() {
             })
             .unwrap();
         assert_eq!(repeat.checks_committed, 0);
-        assert!(!repeat.publication_pending);
+        assert!(!repeat.publication_pending());
         assert_eq!(f.count(), "x");
         let error = run_service_with_ready(
             f.config.clone(),
@@ -164,7 +164,7 @@ fn ancestor_source_policy_reconciles_before_service_readiness_and_survives_resta
             .unwrap();
         assert_eq!((receipt.checks_committed, receipt.checks_refused), (1, 0));
         assert_eq!(receipt.polls, 0);
-        assert!(!receipt.non_green);
+        assert!(!receipt.non_green());
         assert_eq!(receipt.source_policy, fgit_admission::merge::native::workflow_checks::WorkflowCheckSourcePolicy::ReachableBranchAncestor);
         assert!(
             receipt
@@ -195,7 +195,7 @@ fn ancestor_source_policy_reconciles_before_service_readiness_and_survives_resta
         .unwrap();
         assert_eq!((repeated.checks_committed, repeated.checks_refused), (0, 0));
         assert_eq!(repeated.polls, 0);
-        assert!(!repeated.publication_pending);
+        assert!(!repeated.publication_pending());
         assert_eq!(f.count(), "x");
         let after = f
             .node()
@@ -247,8 +247,8 @@ fn readiness_failure_and_preexisting_stop_never_execute_a_script() {
         .receipt()
         .expect("later failure must retain original counts");
     assert_eq!(observed.checks_committed, 1);
-    assert!(observed.node_closed);
-    assert!(observed.service_failed);
+    assert!(observed.node_closed());
+    assert!(observed.service_failed());
     assert_eq!(f.count(), "x");
 }
 
@@ -271,9 +271,9 @@ fn service_outlives_an_attempt_budget_and_publishes_each_new_event_once() {
         assert_eq!(receipt.dispatched, 2);
         assert_eq!(receipt.checks_committed, 2);
         assert_eq!(receipt.checks_refused, 0);
-        assert!(receipt.node_closed);
-        assert!(!receipt.non_green);
-        assert!(!receipt.requires_reconciliation);
+        assert!(receipt.node_closed());
+        assert!(!receipt.non_green());
+        assert!(!receipt.requires_reconciliation());
         // The second reported file can become visible while the controller
         // is still verifying another event. Stop may retain publication_pending
         // until a complete scan. Readiness on restart is that public boundary.
@@ -295,9 +295,9 @@ fn service_outlives_an_attempt_budget_and_publishes_each_new_event_once() {
         assert_eq!(recovered.dispatched, 0);
         assert_eq!(recovered.checks_committed, 0);
         assert_eq!(recovered.checks_refused, 0);
-        assert!(recovered.node_closed);
-        assert!(!recovered.publication_pending);
-        assert!(!recovered.requires_reconciliation);
+        assert!(recovered.node_closed());
+        assert!(!recovered.publication_pending());
+        assert!(!recovered.requires_reconciliation());
         let replay = poll!(f).unwrap();
         assert_eq!(replay.state(), "previously_settled");
         assert_eq!(f.count(), "xx");
@@ -318,10 +318,10 @@ fn requested_stop_drains_an_active_process_and_retains_interrupted_event_custody
     );
     wait_for(&f, || f.count() == "x");
     let receipt = running.stop();
-    assert!(receipt.interrupted);
-    assert!(receipt.non_green);
-    assert!(receipt.requires_reconciliation);
-    assert!(receipt.publication_pending);
+    assert!(receipt.interrupted());
+    assert!(receipt.non_green());
+    assert!(receipt.requires_reconciliation());
+    assert!(receipt.publication_pending());
     let error = run_service_with_ready(
         f.config.clone(),
         config(&f),
@@ -349,8 +349,8 @@ fn competing_service_owner_refuses_while_settled_job_failure_remains_a_check() {
     .unwrap_err();
     assert!(error.to_string().contains("another workflow watcher"));
     let receipt = running.stop();
-    assert!(receipt.non_green);
-    assert!(!receipt.requires_reconciliation);
+    assert!(receipt.non_green());
+    assert!(!receipt.requires_reconciliation());
     assert_eq!(receipt.checks_committed, 1);
     assert_eq!(f.count(), "x");
 }
@@ -455,11 +455,7 @@ fn listener_stop_and_control_failure_interrupt_startup_before_any_script() {
                 &listener,
                 1,
                 &credentials,
-                false,
-                false,
-                false,
-                false,
-                false,
+                fgit_node::smart_http::server::HttpRepositoryServices::NONE,
                 config(&f),
                 None,
                 &|| {
@@ -488,8 +484,8 @@ fn listener_stop_and_control_failure_interrupt_startup_before_any_script() {
         let observed = observed
             .into_inner()
             .expect("native startup drain must be observed");
-        assert!(observed.node_closed);
-        assert!(!observed.service_failed);
+        assert!(observed.node_closed());
+        assert!(!observed.service_failed());
         assert_eq!(observed.dispatched, 0);
         assert_eq!(f.count(), "");
     }

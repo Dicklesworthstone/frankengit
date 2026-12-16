@@ -543,8 +543,8 @@ fn reporter_and_service_recover_before_readiness_without_any_new_poll() {
                 .unwrap();
             assert_eq!(receipt.checks_committed, 1);
             assert_eq!(receipt.polls, 0);
-            assert!(!receipt.publication_pending);
-            assert!(!receipt.requires_reconciliation);
+            assert!(!receipt.publication_pending());
+            assert!(!receipt.requires_reconciliation());
             assert_refs(&f, mode, retained.commit);
             let control = WorkflowWatchControl::default();
             let repeated = run_service_with_ready(f.config.clone(), watch, control.clone(), || {

@@ -563,5 +563,5 @@ fn shipping_single_node_catalog_template_parses_through_real_validator() {
     let records = parse_http_catalog(&bytes).expect("template must pass real HTTP catalog parser");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].route, "/default/initial.git");
-    assert!(records[0].services.receive);
+    assert!(records[0].services.receive());
 }

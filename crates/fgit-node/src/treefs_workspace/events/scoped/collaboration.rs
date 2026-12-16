@@ -50,7 +50,7 @@ where
                 ForgeEventPayload::PullRequestLabelsChangedNative(_)
                 | ForgeEventPayload::PullRequestLabelsAddedNative(_),
                 AggregateId::PullRequestLabels(number),
-            ) if grants.pulls => {
+            ) if grants.pulls() => {
                 let version = envelope.event.version;
                 labels
                     .entry(number)
@@ -63,7 +63,7 @@ where
                     pull_request,
                     reviewer,
                 },
-            ) if grants.reviews
+            ) if grants.reviews()
                 && pull_request == review.subject.pull_request
                 && reviewer == review.reviewer
                 && !hidden(review.subject.source_ref.as_bytes())
@@ -78,7 +78,7 @@ where
             (
                 ForgeEventPayload::PullRequestCommentedNative(_),
                 AggregateId::PullRequestConversation(number),
-            ) if grants.pulls => {
+            ) if grants.pulls() => {
                 let version = envelope.event.version;
                 conversations
                     .entry(number)
@@ -168,7 +168,7 @@ pub(super) fn permitted(
     visibility: &Visibility,
     hidden: &dyn Fn(&[u8]) -> bool,
 ) -> bool {
-    if super::permitted(event, grants.issues, grants.pulls, hidden) {
+    if super::permitted(event, grants.issues(), grants.pulls(), hidden) {
         return true;
     }
     match (&event.payload, event.aggregate) {
@@ -176,10 +176,12 @@ pub(super) fn permitted(
             ForgeEventPayload::PullRequestLabelsChangedNative(_)
             | ForgeEventPayload::PullRequestLabelsAddedNative(_),
             AggregateId::PullRequestLabels(number),
-        ) => grants.pulls && visibility.labels.contains(&number),
-        (ForgeEventPayload::MilestoneChangedNative(_), AggregateId::Milestone(_)) => grants.issues,
+        ) => grants.pulls() && visibility.labels.contains(&number),
+        (ForgeEventPayload::MilestoneChangedNative(_), AggregateId::Milestone(_)) => {
+            grants.issues()
+        }
         (ForgeEventPayload::DiscussionChangedNative(_), AggregateId::Discussion(_)) => {
-            grants.discussions
+            grants.discussions()
         }
         (
             ForgeEventPayload::PullRequestReviewedNative(review),
@@ -188,7 +190,7 @@ pub(super) fn permitted(
                 reviewer,
             },
         ) => {
-            grants.reviews
+            grants.reviews()
                 && pull_request == review.subject.pull_request
                 && reviewer == review.reviewer
                 && visibility.reviews.contains(&pull_request)
@@ -199,7 +201,7 @@ pub(super) fn permitted(
             ForgeEventPayload::PullRequestCommentedNative(comment),
             AggregateId::PullRequestConversation(number),
         ) => {
-            grants.pulls
+            grants.pulls()
                 && visibility.conversations.contains(&number)
                 && comment.anchor.as_ref().is_none_or(|anchor| {
                     !hidden(anchor.source_ref.as_bytes()) && !hidden(anchor.target_ref.as_bytes())

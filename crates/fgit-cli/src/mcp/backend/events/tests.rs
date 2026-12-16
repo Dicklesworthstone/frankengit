@@ -700,19 +700,20 @@ fn collaboration_profile_discloses_native_families_under_launch_grants_and_survi
             let shared = backend
                 .node
                 .runtime()
-                .block_on(backend.node.read_profiled_forge_events_in(
-                    &request,
-                    None,
-                    20,
-                    None,
-                    ForgeEventDisclosureProfile::CollaborationV2,
-                    ForgeEventReadGrants {
-                        issues: backend.options.issues,
-                        pulls: backend.options.pulls,
-                        discussions: backend.options.discussions,
-                        reviews: backend.options.pulls,
-                    },
-                ))
+                .block_on(
+                    backend.node.read_profiled_forge_events_in(
+                        &request,
+                        None,
+                        20,
+                        None,
+                        ForgeEventDisclosureProfile::CollaborationV2,
+                        ForgeEventReadGrants::NONE
+                            .with_issues(backend.options.issues)
+                            .with_pulls(backend.options.pulls)
+                            .with_discussions(backend.options.discussions)
+                            .with_reviews(backend.options.pulls),
+                    ),
+                )
                 .unwrap();
             assert_eq!(
                 actual,

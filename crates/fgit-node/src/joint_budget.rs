@@ -493,7 +493,7 @@ const fn resource_error_grade(err: ResourceError) -> Grade {
 }
 
 impl SharedLedgerState {
-    fn new(profile: JointBudgetProfile, custom_profile: bool, now_ms: u64) -> Self {
+    fn new(profile: &JointBudgetProfile, custom_profile: bool, now_ms: u64) -> Self {
         Self {
             epoch_unix_ms: now_ms,
             last_tick: 1,
@@ -501,20 +501,20 @@ impl SharedLedgerState {
             next_waiter_id: 1,
             bg_cursor: 0,
             custom_profile,
-            profile,
+            profile: *profile,
             counters: [SharedClassCounters::default(); SERVICE_CLASS_COUNT],
             active_leases: Vec::new(),
             waiters: Vec::new(),
         }
     }
 
-    fn sync_profile(&mut self, requested: JointBudgetProfile, is_custom: bool) {
+    fn sync_profile(&mut self, requested: &JointBudgetProfile, is_custom: bool) {
         if is_custom
-            && self.profile != requested
+            && self.profile != *requested
             && self.active_leases.is_empty()
             && self.waiters.is_empty()
         {
-            self.profile = requested;
+            self.profile = *requested;
             self.custom_profile = true;
         }
     }
@@ -1445,7 +1445,7 @@ enum SharedSettlement {
     Cancelled,
 }
 
-fn fail_closed_snapshot(profile: JointBudgetProfile) -> JointBudgetSnapshot {
+fn fail_closed_snapshot(profile: &JointBudgetProfile) -> JointBudgetSnapshot {
     let mut classes = [ClassDiagnostics {
         class: ServiceClass::Foreground,
         service_floor: ResourceVector::ZERO,
@@ -1498,7 +1498,7 @@ pub fn read_shared_joint_budget_snapshot(storage_root: &Path) -> Option<JointBud
         Ok(None) => return None,
         Err(_) => {
             return Some(fail_closed_snapshot(
-                JointBudgetProfile::default_node_profile(),
+                &JointBudgetProfile::default_node_profile(),
             ));
         }
     };
@@ -1516,7 +1516,7 @@ pub fn read_shared_joint_budget_snapshot(storage_root: &Path) -> Option<JointBud
         }
         Ok(None) => None,
         Err(_) => Some(fail_closed_snapshot(
-            JointBudgetProfile::default_node_profile(),
+            &JointBudgetProfile::default_node_profile(),
         )),
     }
 }
@@ -1566,13 +1566,13 @@ pub struct NodeJointBudget {
 }
 
 impl NodeJointBudget {
-    pub(crate) fn new(profile: JointBudgetProfile) -> Self {
+    pub(crate) fn new(profile: &JointBudgetProfile) -> Self {
         Self {
-            profile,
+            profile: *profile,
             local_quiescence: JointBudgetController::new(
                 RegionId::new(1),
                 LeakDisposition::RecordAndContinue,
-                profile,
+                *profile,
             ),
             local_active_permits: Arc::new(Mutex::new(0)),
         }
@@ -1926,11 +1926,11 @@ impl OneNode {
             Ok(Some(mut existing)) => {
                 drained_pending = existing.apply_pending_settlements(&pending, now_ms);
                 let _ = existing.reclaim_dead_processes(now_ms);
-                existing.sync_profile(self.service_config.joint_budget_profile, is_custom);
+                existing.sync_profile(&self.service_config.joint_budget_profile, is_custom);
                 existing
             }
             Ok(None) => {
-                SharedLedgerState::new(self.service_config.joint_budget_profile, is_custom, now_ms)
+                SharedLedgerState::new(&self.service_config.joint_budget_profile, is_custom, now_ms)
             }
             Err(_) => return Err(JointBudgetRefusal::Closed),
         };
@@ -1966,16 +1966,16 @@ impl OneNode {
     #[must_use]
     pub fn joint_budget_diagnostics(&self) -> JointBudgetSnapshot {
         if self.joint_budget.local_active_permits.is_poisoned() {
-            return fail_closed_snapshot(self.joint_budget.profile);
+            return fail_closed_snapshot(&self.joint_budget.profile);
         }
         let maintenance_root = self.maintenance_root();
         let now_ms = now_unix_ms();
         let Ok(lock_opt) = SharedLedgerLock::acquire(&maintenance_root, false) else {
-            return fail_closed_snapshot(self.joint_budget.profile);
+            return fail_closed_snapshot(&self.joint_budget.profile);
         };
         let Some(lock) = lock_opt else {
             let mut fresh = SharedLedgerState::new(
-                self.service_config.joint_budget_profile,
+                &self.service_config.joint_budget_profile,
                 self.joint_budget_is_custom(),
                 now_ms,
             );
@@ -1996,13 +1996,13 @@ impl OneNode {
             }
             Ok(None) => {
                 let mut fresh = SharedLedgerState::new(
-                    self.service_config.joint_budget_profile,
+                    &self.service_config.joint_budget_profile,
                     self.joint_budget_is_custom(),
                     now_ms,
                 );
                 fresh.snapshot(now_ms)
             }
-            Err(_) => fail_closed_snapshot(self.joint_budget.profile),
+            Err(_) => fail_closed_snapshot(&self.joint_budget.profile),
         }
     }
 
@@ -2054,7 +2054,7 @@ impl OneNode {
             }
             Ok(None) => {
                 let mut fresh = SharedLedgerState::new(
-                    self.service_config.joint_budget_profile,
+                    &self.service_config.joint_budget_profile,
                     is_custom,
                     now_ms,
                 );
@@ -2080,7 +2080,7 @@ impl OneNode {
                 fs::rename(&lock.state_path, &quarantine_path)
                     .map_err(|_| JointBudgetRefusal::Closed)?;
                 let mut fresh = SharedLedgerState::new(
-                    self.service_config.joint_budget_profile,
+                    &self.service_config.joint_budget_profile,
                     is_custom,
                     now_ms,
                 );
@@ -2356,7 +2356,7 @@ mod tests {
         );
 
         let profile = JointBudgetProfile::default_node_profile();
-        let mut state = SharedLedgerState::new(profile, false, now_ms - 600_000);
+        let mut state = SharedLedgerState::new(&profile, false, now_ms - 600_000);
         let one_slot = ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]);
 
         // 1. Live lease owned by THIS process whose TTL expired 10 minutes ago -> MUST SURVIVE!
@@ -2421,7 +2421,7 @@ mod tests {
     #[test]
     fn decode_accepts_legacy_9_field_lease_and_waiter_records() {
         let profile = JointBudgetProfile::default_node_profile();
-        let state = SharedLedgerState::new(profile, false, 1000);
+        let state = SharedLedgerState::new(&profile, false, 1000);
         let mut encoded = state.encode();
         encoded.push_str(
             "lease 7 12345 67890 repair 1 1 500000 0,0,0,0,0,0,0,0,0,1\n\
@@ -2465,7 +2465,7 @@ mod tests {
             ProcessLiveness::Unknown
         );
 
-        let mut state = SharedLedgerState::new(profile, true, t0);
+        let mut state = SharedLedgerState::new(&profile, true, t0);
         let lease = state
             .try_admit_immediate(
                 ServiceClass::Repair,
@@ -2659,7 +2659,7 @@ mod tests {
     fn stale_settlement_cannot_remove_different_owner_or_post_rebuild_lease() {
         let profile = JointBudgetProfile::default_node_profile();
         let one_slot = ResourceVector::from_grades(&[(Grade::FailureDomainSlots, 1)]);
-        let mut state = SharedLedgerState::new(profile, false, 10_000);
+        let mut state = SharedLedgerState::new(&profile, false, 10_000);
         let lease = state
             .try_admit_immediate(ServiceClass::Repair, one_slot, 1, 10_000, 100, 555, 999)
             .unwrap();

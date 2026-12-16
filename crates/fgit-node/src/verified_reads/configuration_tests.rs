@@ -707,10 +707,7 @@ fn http_proofs(
                 &listener,
                 GitDaemonServerLimits::try_new(count, 2).unwrap(),
                 &path,
-                false,
-                false,
-                true,
-                false,
+                crate::smart_http::server::HttpRepositoryServices::NONE.with_outcomes(true),
                 Duration::from_secs(5),
             )
             .unwrap();

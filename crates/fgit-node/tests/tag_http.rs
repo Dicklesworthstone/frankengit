@@ -37,10 +37,9 @@ impl TagServer {
                     &listener,
                     limits,
                     &path,
-                    receive,
-                    false,
-                    true,
-                    false,
+                    fgit_node::smart_http::server::HttpRepositoryServices::NONE
+                        .with_receive(receive)
+                        .with_outcomes(true),
                     Duration::from_secs(5),
                 )
             } else {

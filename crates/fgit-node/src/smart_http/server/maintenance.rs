@@ -55,10 +55,7 @@ impl OneNode {
         listener: &TcpListener,
         limits: GitDaemonServerLimits,
         credentials_file: &Path,
-        allow_receive: bool,
-        allow_issues: bool,
-        allow_outcomes: bool,
-        allow_pulls: bool,
+        services: super::HttpRepositoryServices,
         idle_timeout: Duration,
         maintenance: impl Into<MaintenanceGroup>,
         on_ready: &dyn Fn() -> io::Result<()>,
@@ -67,12 +64,7 @@ impl OneNode {
             listener,
             limits.max_in_flight(),
             self.smart_http_credentials_source(credentials_file),
-            RepositoryHttpServices::NONE
-                .with(RepositoryHttpService::Receive, allow_receive)
-                .with(RepositoryHttpService::Issues, allow_issues)
-                .with(RepositoryHttpService::Outcomes, allow_outcomes)
-                .with(RepositoryHttpService::Pulls, allow_pulls)
-                .with(RepositoryHttpService::Source, true),
+            RepositoryHttpServices::from(services).with(RepositoryHttpService::Source, true),
             Acceptance::Bounded {
                 max_sessions: limits.max_sessions(),
                 idle_timeout,
@@ -94,10 +86,7 @@ impl OneNode {
         listener: &TcpListener,
         max_in_flight: usize,
         credentials_file: &Path,
-        allow_receive: bool,
-        allow_issues: bool,
-        allow_outcomes: bool,
-        allow_pulls: bool,
+        services: super::HttpRepositoryServices,
         maintenance: impl Into<MaintenanceGroup>,
         should_stop: &dyn Fn() -> io::Result<bool>,
         on_ready: &dyn Fn() -> io::Result<()>,
@@ -106,12 +95,7 @@ impl OneNode {
             listener,
             max_in_flight,
             self.smart_http_credentials_source(credentials_file),
-            RepositoryHttpServices::NONE
-                .with(RepositoryHttpService::Receive, allow_receive)
-                .with(RepositoryHttpService::Issues, allow_issues)
-                .with(RepositoryHttpService::Outcomes, allow_outcomes)
-                .with(RepositoryHttpService::Pulls, allow_pulls)
-                .with(RepositoryHttpService::Source, true),
+            RepositoryHttpServices::from(services).with(RepositoryHttpService::Source, true),
             Acceptance::UntilStopped(should_stop),
             Controllers {
                 maintenance: Some(maintenance.into()),

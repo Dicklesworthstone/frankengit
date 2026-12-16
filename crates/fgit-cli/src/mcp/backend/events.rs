@@ -165,21 +165,22 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
     let page = backend
         .node
         .runtime()
-        .block_on(backend.node.read_profiled_forge_events_wait_in(
-            &request,
-            query.after,
-            query.limit,
-            query.expected_head,
-            query.disclosure_profile,
-            ForgeEventReadGrants {
-                issues: backend.options.issues,
-                pulls: backend.options.pulls,
-                discussions: backend.options.discussions,
+        .block_on(
+            backend.node.read_profiled_forge_events_wait_in(
+                &request,
+                query.after,
+                query.limit,
+                query.expected_head,
+                query.disclosure_profile,
                 // MCP review reads already share the trusted-local pulls grant.
-                reviews: backend.options.pulls,
-            },
-            query.wait_ms,
-        ))
+                ForgeEventReadGrants::NONE
+                    .with_issues(backend.options.issues)
+                    .with_pulls(backend.options.pulls)
+                    .with_discussions(backend.options.discussions)
+                    .with_reviews(backend.options.pulls),
+                query.wait_ms,
+            ),
+        )
         .map_err(|error| match error.public_code() {
             "invalid_event_limit"
             | "invalid_event_cursor"

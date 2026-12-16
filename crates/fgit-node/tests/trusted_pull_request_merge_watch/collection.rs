@@ -205,9 +205,9 @@ fn discovered_prs_test_real_combined_trees_on_distinct_refs_and_restart_without_
             let receipt = running.stop();
             assert_eq!(receipt.dispatched, 2);
             assert_eq!(receipt.checks_committed, 2);
-            assert!(!receipt.non_green, "{receipt:?}");
-            assert!(!receipt.requires_reconciliation);
-            assert!(!receipt.publication_pending);
+            assert!(!receipt.non_green(), "{receipt:?}");
+            assert!(!receipt.requires_reconciliation());
+            assert!(!receipt.publication_pending());
             assert_eq!(
                 executed(&f),
                 "xx",
@@ -305,8 +305,8 @@ fn closed_member_reporting_recovers_inside_readiness_before_any_new_execution() 
     assert_eq!(recovered.dispatched, 0);
     assert_eq!(recovered.checks_committed, 1);
     assert_eq!(recovered.checks_refused, 0);
-    assert!(!recovered.requires_reconciliation);
-    assert!(!recovered.publication_pending);
+    assert!(!recovered.requires_reconciliation());
+    assert!(!recovered.publication_pending());
     assert_eq!(generation(f.node()), before);
     let state = f
         .node()

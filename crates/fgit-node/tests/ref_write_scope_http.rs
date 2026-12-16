@@ -38,10 +38,10 @@ impl ScopedServer {
                 &listener,
                 GitDaemonServerLimits::try_new(requests, 2).unwrap(),
                 &path,
-                true,
-                false,
-                true,
-                true,
+                fgit_node::smart_http::server::HttpRepositoryServices::NONE
+                    .with_receive(true)
+                    .with_outcomes(true)
+                    .with_pulls(true),
                 Duration::from_secs(5),
             );
             node.shutdown().unwrap();

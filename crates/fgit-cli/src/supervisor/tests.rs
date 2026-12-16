@@ -367,11 +367,9 @@ fn rebuild_from_canonical_roots_authenticates_real_incarnations() {
     let rebuilt = rebuild_spec_from_roots(
         scratch.path(),
         IsolationClass::Dedicated,
-        HttpRepositoryServices {
-            receive: true,
-            outcomes: true,
-            ..HttpRepositoryServices::default()
-        },
+        HttpRepositoryServices::NONE
+            .with_receive(true)
+            .with_outcomes(true),
         4,
     )
     .unwrap();

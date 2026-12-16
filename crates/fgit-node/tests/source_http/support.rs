@@ -277,10 +277,9 @@ impl Server {
                     &listener,
                     limits,
                     &path,
-                    false,
-                    issues,
-                    true,
-                    false,
+                    fgit_node::smart_http::server::HttpRepositoryServices::NONE
+                        .with_issues(issues)
+                        .with_outcomes(true),
                     Duration::from_secs(5),
                 )
             } else {

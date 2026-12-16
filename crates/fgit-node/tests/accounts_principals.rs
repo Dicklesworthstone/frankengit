@@ -577,13 +577,7 @@ fn two_repository_account_revocation_across_every_route_and_transport() {
     drop(req);
 
     // Start live multi-repository HTTP server serving BOTH /acme/repo-a.git and /acme/repo-b.git.
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let route_a =
         HttpRepositoryRoute::try_new_canonical("/acme/repo-a.git".into(), &repo_a_node, services)
             .unwrap()
@@ -1720,13 +1714,7 @@ fn derived_credential_file_regeneration_matches_canonical_grants_exactly() {
     );
 
     // Start a real file-backed HTTP server pointed at `http_file`.
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let route =
         HttpRepositoryRoute::try_new("/acme/repo-a.git".into(), &node, &http_file, services)
             .unwrap();

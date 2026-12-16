@@ -43,26 +43,82 @@ impl ForgeEventDisclosureProfile {
 /// Each transport retains its existing policy for grouping review reads.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ForgeEventReadGrants {
-    pub issues: bool,
-    pub pulls: bool,
-    pub discussions: bool,
-    pub reviews: bool,
+    bits: u8,
 }
 
 impl ForgeEventReadGrants {
+    const ISSUES_BIT: u8 = 1 << 0;
+    const PULLS_BIT: u8 = 1 << 1;
+    const DISCUSSIONS_BIT: u8 = 1 << 2;
+    const REVIEWS_BIT: u8 = 1 << 3;
+
+    pub const NONE: Self = Self { bits: 0 };
+    pub const ALL: Self = Self {
+        bits: Self::ISSUES_BIT | Self::PULLS_BIT | Self::DISCUSSIONS_BIT | Self::REVIEWS_BIT,
+    };
+
+    const fn set_bit(self, bit: u8, enabled: bool) -> Self {
+        Self {
+            bits: if enabled {
+                self.bits | bit
+            } else {
+                self.bits & !bit
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn with_issues(self, enabled: bool) -> Self {
+        self.set_bit(Self::ISSUES_BIT, enabled)
+    }
+
+    #[must_use]
+    pub const fn with_pulls(self, enabled: bool) -> Self {
+        self.set_bit(Self::PULLS_BIT, enabled)
+    }
+
+    #[must_use]
+    pub const fn with_discussions(self, enabled: bool) -> Self {
+        self.set_bit(Self::DISCUSSIONS_BIT, enabled)
+    }
+
+    #[must_use]
+    pub const fn with_reviews(self, enabled: bool) -> Self {
+        self.set_bit(Self::REVIEWS_BIT, enabled)
+    }
+
+    #[must_use]
+    pub const fn issues(self) -> bool {
+        self.bits & Self::ISSUES_BIT != 0
+    }
+
+    #[must_use]
+    pub const fn pulls(self) -> bool {
+        self.bits & Self::PULLS_BIT != 0
+    }
+
+    #[must_use]
+    pub const fn discussions(self) -> bool {
+        self.bits & Self::DISCUSSIONS_BIT != 0
+    }
+
+    #[must_use]
+    pub const fn reviews(self) -> bool {
+        self.bits & Self::REVIEWS_BIT != 0
+    }
+
     const fn for_profile(self, profile: ForgeEventDisclosureProfile) -> Self {
         match profile {
             ForgeEventDisclosureProfile::IssuesPullsV1 => Self {
-                discussions: false,
-                reviews: false,
-                ..self
+                bits: self.bits & (Self::ISSUES_BIT | Self::PULLS_BIT),
             },
             ForgeEventDisclosureProfile::CollaborationV2 => self,
         }
     }
 
-    const fn any(self) -> bool {
-        self.issues || self.pulls || self.discussions || self.reviews
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.bits != 0
     }
 }
 
@@ -120,10 +176,7 @@ pub struct ScopedForgeEventPage {
     format: GitHashAlgorithm,
     source_head: RepositoryAuthorityHeadId,
     profile: ForgeEventDisclosureProfile,
-    issues_read: bool,
-    pulls_read: bool,
-    discussions_read: bool,
-    reviews_read: bool,
+    grants: ForgeEventReadGrants,
     events: Vec<ScopedForgeEvent>,
     next_after: Option<(u64, u32)>,
     resume_after: Option<(u64, u32)>,
@@ -151,19 +204,19 @@ impl ScopedForgeEventPage {
     }
     #[must_use]
     pub const fn issues_read(&self) -> bool {
-        self.issues_read
+        self.grants.issues()
     }
     #[must_use]
     pub const fn pulls_read(&self) -> bool {
-        self.pulls_read
+        self.grants.pulls()
     }
     #[must_use]
     pub const fn discussions_read(&self) -> bool {
-        self.discussions_read
+        self.grants.discussions()
     }
     #[must_use]
     pub const fn reviews_read(&self) -> bool {
-        self.reviews_read
+        self.grants.reviews()
     }
 
     /// Bounded HTTP representation. MCP constructs its own Value tree directly
@@ -182,7 +235,8 @@ impl ScopedForgeEventPage {
             ForgeEventDisclosureProfile::IssuesPullsV1 => String::new(),
             ForgeEventDisclosureProfile::CollaborationV2 => format!(
                 ",\"discussions_read\":{},\"reviews_read\":{}",
-                self.discussions_read, self.reviews_read,
+                self.grants.discussions(),
+                self.grants.reviews(),
             ),
         };
         let mut out = format!(
@@ -194,8 +248,8 @@ impl ScopedForgeEventPage {
             self.source_head,
             token,
             self.profile.as_str(),
-            self.issues_read,
-            self.pulls_read,
+            self.grants.issues(),
+            self.grants.pulls(),
             collaboration_grants,
         );
         for (index, event) in self.events.iter().enumerate() {
@@ -312,11 +366,9 @@ impl OneNode {
             limit,
             expected_head,
             ForgeEventDisclosureProfile::IssuesPullsV1,
-            ForgeEventReadGrants {
-                issues: issues_read,
-                pulls: pulls_read,
-                ..ForgeEventReadGrants::default()
-            },
+            ForgeEventReadGrants::NONE
+                .with_issues(issues_read)
+                .with_pulls(pulls_read),
         )
         .await
     }
@@ -368,10 +420,7 @@ impl OneNode {
             format: self.object_format,
             source_head: page.source_head,
             profile,
-            issues_read: grants.issues,
-            pulls_read: grants.pulls,
-            discussions_read: grants.discussions,
-            reviews_read: grants.reviews,
+            grants,
             events: Vec::new(),
             next_after: None,
             resume_after: after,
@@ -449,8 +498,8 @@ fn project(
     hidden: &dyn Fn(&[u8]) -> bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), ForgeEventReadRefusal> {
-    let issues = result.issues_read;
-    let pulls = result.pulls_read;
+    let issues = result.grants.issues();
+    let pulls = result.grants.pulls();
     project_authorized(
         result,
         page,

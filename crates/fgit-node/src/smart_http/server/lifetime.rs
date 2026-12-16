@@ -119,23 +119,14 @@ impl OneNode {
         listener: &TcpListener,
         max_in_flight: usize,
         credentials_file: &Path,
-        allow_receive: bool,
-        allow_issues: bool,
-        allow_outcomes: bool,
-        allow_pulls: bool,
-        allow_source: bool,
+        services: super::HttpRepositoryServices,
         should_stop: &dyn Fn() -> io::Result<bool>,
     ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
         self.serve_smart_http_with_source_lifetime(
             listener,
             max_in_flight,
             self.smart_http_credentials_source(credentials_file),
-            RepositoryHttpServices::NONE
-                .with(RepositoryHttpService::Receive, allow_receive)
-                .with(RepositoryHttpService::Issues, allow_issues)
-                .with(RepositoryHttpService::Outcomes, allow_outcomes)
-                .with(RepositoryHttpService::Pulls, allow_pulls)
-                .with(RepositoryHttpService::Source, allow_source),
+            RepositoryHttpServices::from(services),
             Acceptance::UntilStopped(should_stop),
             Controllers::default(),
         )
@@ -148,23 +139,14 @@ impl OneNode {
         &self,
         listener: &TcpListener,
         max_in_flight: usize,
-        allow_receive: bool,
-        allow_issues: bool,
-        allow_outcomes: bool,
-        allow_pulls: bool,
-        allow_source: bool,
+        services: super::HttpRepositoryServices,
         should_stop: &dyn Fn() -> io::Result<bool>,
     ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
         self.serve_smart_http_with_source_lifetime(
             listener,
             max_in_flight,
             CredentialSource::CanonicalOnly,
-            RepositoryHttpServices::NONE
-                .with(RepositoryHttpService::Receive, allow_receive)
-                .with(RepositoryHttpService::Issues, allow_issues)
-                .with(RepositoryHttpService::Outcomes, allow_outcomes)
-                .with(RepositoryHttpService::Pulls, allow_pulls)
-                .with(RepositoryHttpService::Source, allow_source),
+            RepositoryHttpServices::from(services),
             Acceptance::UntilStopped(should_stop),
             Controllers::default(),
         )

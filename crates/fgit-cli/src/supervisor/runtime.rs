@@ -972,19 +972,19 @@ impl Drop for SupervisorRuntime {
 }
 
 fn push_service_flags(cmd: &mut Command, services: HttpRepositoryServices) {
-    if services.receive {
+    if services.receive() {
         cmd.arg("--allow-receive");
     }
-    if services.issues {
+    if services.issues() {
         cmd.arg("--allow-issues");
     }
-    if services.outcomes {
+    if services.outcomes() {
         cmd.arg("--allow-outcomes");
     }
-    if services.pulls {
+    if services.pulls() {
         cmd.arg("--allow-pulls");
     }
-    if services.source {
+    if services.source() {
         cmd.arg("--allow-source");
     }
 }

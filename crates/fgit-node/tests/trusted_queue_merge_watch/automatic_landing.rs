@@ -558,7 +558,7 @@ fn failed_service_readiness_cannot_land_a_fully_checked_queue_candidate() {
         .unwrap_err();
         assert!(ready.get());
         let receipt = error.receipt().unwrap();
-        assert!(receipt.node_closed);
+        assert!(receipt.node_closed());
         assert_eq!(receipt.landings_committed, 0);
         assert_eq!(receipt.landings_refused, 0);
         assert_eq!(receipt.dispatched, 0);

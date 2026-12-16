@@ -80,10 +80,9 @@ pub(super) fn empty(issues: bool, pulls: bool, after: Option<(u64, u32)>) -> Sco
         format: GitHashAlgorithm::Sha1,
         source_head: head(),
         profile: ForgeEventDisclosureProfile::IssuesPullsV1,
-        issues_read: issues,
-        pulls_read: pulls,
-        discussions_read: false,
-        reviews_read: false,
+        grants: ForgeEventReadGrants::NONE
+            .with_issues(issues)
+            .with_pulls(pulls),
         events: Vec::new(),
         next_after: None,
         resume_after: after,

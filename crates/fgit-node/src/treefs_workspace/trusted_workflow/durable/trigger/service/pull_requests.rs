@@ -201,7 +201,7 @@ impl Controller {
             if publish(node, request, &member.config, &mut member.receipt, None)? {
                 return Err(WorkflowWatchError::CollectionSelectionStopped);
             }
-            if member.receipt.requires_reconciliation {
+            if member.receipt.requires_reconciliation() {
                 return Err(custody(
                     "a retained PR requires reconciliation; no later member admitted",
                 ));
@@ -285,10 +285,7 @@ impl Controller {
                     .checked_add(value)
                     .ok_or_else(|| selection("collection observation counter exhausted"))?;
             }
-            total.non_green |= row.non_green;
-            total.interrupted |= row.interrupted;
-            total.requires_reconciliation |= row.requires_reconciliation;
-            total.publication_pending |= row.publication_pending;
+            total.merge_member_flags(row);
         }
         // Each member retains its own pending flags; another member's complete
         // scan can never clear responsibility it has not inspected.

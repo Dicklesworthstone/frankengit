@@ -762,7 +762,7 @@ pub(super) fn load_verified_cached_ancestry(
     Some(Arc::new(CachedAncestry::from_persistent(
         authority_head,
         selected.root(),
-        selected.source(),
+        &selected.source(),
         loaded.index,
         loaded.costs,
         retained_bytes,
@@ -1298,7 +1298,7 @@ impl OneNode {
         let cached = Arc::new(CachedAncestry::from_persistent(
             authority_head,
             selected.root(),
-            selected.source(),
+            &selected.source(),
             index,
             costs,
             retained_bytes,

@@ -1613,13 +1613,8 @@ fn rust_archives_match_node_oracle_export_and_accepted_by_node_migrate_scripts()
         ROUTE_A.to_owned(),
         &srv_node,
         &creds_file,
-        HttpRepositoryServices {
-            receive: false, // Served READ-ONLY over HTTP!
-            issues: true,
-            outcomes: true,
-            pulls: true,
-            source: true,
-        },
+        // Served READ-ONLY over HTTP!
+        HttpRepositoryServices::ALL.with_receive(false),
     )
     .unwrap();
     let stop = Arc::new(AtomicBool::new(false));

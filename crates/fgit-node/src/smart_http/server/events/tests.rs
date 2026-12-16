@@ -217,10 +217,10 @@ fn credentials_and_endpoint_ceilings_cannot_be_widened_by_other_grants_or_reques
     let envelope = head::parse(&bytes, profile.http).unwrap().unwrap();
     let query = Request::parse(&envelope).unwrap();
     let grant = authenticate(&profile, &envelope, &query).unwrap();
-    assert!(grant.issues && grant.pulls);
+    assert!(grant.grants.issues() && grant.grants.pulls());
     profile.services = profile.services.with(RepositoryHttpService::Issues, false);
     let grant = authenticate(&profile, &envelope, &query).unwrap();
-    assert!(!grant.issues && grant.pulls);
+    assert!(!grant.grants.issues() && grant.grants.pulls());
     profile.services = profile.services.with(RepositoryHttpService::Pulls, false);
     assert_eq!(
         authenticate(&profile, &envelope, &query)
@@ -247,10 +247,10 @@ fn credentials_and_endpoint_ceilings_cannot_be_widened_by_other_grants_or_reques
     }
     scratch.credentials(binding, "issues-read");
     let grant = authenticate(&profile, &envelope, &query).unwrap();
-    assert!(grant.issues && !grant.pulls);
+    assert!(grant.grants.issues() && !grant.grants.pulls());
     scratch.credentials(binding, "pulls-read");
     let grant = authenticate(&profile, &envelope, &query).unwrap();
-    assert!(!grant.issues && grant.pulls);
+    assert!(!grant.grants.issues() && grant.grants.pulls());
     scratch.credentials(binding, "");
     assert_eq!(
         authenticate(&profile, &envelope, &query)
@@ -332,7 +332,12 @@ fn collaboration_profile_intersects_each_read_scope_with_its_endpoint_ceiling() 
             if expected.0 || expected.1 || expected.2 || expected.3 {
                 let grant = actual.unwrap();
                 assert_eq!(
-                    (grant.issues, grant.pulls, grant.discussions, grant.reviews),
+                    (
+                        grant.grants.issues(),
+                        grant.grants.pulls(),
+                        grant.grants.discussions(),
+                        grant.grants.reviews(),
+                    ),
                     expected
                 );
             } else {
@@ -342,7 +347,12 @@ fn collaboration_profile_intersects_each_read_scope_with_its_endpoint_ceiling() 
             if expected.0 || expected.1 {
                 let grant = actual.unwrap();
                 assert_eq!(
-                    (grant.issues, grant.pulls, grant.discussions, grant.reviews),
+                    (
+                        grant.grants.issues(),
+                        grant.grants.pulls(),
+                        grant.grants.discussions(),
+                        grant.grants.reviews(),
+                    ),
                     (expected.0, expected.1, false, false)
                 );
             } else {
@@ -616,18 +626,18 @@ fn persisted_collaboration_http_feed_keeps_legacy_bytes_and_rotates_family_grant
             .unwrap();
         let page = node
             .runtime()
-            .block_on(node.read_profiled_forge_events_in(
-                &request,
-                None,
-                20,
-                None,
-                ForgeEventDisclosureProfile::CollaborationV2,
-                ForgeEventReadGrants {
-                    issues: true,
-                    discussions: true,
-                    ..Default::default()
-                },
-            ))
+            .block_on(
+                node.read_profiled_forge_events_in(
+                    &request,
+                    None,
+                    20,
+                    None,
+                    ForgeEventDisclosureProfile::CollaborationV2,
+                    ForgeEventReadGrants::NONE
+                        .with_issues(true)
+                        .with_discussions(true),
+                ),
+            )
             .unwrap();
         assert_eq!(page.events().len(), 2);
         let expected = page.to_json().unwrap();
@@ -639,10 +649,7 @@ fn persisted_collaboration_http_feed_keeps_legacy_bytes_and_rotates_family_grant
                 20,
                 None,
                 ForgeEventDisclosureProfile::CollaborationV2,
-                ForgeEventReadGrants {
-                    discussions: true,
-                    ..Default::default()
-                },
+                ForgeEventReadGrants::NONE.with_discussions(true),
             ))
             .unwrap();
         assert_eq!(discussion_only.events().len(), 1);

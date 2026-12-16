@@ -77,17 +77,11 @@ struct Options<'a> {
     flags: BTreeMap<&'a str, &'a str>,
 }
 
-fn intersect(
+const fn intersect(
     row: HttpRepositoryServices,
     listener: HttpRepositoryServices,
 ) -> HttpRepositoryServices {
-    HttpRepositoryServices {
-        receive: row.receive && listener.receive,
-        issues: row.issues && listener.issues,
-        outcomes: row.outcomes && listener.outcomes,
-        pulls: row.pulls && listener.pulls,
-        source: row.source && listener.source,
-    }
+    row.intersect(listener)
 }
 
 fn records(bytes: &[u8]) -> Result<Vec<Record>, String> {
@@ -270,13 +264,12 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
     Ok(Options {
         listen,
         table,
-        services: HttpRepositoryServices {
-            receive: flags.contains_key("--allow-receive"),
-            issues: flags.contains_key("--allow-issues"),
-            outcomes: flags.contains_key("--allow-outcomes"),
-            pulls: flags.contains_key("--allow-pulls"),
-            source: flags.contains_key("--allow-source"),
-        },
+        services: HttpRepositoryServices::NONE
+            .with_receive(flags.contains_key("--allow-receive"))
+            .with_issues(flags.contains_key("--allow-issues"))
+            .with_outcomes(flags.contains_key("--allow-outcomes"))
+            .with_pulls(flags.contains_key("--allow-pulls"))
+            .with_source(flags.contains_key("--allow-source")),
         limits,
         idle_timeout,
         stop,

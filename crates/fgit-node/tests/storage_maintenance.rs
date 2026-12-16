@@ -1056,7 +1056,7 @@ fn compaction_cancellation_and_post_gc_restore_preserve_byte_identical_clone() {
         )
         .expect("dry compaction");
     assert!(!dry_compact.apply);
-    assert!(!dry_compact.published);
+    assert!(!dry_compact.publication.published);
     assert!(dry_compact.logical_equivalence_verified);
     assert_eq!(dry_compact.objects_packed, 4);
     assert_eq!(dry_compact.objects_documented_oversized, 0);
@@ -1073,8 +1073,8 @@ fn compaction_cancellation_and_post_gc_restore_preserve_byte_identical_clone() {
         ))
         .expect("apply compaction");
     assert_eq!(applied_compact.generation_id, dry_compact.generation_id);
-    assert!(applied_compact.published);
-    assert!(applied_compact.durable);
+    assert!(applied_compact.publication.published);
+    assert!(applied_compact.publication.durable);
     assert!(applied_compact.successor_head.is_some());
 
     let post_compact_gc = node
@@ -1480,7 +1480,7 @@ fn gc_reclaims_superseded_ancestry_generations_while_retaining_live_and_unknown_
             ))
             .expect("compact live closure");
         assert!(compacted.output_segments >= 1);
-        assert!(compacted.published && compacted.durable);
+        assert!(compacted.publication.published && compacted.publication.durable);
 
         let h2_status = node
             .runtime()
@@ -1686,8 +1686,8 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
             )
             .expect("dry compaction");
         assert!(!dry.apply);
-        assert!(!dry.published);
-        assert!(!dry.durable);
+        assert!(!dry.publication.published);
+        assert!(!dry.publication.durable);
         assert!(dry.successor_head.is_none());
         assert!(dry.logical_equivalence_verified);
         assert_eq!(dry.objects_in_closure, all_oids.len());
@@ -1744,8 +1744,8 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
             ))
             .expect("apply compaction");
         assert!(applied.apply);
-        assert!(applied.published);
-        assert!(applied.durable);
+        assert!(applied.publication.published);
+        assert!(applied.publication.durable);
         assert_eq!(applied.generation_id, dry.generation_id);
         assert_eq!(applied.compaction_sequence, Some(1));
         assert_eq!(applied.objects_packed, packed_candidates.len());
@@ -2008,7 +2008,7 @@ fn compaction_crash_points_preserve_loose_files_and_reads() {
             },
         ))
         .expect("recovery compaction succeeds");
-    assert!(recovered.published && recovered.durable);
+    assert!(recovered.publication.published && recovered.publication.durable);
     assert_eq!(recovered.compaction_sequence, Some(1));
     assert_eq!(recovered.reclaimed_loose_objects, 4);
     assert!(!reopened.local_object_file_path(b1).exists());
@@ -2684,7 +2684,7 @@ fn raptorq_public_id_forged_symbol_rejected_before_decode_and_valid_epoch_twin_r
             ))
             .expect("protect with secret key file");
         assert_eq!(protected.key_epoch, 1);
-        assert!(protected.distinct_failure_domain_path);
+        assert!(protected.failure_domain_isolation.distinct_path);
         assert_eq!(protected.objects_oversized_skipped, 0);
 
         // Delete the blob on primary storage so repair MUST decode from custody.
@@ -3302,7 +3302,7 @@ fn raptorq_external_failure_domain_survives_full_primary_object_and_manifest_los
                 },
             ))
             .expect("multi-tier external domain protection must succeed");
-        assert!(protected.distinct_failure_domain_path);
+        assert!(protected.failure_domain_isolation.distinct_path);
         assert_eq!(protected.failure_domain, "az-secondary-vol2");
         assert_eq!(protected.objects_oversized_skipped, 0);
         assert!(protected.tier1_medium_segments_created >= 1);

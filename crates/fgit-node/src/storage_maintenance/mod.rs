@@ -33,16 +33,17 @@ use crate::{AdmissionMaterializationRefusal, NodeRefusal, OneNode};
 
 pub use compaction::{
     COMPACTION_TIER1_MAX_PAYLOAD_BYTES, COMPACTION_TIER2_MAX_PAYLOAD_BYTES, CompactionCrashPoint,
-    NodeCompactionOptions, NodeCompactionReport, compaction_toolchain_identity,
+    CompactionPublicationStatus, NodeCompactionOptions, NodeCompactionReport,
+    compaction_toolchain_identity,
 };
 pub use derived_index_store::{
     ActiveIndexPins, DerivedIndexStore, IndexGenerationPin, is_derived_index_payload_key,
 };
 pub use gc::{NodeGcOptions, NodeGcReport};
 pub use raptorq_repair::{
-    MAX_NODE_REPAIR_CURSOR_BYTES, MAX_NODE_REPAIR_PAGES, NodeRepairCursor, NodeRepairCursorRefusal,
-    NodeRepairOptions, NodeRepairReport, RaptorKeyRing, RaptorProtectOptions, RaptorProtectReport,
-    RaptorSegmentProfileMode,
+    FailureDomainIsolation, MAX_NODE_REPAIR_CURSOR_BYTES, MAX_NODE_REPAIR_PAGES, NodeRepairCursor,
+    NodeRepairCursorRefusal, NodeRepairOptions, NodeRepairReport, RaptorKeyRing,
+    RaptorProtectOptions, RaptorProtectReport, RaptorSegmentProfileMode,
 };
 
 /// Typed refusal across GC, RaptorQ protection, scrub/repair, and compaction.

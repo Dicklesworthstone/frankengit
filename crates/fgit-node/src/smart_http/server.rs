@@ -175,7 +175,7 @@ enum RepositoryHttpService {
     Source = 16,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct RepositoryHttpServices(u8);
 
 impl RepositoryHttpServices {
@@ -555,22 +555,14 @@ impl OneNode {
         listener: &TcpListener,
         server_limits: GitDaemonServerLimits,
         credentials_file: &Path,
-        allow_receive: bool,
-        allow_issues: bool,
-        allow_outcomes: bool,
-        allow_pulls: bool,
+        services: HttpRepositoryServices,
         idle_timeout: Duration,
     ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
         self.serve_smart_http_with_source_bounded(
             listener,
             server_limits,
             self.smart_http_credentials_source(credentials_file),
-            RepositoryHttpServices::NONE
-                .with(RepositoryHttpService::Receive, allow_receive)
-                .with(RepositoryHttpService::Issues, allow_issues)
-                .with(RepositoryHttpService::Outcomes, allow_outcomes)
-                .with(RepositoryHttpService::Pulls, allow_pulls)
-                .with(RepositoryHttpService::Source, true),
+            RepositoryHttpServices::from(services).with(RepositoryHttpService::Source, true),
             idle_timeout,
         )
     }
@@ -582,23 +574,14 @@ impl OneNode {
         &self,
         listener: &TcpListener,
         server_limits: GitDaemonServerLimits,
-        allow_receive: bool,
-        allow_issues: bool,
-        allow_outcomes: bool,
-        allow_pulls: bool,
-        allow_source: bool,
+        services: HttpRepositoryServices,
         idle_timeout: Duration,
     ) -> Result<GitDaemonServerReceipt, NodeSmartHttpRefusal> {
         self.serve_smart_http_with_source_bounded(
             listener,
             server_limits,
             CredentialSource::CanonicalOnly,
-            RepositoryHttpServices::NONE
-                .with(RepositoryHttpService::Receive, allow_receive)
-                .with(RepositoryHttpService::Issues, allow_issues)
-                .with(RepositoryHttpService::Outcomes, allow_outcomes)
-                .with(RepositoryHttpService::Pulls, allow_pulls)
-                .with(RepositoryHttpService::Source, allow_source),
+            RepositoryHttpServices::from(services),
             idle_timeout,
         )
     }

@@ -94,13 +94,10 @@ mod unix_cold_reopen {
     }
 
     fn full_services() -> HttpRepositoryServices {
-        HttpRepositoryServices {
-            receive: true,
-            issues: true,
-            outcomes: true,
-            pulls: false,
-            source: false,
-        }
+        HttpRepositoryServices::NONE
+            .with_receive(true)
+            .with_issues(true)
+            .with_outcomes(true)
     }
 
     fn create_repo_fixture(

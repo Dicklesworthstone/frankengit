@@ -10943,7 +10943,7 @@ impl OneNode {
             .map_err(authority_engine_refusal)?;
         let lexical_read_cache_scope = capture_lexical_cache_scope(&mut config);
         let index_pins = storage_maintenance::ActiveIndexPins::new(&config.storage_root);
-        let joint_budget = joint_budget::NodeJointBudget::new(config.joint_budget_profile);
+        let joint_budget = joint_budget::NodeJointBudget::new(&config.joint_budget_profile);
         let service_config = config.clone();
         Ok(Self {
             readiness: CellReadiness::bootstrapping(),

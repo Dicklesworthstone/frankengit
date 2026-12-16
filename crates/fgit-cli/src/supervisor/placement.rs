@@ -388,19 +388,19 @@ pub fn validate_route_for_account(account_id: &str, route: &str) -> Result<(), P
 #[must_use]
 pub fn format_services(services: HttpRepositoryServices) -> String {
     let mut parts = Vec::new();
-    if services.receive {
+    if services.receive() {
         parts.push("receive");
     }
-    if services.issues {
+    if services.issues() {
         parts.push("issues");
     }
-    if services.outcomes {
+    if services.outcomes() {
         parts.push("outcomes");
     }
-    if services.pulls {
+    if services.pulls() {
         parts.push("pulls");
     }
-    if services.source {
+    if services.source() {
         parts.push("source");
     }
     if parts.is_empty() {
@@ -419,11 +419,11 @@ pub fn parse_services(raw: &str) -> Result<HttpRepositoryServices, PlacementRefu
     let mut prev = 0_u8;
     for part in raw.split(',') {
         let (ord, flag) = match part {
-            "receive" => (1, &mut result.receive),
-            "issues" => (2, &mut result.issues),
-            "outcomes" => (3, &mut result.outcomes),
-            "pulls" => (4, &mut result.pulls),
-            "source" => (5, &mut result.source),
+            "receive" => (1, HttpRepositoryServices::NONE.with_receive(true)),
+            "issues" => (2, HttpRepositoryServices::NONE.with_issues(true)),
+            "outcomes" => (3, HttpRepositoryServices::NONE.with_outcomes(true)),
+            "pulls" => (4, HttpRepositoryServices::NONE.with_pulls(true)),
+            "source" => (5, HttpRepositoryServices::NONE.with_source(true)),
             _ => {
                 return Err(PlacementRefusal::InvalidSpec {
                     detail: format!("unknown service {part:?}"),
@@ -437,7 +437,7 @@ pub fn parse_services(raw: &str) -> Result<HttpRepositoryServices, PlacementRefu
                 ),
             });
         }
-        *flag = true;
+        result = result.union(flag);
         prev = ord;
     }
     Ok(result)
@@ -447,13 +447,7 @@ const fn union_services(
     a: HttpRepositoryServices,
     b: HttpRepositoryServices,
 ) -> HttpRepositoryServices {
-    HttpRepositoryServices {
-        receive: a.receive || b.receive,
-        issues: a.issues || b.issues,
-        outcomes: a.outcomes || b.outcomes,
-        pulls: a.pulls || b.pulls,
-        source: a.source || b.source,
-    }
+    a.union(b)
 }
 
 fn validate_absolute_path(raw: &str, label: &str) -> Result<PathBuf, PlacementRefusal> {

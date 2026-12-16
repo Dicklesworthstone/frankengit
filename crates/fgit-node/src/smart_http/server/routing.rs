@@ -146,21 +146,99 @@ pub const MAX_HTTP_REPOSITORY_ROUTES: usize = 64;
 /// require a read-scoped credential even when every optional service is off.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HttpRepositoryServices {
-    pub receive: bool,
-    pub issues: bool,
-    pub outcomes: bool,
-    pub pulls: bool,
-    pub source: bool,
+    inner: RepositoryHttpServices,
+}
+
+impl HttpRepositoryServices {
+    pub const NONE: Self = Self {
+        inner: RepositoryHttpServices::NONE,
+    };
+
+    pub const ALL: Self = Self::NONE
+        .with_receive(true)
+        .with_issues(true)
+        .with_outcomes(true)
+        .with_pulls(true)
+        .with_source(true);
+
+    #[must_use]
+    pub const fn with_receive(self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with(RepositoryHttpService::Receive, enabled),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_issues(self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with(RepositoryHttpService::Issues, enabled),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_outcomes(self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with(RepositoryHttpService::Outcomes, enabled),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_pulls(self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with(RepositoryHttpService::Pulls, enabled),
+        }
+    }
+
+    #[must_use]
+    pub const fn with_source(self, enabled: bool) -> Self {
+        Self {
+            inner: self.inner.with(RepositoryHttpService::Source, enabled),
+        }
+    }
+
+    #[must_use]
+    pub const fn receive(self) -> bool {
+        self.inner.contains(RepositoryHttpService::Receive)
+    }
+
+    #[must_use]
+    pub const fn issues(self) -> bool {
+        self.inner.contains(RepositoryHttpService::Issues)
+    }
+
+    #[must_use]
+    pub const fn outcomes(self) -> bool {
+        self.inner.contains(RepositoryHttpService::Outcomes)
+    }
+
+    #[must_use]
+    pub const fn pulls(self) -> bool {
+        self.inner.contains(RepositoryHttpService::Pulls)
+    }
+
+    #[must_use]
+    pub const fn source(self) -> bool {
+        self.inner.contains(RepositoryHttpService::Source)
+    }
+
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            inner: RepositoryHttpServices(self.inner.0 & other.inner.0),
+        }
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            inner: RepositoryHttpServices(self.inner.0 | other.inner.0),
+        }
+    }
 }
 
 impl From<HttpRepositoryServices> for RepositoryHttpServices {
     fn from(services: HttpRepositoryServices) -> Self {
-        Self::NONE
-            .with(RepositoryHttpService::Receive, services.receive)
-            .with(RepositoryHttpService::Issues, services.issues)
-            .with(RepositoryHttpService::Outcomes, services.outcomes)
-            .with(RepositoryHttpService::Pulls, services.pulls)
-            .with(RepositoryHttpService::Source, services.source)
+        services.inner
     }
 }
 

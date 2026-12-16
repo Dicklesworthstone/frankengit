@@ -601,13 +601,7 @@ fn write_ceiling_shared_across_account_and_sponsored_agent_and_agent_credential_
     // HTTP agent authentication path (`fgagent_...`)!
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let mut srv_node = OneNode::open_existing(
         NodeConfig::new(work.path().join("repo"), TENANT, REPO_A)
             .with_object_format(GitHashAlgorithm::Sha1)
@@ -882,13 +876,7 @@ fn mixed_workload_usage_views_warning_hysteresis_daily_log_and_metrics_privacy()
     // Start live HTTP server with metrics listener enabled!
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let mut srv_node = OneNode::open_existing(
         NodeConfig::new(work.path().join("repo-a"), TENANT, REPO_A)
             .with_object_format(GitHashAlgorithm::Sha1)
@@ -1107,13 +1095,7 @@ fn two_live_http_listeners_concurrent_pushes_never_overshoot_account_cap() {
     let addr1 = listener1.local_addr().unwrap();
     let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr2 = listener2.local_addr().unwrap();
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let mut srv_a = OneNode::open_existing(
         NodeConfig::new(repo_a_dir, TENANT, REPO_A)
             .with_object_format(GitHashAlgorithm::Sha1)
@@ -1354,13 +1336,7 @@ fn usage_endpoints_refuse_non_owner_and_collaborator_on_public_and_private_repos
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let mut srv_node = OneNode::open_existing(
         NodeConfig::new(repo_a_dir, TENANT, REPO_A)
             .with_object_format(GitHashAlgorithm::Sha1)
@@ -2200,13 +2176,7 @@ fn http_lfs_basic_and_tus_enforce_capacity_caps_and_reconcile_zero_drift() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let services = HttpRepositoryServices {
-        receive: true,
-        issues: true,
-        outcomes: true,
-        pulls: true,
-        source: true,
-    };
+    let services = HttpRepositoryServices::ALL;
     let mut srv_node = OneNode::open_existing(
         NodeConfig::new(repo_a_dir, TENANT, REPO_A)
             .with_object_format(GitHashAlgorithm::Sha1)

@@ -503,6 +503,41 @@ impl OneNode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WorkflowWatchFlags(u8);
+
+impl WorkflowWatchFlags {
+    const REFRESH_PENDING: u8 = 1 << 0;
+    const NON_GREEN: u8 = 1 << 1;
+    const INTERRUPTED: u8 = 1 << 2;
+    const REQUIRES_RECONCILIATION: u8 = 1 << 3;
+    const PUBLICATION_PENDING: u8 = 1 << 4;
+    const NODE_CLOSED: u8 = 1 << 5;
+    const SERVICE_FAILED: u8 = 1 << 6;
+    const MEMBER_AGGREGATE_MASK: u8 = Self::NON_GREEN
+        | Self::INTERRUPTED
+        | Self::REQUIRES_RECONCILIATION
+        | Self::PUBLICATION_PENDING;
+
+    const fn has(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+
+    const fn set(&mut self, bit: u8, value: bool) {
+        if value {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    const fn or(&mut self, bit: u8, value: bool) {
+        if value {
+            self.0 |= bit;
+        }
+    }
+}
+
 /// Service observations, not a passing check or proof of transaction rollback.
 /// Canonical check decisions and original execution custody remain authoritative.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -516,26 +551,98 @@ pub struct WorkflowWatchReceipt {
     pub refreshes_refused: u64,
     pub refreshes_previously_decided: u64,
     pub refreshes_waiting: u64,
-    pub refresh_pending: bool,
     pub landings_committed: u64,
     pub landings_refused: u64,
     pub landings_previously_decided: u64,
     pub landings_waiting: u64,
     pub landings_stale: u64,
-    pub non_green: bool,
-    pub interrupted: bool,
-    pub requires_reconciliation: bool,
-    /// Observed publication responsibility not yet cleared by a complete pass.
-    /// Cancellation of a read-only recovery scan alone does not create it.
-    pub publication_pending: bool,
     /// Last observed retained candidate intents still awaiting a completed
     /// first dispatch. A partial scan cannot clear prior pending responsibility.
     pub pending_execution: u64,
-    pub node_closed: bool,
-    pub service_failed: bool,
+    flags: WorkflowWatchFlags,
 }
 
 impl WorkflowWatchReceipt {
+    #[must_use]
+    pub const fn refresh_pending(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::REFRESH_PENDING)
+    }
+
+    #[must_use]
+    pub const fn non_green(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::NON_GREEN)
+    }
+
+    #[must_use]
+    pub const fn interrupted(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::INTERRUPTED)
+    }
+
+    #[must_use]
+    pub const fn requires_reconciliation(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::REQUIRES_RECONCILIATION)
+    }
+
+    /// Observed publication responsibility not yet cleared by a complete pass.
+    /// Cancellation of a read-only recovery scan alone does not create it.
+    #[must_use]
+    pub const fn publication_pending(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::PUBLICATION_PENDING)
+    }
+
+    #[must_use]
+    pub const fn node_closed(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::NODE_CLOSED)
+    }
+
+    #[must_use]
+    pub const fn service_failed(&self) -> bool {
+        self.flags.has(WorkflowWatchFlags::SERVICE_FAILED)
+    }
+
+    const fn set_refresh_pending(&mut self, value: bool) {
+        self.flags.set(WorkflowWatchFlags::REFRESH_PENDING, value);
+    }
+
+    const fn or_refresh_pending(&mut self, value: bool) {
+        self.flags.or(WorkflowWatchFlags::REFRESH_PENDING, value);
+    }
+
+    const fn or_non_green(&mut self, value: bool) {
+        self.flags.or(WorkflowWatchFlags::NON_GREEN, value);
+    }
+
+    const fn or_interrupted(&mut self, value: bool) {
+        self.flags.or(WorkflowWatchFlags::INTERRUPTED, value);
+    }
+
+    const fn or_requires_reconciliation(&mut self, value: bool) {
+        self.flags
+            .or(WorkflowWatchFlags::REQUIRES_RECONCILIATION, value);
+    }
+
+    const fn set_publication_pending(&mut self, value: bool) {
+        self.flags
+            .set(WorkflowWatchFlags::PUBLICATION_PENDING, value);
+    }
+
+    const fn or_publication_pending(&mut self, value: bool) {
+        self.flags
+            .or(WorkflowWatchFlags::PUBLICATION_PENDING, value);
+    }
+
+    const fn set_node_closed(&mut self, value: bool) {
+        self.flags.set(WorkflowWatchFlags::NODE_CLOSED, value);
+    }
+
+    const fn set_service_failed(&mut self, value: bool) {
+        self.flags.set(WorkflowWatchFlags::SERVICE_FAILED, value);
+    }
+
+    const fn merge_member_flags(&mut self, member: &Self) {
+        self.flags.0 |= member.flags.0 & WorkflowWatchFlags::MEMBER_AGGREGATE_MASK;
+    }
+
     #[must_use]
     pub fn to_json(&self) -> String {
         format!(
@@ -563,19 +670,19 @@ impl WorkflowWatchReceipt {
             self.refreshes_refused,
             self.refreshes_previously_decided,
             self.refreshes_waiting,
-            self.refresh_pending,
+            self.refresh_pending(),
             self.landings_committed,
             self.landings_refused,
             self.landings_previously_decided,
             self.landings_waiting,
             self.landings_stale,
-            self.non_green,
-            self.interrupted,
-            self.requires_reconciliation,
-            self.publication_pending,
+            self.non_green(),
+            self.interrupted(),
+            self.requires_reconciliation(),
+            self.publication_pending(),
             self.pending_execution,
-            self.node_closed,
-            self.service_failed,
+            self.node_closed(),
+            self.service_failed(),
         )
     }
 }
@@ -619,7 +726,7 @@ impl WorkflowWatchError {
         match self {
             Self::StoppedBeforeReadiness => true,
             Self::WithReceipt { error, receipt } => {
-                receipt.node_closed && error.stopped_before_readiness()
+                receipt.node_closed() && error.stopped_before_readiness()
             }
             _ => false,
         }
@@ -710,7 +817,7 @@ pub fn run_service_with_ready(
         if config.publisher.is_some() && config.pull_requests.is_none() {
             controlled(&node, &config, &control, &mut receipt, false)?;
         }
-        if control.is_stopped() || receipt.interrupted {
+        if control.is_stopped() || receipt.interrupted() {
             return Err(WorkflowWatchError::StoppedBeforeReadiness);
         }
         catch_unwind(AssertUnwindSafe(on_ready))
@@ -737,14 +844,14 @@ pub fn run_service_with_ready(
     // Readiness failure or an operator stop may occur before the first
     // recovery pass. Retained refresh responsibility remains visible on exit,
     // without a sticky flag blocking a successfully recovered active poll.
-    receipt.requires_reconciliation |= receipt.refresh_pending;
+    receipt.or_requires_reconciliation(receipt.refresh_pending());
     if let Err(error) = node.shutdown() {
         // Keep this controller's lock until process exit when node quiescence
         // was not established. Existing event markers also prohibit reexecution.
         if let Some(custody) = custody {
             std::mem::forget(custody);
         }
-        receipt.service_failed = true;
+        receipt.set_service_failed(true);
         return Err(WorkflowWatchError::WithReceipt {
             error: Box::new(WorkflowWatchError::Shutdown {
                 error: error.to_string(),
@@ -753,12 +860,12 @@ pub fn run_service_with_ready(
             receipt,
         });
     }
-    receipt.node_closed = true;
+    receipt.set_node_closed(true);
     drop(custody);
     match result {
         Ok(()) => Ok(receipt),
         Err(error) => {
-            receipt.service_failed = !error.stopped_before_readiness();
+            receipt.set_service_failed(!error.stopped_before_readiness());
             Err(WorkflowWatchError::WithReceipt {
                 error: Box::new(error),
                 receipt,
@@ -953,7 +1060,7 @@ fn attempt(
         })
         .map_err(|error| {
             if matches!(&error, super::TrustedWorkflowFailure::Journal { .. }) {
-                receipt.requires_reconciliation = true;
+                receipt.or_requires_reconciliation(true);
             }
             WorkflowWatchError::Attempt(error.to_string())
         })?;
@@ -968,23 +1075,23 @@ fn attempt(
         if settled {
             receipt.pending_execution = receipt.pending_execution.saturating_sub(1);
         }
-        receipt.publication_pending |= config.publisher.is_some();
-        receipt.non_green |= !succeeded;
-        receipt.interrupted |= dispatch.runs().iter().any(|run| run.request_interrupted);
+        receipt.or_publication_pending(config.publisher.is_some());
+        receipt.or_non_green(!succeeded);
+        receipt.or_interrupted(dispatch.runs().iter().any(|run| run.request_interrupted));
         // The stop observer can cancel the request while reports for an
         // already settled success are being delivered.
         if !(settled && succeeded) && !request.checkpoint_is_live() {
-            receipt.interrupted = true;
-            receipt.requires_reconciliation |= !settled;
-            receipt.non_green = true;
+            receipt.or_interrupted(true);
+            receipt.or_requires_reconciliation(!settled);
+            receipt.or_non_green(true);
         }
     }
-    receipt.non_green |= poll.non_green();
-    receipt.requires_reconciliation |= poll.requires_reconciliation();
-    if receipt.requires_reconciliation {
+    receipt.or_non_green(poll.non_green());
+    receipt.or_requires_reconciliation(poll.requires_reconciliation());
+    if receipt.requires_reconciliation() {
         // This is a returned native execution observation, not an operation
         // error coincident with cancellation. Uncertain custody stays blocked.
-        if receipt.interrupted && control.is_stopped() {
+        if receipt.interrupted() && control.is_stopped() {
             return Ok(());
         }
         return Err(WorkflowWatchError::Attempt(
@@ -1052,7 +1159,7 @@ fn publish(
             ));
     add(&mut receipt.checks_committed, result.committed)?;
     add(&mut receipt.checks_refused, result.refused)?;
-    receipt.non_green |= result.refused != 0;
+    receipt.or_non_green(result.refused != 0);
     let pending_execution = u64::try_from(result.pending_execution).map_err(|_| {
         WorkflowWatchError::Attempt("pending workflow observation counter exhausted".into())
     })?;
@@ -1064,12 +1171,12 @@ fn publish(
         receipt.pending_execution = receipt.pending_execution.max(pending_execution);
     }
     if let Some(error) = result.error {
-        receipt.requires_reconciliation = true;
-        receipt.publication_pending = true;
+        receipt.or_requires_reconciliation(true);
+        receipt.or_publication_pending(true);
         return Err(WorkflowWatchError::Attempt(error));
     }
     if dispatched_event.is_some() && !dispatched_event_reported && !result.request_stopped {
-        receipt.requires_reconciliation = true;
+        receipt.or_requires_reconciliation(true);
         return Err(WorkflowWatchError::Attempt(
             "original dispatched event was absent from check publication".into(),
         ));
@@ -1078,7 +1185,7 @@ fn publish(
     // Once the exact new event's reporting marker is durable, cancellation
     // while scanning other events cannot leave that event pending again.
     if dispatched_event_reported || !result.request_stopped {
-        receipt.publication_pending = receipt.refresh_pending;
+        receipt.set_publication_pending(receipt.refresh_pending());
     }
     Ok(result.request_stopped)
 }
@@ -1124,15 +1231,15 @@ fn refresh(
             mode,
             |_| Ok(()),
         ));
-    receipt.non_green |= result.refused != 0;
-    receipt.interrupted |= result.request_stopped;
-    receipt.requires_reconciliation |= result.error.is_some();
+    receipt.or_non_green(result.refused != 0);
+    receipt.or_interrupted(result.request_stopped);
+    receipt.or_requires_reconciliation(result.error.is_some());
     if result.error.is_none() && !result.request_stopped {
-        receipt.refresh_pending = result.pending;
+        receipt.set_refresh_pending(result.pending);
     } else {
-        receipt.refresh_pending |= result.pending || result.error.is_some();
+        receipt.or_refresh_pending(result.pending || result.error.is_some());
     }
-    receipt.publication_pending |= receipt.refresh_pending;
+    receipt.or_publication_pending(receipt.refresh_pending());
     add(&mut receipt.refreshes_committed, result.committed)?;
     add(&mut receipt.refreshes_refused, result.refused)?;
     add(
@@ -1180,10 +1287,10 @@ fn land(
             lander,
             |_| Ok(()),
         ));
-    receipt.non_green |= result.refused != 0;
-    receipt.interrupted |= result.request_stopped;
-    receipt.requires_reconciliation |= result.error.is_some();
-    receipt.publication_pending |= result.error.is_some();
+    receipt.or_non_green(result.refused != 0);
+    receipt.or_interrupted(result.request_stopped);
+    receipt.or_requires_reconciliation(result.error.is_some());
+    receipt.or_publication_pending(result.error.is_some());
     add(&mut receipt.landings_committed, result.committed)?;
     add(&mut receipt.landings_refused, result.refused)?;
     add(
@@ -1228,8 +1335,8 @@ impl ServiceCustody {
         } else {
             let custody = Custody::open(node, config, control)?;
             receipt.pending_execution = custody.pending_execution;
-            receipt.refresh_pending = custody.refresh_pending;
-            receipt.publication_pending |= custody.refresh_pending;
+            receipt.set_refresh_pending(custody.refresh_pending);
+            receipt.or_publication_pending(custody.refresh_pending);
             Ok(Self::Single(custody))
         }
     }

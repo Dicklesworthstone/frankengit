@@ -514,7 +514,7 @@ fn service_readiness_and_controller_ready_output_precede_every_fresh_refresh() {
         .unwrap_err();
         assert!(ready.get());
         let receipt = error.receipt().unwrap();
-        assert!(receipt.node_closed);
+        assert!(receipt.node_closed());
         assert_eq!(receipt.refreshes_committed, 0);
         assert_eq!(receipt.refreshes_refused, 0);
         assert_eq!(receipt.landings_committed, 0);
@@ -620,8 +620,8 @@ fn lost_refresh_observer_keeps_original_command_and_blocks_a_restart_without_its
         .unwrap_err();
         assert!(ready.get());
         let receipt = error.receipt().unwrap();
-        assert!(receipt.node_closed);
-        assert!(receipt.requires_reconciliation);
+        assert!(receipt.node_closed());
+        assert!(receipt.requires_reconciliation());
         assert_eq!(receipt.refreshes_committed, 0);
         assert_eq!(receipt.refreshes_refused, 0);
         assert_eq!(receipt.landings_committed, 0);
@@ -650,7 +650,7 @@ fn lost_refresh_observer_keeps_original_command_and_blocks_a_restart_without_its
             !ready.get(),
             "unacknowledged refresh must fail before readiness"
         );
-        assert!(error.receipt().unwrap().node_closed);
+        assert!(error.receipt().unwrap().node_closed());
         assert_eq!(error.receipt().unwrap().refreshes_committed, 0);
         assert_eq!(error.receipt().unwrap().landings_committed, 0);
         f.reopen();

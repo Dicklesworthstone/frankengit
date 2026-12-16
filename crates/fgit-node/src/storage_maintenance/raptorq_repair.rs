@@ -134,6 +134,14 @@ impl RaptorProtectOptions {
     }
 }
 
+/// Failure-domain isolation observations for an external RaptorQ custody root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FailureDomainIsolation {
+    pub distinct_path: bool,
+    pub distinct_device: bool,
+    pub same_device_warning: bool,
+}
+
 /// Receipt and measured storage-amplification metrics from RaptorQ protection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RaptorProtectReport {
@@ -142,9 +150,7 @@ pub struct RaptorProtectReport {
     pub coding_profile: &'static str,
     pub key_epoch: u32,
     pub failure_domain: String,
-    pub distinct_failure_domain_path: bool,
-    pub distinct_failure_domain_device: bool,
-    pub same_device_warning: bool,
+    pub failure_domain_isolation: FailureDomainIsolation,
     pub objects_in_closure: usize,
     pub objects_protected: usize,
     pub objects_oversized_skipped: usize,
@@ -230,9 +236,7 @@ pub struct NodeRepairReport {
     pub generation: u64,
     pub apply: bool,
     pub failure_domain: String,
-    pub distinct_failure_domain_path: bool,
-    pub distinct_failure_domain_device: bool,
-    pub same_device_warning: bool,
+    pub failure_domain_isolation: FailureDomainIsolation,
     pub key_epochs_verified: Vec<u32>,
     pub targets_loaded: usize,
     /// Content digest of the complete owned inventory and selected bundles.
@@ -1309,9 +1313,11 @@ impl OneNode {
             coding_profile,
             key_epoch: key_meta.key_epoch,
             failure_domain: custody.failure_domain,
-            distinct_failure_domain_path: custody.distinct_path,
-            distinct_failure_domain_device: custody.distinct_device,
-            same_device_warning: custody.same_device_warning,
+            failure_domain_isolation: FailureDomainIsolation {
+                distinct_path: custody.distinct_path,
+                distinct_device: custody.distinct_device,
+                same_device_warning: custody.same_device_warning,
+            },
             objects_in_closure: closure_ids.len(),
             objects_protected,
             objects_oversized_skipped,
@@ -1480,9 +1486,11 @@ impl OneNode {
                 generation,
                 apply: options.apply,
                 failure_domain: custody.failure_domain,
-                distinct_failure_domain_path: custody.distinct_path,
-                distinct_failure_domain_device: custody.distinct_device,
-                same_device_warning: custody.same_device_warning,
+                failure_domain_isolation: FailureDomainIsolation {
+                    distinct_path: custody.distinct_path,
+                    distinct_device: custody.distinct_device,
+                    same_device_warning: custody.same_device_warning,
+                },
                 key_epochs_verified: Vec::new(),
                 targets_loaded: 0,
                 inventory_digest,
@@ -1732,9 +1740,11 @@ impl OneNode {
                         generation,
                         apply: options.apply,
                         failure_domain: custody.failure_domain,
-                        distinct_failure_domain_path: custody.distinct_path,
-                        distinct_failure_domain_device: custody.distinct_device,
-                        same_device_warning: custody.same_device_warning,
+                        failure_domain_isolation: FailureDomainIsolation {
+                            distinct_path: custody.distinct_path,
+                            distinct_device: custody.distinct_device,
+                            same_device_warning: custody.same_device_warning,
+                        },
                         key_epochs_verified,
                         targets_loaded,
                         inventory_digest,

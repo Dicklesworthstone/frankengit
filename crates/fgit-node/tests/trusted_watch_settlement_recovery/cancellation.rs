@@ -337,10 +337,10 @@ fn service_stop_retains_cancelled_publication_without_an_execution_reconciliatio
             result.unwrap()
         });
         assert_eq!(receipt.dispatched, 1);
-        assert!(receipt.interrupted);
-        assert!(receipt.non_green);
-        assert!(!receipt.requires_reconciliation, "{receipt:?}");
-        assert!(receipt.publication_pending);
+        assert!(receipt.interrupted());
+        assert!(receipt.non_green());
+        assert!(!receipt.requires_reconciliation(), "{receipt:?}");
+        assert!(receipt.publication_pending());
         assert_eq!(receipt.checks_committed, 0);
         assert_drained(&f);
         let control = WorkflowWatchControl::default();
@@ -351,8 +351,8 @@ fn service_stop_retains_cancelled_publication_without_an_execution_reconciliatio
         .unwrap();
         assert_eq!(restarted.checks_committed, 1);
         assert_eq!(restarted.polls, 0);
-        assert!(!restarted.requires_reconciliation);
-        assert!(!restarted.publication_pending);
+        assert!(!restarted.requires_reconciliation());
+        assert!(!restarted.publication_pending());
         assert_eq!(fs::read(f.root.join("executed")).unwrap(), b"x");
     }
 }

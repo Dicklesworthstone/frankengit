@@ -12,11 +12,9 @@ use std::{
 };
 
 fn grants(issues: bool) -> ForgeEventReadGrants {
-    ForgeEventReadGrants {
-        issues,
-        pulls: !issues,
-        ..ForgeEventReadGrants::default()
-    }
+    ForgeEventReadGrants::NONE
+        .with_issues(issues)
+        .with_pulls(!issues)
 }
 
 fn populated(scratch: &Scratch, format: GitHashAlgorithm) -> OneNode {

@@ -12,12 +12,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 fn all() -> ForgeEventReadGrants {
-    ForgeEventReadGrants {
-        issues: true,
-        pulls: true,
-        discussions: true,
-        reviews: true,
-    }
+    ForgeEventReadGrants::ALL
 }
 
 fn discussion_command(body: &str) -> DiscussionCommand {
@@ -97,10 +92,9 @@ fn visible() -> collaboration::Visibility {
 }
 
 fn result(grants: ForgeEventReadGrants, after: Option<(u64, u32)>) -> ScopedForgeEventPage {
-    let mut result = empty(grants.issues, grants.pulls, after);
+    let mut result = empty(grants.issues(), grants.pulls(), after);
     result.profile = ForgeEventDisclosureProfile::CollaborationV2;
-    result.discussions_read = grants.discussions;
-    result.reviews_read = grants.reviews;
+    result.grants = grants;
     result
 }
 
@@ -134,20 +128,19 @@ fn collaboration_profile_is_explicit_and_each_family_needs_its_own_read_grant() 
         envelope(6, comment("Comment")),
     ];
     for mask in 0..16 {
-        let grants = ForgeEventReadGrants {
-            issues: mask & 1 != 0,
-            pulls: mask & 2 != 0,
-            discussions: mask & 4 != 0,
-            reviews: mask & 8 != 0,
-        };
+        let grants = ForgeEventReadGrants::NONE
+            .with_issues(mask & 1 != 0)
+            .with_pulls(mask & 2 != 0)
+            .with_discussions(mask & 4 != 0)
+            .with_reviews(mask & 8 != 0);
         let selected = select(page(events.clone(), false), grants, &visible(), None);
         let expected: Vec<_> = [
-            (1, 8, grants.issues),
-            (2, 6, grants.pulls),
-            (3, 22, grants.issues),
-            (4, 24, grants.discussions),
-            (5, 7, grants.reviews),
-            (6, 12, grants.pulls),
+            (1, 8, grants.issues()),
+            (2, 6, grants.pulls()),
+            (3, 22, grants.issues()),
+            (4, 24, grants.discussions()),
+            (5, 7, grants.reviews()),
+            (6, 12, grants.pulls()),
         ]
         .into_iter()
         .filter_map(|(sequence, kind, granted)| granted.then_some(((sequence, 0), kind)))
@@ -174,8 +167,8 @@ fn collaboration_profile_is_explicit_and_each_family_needs_its_own_read_grant() 
         assert_eq!(selected.resume_after(), Some((6, 0)));
         let json = selected.to_json().unwrap();
         assert!(json.contains("\"disclosure_profile\":\"collaboration-v2\""));
-        assert!(json.contains(&format!("\"discussions_read\":{}", grants.discussions)));
-        assert!(json.contains(&format!("\"reviews_read\":{}", grants.reviews)));
+        assert!(json.contains(&format!("\"discussions_read\":{}", grants.discussions())));
+        assert!(json.contains(&format!("\"reviews_read\":{}", grants.reviews())));
     }
 
     let mut legacy = empty(true, true, None);
@@ -204,12 +197,9 @@ fn collaboration_profile_is_explicit_and_each_family_needs_its_own_read_grant() 
     assert!(!legacy.to_json().unwrap().contains("reviews_read"));
     assert_eq!(
         all().for_profile(ForgeEventDisclosureProfile::IssuesPullsV1),
-        ForgeEventReadGrants {
-            issues: true,
-            pulls: true,
-            discussions: false,
-            reviews: false,
-        }
+        ForgeEventReadGrants::NONE
+            .with_issues(true)
+            .with_pulls(true)
     );
 }
 
@@ -298,10 +288,7 @@ fn private_recipient_preferences_and_ungranted_invalid_frames_are_never_encoded(
         body: "invalid\0private".into(),
     };
     assert!(encode_body(&invalid).is_err());
-    let grants = ForgeEventReadGrants {
-        issues: true,
-        ..Default::default()
-    };
+    let grants = ForgeEventReadGrants::NONE.with_issues(true);
     let filtered = select(
         page(vec![envelope(1, invalid.clone())], true),
         grants,
@@ -330,10 +317,7 @@ fn collaboration_frame_splits_keep_exact_source_positions_and_resume_every_event
     let events: Vec<_> = (1..=12)
         .map(|sequence| envelope(sequence, discussion(&"d".repeat(65_536))))
         .collect();
-    let grants = ForgeEventReadGrants {
-        discussions: true,
-        ..Default::default()
-    };
+    let grants = ForgeEventReadGrants::NONE.with_discussions(true);
     let first = select(page(events.clone(), false), grants, &visible(), None);
     let cursor = first
         .next_after()
@@ -370,10 +354,7 @@ fn collaboration_frame_splits_keep_exact_source_positions_and_resume_every_event
 
 #[test]
 fn collaboration_projection_checks_cancellation_before_output_and_between_events() {
-    let grants = ForgeEventReadGrants {
-        discussions: true,
-        ..Default::default()
-    };
+    let grants = ForgeEventReadGrants::NONE.with_discussions(true);
     for stop_at in 0..4 {
         let calls = Cell::new(0);
         let cancelled = || {
@@ -693,10 +674,7 @@ mod native {
                     hex(&encode_body(&canonical.event).unwrap()).unwrap()
                 );
             }
-            let grants = ForgeEventReadGrants {
-                discussions: true,
-                ..Default::default()
-            };
+            let grants = ForgeEventReadGrants::NONE.with_discussions(true);
             let mut after = None;
             let mut emitted = Vec::new();
             let mut filtered_pages = 0;
@@ -941,18 +919,18 @@ mod native {
             Err(ForgeEventReadRefusal::NoReadScope)
         ));
         assert!(matches!(
-            node.runtime().block_on(node.read_profiled_forge_events_in(
-                &request,
-                None,
-                100,
-                None,
-                ForgeEventDisclosureProfile::IssuesPullsV1,
-                ForgeEventReadGrants {
-                    discussions: true,
-                    reviews: true,
-                    ..Default::default()
-                },
-            )),
+            node.runtime().block_on(
+                node.read_profiled_forge_events_in(
+                    &request,
+                    None,
+                    100,
+                    None,
+                    ForgeEventDisclosureProfile::IssuesPullsV1,
+                    ForgeEventReadGrants::NONE
+                        .with_discussions(true)
+                        .with_reviews(true),
+                )
+            ),
             Err(ForgeEventReadRefusal::NoReadScope)
         ));
     }
