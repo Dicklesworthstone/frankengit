@@ -1455,7 +1455,45 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
     }
 
 
-def check_output(path: Path) -> None:
+def existing_roots(specs: Sequence[str], rows: Sequence[ManifestRow], destinations: Sequence[Path | None]) -> dict[str, Path]:
+    """Keep every output and scratch directory outside the selected read-only stores."""
+    roots = {}
+    scratch = [Path(os.environ[k]) for k in ("TMPDIR", "TEMP", "TMP") if os.getenv(k)]
+    for spec in specs:
+        name, _, value = spec.partition("=")
+        root = Path(value)
+        if name in roots or name not in {row.repo for row in rows}:
+            raise LadderError(f"duplicate or unselected --existing-root repository: {name!r}")
+        if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+            raise LadderError(f"expected --existing-root {name}=/absolute/directory")
+        root = root.resolve(strict=True)
+        if root in roots.values():
+            raise LadderError(f"duplicate --existing-root directory for {name}")
+        if any(p is not None and p.resolve().is_relative_to(root) for p in (*destinations, *scratch)):
+            raise LadderError(f"output and scratch paths must be outside --existing-root for {name}")
+        roots[name] = root
+    return roots
+
+
+def offline_oracle(repo_root: Path, sandbox: Path) -> tuple[PinnedGit, str]:
+    if os.environ.get("FGIT_GIT_ORACLE_BIN"):
+        raise LadderError("custom Git is not permitted for offline replay")
+    git = PinnedGit(repo_root, sandbox, "")
+    version = subprocess.check_output(
+        [*git.file_command(git.work), "--version"], text=True, timeout=30,
+    ).strip()
+    if (git.identity["pin"], version.removeprefix("git version ")) not in load_oracle_pins(repo_root):
+        raise LadderError(f"unexpected offline Git version: {version}")
+    return git, version
+
+
+def check_output(path: Path, cache: Path | None = None) -> None:
+    if cache is not None:
+        report, base = path.resolve(), cache.resolve()
+        if report.is_relative_to(base):
+            parts = report.relative_to(base).parts
+            if not parts or parts[0].endswith((".bare", ".stats.json", ".git")) or parts[0].startswith(".fg-prepare-"):
+                raise LadderError("output would overwrite a prepared source or its metadata")
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -1777,42 +1815,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if missing:
                     raise LadderError(f"unknown --repos requested: {missing}")
                 manifest_rows = [r for r in manifest_rows if r.repo in wanted]
-            existing_map: Dict[str, Path] = {}
-            for spec in args.existing_root:
-                name, _, path_s = spec.partition("=")
-                root = Path(path_s)
-                if name in existing_map or name not in {row.repo for row in manifest_rows}:
-                    raise LadderError(f"duplicate or unselected --existing-root repository: {name!r}")
-                if not root.is_absolute() or root.is_symlink() or not root.is_dir():
-                    raise LadderError(f"expected --existing-root {name}=/absolute/directory")
-                root = root.resolve(strict=True)
-                if root in existing_map.values():
-                    raise LadderError(f"duplicate --existing-root directory for {name}")
-                destinations = [args.output, args.work_dir, args.bare_cache_dir]
-                destinations.extend(Path(os.environ[k]) for k in ("TMPDIR", "TEMP", "TMP") if os.getenv(k))
-                if any(path is not None and path.resolve().is_relative_to(root) for path in destinations):
-                    raise LadderError(f"output and scratch paths must be outside --existing-root for {name}")
-                existing_map[name] = root
+            existing_map = existing_roots(args.existing_root, manifest_rows,
+                                          [args.output, args.work_dir, args.bare_cache_dir])
+            if existing_map:
                 args.offline = True
 
-            check_output(args.output)
-            if args.bare_cache_dir is not None:
-                cache = args.bare_cache_dir.resolve()
-                report = args.output.resolve()
-                if report.is_relative_to(cache):
-                    parts = report.relative_to(cache).parts
-                    if not parts or parts[0].endswith((".bare", ".stats.json")) or parts[0].startswith(".fg-prepare-"):
-                        raise LadderError("output would overwrite a prepared source or its metadata")
+            check_output(args.output, args.bare_cache_dir)
             host_desc = host_description()
             with ExitStack() as run:
                 if args.offline:
-                    if args.git_bin is not None or os.environ.get("FGIT_GIT_ORACLE_BIN"):
+                    if args.git_bin is not None:
                         raise LadderError("custom Git is not permitted for offline replay")
                     sandbox = run.enter_context(tempfile.TemporaryDirectory(prefix="fg-amp-oracle-"))
-                    git_bin = PinnedGit(repo_root, Path(sandbox), "")
-                    git_version = subprocess.check_output(
-                        [*git_bin.file_command(git_bin.work), "--version"], text=True, timeout=30,
-                    ).strip()
+                    git_bin, git_version = offline_oracle(repo_root, Path(sandbox))
                     fg_sha = args.fg_sha or git_bin.metadata()[0]
                     provenance = git_bin.identity
                 else:

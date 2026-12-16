@@ -9,7 +9,8 @@
 #      `--git-mirror` with before/after tree digest check.
 #
 # Usage:
-#   FG_BIN=/path/to/fg FG_BENCH_BIN=/path/to/fgit-benchmark \
+#   FGIT_ORACLE_ROOT=/path/to/oracle DELTA_PROTO_MIRROR_ROOT=/path/to/prepared \
+#     FG_BIN=/path/to/fg FG_BENCH_BIN=/path/to/fgit-benchmark \
 #     bash scripts/e2e/suites/storage/delta_prototype_smoke.sh
 set -euo pipefail
 
@@ -45,7 +46,6 @@ WORK="$(fge_tempdir storage-delta-prototype-smoke)"
 MIRROR_ROOT="${DELTA_PROTO_MIRROR_ROOT:-$WORK/mirrors}"
 SUMMARY_JSON="$WORK/summary.json"
 DRIVER_LOG="$WORK/driver.log"
-HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 
 fge_phase action
 set +e
@@ -55,127 +55,60 @@ PYTHONDONTWRITEBYTECODE=1 \
   WORK_DIR="$WORK" \
   MIRROR_ROOT="$MIRROR_ROOT" \
   REPO_ROOT="$REPO_ROOT" \
-  HEAD_SHA="$HEAD_SHA" \
   SUMMARY_JSON="$SUMMARY_JSON" \
 python3 - <<'PY' >"$DRIVER_LOG" 2>&1
 import json
 import os
-import subprocess
-import sys
 from pathlib import Path
+import signal
+import sys
+import tempfile
 
 REPO_ROOT = Path(os.environ["REPO_ROOT"])
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "bench"))
+import amplification_ladder as al  # noqa: E402
 import delta_prototype_runner as dpr  # noqa: E402
 
-FG_BIN = os.environ["FG_BIN"]
-FG_BENCH_BIN = os.environ["FG_BENCH_BIN"]
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.default_int_handler)
+FG_BIN = Path(os.environ["FG_BIN"]).resolve(strict=True)
+FG_BENCH_BIN = Path(os.environ["FG_BENCH_BIN"]).resolve(strict=True)
 WORK = Path(os.environ["WORK_DIR"])
 MIRROR_ROOT = Path(os.environ["MIRROR_ROOT"])
-HEAD_SHA = os.environ["HEAD_SHA"]
+LOCAL = Path(os.environ.get("DELTA_PROTO_LOCAL_MIRRORS", "/data/projects"))
 SUMMARY_JSON = Path(os.environ["SUMMARY_JSON"])
+identities = {p: al.digest(p) for p in (FG_BIN, FG_BENCH_BIN)}
 
-GIT_BIN = os.environ.get("GIT_ORACLE_BIN", "git")
-GIT_EXEC = os.environ.get("GIT_EXEC_PATH", "") or None
-
-TENANT = "11" * 16
-REPO_ID = "22" * 16
-PRINCIPAL = "33" * 16
-
-ladder = {r["repo"]: r for r in dpr.load_ladder(REPO_ROOT / "scripts/bench/amplification_ladder.tsv")}
+ladder = {row.repo: row for row in al.load_manifest(dpr.DEFAULT_LADDER_TSV)}
 r_fg = ladder["thiserror"]
 r_git = ladder["anyhow"]
 
-MIRROR_ROOT.mkdir(parents=True, exist_ok=True)
-mirror_thiserror = dpr.materialize_mirror(r_fg, MIRROR_ROOT, GIT_BIN, GIT_EXEC)
-mirror_anyhow = dpr.materialize_mirror(r_git, MIRROR_ROOT, GIT_BIN, GIT_EXEC)
+with tempfile.TemporaryDirectory(prefix="fg-delta-smoke-") as sandbox:
+    git, version = al.offline_oracle(REPO_ROOT, Path(sandbox))
+    revision, dirty = git.metadata()
+    mirror_thiserror, size_fg, stats_fg = al.prepared_source(git, version, r_fg, MIRROR_ROOT, LOCAL, MIRROR_ROOT)
+    mirror_anyhow, size_git, stats_git = al.prepared_source(git, version, r_git, MIRROR_ROOT, LOCAL, MIRROR_ROOT)
 
-packed_thiserror = sum(p.stat().st_size for p in (mirror_thiserror / "objects/pack").glob("*.pack"))
+    fg_root = WORK / "fg-storage-thiserror"
+    cause = al.import_for_measurement(r_fg, FG_BIN, mirror_thiserror, fg_root, 1800, 512)
+    if cause is not None:
+        raise al.LadderError(f"thiserror import refused: {cause}")
 
-# Populate real fg storage root via fg init + fg import on thiserror
-fg_root = WORK / "fg-storage-thiserror"
-fg_root.mkdir(parents=True, mode=0o700)
-subprocess.run([FG_BIN, "init", str(fg_root), TENANT, REPO_ID, "sha1"], check=True)
-subprocess.run(
-    [
-        FG_BIN,
-        "import",
-        str(fg_root),
-        TENANT,
-        REPO_ID,
-        PRINCIPAL,
-        "delta-proto-smoke",
-        str(mirror_thiserror),
-        "--json",
-    ],
-    check=True,
-    stdout=subprocess.DEVNULL,
-)
+    fg_digest_before = dpr.recursive_digest(fg_root)
+    mirror_digest_before = dpr.recursive_digest(mirror_anyhow)
+    rows_fg = dpr.measure(FG_BENCH_BIN, r_fg, fg_root, size_fg, stats_fg,
+                          sha=revision, threads=4, passes=2, timeout=1800, fg_bin=FG_BIN)
+    rows_git = dpr.measure(FG_BENCH_BIN, r_git, mirror_anyhow, size_git, stats_git,
+                           sha=revision, threads=4, passes=2, timeout=1800)
+    fg_digest_after = dpr.recursive_digest(fg_root)
+    mirror_digest_after = dpr.recursive_digest(mirror_anyhow)
+    if git.metadata()[0] != revision or any(al.digest(p) != sha for p, sha in identities.items()):
+        raise al.LadderError("source revision or native executable changed during smoke test")
 
-# Capture recursive SHA-256 digests before running read-only prototype
-fg_digest_before = dpr.recursive_digest(fg_root)
-mirror_digest_before = dpr.recursive_digest(mirror_anyhow)
-
-out_fg = WORK / "thiserror-fg-root.ndjson"
-out_git = WORK / "anyhow-mirror.ndjson"
-
-subprocess.run(
-    [
-        FG_BENCH_BIN,
-        "delta-prototype",
-        "--fg-root",
-        str(fg_root),
-        "--packed-bytes",
-        str(packed_thiserror),
-        "--sha",
-        HEAD_SHA,
-        "--repo",
-        "thiserror",
-        "--corpus-class",
-        r_fg["corpus_class"],
-        "--commit",
-        r_fg["pinned_commit"],
-        "--threads",
-        "4",
-        "--aa-passes",
-        "2",
-        "--verify-readonly-digest",
-        "--out",
-        str(out_fg),
-    ],
-    check=True,
-)
-
-subprocess.run(
-    [
-        FG_BENCH_BIN,
-        "delta-prototype",
-        "--git-mirror",
-        str(mirror_anyhow),
-        "--sha",
-        HEAD_SHA,
-        "--repo",
-        "anyhow",
-        "--corpus-class",
-        r_git["corpus_class"],
-        "--commit",
-        r_git["pinned_commit"],
-        "--threads",
-        "4",
-        "--aa-passes",
-        "2",
-        "--verify-readonly-digest",
-        "--out",
-        str(out_git),
-    ],
-    check=True,
-)
-
-fg_digest_after = dpr.recursive_digest(fg_root)
-mirror_digest_after = dpr.recursive_digest(mirror_anyhow)
-
-rows_fg = [json.loads(l) for l in out_fg.read_text(encoding="utf-8").splitlines() if l.strip()]
-rows_git = [json.loads(l) for l in out_git.read_text(encoding="utf-8").splitlines() if l.strip()]
+for filename, records in (("thiserror-fg-root.ndjson", rows_fg), ("anyhow-mirror.ndjson", rows_git)):
+    with (WORK / filename).open("x", encoding="utf-8") as out:
+        for record in records:
+            print(json.dumps(record, sort_keys=True), file=out)
 all_rows = rows_fg + rows_git
 
 req_fields = {
@@ -197,6 +130,13 @@ SUMMARY_JSON.write_text(
     json.dumps(
         {
             "facts": facts,
+            "driver_sha": revision,
+            "dirty": dirty,
+            "fg_sha256": identities[FG_BIN],
+            "bench_sha256": identities[FG_BENCH_BIN],
+            "git_provenance": git.identity,
+            "git_version": version,
+            "source_audit": rows_fg[0]["source_audit"],
             "fg_digest": fg_digest_after,
             "mirror_digest": mirror_digest_after,
             "rows": len(all_rows),
@@ -233,6 +173,9 @@ assert_fact DPROTO-008 zero_oid_mismatches "zero native OID mismatches across ev
 assert_fact DPROTO-009 aa_bytes_exact_and_2_passes "A-A repeat pass reproduced exact stored_bytes on all 18 rows"
 
 if [[ -f "$SUMMARY_JSON" ]]; then
-  fge_artifact "work/storage-delta-prototype-smoke/summary.json" delta-prototype-smoke-summary
+  fge_artifact "$SUMMARY_JSON" delta-prototype-smoke-summary
+  fge_artifact "$WORK/thiserror-fg-root.ndjson" delta-prototype-fg-rows
+  fge_artifact "$WORK/anyhow-mirror.ndjson" delta-prototype-git-rows
 fi
+fge_artifact "$DRIVER_LOG" delta-prototype-log
 fge_phase teardown

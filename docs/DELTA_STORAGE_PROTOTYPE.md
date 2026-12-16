@@ -191,10 +191,14 @@ Unit & integration tests:
 cargo test --profile release-perf -p fgit-benchmark --lib -- delta_prototype
 ```
 
-Smoke e2e suite (real `fg import` `--fg-root` + bare `--git-mirror` + pre/post digest checks):
+The runner and smoke suite use the [storage ladder's verified offline inputs](STORAGE_AMPLIFICATION.md#reproduce-measurements). Set `FGIT_ORACLE_ROOT` to the root of the verified Git 2.54.0 installation. Supply a prepared ladder cache, or provide local repositories named `<repo>` or `<repo>.git` under `--local-mirror-dir` (default `/data/projects`). Missing sources stop the run. The runner no longer accepts custom Git binaries or fetches from the network.
+
+Use the smoke suite to exercise a real `fg import`, the read-only storage root and a separate bare mirror. Set `DELTA_PROTO_LOCAL_MIRRORS` to override the local source directory.
 
 ```bash
-FG_BIN=/path/to/fg FG_BENCH_BIN=/path/to/fgit-benchmark \
+export FGIT_ORACLE_ROOT=/path/to/oracle
+DELTA_PROTO_MIRROR_ROOT=/path/to/bare-cache \
+  FG_BIN=/path/to/fg FG_BENCH_BIN=/path/to/fgit-benchmark \
   bash scripts/e2e/suites/storage/delta_prototype_smoke.sh
 ```
 
@@ -210,3 +214,11 @@ python3 scripts/bench/delta_prototype_runner.py run \
   --threads 24 \
   --aa-passes 2
 ```
+
+For a smaller comparison, add `--repos thiserror,anyhow`. To read an existing single-ref SHA-1 ladder import instead of modeling loose FGOB bytes from Git, add `--existing-root thiserror=/absolute/path/to/storage-thiserror --fg-bin /path/to/fg`. Repeat the root option for each existing import. Other selected repositories use their verified mirrors. Use the benchmark build with batch segment support described in §7.1.
+
+The runner checks each store's native tip and object graph against the selected source and binds the packed denominator to the inspected pack. In the summary, `sources` distinguishes an imported root from a Git mirror. For imports, `live_object_bytes` and `live_total_bytes` are the measured apparent bytes at inspection. A candidate's `stored_bytes` estimates its encoded objects and framing. It cannot establish what a deployed store would allocate or how long it would take to compact.
+
+Each repository must return all nine encodings with the expected object, expanded and packed byte counts, complete reconstruction checks and at least two identical-size passes. The default benchmark timeout is four hours per repository. Use `--timeout-secs` to set it explicitly. The default `sha` labels the driver checkout. Supply `--sha` to identify a separately built benchmark. Check the recorded executable digest before comparing builds.
+
+Use distinct output names for concurrent runs. The runner publishes each checked prefix atomically with `run_rows` set to null until completion. Match the printed run ID to both the final NDJSON and the summary. Early failures can leave an earlier report in place. To recompute the medians from a completed run, use `python3 scripts/bench/delta_prototype_runner.py summarize --input /tmp/delta-prototype-run.ndjson`. Historical v1 rows have no run receipt or recorded source kind. Their summaries only describe the groups present.
