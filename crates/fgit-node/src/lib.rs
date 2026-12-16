@@ -4097,7 +4097,7 @@ fn ensure_materializer_catch_up_live(
 /// authenticated HEAD would permit removing an existing target and its deletion
 /// protection without moving authority. Historical cryptographic verification
 /// retains V1 semantics; live repository state requires a complete commitment.
-fn require_authenticated_head_layout(
+const fn require_authenticated_head_layout(
     layout: RootLayoutVersion,
 ) -> Result<(), AdmissionMaterializationRefusal> {
     if layout.commits_head_target() {
@@ -6163,7 +6163,7 @@ impl PushQuota {
     /// principal per minute (20 req/s), separate from the 120/min push quota
     /// so bulk authenticated browsing remains bounded without tripping push
     /// containment (`frankengit-sbmj`).
-    pub(crate) fn source_read_default() -> Self {
+    pub(crate) const fn source_read_default() -> Self {
         Self {
             limit: fgit_resource::quota::abuse::RateLimit {
                 max_events: 1_200,
@@ -8249,10 +8249,10 @@ impl<W: Write> DaemonEarlyOutput<'_, W> {
             write_packet_group(self.writer, self.deferred_output, self.limits)
                 .inspect(|()| self.started = true)
         };
-        if result.is_err() {
-            if let Some(deadline) = self.deadline {
-                deadline.abandon();
-            }
+        if result.is_err()
+            && let Some(deadline) = self.deadline
+        {
+            deadline.abandon();
         }
         result
     }
@@ -8748,7 +8748,7 @@ impl OneNode {
     ) -> Result<upload_visibility::VisibleUploadPack, NodeGitDaemonServeRefusal> {
         self.prepare_visible_upload_pack(request, materialized, limits, deadline)
             .inspect_err(|refusal| {
-                self.report_upload_preflight_refusal(refusal, writer, limits, deadline)
+                self.report_upload_preflight_refusal(refusal, writer, limits, deadline);
             })
     }
 
@@ -8982,6 +8982,31 @@ impl Default for HttpMetricsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct NodeFeatureFlags(u8);
+
+impl NodeFeatureFlags {
+    const NONE: Self = Self(0);
+    const ADAPTIVE_PACK_COMPRESSION: u8 = 1 << 0;
+    const PERSISTENT_GRAPH_ANCESTRY: u8 = 1 << 1;
+    const UPLOAD_PACK_REF_IN_WANT: u8 = 1 << 2;
+    const UPLOAD_PACK_OBJECT_INFO: u8 = 1 << 3;
+    const UPLOAD_VISIBILITY_WARMUP: u8 = 1 << 4;
+    const PERSISTENT_UPLOAD_VISIBILITY: u8 = 1 << 5;
+
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+
+    const fn set(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.0 |= flag;
+        } else {
+            self.0 &= !flag;
+        }
+    }
+}
+
 /// Explicit inputs for initializing one embedded node.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -9019,8 +9044,9 @@ pub struct NodeConfig {
     /// An explicit selected-blob ceiling, separate from the eager import and
     /// metadata ceiling. Explicit blob allowances widen the fabric's stored-file cap.
     selected_pack_blob_limit: Option<usize>,
-    /// Opt-in adaptive Huffman coding for newly constructed served/exported packs.
-    adaptive_pack_compression: bool,
+    /// Runtime-only boolean feature flags (pack compression, derived indexes,
+    /// protocol-v2 extensions, and upload-visibility warm-up/persistence).
+    feature_flags: NodeFeatureFlags,
     /// Shared authority-CAS contention retry controller (`frankengit-root-doctrine-x2mv.4.37`).
     /// Reopened service children (`NodeLanes`, per-connection handlers) attach to
     /// the same controller so contention observations, e-process regime shifts,
@@ -9040,9 +9066,6 @@ pub struct NodeConfig {
     /// Bounded verified commit metadata reused by merge preparation. Every
     /// consumer still checks its current selected closure and logical budget.
     ancestry_metadata_cache: Arc<ancestry_metadata::AncestryMetadataCache>,
-    /// When enabled, canonical ref publications maintain a persistent derived
-    /// `GRAPH-001` ancestry index under `<storage_root>/derived-index-generations/`.
-    persistent_graph_ancestry: bool,
     /// Disposable event-history index. Readers still authenticate their own
     /// exact head, disclosure policy, grants, and selected event payloads.
     event_history_index_cache: Arc<event_history::EventHistoryIndexCache>,
@@ -9061,25 +9084,8 @@ pub struct NodeConfig {
     /// The typed-edge ceiling of one visible upload-pack graph proof. Runtime-only
     /// deployment policy, default [`DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES`].
     upload_visible_graph_edges: usize,
-    /// Optional protocol-v2 upload-pack extensions. Like upstream Git's
-    /// uploadpack.allowRefInWant and transfer.advertiseObjectInfo settings,
-    /// these default off. They do not authorize additional refs or objects.
-    upload_pack_ref_in_want: bool,
-    upload_pack_object_info: bool,
     /// Keepalives while an upload's selected pack is prepared (frankengit-bqhn).
     upload_keepalive: UploadKeepalive,
-    /// Whether serving listeners warm the shared visible upload-pack projection
-    /// at startup and after published head changes (frankengit-bwhf).
-    /// Defaults off in `NodeConfig::new`; `fg serve-http`, `fg serve`, and
-    /// `fg serve-ssh` default it on unless `--no-upload-visibility-warmup` is set.
-    upload_visibility_warmup: bool,
-    /// Whether the visible upload-pack projection is persisted as a checksummed,
-    /// disposable derived index under `<storage_root>/derived-index-generations/`
-    /// so cold restarts and post-push reads avoid walking unchanged history
-    /// (frankengit-ij46). Defaults off in `NodeConfig::new`; `fg serve-http`,
-    /// `fg serve`, and `fg serve-ssh` default it on unless
-    /// `--no-persistent-upload-visibility` is set.
-    persistent_upload_visibility: bool,
     git_daemon_session_timeout: GitDaemonSessionTimeout,
     git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout,
     /// Work-proportional extension of the git-daemon session envelope: the
@@ -9207,7 +9213,7 @@ impl NodeConfig {
             segment_limits: SegmentLimits::default(),
             selected_pack_limits: default_selected_pack_limits(),
             selected_pack_blob_limit: None,
-            adaptive_pack_compression: false,
+            feature_flags: NodeFeatureFlags::NONE,
             authority_retry_controller: Arc::new(SharedAdaptiveRetryController::new()),
             bundle_import_blob_limit: None,
             pack_computation_cache: Arc::new(PackComputationCache::new(DEFAULT_PACK_CACHE_BYTES)),
@@ -9217,7 +9223,6 @@ impl NodeConfig {
             ancestry_metadata_cache: Arc::new(ancestry_metadata::AncestryMetadataCache::new(
                 DEFAULT_ANCESTRY_METADATA_CACHE_BYTES,
             )),
-            persistent_graph_ancestry: false,
             event_history_index_cache: Arc::new(event_history::EventHistoryIndexCache::new(
                 event_history::DEFAULT_CACHE_BYTES,
             )),
@@ -9232,11 +9237,7 @@ impl NodeConfig {
             )),
             upload_visibility_cache: Arc::default(),
             upload_visible_graph_edges: DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES,
-            upload_pack_ref_in_want: false,
-            upload_pack_object_info: false,
             upload_keepalive: UploadKeepalive::DISABLED,
-            upload_visibility_warmup: false,
-            persistent_upload_visibility: false,
             git_daemon_session_timeout: GitDaemonSessionTimeout::DEFAULT,
             git_daemon_receive_processing_timeout: GitDaemonReceiveProcessingTimeout::DEFAULT,
             git_daemon_session_work_scaling: GitDaemonSessionWorkScaling::DEFAULT,
@@ -9345,14 +9346,16 @@ impl NodeConfig {
     /// Reopened children inherit the selection through this configuration.
     #[must_use]
     pub const fn with_upload_pack_ref_in_want(mut self, enabled: bool) -> Self {
-        self.upload_pack_ref_in_want = enabled;
+        self.feature_flags
+            .set(NodeFeatureFlags::UPLOAD_PACK_REF_IN_WANT, enabled);
         self
     }
 
     /// Whether protocol-v2 `ref-in-want` was explicitly enabled.
     #[must_use]
     pub const fn upload_pack_ref_in_want_enabled(&self) -> bool {
-        self.upload_pack_ref_in_want
+        self.feature_flags
+            .has(NodeFeatureFlags::UPLOAD_PACK_REF_IN_WANT)
     }
 
     /// Enables or disables protocol-v2 `object-info` on Git, SSH and HTTP.
@@ -9363,14 +9366,16 @@ impl NodeConfig {
     /// absent objects. This runtime-only setting publishes no authority.
     #[must_use]
     pub const fn with_upload_pack_object_info(mut self, enabled: bool) -> Self {
-        self.upload_pack_object_info = enabled;
+        self.feature_flags
+            .set(NodeFeatureFlags::UPLOAD_PACK_OBJECT_INFO, enabled);
         self
     }
 
     /// Whether protocol-v2 `object-info` was explicitly enabled.
     #[must_use]
     pub const fn upload_pack_object_info_enabled(&self) -> bool {
-        self.upload_pack_object_info
+        self.feature_flags
+            .has(NodeFeatureFlags::UPLOAD_PACK_OBJECT_INFO)
     }
 
     /// Selects the typed-edge ceiling of the visible-graph proof that every
@@ -9807,7 +9812,8 @@ impl NodeConfig {
     /// `fg serve`, `fg serve-ssh`) enable it by default.
     #[must_use]
     pub const fn with_upload_visibility_warmup(mut self, enabled: bool) -> Self {
-        self.upload_visibility_warmup = enabled;
+        self.feature_flags
+            .set(NodeFeatureFlags::UPLOAD_VISIBILITY_WARMUP, enabled);
         self
     }
 
@@ -9815,7 +9821,8 @@ impl NodeConfig {
     /// opened from this configuration (frankengit-bwhf).
     #[must_use]
     pub const fn upload_visibility_warmup(&self) -> bool {
-        self.upload_visibility_warmup
+        self.feature_flags
+            .has(NodeFeatureFlags::UPLOAD_VISIBILITY_WARMUP)
     }
 
     /// Enables or disables persisting the verified visible upload-pack
@@ -9829,7 +9836,8 @@ impl NodeConfig {
     /// enable it by default.
     #[must_use]
     pub const fn with_persistent_upload_visibility(mut self, enabled: bool) -> Self {
-        self.persistent_upload_visibility = enabled;
+        self.feature_flags
+            .set(NodeFeatureFlags::PERSISTENT_UPLOAD_VISIBILITY, enabled);
         self
     }
 
@@ -9837,10 +9845,11 @@ impl NodeConfig {
     /// projection is enabled (frankengit-ij46).
     #[must_use]
     pub const fn persistent_upload_visibility(&self) -> bool {
-        self.persistent_upload_visibility
+        self.feature_flags
+            .has(NodeFeatureFlags::PERSISTENT_UPLOAD_VISIBILITY)
     }
 
-    pub(crate) fn upload_visibility_cache(
+    pub(crate) const fn upload_visibility_cache(
         &self,
     ) -> &Arc<upload_visibility::VisibleProjectionCache> {
         &self.upload_visibility_cache
@@ -9995,13 +10004,15 @@ impl NodeConfig {
     /// The default retains the previously frozen compression profiles.
     #[must_use]
     pub const fn with_adaptive_pack_compression(mut self, enabled: bool) -> Self {
-        self.adaptive_pack_compression = enabled;
+        self.feature_flags
+            .set(NodeFeatureFlags::ADAPTIVE_PACK_COMPRESSION, enabled);
         self
     }
 
     #[must_use]
     pub const fn adaptive_pack_compression(&self) -> bool {
-        self.adaptive_pack_compression
+        self.feature_flags
+            .has(NodeFeatureFlags::ADAPTIVE_PACK_COMPRESSION)
     }
 
     /// Selects the authority-CAS contention retry policy (`Adaptive` or `Fixed`)
@@ -10021,7 +10032,7 @@ impl NodeConfig {
     }
 
     fn select_pack_compression(&self, profile: PackWriteProfile) -> PackWriteProfile {
-        if !self.adaptive_pack_compression {
+        if !self.adaptive_pack_compression() {
             return profile;
         }
         if profile == PackWriteProfile::COMPRESSED_V5 || profile == PackWriteProfile::COMPRESSED_V6
@@ -10129,14 +10140,16 @@ impl NodeConfig {
     /// `GRAPH-001` commit ancestry index on canonical ref publications.
     #[must_use]
     pub const fn with_persistent_graph_ancestry(mut self, enabled: bool) -> Self {
-        self.persistent_graph_ancestry = enabled;
+        self.feature_flags
+            .set(NodeFeatureFlags::PERSISTENT_GRAPH_ANCESTRY, enabled);
         self
     }
 
     /// Whether automatic persistent `GRAPH-001` maintenance is enabled.
     #[must_use]
     pub const fn persistent_graph_ancestry(&self) -> bool {
-        self.persistent_graph_ancestry
+        self.feature_flags
+            .has(NodeFeatureFlags::PERSISTENT_GRAPH_ANCESTRY)
     }
 
     /// Selects the retained verified event-history metadata allowance.
@@ -12450,9 +12463,8 @@ impl OneNode {
                 return Ok((owner_principal, write_account));
             }
         }
-        if let Ok(Some(ownership)) = self
-            .read_repository_ownership_in(request, self.repository_id)
-            .await
+        if let Ok(Some(ownership)) =
+            Box::pin(self.read_repository_ownership_in(request, self.repository_id)).await
         {
             return Ok((ownership.owner_principal, write_account));
         }
@@ -12540,9 +12552,8 @@ impl OneNode {
         let Some(store) = self.open_capacity_quota_store()? else {
             return Ok(None);
         };
-        let (storage_account, write_account) = self
-            .resolve_capacity_accounts_in(request, authenticated)
-            .await?;
+        let (storage_account, write_account) =
+            Box::pin(self.resolve_capacity_accounts_in(request, authenticated)).await?;
         let guard = store
             .reserve_before_quarantine_for(
                 storage_account,
@@ -12565,9 +12576,8 @@ impl OneNode {
         let Some(store) = self.open_capacity_quota_store()? else {
             return Ok(None);
         };
-        let (storage_account, write_account) = self
-            .resolve_capacity_accounts_in(request, authenticated)
-            .await?;
+        let (storage_account, write_account) =
+            Box::pin(self.resolve_capacity_accounts_in(request, authenticated)).await?;
         let guard = store
             .reserve_exact_write_for(
                 storage_account,
@@ -12943,7 +12953,7 @@ impl OneNode {
                 ),
             )));
         };
-        let measured = self.measure_repository_stored_bytes_in(request).await?;
+        let measured = Box::pin(self.measure_repository_stored_bytes_in(request)).await?;
         store
             .reconcile_repository(account, self.repository_id, measured, apply)
             .map_err(|_| {
@@ -14766,12 +14776,12 @@ impl OneNode {
         if !bound {
             return Err(NodeRefusal::PublicationBasisUnbound);
         }
-        self.verify_publication_objects_in(
+        Box::pin(self.verify_publication_objects_in(
             request,
             publication,
             &authenticated,
             &publication_lease,
-        )
+        ))
         .await?;
         publish_async(
             &self.authority,
@@ -16667,8 +16677,7 @@ mod tests {
         let expired = node
             .runtime()
             .block_on(node.authority_selected_pack_payload_in(&expired_request))
-            .err()
-            .expect("an expired request refuses");
+            .expect_err("an expired request refuses");
         assert!(
             matches!(
                 expired,
@@ -16699,8 +16708,7 @@ mod tests {
         let bridged = node
             .runtime()
             .block_on(node.authority_selected_pack_payload_in(&bridged_request))
-            .err()
-            .expect("an expired request refuses");
+            .expect_err("an expired request refuses");
         assert!(
             matches!(
                 bridged,
@@ -16792,8 +16800,7 @@ mod tests {
         let cancelled = node
             .runtime()
             .block_on(node.authority_selected_pack_payload_in(&cancelled_request))
-            .err()
-            .expect("a cancelled request refuses");
+            .expect_err("a cancelled request refuses");
         assert!(!cancelled.ended_at_deadline(), "{cancelled:?}");
 
         drop((

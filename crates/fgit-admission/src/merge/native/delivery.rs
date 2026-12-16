@@ -217,37 +217,40 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    checkpoint(cancelled)?;
-    let repository = basis.body().repository_id;
-    let forge = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
-    checkpoint(cancelled)?;
-    let outbox = match storage::read_frame(
-        store,
-        cx,
-        repository,
-        OUTBOX_NAMESPACE,
-        basis.body().outbox_root,
-    )
-    .await?
-    {
-        Some(frame) => {
-            let outbox: CanonicalOutboxState = decode_body(&frame, DecodeLimits::DEFAULT)
-                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
-            if outbox.repository_id() != repository
-                || storage::root(&outbox)? != basis.body().outbox_root
-            {
-                return Err(unavailable(RefusalCode::EvidenceInvalid));
+    Box::pin(async move {
+        checkpoint(cancelled)?;
+        let repository = basis.body().repository_id;
+        let forge = storage::load_forge_positions_in(store, cx, basis, cancelled).await?;
+        checkpoint(cancelled)?;
+        let outbox = match storage::read_frame(
+            store,
+            cx,
+            repository,
+            OUTBOX_NAMESPACE,
+            basis.body().outbox_root,
+        )
+        .await?
+        {
+            Some(frame) => {
+                let outbox: CanonicalOutboxState = decode_body(&frame, DecodeLimits::DEFAULT)
+                    .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?;
+                if outbox.repository_id() != repository
+                    || storage::root(&outbox)? != basis.body().outbox_root
+                {
+                    return Err(unavailable(RefusalCode::EvidenceInvalid));
+                }
+                outbox
             }
-            outbox
-        }
-        None => {
-            verify_legacy_empty_outbox(store, cx, basis, cancelled).await?;
-            CanonicalOutboxState::try_new(repository, Vec::new())
-                .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?
-        }
-    };
-    checkpoint(cancelled)?;
-    Ok(DeliveryState { forge, outbox })
+            None => {
+                verify_legacy_empty_outbox(store, cx, basis, cancelled).await?;
+                CanonicalOutboxState::try_new(repository, Vec::new())
+                    .map_err(|_| unavailable(RefusalCode::EvidenceInvalid))?
+            }
+        };
+        checkpoint(cancelled)?;
+        Ok(DeliveryState { forge, outbox })
+    })
+    .await
 }
 
 pub(super) async fn verify_legacy_empty_outbox<S, C>(

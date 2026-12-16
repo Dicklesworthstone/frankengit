@@ -37,66 +37,69 @@ impl OneNode {
         request: &NodeRequestContext,
         transaction_id: TxId,
     ) -> Result<OutcomeLookup, OutcomeFailure> {
-        let cx = request.authority();
-        live(cx)?;
-        for _ in 0..MAX_OUTCOME_HEAD_RETRIES {
+        Box::pin(async move {
+            let cx = request.authority();
             live(cx)?;
-            let HeadRead::Present(receipt) =
-                AsyncAuthorityStore::read_head(&self.authority, cx, &self.head_key).await?
-            else {
-                break;
-            };
-            let authenticated =
-                AsyncAuthorityStore::authenticate_head_receipt(&self.authority, cx, &receipt)
-                    .await?;
-            let expected = authenticated.receipt().token();
-            let cumulative = match collect(
-                &self.authority,
-                cx,
-                &self.head_key,
-                &authenticated,
-                Some(&self.outcome_checkpoint_fabric),
-            )
-            .await
-            {
-                Ok(cumulative) => cumulative,
-                Err(
-                    error @ (OutcomeFailure::ReplayBoundExceeded { .. }
-                    | OutcomeFailure::StreamBodyMissing { .. }),
-                ) => {
-                    // A recent terminal decision can remain reachable even
-                    // when older history cannot establish a complete set.
-                    // Recover only that terminal fact; a shorter replay must
-                    // never turn incomplete evidence into proof of absence.
-                    return match self.replay_outcome_in(request, transaction_id).await? {
-                        decided @ OutcomeLookup::Decided(_) => Ok(decided),
-                        OutcomeLookup::Undecided => Err(error),
-                    };
+            for _ in 0..MAX_OUTCOME_HEAD_RETRIES {
+                live(cx)?;
+                let HeadRead::Present(receipt) =
+                    AsyncAuthorityStore::read_head(&self.authority, cx, &self.head_key).await?
+                else {
+                    break;
+                };
+                let authenticated =
+                    AsyncAuthorityStore::authenticate_head_receipt(&self.authority, cx, &receipt)
+                        .await?;
+                let expected = authenticated.receipt().token();
+                let cumulative = match collect(
+                    &self.authority,
+                    cx,
+                    &self.head_key,
+                    &authenticated,
+                    Some(&self.outcome_checkpoint_fabric),
+                )
+                .await
+                {
+                    Ok(cumulative) => cumulative,
+                    Err(
+                        error @ (OutcomeFailure::ReplayBoundExceeded { .. }
+                        | OutcomeFailure::StreamBodyMissing { .. }),
+                    ) => {
+                        // A recent terminal decision can remain reachable even
+                        // when older history cannot establish a complete set.
+                        // Recover only that terminal fact; a shorter replay must
+                        // never turn incomplete evidence into proof of absence.
+                        return match self.replay_outcome_in(request, transaction_id).await? {
+                            decided @ OutcomeLookup::Decided(_) => Ok(decided),
+                            OutcomeLookup::Undecided => Err(error),
+                        };
+                    }
+                    Err(error) => return Err(error),
+                };
+                // The capsule supplies a hint, while collection selects its own
+                // current head. Replan if publication moved that selection.
+                if cumulative.observed() != expected {
+                    continue;
                 }
-                Err(error) => return Err(error),
-            };
-            // The capsule supplies a hint, while collection selects its own
-            // current head. Replan if publication moved that selection.
-            if cumulative.observed() != expected {
-                continue;
+                let outcome = resolve_outcome_with_cumulative_async(
+                    &self.authority,
+                    cx,
+                    &self.head_key,
+                    expected,
+                    self.tenant_id,
+                    self.repository_id,
+                    transaction_id,
+                    &cumulative,
+                )
+                .await?;
+                live(cx)?;
+                if let Some(outcome) = outcome {
+                    return Ok(outcome);
+                }
             }
-            let outcome = resolve_outcome_with_cumulative_async(
-                &self.authority,
-                cx,
-                &self.head_key,
-                expected,
-                self.tenant_id,
-                self.repository_id,
-                transaction_id,
-                &cumulative,
-            )
-            .await?;
-            live(cx)?;
-            if let Some(outcome) = outcome {
-                return Ok(outcome);
-            }
-        }
-        self.replay_outcome_in(request, transaction_id).await
+            self.replay_outcome_in(request, transaction_id).await
+        })
+        .await
     }
 
     /// Preserve the ordinary replay's conflict and cancellation behavior while

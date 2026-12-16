@@ -67,14 +67,14 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    select_bounded(
+    Box::pin(select_bounded(
         store,
         cx,
         current,
         requested,
         MAX_SNAPSHOT_TRANSITIONS,
         cancelled,
-    )
+    ))
     .await
 }
 

@@ -32,21 +32,25 @@ impl OneNode {
         request: &NodeRequestContext,
         expected_head: Option<RepositoryAuthorityHeadId>,
     ) -> Result<EventReadBasis, ForgeEventReadRefusal> {
-        let cancelled = || !workspace_request_live(request);
-        checkpoint(&cancelled)?;
-        admits_read(self.cell_state(), ReadMode::Current).map_err(ForgeEventReadRefusal::Cell)?;
-        read_basis(
-            &self.authority,
-            request.authority(),
-            &self.head_key,
-            Binding {
-                repository: self.repository_id,
-                incarnation: self.repository_incarnation_id(),
-                format: self.object_format,
-            },
-            expected_head,
-            &cancelled,
-        )
+        Box::pin(async move {
+            let cancelled = || !workspace_request_live(request);
+            checkpoint(&cancelled)?;
+            admits_read(self.cell_state(), ReadMode::Current)
+                .map_err(ForgeEventReadRefusal::Cell)?;
+            read_basis(
+                &self.authority,
+                request.authority(),
+                &self.head_key,
+                Binding {
+                    repository: self.repository_id,
+                    incarnation: self.repository_incarnation_id(),
+                    format: self.object_format,
+                },
+                expected_head,
+                &cancelled,
+            )
+            .await
+        })
         .await
     }
 }

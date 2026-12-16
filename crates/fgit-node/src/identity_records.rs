@@ -175,52 +175,55 @@ impl OneNode {
         request: &NodeRequestContext,
         expected_head: Option<RepositoryAuthorityHeadId>,
     ) -> Result<PublicationBasis, NodeReceiveTransportRefusal> {
-        checkpoint(request)?;
-        admits_read(self.cell_state(), ReadMode::Current)
-            .map_err(NodeReceiveTransportRefusal::CellState)?;
-        let current = self
-            .authenticate_authority_head_in(request)
-            .await
-            .map_err(|_| refused(RefusalCode::AuthorityReceiptStale))?;
-        let current_body = current
-            .body()
-            .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
-        let current_head_id = fgit_authority::authority_head_identity(&current_body)
-            .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
-        let current_basis = PublicationBasis::new(current_head_id, current_body);
-        let Some(wanted) = expected_head else {
-            return Ok(current_basis);
-        };
-        if current_basis.id() == wanted {
-            return Ok(current_basis);
-        }
-        let mut successor = current_basis.body().clone();
-        let mut walked = 0_usize;
-        loop {
+        Box::pin(async move {
             checkpoint(request)?;
-            let predecessor = match crate::capsule_history::predecessor_in(
-                &self.authority,
-                request.authority(),
-                &successor,
-                &mut walked,
-                &|| checkpoint(request).is_err(),
-            )
-            .await
-            {
-                Ok(crate::capsule_history::HistoryStep::Genesis) => {
-                    return Err(refused(RefusalCode::AuthorityReceiptStale));
-                }
-                Ok(
-                    crate::capsule_history::HistoryStep::Checkpoint { predecessor, .. }
-                    | crate::capsule_history::HistoryStep::Decision { predecessor, .. },
-                ) => predecessor,
-                Err(_) => return Err(refused(RefusalCode::AuthorityReceiptStale)),
+            admits_read(self.cell_state(), ReadMode::Current)
+                .map_err(NodeReceiveTransportRefusal::CellState)?;
+            let current = self
+                .authenticate_authority_head_in(request)
+                .await
+                .map_err(|_| refused(RefusalCode::AuthorityReceiptStale))?;
+            let current_body = current
+                .body()
+                .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
+            let current_head_id = fgit_authority::authority_head_identity(&current_body)
+                .map_err(|_| refused(RefusalCode::EvidenceInvalid))?;
+            let current_basis = PublicationBasis::new(current_head_id, current_body);
+            let Some(wanted) = expected_head else {
+                return Ok(current_basis);
             };
-            if predecessor.id() == wanted {
-                return Ok(predecessor);
+            if current_basis.id() == wanted {
+                return Ok(current_basis);
             }
-            successor = predecessor.body().clone();
-        }
+            let mut successor = current_basis.body().clone();
+            let mut walked = 0_usize;
+            loop {
+                checkpoint(request)?;
+                let predecessor = match crate::capsule_history::predecessor_in(
+                    &self.authority,
+                    request.authority(),
+                    &successor,
+                    &mut walked,
+                    &|| checkpoint(request).is_err(),
+                )
+                .await
+                {
+                    Ok(crate::capsule_history::HistoryStep::Genesis) => {
+                        return Err(refused(RefusalCode::AuthorityReceiptStale));
+                    }
+                    Ok(
+                        crate::capsule_history::HistoryStep::Checkpoint { predecessor, .. }
+                        | crate::capsule_history::HistoryStep::Decision { predecessor, .. },
+                    ) => predecessor,
+                    Err(_) => return Err(refused(RefusalCode::AuthorityReceiptStale)),
+                };
+                if predecessor.id() == wanted {
+                    return Ok(predecessor);
+                }
+                successor = predecessor.body().clone();
+            }
+        })
+        .await
     }
 
     /// Admit a canonical principal token lifecycle transition (`Create`,

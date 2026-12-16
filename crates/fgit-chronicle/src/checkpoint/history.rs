@@ -104,65 +104,68 @@ pub async fn read_history_step_async<S>(
 where
     S: AsyncAuthorityStore + ?Sized,
 {
-    live(is_cancelled)?;
-    let Some(predecessor_id) = successor.predecessor_head_id else {
-        return if successor.decision_tail_id.is_none() {
-            Ok(HistoryStep::Genesis)
-        } else {
-            Err(HistoryStepRefusal::UnboundHead)
+    Box::pin(async move {
+        live(is_cancelled)?;
+        let Some(predecessor_id) = successor.predecessor_head_id else {
+            return if successor.decision_tail_id.is_none() {
+                Ok(HistoryStep::Genesis)
+            } else {
+                Err(HistoryStepRefusal::UnboundHead)
+            };
         };
-    };
-    // Every non-genesis edge is either a decision (the successor names its
-    // decision tail) or a checkpoint (the successor names its capsule). A head
-    // that names a predecessor but neither is structurally unbound; refuse it
-    // before reading anything, rather than reporting whichever predecessor
-    // read happens to fail first.
-    if successor.decision_tail_id.is_none() && successor.last_checkpoint_id.is_none() {
-        return Err(HistoryStepRefusal::UnboundHead);
-    }
-    let limit = maximum_steps.min(MAX_REPLAY_BATCHES);
-    if *walked >= limit {
-        return Err(HistoryStepRefusal::BoundExceeded { limit });
-    }
-    *walked += 1;
-    let read = read_authority_head_body_async(store, cx, predecessor_id).await;
-    live(is_cancelled)?;
-    let predecessor = read.map_err(|error| HistoryStepRefusal::Body(Box::new(error)))?;
-    let basis = PublicationBasis::new(predecessor_id, predecessor);
+        // Every non-genesis edge is either a decision (the successor names its
+        // decision tail) or a checkpoint (the successor names its capsule). A head
+        // that names a predecessor but neither is structurally unbound; refuse it
+        // before reading anything, rather than reporting whichever predecessor
+        // read happens to fail first.
+        if successor.decision_tail_id.is_none() && successor.last_checkpoint_id.is_none() {
+            return Err(HistoryStepRefusal::UnboundHead);
+        }
+        let limit = maximum_steps.min(MAX_REPLAY_BATCHES);
+        if *walked >= limit {
+            return Err(HistoryStepRefusal::BoundExceeded { limit });
+        }
+        *walked += 1;
+        let read = read_authority_head_body_async(store, cx, predecessor_id).await;
+        live(is_cancelled)?;
+        let predecessor = read.map_err(|error| HistoryStepRefusal::Body(Box::new(error)))?;
+        let basis = PublicationBasis::new(predecessor_id, predecessor);
 
-    if successor.decision_tail_id == basis.body().decision_tail_id {
-        let capsule_id = successor.last_checkpoint_id.ok_or_else(|| {
-            HistoryStepRefusal::Checkpoint(Box::new(
-                CheckpointTransitionRefusal::CheckpointNotAdvanced,
-            ))
-        })?;
-        let key = body_key_for_id(capsule_id.as_internal_object_id())
-            .map_err(|error| HistoryStepRefusal::Body(Box::new(error.into())))?;
-        let read = store.read_immutable(cx, &key).await;
+        if successor.decision_tail_id == basis.body().decision_tail_id {
+            let capsule_id = successor.last_checkpoint_id.ok_or_else(|| {
+                HistoryStepRefusal::Checkpoint(Box::new(
+                    CheckpointTransitionRefusal::CheckpointNotAdvanced,
+                ))
+            })?;
+            let key = body_key_for_id(capsule_id.as_internal_object_id())
+                .map_err(|error| HistoryStepRefusal::Body(Box::new(error.into())))?;
+            let read = store.read_immutable(cx, &key).await;
+            live(is_cancelled)?;
+            let ImmutableRead::Present(bytes) = read.map_err(HistoryStepRefusal::Authority)? else {
+                return Err(HistoryStepRefusal::CapsuleAbsent(capsule_id));
+            };
+            let capsule = verified_checkpoint_successor(&basis, successor, &bytes)
+                .map_err(|error| HistoryStepRefusal::Checkpoint(Box::new(error)))?;
+            live(is_cancelled)?;
+            return Ok(HistoryStep::Checkpoint {
+                predecessor: basis,
+                capsule: Box::new(capsule),
+            });
+        }
+
+        let batch_id = successor
+            .decision_tail_id
+            .ok_or(HistoryStepRefusal::UnboundHead)?;
+        let read = read_decision_batch_body_async(store, cx, batch_id).await;
         live(is_cancelled)?;
-        let ImmutableRead::Present(bytes) = read.map_err(HistoryStepRefusal::Authority)? else {
-            return Err(HistoryStepRefusal::CapsuleAbsent(capsule_id));
-        };
-        let capsule = verified_checkpoint_successor(&basis, successor, &bytes)
-            .map_err(|error| HistoryStepRefusal::Checkpoint(Box::new(error)))?;
+        let batch = read.map_err(|error| HistoryStepRefusal::Body(Box::new(error)))?;
+        verify_pair(&CryptoBodyIdentity, &basis, &batch, successor)
+            .map_err(HistoryStepRefusal::Decision)?;
         live(is_cancelled)?;
-        return Ok(HistoryStep::Checkpoint {
+        Ok(HistoryStep::Decision {
             predecessor: basis,
-            capsule: Box::new(capsule),
-        });
-    }
-
-    let batch_id = successor
-        .decision_tail_id
-        .ok_or(HistoryStepRefusal::UnboundHead)?;
-    let read = read_decision_batch_body_async(store, cx, batch_id).await;
-    live(is_cancelled)?;
-    let batch = read.map_err(|error| HistoryStepRefusal::Body(Box::new(error)))?;
-    verify_pair(&CryptoBodyIdentity, &basis, &batch, successor)
-        .map_err(HistoryStepRefusal::Decision)?;
-    live(is_cancelled)?;
-    Ok(HistoryStep::Decision {
-        predecessor: basis,
-        batch,
+            batch,
+        })
     })
+    .await
 }

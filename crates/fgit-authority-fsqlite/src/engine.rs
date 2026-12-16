@@ -291,20 +291,24 @@ impl FsqliteAuthorityStore {
         Caps: cap::SubsetOf<cap::All>,
         cap::None: cap::SubsetOf<Caps>,
     {
-        let connection = AsyncConnection::open(cx, path)
-            .await
-            .map_err(|error| EngineError::from(&error))?;
+        let path = path.into();
+        Box::pin(async move {
+            let connection = AsyncConnection::open(cx, path)
+                .await
+                .map_err(|error| EngineError::from(&error))?;
 
-        let store = Self {
-            connection,
-            operations: OperationGate::new(),
-            instance,
-            limits,
-            bodies: BodyCache::new(),
-            contention_retry,
-        };
-        let instance = store.establish(cx, instance).await?;
-        Ok(Self { instance, ..store })
+            let store = Self {
+                connection,
+                operations: OperationGate::new(),
+                instance,
+                limits,
+                bodies: BodyCache::new(),
+                contention_retry,
+            };
+            let instance = store.establish(cx, instance).await?;
+            Ok(Self { instance, ..store })
+        })
+        .await
     }
 
     /// Apply the DDL and read or create the identity row.

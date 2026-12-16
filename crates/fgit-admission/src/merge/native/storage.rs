@@ -167,14 +167,17 @@ where
     S: AsyncAuthorityStore + ?Sized,
     C: Fn() -> bool + Sync,
 {
-    if cancelled() {
-        return Err(unavailable(RefusalCode::CancellationInProgress));
-    }
-    let root_layout = resolve_forge_position_layout(store, cx, basis).await?;
-    if cancelled() {
-        return Err(unavailable(RefusalCode::CancellationInProgress));
-    }
-    load_forge_positions_for_layout_in(store, cx, basis, root_layout, cancelled).await
+    Box::pin(async move {
+        if cancelled() {
+            return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
+        let root_layout = resolve_forge_position_layout(store, cx, basis).await?;
+        if cancelled() {
+            return Err(unavailable(RefusalCode::CancellationInProgress));
+        }
+        load_forge_positions_for_layout_in(store, cx, basis, root_layout, cancelled).await
+    })
+    .await
 }
 
 /// Load the exact selected forge-position frontier under an explicitly
