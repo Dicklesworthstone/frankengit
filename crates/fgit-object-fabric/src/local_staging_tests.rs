@@ -84,7 +84,7 @@ fn active_custody_survives_close_sync_handoff_and_independently_opened_fabrics()
     assert!(sweep(&reopened, true).active_owners);
 
     let second = fabric.fresh_stage().unwrap();
-    assert!(Arc::ptr_eq(&first._staging_lease, &second._staging_lease));
+    assert!(Arc::ptr_eq(&first.staging_lease, &second.staging_lease));
     drop(first);
     assert!(!first_path.exists());
     assert!(sweep(&reopened, true).active_owners);

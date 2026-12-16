@@ -11,8 +11,10 @@ use preparation::{
 };
 
 #[path = "../src/preparation/queue_prefix/tests/support.rs"]
-mod support;
-use support::*;
+pub mod support;
+use support::{
+    MERGED_FIRST, MERGED_SECOND, MERGED_THIRD, Source, commit_body, files, fixture, metadata,
+};
 
 const FORMATS: [GitHashAlgorithm; 2] = [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256];
 const COMPACT: MergeProfile = MergeProfile::CompactPathMergeV1;

@@ -79,7 +79,7 @@ impl Read for Generated {
 }
 fn generated_object(size: u64) -> LfsObject {
     let mut hash = Sha256Hasher::new();
-    let chunk = [0x9d; CHUNK];
+    let chunk = vec![0x9d; CHUNK];
     let mut remaining = size;
     while remaining != 0 {
         let count = (remaining as usize).min(chunk.len());
@@ -110,7 +110,7 @@ fn put(store: &LfsStore, object: LfsObject) -> ArtifactPut {
 }
 fn verify_reader(reader: &mut impl Read, expected: LfsObject) {
     // Deliberately larger than the reader's advertised per-read envelope.
-    let mut chunk = [0_u8; CHUNK * 2];
+    let mut chunk = vec![0_u8; CHUNK * 2];
     let mut count = 0_u64;
     let mut hash = Sha256Hasher::new();
     loop {
@@ -241,7 +241,7 @@ fn cancellation_after_verification_cannot_be_reset_on_the_same_reader() {
     let live = || running.get();
     let op = ArtifactOperation::new(MAX_OBJECT_BYTES, Duration::from_secs(60), &live).unwrap();
     let mut reader = store.open_verified(object, &op).unwrap();
-    let mut chunk = [0; CHUNK];
+    let mut chunk = vec![0; CHUNK];
     assert_eq!(reader.read(&mut chunk).unwrap(), CHUNK);
     running.set(false);
     assert_eq!(

@@ -155,7 +155,7 @@ fn existing_pull_request_batches_keep_their_exact_canonical_bytes() {
     }
 }
 
-fn closed_pull_request() -> ForgeEvent {
+const fn closed_pull_request() -> ForgeEvent {
     ForgeEvent {
         aggregate: AggregateId::PullRequest(pull_request()),
         version: version(),
@@ -165,7 +165,7 @@ fn closed_pull_request() -> ForgeEvent {
 
 /// Removing the same member gives both native events equal-width payloads
 /// without assigning a pull-request action to an unrelated aggregate.
-fn membership_events(id: u64) -> [ForgeEvent; 2] {
+const fn membership_events(id: u64) -> [ForgeEvent; 2] {
     let actor = PrincipalId::from_bytes([0x31; 16]);
     let principal = PrincipalId::from_bytes([0x52; 16]);
     [

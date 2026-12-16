@@ -120,12 +120,16 @@ fn add_commit(
     msg: &str,
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
-    for p in &parents {
-        body.push_str(&format!("parent {p}\n"));
+    {
+        use std::fmt::Write as _;
+        for p in &parents {
+            let _ = writeln!(body, "parent {p}");
+        }
+        let _ = writeln!(
+            body,
+            "author Ada <ada@example.com> 1700000000 +0000\ncommitter Ada <ada@example.com> 1700000000 +0000\n\n{msg}"
+        );
     }
-    body.push_str(&format!(
-        "author Ada <ada@example.com> 1700000000 +0000\ncommitter Ada <ada@example.com> 1700000000 +0000\n\n{msg}\n"
-    ));
     let bytes = body.into_bytes();
     let id = git_object_id(format, GitObjectKind::Commit, &bytes);
     repo.commits

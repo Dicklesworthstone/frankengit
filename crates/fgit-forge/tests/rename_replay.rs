@@ -25,7 +25,7 @@ use preparation::{
 use std::collections::BTreeSet;
 
 #[path = "../src/preparation/queue_prefix/tests/support.rs"]
-mod support;
+pub mod support;
 use support::{BASE, FIRST, File, MERGED_FIRST, Source, TARGET, THIRD, metadata};
 
 const EXACT: ReplayProfile = ReplayProfile::ExactRenamesV1;
@@ -91,7 +91,7 @@ fn committer() -> RebaseCommitter {
     }
 }
 
-fn request(target: GitOid, selected: GitOid) -> ReplayRequest {
+const fn request(target: GitOid, selected: GitOid) -> ReplayRequest {
     ReplayRequest {
         direction: ReplayDirection::CherryPick,
         target,
@@ -670,8 +670,9 @@ fn resolved_rebase_keeps_original_recipe_bindings_and_every_earlier_parent_depen
 
 #[test]
 fn ambiguous_divergent_deleted_occupied_and_attribute_moves_never_fall_back() {
+    type AmbiguousMoveCase<'a> = (Vec<File<'a>>, Vec<File<'a>>, Vec<File<'a>>, u8);
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
-        let cases: Vec<(Vec<File<'_>>, Vec<File<'_>>, Vec<File<'_>>, u8)> = vec![
+        let cases: Vec<AmbiguousMoveCase<'_>> = vec![
             (
                 vec![(b"old", b"base", 0o100644)],
                 vec![(b"left", b"base", 0o100644)],

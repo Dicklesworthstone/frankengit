@@ -14,7 +14,7 @@ const RECORD: usize = 40;
 const CHUNK: usize = 64 * 1024;
 type Records = Vec<(LfsObject, Vec<u8>)>;
 
-fn source(format: GitHashAlgorithm) -> SourceIdentity {
+const fn source(format: GitHashAlgorithm) -> SourceIdentity {
     SourceIdentity {
         tenant: TenantId::from_bytes([1; 16]),
         repository: RepositoryId::from_bytes([2; 16]),

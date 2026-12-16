@@ -8,10 +8,10 @@ use fgit_types::{GitHashAlgorithm, GitOid};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-pub(super) type File<'a> = (&'a [u8], &'a [u8], u32);
+pub type File<'a> = (&'a [u8], &'a [u8], u32);
 
 #[derive(Clone)]
-pub(super) struct Source {
+pub struct Source {
     pub format: GitHashAlgorithm,
     pub objects: BTreeMap<GitOid, (GitObjectKind, Vec<u8>)>,
     pub commits: BTreeMap<GitOid, CommitInput>,
@@ -24,7 +24,7 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub fn new(format: GitHashAlgorithm) -> Self {
+    pub const fn new(format: GitHashAlgorithm) -> Self {
         Self {
             format,
             objects: BTreeMap::new(),
@@ -203,7 +203,7 @@ impl MergeObjectSource for Source {
     }
 }
 
-pub(super) fn metadata() -> MergeMetadata {
+pub fn metadata() -> MergeMetadata {
     MergeMetadata {
         author: "Queue Author <author@example.invalid>".into(),
         committer: "Queue Committer <committer@example.invalid>".into(),
@@ -212,26 +212,23 @@ pub(super) fn metadata() -> MergeMetadata {
     }
 }
 
-pub(super) const BASE: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
-pub(super) const TARGET: &[u8] = b"ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
-pub(super) const FIRST: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nten\n";
-pub(super) const SECOND: &[u8] = b"one\ntwo\nthree\nFOUR\nfive\nsix\nseven\neight\nnine\nten\n";
-pub(super) const THIRD: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
-pub(super) const MERGED_FIRST: &[u8] =
-    b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nten\n";
-pub(super) const MERGED_SECOND: &[u8] =
-    b"ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\neight\nnine\nten\n";
-pub(super) const MERGED_THIRD: &[u8] =
-    b"ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
+pub const BASE: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+pub const TARGET: &[u8] = b"ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+pub const FIRST: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nten\n";
+pub const SECOND: &[u8] = b"one\ntwo\nthree\nFOUR\nfive\nsix\nseven\neight\nnine\nten\n";
+pub const THIRD: &[u8] = b"one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
+pub const MERGED_FIRST: &[u8] = b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\nnine\nten\n";
+pub const MERGED_SECOND: &[u8] = b"ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\neight\nnine\nten\n";
+pub const MERGED_THIRD: &[u8] = b"ONE\ntwo\nthree\nFOUR\nfive\nsix\nSEVEN\neight\nNINE\nten\n";
 
-pub(super) fn files(text: &[u8]) -> [File<'_>; 2] {
+pub const fn files(text: &[u8]) -> [File<'_>; 2] {
     [
         (b"src/file", text, 0o100644),
         (b"stable/unchanged", b"borrow this subtree\n", 0o100644),
     ]
 }
 
-pub(super) fn fixture(format: GitHashAlgorithm) -> (Source, GitOid, GitOid, [GitOid; 3]) {
+pub fn fixture(format: GitHashAlgorithm) -> (Source, GitOid, GitOid, [GitOid; 3]) {
     let mut source = Source::new(format);
     let base = source.write_commit(&files(BASE), &[], "base");
     let target = source.write_commit(&files(TARGET), &[base], "target");
@@ -241,7 +238,7 @@ pub(super) fn fixture(format: GitHashAlgorithm) -> (Source, GitOid, GitOid, [Git
     (source, base, target, [first, second, third])
 }
 
-pub(super) fn commit_body(
+pub fn commit_body(
     tree: GitOid,
     target: GitOid,
     incoming: GitOid,

@@ -474,7 +474,7 @@ fn execute_bisection_refuses_missing_position_corrupt_snapshot_and_ambiguous_ran
     ));
 
     // 6. AmbiguousRange (atomic batch containing decisions 2 and 3; probing seq 2 refuses).
-    let mut atomic = base_history.clone();
+    let mut atomic = base_history;
     let batch3 = atomic.remove(2);
     atomic[1].batch.decisions.extend(batch3.batch.decisions);
     let ambiguous = run(&atomic, &[], range(1, 4), linear);
@@ -648,7 +648,7 @@ fn declared_monotone_over_random_and_multi_flip_histories_documents_conditional_
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                (state & 3) == 0
+                state.trailing_zeros() >= 2
             })
             .collect();
         patterns.push(seq_bits);

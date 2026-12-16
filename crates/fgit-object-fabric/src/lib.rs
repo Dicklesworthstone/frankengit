@@ -2533,7 +2533,7 @@ mod tests {
     #[test]
     fn microsegment_index_open_from_reader_matches_full_reader_and_refuses_tampering() {
         let mut builder = MicrosegmentBuilder::new(&CryptoDigest, limits());
-        for tag in [b'a', b'b', b'c'] {
+        for tag in *b"abc" {
             builder
                 .push(SegmentRecordInput {
                     envelope: envelope(tag),

@@ -93,7 +93,7 @@ impl AuthenticatedAgentCredential {
 
     /// Checks the requested explicit flag(s), without interpreting an unknown
     /// flag as a broader permission. This is a ceiling, not publication consent.
-    pub fn authorize(&self, operation: u32) -> Result<(), AgentCredentialRefusal> {
+    pub const fn authorize(&self, operation: u32) -> Result<(), AgentCredentialRefusal> {
         if self.grant.permits(operation) {
             Ok(())
         } else {

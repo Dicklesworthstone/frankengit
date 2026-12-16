@@ -97,19 +97,19 @@ fn object(bytes: &[u8]) -> LfsObject {
         size: bytes.len() as u64,
     }
 }
-fn principal() -> PrincipalId {
+const fn principal() -> PrincipalId {
     PrincipalId::from_bytes([7; 16])
 }
 fn operation() -> ArtifactOperation<'static> {
     ArtifactOperation::new(MAX_OBJECT_BYTES, Duration::from_secs(30), &|| true).unwrap()
 }
-fn partial(offset: u64) -> UploadState {
+const fn partial(offset: u64) -> UploadState {
     UploadState {
         offset,
         complete: false,
     }
 }
-fn complete(offset: u64) -> UploadState {
+const fn complete(offset: u64) -> UploadState {
     UploadState {
         offset,
         complete: true,

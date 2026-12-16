@@ -104,7 +104,7 @@ struct StageFile {
     file: Option<File>,
     // Independent of the data descriptor: close() and the sync-worker handoff
     // must not make a live, unpublished placement look abandoned to cleanup.
-    _staging_lease: Arc<staging::StageLease>,
+    staging_lease: Arc<staging::StageLease>,
 }
 
 impl StageFile {
@@ -112,7 +112,7 @@ impl StageFile {
         Self {
             path,
             file: Some(file),
-            _staging_lease: staging_lease,
+            staging_lease,
         }
     }
 
@@ -157,6 +157,7 @@ impl StageFile {
 
 impl Drop for StageFile {
     fn drop(&mut self) {
+        let _lease = &self.staging_lease;
         drop(self.file.take());
         let _cleanup = fs::remove_file(&self.path);
     }
@@ -3004,7 +3005,7 @@ mod tests {
                 encoded_length,
                 &crate::fabric::ManifestLimits {
                     max_entries: 0,
-                    ..tight.clone()
+                    ..tight
                 }
             ),
             Err(StoreRefusal::TooManyEntries)
@@ -3015,7 +3016,7 @@ mod tests {
                 encoded_length,
                 &crate::fabric::ManifestLimits {
                     max_namespace_bytes: 0,
-                    ..tight.clone()
+                    ..tight
                 }
             ),
             Err(StoreRefusal::NamespaceTooLarge)

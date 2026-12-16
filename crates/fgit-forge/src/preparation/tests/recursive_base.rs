@@ -289,7 +289,11 @@ fn three_bases_use_all_virtual_parents_and_are_independent_of_parent_order() {
                 tree: comparison
             })
         );
-        let permuted = source.store_commit(right_tree, &[b, a, c], "same tree different parents");
+        let permuted = source.store_commit(
+            right_tree,
+            &[merge_b, merge_a, merge_c],
+            "same tree different parents",
+        );
         let repeated = clean(recursive(
             &source,
             target,
