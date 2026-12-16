@@ -40,9 +40,38 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             "staging/tmp-1": "staging",
             "staging-owner-v1.lock": "staging",
             "maintenance/scrub.log": "maintenance",
+            ".restore-intent": "maintenance",
+            ".restore-lock": "maintenance",
         }
         for rel, component in expected.items():
             self.assertEqual(al.classify_storage_path(rel), component, rel)
+
+    def test_restore_files_require_exact_names_and_regular_files(self) -> None:
+        for name in (".restore-intent.tmp", ".restore-lock-old", ".restore-unknown"):
+            with self.subTest(name=name), self.assertRaises(al.UnknownStoragePathError):
+                al.classify_storage_path(name)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".restore-lock").mkdir()
+            with self.assertRaises(al.UnknownStoragePathError):
+                al.measure_storage_root(root)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            os.mkfifo(root / ".restore-intent")
+            with self.assertRaises(al.UnknownStoragePathError):
+                al.measure_storage_root(root)
+
+    def test_linked_directories_cannot_hide_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "node"
+            (root / "objects").mkdir(parents=True)
+            alias = Path(td) / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            with self.assertRaises(al.UnknownStoragePathError):
+                al.measure_storage_root(alias)
+            (root / "maintenance").symlink_to(root / "objects", target_is_directory=True)
+            with self.assertRaises(al.UnknownStoragePathError):
+                al.measure_storage_root(root)
 
     def test_planted_unknown_path_fails_next_to_clean_twin(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fg-amp-unit-") as td:

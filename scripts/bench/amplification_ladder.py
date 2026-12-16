@@ -19,19 +19,19 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 SCHEMA = "frankengit.amplification.v1"
 TENANT_HEX = "11111111111111111111111111111111"
@@ -107,6 +107,8 @@ AUTHORITY_EXACT_ROOT_FILES = frozenset(
 )
 OBJECTS_EXACT_ROOT_FILES = frozenset({"object-publication-v1.lock"})
 STAGING_EXACT_ROOT_FILES = frozenset({"staging-owner-v1.lock"})
+# Native restore retains both files after publication for lost-response retries.
+MAINTENANCE_EXACT_ROOT_FILES = frozenset({".restore-intent", ".restore-lock"})
 
 
 class LadderError(Exception):
@@ -153,6 +155,8 @@ def classify_storage_path(rel_path: str) -> str:
             return "objects"
         if top in STAGING_EXACT_ROOT_FILES:
             return "staging"
+        if top in MAINTENANCE_EXACT_ROOT_FILES:
+            return "maintenance"
         raise UnknownStoragePathError(
             f"unclassified root file in FrankenGit storage root: {rel_path}"
         )
@@ -181,6 +185,8 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
     Raises UnknownStoragePathError if any file, symlink, or unknown top-level
     directory appears outside the closed component classifier.
     """
+    if root.is_symlink():
+        raise UnknownStoragePathError(f"unexpected symlink at storage root: {root}")
     if not root.is_dir():
         raise LadderError(f"storage root is not a directory: {root}")
 
@@ -207,23 +213,29 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
         }
     )
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def scan_error(error: OSError) -> None:
+        raise LadderError(f"cannot scan storage directory: {error}") from error
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=scan_error, followlinks=False):
         dp = Path(dirpath)
-        rel_dir = dp.relative_to(root)
-        # Validate top-level subdirectories even if empty so an empty unknown dir fails closed.
-        if rel_dir == Path("."):
-            for dname in sorted(dirnames):
-                if dname not in known_top_dirs:
-                    raise UnknownStoragePathError(
-                        f"unclassified top-level directory in FrankenGit storage root: {dname}"
-                    )
+        # os.walk lists directory symlinks here but never descends into them.
+        for dname in sorted(dirnames):
+            directory = dp / dname
+            if directory.is_symlink():
+                raise UnknownStoragePathError(
+                    f"unexpected symlink in FrankenGit storage root: {directory.relative_to(root)}"
+                )
+            if dp == root and dname not in known_top_dirs:
+                raise UnknownStoragePathError(
+                    f"unclassified top-level directory in FrankenGit storage root: {dname}"
+                )
         for fname in sorted(filenames):
             fpath = dp / fname
             rel = fpath.relative_to(root).as_posix()
             st = os.lstat(fpath)
-            if os.path.islink(fpath):
+            if not stat.S_ISREG(st.st_mode):
                 raise UnknownStoragePathError(
-                    f"unexpected symlink in FrankenGit storage root: {rel}"
+                    f"expected regular file in FrankenGit storage root: {rel}"
                 )
             component = classify_storage_path(rel)
             apparent[component] += int(st.st_size)

@@ -370,11 +370,11 @@ def seed_corpus(corpus: Corpus, dst: Path) -> None:
 
 def measured_store(store: Path) -> dict:
     """Reconcile the ladder's path accounting with the per-inode measurement."""
-    totals = transport.storage_counts(store)
     try:
         parts = ladder.measure_storage_root(store)
     except ladder.LadderError as error:
         raise transport.Incomplete("unclassified storage component") from error
+    totals = transport.storage_counts(store)
     components = {
         name: dict(logical_bytes=part.apparent_bytes, allocated_bytes=part.allocated_bytes,
                    regular_inodes=part.file_count)
@@ -559,15 +559,21 @@ def corpus_tip(git: transport.PinnedGit, git_dir: Path) -> str:
     return tip
 
 
-def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None):
+def clone_observation(git, dst, exchange, expected_tip, expected_oids, *, record=None, replay=None,
+                      writers: dict[str, str] | None = None):
     if dst.exists():
         raise transport.Incomplete("clone destination is not fresh")
     with transport.CloneMeter(exchange, record=record, replay=replay) as meter:
         _, _, _, elapsed = git.run(["clone", "--quiet", meter.url, str(dst)])
     _, _, _, fsck_ms = git.run(["fsck", "--strict", "--full"], cwd=dst)
-    check_corpus_refs(corpus_refs(git, dst / ".git"), expected_tip, cloned=True)
-    if git_all_oids(git, dst / ".git") != expected_oids:
-        raise transport.Incomplete("clone differs from the pinned source closure")
+    listing = corpus_refs(git, dst / ".git")
+    oids = git_all_oids(git, dst / ".git")
+    if writers is not None:
+        check_restored_clone(listing, oids, expected_tip, writers, expected_oids)
+    else:
+        check_corpus_refs(listing, expected_tip, cloned=True)
+        if oids != expected_oids:
+            raise transport.Incomplete("clone differs from the pinned source closure")
     return dict(clone_ms=elapsed, fsck_ms=fsck_ms, requests_detail=meter.messages,
                 client_pack_bytes=transport.pack_bytes(dst / ".git/objects"),
                 **transport.response_totals(meter.messages))
@@ -705,6 +711,7 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
 
     # Only export, verify and restore contribute to recovery time. Every
     # sample has a distinct listener, stop file and pinned client checkout.
+    storage_at_close = measured_store(restored)
     _, out, _, fsck_ms = run_cmd([str(fg_bin), "fsck", str(restored), TENANT_HEX, repo_id,
                                   "--trusted-local", "--object-format", "sha1"])
     audit = parse_json_line(out, "restored node fsck")
@@ -716,17 +723,25 @@ def measure_restore(fg_bin: Path, git: transport.PinnedGit, store: Path, repo_id
     client = clients / f"restored-verify-clone-{iteration}"
     with closing(SmartHttpHarness(fg_bin, restored, TENANT_HEX, repo_id, "sha1", incarnation,
                                   work / f"restored-http-{iteration}")) as srv:
-        git.run(["clone", "--quiet", srv.url, str(client)], authenticated=True, env=git_env())
-        # A subsequent fetch could otherwise repair an incomplete initial clone.
-        check_restored_clone(corpus_refs(git, client / ".git"), git_all_oids(git, client / ".git"),
-                             tip, writers, expected_oids)
-        git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-                cwd=client, authenticated=True, env=git_env())
+        exchange = transport.fg_response(srv.url, TOKEN_HEX)
+        # Verify the first clone before a fetch can repair it. Give each
+        # command its own meter so retries stay with the right operation.
+        clone = clone_observation(git, client, exchange, tip, expected_oids, writers=writers)
+        with transport.CloneMeter(exchange) as meter:
+            git.run(["remote", "set-url", "origin", meter.url], cwd=client)
+            _, _, _, fetch_ms = git.run(["fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+                                        cwd=client, env=git_env())
+        fetch = dict(fetch_ms=fetch_ms, requests_detail=meter.messages, **transport.response_totals(meter.messages))
+        srv.expected_requests = clone["requests"] + fetch["requests"]
         git.run(["fsck", "--strict", "--full"], cwd=client, env=git_env())
         listing = corpus_refs(git, client / ".git")
         oids = git_all_oids(git, client / ".git")
         check_restored_clone(listing, oids, tip, writers, expected_oids)
+    # Capture the cost of reopening and serving only after the server drains.
+    storage_after_readback = measured_store(restored)
     return {"pass": pass_idx, "iteration": iteration, "archive_bytes": size, "sha256": archive_sha,
+            "storage_at_close": storage_at_close, "storage_after_readback": storage_after_readback,
+            "clone": clone, "fetch": fetch,
             "head_generation": audit["authority_generation"], "objects": len(oids), "refs": audit["references_checked"],
             "refs_sha256": hashlib.sha256(listing.encode()).hexdigest(),
             "oids_sha256": hashlib.sha256("\n".join(sorted(oids)).encode()).hexdigest(),

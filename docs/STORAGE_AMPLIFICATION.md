@@ -25,7 +25,11 @@ A fresh storage root is initialized (`fg init`), imported with the largest bound
 | `derived_index` | `derived-index-store/**` (lexical search index), `derived-index-generations/**` (graph index) |
 | `received_pack_cache` | `received-pack-cache/**` |
 | `staging` | `staging/**`, `quarantine/**`, `staging-owner-v1.lock` |
-| `maintenance` | `maintenance/**`, `repair/**`, `raptorq/**` |
+| `maintenance` | `maintenance/**`, `repair/**`, `raptorq/**`, `.restore-intent`, `.restore-lock` |
+
+Native restore retains the [intent and lock](RESUMABLE_SOURCE_RECOVERY.md#what-can-resume) for retries. PERF-009 records `storage_at_close` before opening the restored store for inspection and `storage_after_readback` after native fsck, clone, fetch and server shutdown. Both snapshots count the retained files and report cache bytes separately. Filesystem allocation can change between observations even for unchanged logical contents.
+
+The `clone` and `fetch` records separate HTTP response bytes by operation and reconcile the combined request count with the server drain receipt. These diagnostics are outside recovery time and leave the PERF-010 import baseline unchanged.
 
 Any unrecognized file, symlink, or top-level directory aborts the measurement fail-closed (exit code 2), so new on-disk state cannot silently evade accounting.
 

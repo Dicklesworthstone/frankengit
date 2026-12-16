@@ -419,6 +419,28 @@ class PerfTargetsUnitTests(unittest.TestCase):
             with self.assertRaisesRegex(transport.Incomplete, "reconcile"):
                 pt.measured_store(store)
 
+    def test_restored_store_charges_resume_files_separately_from_pack_cache(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root)
+            intent = store / ".restore-intent"
+            intent.write_bytes(b"FGRES001" + bytes(40))
+            lock = store / ".restore-lock"
+            lock.touch()
+            fresh = pt.measured_store(store)
+            retained = fresh["components"]["maintenance"]
+            allocated = (intent.stat().st_blocks + lock.stat().st_blocks) * 512
+            self.assertEqual(retained, dict(logical_bytes=48, regular_inodes=2, allocated_bytes=allocated))
+            cache = store / "received-pack-cache"
+            cache.mkdir()
+            (cache / "slot.rpack").write_bytes(b"pack")
+            served = pt.measured_store(store)
+            self.assertEqual(served["components"]["maintenance"], retained)
+            self.assertEqual(served["logical_bytes"] - fresh["logical_bytes"], 4)
+            self.assertEqual(served["components"]["received_pack_cache"]["logical_bytes"], 4)
+            (store / ".restore-lock.tmp").touch()
+            with self.assertRaisesRegex(transport.Incomplete, "unclassified"):
+                pt.measured_store(store)
+
     def test_store_rejects_unaccounted_paths_and_links(self):
         for kind in ("directory", "file", "symlink"):
             with tempfile.TemporaryDirectory() as root:
