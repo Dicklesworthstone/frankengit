@@ -1667,81 +1667,92 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         Self::limits(self)
     }
 
-    async fn put_if_absent(
+    fn put_if_absent(
         &self,
         cx: &Self::Context,
         key: &ImmutableKey,
         body: &[u8],
-    ) -> Result<PutOutcome, AuthorityFailure> {
-        with_transient_retry!(self, cx, Self::put_if_absent(self, cx, key, body))
-    }
-
-    async fn put_if_absent_batch(
-        &self,
-        cx: &Self::Context,
-        entries: &[(ImmutableKey, Vec<u8>)],
-    ) -> Result<Vec<PutOutcome>, fgit_authority::ImmutableBatchFailure> {
-        fgit_authority::validate_immutable_batch(entries, self.limits)?;
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Retry one complete transaction from a fresh snapshot. An interrupted
-        // native batch exposes no individually settled prefix: its COMMIT may
-        // have executed, so the caller must reconcile every requested key.
-        with_transient_retry!(self, cx, self.put_batch_once(cx, entries)).map_err(|source| {
-            fgit_authority::ImmutableBatchFailure::Interrupted {
-                completed: 0,
-                source,
-            }
+    ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
+        Box::pin(async move {
+            with_transient_retry!(self, cx, Self::put_if_absent(self, cx, key, body))
         })
     }
 
-    async fn read_immutable(
+    fn put_if_absent_batch(
+        &self,
+        cx: &Self::Context,
+        entries: &[(ImmutableKey, Vec<u8>)],
+    ) -> impl Future<Output = Result<Vec<PutOutcome>, fgit_authority::ImmutableBatchFailure>> + Send
+    {
+        Box::pin(async move {
+            fgit_authority::validate_immutable_batch(entries, self.limits)?;
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Retry one complete transaction from a fresh snapshot. An interrupted
+            // native batch exposes no individually settled prefix: its COMMIT may
+            // have executed, so the caller must reconcile every requested key.
+            with_transient_retry!(self, cx, self.put_batch_once(cx, entries)).map_err(|source| {
+                fgit_authority::ImmutableBatchFailure::Interrupted {
+                    completed: 0,
+                    source,
+                }
+            })
+        })
+    }
+
+    fn read_immutable(
         &self,
         cx: &Self::Context,
         key: &ImmutableKey,
-    ) -> Result<ImmutableRead, AuthorityFailure> {
-        with_transient_retry!(self, cx, Self::read_immutable(self, cx, key))
+    ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
+        Box::pin(
+            async move { with_transient_retry!(self, cx, Self::read_immutable(self, cx, key)) },
+        )
     }
 
-    async fn initialize_head(
+    fn initialize_head(
         &self,
         cx: &Self::Context,
         key: &HeadKey,
         generation: HeadGeneration,
         body: &[u8],
-    ) -> Result<HeadInit, AuthorityFailure> {
-        with_transient_retry!(
-            self,
-            cx,
-            Self::initialize_head(self, cx, key, generation, body)
-        )
+    ) -> impl Future<Output = Result<HeadInit, AuthorityFailure>> + Send {
+        Box::pin(async move {
+            with_transient_retry!(
+                self,
+                cx,
+                Self::initialize_head(self, cx, key, generation, body)
+            )
+        })
     }
 
-    async fn read_head(
+    fn read_head(
         &self,
         cx: &Self::Context,
         key: &HeadKey,
-    ) -> Result<HeadRead, AuthorityFailure> {
-        with_transient_retry!(self, cx, Self::read_head(self, cx, key))
+    ) -> impl Future<Output = Result<HeadRead, AuthorityFailure>> + Send {
+        Box::pin(async move { with_transient_retry!(self, cx, Self::read_head(self, cx, key)) })
     }
 
-    async fn compare_exchange_head(
+    fn compare_exchange_head(
         &self,
         cx: &Self::Context,
         key: &HeadKey,
         expected: AuthorityVersionToken,
         new_generation: HeadGeneration,
         new_body: &[u8],
-    ) -> Result<CasOutcome, AuthorityFailure> {
-        with_transient_retry!(
-            self,
-            cx,
-            Self::compare_exchange_head(self, cx, key, expected, new_generation, new_body)
-        )
+    ) -> impl Future<Output = Result<CasOutcome, AuthorityFailure>> + Send {
+        Box::pin(async move {
+            with_transient_retry!(
+                self,
+                cx,
+                Self::compare_exchange_head(self, cx, key, expected, new_generation, new_body)
+            )
+        })
     }
 
-    async fn publish_head_with_outcomes(
+    fn publish_head_with_outcomes(
         &self,
         cx: &Self::Context,
         key: &HeadKey,
@@ -1750,29 +1761,33 @@ impl AsyncAuthorityStore for FsqliteAuthorityStore {
         new_body: &[u8],
         outcomes: &[(ImmutableKey, Vec<u8>)],
         witness: &DuplicateAbsenceWitness,
-    ) -> Result<CasOutcome, AuthorityFailure> {
-        with_transient_retry!(
-            self,
-            cx,
-            Self::publish_head_with_outcomes(
+    ) -> impl Future<Output = Result<CasOutcome, AuthorityFailure>> + Send {
+        Box::pin(async move {
+            with_transient_retry!(
                 self,
                 cx,
-                key,
-                expected,
-                new_generation,
-                new_body,
-                outcomes,
-                witness,
+                Self::publish_head_with_outcomes(
+                    self,
+                    cx,
+                    key,
+                    expected,
+                    new_generation,
+                    new_body,
+                    outcomes,
+                    witness,
+                )
             )
-        )
+        })
     }
 
-    async fn authenticate_head_receipt(
+    fn authenticate_head_receipt(
         &self,
         cx: &Self::Context,
         receipt: &HeadReadReceipt,
-    ) -> Result<AuthenticatedHead, AuthorityFailure> {
-        with_transient_retry!(self, cx, Self::authenticate_head_receipt(self, cx, receipt))
+    ) -> impl Future<Output = Result<AuthenticatedHead, AuthorityFailure>> + Send {
+        Box::pin(async move {
+            with_transient_retry!(self, cx, Self::authenticate_head_receipt(self, cx, receipt))
+        })
     }
 }
 
