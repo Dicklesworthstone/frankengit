@@ -2334,7 +2334,7 @@ impl PartialEq for CumulativeOutcomes {
 impl Eq for CumulativeOutcomes {}
 
 impl CumulativeOutcomes {
-    fn from_collected(
+    const fn from_collected(
         observed: AuthorityVersionToken,
         entries: Vec<(TxId, TerminalOutcome)>,
     ) -> Self {

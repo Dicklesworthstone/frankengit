@@ -241,7 +241,7 @@ fn identified_configuration(
 
 /// Select only the layout shared by historical and incarnation-aware configurations.
 /// A missing slot stays distinct until the verifier or proof producer applies its policy.
-pub(super) fn selected_root_layout(
+pub fn selected_root_layout(
     read: ImmutableRead,
     requested_root: &Digest,
 ) -> Result<Option<RootLayoutVersion>, OutcomeFailure> {
