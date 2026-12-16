@@ -98,7 +98,7 @@ impl AuthenticatedCanonicalToken {
     /// the principal authenticated by this canonical token. Only verified
     /// canonical tokens can obtain non-operator provenance outside `fgit-node`.
     #[must_use]
-    pub fn receive_session(&self, idempotency_key: IdempotencyKey) -> LoopbackReceiveSession {
+    pub const fn receive_session(&self, idempotency_key: IdempotencyKey) -> LoopbackReceiveSession {
         LoopbackReceiveSession::Authenticated(
             AuthenticatedReceiveSession::new(self.principal, idempotency_key)
                 .with_authentication(AdmissionAuthentication::HttpToken),
@@ -138,7 +138,7 @@ fn checkpoint(request: &NodeRequestContext) -> Result<(), NodeReceiveTransportRe
     }
 }
 
-pub(crate) fn token_operations_for_scopes(scopes: &[String]) -> Vec<TokenOperation> {
+pub fn token_operations_for_scopes(scopes: &[String]) -> Vec<TokenOperation> {
     let mut ops = Vec::with_capacity(3);
     for scope in scopes {
         let op = match scope.as_str() {

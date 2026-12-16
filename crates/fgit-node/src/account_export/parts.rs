@@ -340,7 +340,8 @@ pub async fn export_issues_v2_part_in(
     let mut event_count: u64 = 0;
     let mut data_bytes: u64 = 0;
     let mut files: Vec<ExportedFileEntry> = Vec::new();
-    let mut descriptors: Vec<(&'static str, Option<u64>, u64, [u8; 32], u64)> = Vec::new();
+    type IssuePageDescriptor = (&'static str, Option<u64>, u64, [u8; 32], u64);
+    let mut descriptors: Vec<IssuePageDescriptor> = Vec::new();
 
     // Helper closure to record one page with full bound enforcement.
     let mut save_page = |kind: &'static str,
@@ -695,7 +696,8 @@ pub async fn export_pulls_part_in(
     let mut comment_count: u64 = 0;
     let mut data_bytes: u64 = 0;
     let mut files: Vec<ExportedFileEntry> = Vec::new();
-    let mut descriptors: Vec<(&'static str, Option<u64>, PullCursor, [u8; 32], u64)> = Vec::new();
+    type PullPageDescriptor = (&'static str, Option<u64>, PullCursor, [u8; 32], u64);
+    let mut descriptors: Vec<PullPageDescriptor> = Vec::new();
 
     enum PullCursor {
         Num(u64),

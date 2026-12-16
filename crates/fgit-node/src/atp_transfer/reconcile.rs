@@ -380,8 +380,8 @@ pub fn encode_compact_delta_segment(
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let mut common_by_type: BTreeMap<u8, Vec<(GitOid, &[u8], Option<IndexedDeltaBase>)>> =
-        BTreeMap::new();
+    type CommonBaseEntry<'a> = (GitOid, &'a [u8], Option<IndexedDeltaBase>);
+    let mut common_by_type: BTreeMap<u8, Vec<CommonBaseEntry<'_>>> = BTreeMap::new();
     let mut deadline = LiveDeadline { live };
     if allow_delta_and_compression {
         // Preserve caller-supplied priority order (e.g., basis-tip commit/tree/blob
@@ -404,10 +404,8 @@ pub fn encode_compact_delta_segment(
 
     // Sliding window of emitted bases/targets within this segment:
     // (segment_index, oid, body, depth, indexed).
-    let mut window_by_type: BTreeMap<
-        u8,
-        Vec<(usize, GitOid, &[u8], u8, Option<IndexedDeltaBase>)>,
-    > = BTreeMap::new();
+    type WindowBaseEntry<'a> = (usize, GitOid, &'a [u8], u8, Option<IndexedDeltaBase>);
+    let mut window_by_type: BTreeMap<u8, Vec<WindowBaseEntry<'_>>> = BTreeMap::new();
     let mut stats = CompactSegmentStats::default();
     let mut raw = Vec::new();
     raw.extend_from_slice(&(ordered.len() as u32).to_be_bytes());

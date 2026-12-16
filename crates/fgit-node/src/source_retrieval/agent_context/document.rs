@@ -371,6 +371,23 @@ async fn read_agent_context_with_source_in(
     index_source: IndexSource,
     selection: AgentContextSelection,
 ) -> Result<AgentContextDocument, AgentContextDocumentError> {
+    Box::pin(read_agent_context_with_source_inner(
+        node,
+        request,
+        input,
+        index_source,
+        selection,
+    ))
+    .await
+}
+
+async fn read_agent_context_with_source_inner(
+    node: &OneNode,
+    request: &NodeRequestContext,
+    input: AgentContextRequest<'_>,
+    index_source: IndexSource,
+    selection: AgentContextSelection,
+) -> Result<AgentContextDocument, AgentContextDocumentError> {
     input
         .authorization
         .check_node(node)
@@ -473,19 +490,22 @@ async fn read_agent_context_with_source_in(
     };
     let context = match index_source {
         IndexSource::Strict => NativeContext::Strict(
-            node.retrieve_agent_context_selected_local_in(request, read, selection, &|| {
-                clock.now()
-            })
-            .await
-            .map_err(AgentContextDocumentError::Native)?,
-        ),
-        IndexSource::CurrentNative => NativeContext::Revalidated(
-            node.retrieve_agent_context_revalidated_selected_local_in(
+            Box::pin(node.retrieve_agent_context_selected_local_in(
                 request,
                 read,
                 selection,
                 &|| clock.now(),
-            )
+            ))
+            .await
+            .map_err(AgentContextDocumentError::Native)?,
+        ),
+        IndexSource::CurrentNative => NativeContext::Revalidated(
+            Box::pin(node.retrieve_agent_context_revalidated_selected_local_in(
+                request,
+                read,
+                selection,
+                &|| clock.now(),
+            ))
             .await
             .map_err(AgentContextDocumentError::Native)?,
         ),

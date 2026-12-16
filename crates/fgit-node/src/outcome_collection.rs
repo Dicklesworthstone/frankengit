@@ -23,7 +23,7 @@ use crate::{
     FsqliteCx, NodeRequestContext, OneNode, PackContextCheckpoint, checkpoint_pack_context,
 };
 
-pub(super) const MAX_OUTCOME_HEAD_RETRIES: usize = 16;
+pub const MAX_OUTCOME_HEAD_RETRIES: usize = 16;
 
 impl OneNode {
     /// Resolve terminal history using the selected retained outcome checkpoint.
@@ -170,7 +170,7 @@ where
 ///
 /// The retained archive and every optional-evidence fallback share the request
 /// lifetime and the same authentic head receipt. No mutable head key is accepted.
-pub(super) async fn collect_at_head(
+pub async fn collect_at_head(
     authority: &FsqliteAuthorityStore,
     cx: &FsqliteCx,
     authenticated: &AuthenticatedHead,
@@ -191,7 +191,7 @@ pub(super) async fn collect_at_head(
     result
 }
 
-pub(super) fn live(cx: &FsqliteCx) -> Result<(), OutcomeFailure> {
+pub fn live(cx: &FsqliteCx) -> Result<(), OutcomeFailure> {
     match checkpoint_pack_context(cx) {
         PackContextCheckpoint::Live => Ok(()),
         PackContextCheckpoint::Stopped { .. } => {

@@ -189,8 +189,7 @@ impl OneNode {
         request: &NodeRequestContext,
         options: NodeCompactionOptions,
     ) -> Result<NodeCompactionReport, StorageMaintenanceRefusal> {
-        self.compact_segments_controlled_in(request, options, &mut || true)
-            .await
+        Box::pin(self.compact_segments_controlled_in(request, options, &mut || true)).await
     }
 
     /// Cancellable compaction run with `caller_live` checkpoints.

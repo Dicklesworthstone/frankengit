@@ -17,7 +17,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn empty(trust: &LoadedApprovalTrust) -> Self {
+    pub(super) const fn empty(trust: &LoadedApprovalTrust) -> Self {
         Self {
             floor: trust.policy().minimum_generation,
             observations: Vec::new(),

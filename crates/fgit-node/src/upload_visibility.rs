@@ -729,7 +729,7 @@ impl VisibleUploadPack {
         request: &PackRequest,
         limits: &PackLimits,
         source: &impl PermittedClosureTraversalSource,
-    ) -> Result<Option<(Vec<GitOid>, BTreeSet<GitOid>)>, NodePackMaterializationRefusal> {
+    ) -> Result<Option<SingleTipSelection>, NodePackMaterializationRefusal> {
         let Some(proof) = self.single_tip.get() else {
             return Ok(None);
         };
@@ -2613,12 +2613,15 @@ fn merge_path_hints(
     Ok(())
 }
 
+type SingleTipSelection = (Vec<GitOid>, BTreeSet<GitOid>);
+type TreePathFacts = (Arc<[u64]>, Arc<[Arc<[u8]>]>);
+
 #[cfg(test)]
 fn tree_path_facts(
     source: &impl VisibilitySource,
     entries: &[fgit_git_object::TreeEntry],
     edges: &[(GitOid, ObjectType)],
-) -> Result<(Arc<[u64]>, Arc<[Arc<[u8]>]>), NodePackMaterializationRefusal> {
+) -> Result<TreePathFacts, NodePackMaterializationRefusal> {
     let mut interner = NameInterner::default();
     tree_path_facts_interned(source, entries, edges, &mut interner)
 }
@@ -2632,7 +2635,7 @@ fn tree_path_facts_interned(
     entries: &[fgit_git_object::TreeEntry],
     edges: &[(GitOid, ObjectType)],
     interner: &mut NameInterner,
-) -> Result<(Arc<[u64]>, Arc<[Arc<[u8]>]>), NodePackMaterializationRefusal> {
+) -> Result<TreePathFacts, NodePackMaterializationRefusal> {
     let mut hints = Vec::new();
     let mut names = Vec::new();
     hints

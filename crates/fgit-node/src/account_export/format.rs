@@ -126,7 +126,7 @@ struct EcmaCanonicalizer<'a> {
     out: String,
 }
 
-impl<'a> EcmaCanonicalizer<'a> {
+impl EcmaCanonicalizer<'_> {
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
@@ -371,19 +371,19 @@ pub(crate) enum JsonValue {
     Bool(bool),
     Uint(u64),
     Str(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
 }
 
 impl JsonValue {
-    pub(crate) const fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    pub(crate) const fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
         match self {
             Self::Object(map) => Some(map),
             _ => None,
         }
     }
 
-    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+    pub(crate) fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(arr) => Some(arr),
             _ => None,
@@ -439,7 +439,7 @@ struct StrictJsonParser<'a> {
     pos: usize,
 }
 
-impl<'a> StrictJsonParser<'a> {
+impl StrictJsonParser<'_> {
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {

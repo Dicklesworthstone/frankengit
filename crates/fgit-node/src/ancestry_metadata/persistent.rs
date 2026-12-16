@@ -769,12 +769,14 @@ pub(super) fn load_verified_cached_ancestry(
     )))
 }
 
+type CommitRowCache = BTreeMap<GitOid, (PersistentCommitRow, Vec<GitOid>)>;
+
 struct CanonicalCommitReader<'a> {
     source: &'a VerifiedFabricPackSource<'a>,
     format: GitHashAlgorithm,
     closure: &'a BTreeSet<GitOid>,
     parse_limits: &'a ParseLimits,
-    rows: Cell<Option<BTreeMap<GitOid, (PersistentCommitRow, Vec<GitOid>)>>>,
+    rows: Cell<Option<CommitRowCache>>,
 }
 
 impl<'a> CanonicalCommitReader<'a> {

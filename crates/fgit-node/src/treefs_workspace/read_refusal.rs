@@ -30,7 +30,7 @@ pub(super) const fn preparation(error: &PreparationError) -> Option<ReadRefusalC
     }
 }
 
-pub(super) fn resolution(error: &ResolutionError) -> Option<ReadRefusalClass> {
+pub(super) const fn resolution(error: &ResolutionError) -> Option<ReadRefusalClass> {
     match error {
         ResolutionError::Budget => Some(ReadRefusalClass::Resource),
         ResolutionError::Preparation(error) => preparation(error),

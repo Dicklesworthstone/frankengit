@@ -3126,7 +3126,7 @@ impl<'materializer> DurableAsyncAdmissionProjection<'materializer> {
     /// scoped exception. Its variant carries either the complete native path
     /// delta or an exact visible branch-tip target. Generic Git receive and
     /// branch mutation cannot construct it from a principal receipt.
-    pub(crate) fn with_source_publication(
+    pub(crate) const fn with_source_publication(
         mut self,
         proof: &'materializer agent_credentials::SourcePublicationProof,
     ) -> Self {
@@ -8983,22 +8983,27 @@ impl Default for HttpMetricsConfig {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct NodeFeatureFlags(u8);
+struct NodeFeatureFlags(u16);
 
 impl NodeFeatureFlags {
     const NONE: Self = Self(0);
-    const ADAPTIVE_PACK_COMPRESSION: u8 = 1 << 0;
-    const PERSISTENT_GRAPH_ANCESTRY: u8 = 1 << 1;
-    const UPLOAD_PACK_REF_IN_WANT: u8 = 1 << 2;
-    const UPLOAD_PACK_OBJECT_INFO: u8 = 1 << 3;
-    const UPLOAD_VISIBILITY_WARMUP: u8 = 1 << 4;
-    const PERSISTENT_UPLOAD_VISIBILITY: u8 = 1 << 5;
+    const ADAPTIVE_PACK_COMPRESSION: u16 = 1 << 0;
+    const PERSISTENT_GRAPH_ANCESTRY: u16 = 1 << 1;
+    const UPLOAD_PACK_REF_IN_WANT: u16 = 1 << 2;
+    const UPLOAD_PACK_OBJECT_INFO: u16 = 1 << 3;
+    const UPLOAD_VISIBILITY_WARMUP: u16 = 1 << 4;
+    const PERSISTENT_UPLOAD_VISIBILITY: u16 = 1 << 5;
+    const HTTP_PROTECTION_ADMIN: u16 = 1 << 6;
+    const HTTP_DEFAULT_BRANCH_ADMIN: u16 = 1 << 7;
+    const HTTP_QUEUE_MANAGEMENT: u16 = 1 << 8;
+    const HTTP_QUEUE_LANDINGS: u16 = 1 << 9;
+    const HTTP_DISCUSSIONS: u16 = 1 << 10;
 
-    const fn has(self, flag: u8) -> bool {
+    const fn has(self, flag: u16) -> bool {
         (self.0 & flag) != 0
     }
 
-    const fn set(&mut self, flag: u8, enabled: bool) {
+    const fn set(&mut self, flag: u16, enabled: bool) {
         if enabled {
             self.0 |= flag;
         } else {
@@ -9133,18 +9138,6 @@ pub struct NodeConfig {
     /// Active per-asset and per-attachment payload byte ceiling in forge custody
     /// (`frankengit-epic-zy8q.32`). Defaults to 64 MiB; hard maximum 512 MiB.
     forge_custody_max_bytes: u64,
-    /// Explicit runtime-only ceiling for the scoped HTTP review-protection API.
-    /// Disabled by default; token scopes and current administrators still apply.
-    http_protection_admin: bool,
-    /// Independent HTTP symbolic-HEAD administration ceiling. Every write
-    /// still needs its own credential grant and current canonical administrator.
-    http_default_branch_admin: bool,
-    /// Independent HTTP queue-management ceiling; token scopes remain required.
-    http_queue_management: bool,
-    /// Independent HTTP queue-head landing ceiling; grants and ref scope still apply.
-    http_queue_landings: bool,
-    /// Independent HTTP discussions ceiling; read and write grants remain required.
-    http_discussions: bool,
     /// Explicit local artifact-fabric custody for the HTTP Git LFS basic
     /// transfer profile. Disabled unless an operator selects a private root;
     /// per-request LFS credentials remain independently required.
@@ -9250,11 +9243,6 @@ impl NodeConfig {
             identity_authority: None,
             capacity_quota: None,
             forge_custody_max_bytes: releases_attachments::DEFAULT_MAX_CUSTODY_BYTES,
-            http_protection_admin: false,
-            http_default_branch_admin: false,
-            http_queue_management: false,
-            http_queue_landings: false,
-            http_discussions: false,
             http_lfs_root: None,
             receive_lfs_root: None,
             workflow_artifact_root: None,
@@ -9627,70 +9615,79 @@ impl NodeConfig {
     /// bootstrap a policy. First installation remains a trusted-local operation.
     #[must_use]
     pub const fn with_http_protection_admin(mut self) -> Self {
-        self.http_protection_admin = true;
+        self.feature_flags
+            .set(NodeFeatureFlags::HTTP_PROTECTION_ADMIN, true);
         self
     }
 
     /// Whether the HTTP review-protection API was explicitly enabled.
     #[must_use]
     pub const fn http_protection_admin_enabled(&self) -> bool {
-        self.http_protection_admin
+        self.feature_flags
+            .has(NodeFeatureFlags::HTTP_PROTECTION_ADMIN)
     }
 
     /// Enables explicit HTTP default-branch administration. This grants no
     /// credential scope or administrator status and cannot bootstrap a policy.
     #[must_use]
     pub const fn with_http_default_branch_admin(mut self) -> Self {
-        self.http_default_branch_admin = true;
+        self.feature_flags
+            .set(NodeFeatureFlags::HTTP_DEFAULT_BRANCH_ADMIN, true);
         self
     }
 
     /// Whether HTTP default-branch changes were independently enabled.
     #[must_use]
     pub const fn http_default_branch_admin_enabled(&self) -> bool {
-        self.http_default_branch_admin
+        self.feature_flags
+            .has(NodeFeatureFlags::HTTP_DEFAULT_BRANCH_ADMIN)
     }
 
     /// Enables independently scoped HTTP queue reads and membership management.
     /// This grants no credential scope, Git ref write, review, or merge authority.
     #[must_use]
     pub const fn with_http_queue_management(mut self) -> Self {
-        self.http_queue_management = true;
+        self.feature_flags
+            .set(NodeFeatureFlags::HTTP_QUEUE_MANAGEMENT, true);
         self
     }
 
     /// Whether the HTTP queue-management API was explicitly enabled.
     #[must_use]
     pub const fn http_queue_management_enabled(&self) -> bool {
-        self.http_queue_management
+        self.feature_flags
+            .has(NodeFeatureFlags::HTTP_QUEUE_MANAGEMENT)
     }
 
     /// Enables exact fast-forward and two-parent queue-head landing through HTTP.
     /// This grants no token scope, queue management, or exemption from protection.
     #[must_use]
     pub const fn with_http_queue_landings(mut self) -> Self {
-        self.http_queue_landings = true;
+        self.feature_flags
+            .set(NodeFeatureFlags::HTTP_QUEUE_LANDINGS, true);
         self
     }
 
     /// Whether HTTP queue-head landing was independently enabled.
     #[must_use]
     pub const fn http_queue_landings_enabled(&self) -> bool {
-        self.http_queue_landings
+        self.feature_flags
+            .has(NodeFeatureFlags::HTTP_QUEUE_LANDINGS)
     }
 
     /// Enables independently scoped native discussion reads and mutations.
     /// This deployment ceiling grants no credential or Git publication authority.
     #[must_use]
     pub const fn with_http_discussions(mut self) -> Self {
-        self.http_discussions = true;
+        self.feature_flags
+            .set(NodeFeatureFlags::HTTP_DISCUSSIONS, true);
         self
     }
 
     /// Whether the native HTTP discussions API was explicitly enabled.
     #[must_use]
     pub const fn http_discussions_enabled(&self) -> bool {
-        self.http_discussions
+        self.feature_flags.has(NodeFeatureFlags::HTTP_DISCUSSIONS)
     }
 
     /// Enables Git LFS basic transfers in the authenticated HTTP service.

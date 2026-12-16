@@ -297,6 +297,8 @@ impl Inventory {
     }
 }
 
+type LoadedInventory = (Vec<Entry>, Vec<u8>);
+
 fn load_locked(
     root: &Path,
     existed_before_lock: bool,
@@ -305,7 +307,7 @@ fn load_locked(
     maximum: usize,
     delivery: Delivery,
     live: &dyn Fn() -> bool,
-) -> Result<Option<(Vec<Entry>, Vec<u8>)>, WorkflowWatchError> {
+) -> Result<Option<LoadedInventory>, WorkflowWatchError> {
     checkpoint(live)?;
     match fs::symlink_metadata(root.join("inventory")) {
         Ok(_) => {

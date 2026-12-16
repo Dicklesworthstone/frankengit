@@ -1029,7 +1029,7 @@ impl OneNode {
                 },
             )?,
             GraphViewKind::ReviewOwnership => {
-                self.build_graph_005_review_ownership(
+                Box::pin(self.build_graph_005_review_ownership(
                     request,
                     &selected,
                     basis,
@@ -1041,7 +1041,7 @@ impl OneNode {
                         forge_root,
                         resource_receipt_root,
                     },
-                )
+                ))
                 .await?
             }
             GraphViewKind::BuildProvenance => {

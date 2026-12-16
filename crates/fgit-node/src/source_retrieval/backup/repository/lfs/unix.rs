@@ -385,10 +385,10 @@ fn receipt(verified: &VerifiedArchive) -> Receipt {
     }
 }
 
-fn artifact_operation<'a>(
+fn artifact_operation(
     deadline: Deadline,
-    live: &'a dyn Fn() -> bool,
-) -> Result<ArtifactOperation<'a>, String> {
+    live: &dyn Fn() -> bool,
+) -> Result<ArtifactOperation<'_>, String> {
     // The custody primitive permits at most one hour. Narrow that envelope;
     // never renew the enclosing backup operation's absolute deadline.
     ArtifactOperation::new(

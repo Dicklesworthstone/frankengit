@@ -1309,7 +1309,7 @@ impl OneNode {
                 extra.repository_id,
             )
             .with_object_format(extra.object_format);
-            let mut extra_node = match OneNode::open_existing(cfg) {
+            let mut extra_node = match Self::open_existing(cfg) {
                 Ok(n) => n,
                 Err(err) => {
                     failures.push(ContainmentFailureEntry {

@@ -970,19 +970,19 @@ enum JsonValue {
     Bool(bool),
     Uint(u64),
     Str(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
+    Array(Vec<Self>),
+    Object(BTreeMap<String, Self>),
 }
 
 impl JsonValue {
-    const fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    const fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
         match self {
             Self::Object(map) => Some(map),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[JsonValue]> {
+    fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(arr) => Some(arr),
             _ => None,

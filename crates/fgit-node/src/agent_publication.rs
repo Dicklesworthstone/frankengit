@@ -315,8 +315,7 @@ impl OneNode {
                 Ok(NativeAgentPublicationResult::Recovered(observed))
             }
             PreparedNativeAgentPublication::Ready(publication) => {
-                self.dispatch_agent_ref_transaction_in(request, clock, publication)
-                    .await
+                Box::pin(self.dispatch_agent_ref_transaction_in(request, clock, publication)).await
             }
         }
     }
@@ -780,8 +779,7 @@ impl OneNode {
                 NativeAgentPublicationRefusal::Effect(Box::new(reason)),
             ));
         }
-        self.dispatch_agent_ref_transaction_in(request, clock, publication)
-            .await
+        Box::pin(self.dispatch_agent_ref_transaction_in(request, clock, publication)).await
     }
 
     async fn agent_publication_revocations_in(

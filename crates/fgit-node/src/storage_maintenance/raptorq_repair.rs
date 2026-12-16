@@ -29,7 +29,7 @@ use fgit_raptorq::{
     DEFAULT_REPAIR_OVERHEAD_PER_MILLE, MAX_REPAIR_OVERHEAD_PER_MILLE, MAX_SEGMENT_SOURCE_BYTES,
     MIN_REPAIR_OVERHEAD_PER_MILLE, MicrosegmentRaptorProfile, ProtectedKeyMetadata,
     ProtectedMicrosegment, RaptorRefusal, RaptorSegmentTier, RepairPlacementAuthority,
-    ScopedSymbol, VerifiedMicrosegment, protect_segment,
+    VerifiedMicrosegment, protect_segment,
 };
 use fgit_repair::{
     AuthenticatedScrubBatch, AuthenticatedScrubSource, AuthenticatedScrubTarget, DurabilityHealth,

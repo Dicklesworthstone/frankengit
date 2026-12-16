@@ -24,6 +24,8 @@ use super::{
     checkpoint, map_pack_error, verify_native_object_structure,
 };
 
+type LfsGraphObjectResult<'a> = Result<(ObjectType, Option<Cow<'a, [u8]>>), RefusalCode>;
+
 const POINTER_BYTES: usize = 1024;
 
 #[derive(Clone, Copy)]
@@ -198,7 +200,7 @@ impl ProductionQuarantineValidator<'_> {
         metadata_left: &mut u64,
         original_blobs_left: &mut u64,
         deadline: &mut impl Deadline,
-    ) -> Result<(ObjectType, Option<Cow<'a, [u8]>>), RefusalCode> {
+    ) -> LfsGraphObjectResult<'a> {
         checkpoint(deadline)?;
         if id.is_zero() || id.algorithm() != self.node.object_format {
             return Err(RefusalCode::ObjectHeaderInvalid);

@@ -78,10 +78,10 @@ impl<'a> Control<'a> {
         Ok(())
     }
 
-    pub(super) fn bytes_read(&self) -> u64 {
+    pub(super) const fn bytes_read(&self) -> u64 {
         self.budget.bytes_read()
     }
-    pub(super) fn read_calls(&self) -> u64 {
+    pub(super) const fn read_calls(&self) -> u64 {
         self.budget.read_calls()
     }
 

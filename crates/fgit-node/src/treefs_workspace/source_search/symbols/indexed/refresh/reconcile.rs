@@ -52,7 +52,7 @@ impl OneNode {
         read_limits: GenerationReadLimits,
         barrier: &mut (impl FnMut(GraphGenerationId) -> Result<(), NodeWorkspaceRefusal> + Send),
     ) -> Result<(data::Source, GenerationActivation), Failure> {
-        self.reconcile_source_symbol_index_with_coverage_local_in(
+        Box::pin(self.reconcile_source_symbol_index_with_coverage_local_in(
             request,
             reference,
             expected_head,
@@ -60,7 +60,7 @@ impl OneNode {
             limits,
             read_limits,
             barrier,
-        )
+        ))
         .await
         .map(|(source, activation, _)| (source, activation))
     }

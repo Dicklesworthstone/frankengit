@@ -434,14 +434,14 @@ impl OneNode {
         let envelope: VerifiedReadQueryEnvelope =
             decode_verified_read_query(wire_query, fgit_codec::DecodeLimits::DEFAULT)
                 .map_err(|refusal| VerifiedReadServingRefusal::VerifiedRead(Box::new(refusal)))?;
-        self.serve_snapshot_verified_read_in(
+        Box::pin(self.serve_snapshot_verified_read_in(
             request,
             receipt,
             current_visibility,
             label,
             envelope.capability(),
             VerifiedReadQuery::from(envelope.target()),
-        )
+        ))
         .await
     }
 

@@ -167,7 +167,7 @@ impl OneNode {
         mut observe: impl FnMut(&str) -> Result<(), String>,
     ) -> TrustedQueueLanding {
         let mut result = TrustedQueueLanding::default();
-        let work: Result<(), TrustedWorkflowFailure> = async {
+        let work: Result<(), TrustedWorkflowFailure> = Box::pin(async {
             merge_queue::validate_selection(target, None, Some(number), Some(merge))?;
             merge.validate_for_node(self)?;
             if !target.as_bytes().starts_with(b"refs/heads/")
@@ -376,7 +376,8 @@ impl OneNode {
                 request, &path, &original, &command, &attempt, &mut result, &mut observe,
             ).await?;
             Ok(())
-        }.await;
+        })
+        .await;
         match work {
             Err(TrustedWorkflowFailure::WatchRecoveryStopped) => result.request_stopped = true,
             Err(error) => {

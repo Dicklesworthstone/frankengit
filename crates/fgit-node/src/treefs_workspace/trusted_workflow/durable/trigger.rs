@@ -209,6 +209,36 @@ impl OneNode {
         merge_config: Option<&pull_request_merge::PullRequestMergeWatchConfig>,
         ordered: bool,
     ) -> Result<TrustedRefWorkflowPoll, TrustedWorkflowFailure> {
+        Box::pin(self.poll_selected_workflows_inner_in(
+            request,
+            reference,
+            directory,
+            parent,
+            read_prefixes,
+            limits,
+            artifacts,
+            pull_number,
+            queue_number,
+            merge_config,
+            ordered,
+        ))
+        .await
+    }
+
+    async fn poll_selected_workflows_inner_in(
+        &self,
+        request: &NodeRequestContext,
+        reference: &RefName,
+        directory: &[u8],
+        parent: &Path,
+        read_prefixes: &[Vec<u8>],
+        limits: WorkflowLimits,
+        artifacts: Option<&TrustedWorkflowArtifactConfig>,
+        pull_number: Option<u64>,
+        queue_number: Option<u64>,
+        merge_config: Option<&pull_request_merge::PullRequestMergeWatchConfig>,
+        ordered: bool,
+    ) -> Result<TrustedRefWorkflowPoll, TrustedWorkflowFailure> {
         if pull_number == Some(0) || queue_number == Some(0) {
             return Err(invalid("pull-request and queue numbers must be positive"));
         }
@@ -576,9 +606,10 @@ impl OneNode {
             return Ok(stopped_poll());
         }
         let prepared = if let Some(config) = merge_config {
-            match self
-                .prepare_watched_merge_in(request, reference, &selected, config, event_id)
-                .await?
+            match Box::pin(
+                self.prepare_watched_merge_in(request, reference, &selected, config, event_id),
+            )
+            .await?
             {
                 pull_request_merge::Preparation::Ready(prepared) => {
                     event.pop();
