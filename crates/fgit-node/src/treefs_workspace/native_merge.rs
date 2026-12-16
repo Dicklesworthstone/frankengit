@@ -510,7 +510,7 @@ impl OneNode {
             .reserve_capacity_before_quarantine_for_principal_in(
                 request,
                 principal,
-                &fgit_admission::AdmissionAuthentication::OperatorAssertion,
+                &fgit_admission::evidence::AdmissionAuthentication::OperatorAssertion,
                 u64::try_from(input.len())
                     .unwrap_or(u64::MAX)
                     .saturating_add(exact_forge_bytes),

@@ -12412,7 +12412,7 @@ impl OneNode {
         self.resolve_capacity_accounts_for_principal_in(
             request,
             authenticated.principal_id(),
-            authenticated.authentication(),
+            &authenticated.authentication(),
             authenticated.capacity_storage_account(),
         )
         .await
