@@ -169,14 +169,13 @@ fn execute_with_deadline_and_checkpoint(
     let custody = Custody::acquire_with_deadline(root, pin, instance, resume, deadline)?;
     let already_published = custody.published()?;
     let outcome = (|| {
+        deadline.checkpoint()?;
         let expected = if already_published {
             // Never reimport/repair an existing public image, even on --resume;
             // only drop a surviving quarantine alias so the engine can open it.
-            deadline.checkpoint()?;
             custody.settle_publication()?;
             image(root, &source, instance, false, false, deadline)?
         } else {
-            deadline.checkpoint()?;
             checkpoint(Stage::Intent)?;
             let quarantine = custody.quarantine()?;
             let imported = image(&quarantine, &source, instance, true, resume, deadline)?;

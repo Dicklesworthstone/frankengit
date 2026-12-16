@@ -224,9 +224,9 @@ pub(super) fn select_with_policy(
     }
     checkpoint(live)?;
     Ok(Selection {
+        pruned,
         refs,
         roots,
-        pruned,
     })
 }
 

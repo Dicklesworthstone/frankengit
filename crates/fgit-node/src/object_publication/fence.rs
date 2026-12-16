@@ -26,12 +26,12 @@ pub enum ObjectPublicationFenceRefusal {
 /// descriptor also releases it on panic or process exit.
 #[derive(Debug)]
 pub struct ObjectPublicationLease {
-    _file: File,
+    file: File,
 }
 
 impl Drop for ObjectPublicationLease {
     fn drop(&mut self) {
-        let _ = self._file.unlock();
+        let _ = self.file.unlock();
     }
 }
 
@@ -74,7 +74,7 @@ impl ObjectPublicationLease {
             file.try_lock_shared()
         };
         match locked {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(fs::TryLockError::WouldBlock) => Err(ObjectPublicationFenceRefusal::Busy),
             Err(fs::TryLockError::Error(error)) => Err(ObjectPublicationFenceRefusal::Io(error)),
         }

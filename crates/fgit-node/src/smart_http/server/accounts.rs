@@ -1657,7 +1657,7 @@ fn read_optional_bounded_body(
         let n = loop {
             match reader.read(&mut buf) {
                 Ok(n) => break n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => {
                     return Err((
                         400,

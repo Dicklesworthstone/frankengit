@@ -1475,13 +1475,13 @@ impl OneNode {
         // staged-byte delta (`frankengit-epic-zy8q.38`). Refuses before linking
         // or publishing any staged object.
         let staged_delta_bytes = staging.staged_physical_bytes();
-        if let Some(guard) = capacity_guard.as_mut() {
-            if let Err(err) = guard.refine_after_quarantine(staged_delta_bytes) {
-                drop(writer_permit);
-                return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
-                    Self::map_capacity_error(err),
-                )));
-            }
+        if let Some(guard) = capacity_guard.as_mut()
+            && let Err(err) = guard.refine_after_quarantine(staged_delta_bytes)
+        {
+            drop(writer_permit);
+            return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+                Self::map_capacity_error(err),
+            )));
         }
         let outcome = match drive_request_while(
             self,

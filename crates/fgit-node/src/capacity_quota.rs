@@ -2481,7 +2481,7 @@ fn walk_regular_files_bytes(
                     && path
                         .file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".tmp") || n.starts_with('.'))
+                        .is_some_and(|n| n.as_bytes().ends_with(b".tmp") || n.starts_with('.'))
                 {
                     continue;
                 }

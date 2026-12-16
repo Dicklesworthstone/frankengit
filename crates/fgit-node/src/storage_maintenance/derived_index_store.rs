@@ -276,7 +276,7 @@ pub struct ActiveIndexPins {
 pub struct IndexGenerationPin {
     pins: Arc<ActiveIndexPins>,
     generation: GraphGenerationId,
-    _lock_file: File,
+    lock_file: File,
 }
 
 impl IndexGenerationPin {
@@ -289,18 +289,18 @@ impl IndexGenerationPin {
 
 impl Drop for IndexGenerationPin {
     fn drop(&mut self) {
-        if let Ok(mut map) = self.pins.in_process.lock() {
-            if let Some(count) = map.get_mut(&self.generation) {
-                if *count <= 1 {
-                    map.remove(&self.generation);
-                } else {
-                    *count -= 1;
-                }
+        if let Ok(mut map) = self.pins.in_process.lock()
+            && let Some(count) = map.get_mut(&self.generation)
+        {
+            if *count <= 1 {
+                map.remove(&self.generation);
+            } else {
+                *count -= 1;
             }
         }
         // Explicit `LOCK_UN` releases the shared flock immediately even across
-        // concurrent `fork()`..`execve()` windows before `_lock_file` closes.
-        let _ = self._lock_file.unlock();
+        // concurrent `fork()`..`execve()` windows before `lock_file` closes.
+        let _ = self.lock_file.unlock();
     }
 }
 
@@ -362,7 +362,7 @@ impl ActiveIndexPins {
         Ok(IndexGenerationPin {
             pins: Arc::clone(self),
             generation,
-            _lock_file: file,
+            lock_file: file,
         })
     }
 
@@ -457,12 +457,12 @@ impl ActiveIndexPins {
 /// deletion (exclusive lock). Readers never acquire this fence.
 #[derive(Debug)]
 pub(crate) struct IndexBuildFence {
-    _lock_file: File,
+    lock_file: File,
 }
 
 impl Drop for IndexBuildFence {
     fn drop(&mut self) {
-        let _ = self._lock_file.unlock();
+        let _ = self.lock_file.unlock();
     }
 }
 
@@ -481,7 +481,7 @@ impl IndexBuildFence {
                 operation: "lock_shared_index_build_fence",
                 detail: err.to_string(),
             })?;
-        Ok(Self { _lock_file: file })
+        Ok(Self { lock_file: file })
     }
 
     pub(crate) fn acquire_gc_exclusive_in(
@@ -499,7 +499,7 @@ impl IndexBuildFence {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
             match file.try_lock() {
-                Ok(()) => return Ok(Self { _lock_file: file }),
+                Ok(()) => return Ok(Self { lock_file: file }),
                 Err(TryLockError::WouldBlock) => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -790,12 +790,9 @@ impl AsyncAuthorityStore for DerivedIndexStore<'_> {
             }
             // Seamless compatibility for legacy nodes whose payloads were written
             // into `authority.sqlite` before derived-index payload separation.
-            <FsqliteAuthorityStore as AsyncAuthorityStore>::read_immutable(self.authority, cx, key)
-                .await
-        } else {
-            <FsqliteAuthorityStore as AsyncAuthorityStore>::read_immutable(self.authority, cx, key)
-                .await
         }
+        <FsqliteAuthorityStore as AsyncAuthorityStore>::read_immutable(self.authority, cx, key)
+            .await
     }
 
     async fn initialize_head(

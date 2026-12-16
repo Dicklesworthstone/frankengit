@@ -128,6 +128,8 @@ impl EventHistoryIndexCache {
     pub(crate) const fn record_hit(&self) {
         #[cfg(test)]
         self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let _ = self.max_bytes;
     }
 
     pub(crate) fn insert(&self, node: &OneNode, index: Arc<VerifiedEventIndex>) {

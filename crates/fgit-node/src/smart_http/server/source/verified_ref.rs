@@ -195,16 +195,16 @@ fn request_context(
 }
 
 fn request_error(error: crate::NodeReceiveTransportRefusal) -> ApiError {
-    if let crate::NodeReceiveTransportRefusal::Admission(error) = error {
-        if let fgit_admission::AdmissionError::AsyncProjectionUnavailable(code) = *error {
-            return match code {
-                fgit_types::RefusalCode::CapabilityExpired => {
-                    ApiError::from_status(Status::Timeout, false)
-                }
-                fgit_types::RefusalCode::ResourceBudgetExceeded => ApiError::too_large(),
-                _ => ApiError::new(Status::Forbidden, "forbidden"),
-            };
-        }
+    if let crate::NodeReceiveTransportRefusal::Admission(error) = error
+        && let fgit_admission::AdmissionError::AsyncProjectionUnavailable(code) = *error
+    {
+        return match code {
+            fgit_types::RefusalCode::CapabilityExpired => {
+                ApiError::from_status(Status::Timeout, false)
+            }
+            fgit_types::RefusalCode::ResourceBudgetExceeded => ApiError::too_large(),
+            _ => ApiError::new(Status::Forbidden, "forbidden"),
+        };
     }
     ApiError::new(Status::Forbidden, "forbidden")
 }

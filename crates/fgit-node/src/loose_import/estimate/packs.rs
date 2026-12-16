@@ -622,9 +622,8 @@ impl EstimateObjectReader {
                 if let Some(found) = self.find_pack_entry(base_oid) {
                     found
                 } else {
-                    for dir_idx in 0..self.object_directories.len() {
-                        let dir = self.object_directories[dir_idx].clone();
-                        if let Some((kind, _)) = read_loose_header(&dir, base_oid, control)? {
+                    for dir in &self.object_directories {
+                        if let Some((kind, _)) = read_loose_header(dir, base_oid, control)? {
                             return Ok(kind);
                         }
                     }
@@ -1048,7 +1047,7 @@ fn read_loose_header(
         let n = loop {
             match control.run(|| file.read(&mut in_buf))? {
                 Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(io_refusal("read loose object header", path, e).into()),
             }
         };
@@ -1292,7 +1291,7 @@ fn read_exact_stream(
             Ok(n) => {
                 buf = &mut buf[n..];
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(io_refusal("read pack file", path.to_path_buf(), e).into()),
         }
     }

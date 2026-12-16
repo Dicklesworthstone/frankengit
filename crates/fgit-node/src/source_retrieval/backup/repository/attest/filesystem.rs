@@ -167,7 +167,7 @@ impl Stage {
                 Err(error) => return Err(format!("cannot stage backup approval: {error}")),
             };
             let identity = file.metadata().map_err(|error| error.to_string())?;
-            let mut stage = Self {
+            let stage = Self {
                 destination: path.to_path_buf(),
                 temporary,
                 parent: directory,
@@ -346,7 +346,7 @@ impl Stage {
             match self.file().write(remaining) {
                 Ok(0) => return Err("backup approval write made no progress".into()),
                 Ok(count) => remaining = &remaining[count..],
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(format!("backup approval write: {error}")),
             }
         }
@@ -463,7 +463,7 @@ impl Stage {
         }
     }
 
-    pub(in super::super) fn failure(&mut self, error: String) -> String {
+    pub(in super::super) fn failure(&self, error: String) -> String {
         if self.state != "staged" {
             return format!(
                 "{error}; backup output {} publication_state={}; preserve this output and inspect it before retrying",

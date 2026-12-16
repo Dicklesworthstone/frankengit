@@ -1070,25 +1070,29 @@ fn evaluate_import_admission(
         });
     }
 
-    if let Err(LooseGitImportRefusal::PublicationMetadataTooLarge {
-        body,
-        observed,
-        limit,
-    }) = metadata::preflight(
+    match metadata::preflight(
         format,
         usize::try_from(object_count).unwrap_or(usize::MAX),
         canonical_refs,
         DEFAULT_AUTHORITY_BODY_BYTES,
         control,
     ) {
-        refusals.push(ImportAdmissionRefusal {
-            cause: "PublicationMetadataTooLarge",
+        Ok(()) => {}
+        Err(LooseGitImportRefusal::PublicationMetadataTooLarge {
+            body,
             observed,
             limit,
-            message: format!(
-                "canonical {body} metadata ({observed} bytes) exceeds publication metadata limit ({limit} bytes)"
-            ),
-        });
+        }) => {
+            refusals.push(ImportAdmissionRefusal {
+                cause: "PublicationMetadataTooLarge",
+                observed,
+                limit,
+                message: format!(
+                    "canonical {body} metadata ({observed} bytes) exceeds publication metadata limit ({limit} bytes)"
+                ),
+            });
+        }
+        Err(other) => return Err(other.into()),
     }
 
     if matches!(head, SourceHead::Detached(_)) {

@@ -328,13 +328,13 @@ impl DurableStore {
         for step in 0..MAX_ENTRIES {
             checkpoint(deadline)?;
             let index = (target + step) % MAX_ENTRIES;
-            if index == target || resident > self.max_bytes - header.charge {
-                if let Some((entry, metadata)) = slots[index].take() {
-                    unlink_checked(&directory, &slot_name(index), &metadata)?;
-                    resident = resident
-                        .checked_sub(entry.charge)
-                        .ok_or(Miss::Unavailable)?;
-                }
+            if (index == target || resident > self.max_bytes - header.charge)
+                && let Some((entry, metadata)) = slots[index].take()
+            {
+                unlink_checked(&directory, &slot_name(index), &metadata)?;
+                resident = resident
+                    .checked_sub(entry.charge)
+                    .ok_or(Miss::Unavailable)?;
             }
         }
         if resident > self.max_bytes - header.charge {

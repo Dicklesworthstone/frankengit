@@ -1316,7 +1316,7 @@ impl Custody {
         let root = config.run_parent.join(format!("service-{}", hex(&scope)));
         let owner = Owner::open(&root).map_err(custody)?;
         let events = config.run_parent.join(format!("watch-{}", hex(&scope)));
-        let _event_owner = Owner::open(&events).map_err(custody)?;
+        let event_owner = Owner::open(&events).map_err(custody)?;
         reporting::check_branch_order(&events, &scope, config.ordered_branch_updates)
             .map_err(custody)?;
         if let Some(merge) = &config.merge_candidate {
@@ -1367,7 +1367,7 @@ impl Custody {
             refresh_pending,
         };
         result.check()?;
-        drop(_event_owner);
+        drop(event_owner);
         result.reconcile_execution(node, config, control, request)?;
         Ok(result)
     }

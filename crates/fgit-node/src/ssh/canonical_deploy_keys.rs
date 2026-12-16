@@ -110,15 +110,15 @@ impl CanonicalDeployKeyAuthorizer {
         {
             eprintln!("SSH canonical identity authorizer could not close replaced lanes: {error}");
         }
-        if identity.tenant_id != self.tenant_id {
-            self.identity_tenant_mismatch = true;
-        } else {
+        if identity.tenant_id == self.tenant_id {
             self.identity_lanes = Some(NodeLanes::new(
                 identity.to_node_config(),
                 2,
                 "SSH-CanonicalIdentity",
             ));
             self.identity_tenant_mismatch = false;
+        } else {
+            self.identity_tenant_mismatch = true;
         }
         self
     }
@@ -142,10 +142,10 @@ impl CanonicalDeployKeyAuthorizer {
             service,
         ));
         drop(request);
-        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
-            lanes.restore(node)
-        } else {
+        let cleanup = if matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
             node.shutdown()
+        } else {
+            lanes.restore(node)
         };
         if let Err(error) = cleanup {
             eprintln!("SSH canonical identity authorizer cleanup failed: {error}");
@@ -175,10 +175,10 @@ impl CanonicalDeployKeyAuthorizer {
                 service,
             ));
         drop(request);
-        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
-            self.lanes.restore(node)
-        } else {
+        let cleanup = if matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
             node.shutdown()
+        } else {
+            self.lanes.restore(node)
         };
         if let Err(error) = cleanup {
             eprintln!("SSH canonical authorizer cleanup failed: {error}");
@@ -201,10 +201,10 @@ impl CanonicalDeployKeyAuthorizer {
                 service,
             ));
         drop(request);
-        let cleanup = if !matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
-            lanes.restore(node)
-        } else {
+        let cleanup = if matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
             node.shutdown()
+        } else {
+            lanes.restore(node)
         };
         if let Err(error) = cleanup {
             eprintln!("SSH canonical owner-lifecycle cleanup failed: {error}");

@@ -1456,7 +1456,7 @@ impl OneNode {
                 next_index = Some(idx);
                 break;
             }
-            if !verified_reachable.contains(&commit_id) {
+            if verified_reachable.insert(commit_id) {
                 let anc = AncestryMetadataAccess::for_node_at_head(self, head);
                 verify_commit_reachable(
                     selected.selected_closure(),
@@ -1478,7 +1478,6 @@ impl OneNode {
                         NodeReviewRefusal::Review(Box::new(ReviewError::Source(src)))
                     }
                 })?;
-                verified_reachable.insert(commit_id);
             }
             let commit_obj = caching
                 .commit(commit_id)

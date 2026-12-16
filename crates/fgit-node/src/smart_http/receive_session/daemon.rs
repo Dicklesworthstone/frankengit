@@ -589,13 +589,13 @@ impl OneNode {
             // Phase 2 capacity refinement AFTER quarantine computes exact
             // staged-byte delta (`frankengit-epic-zy8q.38`).
             let staged_delta_bytes = staging.staged_physical_bytes();
-            if let Some(guard) = capacity_guard.as_mut() {
-                if let Err(err) = guard.refine_after_quarantine(staged_delta_bytes) {
-                    drop(writer_permit);
-                    return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
-                        Self::map_capacity_error(err),
-                    )));
-                }
+            if let Some(guard) = capacity_guard.as_mut()
+                && let Err(err) = guard.refine_after_quarantine(staged_delta_bytes)
+            {
+                drop(writer_permit);
+                return Err(NodeSmartHttpRefusal::ReceiveTransport(Box::new(
+                    Self::map_capacity_error(err),
+                )));
             }
             admission_started = true;
             let outcome = admit(&request, &session, &validated, Some(&staging), &mut live)?;

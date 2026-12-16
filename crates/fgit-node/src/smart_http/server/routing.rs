@@ -133,10 +133,9 @@ fn diff_identity_maps<K: Ord, V: Eq>(
 /// idle pool retention is redivided across the active route count.
 #[must_use]
 pub const fn idle_retention_per_route(max_in_flight: usize, route_count: usize) -> usize {
-    if route_count == 0 {
-        0
-    } else {
-        max_in_flight / route_count
+    match max_in_flight.checked_div(route_count) {
+        Some(value) => value,
+        None => 0,
     }
 }
 

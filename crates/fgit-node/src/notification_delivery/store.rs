@@ -155,10 +155,10 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn acquire_sidecar_lock(path: &Path) -> Result<LockGuard, String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_file() {
-            return Err("notification lock slot must be a regular file".into());
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        return Err("notification lock slot must be a regular file".into());
     }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);

@@ -172,34 +172,31 @@ impl Controller {
         let mut entries = self.inventory.entries().to_vec();
         for entry in &mut entries {
             checkpoint(&live)?;
-            if !self.members.contains_key(&entry.number) {
-                let child = member_config(config, entry)?;
-                if entry.initialized {
-                    require_original_custody(node, &child)?;
+            let member = match self.members.entry(entry.number) {
+                std::collections::btree_map::Entry::Occupied(occupied) => {
+                    let member = occupied.into_mut();
+                    member
+                        .custody
+                        .reconcile_execution(node, &member.config, control, request)?;
+                    member
                 }
-                let owned = Custody::open_in(node, &child, control, request)?;
-                let source_policy = child.check_source_policy();
-                self.members.insert(
-                    entry.number,
-                    Member {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    let child = member_config(config, entry)?;
+                    if entry.initialized {
+                        require_original_custody(node, &child)?;
+                    }
+                    let owned = Custody::open_in(node, &child, control, request)?;
+                    let source_policy = child.check_source_policy();
+                    vacant.insert(Member {
                         config: child,
                         custody: owned,
                         receipt: WorkflowWatchReceipt {
                             source_policy,
                             ..Default::default()
                         },
-                    },
-                );
-            } else {
-                let member = self
-                    .members
-                    .get_mut(&entry.number)
-                    .expect("retained member");
-                member
-                    .custody
-                    .reconcile_execution(node, &member.config, control, request)?;
-            }
-            let member = self.members.get_mut(&entry.number).expect("opened member");
+                    })
+                }
+            };
             member.receipt.pending_execution = member.custody.pending_execution;
             if publish(node, request, &member.config, &mut member.receipt, None)? {
                 return Err(WorkflowWatchError::CollectionSelectionStopped);

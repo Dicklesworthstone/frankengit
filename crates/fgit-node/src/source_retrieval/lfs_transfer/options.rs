@@ -171,7 +171,7 @@ impl Options {
                 }
                 "--expected-incarnation" => {
                     options.incarnation =
-                        Some(RepositoryIncarnationId::from_hex(value).map_err(|e| e.to_string())?)
+                        Some(RepositoryIncarnationId::from_hex(value).map_err(|e| e.to_string())?);
                 }
                 "--expected-head-sha256" => options.head_sha256 = Some(digest(value)?),
                 "--expected-sha256" if action == Action::Import => {

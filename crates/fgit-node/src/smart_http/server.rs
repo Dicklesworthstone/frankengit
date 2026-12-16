@@ -1329,7 +1329,7 @@ fn serve_smart_http_profiles_on_runtime(
             None => error,
         });
     }
-    for retired in retired_profiles.into_iter() {
+    for retired in retired_profiles {
         if let Err(error) = retired.close() {
             log_cleanup(&error);
             failure.get_or_insert_with(|| {

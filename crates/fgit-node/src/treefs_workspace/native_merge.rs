@@ -1237,7 +1237,9 @@ impl NodeNativeMergeProjection<'_> {
             } else {
                 None
             };
-            let surviving_approvals = if !survival_candidates.is_empty() {
+            let surviving_approvals = if survival_candidates.is_empty() {
+                None
+            } else {
                 let verified =
                     fgit_admission::merge::native::protection::approval_survival::verify_surviving_approvals(
                         &source,
@@ -1254,8 +1256,6 @@ impl NodeNativeMergeProjection<'_> {
                     ));
                 }
                 Some(verified?)
-            } else {
-                None
             };
             (closure, paths, surviving_approvals)
         };

@@ -129,12 +129,11 @@ pub(super) fn resolve(
         let mut found = None;
         for (entry_name, &(child, kind)) in names.iter().zip(item.edges.iter()) {
             work.tick()?;
-            if entry_name.as_ref() == component {
-                if found.replace(child).is_some()
-                    || objects.get(&child).is_none_or(|object| object.kind != kind)
-                {
-                    return Err(invalid());
-                }
+            if entry_name.as_ref() == component
+                && (found.replace(child).is_some()
+                    || objects.get(&child).is_none_or(|object| object.kind != kind))
+            {
+                return Err(invalid());
             }
         }
         target = found.ok_or_else(unavailable)?;

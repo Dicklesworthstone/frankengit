@@ -119,9 +119,11 @@ impl TrustedWorkflowDispatch {
     }
 
     fn persist_child_reports(&self) -> Result<(), TrustedWorkflowFailure> {
-        self.runs
-            .iter()
-            .fold(Ok(()), |first, run| first.and(run.persist_report()))
+        let mut first = Ok(());
+        for run in &self.runs {
+            first = first.and(run.persist_report());
+        }
+        first
     }
 
     pub(super) fn persist_watch_reports(&self) -> Result<(), TrustedWorkflowFailure> {
@@ -787,7 +789,7 @@ fn dispatch_at<A: GitHashAlgorithm>(
         write!(identity, ",\"artifact_contract\":{}", config.to_json())
             .expect("writing to a String cannot fail");
     }
-    let mut stop_reason = definition_refusal.map(|(entry, error)| {
+    let definition_stop = definition_refusal.map(|(entry, error)| {
         let code = match &error {
             TrustedWorkflowFailure::Workflow(WorkflowError::UnsupportedRunner(_)) => {
                 "unsupported_runner"
@@ -809,14 +811,16 @@ fn dispatch_at<A: GitHashAlgorithm>(
         .expect("writing to a String cannot fail");
         "definition_refused"
     });
-    if let Some(observed) = excess_definitions {
+    let stop_reason = if let Some(observed) = excess_definitions {
         write!(
             identity,
             ",\"dispatch_refusal\":{{\"code\":\"{WORKFLOW_DEFINITION_LIMIT}\",\"observed\":{observed},\"maximum\":{MAX_WORKFLOWS}}}"
         )
         .expect("writing to a String cannot fail");
-        stop_reason = Some(WORKFLOW_DEFINITION_LIMIT);
-    }
+        Some(WORKFLOW_DEFINITION_LIMIT)
+    } else {
+        definition_stop
+    };
     let mut report = TrustedWorkflowDispatch {
         run_directory,
         identity,

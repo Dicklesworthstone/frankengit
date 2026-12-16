@@ -212,7 +212,7 @@ impl OneNode {
         // across `.seg` staging, readback, root-last authority CAS, and
         // `active.ptr` activation so no concurrent GC can sweep in-flight
         // segments and no concurrent writer can race the basis head.
-        let _pub_lease = if options.apply {
+        let pub_lease = if options.apply {
             Some(self.try_object_publication_custody().map_err(|err| {
                 StorageMaintenanceRefusal::Node(Box::new(err.into_node_refusal()))
             })?)
@@ -655,7 +655,7 @@ impl OneNode {
                     authority_generation: successor_generation,
                     manifest_ids: segment_manifests.clone(),
                 })?;
-        drop(_pub_lease);
+        drop(pub_lease);
 
         // Record auditable generation summary under maintenance/compaction/.
         let comp_dir = self.maintenance_root().join("compaction");

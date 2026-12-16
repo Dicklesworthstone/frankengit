@@ -627,7 +627,7 @@ fn read_loose_ref(
         match read {
             Ok(0) => break,
             Ok(count) => length += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(io_refusal(operation, path.to_path_buf(), error)),
         }
     }

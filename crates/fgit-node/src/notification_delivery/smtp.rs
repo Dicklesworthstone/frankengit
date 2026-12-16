@@ -97,7 +97,10 @@ fn resolve_safe_addrs(
     if !ssrf_policy.allows_loopback()
         && (config.host() == "localhost"
             || config.host().ends_with(".localhost")
-            || config.host().ends_with(".local")
+            || config
+                .host()
+                .rsplit_once('.')
+                .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("local"))
             || config.host().ends_with(".internal"))
     {
         return Err(ResolveErr::Refused(
@@ -281,13 +284,11 @@ fn advertises_auth_plain(raw: &[u8]) -> bool {
         if let Some(mechs) = upper
             .strip_prefix("AUTH ")
             .or_else(|| upper.strip_prefix("AUTH="))
-        {
-            if mechs
+            && mechs
                 .split(|c: char| c.is_ascii_whitespace() || c == '=')
                 .any(|tok| tok == "PLAIN")
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     false

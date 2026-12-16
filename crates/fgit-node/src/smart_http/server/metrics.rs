@@ -1157,12 +1157,10 @@ fn sample_import_receipts(dir: &Path) -> Result<(u64, u64), ()> {
     let entries = fs::read_dir(dir).map_err(|_| ())?;
     let mut ok = 0_u64;
     let mut failed = 0_u64;
-    let mut count = 0_usize;
-    for entry_res in entries {
+    for (count, entry_res) in entries.enumerate() {
         if count >= MAX_IMPORT_RECEIPT_FILES {
             break;
         }
-        count += 1;
         let Ok(entry) = entry_res else {
             return Err(());
         };
@@ -1236,12 +1234,10 @@ fn sample_backup_receipt_age(path: &Path, now_unix: u64) -> Result<Option<u64>, 
     }
     let entries = fs::read_dir(path).map_err(|_| ())?;
     let mut newest: Option<u64> = None;
-    let mut count = 0_usize;
-    for entry_res in entries {
+    for (count, entry_res) in entries.enumerate() {
         if count >= MAX_IMPORT_RECEIPT_FILES {
             break;
         }
-        count += 1;
         let Ok(entry) = entry_res else {
             return Err(());
         };

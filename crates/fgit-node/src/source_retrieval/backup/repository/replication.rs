@@ -145,10 +145,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     }
     let verification_root =
         verification_root.ok_or("replica publication requires --verification-root")?;
-    selected[1] = verification_root
+    verification_root
         .to_str()
         .ok_or("replica paths must be UTF-8")?
-        .to_owned();
+        .clone_into(&mut selected[1]);
     let selection = selection::parse(&selected)?;
     let paths = std::iter::once(selection.destination.as_path())
         .chain(std::iter::once(selection.trust.trust_key_path()))

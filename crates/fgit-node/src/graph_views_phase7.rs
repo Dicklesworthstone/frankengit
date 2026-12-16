@@ -249,7 +249,14 @@ impl OneNode {
 
         // 2. Determine seed changed paths: explicit caller selectors (filtered strictly
         //    against visible files so hidden paths NEVER leak!) OR latest visible commit diff.
-        let seed_changed_paths: Vec<String> = if !requested_changed_paths.is_empty() {
+        let seed_changed_paths: Vec<String> = if requested_changed_paths.is_empty() {
+            self.derive_latest_visible_changed_paths(
+                request,
+                &visible_commits,
+                closure_objects,
+                &parse_limits,
+            )?
+        } else {
             let mut filtered: Vec<String> = requested_changed_paths
                 .iter()
                 .filter(|p| visible_files.contains_key(p.as_str()))
@@ -258,13 +265,6 @@ impl OneNode {
             filtered.sort();
             filtered.dedup();
             filtered
-        } else {
-            self.derive_latest_visible_changed_paths(
-                request,
-                &visible_commits,
-                closure_objects,
-                &parse_limits,
-            )?
         };
 
         // 3. Extract Rust symbols and raw file contents for bounded visible `.rs` files.
@@ -279,7 +279,7 @@ impl OneNode {
             if files_scanned >= MAX_IMPACT_FILES {
                 break;
             }
-            if !path.ends_with(".rs") && !seed_changed_paths.contains(path) {
+            if !path.as_bytes().ends_with(b".rs") && !seed_changed_paths.contains(path) {
                 continue;
             }
             let Ok(verified) = self.read_git_object(blob_oid) else {
@@ -295,7 +295,7 @@ impl OneNode {
             if let Ok(text) = std::str::from_utf8(verified.payload()) {
                 file_sources.insert(path.clone(), text.to_owned());
             }
-            if path.ends_with(".rs")
+            if path.as_bytes().ends_with(b".rs")
                 && let Ok(mut decls) =
                     extract_rust_declarations(verified.payload(), SYMBOL_WORK_PER_FILE, &|| {
                         check_live(request).is_err()
@@ -586,7 +586,14 @@ impl OneNode {
             }
         }
 
-        let seed_changed_paths: Vec<String> = if !requested_changed_paths.is_empty() {
+        let seed_changed_paths: Vec<String> = if requested_changed_paths.is_empty() {
+            self.derive_latest_visible_changed_paths(
+                request,
+                &visible_commits,
+                closure_objects,
+                &parse_limits,
+            )?
+        } else {
             let mut filtered: Vec<String> = requested_changed_paths
                 .iter()
                 .filter(|p| visible_files.contains(p.as_str()))
@@ -595,13 +602,6 @@ impl OneNode {
             filtered.sort();
             filtered.dedup();
             filtered
-        } else {
-            self.derive_latest_visible_changed_paths(
-                request,
-                &visible_commits,
-                closure_objects,
-                &parse_limits,
-            )?
         };
 
         // 2. Load canonical protection rules, visible PRs, and reviews from this repository's

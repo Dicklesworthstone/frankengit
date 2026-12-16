@@ -818,18 +818,17 @@ impl PackedObjectSources {
             control.checkpoint()?;
             if let Some(pack) = source.verified_objects.take() {
                 pack.spool.finish()?;
-                if let (Some(captured), Some(cache)) = (pack.capture, &self.capture_cache) {
-                    if let Some(candidate) = captured.prepare(
+                if let (Some(captured), Some(cache)) = (pack.capture, &self.capture_cache)
+                    && let Some(candidate) = captured.prepare(
                         cache,
                         selected,
                         &self.limits,
                         &mut remaining_inflation,
                         control,
-                    )? {
-                        if pending.try_reserve(1).is_ok() {
-                            pending.push(candidate);
-                        }
-                    }
+                    )?
+                    && pending.try_reserve(1).is_ok()
+                {
+                    pending.push(candidate);
                 }
             }
         }

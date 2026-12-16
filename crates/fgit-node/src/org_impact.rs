@@ -798,7 +798,7 @@ fn inspect_authorized_repository(
             .basis()
             .body()
             .latest_committed_rcr_id
-            .unwrap_or(derive_genesis_decision_root(authority_head_id)?);
+            .unwrap_or_else(|| derive_genesis_decision_root(authority_head_id));
 
         let selected = materialized.selected_closure();
         let closure = selected.closure().objects();
@@ -878,7 +878,7 @@ fn inspect_authorized_repository(
             authority_head_id,
             ancestry_status.selected_closure_root,
             ancestry_status.index_sha256.as_deref(),
-        )?;
+        );
 
         let mut force_push_epoch = pinned_binding.map_or(0, |p| p.force_push_epoch);
         if let Some(pinned) = pinned_binding
@@ -2033,7 +2033,7 @@ fn derive_graph_generation_id(
     authority_head_id: RepositoryAuthorityHeadId,
     selected_closure_root: Digest,
     index_sha256: Option<&str>,
-) -> Result<GraphGenerationId, NodeOrgImpactRefusal> {
+) -> GraphGenerationId {
     let mut hasher = Sha256Hasher::new();
     DigestHasher::update(&mut hasher, b"frankengit/graph-001-generation/v1\0");
     DigestHasher::update(&mut hasher, repo_id.as_bytes());
@@ -2049,12 +2049,12 @@ fn derive_graph_generation_id(
         DigestHasher::update(&mut hasher, sha.as_bytes());
     }
     let raw = DigestHasher::finish(hasher);
-    make_graph_generation_id(&raw)
+    make_graph_generation_id_raw(&raw)
 }
 
 fn derive_genesis_decision_root(
     authority_head_id: RepositoryAuthorityHeadId,
-) -> Result<RepositoryCommitId, NodeOrgImpactRefusal> {
+) -> RepositoryCommitId {
     let mut buf = Vec::with_capacity(64);
     buf.extend_from_slice(b"frankengit/genesis-decision-root/v1\0");
     buf.extend_from_slice(
@@ -2064,7 +2064,7 @@ fn derive_genesis_decision_root(
             .as_bytes(),
     );
     let raw = sha256_digest(&buf);
-    make_commit_record_id(&raw)
+    make_commit_record_id_raw(&raw)
 }
 
 fn domain_sha256_digest(domain: &[u8], parts: &[&[u8]]) -> Digest {
@@ -2113,10 +2113,6 @@ fn make_commit_record_id_raw(raw: &[u8; 32]) -> RepositoryCommitId {
     )
 }
 
-fn make_commit_record_id(raw: &[u8; 32]) -> Result<RepositoryCommitId, NodeOrgImpactRefusal> {
-    Ok(make_commit_record_id_raw(raw))
-}
-
 fn make_graph_generation_id_raw(raw: &[u8; 32]) -> GraphGenerationId {
     let bytes = DigestBytes::try_new(raw).expect("32-byte digest");
     GraphGenerationId::from_digest(
@@ -2124,10 +2120,6 @@ fn make_graph_generation_id_raw(raw: &[u8; 32]) -> GraphGenerationId {
         CodecVersion::new(1, 0),
         bytes,
     )
-}
-
-fn make_graph_generation_id(raw: &[u8; 32]) -> Result<GraphGenerationId, NodeOrgImpactRefusal> {
-    Ok(make_graph_generation_id_raw(raw))
 }
 
 fn oid_from_raw_bytes_codec(format: GitHashAlgorithm, raw: &[u8]) -> Result<GitOid, CodecRefusal> {

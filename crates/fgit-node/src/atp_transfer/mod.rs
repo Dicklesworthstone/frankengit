@@ -1416,9 +1416,9 @@ impl OneNode {
             let entry =
                 TransferObjectEntry::from_payload(oid, fabric_object_kind(kind), &body, None)?;
             let pid = entry.payload_identity();
-            if !unique_payloads.contains_key(&pid) {
+            if let std::collections::btree_map::Entry::Vacant(vacant) = unique_payloads.entry(pid) {
                 let record = compress_wire_payload(pid, &body, true)?;
-                unique_payloads.insert(pid, record);
+                vacant.insert(record);
             }
         }
         let payloads: Vec<WirePayloadRecord> = unique_payloads.into_values().collect();

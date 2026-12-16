@@ -723,12 +723,10 @@ impl NodeLanes {
                                 match outcome {
                                     Ok(()) => {
                                         coalesced_from_wake.get_or_insert_with(Instant::now);
-                                        continue;
                                     }
                                     Err(NodeLaneRefusal::Cancelled) => {
                                         // First opener cancelled: promote this
                                         // waiter cleanly to try waking the route!
-                                        continue;
                                     }
                                     Err(refusal) => return Err(refusal.clone()),
                                 }
@@ -974,12 +972,12 @@ impl NodeLanes {
     pub(crate) fn restore(&self, node: OneNode) -> Result<(), NodeRefusal> {
         let observed_watermark = authenticate_head_watermark(&node).ok();
         let observed_incarnation = node.repository_incarnation_id;
-        let can_pool = if node.cell_state() != CellState::Serving {
-            false
-        } else {
+        let can_pool = if node.cell_state() == CellState::Serving {
             node.runtime()
                 .block_on(node.drain_merge_workspaces_in(&node.request_context()))
                 .is_ok()
+        } else {
+            false
         };
 
         let mut shutdown_entering_dormant = false;

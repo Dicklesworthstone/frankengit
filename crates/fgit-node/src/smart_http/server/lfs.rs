@@ -80,7 +80,7 @@ impl Failure {
             json_body: None,
         }
     }
-    fn capacity(refusal: Box<crate::capacity_quota::CapacityCapRefusal>) -> Self {
+    fn capacity(refusal: &crate::capacity_quota::CapacityCapRefusal) -> Self {
         let status = match refusal.cap_kind {
             crate::capacity_quota::CapacityCapKind::WriteCeiling => Status::RateLimited,
             crate::capacity_quota::CapacityCapKind::AccountStoredBytes
@@ -465,7 +465,7 @@ fn reserve_lfs_capacity(
         .map(Some)
         .map_err(|err| match err {
             crate::capacity_quota::CapacityQuotaError::Refused(refusal) => {
-                Failure::capacity(refusal)
+                Failure::capacity(&refusal)
             }
             crate::capacity_quota::CapacityQuotaError::Io(_) => Failure::unavailable(),
         })

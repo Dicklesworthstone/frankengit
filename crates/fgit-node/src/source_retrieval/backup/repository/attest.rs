@@ -236,22 +236,23 @@ fn execute_with_checkpoints(
             pair.check()?;
             options.declarations.check_current(deadline)?;
         }
-        let key = filesystem::read_private_key(&options.private_key, staged.owner(), deadline)?;
-        checkpoint(Stage::KeyRead)?;
-        verified.recheck(deadline)?;
-        checkpoint(Stage::ContentRechecked)?;
-        if let Some(pair) = &pair {
-            pair.check()?;
-        }
-        let issued = issuer::issue(
-            &options.declarations,
-            verified.header(),
-            verified.seal(),
-            options.profile.transfer.max_archive_bytes,
-            &key,
-            deadline,
-        )?;
-        drop(key);
+        let issued = {
+            let key = filesystem::read_private_key(&options.private_key, staged.owner(), deadline)?;
+            checkpoint(Stage::KeyRead)?;
+            verified.recheck(deadline)?;
+            checkpoint(Stage::ContentRechecked)?;
+            if let Some(pair) = &pair {
+                pair.check()?;
+            }
+            issuer::issue(
+                &options.declarations,
+                verified.header(),
+                verified.seal(),
+                options.profile.transfer.max_archive_bytes,
+                &key,
+                deadline,
+            )?
+        };
         staged.write_verified(issued.bytes(), deadline)?;
         checkpoint(Stage::EnvelopeStaged)?;
         if pair.is_some() {

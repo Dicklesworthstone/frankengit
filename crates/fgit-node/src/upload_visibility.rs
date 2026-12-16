@@ -1300,7 +1300,7 @@ impl OneNode {
                         WaitOutcome::Published(published) => {
                             break (Ok(published), None, false, false);
                         }
-                        WaitOutcome::Failed => continue,
+                        WaitOutcome::Failed => {}
                         WaitOutcome::Interrupted => {
                             let _ = source.checkpoint();
                             deadline.check(DISCLOSURE_OPERATION)?;
@@ -1889,10 +1889,11 @@ fn try_incremental_delta_walk(
         if !admitted.objects().contains(&root) {
             return Err(disclosure_refusal(RefusalCode::ObjectClosureIncomplete));
         }
-        if !unique_new_roots.contains(&root) {
-            if unique_new_roots.len() >= maximum {
+        if unique_new_roots.len() >= maximum {
+            if !unique_new_roots.contains(&root) {
                 return Err(disclosure_refusal(RefusalCode::ResourceBudgetExceeded));
             }
+        } else {
             unique_new_roots.insert(root);
         }
     }

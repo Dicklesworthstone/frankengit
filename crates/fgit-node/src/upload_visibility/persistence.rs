@@ -318,7 +318,7 @@ pub(super) fn sorted_oids_subset_of<'a>(
     if oids.len() > admitted_set.len() {
         return Ok(false);
     }
-    let seek_after = usize::BITS - admitted_set.len().leading_zeros();
+    let seek_after = admitted_set.len().bit_width();
     let mut candidates = admitted_set.range(..);
     let mut inspected = 0_usize;
     for needed in oids {

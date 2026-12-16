@@ -2150,17 +2150,14 @@ impl OneNode {
         let existing = self.read_principal_tokens_in(request).await?;
         let number = match explicit_number {
             Some(n) => n,
-            None => {
-                let next = existing
-                    .iter()
-                    .map(|snap| snap.number.get())
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .and_then(PrincipalTokenNumber::try_new)
-                    .ok_or_else(|| refused(RefusalCode::ResourceBudgetExceeded))?;
-                next
-            }
+            None => existing
+                .iter()
+                .map(|snap| snap.number.get())
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .and_then(PrincipalTokenNumber::try_new)
+                .ok_or_else(|| refused(RefusalCode::ResourceBudgetExceeded))?,
         };
         scopes.sort();
         scopes.dedup();

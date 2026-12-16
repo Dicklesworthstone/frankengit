@@ -242,11 +242,11 @@ impl ProjectionWarmupController {
             let epoch_changed = current_epoch != tracked.last_seen_epoch;
             let fs_changed = if probe_fs && !tracked.needs_startup && !epoch_changed {
                 let current_stamp = AuthorityFileStamp::probe(&tracked.target.config.storage_root);
-                if current_stamp != tracked.last_fs_stamp {
+                if current_stamp == tracked.last_fs_stamp {
+                    false
+                } else {
                     tracked.last_fs_stamp = current_stamp;
                     true
-                } else {
-                    false
                 }
             } else {
                 false

@@ -1506,13 +1506,10 @@ pub fn read_shared_joint_budget_snapshot(storage_root: &Path) -> Option<JointBud
     match lock.read_state() {
         Ok(Some(mut state)) => {
             let pending = snapshot_pending_settlements(&maintenance_root);
-            let mut changed = state.apply_pending_settlements(&pending, now_ms);
-            if state.reclaim_dead_processes(now_ms) {
-                changed = true;
-            }
-            if changed && lock.write_state(&state).is_ok() {
-                clear_pending_settlements(&maintenance_root, &pending);
-            } else if !pending.is_empty() && !changed {
+            let applied = state.apply_pending_settlements(&pending, now_ms);
+            let reclaimed = state.reclaim_dead_processes(now_ms);
+            let changed = applied || reclaimed;
+            if (changed && lock.write_state(&state).is_ok()) || (!changed && !pending.is_empty()) {
                 clear_pending_settlements(&maintenance_root, &pending);
             }
             Some(state.snapshot(now_ms))
@@ -1987,13 +1984,12 @@ impl OneNode {
         match lock.read_state() {
             Ok(Some(mut state)) => {
                 let pending = snapshot_pending_settlements(&maintenance_root);
-                let mut changed = state.apply_pending_settlements(&pending, now_ms);
-                if state.reclaim_dead_processes(now_ms) {
-                    changed = true;
-                }
-                if changed && lock.write_state(&state).is_ok() {
-                    clear_pending_settlements(&maintenance_root, &pending);
-                } else if !pending.is_empty() && !changed {
+                let applied = state.apply_pending_settlements(&pending, now_ms);
+                let reclaimed = state.reclaim_dead_processes(now_ms);
+                let changed = applied || reclaimed;
+                if (changed && lock.write_state(&state).is_ok())
+                    || (!changed && !pending.is_empty())
+                {
                     clear_pending_settlements(&maintenance_root, &pending);
                 }
                 state.snapshot(now_ms)

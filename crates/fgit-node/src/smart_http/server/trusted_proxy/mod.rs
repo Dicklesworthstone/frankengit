@@ -991,10 +991,10 @@ fn load_expected_digest(source: &SecretSource) -> Result<[u8; 32], &'static str>
             let mut inline_hex: Option<&str> = None;
             for raw_line in text.lines() {
                 let line = raw_line.trim();
-                if let Some(rest) = line.strip_prefix("proxy_secret_sha256=") {
-                    if inline_hex.replace(rest.trim()).is_some() {
-                        return Err("duplicate proxy_secret_sha256");
-                    }
+                if let Some(rest) = line.strip_prefix("proxy_secret_sha256=")
+                    && inline_hex.replace(rest.trim()).is_some()
+                {
+                    return Err("duplicate proxy_secret_sha256");
                 }
             }
             let hex = inline_hex.ok_or("missing proxy_secret_sha256")?;

@@ -618,10 +618,10 @@ fn run_benchmark_at_base<A: GitHashAlgorithm>(
                 TreeEditIntent::Write { path, content, .. }
                     if path == changed_path && content == &item.expected_payload
             );
-        if !matches_expected {
-            isolation_ok = false;
-        } else {
+        if matches_expected {
             sample_imports_verified += 1;
+        } else {
+            isolation_ok = false;
         }
     }
 

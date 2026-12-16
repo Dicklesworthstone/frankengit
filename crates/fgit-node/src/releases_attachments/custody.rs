@@ -361,24 +361,24 @@ impl ForgeCustodyStore {
             }
             Err(ArtifactStorageError::PayloadMismatch) => {
                 let bytes_read = observer.bytes_read;
-                if bytes_read != declared_length {
-                    Err(ReleaseAttachmentRefusal::LengthMismatch {
-                        declared: declared_length,
-                        observed: bytes_read,
-                    })
-                } else {
+                if bytes_read == declared_length {
                     let observed_sha256 = observer.finish_sha256();
-                    if observed_sha256 != declared_sha256 {
-                        Err(ReleaseAttachmentRefusal::DigestMismatch {
-                            declared: declared_sha256,
-                            observed: observed_sha256,
-                        })
-                    } else {
+                    if observed_sha256 == declared_sha256 {
                         Err(ReleaseAttachmentRefusal::LengthMismatch {
                             declared: declared_length,
                             observed: bytes_read,
                         })
+                    } else {
+                        Err(ReleaseAttachmentRefusal::DigestMismatch {
+                            declared: declared_sha256,
+                            observed: observed_sha256,
+                        })
                     }
+                } else {
+                    Err(ReleaseAttachmentRefusal::LengthMismatch {
+                        declared: declared_length,
+                        observed: bytes_read,
+                    })
                 }
             }
             Err(ArtifactStorageError::Io {

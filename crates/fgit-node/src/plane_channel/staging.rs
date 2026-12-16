@@ -222,7 +222,7 @@ pub fn verify_staged_file(
         let n = loop {
             match file.read(&mut buf) {
                 Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     return Err(PlaneChannelRefusal::StagedFileMissing {
                         detail: "I/O error reading staged file".to_owned(),

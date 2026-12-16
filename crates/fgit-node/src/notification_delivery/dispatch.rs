@@ -235,18 +235,21 @@ where
         Ok((verdict, evidence_bytes))
     }
 
-    async fn probe<'a>(
+    fn probe<'a>(
         &'a mut self,
         _cx: &'a Cx,
         _route_id: u64,
         _request: &'a DeliveryRequest<'_>,
         checkpoint: &'a (dyn Fn() -> Result<(), RefusalCode> + Sync),
-    ) -> Result<(ProbeVerdict, Vec<u8>), RefusalCode> {
-        checkpoint()?;
-        Ok((
-            ProbeVerdict::Unknown,
-            b"non-probing notification transport: recovered send outcome unknown".to_vec(),
-        ))
+    ) -> impl std::future::Future<Output = Result<(ProbeVerdict, Vec<u8>), RefusalCode>> + 'a {
+        std::future::poll_fn(move |_| {
+            std::task::Poll::Ready(checkpoint().map(|()| {
+                (
+                    ProbeVerdict::Unknown,
+                    b"non-probing notification transport: recovered send outcome unknown".to_vec(),
+                )
+            }))
+        })
     }
 }
 

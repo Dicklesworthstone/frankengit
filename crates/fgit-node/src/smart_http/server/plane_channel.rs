@@ -388,7 +388,7 @@ fn read_bounded_frame(
         let n = loop {
             match reader.read(&mut buf) {
                 Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     return Err(PlaneChannelRefusal::MalformedMessage {
                         detail: format!("read plane HTTP body: {e}"),

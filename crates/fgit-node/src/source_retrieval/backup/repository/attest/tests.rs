@@ -379,8 +379,7 @@ fn paired_attestation_refuses_changes_to_either_open_input_through_publication()
 fn private_keys_reject_permissions_links_symlinks_noncanonical_bytes_and_wrong_owner() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha1, b"private key profile");
     let deadline = Profile::default().start();
-    let mut stage =
-        filesystem::Stage::reserve(&fixture.root.join("private-check"), deadline).unwrap();
+    let stage = filesystem::Stage::reserve(&fixture.root.join("private-check"), deadline).unwrap();
     let owner = stage.owner();
     assert!(filesystem::read_private_key(&fixture.private_key, owner, deadline).is_ok());
     assert!(
@@ -411,7 +410,7 @@ fn private_keys_reject_permissions_links_symlinks_noncanonical_bytes_and_wrong_o
     assert!(stage.failure("test abort".into()).contains("not_created"));
     fixture.assert_no_stages();
 
-    let mut replaced =
+    let replaced =
         filesystem::Stage::reserve(&fixture.root.join("replaced-stage"), deadline).unwrap();
     let temporary = fs::read_dir(&fixture.root)
         .unwrap()

@@ -126,7 +126,7 @@ where
         .await;
         outcome_collection::live(cx).map_err(outcome)?;
         match observed {
-            Err(RefTransactionObservationRefusal::StaleOutcomeBasis) => continue,
+            Err(RefTransactionObservationRefusal::StaleOutcomeBasis) => {}
             result => return result,
         }
     }

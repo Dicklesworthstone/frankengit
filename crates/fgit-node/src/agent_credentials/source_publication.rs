@@ -157,16 +157,15 @@ impl SourcePublicationProof {
         &self,
         snapshot: &fgit_admission::AdmissionSnapshot,
     ) -> Result<(), RefusalCode> {
-        if let SourcePublicationChange::BranchCreate(target) = &self.change {
-            if snapshot.hidden_refs.hides(self.reference.as_bytes())
+        if let SourcePublicationChange::BranchCreate(target) = &self.change
+            && (snapshot.hidden_refs.hides(self.reference.as_bytes())
                 || !snapshot.refs.iter().any(|(reference, oid)| {
                     reference.as_bytes().starts_with(b"refs/heads/")
                         && !snapshot.hidden_refs.hides(reference.as_bytes())
                         && oid == target
-                })
-            {
-                return Err(RefusalCode::CapabilityScopeViolation);
-            }
+                }))
+        {
+            return Err(RefusalCode::CapabilityScopeViolation);
         }
         Ok(())
     }

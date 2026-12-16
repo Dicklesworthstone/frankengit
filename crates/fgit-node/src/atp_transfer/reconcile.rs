@@ -45,21 +45,11 @@ const KIND_BLOB: u8 = 3;
 const KIND_TAG: u8 = 4;
 
 /// One cell of a deterministic Invertible Bloom Lookup Table (IBLT).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IbltCell {
     pub count: i32,
     pub oid_xor: [u8; 32],
     pub hash_check_xor: u64,
-}
-
-impl Default for IbltCell {
-    fn default() -> Self {
-        Self {
-            count: 0,
-            oid_xor: [0_u8; 32],
-            hash_check_xor: 0,
-        }
-    }
 }
 
 /// Deterministic, bounded Invertible Bloom Lookup Table over typed `GitOid`s.

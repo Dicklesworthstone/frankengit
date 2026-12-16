@@ -521,8 +521,7 @@ impl OneNode {
         let tombstone_log_path = self.maintenance_root().join("tombstones.log");
         let mut before_revalidate = before_revalidate;
 
-        let mut retention_root_published = false;
-        if options.apply {
+        let retention_root_published = if options.apply {
             if !live() {
                 return Err(StorageMaintenanceRefusal::Cancelled);
             }
@@ -553,8 +552,10 @@ impl OneNode {
             let _ = self
                 .fabric
                 .publish_retention_root(&root_authority, &proposal)?;
-            retention_root_published = true;
-        }
+            true
+        } else {
+            false
+        };
 
         // Paginate batch-segment inventory (no 65,536 total cliff).
         let mut batch_seg_candidates: Vec<(String, PathBuf, u64, Vec<GitOid>)> = Vec::new();
@@ -690,7 +691,7 @@ impl OneNode {
                             options.max_candidates,
                         );
                 }
-                let (_lease_guard, lease_failure) = if page_needs_delete_fence {
+                let (lease_guard, lease_failure) = if page_needs_delete_fence {
                     match self.try_object_gc_lease() {
                         Ok(lease) => (Some(lease), None),
                         Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
@@ -703,7 +704,7 @@ impl OneNode {
                 } else {
                     (None, Some(LeaseFailure::Busy))
                 };
-                if _lease_guard.is_some() || (hook_ran && !prewarmed) {
+                if lease_guard.is_some() || (hook_ran && !prewarmed) {
                     let fresh = self.materialize_admission_in(request).await.map_err(|_| {
                         StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
                     })?;
@@ -726,7 +727,7 @@ impl OneNode {
                 } else {
                     worker.sweep(&cx, &authority, &DryRunPhysicalStore, after)
                 };
-                drop(_lease_guard);
+                drop(lease_guard);
                 authority.sync_tombstone_log()?;
                 let report = match outcome {
                     Outcome::Ok(report) => report,
@@ -987,7 +988,7 @@ impl OneNode {
                             options.max_candidates,
                         );
                 }
-                let (_lease_guard, lease_failure) = if page_needs_delete_fence {
+                let (lease_guard, lease_failure) = if page_needs_delete_fence {
                     match self.try_object_gc_lease() {
                         Ok(lease) => (Some(lease), None),
                         Err(crate::object_publication::ObjectPublicationFenceRefusal::Busy) => {
@@ -1000,7 +1001,7 @@ impl OneNode {
                 } else {
                     (None, Some(LeaseFailure::Busy))
                 };
-                if _lease_guard.is_some() || (hook_ran && !prewarmed) {
+                if lease_guard.is_some() || (hook_ran && !prewarmed) {
                     let fresh = self.materialize_admission_in(request).await.map_err(|_| {
                         StorageMaintenanceRefusal::Gc(GcRefusal::AuthorityEvidenceUnavailable)
                     })?;
@@ -1023,7 +1024,7 @@ impl OneNode {
                 } else {
                     worker.sweep(&cx, &authority, &DryRunPhysicalStore, after)
                 };
-                drop(_lease_guard);
+                drop(lease_guard);
                 authority.sync_tombstone_log()?;
                 let report = match outcome {
                     Outcome::Ok(report) => report,
