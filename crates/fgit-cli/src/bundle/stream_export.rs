@@ -266,7 +266,8 @@ fn run_with_output(args: &[String], output: &mut impl Write) -> Result<u8, Strin
         .with_git_daemon_session_timeout(session_timeout);
     let mut node = OneNode::open_existing(config).map_err(|error| abort(&mut stage, error))?;
     let operation = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string())?;
         options.query.timeout = timeout
             .checked_sub(started.elapsed())

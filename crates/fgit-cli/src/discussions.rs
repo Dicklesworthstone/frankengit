@@ -82,7 +82,8 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
     .map_err(|error| format!("cannot open discussion node: {error}"))?;
     let result = (|| {
         let service = node
-            .bring_into_service_at_current_head().map(|_| ())
+            .bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string());
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

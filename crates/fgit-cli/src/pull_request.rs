@@ -140,7 +140,8 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open PR node: {error}"))?;
     let operation = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

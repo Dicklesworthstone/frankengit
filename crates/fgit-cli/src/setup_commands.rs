@@ -31,13 +31,14 @@ use fgit_identity::entitlement::json_quote;
 use fgit_node::smart_http::server::HttpRepositoryRoute;
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, generate_principal_token};
 use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId,
-    TenantId,
+    DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId,
 };
 
 use crate::bounded_file::read_private_regular_bytes;
 use crate::http_catalog::parse_http_catalog;
-use crate::release_rc_commands::{PackagingLogEvent, emit_log, hex_lower, parse_hex_32, write_atomic};
+use crate::release_rc_commands::{
+    PackagingLogEvent, emit_log, hex_lower, parse_hex_32, write_atomic,
+};
 
 /// Prefix of a one-time single-node setup token (`fg_setup_` + 64 lowercase hex).
 pub const SETUP_TOKEN_PREFIX: &str = "fg_setup_";
@@ -362,10 +363,7 @@ fn run_setup_claim(args: &[String]) -> Result<u8, String> {
         .get("--principal")
         .map(|v| PrincipalId::from_hex(v).map_err(|_| "invalid --principal hex".to_owned()))
         .transpose()?;
-    let label = flags
-        .get("--label")
-        .copied()
-        .unwrap_or("initial-operator");
+    let label = flags.get("--label").copied().unwrap_or("initial-operator");
     let now_unix = match flags.get("--now-unix") {
         Some(v) => v
             .parse::<u64>()
@@ -476,7 +474,9 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
     let repository_id = options
         .repository
         .unwrap_or_else(|| RepositoryId::from_bytes(random_nonzero_16()));
-    let repo_root = options.storage_root.join(format!("{tenant_id}-{repository_id}"));
+    let repo_root = options
+        .storage_root
+        .join(format!("{tenant_id}-{repository_id}"));
     ensure_dir_mode(&repo_root, 0o700)?;
 
     let (node, _) = OneNode::init(
@@ -545,10 +545,16 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
         setup_token_file.display(),
     );
     if let Some(manifest) = &options.artifact_manifest_file {
-        conf_body.push_str(&format!("artifact_manifest_file = {}\n", manifest.display()));
+        conf_body.push_str(&format!(
+            "artifact_manifest_file = {}\n",
+            manifest.display()
+        ));
     }
     if let Some(pubkey) = &options.artifact_manifest_pubkey {
-        conf_body.push_str(&format!("artifact_manifest_pubkey = {}\n", pubkey.display()));
+        conf_body.push_str(&format!(
+            "artifact_manifest_pubkey = {}\n",
+            pubkey.display()
+        ));
     }
     if let Some(bin) = &options.binary_path {
         conf_body.push_str(&format!("binary_path = {}\n", bin.display()));
@@ -577,7 +583,11 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
         claimed_principal: None,
     };
 
-    write_exclusive(&setup_key_file, format!("{}\n", hex_lower(&mac_key)).as_bytes(), 0o600)?;
+    write_exclusive(
+        &setup_key_file,
+        format!("{}\n", hex_lower(&mac_key)).as_bytes(),
+        0o600,
+    )?;
     let encoded = record.encode_with_mac(&mac_key);
     if let Err(error) = write_exclusive(&setup_token_file, encoded.as_bytes(), 0o600) {
         let _ = fs::remove_file(&setup_key_file);
@@ -628,13 +638,13 @@ pub fn setup_claim(
     let token_path = config_dir.join("setup-token.json");
     let key_bytes = read_private_regular_bytes(&key_path, MAX_SETUP_KEY_BYTES, "setup token key")
         .map_err(|detail| SetupClaimRefusal {
-            cause: if detail.contains("absent") || detail.contains("No such file") {
-                "setup_token_missing"
-            } else {
-                "setup_token_tampered"
-            },
-            detail,
-        })?;
+        cause: if detail.contains("absent") || detail.contains("No such file") {
+            "setup_token_missing"
+        } else {
+            "setup_token_tampered"
+        },
+        detail,
+    })?;
     let mac_key = parse_hex_32(
         std::str::from_utf8(&key_bytes)
             .map_err(|_| SetupClaimRefusal {
@@ -704,21 +714,20 @@ pub fn setup_claim(
         });
     }
 
-    let principal_id = requested_principal
-        .unwrap_or_else(|| PrincipalId::from_bytes(random_nonzero_16()));
+    let principal_id =
+        requested_principal.unwrap_or_else(|| PrincipalId::from_bytes(random_nonzero_16()));
     if principal_id.as_bytes() == &[0; 16] {
         return Err(SetupClaimRefusal {
             cause: "setup_claim_failed",
             detail: "operator principal ID must be non-zero".to_owned(),
         });
     }
-    let idem_key =
-        IdempotencyKey::new(idempotency_key.as_bytes().to_vec()).map_err(|error| {
-            SetupClaimRefusal {
-                cause: "setup_claim_failed",
-                detail: format!("invalid idempotency key: {error}"),
-            }
-        })?;
+    let idem_key = IdempotencyKey::new(idempotency_key.as_bytes().to_vec()).map_err(|error| {
+        SetupClaimRefusal {
+            cause: "setup_claim_failed",
+            detail: format!("invalid idempotency key: {error}"),
+        }
+    })?;
 
     let mut node = OneNode::open_existing(
         NodeConfig::new(
@@ -743,10 +752,7 @@ pub fn setup_claim(
 
     let operator_token = generate_principal_token();
     let operator_token_digest = sha256_digest(operator_token.as_bytes());
-    let mut scopes: Vec<String> = KNOWN_TOKEN_SCOPES
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    let mut scopes: Vec<String> = KNOWN_TOKEN_SCOPES.iter().map(|s| (*s).to_owned()).collect();
     scopes.sort();
     scopes.dedup();
     let command = PrincipalTokenCommand {
@@ -763,12 +769,14 @@ pub fn setup_claim(
     };
     let request = crate::command_request_context(&node);
     let session = LoopbackReceiveSession::authenticated(principal_id, idem_key);
-    let outcome = node.runtime().block_on(node.admit_principal_token_durable_in(
-        &request,
-        &session,
-        &command,
-        Default::default(),
-    ));
+    let outcome = node
+        .runtime()
+        .block_on(node.admit_principal_token_durable_in(
+            &request,
+            &session,
+            &command,
+            Default::default(),
+        ));
     let shutdown = node.shutdown();
     let (tx_id, terminal) = outcome.map_err(|error| SetupClaimRefusal {
         cause: "setup_claim_failed",
@@ -800,7 +808,9 @@ pub fn setup_claim(
     write_atomic(&token_path, claimed_encoded.as_bytes(), 0o600).map_err(|detail| {
         SetupClaimRefusal {
             cause: "setup_claim_failed",
-            detail: format!("operator token committed ({tx_id}) but setup token revocation failed: {detail}"),
+            detail: format!(
+                "operator token committed ({tx_id}) but setup token revocation failed: {detail}"
+            ),
         }
     })?;
 
@@ -980,7 +990,10 @@ impl ClaimLockGuard {
             } else {
                 "setup_claim_failed"
             },
-            detail: format!("cannot acquire setup claim lock {}: {error}", path.display()),
+            detail: format!(
+                "cannot acquire setup claim lock {}: {error}",
+                path.display()
+            ),
         })?;
         Ok(Self(path.to_path_buf()))
     }
@@ -1130,5 +1143,9 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 fn host_target() -> String {
-    format!("{}-unknown-{}", std::env::consts::ARCH, std::env::consts::OS)
+    format!(
+        "{}-unknown-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    )
 }

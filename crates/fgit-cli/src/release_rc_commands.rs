@@ -71,8 +71,12 @@ pub struct BinaryManifestRefusal {
 /// Returns an actionable reason if the path is missing, a symlink, not a regular
 /// file, or unreadable.
 pub fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
-    let before = fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect release artifact {}: {error}", path.display()))?;
+    let before = fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "cannot inspect release artifact {}: {error}",
+            path.display()
+        )
+    })?;
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(format!(
             "release artifact {} must be a regular non-symlink file",
@@ -314,7 +318,13 @@ fn run_sign(args: &[String]) -> Result<u8, String> {
     let key_file = key_file.ok_or_else(|| format!("--key-file is required\n{USAGE}"))?;
     let source_commit_hex =
         source_commit.ok_or_else(|| format!("--source-commit is required\n{USAGE}"))?;
-    let target = target.unwrap_or_else(|| format!("{}-unknown-{}", std::env::consts::ARCH, std::env::consts::OS));
+    let target = target.unwrap_or_else(|| {
+        format!(
+            "{}-unknown-{}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        )
+    });
     let toolchain = toolchain.unwrap_or_else(|| "nightly-2026-08-31".to_owned());
     let output = output.ok_or_else(|| format!("--output is required\n{USAGE}"))?;
     if assets.is_empty() {
@@ -427,7 +437,11 @@ fn run_verify(args: &[String]) -> Result<u8, String> {
     let mut manifest_path: Option<PathBuf> = None;
     let mut pubkey_file: Option<PathBuf> = None;
     let mut assets: Vec<(String, PathBuf)> = Vec::new();
-    let mut target = format!("{}-unknown-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let mut target = format!(
+        "{}-unknown-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
 
     let mut idx = 0;
     while idx < args.len() {
@@ -520,7 +534,9 @@ fn run_verify(args: &[String]) -> Result<u8, String> {
         let cause = match error {
             fgit_release::ReleaseRefusal::MirrorMissingAsset { .. } => "artifact_missing",
             fgit_release::ReleaseRefusal::MirrorUndeclaredAsset { .. } => "artifact_undeclared",
-            fgit_release::ReleaseRefusal::MirrorDigestMismatch { .. } => "artifact_checksum_mismatch",
+            fgit_release::ReleaseRefusal::MirrorDigestMismatch { .. } => {
+                "artifact_checksum_mismatch"
+            }
             _ => "artifact_reconcile_failed",
         };
         emit_log(&PackagingLogEvent {
@@ -633,7 +649,9 @@ pub(crate) struct PackagingLogEvent<'a> {
 }
 
 pub(crate) fn emit_log(event: &PackagingLogEvent<'_>) {
-    let refusal = event.refusal_cause.map_or_else(|| "null".to_owned(), json_quote);
+    let refusal = event
+        .refusal_cause
+        .map_or_else(|| "null".to_owned(), json_quote);
     eprintln!(
         "{{\"type\":\"packaging_log\",\"schema_version\":1,\"sha\":{},\"artifact_sha256\":{},\"target\":{},\"step\":{},\"elapsed_ms\":{},\"doctor_check\":{},\"status\":{},\"outcome\":{},\"refusal_cause\":{refusal}}}",
         json_quote(event.sha),

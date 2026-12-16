@@ -86,7 +86,8 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     )
     .map_err(|e| e.to_string())?;
     let result = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|e| e.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         match &options.operation {

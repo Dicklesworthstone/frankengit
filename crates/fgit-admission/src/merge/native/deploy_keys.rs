@@ -155,9 +155,15 @@ where
             return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
         };
         let cancelled = || projection.merge_checkpoint(cx).is_err();
-        let all =
-            read_all_from_roots(store, cx, basis, &resolved.forge, &resolved.outbox, &cancelled)
-                .await?;
+        let all = read_all_from_roots(
+            store,
+            cx,
+            basis,
+            &resolved.forge,
+            &resolved.outbox,
+            &cancelled,
+        )
+        .await?;
         let previous = all.iter().find(|snap| snap.number == number);
         if let Some(policy) = super::protection::read_at(store, cx, basis, &cancelled)
             .await?

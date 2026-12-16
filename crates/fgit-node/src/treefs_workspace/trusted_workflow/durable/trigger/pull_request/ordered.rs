@@ -65,7 +65,9 @@ impl SettledSources {
             text(event, "profile")?,
             "latest-canonical-pull-request-head-v1" | "ordered-canonical-pull-request-head-v1"
         ) {
-            return Err(invalid("ordered PR settlement requires source-head custody"));
+            return Err(invalid(
+                "ordered PR settlement requires source-head custody",
+            ));
         }
         for (field, expected) in [
             ("tenant_id", node.tenant_id().to_string()),

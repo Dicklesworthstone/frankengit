@@ -224,7 +224,12 @@ mod tests {
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
             for direction in [ReplayDirection::CherryPick, ReplayDirection::Revert] {
                 let input = form(format);
-                assert_eq!(Command::parse(input.as_bytes(), format, direction).unwrap().merge_profile, None);
+                assert_eq!(
+                    Command::parse(input.as_bytes(), format, direction)
+                        .unwrap()
+                        .merge_profile,
+                    None
+                );
                 for (name, profile) in [
                     ("path-merge-v1", ReplayProfile::PathMergeV1),
                     ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
@@ -235,12 +240,17 @@ mod tests {
                     assert_eq!(parsed.limits.max_tree_entries, 16);
                 }
                 for extra in [
-                    "&merge_profile=", "&merge_profile=path-v1", "&merge_profile=recursive-v1",
+                    "&merge_profile=",
+                    "&merge_profile=path-v1",
+                    "&merge_profile=recursive-v1",
                     "&merge_profile=builtin-v1",
                     "&merge_profile=path-merge-v1&merge_profile=exact-renames-v1",
                     "&merge_profile=exact-renames-v1&max_tree_entries=0",
                 ] {
-                    assert!(Command::parse(format!("{input}{extra}").as_bytes(), format, direction).is_err());
+                    assert!(
+                        Command::parse(format!("{input}{extra}").as_bytes(), format, direction)
+                            .is_err()
+                    );
                 }
             }
         }

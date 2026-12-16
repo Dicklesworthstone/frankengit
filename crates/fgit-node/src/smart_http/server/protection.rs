@@ -458,7 +458,9 @@ fn parse_command(bytes: &[u8]) -> Result<ProtectionCommand, ApiError> {
             "require_authenticated_reviewers" => {
                 let name = reference(&value)?;
                 if !authenticated_reviewers.insert(name) {
-                    return Err(ApiError::bad("duplicate_authenticated_reviewers_requirement"));
+                    return Err(ApiError::bad(
+                        "duplicate_authenticated_reviewers_requirement",
+                    ));
                 }
                 if authenticated_reviewers.len() > MAX_PROTECTED_BRANCHES {
                     return Err(ApiError::too_large());

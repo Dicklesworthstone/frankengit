@@ -3,8 +3,8 @@
 
 use super::super::super::issues::{ApiError, parse_decimal, parse_form, parse_snapshot};
 use fgit_forge::preparation::PreparationLimits;
-use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_forge::preparation::rebase::{EmptyCommitPolicy, RebaseCommitter, RebaseRequest};
+use fgit_forge::preparation::replay::ReplayProfile;
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId};
 use std::collections::BTreeMap;
 
@@ -271,7 +271,12 @@ mod tests {
     fn merge_profile_is_optional_closed_and_keeps_the_linear_protocol() {
         for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
             let input = form(format);
-            assert_eq!(Prepare::parse(input.as_bytes(), format).unwrap().merge_profile, None);
+            assert_eq!(
+                Prepare::parse(input.as_bytes(), format)
+                    .unwrap()
+                    .merge_profile,
+                None
+            );
             for (name, profile) in [
                 ("path-merge-v1", ReplayProfile::PathMergeV1),
                 ("exact-renames-v1", ReplayProfile::ExactRenamesV1),
@@ -282,7 +287,9 @@ mod tests {
                 assert_eq!(parsed.limits.max_tree_entries, 16);
             }
             for extra in [
-                "&merge_profile=", "&merge_profile=linear-v1", "&merge_profile=recursive-v1",
+                "&merge_profile=",
+                "&merge_profile=linear-v1",
+                "&merge_profile=recursive-v1",
                 "&merge_profile=builtin-v1",
                 "&merge_profile=path-merge-v1&merge_profile=exact-renames-v1",
                 "&merge_profile=exact-renames-v1&max_tree_entries=0",

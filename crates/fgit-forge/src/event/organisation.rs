@@ -134,9 +134,10 @@ impl OrganisationAction {
                 out.write_scalar(1_u32);
                 out.write_bytes("organisation.slug", slug.as_bytes())?;
                 out.write_bytes("organisation.display_name", display_name.as_bytes())?;
-                out.write_scalar(u32::try_from(initial_owners.len()).map_err(|_| {
-                    invalid_native("organisation.initial_owners")
-                })?);
+                out.write_scalar(
+                    u32::try_from(initial_owners.len())
+                        .map_err(|_| invalid_native("organisation.initial_owners"))?,
+                );
                 for owner in initial_owners {
                     out.write_opaque_id(owner.as_bytes());
                 }
@@ -164,10 +165,12 @@ impl OrganisationAction {
         let action = match input.read_scalar::<u32>("organisation.action")? {
             1 => {
                 let slug = read_utf8(input, "organisation.slug", MAX_ORG_SLUG_BYTES)?;
-                let display_name =
-                    read_utf8(input, "organisation.display_name", MAX_ORG_DISPLAY_NAME_BYTES)?;
-                let count =
-                    input.read_scalar::<u32>("organisation.initial_owners.len")? as usize;
+                let display_name = read_utf8(
+                    input,
+                    "organisation.display_name",
+                    MAX_ORG_DISPLAY_NAME_BYTES,
+                )?;
+                let count = input.read_scalar::<u32>("organisation.initial_owners.len")? as usize;
                 if count == 0 || count > MAX_ORG_MEMBERS {
                     return Err(invalid_native("organisation.initial_owners"));
                 }

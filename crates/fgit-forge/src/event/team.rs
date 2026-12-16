@@ -85,9 +85,10 @@ impl TeamAction {
                 out.write_scalar(organisation.get());
                 out.write_bytes("team.slug", slug.as_bytes())?;
                 out.write_bytes("team.display_name", display_name.as_bytes())?;
-                out.write_scalar(u32::try_from(initial_members.len()).map_err(|_| {
-                    invalid_native("team.initial_members")
-                })?);
+                out.write_scalar(
+                    u32::try_from(initial_members.len())
+                        .map_err(|_| invalid_native("team.initial_members"))?,
+                );
                 for member in initial_members {
                     out.write_opaque_id(member.as_bytes());
                 }

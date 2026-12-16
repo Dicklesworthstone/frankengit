@@ -6,9 +6,7 @@ mod options;
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, TerminationSignals};
 use fgit_schema::json::{Value, number, object, text};
-use fgit_types::{
-    DecisionOutcome, GitOid, RefName, RepositoryAuthorityHeadId, TxId,
-};
+use fgit_types::{DecisionOutcome, GitOid, RefName, RepositoryAuthorityHeadId, TxId};
 use std::io::Write;
 
 use super::options::{KeyInput, head_token, hex};
@@ -81,7 +79,8 @@ fn run_with(args: &[String], output: &mut impl Write) -> Result<u8, String> {
     )
     .map_err(|error| format!("cannot open default-branch node: {error}"))?;
     let operation = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         signals

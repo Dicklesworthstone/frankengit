@@ -1217,7 +1217,10 @@ fn release_and_attachment_operations_are_mutually_independent_and_round_trip() {
     };
     assert!(prior_grant.validate().is_ok());
     for &op in &new_ops {
-        assert!(!prior_grant.permits(op), "prior bits must never imply {op:#x}");
+        assert!(
+            !prior_grant.permits(op),
+            "prior bits must never imply {op:#x}"
+        );
         let single = AgentCredentialGrant {
             operations: op,
             ..grant()

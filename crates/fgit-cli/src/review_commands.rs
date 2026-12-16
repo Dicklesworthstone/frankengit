@@ -123,9 +123,10 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
         if mode == Mode::Review {
             let key = IdempotencyKey::new(options.key.clone()).map_err(|e| e.to_string())?;
             let (principal, session) = match &options.auth {
-                ReviewAuth::TrustedLocal(principal) => {
-                    (*principal, LoopbackReceiveSession::authenticated(*principal, key))
-                }
+                ReviewAuth::TrustedLocal(principal) => (
+                    *principal,
+                    LoopbackReceiveSession::authenticated(*principal, key),
+                ),
                 ReviewAuth::Token(raw_token) => {
                     let now_secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -140,14 +141,15 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
                         ))
                         .map_err(|e| format!("token authentication refused: {e}"))?;
                     if !authenticated.scopes.iter().any(|s| s == "reviews-write") {
-                        return Err(
-                            "token does not carry required reviews-write scope".to_owned(),
-                        );
+                        return Err("token does not carry required reviews-write scope".to_owned());
                     }
                     let principal = authenticated.principal;
                     options
                         .command
-                        .proposed_event(principal, options.command.review.subject.source_tip.algorithm())
+                        .proposed_event(
+                            principal,
+                            options.command.review.subject.source_tip.algorithm(),
+                        )
                         .map_err(|_| "invalid review subject or decision")?;
                     let session = authenticated.receive_session(key);
                     (principal, session)

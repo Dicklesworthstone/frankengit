@@ -30,9 +30,7 @@ use fgit_forge::{
     TeamNumber,
 };
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode, generate_principal_token};
-use fgit_types::{
-    DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId,
-};
+use fgit_types::{DecisionOutcome, GitHashAlgorithm, PrincipalId, RepositoryId, TenantId, TxId};
 
 use crate::publication_support::{quote, write_terminal_receipt};
 
@@ -220,11 +218,16 @@ fn resolve_session(
         return Ok((principal, session));
     }
     if !flags.trusted_local {
-        return Err("either --trusted-local --principal <id> or --token <fg_pat_...> is required".into());
+        return Err(
+            "either --trusted-local --principal <id> or --token <fg_pat_...> is required".into(),
+        );
     }
-    let principal =
-        PrincipalId::from_hex(required(flags, "--principal")?).map_err(|_| "invalid --principal")?;
-    Ok((principal, LoopbackReceiveSession::authenticated(principal, key)))
+    let principal = PrincipalId::from_hex(required(flags, "--principal")?)
+        .map_err(|_| "invalid --principal")?;
+    Ok((
+        principal,
+        LoopbackReceiveSession::authenticated(principal, key),
+    ))
 }
 
 fn open_serving_node(flags: &ParsedFlags) -> Result<OneNode, String> {
@@ -364,8 +367,9 @@ pub fn run_token(args: &[String]) -> Result<u8, String> {
     }
     let result = (|| -> Result<(TxId, TerminalOutcome, String), String> {
         let (_, session) = resolve_session(&node, &request, &flags)?;
-        let num = PrincipalTokenNumber::try_new(parse_u64(required(&flags, "--number")?, "--number")?)
-            .ok_or("--number must be >= 1")?;
+        let num =
+            PrincipalTokenNumber::try_new(parse_u64(required(&flags, "--number")?, "--number")?)
+                .ok_or("--number must be >= 1")?;
         let (cmd, secret_if_committed) = match sub.as_str() {
             "create" => {
                 let for_principal = PrincipalId::from_hex(required(&flags, "--for-principal")?)
@@ -377,11 +381,7 @@ pub fn run_token(args: &[String]) -> Result<u8, String> {
                     .collect();
                 scopes.sort();
                 scopes.dedup();
-                let ref_scope_spec = flags
-                    .single
-                    .get("--ref-scope")
-                    .cloned()
-                    .unwrap_or_default();
+                let ref_scope_spec = flags.single.get("--ref-scope").cloned().unwrap_or_default();
                 let expires_at = flags
                     .single
                     .get("--expires-at")
@@ -563,11 +563,7 @@ pub fn run_deploy_key(args: &[String]) -> Result<u8, String> {
                 if scope_bits == 0 {
                     return Err("--scopes must include read and/or write".into());
                 }
-                let ref_scope_spec = flags
-                    .single
-                    .get("--ref-scope")
-                    .cloned()
-                    .unwrap_or_default();
+                let ref_scope_spec = flags.single.get("--ref-scope").cloned().unwrap_or_default();
                 let label = flags.single.get("--label").cloned().unwrap_or_default();
                 DeployKeyCommand {
                     number: num,
@@ -811,7 +807,11 @@ fn format_orgs_json(orgs: &[OrganisationSnapshot]) -> String {
                         OrganisationRole::Maintainer => "maintainer",
                         OrganisationRole::Member => "member",
                     };
-                    format!("{{\"principal\":{},\"role\":{}}}", quote(&id.to_string()), quote(role_str))
+                    format!(
+                        "{{\"principal\":{},\"role\":{}}}",
+                        quote(&id.to_string()),
+                        quote(role_str)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -868,11 +868,9 @@ pub fn run_team(args: &[String]) -> Result<u8, String> {
             .ok_or("--number must be >= 1")?;
         let cmd = match sub.as_str() {
             "create" => {
-                let org = OrganisationNumber::try_new(parse_u64(
-                    required(&flags, "--org")?,
-                    "--org",
-                )?)
-                .ok_or("--org must be >= 1")?;
+                let org =
+                    OrganisationNumber::try_new(parse_u64(required(&flags, "--org")?, "--org")?)
+                        .ok_or("--org must be >= 1")?;
                 let slug = required(&flags, "--slug")?.to_owned();
                 let display_name = required(&flags, "--display-name")?.to_owned();
                 let mut initial_members: Vec<PrincipalId> = Vec::new();
@@ -905,15 +903,11 @@ pub fn run_team(args: &[String]) -> Result<u8, String> {
                     "--expected-version",
                 )?)
                 .ok_or("--expected-version must be >= 1")?;
-                let members = flags
-                    .multi
-                    .get("--member")
-                    .ok_or("--member is required")?;
+                let members = flags.multi.get("--member").ok_or("--member is required")?;
                 if members.len() != 1 {
                     return Err("specify exactly one --member for add-member".into());
                 }
-                let member =
-                    PrincipalId::from_hex(&members[0]).map_err(|_| "invalid --member")?;
+                let member = PrincipalId::from_hex(&members[0]).map_err(|_| "invalid --member")?;
                 TeamCommand {
                     number: num,
                     expected_version: ExpectedVersion::Exactly(expected),
@@ -926,15 +920,11 @@ pub fn run_team(args: &[String]) -> Result<u8, String> {
                     "--expected-version",
                 )?)
                 .ok_or("--expected-version must be >= 1")?;
-                let members = flags
-                    .multi
-                    .get("--member")
-                    .ok_or("--member is required")?;
+                let members = flags.multi.get("--member").ok_or("--member is required")?;
                 if members.len() != 1 {
                     return Err("specify exactly one --member for remove-member".into());
                 }
-                let member =
-                    PrincipalId::from_hex(&members[0]).map_err(|_| "invalid --member")?;
+                let member = PrincipalId::from_hex(&members[0]).map_err(|_| "invalid --member")?;
                 TeamCommand {
                     number: num,
                     expected_version: ExpectedVersion::Exactly(expected),
@@ -945,12 +935,7 @@ pub fn run_team(args: &[String]) -> Result<u8, String> {
         };
         let (tx, terminal) = node
             .runtime()
-            .block_on(node.admit_team_durable_in(
-                &request,
-                &session,
-                &cmd,
-                Default::default(),
-            ))
+            .block_on(node.admit_team_durable_in(&request, &session, &cmd, Default::default()))
             .map_err(|e| e.to_string())?;
         Ok((tx, terminal, format!(",\"number\":{}", num.get())))
     })();

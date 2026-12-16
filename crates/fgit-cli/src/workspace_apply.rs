@@ -6,9 +6,7 @@
 
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
 use fgit_node::{NodeConfig, OneNode};
-use fgit_types::{
-    DecisionOutcome, GitOid, PrincipalId, RefName, RepositoryId, TenantId, TxId,
-};
+use fgit_types::{DecisionOutcome, GitOid, PrincipalId, RefName, RepositoryId, TenantId, TxId};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::{fs, io::Write};
@@ -42,7 +40,8 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
     ))
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         let result = node

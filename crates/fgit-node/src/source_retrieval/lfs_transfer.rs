@@ -25,9 +25,7 @@ use fgit_object_fabric::artifact::storage::lfs::{
     LfsObject, LfsOid, LfsStore, MAX_OBJECT_BYTES, is_pointer_candidate,
 };
 use fgit_object_fabric::artifact::storage::{ArtifactOperation, ArtifactPut};
-use fgit_types::{
-    GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId,
-};
+use fgit_types::{GitHashAlgorithm, RepositoryId, RepositoryIncarnationId, TenantId};
 use options::{Action, Deadline, Options};
 
 #[derive(Clone, Copy, Debug, Default)]

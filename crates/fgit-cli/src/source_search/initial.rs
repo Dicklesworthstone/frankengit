@@ -83,7 +83,8 @@ pub(super) fn run(arguments: &[String], mode: Mode) -> Result<u8, String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = node
-        .bring_into_service_at_current_head().map(|_| ())
+        .bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|error| error.to_string())
         .and_then(|()| {
             let read =

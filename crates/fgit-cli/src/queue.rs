@@ -173,7 +173,8 @@ fn run_to(args: &[String], out: &mut impl Write) -> Result<u8, String> {
         .map_err(|error| format!("cannot open queue node: {error}"))?;
     let incarnation = node.repository_incarnation_id();
     let service = node
-        .bring_into_service_at_current_head().map(|_| ())
+        .bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|error| error.to_string());
     let request = fgit_cli::command_request_context(&node);
     let result: Result<Completed, String> = match &options.operation {

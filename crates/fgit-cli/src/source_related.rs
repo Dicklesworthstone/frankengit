@@ -5,8 +5,7 @@ use super::source_history::{head_token, hex, parse_head, size, unhex};
 use fgit_forge::history::related::{PROFILE, RelatedOptions, RelatedReport};
 use fgit_node::{NodeConfig, OneNode};
 use fgit_types::{
-    GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId, RepositoryId,
-    TenantId,
+    GitHashAlgorithm, GitOid, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -54,7 +53,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let operation = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string())?;
         let request = fgit_cli::command_request_context(&node);
         node.runtime()

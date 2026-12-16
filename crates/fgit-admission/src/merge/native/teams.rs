@@ -162,13 +162,24 @@ where
             &cancelled,
         )
         .await?;
-        let all_teams =
-            read_all_from_roots(store, cx, basis, &resolved.forge, &resolved.outbox, &cancelled)
-                .await?;
+        let all_teams = read_all_from_roots(
+            store,
+            cx,
+            basis,
+            &resolved.forge,
+            &resolved.outbox,
+            &cancelled,
+        )
+        .await?;
         let previous = all_teams.iter().find(|snap| snap.number == number);
 
         let org_number = match (&ev.action, previous) {
-            (TeamAction::Create { organisation, slug, .. }, None) => {
+            (
+                TeamAction::Create {
+                    organisation, slug, ..
+                },
+                None,
+            ) => {
                 if all_teams
                     .iter()
                     .any(|snap| snap.organisation == *organisation && snap.slug == *slug)
@@ -272,9 +283,15 @@ where
     if teams.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let orgs =
-        organisations::read_all_from_roots(store, cx, basis, &state.forge, &state.outbox, cancelled)
-            .await?;
+    let orgs = organisations::read_all_from_roots(
+        store,
+        cx,
+        basis,
+        &state.forge,
+        &state.outbox,
+        cancelled,
+    )
+    .await?;
     let org_slugs: BTreeMap<_, _> = orgs.iter().map(|o| (o.number, o.slug.as_str())).collect();
     let mut labels = BTreeSet::new();
     for team in &teams {

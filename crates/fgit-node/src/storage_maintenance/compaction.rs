@@ -45,7 +45,9 @@ use fgit_object_fabric::{
     CryptoDigest, MicrosegmentBuilder, MicrosegmentReader, SegmentLimits, SegmentRecordInput,
 };
 use fgit_reference::effect::FoldBasis;
-use fgit_reference::intent::{DurabilityProfile, IdempotencyKey as ModelIdempotencyKey, TransactionRequest};
+use fgit_reference::intent::{
+    DurabilityProfile, IdempotencyKey as ModelIdempotencyKey, TransactionRequest,
+};
 use fgit_resource::OpaqueHandle;
 use fgit_types::cell::{ReadMode, admits_read};
 use fgit_types::{
@@ -212,11 +214,9 @@ impl OneNode {
         // `active.ptr` activation so no concurrent GC can sweep in-flight
         // segments and no concurrent writer can race the basis head.
         let _pub_lease = if options.apply {
-            Some(
-                self.try_object_publication_custody().map_err(|err| {
-                    StorageMaintenanceRefusal::Node(Box::new(err.into_node_refusal()))
-                })?,
-            )
+            Some(self.try_object_publication_custody().map_err(|err| {
+                StorageMaintenanceRefusal::Node(Box::new(err.into_node_refusal()))
+            })?)
         } else {
             None
         };
@@ -301,80 +301,77 @@ impl OneNode {
             let mut current_batch: Vec<GitOid> = Vec::new();
             let mut builder = MicrosegmentBuilder::new(&CryptoDigest, seg_limits.clone());
 
-            let flush_compacted =
-                |builder: MicrosegmentBuilder<'_, CryptoDigest>,
-                 batch: &mut Vec<GitOid>,
-                 compacted_segment_bytes: &mut u64,
-                 pack_roots: &mut Vec<Digest>,
-                 segment_manifests: &mut Vec<SegmentManifestId>,
-                 totality_entries: &mut Vec<TotalityEntry>,
-                 packed_oids: &mut BTreeSet<GitOid>,
-                 tier_counter: &mut usize|
-                 -> Result<(), StorageMaintenanceRefusal> {
-                    if batch.is_empty() {
-                        return Ok(());
-                    }
-                    let segment = builder.build()?;
-                    let bytes = segment.as_bytes().to_vec();
-                    // Independently re-read every output segment to verify all
-                    // commitments and reconstruct the exact logical object set.
-                    let reader = MicrosegmentReader::open(&bytes, &CryptoDigest, &read_limits)?;
-                    let locator = OpaqueHandle::new(&segment.segment_digest())
-                        .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment locator"))?;
-                    let failure_domain = OpaqueHandle::new(b"local-node-compaction-v2")
-                        .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("failure domain"))?;
-                    let encryption_dep = OpaqueHandle::new(b"none").map_err(|_| {
-                        StorageMaintenanceRefusal::InvalidQuery("encryption handle")
-                    })?;
-                    let placement = PlacementReceipt::new(
-                        PlacementBackend::LocalFilesystem,
-                        locator,
-                        failure_domain,
-                        encryption_dep,
-                    );
-                    let manifest = SegmentManifest::from_verified_segment(
-                        &reader,
-                        vec![placement],
-                        &manifest_limits,
-                    )?;
-                    let manifest_id = manifest.identity()?;
-                    let pack_root = sha256_type_digest(&bytes);
+            let flush_compacted = |builder: MicrosegmentBuilder<'_, CryptoDigest>,
+                                   batch: &mut Vec<GitOid>,
+                                   compacted_segment_bytes: &mut u64,
+                                   pack_roots: &mut Vec<Digest>,
+                                   segment_manifests: &mut Vec<SegmentManifestId>,
+                                   totality_entries: &mut Vec<TotalityEntry>,
+                                   packed_oids: &mut BTreeSet<GitOid>,
+                                   tier_counter: &mut usize|
+             -> Result<(), StorageMaintenanceRefusal> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                let segment = builder.build()?;
+                let bytes = segment.as_bytes().to_vec();
+                // Independently re-read every output segment to verify all
+                // commitments and reconstruct the exact logical object set.
+                let reader = MicrosegmentReader::open(&bytes, &CryptoDigest, &read_limits)?;
+                let locator = OpaqueHandle::new(&segment.segment_digest())
+                    .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("segment locator"))?;
+                let failure_domain = OpaqueHandle::new(b"local-node-compaction-v2")
+                    .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("failure domain"))?;
+                let encryption_dep = OpaqueHandle::new(b"none")
+                    .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("encryption handle"))?;
+                let placement = PlacementReceipt::new(
+                    PlacementBackend::LocalFilesystem,
+                    locator,
+                    failure_domain,
+                    encryption_dep,
+                );
+                let manifest = SegmentManifest::from_verified_segment(
+                    &reader,
+                    vec![placement],
+                    &manifest_limits,
+                )?;
+                let manifest_id = manifest.identity()?;
+                let pack_root = sha256_type_digest(&bytes);
 
-                    for idx in 0..reader.len() {
-                        let record = reader
-                            .record(idx)
-                            .ok_or(StorageMaintenanceRefusal::InvalidQuery("missing record"))?;
-                        let oid = record.envelope.object_identity();
-                        packed_oids.insert(oid);
-                        totality_entries.push(TotalityEntry {
-                            source: SourceEntry::Object(oid),
-                            disposition: OutputDisposition::Stored {
-                                pack_root,
-                                segment_manifest: manifest_id,
-                            },
-                        });
-                    }
+                for idx in 0..reader.len() {
+                    let record = reader
+                        .record(idx)
+                        .ok_or(StorageMaintenanceRefusal::InvalidQuery("missing record"))?;
+                    let oid = record.envelope.object_identity();
+                    packed_oids.insert(oid);
+                    totality_entries.push(TotalityEntry {
+                        source: SourceEntry::Object(oid),
+                        disposition: OutputDisposition::Stored {
+                            pack_root,
+                            segment_manifest: manifest_id,
+                        },
+                    });
+                }
 
-                    *compacted_segment_bytes =
-                        compacted_segment_bytes.saturating_add(bytes.len() as u64);
-                    *tier_counter = tier_counter.saturating_add(1);
-                    pack_roots.push(pack_root);
-                    segment_manifests.push(manifest_id);
-                    if options.apply {
-                        // Stream each finished segment directly onto disk as
-                        // immutable body-first storage rather than retaining
-                        // all multi-MiB segments in memory at once.
-                        let (staged_id, _) =
-                            self.fabric.stage_compacted_segment(&manifest, &bytes)?;
-                        if staged_id != manifest_id {
-                            return Err(StorageMaintenanceRefusal::InvalidQuery(
-                                "staged manifest identity mismatch",
-                            ));
-                        }
+                *compacted_segment_bytes =
+                    compacted_segment_bytes.saturating_add(bytes.len() as u64);
+                *tier_counter = tier_counter.saturating_add(1);
+                pack_roots.push(pack_root);
+                segment_manifests.push(manifest_id);
+                if options.apply {
+                    // Stream each finished segment directly onto disk as
+                    // immutable body-first storage rather than retaining
+                    // all multi-MiB segments in memory at once.
+                    let (staged_id, _) = self.fabric.stage_compacted_segment(&manifest, &bytes)?;
+                    if staged_id != manifest_id {
+                        return Err(StorageMaintenanceRefusal::InvalidQuery(
+                            "staged manifest identity mismatch",
+                        ));
                     }
-                    batch.clear();
-                    Ok(())
-                };
+                }
+                batch.clear();
+                Ok(())
+            };
 
             let tier_counter = if is_tier1 {
                 &mut tier1_segments
@@ -650,15 +647,15 @@ impl OneNode {
         }
         head_digest.copy_from_slice(raw_head_digest);
 
-        let active_info = self
-            .fabric
-            .activate_compaction_generation(&CompactionActivationRequest {
-                generation_id: durable.generation(),
-                compaction_generation_link,
-                authority_head_digest: head_digest,
-                authority_generation: successor_generation,
-                manifest_ids: segment_manifests.clone(),
-            })?;
+        let active_info =
+            self.fabric
+                .activate_compaction_generation(&CompactionActivationRequest {
+                    generation_id: durable.generation(),
+                    compaction_generation_link,
+                    authority_head_digest: head_digest,
+                    authority_generation: successor_generation,
+                    manifest_ids: segment_manifests.clone(),
+                })?;
         drop(_pub_lease);
 
         // Record auditable generation summary under maintenance/compaction/.
@@ -700,12 +697,9 @@ impl OneNode {
 
         let (reclaimed_loose_objects, reclaimed_loose_bytes) = if options.reclaim_loose {
             let summary = self
-                .reclaim_compacted_loose_objects_in(
-                    request,
-                    &BTreeSet::new(),
-                    true,
-                    &mut || caller_live() && request.is_live(),
-                )
+                .reclaim_compacted_loose_objects_in(request, &BTreeSet::new(), true, &mut || {
+                    caller_live() && request.is_live()
+                })
                 .await?;
             (summary.reclaimed_objects, summary.freed_bytes)
         } else {
@@ -839,9 +833,8 @@ impl OneNode {
         };
         let bodies = DecisionEvidenceBodies::derive(&context, basis, &tx_request, &fold)
             .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("compaction evidence bodies"))?;
-        let provider =
-            DurableAdmissionEvidence::from_bodies(context, basis, &tx_request, bodies)
-                .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
+        let provider = DurableAdmissionEvidence::from_bodies(context, basis, &tx_request, bodies)
+            .map_err(|e| StorageMaintenanceRefusal::Authority(Box::new(e)))?;
         let mut evidence = provider
             .commit_evidence(basis, &tx_request, &fold)
             .map_err(|_| StorageMaintenanceRefusal::InvalidQuery("compaction commit evidence"))?;

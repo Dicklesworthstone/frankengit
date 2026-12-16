@@ -350,8 +350,15 @@ impl OneNode {
                 (result.outcome, result.resolutions)
             }
             None => (
-                prepare_replay_with_profile(&original, self.object_format, inputs, metadata, limits, profile)
-                    .map_err(preparation)?,
+                prepare_replay_with_profile(
+                    &original,
+                    self.object_format,
+                    inputs,
+                    metadata,
+                    limits,
+                    profile,
+                )
+                .map_err(preparation)?,
                 Vec::new(),
             ),
         };

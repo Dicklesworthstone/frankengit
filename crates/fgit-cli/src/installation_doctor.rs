@@ -151,12 +151,21 @@ impl OperationalDoctorCheck {
                 self.status.as_str(),
                 self.detail
             ),
-            None => format!("check[{}]: {} - {}", self.id, self.status.as_str(), self.detail),
+            None => format!(
+                "check[{}]: {} - {}",
+                self.id,
+                self.status.as_str(),
+                self.detail
+            ),
         }
     }
 
     pub fn emit_stderr_log(&self) {
-        let target = format!("{}-unknown-{}", std::env::consts::ARCH, std::env::consts::OS);
+        let target = format!(
+            "{}-unknown-{}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
         emit_log(&PackagingLogEvent {
             sha: BUILD_SHA,
             artifact_sha256: self.artifact_sha256.as_deref().unwrap_or(""),
@@ -177,7 +186,10 @@ impl OperationalDoctorCheck {
 /// # Errors
 ///
 /// Returns an actionable syntax or duplicate-key refusal.
-pub fn parse_installation_conf(bytes: &[u8], config_dir: &Path) -> Result<InstallationConfig, String> {
+pub fn parse_installation_conf(
+    bytes: &[u8],
+    config_dir: &Path,
+) -> Result<InstallationConfig, String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "installation.conf must be valid UTF-8".to_owned())?;
     let mut seen = BTreeMap::<String, usize>::new();
@@ -199,7 +211,9 @@ pub fn parse_installation_conf(bytes: &[u8], config_dir: &Path) -> Result<Instal
         let key = key.trim();
         let value = value.trim();
         if value.is_empty() {
-            return Err(format!("installation.conf line {line_no}: {key} must not be empty"));
+            return Err(format!(
+                "installation.conf line {line_no}: {key} must not be empty"
+            ));
         }
         if let Some(prev) = seen.insert(key.to_owned(), line_no) {
             return Err(format!(
@@ -245,7 +259,9 @@ pub fn parse_installation_conf(bytes: &[u8], config_dir: &Path) -> Result<Instal
             "max_backup_age_secs" => {
                 cfg.has_operational_keys = true;
                 cfg.max_backup_age_secs = value.parse::<u64>().map_err(|_| {
-                    format!("installation.conf line {line_no}: invalid max_backup_age_secs {value:?}")
+                    format!(
+                        "installation.conf line {line_no}: invalid max_backup_age_secs {value:?}"
+                    )
                 })?;
             }
             "min_free_bytes" => {
@@ -559,13 +575,14 @@ fn check_catalog_validity(
     ) {
         Ok(bytes) => bytes,
         Err(detail) => {
-            let cause = if detail.contains("0600") || detail.contains("mode") || detail.contains("group") {
-                "catalog_unsafe_mode"
-            } else if detail.contains("symlink") {
-                "catalog_symlink"
-            } else {
-                "catalog_unreadable"
-            };
+            let cause =
+                if detail.contains("0600") || detail.contains("mode") || detail.contains("group") {
+                    "catalog_unsafe_mode"
+                } else if detail.contains("symlink") {
+                    "catalog_symlink"
+                } else {
+                    "catalog_unreadable"
+                };
             return (fail_check("catalog_validity", cause, detail, started), None);
         }
     };
@@ -727,7 +744,10 @@ fn check_credential_file_modes(
         status: DoctorCheckStatus::Pass,
         refusal_cause: None,
         elapsed_ms: elapsed_ms(started),
-        detail: format!("{} private credential/key file(s) verified mode 0600", paths.len()),
+        detail: format!(
+            "{} private credential/key file(s) verified mode 0600",
+            paths.len()
+        ),
         artifact_sha256: None,
         backup_age_secs: None,
         available_free_bytes: None,
@@ -873,7 +893,10 @@ fn check_data_volume_free_space(cfg: &InstallationConfig) -> OperationalDoctorCh
                 return fail_check(
                     "data_volume_free_space",
                     "statvfs_failed",
-                    format!("rustix::fs::statvfs({}) failed: {error}", data_dir.display()),
+                    format!(
+                        "rustix::fs::statvfs({}) failed: {error}",
+                        data_dir.display()
+                    ),
                     started,
                 );
             }
@@ -883,10 +906,10 @@ fn check_data_volume_free_space(cfg: &InstallationConfig) -> OperationalDoctorCh
         } else {
             u128::from(stat.f_bsize)
         };
-        let avail = u64::try_from(u128::from(stat.f_bavail).saturating_mul(block_size))
-            .unwrap_or(u64::MAX);
-        let total = u64::try_from(u128::from(stat.f_blocks).saturating_mul(block_size))
-            .unwrap_or(u64::MAX);
+        let avail =
+            u64::try_from(u128::from(stat.f_bavail).saturating_mul(block_size)).unwrap_or(u64::MAX);
+        let total =
+            u64::try_from(u128::from(stat.f_blocks).saturating_mul(block_size)).unwrap_or(u64::MAX);
         if avail < cfg.min_free_bytes {
             return OperationalDoctorCheck {
                 id: "data_volume_free_space",
@@ -961,7 +984,10 @@ fn check_latest_backup_receipt_age(
         return fail_check(
             "latest_backup_receipt_age",
             "backup_receipt_malformed",
-            format!("backup receipt {} is not valid UTF-8", receipt_path.display()),
+            format!(
+                "backup receipt {} is not valid UTF-8",
+                receipt_path.display()
+            ),
             started,
         );
     };

@@ -160,9 +160,10 @@ impl PrincipalTokenAction {
                 out.write_scalar(1_u32);
                 out.write_opaque_id(principal.as_bytes());
                 out.write_raw(token_sha256);
-                out.write_scalar(u32::try_from(scopes.len()).map_err(|_| {
-                    invalid_native("principal_token.scopes")
-                })?);
+                out.write_scalar(
+                    u32::try_from(scopes.len())
+                        .map_err(|_| invalid_native("principal_token.scopes"))?,
+                );
                 for scope in scopes {
                     out.write_bytes("principal_token.scope", scope.as_bytes())?;
                 }
@@ -208,8 +209,11 @@ impl PrincipalTokenAction {
                 for _ in 0..count {
                     scopes.push(read_utf8(input, "principal_token.scope", 64)?);
                 }
-                let ref_scope_spec =
-                    read_utf8(input, "principal_token.ref_scope", MAX_TOKEN_REF_SCOPE_BYTES)?;
+                let ref_scope_spec = read_utf8(
+                    input,
+                    "principal_token.ref_scope",
+                    MAX_TOKEN_REF_SCOPE_BYTES,
+                )?;
                 let has_exp = input.read_bool("principal_token.has_expires_at")?;
                 let expires_at = if has_exp {
                     Some(input.read_scalar::<u64>("principal_token.expires_at")?)

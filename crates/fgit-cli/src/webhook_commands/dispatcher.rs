@@ -13,12 +13,12 @@ use fgit_crypto::sha256_digest;
 use fgit_forge::webhook::{SsrfPolicy, WebhookId, WebhookRegistration, WebhookRetrySchedule};
 use fgit_node::webhook::{WebhookDeliveryDestination, WebhookStore};
 use fgit_node::{NodeConfig, OneNode, TerminationSignals};
+#[cfg(test)]
+use fgit_types::HeadGeneration;
 use fgit_types::{
     AsciiSlug, Digest, GitHashAlgorithm, RepositoryAuthorityHeadId, RepositoryId,
     RepositoryIncarnationId, TenantId,
 };
-#[cfg(test)]
-use fgit_types::HeadGeneration;
 
 use super::subscription::require_subscription;
 use crate::publication_support::quote;
@@ -254,7 +254,8 @@ fn with_node<T>(
     )
     .map_err(|e| e.to_string())?;
     let result = node
-        .bring_into_service_at_current_head().map(|_| ())
+        .bring_into_service_at_current_head()
+        .map(|_| ())
         .map_err(|e| e.to_string())
         .and_then(|_| operation(&node));
     let cleanup = node.shutdown().map(|_| ());

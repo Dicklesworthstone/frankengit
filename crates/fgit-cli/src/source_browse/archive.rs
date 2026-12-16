@@ -49,7 +49,8 @@ pub(super) fn export_tree(
     )
     .map_err(|error| format!("cannot open source archive node: {error}"))?;
     let result = (|| {
-        node.bring_into_service_at_current_head().map(|_| ())
+        node.bring_into_service_at_current_head()
+            .map(|_| ())
             .map_err(|error| error.to_string())?;
         // One request owns the complete traversal, rather than resetting its
         // budget for every directory or file range.
