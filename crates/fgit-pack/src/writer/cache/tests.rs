@@ -951,7 +951,7 @@ fn random_corpora_clones_and_fetches_preserve_pack_bytes_and_work_units_and_catc
     assert_eq!(out_stored, expected_stored.0);
     // Faulty key ignoring profile collides on sample_id and diverges from oracle:
     let mut faulty_profile_memo: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
-    faulty_profile_memo.insert(sample_id, expected_v5.0.clone());
+    faulty_profile_memo.insert(sample_id, expected_v5.0);
     let faulty_stored = faulty_profile_memo.get(&sample_id).unwrap();
     assert_ne!(
         faulty_stored, &expected_stored.0,

@@ -294,7 +294,7 @@ fn values_and_resolved_environments_enforce_exact_byte_and_entry_limits() {
         Some(value.as_str())
     );
     assert_eq!(
-        OutputValues::new([("value".into(), value.clone() + "x")]),
+        OutputValues::new([("value".into(), value + "x")]),
         Err(OutputRefusal::Value)
     );
     assert_eq!(

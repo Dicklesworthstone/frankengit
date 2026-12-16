@@ -102,7 +102,7 @@ fn machine(
     }
 }
 
-fn empty() -> Transition {
+const fn empty() -> Transition {
     Transition {
         output: Vec::new(),
         events: Vec::new(),

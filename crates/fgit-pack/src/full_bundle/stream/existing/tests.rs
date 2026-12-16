@@ -308,7 +308,7 @@ struct ShortReader<'a> {
 impl Read for ShortReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         self.calls += 1;
-        if self.calls % 3 == 0 {
+        if self.calls.is_multiple_of(3) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let count = output.len().min(self.bytes.len()).min(7);
@@ -328,7 +328,7 @@ impl Write for ShortWriter {
         if self.bytes.len() >= self.fail_at {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if self.calls % 3 == 0 {
+        if self.calls.is_multiple_of(3) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let count = bytes.len().min(5).min(self.fail_at - self.bytes.len());

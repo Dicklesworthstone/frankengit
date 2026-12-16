@@ -50,7 +50,7 @@ fn limited(source: &str, limits: &Limits, expected: &str, observed: usize) -> Wo
 const SIMPLE_BLOCK: &str =
     "name: ci\non: push\njobs:\n  build:\n    runs-on: linux\n    steps:\n      - run: echo ok\n";
 const SIMPLE_FLOW: &str =
-    r#"{name: ci, on: push, jobs: {build: {runs-on: linux, steps: [{run: echo ok}]}}}"#;
+    r"{name: ci, on: push, jobs: {build: {runs-on: linux, steps: [{run: echo ok}]}}}";
 
 #[test]
 fn complete_flow_documents_and_mixed_forms_preserve_existing_graph_bytes() {
@@ -70,7 +70,7 @@ fn complete_flow_documents_and_mixed_forms_preserve_existing_graph_bytes() {
     }
 }
 
-const MATRIX_BLOCK: &str = r#"name: matrix-ci
+const MATRIX_BLOCK: &str = r"name: matrix-ci
 on:
   - push
   - pull_request
@@ -117,9 +117,9 @@ jobs:
       - build
     steps:
       - run: echo package
-"#;
+";
 
-const MATRIX_FLOW: &str = r#"name: matrix-ci
+const MATRIX_FLOW: &str = r"name: matrix-ci
 on: [pull_request, push, push]
 env: {SHARED: workflow, LITERAL: 'a,b # [x] {y}: z'}
 jobs:
@@ -132,7 +132,7 @@ jobs:
       - {name: build, run: echo build, env: {SHARED: step, ARCH: '${{ matrix.arch }}'}}
       - run: echo next
   package: {runs-on: linux, needs: [build, lint], steps: [{run: echo package}]}
-"#;
+";
 
 #[test]
 fn trigger_needs_environment_and_matrix_flows_lower_into_the_same_complete_graph() {
@@ -263,7 +263,14 @@ fn json_style_adjacent_values_require_quoted_keys_and_explicit_values() {
     );
     assert_eq!(scalar(document.get("b").unwrap().get("c").unwrap()), "3");
     assert_eq!(scalar(document.get("empty").unwrap()), "");
-    for bad in ["{a:[1,2]}", "{a:1}", "{a:\"x\"}", "{a:}", "{\"a\":}", "{a}"] {
+    for bad in [
+        "{a:[1,2]}",
+        concat!("{", "a:1}"),
+        "{a:\"x\"}",
+        concat!("{", "a:}"),
+        "{\"a\":}",
+        "{a}",
+    ] {
         malformed(bad);
     }
 }

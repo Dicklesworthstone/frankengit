@@ -1586,7 +1586,7 @@ fn check_narrow_read_export_preserves_undisclosed_siblings<A: fgit_crypto::GitHa
     }
 
     impl<A: fgit_crypto::GitHashAlgorithm> TrackingSource<A> {
-        fn new() -> Self {
+        const fn new() -> Self {
             Self {
                 objects: BTreeMap::new(),
                 reads: RefCell::new(BTreeSet::new()),

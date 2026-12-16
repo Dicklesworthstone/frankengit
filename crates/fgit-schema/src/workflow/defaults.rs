@@ -189,7 +189,7 @@ mod tests {
     fn inherited_directory_copy_is_charged_before_allocation() {
         let defaults = RunDefaults {
             shell: None,
-            working_directory: Some(Some("src")),
+            working_directory: WorkingDirectoryDefault::Relative("src"),
         };
         let charge = "src".len() + 128;
         let mut exact = matrix::MAX_EXPANDED_BYTES - charge;
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(exceeded, prior);
         let root = RunDefaults {
             shell: None,
-            working_directory: Some(None),
+            working_directory: WorkingDirectoryDefault::Root,
         }
         .inherit(defaults);
         assert_eq!(root.copy_directory(&mut exact, Span::default()), Ok(None));

@@ -198,7 +198,7 @@ fn typed_sources_reject_file_hints_on_symlinks_and_mismatched_file_identities() 
     assert!(permitted.errors().is_empty());
     let (_, refused) = log([TreeEditIntent::Chmod {
         path: path("link"),
-        basis_entry: Some(hint.clone()),
+        basis_entry: Some(hint),
         after: FileMode::Regular,
     }])
     .evaluate_with_base_entries(&resolver);

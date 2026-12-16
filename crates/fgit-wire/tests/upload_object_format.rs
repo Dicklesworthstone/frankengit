@@ -36,7 +36,7 @@ impl Repository {
         format!("object-format={}", self.format.as_str())
     }
 
-    fn opposite(&self) -> GitObjectFormat {
+    const fn opposite(&self) -> GitObjectFormat {
         match self.format {
             GitObjectFormat::Sha1 => GitObjectFormat::Sha256,
             GitObjectFormat::Sha256 => GitObjectFormat::Sha1,
