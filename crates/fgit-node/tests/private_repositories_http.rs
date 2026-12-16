@@ -2295,7 +2295,7 @@ fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_d
         key_id: "plane-k1".to_owned(),
         sequence: 1,
         issued_at: now.saturating_sub(5),
-        expires_at: now + 300,
+        expires_at: now + 120,
         intent_kind: "revoke_agent_credential".to_owned(),
         intent_body: RevokeAgentCredentialIntent {
             actor: ALICE,
