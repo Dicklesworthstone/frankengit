@@ -221,7 +221,7 @@ def writer_rate(pushes: int, elapsed_ns: int) -> int:
 def paired_upload_percent(observation: dict) -> Fraction:
     served = observation["fg"]
     matched = observation["upstream_same_requests"]
-    fields = ("method", "protocol", "request_bytes", "request_sha256")
+    fields = ("method", "protocol", "request_encoding", "request_bytes", "request_sha256")
 
     def sequence(sample):
         return [tuple(request[key] for key in fields) for request in sample["requests_detail"]]
@@ -663,7 +663,7 @@ def advance_writer(git: transport.PinnedGit, writer: Path, upstream: Path, fmt: 
 
 def incremental_pair(git: transport.PinnedGit, clients: Path, exchange, upstream: Path,
                      base: str, tip: str, oids: set[str]) -> dict:
-    """Separate byte controls, outside PERF-003's direct authenticated fetch timer."""
+    """Separate byte controls, outside the direct fetch and push timers."""
     def reference(*args):
         return git.backend(upstream / ".git", *args)
 
@@ -1067,6 +1067,12 @@ def measure_all_targets(
             clone256 = clients / "clone-sha256"
             git.run(["clone", "--quiet", srv2.url, str(clone256)], authenticated=True, env=git_env())
             verify_client(git, clone256, expected_tip256, git_all_oids(git, src_sha256_git))
+            # Stock Git may gzip the longer SHA-256 have list. Keep both
+            # readers on their own copies of the unmodified initial clone.
+            readers256 = clients / "fetch-sha256"
+            for name in ("fg", "upstream_same_requests"):
+                shutil.copytree(clone256, readers256 / name)
+            exchange256 = transport.fg_response(srv2.url, TOKEN_HEX)
             updates256 = []
             for i in range(iters):
                 tip256, oids256 = advance_writer(git, clone256, upstream2, "sha256", i)
@@ -1074,6 +1080,10 @@ def measure_all_targets(
                 checked256 = read_back_push(git, srv2, clients / f"verify-sha256-{i}", tip256, oids256, pass_idx, i)
                 updates256.append(tip256)
                 extra["PERF-005"].setdefault("readbacks", []).append(checked256)
+                pair256 = incremental_pair(git, readers256, exchange256, upstream2, expected_tip256, tip256, oids256)
+                extra["PERF-005"].setdefault("fetch_controls", []).append({
+                    "pass": pass_idx, "iteration": i, "tip": tip256, **pair256,
+                })
                 bucket["PERF-005"].append(push256_ms)
             git.run(["fsck", "--strict", "--full"], cwd=clone256, env=git_env())
             oracle_detail["PERF-005"] = "SHA-256 push committed + fresh clone round-trip tip parity + git/fg fsck verified"
@@ -1562,7 +1572,8 @@ def prepare_report(args: argparse.Namespace, measurements: list[RowMeasurement],
         "git_version": version,
         "clone_boundary": "HTTP response octets including headers and transfer framing, TCP retransmits unmeasured",
         "fetch_boundary": ("Direct warm fetch for PERF-003 latency. Separate retained clients measure HTTP "
-                           "response octets for the same one-commit update using matched upload requests."),
+                           "response octets for matched SHA-1 and SHA-256 one-commit updates outside the "
+                           "PERF-003 fetch and PERF-005 push timers."),
         "cache": ("fresh client and fg process per cold clone, import fsck before serving, "
                   "per-request upstream CGI, OS cache uncontrolled"),
         "input_sha256": inputs,
@@ -1596,12 +1607,14 @@ def print_report(report: dict) -> None:
             f"p50={s['p50']}{rec['unit']} p95={s['p95']}{rec['unit']} p99={s['p99']}{rec['unit']} "
             f"aa_spread={aa['spread_p50']}{rec['unit']}({aa['spread_p50_pct']}%) | {rec['threshold_detail']}"
         )
-        if rec["id"] == "PERF-003":
-            for update in rec["extra"]["observations"]:
+        if rec["id"] in ("PERF-003", "PERF-005"):
+            controls = "observations" if rec["id"] == "PERF-003" else "fetch_controls"
+            for update in rec["extra"][controls]:
                 served, paired = update["fg"], update["upstream_same_requests"]
+                direct = (f" | {len(update['new_objects'])} new objects | direct {update['direct']['fetch_ms']} ms"
+                          if controls == "observations" else " | SHA-256 fetch control")
                 print(
-                    f"    A{update['pass']} update {update['iteration'] + 1} | {len(update['new_objects'])} new objects"
-                    f" | direct {update['direct']['fetch_ms']} ms | fg / Git matched response bytes"
+                    f"    A{update['pass']} update {update['iteration'] + 1}{direct} | fg / Git matched response bytes"
                     f" {served['http_bytes']} / {paired['http_bytes']}"
                     f" | pack {served['pack_bytes']} / {paired['pack_bytes']}"
                     f" | ACK {served['ack_bytes']} / {paired['ack_bytes']}"

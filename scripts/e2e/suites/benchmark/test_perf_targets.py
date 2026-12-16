@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import os
@@ -49,8 +50,10 @@ class PerfTargetsUnitTests(unittest.TestCase):
                 pt.byte_percent(bad, 1)
 
     def test_egress_uses_the_replayed_clone_and_rejects_a_changed_request(self):
-        requests = [dict(method="GET", protocol="version=2", request_bytes=0, request_sha256="a"*64),
-                    dict(method="POST", protocol="version=2", request_bytes=48, request_sha256="b"*64)]
+        requests = [dict(method="GET", protocol="version=2", request_bytes=0, request_sha256="a"*64,
+                         request_encoding="identity"),
+                    dict(method="POST", protocol="version=2", request_bytes=48, request_sha256="b"*64,
+                         request_encoding="gzip")]
         served = dict(http_bytes=16001, requests_detail=requests)
         paired = dict(http_bytes=10000, requests_detail=requests)
         natural = dict(http_bytes=12000, requests_detail=[requests[0], dict(requests[1], request_bytes=55)])
@@ -58,6 +61,7 @@ class PerfTargetsUnitTests(unittest.TestCase):
         self.assertEqual(pt.paired_upload_percent(observation), Fraction(16001, 100))
         for altered in ([], requests[:1], requests[::-1], natural["requests_detail"],
                         [requests[0], dict(requests[1], request_sha256="c"*64)],
+                        [requests[0], dict(requests[1], request_encoding="identity")],
                         [requests[0], dict(requests[1], protocol="version=1")]):
             paired["requests_detail"] = altered
             with self.assertRaises(transport.Incomplete):
@@ -297,6 +301,53 @@ class PerfTargetsUnitTests(unittest.TestCase):
                 with socket.create_connection(meter.listener.getsockname(), timeout=2) as conn:
                     conn.sendall(b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\r\n")
                     self.assertEqual(conn.recv(1), b"")
+
+    def test_gzip_fetch_replay_preserves_wire_body_and_classifies_decoded_command(self):
+        body = b"0012command=fetch\n0001" + b"004ahave " + b"1"*64 + b"\n0000"
+        compressed = gzip.compress(body, mtime=0)
+        seen = []
+        sequence = []
+
+        def exchange(method, suffix, data, protocol, encoding):
+            seen.append((method, suffix, data, protocol, encoding))
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n0008NAK\n0000"
+
+        def send(meter, method, fields=b"", payload=b""):
+            path = b"/info/refs?service=git-upload-pack" if method == b"GET" else b"/git-upload-pack"
+            with socket.create_connection(meter.listener.getsockname(), timeout=2) as client:
+                client.sendall(method + b" /repo.git" + path + b" HTTP/1.1\r\nGit-Protocol: version=2\r\n"
+                               + fields + b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                with client.makefile("rb") as reader:
+                    self.assertTrue(reader.read().endswith(b"0008NAK\n0000"))
+
+        with transport.CloneMeter(exchange, measure_fetch=True, record=sequence) as first:
+            send(first, b"GET")
+            send(first, b"POST", b"Content-Encoding: gzip\r\n", compressed)
+        with transport.CloneMeter(exchange, measure_fetch=True, replay=sequence) as second:
+            send(second, b"GET")
+            send(second, b"POST", payload=body)
+        self.assertEqual(first.messages, second.messages)
+        self.assertEqual(seen[:2], seen[2:])
+        self.assertEqual(seen[-1], ("POST", "/git-upload-pack", compressed, "version=2", "gzip"))
+        message = second.messages[-1]
+        self.assertEqual(message["request_encoding"], "gzip")
+        self.assertEqual(message["request_bytes"], len(compressed))
+        self.assertEqual(message["request_sha256"], hashlib.sha256(compressed).hexdigest())
+        self.assertEqual(message["fetch"]["ack_count"], 0)
+
+    def test_meter_refuses_bad_encodings_before_forwarding(self):
+        valid = gzip.compress(b"0012command=fetch\n00010000", mtime=0)
+        header = b"Content-Encoding: gzip\r\n"
+        for fields, payload in ((b"Content-Encoding: br\r\n", valid), (header*2, valid),
+                                (header, valid[:-1]), (header, valid*2), (header, b"invalid"),
+                                (header, gzip.compress(b"x" * (2**20 + 1)))):
+            with self.assertRaises(transport.Incomplete):
+                with transport.CloneMeter(lambda *_: self.fail("invalid request forwarded")) as meter:
+                    with socket.create_connection(meter.listener.getsockname(), timeout=2) as client:
+                        client.sendall(b"POST /repo.git/git-upload-pack HTTP/1.1\r\n" + fields
+                                       + b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                        self.assertEqual(client.recv(1), b"")
+            self.assertFalse(meter.messages)
 
     def test_missing_pin_and_custom_override_refuse_before_any_candidate_command(self):
         with tempfile.TemporaryDirectory() as d:

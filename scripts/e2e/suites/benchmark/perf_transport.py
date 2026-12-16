@@ -17,12 +17,14 @@ import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
+import zlib
 
 PIN = "git-2.54.0"
 USER_AGENT = "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)"
 MAX_RESPONSE = 32 << 20
 MAX_HEADER = 65536
 MAX_REQUESTS = 16
+MAX_REQUEST_BODY = 1 << 20
 EXCHANGE_TIMEOUT = 10
 
 
@@ -261,13 +263,16 @@ class PinnedGit:
             raise Incomplete(f"pinned git {args[0]} exited {proc.returncode} {detail}")
         return 0, proc.stdout.decode(), "", ms
 
-    def backend(self, src: Path, method: str, suffix: str, body: bytes, protocol: str) -> bytes:
+    def backend(self, src: Path, method: str, suffix: str, body: bytes, protocol: str,
+                encoding: str = "identity") -> bytes:
         path, _, query = suffix.partition("?")
         settings = dict(GIT_HTTP_EXPORT_ALL="1", GIT_PROJECT_ROOT=str(src.parent),
                         PATH_INFO="/.git" + path, QUERY_STRING=query, REQUEST_METHOD=method,
                         REMOTE_ADDR="127.0.0.1", CONTENT_LENGTH=str(len(body)),
                         CONTENT_TYPE="application/x-git-upload-pack-request" if body else "",
                         HTTP_GIT_PROTOCOL=protocol)
+        if encoding == "gzip":
+            settings["HTTP_CONTENT_ENCODING"] = "gzip"
         cmd = self._command(src.parent, readonly=True, env=settings)
         result = capture([*cmd, "/oracle/git-http-backend"], data=body, timeout=15)
         if result.returncode:
@@ -387,7 +392,7 @@ def response_totals(messages: list[dict]) -> dict:
 def fg_response(url: str, token: str):
     endpoint = loopback(url)
 
-    def exchange(method, suffix, body, protocol):
+    def exchange(method, suffix, body, protocol, encoding="identity"):
         # Supply the synthetic credential only to this isolated node, after
         # reading the public clone request. Never forward client headers.
         request = (
@@ -397,6 +402,8 @@ def fg_response(url: str, token: str):
         if protocol:
             request += f"Git-Protocol: {protocol}\r\n"
         if method == "POST":
+            if encoding == "gzip":
+                request += "Content-Encoding: gzip\r\n"
             request += ("Content-Type: application/x-git-upload-pack-request\r\n"
                         "Accept: application/x-git-upload-pack-result\r\n"
                         f"Content-Length: {len(body)}\r\n")
@@ -425,6 +432,24 @@ def fg_response(url: str, token: str):
         except TimeoutError as error:
             raise Incomplete("clone exchange exceeded its deadline") from error
     return exchange
+
+
+def request_payload(body: bytes, encoding: str) -> bytes:
+    """Only inspect the decoded command. Both backends receive the original wire bytes."""
+    if len(body) > MAX_REQUEST_BODY:
+        raise Incomplete("oversized upload request")
+    if encoding == "identity":
+        return body
+    if encoding != "gzip":
+        raise Incomplete("unsupported upload request encoding")
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        payload = decoder.decompress(body, MAX_REQUEST_BODY + 1)
+    except zlib.error as error:
+        raise Incomplete("invalid gzip upload request") from error
+    if len(payload) > MAX_REQUEST_BODY or not decoder.eof or decoder.unused_data:
+        raise Incomplete("oversized, truncated or trailing gzip upload request")
+    return payload
 
 
 class CloneMeter:
@@ -485,6 +510,7 @@ class CloneMeter:
                                     ("POST", "/git-upload-pack")):
             raise Incomplete("unexpected clone operation")
         protocol = ""
+        encoding = None
         length = None
         remaining = MAX_HEADER
         while True:
@@ -501,33 +527,41 @@ class CloneMeter:
                 length = int(value.strip())
             elif name.lower() == b"transfer-encoding":
                 raise Incomplete("unsupported clone request encoding")
+            elif name.lower() == b"content-encoding":
+                value = value.strip().lower()
+                if encoding is not None or method != "POST" or value not in (b"identity", b"gzip"):
+                    raise Incomplete("ambiguous or unsupported upload request encoding")
+                encoding = value.decode("ascii")
             elif name.lower() == b"git-protocol":
                 if value.strip() not in (b"version=1", b"version=2"):
                     raise Incomplete("unsupported Git protocol")
                 protocol = value.strip().decode("ascii")
-        if (length or 0) > 1048576 or (method == "POST") != bool(length):
+        if (length or 0) > MAX_REQUEST_BODY or (method == "POST") != bool(length):
             raise Incomplete("invalid clone request body")
         body = reader.read(length or 0)
         if len(body) != (length or 0):
             raise Incomplete("short clone request")
+        encoding = encoding or "identity"
+        payload = request_payload(body, encoding)
         # Stock Git varies optional capabilities with each server. In the
         # additional paired control, drive the reference backend with the exact
         # requests that reached fg. No authorization headers enter this trace.
         if self.record is not None:
-            self.record.append((method, suffix, protocol, body))
+            self.record.append((method, suffix, protocol, body, encoding))
         if self.replay is not None:
             index = len(self.messages)
             if index >= len(self.replay) or self.replay[index][:3] != (method, suffix, protocol):
                 raise Incomplete("different clone request sequence")
-            body = self.replay[index][3]
-        response = self.exchange(method, suffix, body, protocol)
+            body, encoding = self.replay[index][3:]
+            payload = request_payload(body, encoding)
+        response = self.exchange(method, suffix, body, protocol, encoding)
         # A command pkt-line may include a trailing LF. Scope packet costs
         # to the controlled incremental client, leaving clone timers alone.
         fetch = (self.measure_fetch and protocol == "version=2"
-                 and body.startswith((b"0011command=fetch", b"0012command=fetch\n")))
+                 and payload.startswith((b"0011command=fetch", b"0012command=fetch\n")))
         counts = response_counts(response, v2_fetch=fetch)
         client.sendall(response)
-        self.messages.append(dict(method=method, protocol=protocol, request_bytes=len(body),
+        self.messages.append(dict(method=method, protocol=protocol, request_encoding=encoding, request_bytes=len(body),
                                   request_sha256=hashlib.sha256(body).hexdigest(), **counts))
 
     def __exit__(self, kind, exc, tb):
