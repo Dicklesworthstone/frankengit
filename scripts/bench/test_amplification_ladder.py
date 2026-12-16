@@ -564,6 +564,42 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             with self.subTest(code=code, message=message), self.assertRaises(al.LadderError):
                 al.import_refusal(subprocess.CompletedProcess(["fg", "import"], code, "", message))
 
+    def test_native_interruption_requests_shutdown_and_reaps_before_return(self) -> None:
+        # This child only exercises process ownership. It emits no Git or fg data.
+        child = """
+import os, signal, sys
+from pathlib import Path
+def drain(*_):
+    Path(sys.argv[1]).write_text('drained')
+    sys.exit(0)
+signal.signal(signal.SIGTERM, drain if sys.argv[2] == 'drain' else signal.SIG_IGN)
+os.kill(os.getppid(), signal.SIGINT)
+signal.pause()
+"""
+        # Send SIGINT solely to the private worker and check its own wait queue.
+        worker = """
+import os, signal, sys
+import amplification_ladder as al
+signal.signal(signal.SIGINT, signal.default_int_handler)
+try:
+    al.run_native([sys.executable, '-c', *sys.argv[1:]], timeout=10)
+except KeyboardInterrupt:
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        sys.exit(0)
+sys.exit(1)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            for policy in ("drain", "ignore"):
+                marker = Path(td) / policy
+                subprocess.run([sys.executable, "-B", "-c", worker, child, str(marker), policy],
+                               cwd=Path(__file__).parent, timeout=20, check=True)
+                if policy == "drain":
+                    self.assertEqual(marker.read_text(), "drained")
+                else:
+                    self.assertFalse(marker.exists())
+
     def test_snapshot_preserves_readable_progress_on_failed_replacement_and_retry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             report = Path(td) / "run.ndjson"

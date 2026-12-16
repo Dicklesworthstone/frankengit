@@ -836,21 +836,23 @@ def index_result(result: subprocess.CompletedProcess, commit: str):
     return "partial", None, dict(complete=False, omitted_files=files, omitted_source_bytes=size)
 
 
+def run_native(argv: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Own the child until it exits, including when this driver receives a signal."""
+    result = capture(argv, timeout=timeout, terminate_grace=5)
+    return subprocess.CompletedProcess(argv, result.returncode, result.stdout.decode(), result.stderr.decode())
+
+
 def import_for_measurement(row: ManifestRow, fg_bin: Path, bare_dir: Path, storage_root: Path,
                            import_timeout_secs: int, max_expanded_mib: int) -> Optional[str]:
     if storage_root.exists():
         raise LadderError(f"storage work subdir already exists (use a fresh --work-dir): {storage_root}")
     storage_root.mkdir(parents=True, mode=0o700)
 
-    subprocess.run(
-        [str(fg_bin), "init", str(storage_root), TENANT_HEX, REPO_HEX, "sha1"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        timeout=60,
-        text=True,
-    )
+    init = run_native([str(fg_bin), "init", str(storage_root), TENANT_HEX, REPO_HEX, "sha1"], timeout=60)
+    if init.returncode:
+        raise LadderError(f"fg init failed for {row.repo} (exit {init.returncode}): {init.stderr.strip()[:512]}")
     t_imp = time.monotonic()
-    imp = subprocess.run(
+    imp = run_native(
         [
             str(fg_bin),
             "import",
@@ -867,9 +869,6 @@ def import_for_measurement(row: ManifestRow, fg_bin: Path, bare_dir: Path, stora
             "--json",
         ],
         timeout=import_timeout_secs + 5,
-        capture_output=True,
-        text=True,
-        check=False,
     )
     imp_ms = int((time.monotonic() - t_imp) * 1000)
 
@@ -1067,9 +1066,9 @@ def measure_manifest_row(
         # Native estimation accounts for batch segments and oversized loose
         # objects. Never infer a physical layout or allocation from object count.
         try:
-            estimate = subprocess.run(
+            estimate = run_native(
                 [str(fg_bin), "estimate", str(bare_dir), "--json", "--timeout-secs", str(import_timeout_secs)],
-                capture_output=True, text=True, timeout=import_timeout_secs + 5,
+                timeout=import_timeout_secs + 5,
             )
             if estimate.returncode:
                 detail = parse_import_refusal_cause(estimate.stdout, estimate.stderr)
@@ -1129,7 +1128,7 @@ def measure_manifest_row(
     index_head = None
     if not skip_index:
         t_idx = time.monotonic()
-        idx_proc = subprocess.run(
+        idx_proc = run_native(
             [
                 str(fg_bin),
                 "--timeout-secs",
@@ -1144,9 +1143,6 @@ def measure_manifest_row(
                 "genesis",
             ],
             timeout=import_timeout_secs + 5,
-            capture_output=True,
-            text=True,
-            check=False,
         )
         idx_ms = int((time.monotonic() - t_idx) * 1000)
         index_outcome, index_refusal_cause, index_coverage = index_result(idx_proc, row.pinned_commit)
@@ -1772,7 +1768,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"amplification_ladder: unknown storage path: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("amplification_ladder: interrupted. Check the run ID before using any earlier output.", file=sys.stderr)
+        print("amplification_ladder: interrupted. Check the run ID and resolve any pending publication "
+              "before reusing a retained store.", file=sys.stderr)
         return 130
     except (LadderError, Incomplete, OSError, subprocess.SubprocessError) as exc:
         print(f"amplification_ladder: error: {exc}", file=sys.stderr)
@@ -1781,7 +1778,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    # Let subprocess.run and the sandbox contexts reap their children on cancellation.
+    # Unwind the active command and close the sandbox before the driver exits.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     raise SystemExit(main())

@@ -93,13 +93,23 @@ def pack_bytes(objects: Path) -> int | None:
     return total if seen else None
 
 
-def capture(argv, *, timeout=120, data=None, cwd=None, env=None):
+def capture(argv, *, timeout=120, data=None, cwd=None, env=None, terminate_grace=0):
     with subprocess.Popen(argv, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           start_new_session=True, cwd=cwd, env=env) as proc:
         try:
             out, err = proc.communicate(data, timeout=timeout)
         except BaseException:
+            # The native importer observes SIGTERM and can drain an outstanding
+            # transaction. A late success still cannot qualify a cancelled run.
+            if terminate_grace:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=terminate_grace)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:

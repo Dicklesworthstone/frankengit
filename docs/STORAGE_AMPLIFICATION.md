@@ -210,7 +210,7 @@ Use a separate output file for each invocation. The ladder prints its `run_id` a
 
 If the process stops before the first snapshot, an older file at the same path remains unchanged. Check the exit status and match the run ID to the invocation. Use `summarize` to inspect progress or historical results. `check-aa` requires two distinct completed runs, even when comparing a single requested repository. Two copies of the same run or two runs interrupted at the same repository cannot establish repeatability. The IDs distinguish invocations only. They do not certify independent inputs or reviewers.
 
-For a fresh retry, use a new work directory and reuse the verified bare cache. After an uncertain publication, resolve its outcome before treating the affected store as quiescent. The read-only option below can remeasure completed imports without repeating them. Its rows have a different measurement mode and provide no index activation evidence.
+When interrupted during a native import or index build, the driver requests shutdown with SIGTERM and allows five seconds for cleanup before forcing termination. Resolve the outcome of any uncertain publication before treating a retained store as quiescent. For a fresh retry, use a new work directory and reuse the verified bare cache. The read-only option below can remeasure completed imports without repeating them. Its rows have a different measurement mode and provide no index activation evidence.
 
 To remeasure a retained ladder import, give each selected repository its own absolute path. Each `--existing-root` implies `--offline` for the whole run. Keep output and scratch directories outside those stores.
 
