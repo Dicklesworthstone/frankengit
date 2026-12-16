@@ -164,6 +164,53 @@ fn cdc_chunk_boundaries_are_byte_identical_across_repeated_runs() {
 }
 
 #[test]
+fn measurement_requires_a_real_pack_size_and_repeated_observations() {
+    let mut corpus = build_rewritten_jsonl_corpus(GitHashAlgorithm::Sha1, 3);
+    let mut config = PrototypeRunConfig {
+        sha: "test".into(),
+        repo: "control".into(),
+        corpus_class: "agent_driven_small_write".into(),
+        commit: "0".repeat(40),
+        threads: 1,
+        aa_passes: 2,
+    };
+    for passes in [0, 1, usize::MAX] {
+        config.aa_passes = passes;
+        let error = run_all_candidates(&corpus, &config).expect_err("invalid A/A count");
+        assert!(error.contains("A/A"), "{error}");
+    }
+    config.aa_passes = 3;
+    config.threads = 0;
+    assert!(run_all_candidates(&corpus, &config).is_err());
+    config.threads = 1;
+    let measured = run_all_candidates(&corpus, &config).expect("three actual observations");
+    assert_eq!(measured.len(), 9);
+    for result in measured {
+        assert_eq!(result.aa_encode_ms_samples.len(), 3);
+        assert_eq!(result.aa_reconstruct_p99_ms_samples.len(), 3);
+        assert_eq!(result.primary.packed_bytes, corpus.packed_bytes);
+        assert!(result.bytes_exact_across_passes);
+        let primary = &result.primary;
+        let mut repeat = primary.clone();
+        repeat.elapsed_ns = repeat.elapsed_ns.wrapping_add(1);
+        assert!(super::same_storage(primary, &repeat));
+        repeat.verified_objects -= 1;
+        assert!(!super::same_storage(primary, &repeat));
+        let mut drift = primary.clone();
+        drift.index_and_envelope_bytes -= 1;
+        drift.payload_bytes += 1;
+        assert!(!super::same_storage(primary, &drift));
+        let mut reuse = primary.clone();
+        reuse.direct_delta_reusable_entries += 1;
+        assert!(!super::same_storage(primary, &reuse));
+    }
+    corpus.packed_bytes = 0;
+    for spec in EncodingSpec::all() {
+        assert!(measure_candidate(&corpus, spec, 1).is_err());
+    }
+}
+
+#[test]
 fn delta_chain_depth_bound_is_strictly_enforced_at_10_and_50() {
     let corpus = build_rewritten_jsonl_corpus(GitHashAlgorithm::Sha1, 75);
     for max_depth in [10u16, 50u16] {
@@ -431,7 +478,11 @@ fn fg_root_corpus_reads_pc9g_batch_microsegments_read_only() {
 
     // Deliberately NO objects/ directory: proves open_fg_root reads pc9g segments via LocalFilesystemFabric.
     assert!(!root.join("objects").exists());
+    for invalid in [None, Some(0)] {
+        assert!(ObjectCorpus::open_fg_root(&root, invalid).is_err());
+    }
     let corpus = ObjectCorpus::open_fg_root(&root, Some(512)).expect("open pc9g segment fg root");
+    assert_eq!(corpus.packed_bytes, 512);
     assert_eq!(corpus.algorithm, GitHashAlgorithm::Sha1);
     assert_eq!(corpus.objects.len(), 16);
     let total_baseline: u64 = corpus.objects.iter().map(|m| m.baseline_fgob_bytes).sum();

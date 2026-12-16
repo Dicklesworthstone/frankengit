@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -124,11 +125,25 @@ pub struct ObjectCorpus {
 }
 
 impl ObjectCorpus {
+    /// Do not divide a whole-corpus size by a pack covering only part of it.
+    pub(super) fn measured_pack_bytes(&self) -> Result<NonZeroU64, String> {
+        if let CorpusBackend::GitMirror { loose_paths, .. } = &self.backend
+            && !loose_paths.is_empty()
+        {
+            return Err("repack the mirror before measurement: loose objects outside packs".into());
+        }
+        NonZeroU64::new(self.packed_bytes)
+            .ok_or_else(|| "expected a positive packed Git reference size".into())
+    }
+
     /// Opens an existing FrankenGit `fg` storage root strictly read-only
     /// through [`LocalFilesystemFabric`], covering compacted segments, `pc9g`
     /// batch microsegments (`segments/<ns>/*.seg`), and loose `FGOB` objects.
     /// Never creates, writes, or renames any file inside `root`.
     pub fn open_fg_root(root: &Path, packed_bytes_override: Option<u64>) -> Result<Self, String> {
+        let packed_bytes = packed_bytes_override
+            .filter(|&n| n != 0)
+            .ok_or("fg root measurement requires a positive --packed-bytes reference")?;
         let namespaces =
             LocalFilesystemFabric::discover_namespaces_read_only(root, MAX_FG_ROOT_NAMESPACES)
                 .map_err(|e| format!("discover fg root namespaces {}: {e}", root.display()))?;
@@ -255,12 +270,6 @@ impl ObjectCorpus {
         let algorithm =
             detected_algo.ok_or_else(|| "no Git objects found in fg root".to_owned())?;
         metas.sort_by_key(|m| m.oid);
-        let packed_bytes = packed_bytes_override.unwrap_or_else(|| {
-            metas
-                .iter()
-                .map(|m| m.expanded_len as u64)
-                .fold(0u64, u64::saturating_add)
-        });
         let mut corpus = Self {
             algorithm,
             packed_bytes,

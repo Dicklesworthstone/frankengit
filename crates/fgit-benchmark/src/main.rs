@@ -129,6 +129,30 @@ fn run() -> Result<(), BenchmarkRefusal> {
     }
 }
 
+// The output is written after the read-only digest. Check the closest
+// existing parent before creating any directories, including on a retry.
+fn check_delta_output(source: &Path, path: &Path) -> Result<(), BenchmarkRefusal> {
+    let io_error = |e: std::io::Error| BenchmarkRefusal::Io {
+        operation: "resolve delta-prototype output",
+        detail: e.to_string(),
+    };
+    let source = source.canonicalize().map_err(io_error)?;
+    let absolute = std::env::current_dir().map_err(io_error)?.join(path);
+    for ancestor in absolute.ancestors().skip(1) {
+        match ancestor.canonicalize() {
+            Ok(dir) if dir.starts_with(&source) => break,
+            Ok(_) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && ancestor.file_name().is_some() => {}
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    Err(BenchmarkRefusal::InvalidMetric {
+        field: "--out",
+        detail: "expected a fresh path outside the read-only input".into(),
+    })
+}
+
 fn run_delta_prototype(
     mut arguments: impl Iterator<Item = String>,
 ) -> Result<(), BenchmarkRefusal> {
@@ -202,6 +226,18 @@ fn run_delta_prototype(
         }
     }
 
+    if threads == 0 {
+        return Err(BenchmarkRefusal::InvalidMetric {
+            field: "--threads",
+            detail: "must be positive".into(),
+        });
+    }
+    if aa_passes < 2 {
+        return Err(BenchmarkRefusal::InvalidMetric {
+            field: "--aa-passes",
+            detail: "A/A requires at least two passes".into(),
+        });
+    }
     let source_path = match (&git_mirror, &fg_root) {
         (Some(p), None) | (None, Some(p)) => p.clone(),
         _ => {
@@ -210,6 +246,19 @@ fn run_delta_prototype(
             ));
         }
     };
+    if !matches!(
+        (&fg_root, packed_bytes_override),
+        (None, None) | (Some(_), Some(1..))
+    ) {
+        return Err(BenchmarkRefusal::InvalidMetric {
+            field: "--packed-bytes",
+            detail: "required and positive for --fg-root, measured directly for --git-mirror"
+                .into(),
+        });
+    }
+    if let Some(path) = &out_path {
+        check_delta_output(&source_path, path)?;
+    }
     let digest_before = if check_readonly_digest {
         Some(
             recursive_tree_digest_hex(&source_path).map_err(|detail| BenchmarkRefusal::Io {
@@ -236,8 +285,8 @@ fn run_delta_prototype(
         repo,
         corpus_class,
         commit,
-        threads: threads.max(1),
-        aa_passes: aa_passes.max(1),
+        threads,
+        aa_passes,
     };
     let results = run_all_candidates(&corpus, &config).map_err(|detail| {
         BenchmarkRefusal::WorkloadFailed {
@@ -274,6 +323,9 @@ fn run_delta_prototype(
         ndjson.push('\n');
     }
     if let Some(path) = out_path {
+        use std::io::Write as _;
+
+        check_delta_output(&source_path, &path)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -282,10 +334,12 @@ fn run_delta_prototype(
                 detail: e.to_string(),
             })?;
         }
-        std::fs::write(&path, ndjson.as_bytes()).map_err(|e| BenchmarkRefusal::Io {
-            operation: "write delta-prototype ndjson",
-            detail: e.to_string(),
-        })?;
+        std::fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(ndjson.as_bytes()))
+            .map_err(|e| BenchmarkRefusal::Io {
+                operation: "write fresh delta-prototype ndjson",
+                detail: e.to_string(),
+            })?;
     } else {
         print!("{ndjson}");
     }
@@ -763,5 +817,49 @@ impl BenchmarkWorkload for KnownCost {
         Ok(OracleReceipt {
             receipt: format!("known-cost-sum-{output}"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_output_cannot_create_files_inside_the_measured_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let nested = root
+            .join("delta_prototype")
+            .join("reports")
+            .join("data.ndjson");
+        assert!(matches!(
+            check_delta_output(&root, &nested),
+            Err(BenchmarkRefusal::InvalidMetric { field: "--out", .. })
+        ));
+        assert!(check_delta_output(&root, &root.join("../reports/data.ndjson")).is_ok());
+    }
+
+    #[test]
+    fn invalid_delta_controls_refuse_before_reading_a_source() {
+        for (source, extra, expected) in [
+            ("--git-mirror", vec!["--aa-passes", "0"], "--aa-passes"),
+            ("--git-mirror", vec!["--aa-passes", "1"], "--aa-passes"),
+            ("--git-mirror", vec!["--threads", "0"], "--threads"),
+            (
+                "--git-mirror",
+                vec!["--packed-bytes", "123"],
+                "--packed-bytes",
+            ),
+            ("--fg-root", vec!["--packed-bytes", "0"], "--packed-bytes"),
+            ("--fg-root", vec![], "--packed-bytes"),
+        ] {
+            let args = [source, "absent-corpus", "--verify-readonly-digest"]
+                .into_iter()
+                .chain(extra)
+                .map(str::to_owned);
+            let error = run_delta_prototype(args).expect_err("unsupported measurement");
+            assert!(
+                matches!(error, BenchmarkRefusal::InvalidMetric { field, .. } if field == expected)
+            );
+        }
     }
 }

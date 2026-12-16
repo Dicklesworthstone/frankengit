@@ -42,6 +42,23 @@ pub struct CandidateAaResult {
     pub bytes_exact_across_passes: bool,
 }
 
+// The paired reader compares these counts. Equal aggregate sizes can hide
+// a different payload split, delta chain or reuse decision.
+fn same_storage(primary: &CandidateMeasurement, sample: &CandidateMeasurement) -> bool {
+    sample.verified_objects == primary.objects
+        && sample.objects == primary.objects
+        && sample.oid_mismatches == 0
+        && sample.stored_bytes == primary.stored_bytes
+        && sample.payload_bytes == primary.payload_bytes
+        && sample.index_and_envelope_bytes == primary.index_and_envelope_bytes
+        && sample.direct_delta_reusable_entries == primary.direct_delta_reusable_entries
+        && sample.chain_depth_p50 == primary.chain_depth_p50
+        && sample.chain_depth_p99 == primary.chain_depth_p99
+        && sample.chain_depth_max == primary.chain_depth_max
+        && sample.unique_blocks == primary.unique_blocks
+        && sample.total_chunk_refs == primary.total_chunk_refs
+}
+
 /// Runs all 9 encoding configurations on `corpus` for `config.aa_passes` passes
 /// (pass 0 = primary, pass 1.. = A-A repeat controls verifying byte-identical
 /// storage sizes and measuring timing noise floors).
@@ -49,10 +66,16 @@ pub fn run_all_candidates(
     corpus: &ObjectCorpus,
     config: &PrototypeRunConfig,
 ) -> Result<Vec<CandidateAaResult>, String> {
-    let passes = config.aa_passes.max(1);
+    let passes = config.aa_passes;
+    if passes < 2 {
+        return Err("A/A requires at least two passes".into());
+    }
     let mut results = Vec::new();
     for spec in EncodingSpec::all() {
-        let mut samples = Vec::with_capacity(passes);
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(passes)
+            .map_err(|_| "cannot reserve A/A samples")?;
         for pass_idx in 0..passes {
             let m = measure_candidate(corpus, spec, config.threads)?;
             eprintln!(
@@ -70,12 +93,10 @@ pub fn run_all_candidates(
             samples.push(m);
         }
         let primary = samples[0].clone();
-        let bytes_exact = samples
-            .iter()
-            .all(|s| s.stored_bytes == primary.stored_bytes && s.oid_mismatches == 0);
+        let bytes_exact = samples.iter().all(|sample| same_storage(&primary, sample));
         if !bytes_exact {
             return Err(format!(
-                "non-deterministic stored_bytes across A-A passes for {} {}",
+                "incomplete verification or inconsistent storage counts across A/A passes for {} {}",
                 config.repo,
                 spec.encoding_name()
             ));
@@ -88,18 +109,10 @@ pub fn run_all_candidates(
             .iter()
             .map(|s| format_ns_as_ms(s.reconstruct_ns_p99))
             .collect();
-        let aa_encode_noise_ns = if samples.len() >= 2 {
-            samples[0].encode_ns.abs_diff(samples[1].encode_ns)
-        } else {
-            0
-        };
-        let aa_reconstruct_p99_noise_ns = if samples.len() >= 2 {
-            samples[0]
-                .reconstruct_ns_p99
-                .abs_diff(samples[1].reconstruct_ns_p99)
-        } else {
-            0
-        };
+        let aa_encode_noise_ns = samples[0].encode_ns.abs_diff(samples[1].encode_ns);
+        let aa_reconstruct_p99_noise_ns = samples[0]
+            .reconstruct_ns_p99
+            .abs_diff(samples[1].reconstruct_ns_p99);
         results.push(CandidateAaResult {
             primary,
             aa_encode_ms_samples,

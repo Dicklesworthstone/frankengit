@@ -823,6 +823,10 @@ pub fn measure_candidate(
     spec: EncodingSpec,
     threads: usize,
 ) -> Result<CandidateMeasurement, String> {
+    if threads == 0 || corpus.objects.is_empty() {
+        return Err("measurement requires a worker and a nonempty corpus".into());
+    }
+    let packed = corpus.measured_pack_bytes()?;
     let total_start = Instant::now();
     let total_objects = corpus.objects.len() as u64;
     let total_expanded: u64 = corpus
@@ -830,7 +834,6 @@ pub fn measure_candidate(
         .iter()
         .map(|m| m.expanded_len as u64)
         .fold(0u64, u64::saturating_add);
-    let packed = corpus.packed_bytes.max(1);
 
     match spec {
         EncodingSpec::BaselineWholeFgob => {
@@ -1636,7 +1639,7 @@ struct MeasureParams<'a> {
     spec: EncodingSpec,
     objects: u64,
     expanded_bytes: u64,
-    packed_bytes: u64,
+    packed_bytes: std::num::NonZeroU64,
     stored_bytes: u64,
     payload_bytes: u64,
     index_and_envelope_bytes: u64,
@@ -1655,13 +1658,9 @@ struct MeasureParams<'a> {
 }
 
 fn build_measurement_from(p: MeasureParams<'_>) -> CandidateMeasurement {
-    let a_obj_ppm = u64::try_from(
-        u128::from(p.stored_bytes)
-            .saturating_mul(1_000_000)
-            .checked_div(u128::from(p.packed_bytes.max(1)))
-            .unwrap_or(0),
-    )
-    .unwrap_or(u64::MAX);
+    let a_obj_ppm =
+        u64::try_from(u128::from(p.stored_bytes) * 1_000_000 / u128::from(p.packed_bytes.get()))
+            .unwrap_or(u64::MAX);
     let new_delta_needed = p.objects.saturating_sub(p.direct_delta_reusable);
     let direct_delta_reuse_ppm = u64::try_from(
         u128::from(p.direct_delta_reusable)
@@ -1675,7 +1674,7 @@ fn build_measurement_from(p: MeasureParams<'_>) -> CandidateMeasurement {
         spec: p.spec,
         objects: p.objects,
         expanded_bytes: p.expanded_bytes,
-        packed_bytes: p.packed_bytes,
+        packed_bytes: p.packed_bytes.get(),
         stored_bytes: p.stored_bytes,
         payload_bytes: p.payload_bytes,
         index_and_envelope_bytes: p.index_and_envelope_bytes,
