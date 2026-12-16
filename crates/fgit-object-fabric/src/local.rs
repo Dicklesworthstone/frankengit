@@ -157,9 +157,9 @@ impl StageFile {
 
 impl Drop for StageFile {
     fn drop(&mut self) {
-        let _lease = &self.staging_lease;
         drop(self.file.take());
         let _cleanup = fs::remove_file(&self.path);
+        let _ = Arc::as_ptr(&self.staging_lease);
     }
 }
 
