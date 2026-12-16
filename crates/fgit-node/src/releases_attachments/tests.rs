@@ -1463,3 +1463,510 @@ fn sidecar_json_parser_handles_large_unicode_body_linearly_and_refuses_floats() 
         format!("{{\"schema\":\"{RECORDS_SIDECAR_SCHEMA}\",\"releases\":[{{\"number\":1.5}}]}}");
     assert!(parse_sidecar_json(bad_float.as_bytes()).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn hidden_ref_pull_request_attachments_are_suppressed_across_node_and_http_surfaces() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use fgit_forge::event::pull_request::{PullRequestAction, PullRequestCommand, PullRequestData};
+    use fgit_types::{DigestAlgorithmId, DigestBytes};
+
+    let scratch = Scratch::new("hidden-pr-attachments");
+    let source = scratch.path().join("seed-hidden-git");
+    fs::create_dir_all(source.join("refs/heads/secret")).unwrap();
+    fs::create_dir_all(source.join("refs/heads/public")).unwrap();
+    fs::create_dir_all(source.join("refs/tags")).unwrap();
+    fs::write(source.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+    fs::write(
+        source.join("config"),
+        "[core]\nrepositoryformatversion = 0\nbare = true\n",
+    )
+    .unwrap();
+    let blob = write_loose_object(
+        &source,
+        GitHashAlgorithm::Sha1,
+        GitObjectKind::Blob,
+        b"seed\n",
+    );
+    let tree = write_loose_object(
+        &source,
+        GitHashAlgorithm::Sha1,
+        GitObjectKind::Tree,
+        &[b"100644 README.md\0".as_slice(), blob.as_bytes()].concat(),
+    );
+    let commit = write_loose_object(
+        &source,
+        GitHashAlgorithm::Sha1,
+        GitObjectKind::Commit,
+        format!(
+            "tree {tree}\nauthor Test <test@example.invalid> 1700000000 +0000\ncommitter Test <test@example.invalid> 1700000000 +0000\n\ninitial\n"
+        )
+        .as_bytes(),
+    );
+    fs::write(source.join("refs/heads/main"), format!("{commit}\n")).unwrap();
+    fs::write(source.join("refs/heads/secret/plan"), format!("{commit}\n")).unwrap();
+    fs::write(
+        source.join("refs/heads/public/feature"),
+        format!("{commit}\n"),
+    )
+    .unwrap();
+    fs::write(source.join("refs/tags/v1.0.0"), format!("{commit}\n")).unwrap();
+
+    let cfg = NodeConfig::new(
+        scratch.path().join("node"),
+        TenantId::from_bytes([0x11; 16]),
+        RepositoryId::from_bytes([0x22; 16]),
+    )
+    .with_object_format(GitHashAlgorithm::Sha1)
+    .with_worker_threads(2)
+    .with_forge_custody_max_bytes(4096);
+
+    let (mut node, _) = OneNode::init(cfg).unwrap();
+    node.bring_into_service(HeadGeneration::FIRST).unwrap();
+    let req = node.request_context();
+    let import = node
+        .runtime()
+        .block_on(node.import_loose_git_directory_durable_in(
+            &req,
+            &source,
+            actor(),
+            b"seed-hidden-pr",
+        ))
+        .unwrap();
+    assert!(
+        import
+            .commands
+            .iter()
+            .all(|c| matches!(c.terminal.outcome, DecisionOutcome::Committed { .. }))
+    );
+
+    // Admit issue #1 (visible twin target).
+    let (_, issue_outcome) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &req,
+            &session("hidden-test-issue-1"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Public tracking issue".to_owned(),
+                    body: "Visible attachment target".to_owned(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        issue_outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Admit PR #1 from hidden source ref `refs/heads/secret/plan` -> `refs/heads/main`.
+    let pr1 = PullRequestNumber::try_new(1).unwrap();
+    let (_, pr1_outcome) = node
+        .runtime()
+        .block_on(node.admit_pull_request_durable_in(
+            &req,
+            &session("hidden-test-pr-1"),
+            &PullRequestCommand {
+                number: pr1,
+                expected_version: ExpectedVersion::NewStream,
+                action: PullRequestAction::Open,
+                data: PullRequestData {
+                    source_ref: RefName::try_new(b"refs/heads/secret/plan").unwrap(),
+                    target_ref: RefName::try_new(b"refs/heads/main").unwrap(),
+                    source_tip: commit,
+                    target_tip: commit,
+                    title: "Embargoed security plan".to_owned(),
+                    body: "Must stay hidden".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        pr1_outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Admit PR #2 from visible source ref `refs/heads/public/feature` -> `refs/heads/main`.
+    let pr2 = PullRequestNumber::try_new(2).unwrap();
+    let (_, pr2_outcome) = node
+        .runtime()
+        .block_on(node.admit_pull_request_durable_in(
+            &req,
+            &session("hidden-test-pr-2"),
+            &PullRequestCommand {
+                number: pr2,
+                expected_version: ExpectedVersion::NewStream,
+                action: PullRequestAction::Open,
+                data: PullRequestData {
+                    source_ref: RefName::try_new(b"refs/heads/public/feature").unwrap(),
+                    target_ref: RefName::try_new(b"refs/heads/main").unwrap(),
+                    source_tip: commit,
+                    target_tip: commit,
+                    title: "Public feature".to_owned(),
+                    body: "Visible twin".to_owned(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(
+        pr2_outcome.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Publish canonical hidden-ref policy hiding `refs/heads/secret`.
+    let policy = fgit_codec::HiddenRefPolicyBody {
+        rules: vec![b"refs/heads/secret".to_vec()],
+    };
+    let policy_tx = TxId::from_digest(
+        DigestAlgorithmId::try_new(2).unwrap(),
+        CANONICAL_CODEC_VERSION,
+        DigestBytes::try_new(&[0x55; 32]).unwrap(),
+    );
+    node.runtime()
+        .block_on(
+            fgit_admission::merge::native::protection::publish_hidden_ref_policy_async(
+                &node.authority,
+                req.authority(),
+                &node.head_key,
+                node.tenant_id,
+                Some(&policy),
+                policy_tx,
+            ),
+        )
+        .unwrap();
+
+    // Create attachments under the active hidden-ref policy:
+    // #1: hidden PR #1 direct attachment (30 bytes)
+    // #2: hidden PR #1 comment attachment (26 bytes)
+    // #3: visible issue #1 attachment (17 bytes)
+    // #4: visible PR #2 attachment (17 bytes)
+    // #5: hidden PR #1 attachment later deleted (21 bytes)
+    let hidden_pr_bytes = b"TOP-SECRET-EMBARGO-PAYLOAD-001";
+    let hidden_comment_bytes = b"TOP-SECRET-COMMENT-PAYLOAD";
+    let public_issue_bytes = b"PUBLIC-ISSUE-DATA";
+    let public_pr_bytes = b"PUBLIC-PR-DATA-OK";
+    let hidden_deleted_bytes = b"TOP-SECRET-DELETED-05";
+
+    let create_att =
+        |num: u64, key: &str, target: AttachmentTarget, filename: &str, payload: &[u8]| {
+            node.runtime()
+                .block_on(node.create_attachment_bytes_in(
+                    &req,
+                    &session(key),
+                    CreateAttachmentInput {
+                        number: AttachmentNumber::try_new(num).unwrap(),
+                        target,
+                        filename: filename.to_owned(),
+                        media_type: "text/plain".to_owned(),
+                        byte_length: payload.len() as u64,
+                        sha256: sha256_digest(payload),
+                    },
+                    payload,
+                    AdmissionLimits::default(),
+                ))
+                .expect("authorized writer creates attachment")
+                .1
+        };
+
+    let att1 = create_att(
+        1,
+        "hidden-att-1",
+        AttachmentTarget::PullRequest(pr1),
+        "embargo-spec.pdf",
+        hidden_pr_bytes,
+    );
+    assert_eq!(att1.filename, "embargo-spec.pdf");
+    let att2 = create_att(
+        2,
+        "hidden-att-2",
+        AttachmentTarget::PullRequestComment {
+            pull_request: pr1,
+            comment_index: 1,
+        },
+        "embargo-reply.txt",
+        hidden_comment_bytes,
+    );
+    assert_eq!(att2.filename, "embargo-reply.txt");
+    let _att3 = create_att(
+        3,
+        "public-att-3",
+        AttachmentTarget::Issue(IssueNumber::try_new(1).unwrap()),
+        "public-issue.txt",
+        public_issue_bytes,
+    );
+    let _att4 = create_att(
+        4,
+        "public-att-4",
+        AttachmentTarget::PullRequest(pr2),
+        "public-pr.txt",
+        public_pr_bytes,
+    );
+    let att5 = create_att(
+        5,
+        "hidden-att-5",
+        AttachmentTarget::PullRequest(pr1),
+        "embargo-deleted.txt",
+        hidden_deleted_bytes,
+    );
+    let (_, att5_del) = node
+        .runtime()
+        .block_on(node.delete_attachment_in(
+            &req,
+            &session("hidden-att-5-del"),
+            att5.number,
+            ExpectedVersion::Exactly(att5.version),
+            AdmissionLimits::default(),
+        ))
+        .expect("authorized writer deletes hidden-PR attachment");
+    assert_eq!(att5_del.state, AttachmentState::Deleted);
+
+    // 1. Direct OneNode reads suppress hidden-PR attachments (#1, #2, #5) and allow visible twins (#3, #4).
+    for hidden_num in [1_u64, 2, 5] {
+        let num = AttachmentNumber::try_new(hidden_num).unwrap();
+        assert!(
+            node.runtime()
+                .block_on(node.read_attachment_in(&req, num))
+                .unwrap()
+                .is_none(),
+            "hidden-PR attachment #{hidden_num} must not be disclosed by read_attachment_in"
+        );
+        assert!(
+            matches!(
+                node.runtime()
+                    .block_on(node.read_attachment_bytes_in(&req, num)),
+                Err(ReleaseAttachmentRefusal::RecordNotFound)
+            ),
+            "hidden-PR attachment #{hidden_num} payload must not be disclosed"
+        );
+    }
+    let blocked_export = scratch.path().join("must-not-exist.bin");
+    assert!(matches!(
+        node.runtime().block_on(node.export_attachment_to_file_in(
+            &req,
+            AttachmentNumber::try_new(1).unwrap(),
+            &blocked_export,
+        )),
+        Err(ReleaseAttachmentRefusal::RecordNotFound)
+    ));
+    assert!(!blocked_export.exists());
+
+    for include_deleted in [false, true] {
+        let listed = node
+            .runtime()
+            .block_on(node.list_attachments_in(&req, include_deleted))
+            .unwrap();
+        let listed_nums: Vec<u64> = listed.iter().map(|a| a.number.get()).collect();
+        assert_eq!(
+            listed_nums,
+            vec![3, 4],
+            "list_attachments_in(include_deleted={include_deleted}) must disclose only visible attachments"
+        );
+    }
+
+    let (_, got3) = node
+        .runtime()
+        .block_on(node.read_attachment_bytes_in(&req, AttachmentNumber::try_new(3).unwrap()))
+        .unwrap();
+    assert_eq!(got3, public_issue_bytes);
+    let (_, got4) = node
+        .runtime()
+        .block_on(node.read_attachment_bytes_in(&req, AttachmentNumber::try_new(4).unwrap()))
+        .unwrap();
+    assert_eq!(got4, public_pr_bytes);
+
+    // 2. Unfiltered internal accounting (`custody_byte_totals_in` and `live_custody_artifact_ids_in`)
+    //    MUST still count and retain all 4 live attachments (including hidden-PR #1 and #2).
+    let expected_all_live_bytes = (hidden_pr_bytes.len()
+        + hidden_comment_bytes.len()
+        + public_issue_bytes.len()
+        + public_pr_bytes.len()) as u64;
+    let totals = node
+        .runtime()
+        .block_on(node.custody_byte_totals_in(&req))
+        .unwrap();
+    assert_eq!(totals.live_attachments, 4);
+    assert_eq!(totals.attachment_bytes, expected_all_live_bytes);
+    let (_, live_att_ids) = node
+        .runtime()
+        .block_on(node.live_custody_artifact_ids_in(&req))
+        .unwrap();
+    assert!(live_att_ids.contains(&custody_artifact_id(
+        sha256_digest(hidden_pr_bytes),
+        hidden_pr_bytes.len() as u64,
+    )));
+    assert!(live_att_ids.contains(&custody_artifact_id(
+        sha256_digest(hidden_comment_bytes),
+        hidden_comment_bytes.len() as u64,
+    )));
+    assert_eq!(live_att_ids.len(), 4);
+
+    // 3. HTTP routes MUST suppress hidden-PR attachments (#1, #2, #5) across read, content,
+    //    list, include_deleted, export, and both totals endpoints, while serving visible twins (#3, #4).
+    let tok_both_r = "9".repeat(64);
+    let creds_path = scratch.path().join("hidden-creds.txt");
+    let creds = format!(
+        "frankengit-http-credentials-v1 {tenant} {repo} {inc}\n{h_both} {p} releases-read,attachments-read\n",
+        tenant = hex_16(node.tenant_id.as_bytes()),
+        repo = hex_16(node.repository_id.as_bytes()),
+        inc = hex_16(node.repository_incarnation_id.as_bytes()),
+        p = hex_16(actor().as_bytes()),
+        h_both = hex_32(&sha256_digest(tok_both_r.as_bytes())),
+    );
+    fs::write(&creds_path, creds).unwrap();
+    fs::set_permissions(&creds_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let repo_route = std::str::from_utf8(node.git_daemon_repository_path().as_bytes())
+        .unwrap()
+        .to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let creds_for_server = creds_path.clone();
+
+    let server_handle = std::thread::spawn(move || {
+        let receipt = node.serve_smart_http_with_credentials_file_bounded(
+            &listener,
+            GitDaemonServerLimits {
+                max_sessions: 15,
+                max_in_flight: 4,
+            },
+            &creds_for_server,
+            false,
+            Duration::from_secs(15),
+        );
+        let _ = node.shutdown();
+        receipt
+    });
+
+    let auth = format!("Bearer {tok_both_r}");
+    let url = |suffix: &str| format!("{repo_route}{suffix}");
+
+    for hidden_path in [
+        "/api/v1/attachments/1",
+        "/api/v1/attachments/1/content",
+        "/api/v1/attachments/2",
+        "/api/v1/attachments/2/content",
+        "/api/v1/attachments/5",
+        "/api/v1/attachments/5/content",
+    ] {
+        let (st, body) = send_http(
+            addr,
+            "GET",
+            &url(hidden_path),
+            &[("Authorization", &auth)],
+            &[],
+        );
+        assert_eq!(st, 404, "hidden-PR route {hidden_path} must return 404");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("TOP-SECRET") && !text.contains("embargo-"),
+            "hidden-PR route {hidden_path} must not leak filename or payload: {text}"
+        );
+    }
+
+    let expected_visible_bytes = (public_issue_bytes.len() + public_pr_bytes.len()) as u64;
+    for list_path in [
+        "/api/v1/attachments",
+        "/api/v1/attachments?include_deleted=true",
+        "/api/v1/attachments/export",
+    ] {
+        let (st, body) = send_http(
+            addr,
+            "GET",
+            &url(list_path),
+            &[("Authorization", &auth)],
+            &[],
+        );
+        assert_eq!(st, 200, "list/export route {list_path} must succeed");
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(
+            text.contains("public-issue.txt") && text.contains("public-pr.txt"),
+            "{list_path} must contain visible attachments: {text}"
+        );
+        assert!(
+            !text.contains("embargo-spec.pdf")
+                && !text.contains("embargo-reply.txt")
+                && !text.contains("embargo-deleted.txt")
+                && !text.contains("TOP-SECRET"),
+            "{list_path} leaked hidden-PR attachment metadata: {text}"
+        );
+        assert!(
+            text.contains("\"live_attachments\":2")
+                && text.contains(&format!("\"attachment_bytes\":{expected_visible_bytes}")),
+            "{list_path} totals leaked hidden-PR bytes: {text}"
+        );
+    }
+
+    for totals_path in ["/api/v1/attachments/totals", "/api/v1/releases/totals"] {
+        let (st, body) = send_http(
+            addr,
+            "GET",
+            &url(totals_path),
+            &[("Authorization", &auth)],
+            &[],
+        );
+        assert_eq!(st, 200);
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(
+            text.contains("\"live_attachments\":2")
+                && text.contains(&format!("\"attachment_bytes\":{expected_visible_bytes}"))
+                && text.contains(&format!("\"total_bytes\":{expected_visible_bytes}")),
+            "{totals_path} leaked hidden-PR attachment count or byte total: {text}"
+        );
+    }
+
+    // Permitted HTTP twins return 200 for both metadata and exact bytes.
+    let (st, meta3) = send_http(
+        addr,
+        "GET",
+        &url("/api/v1/attachments/3"),
+        &[("Authorization", &auth)],
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert!(
+        std::str::from_utf8(&meta3)
+            .unwrap()
+            .contains("public-issue.txt")
+    );
+    let (st, body3) = send_http(
+        addr,
+        "GET",
+        &url("/api/v1/attachments/3/content"),
+        &[("Authorization", &auth)],
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body3, public_issue_bytes);
+
+    let (st, meta4) = send_http(
+        addr,
+        "GET",
+        &url("/api/v1/attachments/4"),
+        &[("Authorization", &auth)],
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert!(
+        std::str::from_utf8(&meta4)
+            .unwrap()
+            .contains("public-pr.txt")
+    );
+    let (st, body4) = send_http(
+        addr,
+        "GET",
+        &url("/api/v1/attachments/4/content"),
+        &[("Authorization", &auth)],
+        &[],
+    );
+    assert_eq!(st, 200);
+    assert_eq!(body4, public_pr_bytes);
+
+    let _ = server_handle.join().unwrap();
+}

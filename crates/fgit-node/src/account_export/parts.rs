@@ -8,7 +8,7 @@
 //! and writes its root commitment file (`archive.json` / `sidecar.json` /
 //! renamed `git.bundle`) LAST so a partial or refused part is never complete.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -1349,7 +1349,7 @@ pub(crate) async fn export_releases_attachments_part_in(
         .into_iter()
         .filter(|rel| !hidden_refs.hides(rel.tag_name.as_bytes()))
         .collect();
-    let all_attachments =
+    let raw_attachments =
         attachments::read_all_at(&node.authority, request.authority(), basis, &|| {
             !request.is_live()
         })
@@ -1359,6 +1359,27 @@ pub(crate) async fn export_releases_attachments_part_in(
             part: ExportPartKind::ReleasesAttachments,
             detail: err.to_string(),
         })?;
+    let mut pr_visibility_cache = BTreeMap::new();
+    let mut all_attachments = Vec::with_capacity(raw_attachments.len());
+    for att in raw_attachments {
+        if node
+            .is_attachment_visible_at_in(
+                request,
+                basis,
+                hidden_refs,
+                &att,
+                &mut pr_visibility_cache,
+            )
+            .await
+            .map_err(|err| AccountExportRefusal::Source {
+                repository_id: repo_id,
+                part: ExportPartKind::ReleasesAttachments,
+                detail: err.to_string(),
+            })?
+        {
+            all_attachments.push(att);
+        }
+    }
     let totals = compute_custody_totals(&all_releases, &all_attachments);
 
     if totals.live_releases > bounds.max_releases {

@@ -10,13 +10,13 @@ pub mod sidecar;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-use fgit_admission::merge::native::{attachments, releases};
+use fgit_admission::merge::native::{attachments, pull_request, releases};
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_authority::{
     OutcomeLookup, TerminalOutcome, read_hidden_ref_policy_async,
@@ -29,7 +29,7 @@ use fgit_forge::event::attachment::{
 use fgit_forge::event::release::{
     ReleaseAction, ReleaseAssetMeta, ReleaseCommand, ReleaseSnapshot,
 };
-use fgit_forge::{AttachmentNumber, ExpectedVersion, ReleaseNumber};
+use fgit_forge::{AttachmentNumber, ExpectedVersion, PullRequestNumber, ReleaseNumber};
 use fgit_types::cell::{CellRefusal, ReadMode, admits_read};
 use fgit_types::{CANONICAL_CODEC_VERSION, DecisionOutcome, Digest, RefName, RefusalCode, TxId};
 use fgit_wire::WireLimits;
@@ -968,7 +968,7 @@ impl OneNode {
         match terminal.outcome {
             DecisionOutcome::Committed { .. } => {
                 let snap = self
-                    .read_attachment_in(request, number)
+                    .read_attachment_unfiltered_in(request, number)
                     .await?
                     .ok_or(ReleaseAttachmentRefusal::RecordNotFound)?;
                 Ok((tx, snap))
@@ -1066,7 +1066,7 @@ impl OneNode {
         match terminal.outcome {
             DecisionOutcome::Committed { .. } => {
                 let snap = self
-                    .read_attachment_in(request, number)
+                    .read_attachment_unfiltered_in(request, number)
                     .await?
                     .ok_or(ReleaseAttachmentRefusal::RecordNotFound)?;
                 Ok((tx, snap))
@@ -1099,7 +1099,7 @@ impl OneNode {
         match terminal.outcome {
             DecisionOutcome::Committed { .. } => {
                 let snap = self
-                    .read_attachment_in(request, number)
+                    .read_attachment_unfiltered_in(request, number)
                     .await?
                     .ok_or(ReleaseAttachmentRefusal::RecordNotFound)?;
                 Ok((tx, snap))
@@ -1301,7 +1301,61 @@ impl OneNode {
         }
     }
 
-    /// Read one canonical attachment snapshot.
+    /// Whether `attachment` may be disclosed at `basis` under canonical `hidden_refs`.
+    ///
+    /// Attachments bound to a pull request or pull request comment are disclosed
+    /// only when that pull request is visible at `basis` (neither its source ref
+    /// nor its target ref is hidden). Issue attachments remain visible because Git
+    /// hidden-ref policies do not act as an issue ACL.
+    pub(crate) async fn is_attachment_visible_at_in(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        hidden_refs: &RefVisibility,
+        attachment: &AttachmentSnapshot,
+        pr_visibility_cache: &mut BTreeMap<PullRequestNumber, bool>,
+    ) -> Result<bool, ReleaseAttachmentRefusal> {
+        if *hidden_refs == RefVisibility::new() {
+            return Ok(true);
+        }
+        let pr_number = match attachment.target {
+            AttachmentTarget::Issue(_) | AttachmentTarget::IssueComment { .. } => {
+                return Ok(true);
+            }
+            AttachmentTarget::PullRequest(number)
+            | AttachmentTarget::PullRequestComment {
+                pull_request: number,
+                ..
+            } => number,
+        };
+        if let Some(&visible) = pr_visibility_cache.get(&pr_number) {
+            return Ok(visible);
+        }
+        let visible_refs = |source: &RefName, target: &RefName| {
+            !hidden_refs.hides(source.as_bytes()) && !hidden_refs.hides(target.as_bytes())
+        };
+        let cancelled = || !request.is_live();
+        let page = pull_request::read_page_at(
+            &self.authority,
+            request.authority(),
+            basis,
+            pr_number.get().saturating_sub(1),
+            1,
+            &visible_refs,
+            &cancelled,
+        )
+        .await
+        .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
+        let visible = page
+            .pull_requests
+            .first()
+            .is_some_and(|view| view.number == pr_number);
+        pr_visibility_cache.insert(pr_number, visible);
+        Ok(visible)
+    }
+
+    /// Read one canonical attachment snapshot respecting cell state and the
+    /// repository's canonical hidden-ref read policy.
     pub async fn read_attachment_in(
         &self,
         request: &NodeRequestContext,
@@ -1309,32 +1363,70 @@ impl OneNode {
     ) -> Result<Option<AttachmentSnapshot>, ReleaseAttachmentRefusal> {
         admits_read(self.cell_state(), ReadMode::Current)
             .map_err(ReleaseAttachmentRefusal::Cell)?;
-        let selected = self
-            .materialize_admission_in(request)
-            .await
-            .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
-        attachments::read_snapshot_at(
+        let (basis, hidden_refs) = self.release_read_basis_in(request).await?;
+        let Some(snap) = attachments::read_snapshot_at(
             &self.authority,
             request.authority(),
-            selected.basis(),
+            &basis,
             number,
             &|| !request.is_live(),
         )
         .await
-        .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))
+        .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut pr_visibility_cache = BTreeMap::new();
+        if !self
+            .is_attachment_visible_at_in(
+                request,
+                &basis,
+                &hidden_refs,
+                &snap,
+                &mut pr_visibility_cache,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(snap))
     }
 
-    /// List canonical attachment snapshots (ordered by `AttachmentNumber`).
+    /// List canonical attachment snapshots (ordered by `AttachmentNumber`)
+    /// respecting cell state and the repository's canonical hidden-ref read policy.
     pub async fn list_attachments_in(
         &self,
         request: &NodeRequestContext,
         include_deleted: bool,
     ) -> Result<Vec<AttachmentSnapshot>, ReleaseAttachmentRefusal> {
-        let all = self.list_attachments_all_authenticated_in(request).await?;
-        Ok(all
-            .into_iter()
-            .filter(|a| include_deleted || a.is_live())
-            .collect())
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(ReleaseAttachmentRefusal::Cell)?;
+        let (basis, hidden_refs) = self.release_read_basis_in(request).await?;
+        let all = attachments::read_all_at(&self.authority, request.authority(), &basis, &|| {
+            !request.is_live()
+        })
+        .await
+        .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
+        let mut pr_visibility_cache = BTreeMap::new();
+        let mut visible = Vec::with_capacity(all.len());
+        for att in all {
+            if !include_deleted && !att.is_live() {
+                continue;
+            }
+            if self
+                .is_attachment_visible_at_in(
+                    request,
+                    &basis,
+                    &hidden_refs,
+                    &att,
+                    &mut pr_visibility_cache,
+                )
+                .await?
+            {
+                visible.push(att);
+            }
+        }
+        Ok(visible)
     }
 
     /// Read verified payload bytes for one live attachment record.
@@ -1427,8 +1519,8 @@ impl OneNode {
     }
 
     /// Compute exact per-repository stored-byte totals from authenticated live
-    /// releases and attachments (including hidden-tag releases so capacity caps
-    /// account for every live stored byte).
+    /// releases and attachments (including hidden-tag releases and hidden-ref PR
+    /// attachments so capacity caps account for every live stored byte).
     pub async fn custody_byte_totals_in(
         &self,
         request: &NodeRequestContext,
@@ -1495,6 +1587,28 @@ impl OneNode {
             &self.authority,
             request.authority(),
             selected.basis(),
+            &|| !request.is_live(),
+        )
+        .await
+        .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))
+    }
+
+    pub(crate) async fn read_attachment_unfiltered_in(
+        &self,
+        request: &NodeRequestContext,
+        number: AttachmentNumber,
+    ) -> Result<Option<AttachmentSnapshot>, ReleaseAttachmentRefusal> {
+        admits_read(self.cell_state(), ReadMode::Current)
+            .map_err(ReleaseAttachmentRefusal::Cell)?;
+        let selected = self
+            .materialize_admission_in(request)
+            .await
+            .map_err(|e| ReleaseAttachmentRefusal::Authority(e.to_string()))?;
+        attachments::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            selected.basis(),
+            number,
             &|| !request.is_live(),
         )
         .await
