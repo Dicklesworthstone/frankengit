@@ -2153,7 +2153,7 @@ fn private_repo_closes_plane_channel_workflow_artifact_deprovisioned_agent_and_d
                 &ArtifactOperation::new(4096, Duration::from_secs(10), &|| true).unwrap(),
             )
             .unwrap();
-        hex_bytes(digest.bytes().as_bytes())
+        hex_bytes(identity.artifact_id().bytes().as_bytes())
     };
     let priv_art_id = store_artifact(&priv_art_root, &private_node, PRIV_ARTIFACT_CANARY);
     let pub_art_id = store_artifact(&pub_art_root, &public_node, PUB_ARTIFACT_CANARY);
