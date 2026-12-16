@@ -767,6 +767,39 @@ def import_refusal(result: subprocess.CompletedProcess) -> Optional[str]:
     raise LadderError(f"import did not establish a storage limit (exit {result.returncode}): {cause}")
 
 
+def index_result(result: subprocess.CompletedProcess, commit: str):
+    """Read a whole-tree ASCII genesis build receipt, including v2 omissions."""
+    if result.returncode:
+        reason = result.stderr.strip()
+        if result.returncode == 1 and not result.stdout and re.fullmatch(
+            r'Operation failed: node workspace refused: SourceIndex\(Lexical\(Limit\("[a-zA-Z ]+"\)\)\)',
+            reason,
+        ):
+            return "refused", reason, None
+        detail = parse_import_refusal_cause(result.stdout, result.stderr)
+        raise LadderError(f"fg index failed (exit {result.returncode}): {detail}")
+    try:
+        receipt = json.loads(result.stdout)
+    except ValueError as error:
+        raise LadderError("missing index activation") from error
+    if (not isinstance(receipt, dict) or receipt.get("type") != "index_activation"
+            or receipt.get("source_commit") != commit or receipt.get("repository_transaction_created") is not False
+            or type(receipt.get("index_number")) is not int or receipt["index_number"] != 1
+            or not isinstance(receipt.get("root_tree"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", receipt["root_tree"])
+            or not all(isinstance(receipt.get(key), str) and re.fullmatch(r"alg:[1-9][0-9]*:[0-9a-f]{64}", receipt[key])
+                       for key in ("index_token", "snapshot_token"))):
+        raise LadderError("expected a genesis index activation for the pinned commit")
+    if not any(key in receipt for key in ("schema_version", "coverage_complete", "omitted_files", "omitted_source_bytes")):
+        return "pass", None, dict(complete=True, omitted_files=0, omitted_source_bytes=0)
+    files, size = receipt.get("omitted_files"), receipt.get("omitted_source_bytes")
+    if (type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 2
+            or receipt.get("coverage_complete") is not False or type(files) is not int or not 0 < files < 1 << 64
+            or type(size) is not int or not 0 <= size < 1 << 64):
+        raise LadderError("invalid lexical coverage in index activation")
+    return "partial", None, dict(complete=False, omitted_files=files, omitted_source_bytes=size)
+
+
 def import_for_measurement(row: ManifestRow, fg_bin: Path, bare_dir: Path, storage_root: Path,
                            import_timeout_secs: int, max_expanded_mib: int) -> Optional[str]:
     if storage_root.exists():
@@ -905,6 +938,9 @@ def measure_manifest_row(
     if existing_root is not None:
         components = measure_storage_root(existing_root)
         ratios = compute_amplification(components, packed_bytes)
+        # Existing files do not establish a complete activation at this commit.
+        ratios["a_total_with_index"] = None
+        ratios["a_total_with_index_allocated"] = None
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         return _build_record(
             row=row,
@@ -913,6 +949,7 @@ def measure_manifest_row(
             oracle_pin_matched=oracle_pin_matched,
             host_desc=host_desc,
             mode="measured_existing_root",
+            index_outcome="unobserved",
             objects_count=objects_count,
             expanded_bytes=expanded_bytes,
             packed_bytes=packed_bytes,
@@ -990,11 +1027,14 @@ def measure_manifest_row(
     # Measure before building the search index (still captures any graph index created on import).
     pre_index_components = measure_storage_root(storage_root)
 
+    index_coverage = None
     if not skip_index:
         t_idx = time.monotonic()
         idx_proc = subprocess.run(
             [
                 str(fg_bin),
+                "--timeout-secs",
+                str(import_timeout_secs),
                 "index",
                 str(storage_root),
                 TENANT_HEX,
@@ -1010,24 +1050,9 @@ def measure_manifest_row(
             check=False,
         )
         idx_ms = int((time.monotonic() - t_idx) * 1000)
-        if idx_proc.returncode != 0:
-            cause = parse_import_refusal_cause(idx_proc.stdout, idx_proc.stderr)
-            if "refused" in cause.lower() or "limit(" in cause.lower():
-                index_outcome = "refused"
-                index_refusal_cause = cause
-                print(
-                    f"[ladder]   {row.repo} fg index typed refusal ({idx_ms}ms): {cause}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            else:
-                raise LadderError(
-                    f"fg index failed for {row.repo} (exit {idx_proc.returncode}): {cause}"
-                )
-        else:
-            index_outcome = "pass"
-            index_refusal_cause = None
-            print(f"[ladder]   {row.repo} fg index ok ({idx_ms}ms)", file=sys.stderr, flush=True)
+        index_outcome, index_refusal_cause, index_coverage = index_result(idx_proc, row.pinned_commit)
+        detail = index_refusal_cause or index_coverage
+        print(f"[ladder]   {row.repo} fg index {index_outcome} ({idx_ms}ms): {detail}", file=sys.stderr, flush=True)
     else:
         index_outcome = "skipped"
         index_refusal_cause = None
@@ -1060,6 +1085,7 @@ def measure_manifest_row(
         refusal_cause=None,
         index_outcome=index_outcome,
         index_refusal_cause=index_refusal_cause,
+        index_coverage=index_coverage,
     )
 
 
@@ -1082,6 +1108,7 @@ def _build_record(
     refusal_cause: Optional[str],
     index_outcome: str = "pass",
     index_refusal_cause: Optional[str] = None,
+    index_coverage: Optional[dict] = None,
     prediction: Optional[dict] = None,
 ) -> Dict[str, object]:
     if prediction is not None:
@@ -1139,6 +1166,7 @@ def _build_record(
         "refusal_cause": refusal_cause,
         "index_outcome": index_outcome,
         "index_refusal_cause": index_refusal_cause,
+        "index_coverage": index_coverage,
     }
 
 
@@ -1164,6 +1192,12 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
     expanded_bytes = sum(int(r["expanded_bytes"]) for r in small)
     objects_count = sum(int(r["objects"]) for r in small)
     ratios = compute_amplification(agg_components, packed_bytes)
+    outcomes = {r["index_outcome"] for r in small}
+    index_outcome = next(iter(outcomes)) if len(outcomes) == 1 else "mixed"
+    if index_outcome != "pass":
+        ratios["a_total_with_index"] = None
+        ratios["a_total_with_index_allocated"] = None
+    pre_index_bytes = sum(r["pre_index_apparent_bytes"] for r in small)
     first = small[0]
     size_hist = {
         label: sum(int(r["object_size_histogram"][label]) for r in small)
@@ -1188,6 +1222,7 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
         "corpus_class": "many_small_repositories",
         "history_kind": "conventional",
         "mode": "measured_aggregate",
+        "index_outcome": index_outcome,
         "objects": objects_count,
         "expanded_bytes": expanded_bytes,
         "packed_bytes": packed_bytes,
@@ -1205,8 +1240,8 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
         "a_obj": ratios["a_obj"],
         "a_total_without_index": ratios["a_total_without_index"],
         "a_total_with_index": ratios["a_total_with_index"],
-        "a_total_pre_index": ratios.get("a_total_pre_index"),
-        "pre_index_apparent_bytes": ratios.get("pre_index_apparent_bytes"),
+        "a_total_pre_index": round(pre_index_bytes / packed_bytes, 6),
+        "pre_index_apparent_bytes": pre_index_bytes,
         "a_obj_allocated": ratios["a_obj_allocated"],
         "a_total_without_index_allocated": ratios["a_total_without_index_allocated"],
         "a_total_with_index_allocated": ratios["a_total_with_index_allocated"],
@@ -1250,7 +1285,8 @@ def compare_aa_runs(
         if ra["fg_sha"] != rb["fg_sha"]:
             raise LadderError(f"A-A fg_sha mismatch for {repo}: {ra['fg_sha']} vs {rb['fg_sha']}")
         for key in ("commit", "fg_sha256", "git_provenance", "git_version", "oracle_pin_matched", "host",
-                    "repack_profile", "pack_sha256", "objects", "expanded_bytes", "by_kind", "prediction"):
+                    "repack_profile", "pack_sha256", "objects", "expanded_bytes", "by_kind", "prediction",
+                    "index_coverage", "index_refusal_cause", "member_repos"):
             if ra.get(key) != rb.get(key):
                 raise LadderError(f"A-A {key} mismatch for {repo}")
         if ra.get("mode") != rb.get("mode") or ra.get("outcome") != rb.get("outcome"):
@@ -1361,7 +1397,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Read-only pre-populated root override in the form repo=/abs/path",
     )
     p_run.add_argument("--max-expanded-mib", type=int, default=IMPORT_MAX_EXPANDED_MIB_DEFAULT)
-    p_run.add_argument("--import-timeout-secs", type=int, default=1800)
+    p_run.add_argument("--import-timeout-secs", type=int, default=1800,
+                       help="Native time budget for each import, estimate and index build (default 1800 seconds)")
     p_run.add_argument("--skip-index", action="store_true")
     p_run.add_argument("--no-aggregate", action="store_true")
     p_run.add_argument("--output", type=Path, required=True)
@@ -1410,16 +1447,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for line in args.artifact.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-            print("| Repo | Class | Mode | Objects | Packed (MiB) | Expanded (MiB) | A_obj | A_total (no idx) | A_total (with idx) |")
-            print("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            print("| Repo | Class | Mode | Index | Objects | Packed (MiB) | Expanded (MiB) | A_obj | A_total (no idx) | A_total (with idx) |")
+            print("| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
             for r in rows:
                 p_mib = r["packed_bytes"] / (1024 * 1024)
                 e_mib = r["expanded_bytes"] / (1024 * 1024)
                 a_obj = f"{r['a_obj']:.2f}x" if r["a_obj"] is not None else "n/a"
                 a_no = f"{r['a_total_without_index']:.2f}x" if r["a_total_without_index"] is not None else "n/a"
                 a_wi = f"{r['a_total_with_index']:.2f}x" if r["a_total_with_index"] is not None else "n/a"
+                index = r.get("index_outcome", "unknown")
+                coverage = r.get("index_coverage")
+                if coverage and not coverage["complete"]:
+                    index = f"{index} ({coverage['omitted_files']:,} omitted)"
                 print(
-                    f"| `{r['repo']}` | `{r['corpus_class']}` | `{r['mode']}` | {r['objects']:,} "
+                    f"| `{r['repo']}` | `{r['corpus_class']}` | `{r['mode']}` | {index} | {r['objects']:,} "
                     f"| {p_mib:.2f} | {e_mib:.2f} | {a_obj} | {a_no} | {a_wi} |"
                 )
             forecasts = [r for r in rows if r.get("prediction")]

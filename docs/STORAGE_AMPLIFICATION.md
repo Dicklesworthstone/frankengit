@@ -38,8 +38,16 @@ Ratios are defined over deterministic `packed_bytes` (`pack-*.pack` apparent byt
 - **`A_obj`** = `objects.apparent_bytes / packed_bytes`
 - **`A_obj (alloc)`** = `objects.allocated_bytes / packed_bytes` (`st_blocks * 512`)
 - **`A_total (no idx)`** = `(sum(all components apparent_bytes) - derived_index.apparent_bytes) / packed_bytes`
-- **`A_total (with idx)`** = `sum(all components apparent_bytes) / packed_bytes` (recorded as `n/a` / `null` when `fg index` returns a typed refusal or is skipped)
+- **`A_total (with idx)`** = `sum(all components apparent_bytes) / packed_bytes` for a complete index
 - **`A_total (with idx, alloc)`** = `sum(all components allocated_bytes) / packed_bytes`
+
+### Reading index results
+
+Each new import records the apparent bytes before indexing. A whole-tree build must return an activation for the pinned source commit. When it reports omissions, the ladder records `index_outcome=partial` and the omitted file and source byte counts in `index_coverage`. The component bytes still describe the files on disk. Both full-index ratios stay null for skipped, refused or partial builds, including a group with any such member. A group with different member outcomes reports `mixed`.
+
+An existing root supplied for read-only measurement has no build receipt. Its index status is `unobserved` and the component counts remain available.
+
+`--import-timeout-secs` passes a separate native time budget to import, estimation and index construction. A cancellation, uncertain publication, shutdown failure or invalid receipt stops the measurement. Only an explicit lexical limit can count as an index capacity refusal. These rules apply to new measurements. The historical rows below retain their original labels.
 
 ### Reading current forecasts
 

@@ -248,6 +248,20 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             rec_b = measure(row, "work-b", 64)
             self.assertEqual(rec_a["mode"], "measured")
             self.assertEqual(rec_a["outcome"], "pass")
+            self.assertTrue(rec_a["index_coverage"]["complete"])
+            complete = dict(rec_a, corpus_class="many_small_repositories")
+            skipped = dict(complete, repo="other", index_outcome="skipped", index_coverage=None,
+                           a_total_with_index=None, a_total_with_index_allocated=None)
+            full = al.aggregate_many_small_tenant([complete])
+            self.assertEqual(full["a_total_with_index"], complete["a_total_with_index"])
+            self.assertEqual(full["index_outcome"], "pass")
+            for rows, expected in [([skipped], "skipped"), ([complete, skipped], "mixed"),
+                                   ([dict(skipped, index_outcome="refused")], "refused")]:
+                combined = al.aggregate_many_small_tenant(rows)
+                self.assertEqual(combined["index_outcome"], expected)
+                self.assertIsNone(combined["a_total_with_index"])
+                self.assertIsNone(combined["a_total_with_index_allocated"])
+                self.assertEqual(combined["pre_index_apparent_bytes"], len(rows) * rec_a["pre_index_apparent_bytes"])
             # This small SHA-1 fixture uses loose FGOB files. Keep an independent
             # framing oracle here, never in the prediction path.
             expected_exact_objects_bytes = rec_a["expanded_bytes"] + rec_a["objects"] * 187
@@ -360,6 +374,15 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(first["fg_sha256"], al.digest(fg_bin))
             self.assertEqual(first["pack_sha256"], al.digest(next((bare / "objects/pack").glob("*.pack"))))
             self.assertEqual(list(sizing.iterdir()), [])
+            root = tdp / "segmented" / "storage-tiny-delta"
+            self.assertEqual(al.main(["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
+                                      "--offline", "--bare-cache-dir", str(cache), "--existing-root",
+                                      f"{batch.repo}={root}", "--output", str(out_b)]), 0)
+            existing = json.loads(out_b.read_text())
+            self.assertEqual(existing["components"], measured["components"])
+            self.assertEqual(existing["index_outcome"], "unobserved")
+            self.assertIsNone(existing["a_total_with_index"])
+            self.assertIsNone(existing["a_total_with_index_allocated"])
             self.assertEqual(al.main(["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
                                       "--offline", "--bare-cache-dir", str(cache), "--max-expanded-mib", "1",
                                       "--output", str(out_b)]), 0)
@@ -374,6 +397,34 @@ class AmplificationLadderUnitTests(unittest.TestCase):
                            input=b"not reachable from the pinned tip", capture_output=True, check=True, timeout=30)
             with self.assertRaisesRegex(al.LadderError, "object set differs from pinned closure"):
                 measure(batch, "unreachable", 64, segmented=True)
+
+    def test_index_build_requires_an_activation_or_a_definite_capacity_refusal(self) -> None:
+        tip = "a" * 40
+        full = dict(type="index_activation", index_token="alg:2:" + "b" * 64, index_number=1,
+                    snapshot_token="alg:2:" + "c" * 64, source_commit=tip, root_tree="d" * 40,
+                    repository_transaction_created=False)
+        partial = dict(full, schema_version=2, coverage_complete=False, omitted_files=2, omitted_source_bytes=456)
+
+        def result(body, code=0, error=""):
+            return al.index_result(subprocess.CompletedProcess(["fg", "index"], code, body, error), tip)
+
+        self.assertEqual(result(json.dumps(full))[0], "pass")
+        self.assertEqual(result(json.dumps(partial)), (
+            "partial", None, {"complete": False, "omitted_files": 2, "omitted_source_bytes": 456}))
+        for invalid in ({}, dict(full, source_commit="e" * 40), dict(full, repository_transaction_created=True),
+                        dict(full, omitted_files=1), dict(partial, omitted_files=True), dict(partial, omitted_files=0),
+                        dict(partial, coverage_complete=True), dict(partial, schema_version=99)):
+            with self.assertRaises(al.LadderError):
+                result(json.dumps(invalid))
+        limit = 'Operation failed: node workspace refused: SourceIndex(Lexical(Limit("segment bytes")))'
+        self.assertEqual(result("", 1, limit), ("refused", limit, None))
+        for body, code, error in [("", 0, ""), ("", -9, limit), ("", 2, limit),
+                                  ("", 1, "Operation failed: node workspace refused: SourceIndex(Lexical(Cancelled))"),
+                                  ("", 1, "Operation failed: node workspace refused: Cancelled"),
+                                  ("", 1, limit + "\nNode shutdown failed: timeout"),
+                                  (json.dumps(full), 1, limit), ("", 1, "Index publication was not confirmed: " + limit)]:
+            with self.assertRaises(al.LadderError):
+                result(body, code, error)
 
     def test_operational_failures_are_never_storage_forecasts(self) -> None:
         suffix = ("; signal observer error: None; shutdown error: None. "
@@ -427,6 +478,7 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             for bad in ("", json.dumps(base_row) + "\n" + json.dumps(base_row),
                         json.dumps(dict(base_row, fg_sha256="f" * 64)),
                         json.dumps(dict(base_row, pack_sha256="f" * 64)),
+                        json.dumps(dict(base_row, index_coverage={"omitted_files": 1})),
                         json.dumps(dict(base_row, git_provenance={"git_sha256": "a" * 64})),
                         json.dumps(dict(base_row, commit="f" * 40))):
                 p_c.write_text(bad, encoding="utf-8")
