@@ -103,7 +103,7 @@ impl SourcePackIndex {
         }
     }
 
-    fn len(&self) -> usize {
+    const fn len(&self) -> usize {
         match &self.rows {
             Rows::V1(rows) => rows.len(),
             Rows::V2(rows) => rows.len(),

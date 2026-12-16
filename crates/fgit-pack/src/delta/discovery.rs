@@ -5,7 +5,10 @@ use std::collections::BinaryHeap;
 
 use fgit_crypto::IdentifiedGitObject;
 
-use super::*;
+use super::{
+    CacheSpill, CachedResolver, Deadline, DeltaBase, ExternalBaseLookup, HashMap, ObjectId,
+    PackError, ResidentCache, ResolutionBudget, checkpoint, index_with_capacity,
+};
 use crate::ObjectFormat;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]

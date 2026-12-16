@@ -7,24 +7,24 @@ use crate::{
 };
 
 #[derive(Clone)]
-pub(super) enum NativeHasher {
+pub enum NativeHasher {
     Sha1(Sha1Hasher),
     Sha256(Sha256Hasher),
 }
 impl NativeHasher {
-    pub(super) const fn new(format: ObjectFormat) -> Self {
+    pub const fn new(format: ObjectFormat) -> Self {
         match format {
             ObjectFormat::Sha1 => Self::Sha1(Sha1Hasher::new()),
             ObjectFormat::Sha256 => Self::Sha256(Sha256Hasher::new()),
         }
     }
-    pub(super) fn update(&mut self, bytes: &[u8]) {
+    pub fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Sha1(h) => h.update(bytes),
             Self::Sha256(h) => h.update(bytes),
         }
     }
-    pub(super) fn finish(self) -> ObjectId {
+    pub fn finish(self) -> ObjectId {
         match self {
             Self::Sha1(h) => fgit_types::native::GitOidSha1::from_bytes(h.finish()).into(),
             Self::Sha256(h) => fgit_types::native::GitOidSha256::from_bytes(h.finish()).into(),

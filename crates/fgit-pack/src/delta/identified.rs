@@ -7,7 +7,10 @@
 
 use fgit_crypto::IdentifiedGitObject;
 
-use super::*;
+use super::{
+    Accounting, CacheSpill, CachedResolver, Deadline, ExternalBaseLookup, HashMap, ObjectId,
+    PackError, PackObject, ResolutionBudget, TypedResolution, checkpoint,
+};
 use crate::ObjectFormat;
 
 /// Metadata only: one native ID and borrowed input entry per discovered
@@ -19,7 +22,7 @@ pub(super) struct DiscoveredIdentities<'objects> {
     pub(super) by_offset: HashMap<u64, ObjectId>,
 }
 
-impl<'objects, 'lookup, L, S> CachedResolver<'objects, 'lookup, L, S>
+impl<'objects, L, S> CachedResolver<'objects, '_, L, S>
 where
     L: ExternalBaseLookup,
     S: CacheSpill,
@@ -85,10 +88,10 @@ where
         if object.id().is_some_and(|claimed| *claimed != id) {
             return Err(PackError::NativeObjectIdMismatch);
         }
-        if let Some(previous) = self.find_typed_by_id(&id, &mut budget.accounting, deadline)? {
-            if previous.offset() != offset {
-                return Err(PackError::DuplicateObjectId);
-            }
+        if let Some(previous) = self.find_typed_by_id(&id, &mut budget.accounting, deadline)?
+            && previous.offset() != offset
+        {
+            return Err(PackError::DuplicateObjectId);
         }
 
         budget.accounting.add_work(1, self.scalar.limits)?;
@@ -166,10 +169,10 @@ where
     ) -> Result<Option<&'objects PackObject>, PackError> {
         let supplied = self.scalar.find_by_id(id, accounting, deadline)?;
         let discovered = self.find_discovered(id, accounting, deadline)?;
-        if let (Some(supplied), Some(discovered)) = (supplied, discovered) {
-            if supplied.offset() != discovered.offset() {
-                return Err(PackError::DuplicateObjectId);
-            }
+        if let (Some(supplied), Some(discovered)) = (supplied, discovered)
+            && supplied.offset() != discovered.offset()
+        {
+            return Err(PackError::DuplicateObjectId);
         }
         Ok(supplied.or(discovered))
     }

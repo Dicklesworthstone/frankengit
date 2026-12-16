@@ -415,13 +415,13 @@ fn append_inflated(
 // forces a return to the caller independently of the work-unit interval.
 const INFLATE_POLL_INTERVAL: u8 = 64;
 
-pub(crate) struct DeadlineProbe<'a, D> {
+pub struct DeadlineProbe<'a, D> {
     deadline: &'a mut D,
     remaining: u8,
 }
 
 impl<'a, D> DeadlineProbe<'a, D> {
-    pub(crate) const fn new(deadline: &'a mut D) -> Self {
+    pub const fn new(deadline: &'a mut D) -> Self {
         Self {
             deadline,
             remaining: 0,

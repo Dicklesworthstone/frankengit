@@ -1,6 +1,9 @@
 //! Retention for a single ascending pass over a pack with only offset deltas.
 
-use super::*;
+use super::{
+    CacheSpill, CachedResolver, Deadline, DeltaBase, ExternalBaseLookup, HashMap, PackError,
+    PackObject, ResolutionBudget, checkpoint,
+};
 
 /// Only direct parents with an outstanding child remain eligible for retention.
 /// The child itself names the parent to expire, so no reverse table or sweep is needed.
