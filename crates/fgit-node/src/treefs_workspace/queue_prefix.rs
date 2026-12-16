@@ -273,7 +273,7 @@ impl OneNode {
     }
 }
 
-fn invalid(detail: &'static str) -> NodeWorkspaceRefusal {
+const fn invalid(detail: &'static str) -> NodeWorkspaceRefusal {
     NodeWorkspaceRefusal::InvalidWorkspaceCandidate(detail)
 }
 

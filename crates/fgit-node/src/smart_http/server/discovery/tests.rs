@@ -476,7 +476,7 @@ fn full_bounded_catalog_is_sorted_and_uses_only_read_quotas() {
     for _ in 0..119 {
         template.source_quota.evaluate(&principal).unwrap();
     }
-    let single = Profiles::Single(template.clone());
+    let single = Profiles::Single(template);
     assert!(list(&single, Some(&format!("Bearer {token}"))).is_ok());
     assert_eq!(
         list(&single, Some(&format!("Bearer {token}"))),
@@ -668,7 +668,7 @@ fn entitlement_endpoint_enforces_auth_framing_pinned_root_and_display_only_isola
             "Authorization: Bearer short\r\n".to_owned(),
             401,
         ),
-        ("GET", ENTITLEMENT_API, auth_writer.clone(), 403),
+        ("GET", ENTITLEMENT_API, auth_writer, 403),
         ("POST", ENTITLEMENT_API, auth_reader.clone(), 405),
         (
             "GET",

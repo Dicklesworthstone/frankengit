@@ -211,7 +211,7 @@ impl<'a> Request<'a> {
             | RequestKind::Bundle(_) => None,
         }
     }
-    fn requires_verified_read(&self) -> bool {
+    const fn requires_verified_read(&self) -> bool {
         matches!(
             &self.0,
             RequestKind::VerifiedBlob(_)
@@ -220,10 +220,10 @@ impl<'a> Request<'a> {
                 | RequestKind::VerifiedForgePosition(_)
         )
     }
-    fn is_branch_creation(&self) -> bool {
+    const fn is_branch_creation(&self) -> bool {
         matches!(&self.0, RequestKind::Refs(request) if request.is_create())
     }
-    fn requires_history_read(&self) -> bool {
+    const fn requires_history_read(&self) -> bool {
         match &self.0 {
             RequestKind::History(_) | RequestKind::Historical(_) | RequestKind::Review(_) => true,
             RequestKind::BrowseApi(request) => request.requires_history_read(),
@@ -331,7 +331,10 @@ pub(super) struct HttpReadGrant {
     )>,
 }
 impl HttpReadGrant {
-    fn context(&self, node: &OneNode) -> crate::source_retrieval::authorization::SourceReadContext {
+    const fn context(
+        &self,
+        node: &OneNode,
+    ) -> crate::source_retrieval::authorization::SourceReadContext {
         match self.agent {
             Some((authentication, deadline)) => {
                 crate::source_retrieval::authorization::SourceReadContext::http_agent_credential(

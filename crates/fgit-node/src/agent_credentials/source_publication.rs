@@ -83,15 +83,15 @@ impl SourcePublicationRequest<'_> {
             .map_err(|error| NodeWorkspaceRefusal::WorkspacePublication(Box::new(error)))
     }
 
-    pub(crate) fn principal(&self) -> PrincipalId {
+    pub(crate) const fn principal(&self) -> PrincipalId {
         self.0.authentication.agent()
     }
 
-    pub(crate) fn key(&self) -> &IdempotencyKey {
+    pub(crate) const fn key(&self) -> &IdempotencyKey {
         &self.0.key
     }
 
-    pub(crate) fn authentication(&self) -> AdmissionAuthentication {
+    pub(crate) const fn authentication(&self) -> AdmissionAuthentication {
         AdmissionAuthentication::AgentCredential(self.0.authentication)
     }
 
@@ -112,7 +112,7 @@ impl SourcePublicationRequest<'_> {
 /// Native object evidence and the request witness selecting one independently
 /// granted effect. Only its matching borrowed request can bind this proof.
 #[derive(Debug)]
-pub(crate) struct SourcePublicationProof {
+pub struct SourcePublicationProof {
     reference: RefName,
     change: SourcePublicationChange,
     authentication: AgentAuthentication,
@@ -122,13 +122,13 @@ pub(crate) struct SourcePublicationProof {
 /// The two independently granted source effects have disjoint proof shapes.
 /// A branch creation never supplies a source delta or authorizes source edits.
 #[derive(Debug)]
-pub(crate) enum SourcePublicationChange {
+pub enum SourcePublicationChange {
     Update(VerifiedSourcePaths),
     BranchCreate(GitOid),
 }
 
 impl SourcePublicationProof {
-    pub(super) fn branch_creation(
+    pub(super) const fn branch_creation(
         reference: RefName,
         target: GitOid,
         authentication: AgentAuthentication,
@@ -142,11 +142,11 @@ impl SourcePublicationProof {
         }
     }
 
-    pub(crate) fn reference(&self) -> &RefName {
+    pub(crate) const fn reference(&self) -> &RefName {
         &self.reference
     }
 
-    pub(crate) fn change(&self) -> &SourcePublicationChange {
+    pub(crate) const fn change(&self) -> &SourcePublicationChange {
         &self.change
     }
 
@@ -171,7 +171,7 @@ impl SourcePublicationProof {
         Ok(())
     }
 
-    pub(crate) fn authentication(&self) -> AgentAuthentication {
+    pub(crate) const fn authentication(&self) -> AgentAuthentication {
         self.authentication
     }
 

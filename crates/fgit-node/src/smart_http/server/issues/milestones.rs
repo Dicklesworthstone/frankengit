@@ -121,7 +121,7 @@ pub(super) fn command(
             "title" if matches!(name, "open" | "edit") => once(&mut title, value)?,
             "body" if matches!(name, "open" | "edit") => once(&mut text, value)?,
             "due_at" if matches!(name, "open" | "edit") => {
-                once(&mut due_at, request::decimal(&value)?)?
+                once(&mut due_at, request::decimal(&value)?)?;
             }
             "clear_due_at" if name == "edit" && value == "true" => once(&mut clear_due_at, true)?,
             _ => return Err(ApiError::bad("unknown_or_inapplicable_field")),

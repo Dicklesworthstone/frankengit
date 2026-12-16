@@ -512,10 +512,7 @@ impl OneNode {
                     );
                 }
                 Err(StorageMaintenanceRefusal::StaleAuthorityBasis { .. })
-                    if basis_attempt < MAX_GC_BASIS_REFRESH_ATTEMPTS =>
-                {
-                    continue;
-                }
+                    if basis_attempt < MAX_GC_BASIS_REFRESH_ATTEMPTS => {}
                 Err(err) => return Err(err),
             }
         };

@@ -448,7 +448,7 @@ fn full_u64_rank_conflicting_highest_statements_and_identical_alias_order_are_ex
     let candidates = [candidate(&fixture.input, &good), candidate(&alias, &good)];
     let first =
         super::native_tests::options(&fixture, "verify-selected", "alias-first", &candidates);
-    let mut reverse = candidates.clone();
+    let mut reverse = candidates;
     reverse.reverse();
     let second =
         super::native_tests::options(&fixture, "verify-selected", "alias-second", &reverse);

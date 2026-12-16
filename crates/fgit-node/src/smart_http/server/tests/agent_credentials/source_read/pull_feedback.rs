@@ -300,7 +300,11 @@ fn sponsored_feedback_http_preserves_witness_original_deadline_and_output_ceilin
             execute(&session, exact - 1).err().unwrap().status,
             Status::TooLarge
         );
-        request.constrain_deadline(std::time::Instant::now() - Duration::from_secs(1));
+        request.constrain_deadline(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        );
         assert!(execute(&request.authenticated_session(), MAXIMUM as u64).is_err());
     }
     assert_eq!(generation(&node), fixture.generation);

@@ -527,7 +527,7 @@ pub struct AgentRequest {
 }
 
 impl AgentRequest {
-    pub(crate) fn deadline(&self) -> Instant {
+    pub(crate) const fn deadline(&self) -> Instant {
         self.deadline
     }
 
@@ -731,15 +731,15 @@ impl SourceCandidateRequest<'_> {
         Ok(())
     }
 
-    pub(crate) fn workspace_id(&self) -> [u8; 16] {
+    pub(crate) const fn workspace_id(&self) -> [u8; 16] {
         *self.0.authentication.agent().as_bytes()
     }
 
-    pub(crate) fn authenticated_at(&self) -> u64 {
+    pub(crate) const fn authenticated_at(&self) -> u64 {
         self.0.authentication.authenticated_at()
     }
 
-    pub(crate) fn expires_at(&self) -> u64 {
+    pub(crate) const fn expires_at(&self) -> u64 {
         self.0.authentication.expires_at()
     }
 }

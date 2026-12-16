@@ -103,7 +103,7 @@ pub(super) fn reconstruct(
         Some(merge_queue::QueueSelection {
             number,
             version,
-            source: source.clone(),
+            source: source,
         })
     } else {
         if source != *reference
@@ -336,7 +336,9 @@ fn unhex(value: &str, maximum: usize) -> Result<Vec<u8>, TrustedWorkflowFailure>
     };
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Ok((digit(pair[0])? << 4) | digit(pair[1])?))
         .collect()
 }

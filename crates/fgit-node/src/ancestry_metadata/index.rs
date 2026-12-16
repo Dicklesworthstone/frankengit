@@ -72,7 +72,7 @@ pub(super) struct CachedAncestry {
 }
 
 impl CachedAncestry {
-    pub(super) fn from_persistent(
+    pub(super) const fn from_persistent(
         authority_head: RepositoryAuthorityHeadId,
         root: Digest,
         source: ClosureSelectionSource,
@@ -290,13 +290,13 @@ impl AncestryMetadataCache {
     }
 }
 
-pub(crate) struct IndexedAncestryLimits<'a> {
+pub struct IndexedAncestryLimits<'a> {
     pub limits: MergeBaseLimits,
     pub parser: &'a ParseLimits,
     pub object_limit: usize,
 }
 
-pub(crate) enum AdmissionIndexedOutcome<E> {
+pub enum AdmissionIndexedOutcome<E> {
     Answer(bool),
     Fallback,
     OutsideSelection,

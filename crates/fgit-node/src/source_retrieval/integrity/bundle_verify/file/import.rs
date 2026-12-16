@@ -80,7 +80,7 @@ impl FullBundleImportPlan {
         self.objects.total_selected_bytes()
     }
 
-    pub(crate) fn take_received_pack(&mut self) -> Option<PlacementBoundPack> {
+    pub(crate) const fn take_received_pack(&mut self) -> Option<PlacementBoundPack> {
         self.capture.take()
     }
 
@@ -359,7 +359,7 @@ pub fn prepare_full_bundle_fetch_reader<R: Read + Seek>(
 
 /// Node-only intake may retain optional raw custody. Standalone verification
 /// and recovery keep their existing no-capture contracts and public signatures.
-pub(crate) fn prepare_full_bundle_reader_capturing<R: Read + Seek>(
+pub fn prepare_full_bundle_reader_capturing<R: Read + Seek>(
     input: &mut R,
     expected_format: GitHashAlgorithm,
     scratch_path: &Path,

@@ -240,14 +240,14 @@ impl Services {
     pub(super) fn warmup_targets(&self) -> Vec<crate::upload_visibility::warmup::WarmupTarget> {
         match self {
             Self::Single(service) => vec![crate::upload_visibility::warmup::WarmupTarget {
-                config: service.nodes.config().clone(),
+                config: service.nodes.config(),
                 lanes: Some(Arc::clone(&service.nodes)),
                 wire_limits: fgit_wire::WireLimits::default(),
             }],
             Self::Routed(routes) => routes
                 .values()
                 .map(|service| crate::upload_visibility::warmup::WarmupTarget {
-                    config: service.nodes.config().clone(),
+                    config: service.nodes.config(),
                     lanes: Some(Arc::clone(&service.nodes)),
                     wire_limits: fgit_wire::WireLimits::default(),
                 })
@@ -275,7 +275,7 @@ impl Services {
     }
 }
 
-fn denied() -> AuthRefusal {
+const fn denied() -> AuthRefusal {
     AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)
 }
 

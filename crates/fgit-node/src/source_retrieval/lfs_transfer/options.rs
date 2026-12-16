@@ -1,5 +1,8 @@
 //! Explicit local authorization, namespace pins and finite independent budgets.
-use super::*;
+use super::{
+    BTreeSet, Duration, GitHashAlgorithm, Instant, NodeConfig, NodeRequestContext, PathBuf, Read,
+    RepositoryId, RepositoryIncarnationId, TenantId, TransferLimits,
+};
 use fgit_runtime::{BudgetClass, BudgetPolicy, ClassLimits};
 
 pub(super) const USAGE: &str = "usage: fg lfs inventory <storage-root> <tenant-id> <repository-id>
@@ -172,20 +175,20 @@ impl Options {
                 }
                 "--expected-head-sha256" => options.head_sha256 = Some(digest(value)?),
                 "--expected-sha256" if action == Action::Import => {
-                    options.archive_sha256 = Some(digest(value)?)
+                    options.archive_sha256 = Some(digest(value)?);
                 }
                 "--max-objects" => {
-                    options.limits.max_objects = positive(value, 1_000_000)? as usize
+                    options.limits.max_objects = positive(value, 1_000_000)? as usize;
                 }
                 "--max-source-objects" => {
-                    options.source_objects = positive(value, 1_000_000)? as usize
+                    options.source_objects = positive(value, 1_000_000)? as usize;
                 }
                 "--max-source-bytes" => options.source_bytes = positive(value, 1 << 40)?,
                 "--max-payload-bytes" => {
-                    options.limits.max_payload_bytes = positive(value, 1 << 40)?
+                    options.limits.max_payload_bytes = positive(value, 1 << 40)?;
                 }
                 "--max-archive-bytes" if action != Action::Verify => {
-                    options.limits.max_archive_bytes = positive(value, 1 << 40)?
+                    options.limits.max_archive_bytes = positive(value, 1 << 40)?;
                 }
                 "--timeout-secs" => options.timeout = Duration::from_secs(positive(value, 3600)?),
                 _ => return Err("unknown or inapplicable LFS option".into()),

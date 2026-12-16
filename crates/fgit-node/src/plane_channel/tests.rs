@@ -290,7 +290,7 @@ fn canonical_encoding_and_every_unit_refusal_paired_with_accepted_twin() {
 
     // 7. Intent kind NOT granted to sending key — refused BEFORE parsing body
     //    (body is deliberately unparseable garbage to prove capability runs first!).
-    let mut ungranted_msg = good_msg.clone();
+    let mut ungranted_msg = good_msg;
     ungranted_msg.key_id = "signin-only".to_owned();
     ungranted_msg.intent_body = b"not-even-56-bytes-unparseable-body".to_vec();
     let ungranted_frame = ungranted_msg.sign_frame(&key_no_revoke).unwrap();
@@ -565,7 +565,7 @@ fn integration_revoke_restart_replay_outcome_recovery_refused_invariance_and_sta
         .runtime()
         .block_on(node.recover_transaction_in(&req, &recovery_session))
         .unwrap();
-    let terminal_outcome = recovered.terminal().map(|t| t.outcome.clone());
+    let terminal_outcome = recovered.terminal().map(|t| t.outcome);
     match recovered {
         RequestRecovery::Recovered(rec) => {
             assert_eq!(rec.tx_id(), receipt.tx_id);
@@ -582,8 +582,7 @@ fn integration_revoke_restart_replay_outcome_recovery_refused_invariance_and_sta
     //    and leaves authority head and high-water unchanged!
     node.shutdown().unwrap();
     let mut reopened = OneNode::open_existing(
-        NodeConfig::new(storage.clone(), tenant(), repo())
-            .with_object_format(GitHashAlgorithm::Sha1),
+        NodeConfig::new(storage, tenant(), repo()).with_object_format(GitHashAlgorithm::Sha1),
     )
     .unwrap();
     reopened.bring_into_service(HeadGeneration::FIRST).unwrap();

@@ -36,7 +36,7 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn count(&self) -> usize {
+    pub(super) const fn count(&self) -> usize {
         self.hashes.len()
     }
 

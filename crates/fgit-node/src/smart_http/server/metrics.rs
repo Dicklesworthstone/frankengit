@@ -1499,7 +1499,7 @@ fn aggregate_joint_budget_metrics(
     agg
 }
 
-fn error_code(status: Status) -> &'static str {
+const fn error_code(status: Status) -> &'static str {
     match status {
         Status::Unauthorized => "authentication_required",
         Status::Forbidden => "read_scope_required",

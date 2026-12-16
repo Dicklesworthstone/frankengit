@@ -714,7 +714,7 @@ fn canonical_source_http_scope_revocation_and_reopen_fail_closed() {
         Some(hex(SOURCE).as_str())
     );
     fixture.selected.nodes.close().unwrap();
-    let node = reopen(fixture.config.clone());
+    let node = reopen(fixture.config);
     assert_eq!(generation(&node), after);
     node.shutdown().unwrap();
 }

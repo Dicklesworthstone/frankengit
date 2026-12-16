@@ -208,7 +208,7 @@ impl Drop for SourceIndexService {
     }
 }
 
-pub(crate) fn startup_stop(probe: Option<&dyn Fn() -> io::Result<bool>>) -> io::Result<bool> {
+pub fn startup_stop(probe: Option<&dyn Fn() -> io::Result<bool>>) -> io::Result<bool> {
     probe.map_or(Ok(false), |probe| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(probe))
             .unwrap_or_else(|_| Err(io::Error::other("service startup stop callback panicked")))

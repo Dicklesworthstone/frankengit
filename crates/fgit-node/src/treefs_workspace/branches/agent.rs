@@ -1,6 +1,9 @@
 //! Sponsored task branches use the ordinary branch quarantine and admission.
 
-use super::*;
+use super::{
+    AdmissionLimits, AdmissionResult, ExpectedOld, GitOid, NodeRequestContext,
+    NodeWorkspaceRefusal, OneNode, ProposedNew, RefCommand, RefName, branch_request,
+};
 use crate::agent_credentials::SourceBranchCreationRequest;
 
 impl OneNode {

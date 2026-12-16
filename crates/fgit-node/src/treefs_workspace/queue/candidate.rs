@@ -34,7 +34,7 @@ enum QueueCandidatePublication<'a> {
 }
 
 impl<'a> QueueCandidatePublication<'a> {
-    fn merge(self) -> &'a NativeMerge {
+    const fn merge(self) -> &'a NativeMerge {
         match self {
             Self::TwoParent(command) => &command.merge,
             Self::Squash(command) => &command.merge,

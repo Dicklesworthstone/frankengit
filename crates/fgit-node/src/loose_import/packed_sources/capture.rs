@@ -56,7 +56,7 @@ impl<'a, R> Tee<'a, R> {
         }
     }
 
-    pub(super) fn is_capturing(&self) -> bool {
+    pub(super) const fn is_capturing(&self) -> bool {
         self.raw.is_some()
     }
 

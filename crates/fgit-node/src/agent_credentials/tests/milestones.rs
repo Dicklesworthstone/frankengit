@@ -82,7 +82,11 @@ fn native_milestone_admission_rechecks_scope_revocation_and_original_session_dea
 
             // Even a fresh caller context cannot renew the original session.
             let mut expired = authentication(&node, &token, "expired-milestone", scope);
-            expired.constrain_deadline(Instant::now() - std::time::Duration::from_secs(1));
+            expired.constrain_deadline(
+                Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap(),
+            );
             let error = node
                 .runtime()
                 .block_on(node.admit_milestone_durable_in(

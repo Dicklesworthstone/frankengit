@@ -110,7 +110,7 @@ fn create_catalog(
         .map_err(|error| error.to_string())?;
     let mut catalog = Catalog::new(original)?;
     let mut whole = Sha256Hasher::new();
-    let mut buffer = [0; BUFFER_BYTES];
+    let mut buffer = vec![0; BUFFER_BYTES];
     let mut at = 0_u64;
     while at < original.bytes {
         let end = original.bytes.min(at + CHUNK_BYTES);
@@ -169,7 +169,7 @@ fn readback_catalog(file: &mut File, expected: &[u8], control: &Control<'_>) -> 
     file.seek(SeekFrom::Start(0))
         .map_err(|error| error.to_string())?;
     let mut at = 0;
-    let mut buffer = [0; BUFFER_BYTES];
+    let mut buffer = vec![0; BUFFER_BYTES];
     loop {
         let count = control.metadata_read(file, &mut buffer)?;
         if count == 0 {

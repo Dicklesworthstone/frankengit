@@ -477,7 +477,7 @@ pub(super) enum NativeHasher {
 }
 
 impl NativeHasher {
-    pub(super) fn new(format: GitHashAlgorithm) -> Self {
+    pub(super) const fn new(format: GitHashAlgorithm) -> Self {
         match format {
             GitHashAlgorithm::Sha1 => Self::Sha1(Sha1Hasher::new()),
             GitHashAlgorithm::Sha256 => Self::Sha256(Sha256Hasher::new()),

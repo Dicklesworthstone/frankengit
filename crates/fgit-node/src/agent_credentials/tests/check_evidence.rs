@@ -140,7 +140,11 @@ fn check_evidence_requests_keep_exact_identity_read_class_and_original_limits() 
             AdmissionAuthentication::AgentCredential(evidence.authentication)
         );
         assert_eq!(session.agent_deadline, Some(original_deadline));
-        evidence.constrain_deadline(Instant::now() - std::time::Duration::from_secs(1));
+        evidence.constrain_deadline(
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
         assert!(!evidence.context(&node).is_live());
         assert!(
             evidence

@@ -1,6 +1,9 @@
 //! Borrowed presentation view. Exact and revalidated reports keep their own
 //! private constructors and validators; no index provenance is rewritten.
-use super::*;
+use super::{
+    ApiError, IndexSource, InitialAuthorization, InitialReport, PROFILE, RetrievalError,
+    SourceReadContext, SymbolChannel, append, check, quote, ref_fields, token,
+};
 use crate::source_retrieval::GenerationVector;
 use crate::source_retrieval::current_index::initial::{
     PROFILE as CURRENT_PROFILE, RevalidatedInitialReport,
@@ -14,43 +17,43 @@ pub(super) enum InitialView<'a> {
 }
 
 impl<'a> InitialView<'a> {
-    pub(super) fn matches(self, mode: IndexSource) -> bool {
+    pub(super) const fn matches(self, mode: IndexSource) -> bool {
         matches!(
             (self, mode),
             (Self::Exact(_), IndexSource::Exact) | (Self::Current(_), IndexSource::Current)
         )
     }
-    pub(super) fn profile(self) -> &'static str {
+    pub(super) const fn profile(self) -> &'static str {
         match self {
             Self::Exact(_) => PROFILE,
             Self::Current(_) => CURRENT_PROFILE,
         }
     }
-    pub(super) fn source(self) -> &'a LexicalSource {
+    pub(super) const fn source(self) -> &'a LexicalSource {
         match self {
             Self::Exact(report) => report.source(),
             Self::Current(report) => report.current_source(),
         }
     }
-    pub(super) fn content(self) -> &'a IndexedLexicalReport {
+    pub(super) const fn content(self) -> &'a IndexedLexicalReport {
         match self {
             Self::Exact(report) => report.content(),
             Self::Current(report) => report.content(),
         }
     }
-    pub(super) fn path(self) -> &'a IndexedLexicalReport {
+    pub(super) const fn path(self) -> &'a IndexedLexicalReport {
         match self {
             Self::Exact(report) => report.path(),
             Self::Current(report) => report.path(),
         }
     }
-    pub(super) fn symbols(self) -> &'a SymbolChannel {
+    pub(super) const fn symbols(self) -> &'a SymbolChannel {
         match self {
             Self::Exact(report) => report.symbols(),
             Self::Current(report) => report.symbols(),
         }
     }
-    pub(super) fn generations(self) -> &'a GenerationVector {
+    pub(super) const fn generations(self) -> &'a GenerationVector {
         match self {
             Self::Exact(report) => report.generations(),
             Self::Current(report) => report.generations(),
@@ -62,7 +65,7 @@ impl<'a> InitialView<'a> {
             Self::Current(report) => report.complete(),
         }
     }
-    pub(super) fn result_bytes(self) -> usize {
+    pub(super) const fn result_bytes(self) -> usize {
         match self {
             Self::Exact(report) => report.result_bytes(),
             Self::Current(report) => report.result_bytes(),

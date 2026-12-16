@@ -897,7 +897,7 @@ impl EstimateObjectReader {
     }
 }
 
-fn parsed_delta_base_consumed(base: &ParsedDeltaBase) -> usize {
+const fn parsed_delta_base_consumed(base: &ParsedDeltaBase) -> usize {
     match base {
         ParsedDeltaBase::Ofs { consumed, .. } | ParsedDeltaBase::Ref { consumed, .. } => *consumed,
     }

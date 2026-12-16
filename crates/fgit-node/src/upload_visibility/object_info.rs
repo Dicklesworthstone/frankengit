@@ -10,7 +10,7 @@ use super::{
 };
 
 #[derive(Clone, Debug)]
-pub(crate) struct ObjectInfoProof {
+pub struct ObjectInfoProof {
     objects: Arc<BTreeMap<GitOid, FilterObject>>,
     deadline: GitDaemonSessionDeadline,
 }

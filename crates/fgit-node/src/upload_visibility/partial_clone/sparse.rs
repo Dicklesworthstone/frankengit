@@ -15,11 +15,11 @@ use crate::upload_visibility::WalkFacts;
 
 const MAX_DOCUMENTS: usize = 32;
 
-fn budget() -> NodePackMaterializationRefusal {
+const fn budget() -> NodePackMaterializationRefusal {
     disclosure_refusal(RefusalCode::ResourceBudgetExceeded)
 }
 
-fn invalid() -> NodePackMaterializationRefusal {
+const fn invalid() -> NodePackMaterializationRefusal {
     disclosure_refusal(RefusalCode::EvidenceInvalid)
 }
 

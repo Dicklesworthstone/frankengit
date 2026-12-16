@@ -15,7 +15,7 @@ use std::path::Path;
 const LOCK_NAME: &str = "object-publication-v1.lock";
 
 #[derive(Debug)]
-pub(crate) enum ObjectPublicationFenceRefusal {
+pub enum ObjectPublicationFenceRefusal {
     Busy,
     Io(io::Error),
 }
@@ -25,7 +25,7 @@ pub(crate) enum ObjectPublicationFenceRefusal {
 /// even if a concurrent thread forked a subprocess before `execve`; closing the
 /// descriptor also releases it on panic or process exit.
 #[derive(Debug)]
-pub(crate) struct ObjectPublicationLease {
+pub struct ObjectPublicationLease {
     _file: File,
 }
 

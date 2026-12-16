@@ -118,11 +118,11 @@ pub fn custody_identity(sha256: [u8; 32], byte_length: u64) -> ArtifactIdentity 
 /// Returns the deterministic custody artifact ID (file stem in `LocalArtifactStore`).
 #[must_use]
 pub fn custody_artifact_id(sha256: [u8; 32], byte_length: u64) -> Digest {
-    custody_identity(sha256, byte_length).artifact_id().clone()
+    *custody_identity(sha256, byte_length).artifact_id()
 }
 
 /// Validate a configured per-asset / per-attachment byte ceiling.
-pub fn validate_ceiling(ceiling: u64) -> Result<u64, ReleaseAttachmentRefusal> {
+pub const fn validate_ceiling(ceiling: u64) -> Result<u64, ReleaseAttachmentRefusal> {
     if ceiling == 0 || ceiling > HARD_MAX_CUSTODY_BYTES {
         return Err(ReleaseAttachmentRefusal::PayloadCeilingExceeded {
             observed: ceiling,
@@ -609,7 +609,7 @@ struct ObservingReader<'a, R> {
 
 #[cfg(unix)]
 impl<'a, R: Read> ObservingReader<'a, R> {
-    fn new(inner: &'a mut R, ceiling: u64) -> Self {
+    const fn new(inner: &'a mut R, ceiling: u64) -> Self {
         Self {
             inner,
             hasher: Sha256Hasher::new(),

@@ -8,7 +8,7 @@
 //! ancestor closure can additionally supply a source-bound dense index; every
 //! request still selects and validates its own authenticated object membership.
 
-pub(crate) mod index;
+pub mod index;
 pub mod persistent;
 
 use std::collections::BTreeMap;

@@ -56,7 +56,7 @@ impl SourceBranchCreationRequest<'_> {
             .map_err(|error| NodeWorkspaceRefusal::WorkspacePublication(Box::new(error)))
     }
 
-    pub(crate) fn key(&self) -> &IdempotencyKey {
+    pub(crate) const fn key(&self) -> &IdempotencyKey {
         &self.0.key
     }
 

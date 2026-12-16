@@ -41,7 +41,7 @@ fn reconstruction_root(options: &Options) -> &Path {
     &options.reconstruction.as_ref().unwrap().root
 }
 
-fn set_maximum(options: &mut Options, maximum: u64) {
+const fn set_maximum(options: &mut Options, maximum: u64) {
     options.reconstruction.as_mut().unwrap().max_read_bytes = maximum;
 }
 

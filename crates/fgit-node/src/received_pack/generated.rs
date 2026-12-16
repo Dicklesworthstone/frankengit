@@ -26,7 +26,7 @@ const CAPTURE_TIME_LIMIT: Duration = Duration::from_secs(2);
 /// Only the identities actually written by this native run, plus the proven
 /// client-held bases the planner was allowed to consider. A hybrid's native
 /// suffix passes its own missing keys, never the larger combined selection.
-pub(crate) struct GeneratedPackSelection<'a> {
+pub struct GeneratedPackSelection<'a> {
     pub(crate) keys: &'a [PackOrderKey],
     pub(crate) thin_bases: &'a [ThinBase],
     pub(crate) limits: &'a PackLimits,
@@ -305,7 +305,7 @@ fn checkpoint(live: &mut impl FnMut() -> bool) -> Result<(), RefusalCode> {
     }
 }
 
-fn pack_refusal(error: PackError) -> RefusalCode {
+const fn pack_refusal(error: PackError) -> RefusalCode {
     match error {
         PackError::DeadlineExceeded => RefusalCode::CancellationInProgress,
         _ => RefusalCode::EvidenceInvalid,

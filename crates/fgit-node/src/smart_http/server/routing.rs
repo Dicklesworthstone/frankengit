@@ -870,7 +870,7 @@ impl Profiles {
         }
     }
 
-    pub(super) fn http_limits(&self) -> HttpLimits {
+    pub(super) const fn http_limits(&self) -> HttpLimits {
         match self {
             Self::Single(profile) => profile.http,
             Self::Routed { ingress, .. } => *ingress,

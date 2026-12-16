@@ -458,7 +458,7 @@ fn feed_decoder(
     Ok(())
 }
 
-fn status_line_for(code: u16) -> (u16, &'static str) {
+const fn status_line_for(code: u16) -> (u16, &'static str) {
     match code {
         200 => (200, "200 OK"),
         400 => (400, "400 Bad Request"),

@@ -140,10 +140,7 @@ pub(super) fn deliver_push_digest(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
+                ) => {}
             Err(e) => {
                 return Ok((
                     if wrote_any {
@@ -185,10 +182,7 @@ pub(super) fn deliver_push_digest(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
+                ) => {}
             Err(e) => {
                 return Ok((
                     DeliveryVerdict::AmbiguousTimeout,

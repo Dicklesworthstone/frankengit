@@ -10,13 +10,13 @@ use super::PendingReceivedPack;
 /// Each raw member must match the registered strong payload commitment of the
 /// actual body chosen for staging. Completion still grants no serving custody:
 /// final publication/collision checks belong to the ReceiveStaging owner.
-pub(crate) struct PlacementBoundPack {
+pub struct PlacementBoundPack {
     pending: Option<PendingReceivedPack>,
     commitments: BTreeMap<GitOid, [u8; 32]>,
 }
 
 impl PlacementBoundPack {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         pending: PendingReceivedPack,
         commitments: BTreeMap<GitOid, [u8; 32]>,
     ) -> Self {

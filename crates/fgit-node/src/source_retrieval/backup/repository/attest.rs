@@ -127,7 +127,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 instance = Some(StoreInstanceId::from_raw(number));
             }
             "--max-archive-bytes" | "--max-blob-bytes" | "--max-objects" | "--timeout-secs" => {
-                profile.set(flag, value)?
+                profile.set(flag, value)?;
             }
             _ if super::LfsInputFlags::accepts(flag) => lfs.set(flag, value)?,
             _ if DeclarationFlags::accepts(flag) => declarations.set(flag, value)?,

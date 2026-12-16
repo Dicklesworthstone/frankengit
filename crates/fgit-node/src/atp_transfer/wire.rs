@@ -1097,7 +1097,7 @@ impl<'a> Cursor<'a> {
         Err(AtpWireError::LimitExceeded("varint too long"))
     }
 
-    fn finish(self) -> Result<(), AtpWireError> {
+    const fn finish(self) -> Result<(), AtpWireError> {
         if self.offset != self.bytes.len() {
             return Err(AtpWireError::TrailingBytes);
         }

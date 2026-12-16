@@ -51,7 +51,7 @@ fn disabled_keepalive_never_beats_even_for_a_slow_preparation() {
 fn a_preparation_within_the_interval_writes_nothing_paired_with_a_slow_one_that_beats() {
     // Fast: done long before the first interval elapses.
     let mut beats = 0_u32;
-    let (_, failure) = prepare_with_keepalive(
+    let ((), failure) = prepare_with_keepalive(
         Some(Duration::from_secs(30)),
         &mut beats,
         |beats: &mut u32| -> Result<(), ()> {
@@ -68,7 +68,7 @@ fn a_preparation_within_the_interval_writes_nothing_paired_with_a_slow_one_that_
     let mut stamps: Vec<Instant> = Vec::new();
     let started = Instant::now();
     let interval = Duration::from_millis(20);
-    let (_, failure) = prepare_with_keepalive(
+    let ((), failure) = prepare_with_keepalive(
         Some(interval),
         &mut stamps,
         |stamps: &mut Vec<Instant>| -> Result<(), ()> {
@@ -130,7 +130,7 @@ fn a_panicking_preparation_still_joins_its_keepalive_thread() {
         prepare_with_keepalive(
             Some(Duration::from_millis(5)),
             &mut sink,
-            |_: &mut ()| -> Result<(), ()> {
+            |(): &mut ()| -> Result<(), ()> {
                 beats.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },

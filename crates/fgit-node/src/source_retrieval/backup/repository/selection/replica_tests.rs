@@ -718,7 +718,7 @@ fn witness_releases_settled_failover_but_remembers_unavailable_higher_replicas()
     assert!(!directory.join(LOCK).exists());
     assert!(!allowed.destination.exists());
 
-    let mut higher = original.clone();
+    let mut higher = original;
     higher.generation += 1;
     let higher_approval = sign(&fixture, "unavailable-higher", &higher);
     let mut unavailable = replica_options(

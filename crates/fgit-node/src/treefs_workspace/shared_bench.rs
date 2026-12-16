@@ -453,7 +453,7 @@ fn run_benchmark_at_base<A: GitHashAlgorithm>(
             .and_then(|grant| ledger.reserve(plan.reservation(), grant).map_err(|_| ()))
         {
             Ok(reserved) => reserved,
-            Err(_) => {
+            Err(()) => {
                 let _ = ledger.close();
                 let _ = cache_owner.close();
                 return Err(reap_live(
@@ -800,7 +800,7 @@ fn mean_u64(samples: &[u64]) -> u64 {
     u64::try_from(sum / (samples.len() as u128)).unwrap_or(u64::MAX)
 }
 
-fn percentile(sorted: &[u64], pct: usize) -> u64 {
+const fn percentile(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }

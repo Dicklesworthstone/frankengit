@@ -376,7 +376,7 @@ pub(crate) enum JsonValue {
 }
 
 impl JsonValue {
-    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    pub(crate) const fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
         match self {
             Self::Object(map) => Some(map),
             _ => None,
@@ -397,21 +397,21 @@ impl JsonValue {
         }
     }
 
-    pub(crate) fn as_u64(&self) -> Option<u64> {
+    pub(crate) const fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Uint(n) => Some(*n),
             _ => None,
         }
     }
 
-    pub(crate) fn as_bool(&self) -> Option<bool> {
+    pub(crate) const fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    pub(crate) fn is_null(&self) -> bool {
+    pub(crate) const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 }
@@ -799,7 +799,7 @@ pub fn hash_existing_regular_file(
         detail: err.to_string(),
     })?;
     let mut hasher = Sha256Hasher::new();
-    let mut buf = [0_u8; HASH_CHUNK_BYTES];
+    let mut buf = vec![0_u8; HASH_CHUNK_BYTES];
     let mut total: u64 = 0;
     loop {
         let n = file

@@ -1,5 +1,8 @@
 //! Candidate disclosure retains the original sponsored request's authority.
-use super::*;
+use super::{
+    BundleInspection, BundleInspectionRefusal, GitOid, NodeRequestContext, OneNode, RefName,
+    RefVisibility, RepositoryAuthorityHeadId, ReviewOptions,
+};
 use crate::agent_credentials::SourceCandidateRequest;
 
 impl OneNode {

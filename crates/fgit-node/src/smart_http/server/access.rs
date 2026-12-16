@@ -1420,7 +1420,7 @@ fn read_bounded_body(
     Ok(buf)
 }
 
-fn map_http_err(err: HttpError) -> Status {
+const fn map_http_err(err: HttpError) -> Status {
     match err {
         HttpError::BodyTooLarge
         | HttpError::HeadTooLarge
@@ -1502,7 +1502,7 @@ fn make_mutation_session(
     Ok(grant.session(key))
 }
 
-fn map_refusal_status(refusal: Option<RefusalCode>) -> Status {
+const fn map_refusal_status(refusal: Option<RefusalCode>) -> Status {
     match refusal {
         Some(RefusalCode::EvidenceStale) => Status::Conflict,
         Some(RefusalCode::ProtectedRefTransitionDenied | RefusalCode::CapabilityScopeViolation) => {

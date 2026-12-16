@@ -1325,7 +1325,7 @@ fn scan_path_recursive(
     report.files_scanned = report.files_scanned.saturating_add(1);
     let overlap = max_marker_len.saturating_sub(1);
     let mut window = Vec::with_capacity(64 * 1024 + overlap);
-    let mut chunk = [0_u8; 64 * 1024];
+    let mut chunk = vec![0_u8; 64 * 1024];
     let mut file_hit = false;
     loop {
         let n = file

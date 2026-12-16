@@ -408,7 +408,7 @@ where
 
 /// Resolve only a different publication-basis configuration. The common case
 /// reuses the caller's verified current layout without another immutable read.
-pub(super) async fn read_publication_layout_in<Authority>(
+pub async fn read_publication_layout_in<Authority>(
     authority: &Authority,
     cx: &Authority::Context,
     configuration_root: &Digest,

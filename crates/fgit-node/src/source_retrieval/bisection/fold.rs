@@ -160,7 +160,7 @@ pub(super) fn points(
                     pull = Some(event.clone());
                 }
                 Predicate::WorkflowCheck { .. } => {
-                    workflow_checks.observe(&query.predicate, event)?
+                    workflow_checks.observe(&query.predicate, event)?;
                 }
                 _ => {}
             }

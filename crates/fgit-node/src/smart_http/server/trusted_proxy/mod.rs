@@ -937,7 +937,7 @@ fn parse_sha256_hex(raw: &str) -> Result<[u8; 32], TrustedProxyConfigError> {
         ));
     }
     let mut out = [0_u8; 32];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])
             .ok_or_else(|| TrustedProxyConfigError::InvalidSyntax("invalid hex digit".into()))?;
         let lo = hex_nibble(chunk[1])
@@ -1095,7 +1095,7 @@ fn unquote_forwarded_value(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-fn normalize_proto(raw: &str) -> Option<&'static str> {
+const fn normalize_proto(raw: &str) -> Option<&'static str> {
     if raw.eq_ignore_ascii_case("https") {
         Some("https")
     } else if raw.eq_ignore_ascii_case("http") {

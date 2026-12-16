@@ -318,11 +318,11 @@ pub(in super::super) struct VerifiedSourceArchive<R = File> {
 }
 
 impl<R: Read + Seek> VerifiedSourceArchive<R> {
-    pub(in super::super) fn header(&self) -> &StreamHeader {
+    pub(in super::super) const fn header(&self) -> &StreamHeader {
         self.archive.header()
     }
 
-    pub(in super::super) fn seal(&self) -> Seal {
+    pub(in super::super) const fn seal(&self) -> Seal {
         self.archive.seal()
     }
 

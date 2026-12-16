@@ -21,7 +21,7 @@ pub(super) enum Command {
 }
 
 impl Command {
-    pub(super) fn merge(&self) -> &NativeMerge {
+    pub(super) const fn merge(&self) -> &NativeMerge {
         match self {
             Self::TwoParent(command) => &command.merge,
             Self::Squash(command) => &command.merge,

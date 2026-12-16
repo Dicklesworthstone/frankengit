@@ -41,20 +41,20 @@ use super::{
 };
 
 /// Running cumulative byte counter across all parts of an account export.
-pub(crate) struct ExportByteBudget {
+pub struct ExportByteBudget {
     pub(crate) total_bytes: u64,
     pub(crate) max_total_bytes: u64,
 }
 
 impl ExportByteBudget {
-    pub(crate) fn new(max_total_bytes: u64) -> Self {
+    pub(crate) const fn new(max_total_bytes: u64) -> Self {
         Self {
             total_bytes: 0,
             max_total_bytes,
         }
     }
 
-    pub(crate) fn charge(
+    pub(crate) const fn charge(
         &mut self,
         repository_id: RepositoryId,
         part: ExportPartKind,
@@ -76,7 +76,7 @@ impl ExportByteBudget {
 }
 
 /// Export the Git data part (`repositories/<repo>/git.bundle` or empty marker).
-pub(crate) async fn export_git_part_in(
+pub async fn export_git_part_in(
     node: &OneNode,
     request: &NodeRequestContext,
     repo_dir: &Path,
@@ -317,7 +317,7 @@ impl Write for BoundedHashingWriter {
 /// Export the issue + milestone v2 archive (`frankengit-issue-read-archive-v2`),
 /// matching `scripts/archive_native_issues.mjs --include-milestones` page order
 /// and canonical ECMA-262 JSON format byte-for-byte.
-pub(crate) async fn export_issues_v2_part_in(
+pub async fn export_issues_v2_part_in(
     node: &OneNode,
     request: &NodeRequestContext,
     repo_dir: &Path,
@@ -671,7 +671,7 @@ pub(crate) async fn export_issues_v2_part_in(
 /// Export the pull-request archive (`frankengit-pull-read-archive-v1`),
 /// matching `scripts/archive_native_pulls.mjs` page order (`list` -> `show` ->
 /// `reviews` -> `comments`) and canonical ECMA-262 JSON format byte-for-byte.
-pub(crate) async fn export_pulls_part_in(
+pub async fn export_pulls_part_in(
     node: &OneNode,
     request: &NodeRequestContext,
     repo_dir: &Path,
@@ -1051,7 +1051,7 @@ pub(crate) async fn export_pulls_part_in(
 /// Export standalone discussions (`frankengit-discussion-read-archive-v1`),
 /// matching `scripts/archive_native_discussions.mjs` page order and canonical
 /// ECMA-262 JSON format byte-for-byte.
-pub(crate) async fn export_discussions_part_in(
+pub async fn export_discussions_part_in(
     node: &OneNode,
     request: &NodeRequestContext,
     repo_dir: &Path,
@@ -1315,7 +1315,7 @@ pub(crate) async fn export_discussions_part_in(
 /// Export live release and attachment records plus verified payload custody
 /// (`frankengit.forge-records-sidecar.v1`) at ONE single authenticated
 /// `RepositoryAuthorityHead`.
-pub(crate) async fn export_releases_attachments_part_in(
+pub async fn export_releases_attachments_part_in(
     node: &OneNode,
     request: &NodeRequestContext,
     repo_dir: &Path,

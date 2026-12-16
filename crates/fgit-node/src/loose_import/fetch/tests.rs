@@ -139,10 +139,7 @@ fn explicit_rewrite_policy_does_not_widen_namespaces_formats_or_duplicate_destin
     let good = mapping(b"refs/heads/main", b"refs/remotes/origin/main", None);
     let wrong_format = commit(GitHashAlgorithm::Sha256, &[], "other").0;
     for (maps, expected) in [
-        (
-            vec![good.clone(), good.clone()],
-            Refusal::DuplicateDestination,
-        ),
+        (vec![good.clone(), good], Refusal::DuplicateDestination),
         (
             vec![mapping(b"refs/heads/main", b"refs/notes/commits", None)],
             Refusal::DestinationNamespace,
@@ -353,7 +350,7 @@ fn aliases_unknown_sources_cross_formats_and_duplicate_destinations_are_not_infe
     let good = mapping(b"refs/heads/main", b"refs/remotes/origin/main", None);
     select(
         &source,
-        &[good.clone()],
+        std::slice::from_ref(&good),
         GitHashAlgorithm::Sha1,
         1,
         &mut || true,
@@ -366,7 +363,7 @@ fn aliases_unknown_sources_cross_formats_and_duplicate_destinations_are_not_infe
     assert!(matches!(
         select(
             &source,
-            &[good.clone()],
+            std::slice::from_ref(&good),
             GitHashAlgorithm::Sha1,
             0,
             &mut || true
@@ -377,7 +374,7 @@ fn aliases_unknown_sources_cross_formats_and_duplicate_destinations_are_not_infe
     assert!(matches!(
         select(
             &source,
-            &[good.clone(), duplicate],
+            &[good, duplicate],
             GitHashAlgorithm::Sha1,
             2,
             &mut || true
@@ -433,9 +430,9 @@ fn changed_private_object_and_missing_parent_never_produce_a_fast_forward_proof(
     let (tip, tip_object) = commit(format, &[base], "tip");
     let maps = [mapping(b"refs/heads/main", b"refs/heads/main", Some(base))];
     let selected = BTreeMap::from([(reference(b"refs/heads/main"), tip)]);
-    let intact = BTreeMap::from([(base, original.clone()), (tip, tip_object.clone())]);
+    let intact = BTreeMap::from([(base, original), (tip, tip_object.clone())]);
     proof(&maps, &selected, &intact, 8, &mut || true).unwrap();
-    let mut changed = intact.clone();
+    let mut changed = intact;
     changed.get_mut(&base).unwrap().body.push(b'!');
     assert!(matches!(
         proof(&maps, &selected, &changed, 8, &mut || true),

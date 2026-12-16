@@ -94,7 +94,7 @@ pub struct CapacityQuotaConfig {
 
 impl CapacityQuotaConfig {
     #[must_use]
-    pub fn new(state_dir: PathBuf) -> Self {
+    pub const fn new(state_dir: PathBuf) -> Self {
         Self {
             state_dir,
             fallback_account: None,
@@ -291,7 +291,7 @@ impl StoredBytesBreakdown {
             .saturating_add(self.lfs_payloads_bytes)
     }
 
-    pub fn add_assign(&mut self, delta: Self) {
+    pub const fn add_assign(&mut self, delta: Self) {
         self.objects_bytes = self.objects_bytes.saturating_add(delta.objects_bytes);
         self.forge_records_bytes = self
             .forge_records_bytes
@@ -334,7 +334,7 @@ impl CapWarningThreshold {
     }
 
     #[must_use]
-    pub fn from_percent(v: u8) -> Option<Self> {
+    pub const fn from_percent(v: u8) -> Option<Self> {
         match v {
             80 => Some(Self::Percent80),
             100 => Some(Self::Percent100),

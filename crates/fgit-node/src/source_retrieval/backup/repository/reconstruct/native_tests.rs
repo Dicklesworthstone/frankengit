@@ -467,7 +467,7 @@ fn exact_healthy_budget_missing_and_symlink_replicas_and_native_limits_have_perm
             name,
             &catalog,
             &approval,
-            &[fixture.input.clone()],
+            std::slice::from_ref(&fixture.input),
         );
         match limit {
             0 => refused.profile.transfer.max_archive_bytes = size - 1,
@@ -537,7 +537,7 @@ fn malformed_or_forged_catalogs_never_replace_original_signature_and_whole_diges
             name,
             &input,
             &approval,
-            &[fixture.input.clone()],
+            std::slice::from_ref(&fixture.input),
         );
         let error = execute_in(&refused, refused.profile.start()).unwrap_err();
         assert!(error.contains("catalog"), "{error}");
@@ -555,7 +555,7 @@ fn malformed_or_forged_catalogs_never_replace_original_signature_and_whole_diges
         "missing-chunk",
         &catalog_path,
         &approval,
-        &[corrupt_path.clone()],
+        std::slice::from_ref(&corrupt_path),
     );
     assert!(
         execute_in(&missing, missing.profile.start())
@@ -579,7 +579,7 @@ fn malformed_or_forged_catalogs_never_replace_original_signature_and_whole_diges
         "forged",
         &forged_path,
         &approval,
-        &[corrupt_path.clone()],
+        std::slice::from_ref(&corrupt_path),
     );
     let error = execute_in(&refused, refused.profile.start()).unwrap_err();
     assert!(error.contains("checksum mismatch"), "{error}");
@@ -594,7 +594,7 @@ fn malformed_or_forged_catalogs_never_replace_original_signature_and_whole_diges
         "foreign",
         &catalog_path,
         &approval,
-        &[fixture.input.clone()],
+        std::slice::from_ref(&fixture.input),
     );
     let tenant = foreign
         .iter()
@@ -626,7 +626,7 @@ fn cancellation_expiry_and_postverification_tamper_abort_without_fallback_or_out
             name,
             &catalog,
             &approval,
-            &[fixture.input.clone()],
+            std::slice::from_ref(&fixture.input),
         );
         let mut callbacks = 0;
         let error = execute_with_checkpoints(&refused, refused.profile.start(), |checkpoint| {
@@ -654,7 +654,7 @@ fn cancellation_expiry_and_postverification_tamper_abort_without_fallback_or_out
         "deadline",
         &catalog,
         &approval,
-        &[fixture.input.clone()],
+        std::slice::from_ref(&fixture.input),
     );
     deadline.profile.timeout = Duration::ZERO;
     assert!(
@@ -675,7 +675,7 @@ fn cancellation_expiry_and_postverification_tamper_abort_without_fallback_or_out
         "expiry",
         &catalog,
         &expiring.output,
-        &[fixture.input.clone()],
+        std::slice::from_ref(&fixture.input),
     );
     expired.approval.set_test_clock(Arc::clone(&clock));
     let error = execute_with_checkpoints(&expired, expired.profile.start(), |checkpoint| {
@@ -696,7 +696,7 @@ fn cancellation_expiry_and_postverification_tamper_abort_without_fallback_or_out
         "post-verify-tamper",
         &catalog,
         &approval,
-        &[fixture.input.clone()],
+        std::slice::from_ref(&fixture.input),
     );
     let error = execute_with_checkpoints(&tampered, tampered.profile.start(), |checkpoint| {
         if checkpoint == Checkpoint::AfterVerification {
@@ -736,7 +736,7 @@ fn existing_and_racing_outputs_are_preserved_and_late_receipt_failure_keeps_dura
             kind,
             &catalog,
             &approval,
-            &[fixture.input.clone()],
+            std::slice::from_ref(&fixture.input),
         );
         match kind {
             "file" => fs::write(&refused.output, b"existing output").unwrap(),
@@ -756,7 +756,7 @@ fn existing_and_racing_outputs_are_preserved_and_late_receipt_failure_keeps_dura
         "race",
         &catalog,
         &approval,
-        &[fixture.input.clone()],
+        std::slice::from_ref(&fixture.input),
     );
     let error = execute_with_checkpoints(&raced, raced.profile.start(), |checkpoint| {
         if checkpoint == Checkpoint::BeforePublication {
@@ -783,7 +783,7 @@ fn existing_and_racing_outputs_are_preserved_and_late_receipt_failure_keeps_dura
         "late",
         &catalog,
         &approval,
-        &[fixture.input.clone()],
+        std::slice::from_ref(&fixture.input),
     );
     let late = parse(&args).unwrap();
     let error = run(&args, &mut FailedReceipt, None).unwrap_err();

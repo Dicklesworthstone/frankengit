@@ -1360,7 +1360,7 @@ impl Custody {
             parent_metadata,
             root,
             owner,
-            watch_root: events.clone(),
+            watch_root: events,
             watch_metadata,
             watch_owner,
             pending_execution: 0,

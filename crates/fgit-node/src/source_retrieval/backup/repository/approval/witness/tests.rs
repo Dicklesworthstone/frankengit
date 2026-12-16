@@ -481,10 +481,10 @@ fn absent_corrupt_noncanonical_or_nonprivate_state_never_becomes_an_empty_witnes
             "invalid" => fs::write(&state_path, b"{broken").unwrap(),
             "noncanonical" => fs::write(&state_path, [b" ".as_slice(), &bytes].concat()).unwrap(),
             "permissions" => {
-                fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap()
+                fs::set_permissions(&state_path, fs::Permissions::from_mode(0o644)).unwrap();
             }
             "hardlink" => {
-                fs::hard_link(&state_path, fixture.path(&format!("alias-{index}"))).unwrap()
+                fs::hard_link(&state_path, fixture.path(&format!("alias-{index}"))).unwrap();
             }
             "symlink" => {
                 let saved = fixture.path(&format!("saved-{index}"));

@@ -953,7 +953,7 @@ fn sidecar_export_and_reimport_into_fresh_node_reproduces_equal_records_and_byte
 
     // Tampered asset file refuses import and publishes zero records into a third fresh node.
     let tampered_path = export_dir.join("assets/releases").join(hex_32(&sha1));
-    let mut bad_content = bin1.clone();
+    let mut bad_content = bin1;
     bad_content[0] ^= 0xFF;
     fs::write(&tampered_path, &bad_content).unwrap();
 
@@ -1078,7 +1078,7 @@ fn http_endpoints_enforce_independent_grants_and_full_lifecycle() {
         .to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let creds_for_server = creds_path.clone();
+    let creds_for_server = creds_path;
 
     let server_handle = std::thread::spawn(move || {
         let receipt = node.serve_smart_http_with_credentials_file_bounded(
@@ -1445,7 +1445,7 @@ fn sidecar_json_parser_handles_large_unicode_body_linearly_and_refuses_floats() 
         created_by: actor(),
         last_actor: actor(),
     };
-    let totals = compute_custody_totals(&[snap.clone()], &[]);
+    let totals = compute_custody_totals(std::slice::from_ref(&snap), &[]);
     let json = render_sidecar_json(
         &hex_16(&[0x11; 16]),
         &hex_16(&[0x22; 16]),
@@ -1827,7 +1827,7 @@ fn hidden_ref_pull_request_attachments_are_suppressed_across_node_and_http_surfa
         .to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let creds_for_server = creds_path.clone();
+    let creds_for_server = creds_path;
 
     let server_handle = std::thread::spawn(move || {
         let receipt = node.serve_smart_http_with_credentials_file_bounded(

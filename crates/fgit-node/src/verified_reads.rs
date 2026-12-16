@@ -986,7 +986,7 @@ const fn ensure_object_proof_layout(
     }
 }
 
-pub(super) const fn ensure_forge_position_proof_layout(
+pub const fn ensure_forge_position_proof_layout(
     configuration: &VerifiedReadConfiguration,
 ) -> Result<(), VerifiedReadServingRefusal> {
     let layout = configuration.root_layout();

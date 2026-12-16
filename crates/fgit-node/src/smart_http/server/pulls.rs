@@ -75,7 +75,7 @@ pub(super) fn resolution_upload<'a>(
 }
 
 /// Pure read-only archive JSON encoders shared with `crate::account_export`.
-pub(crate) fn encode_pull_list_page_for_archive(
+pub fn encode_pull_list_page_for_archive(
     node: &OneNode,
     after: u64,
     limit: u16,
@@ -97,7 +97,7 @@ pub(crate) fn encode_pull_list_page_for_archive(
     )
 }
 
-pub(crate) fn encode_pull_show_page_for_archive(
+pub fn encode_pull_show_page_for_archive(
     node: &OneNode,
     number: fgit_forge::PullRequestNumber,
     expected_head: Option<fgit_types::RepositoryAuthorityHeadId>,
@@ -107,7 +107,7 @@ pub(crate) fn encode_pull_show_page_for_archive(
     output::show(node, number, expected_head, None, result, maximum)
 }
 
-pub(crate) fn encode_pull_reviews_page_for_archive(
+pub fn encode_pull_reviews_page_for_archive(
     node: &OneNode,
     number: fgit_forge::PullRequestNumber,
     after: Option<fgit_types::PrincipalId>,
@@ -127,7 +127,7 @@ pub(crate) fn encode_pull_reviews_page_for_archive(
     )
 }
 
-pub(crate) fn encode_pull_comments_page_for_archive(
+pub fn encode_pull_comments_page_for_archive(
     node: &OneNode,
     number: fgit_forge::PullRequestNumber,
     after: u64,
@@ -175,7 +175,7 @@ pub(super) enum Request<'a> {
     FastForward(fast_forward::Request<'a>),
 }
 impl<'a> Request<'a> {
-    pub(super) fn uses_read_quota(&self) -> bool {
+    pub(super) const fn uses_read_quota(&self) -> bool {
         matches!(self, Self::Labels(request) if !request.is_mutation())
             || matches!(self, Self::Metadata(request::Request {
                 operation: Operation::List { labels, .. }, ..
@@ -196,7 +196,7 @@ impl<'a> Request<'a> {
         ) || matches!(self, Self::Collaboration(request) if !request.is_mutation())
     }
 
-    pub(super) fn agent_operation(&self) -> Option<u32> {
+    pub(super) const fn agent_operation(&self) -> Option<u32> {
         use fgit_identity::agent::{
             PULLS_CHECK_EVIDENCE_READ, PULLS_DIFF_READ, PULLS_FEEDBACK_READ, PULLS_READ,
             PULLS_WRITE,

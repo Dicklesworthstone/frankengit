@@ -701,7 +701,7 @@ impl OneNode {
 
 /// The existing asynchronous projection plus real native-object validation.
 /// This deliberately does not implement synchronous staging callbacks.
-pub(crate) struct NodeNativeMergeProjection<'node> {
+pub struct NodeNativeMergeProjection<'node> {
     pub(super) node: &'node OneNode,
     pub(super) inner: DurableAsyncAdmissionProjection<'node>,
     pub(super) object_limits: MergeObjectLimits,

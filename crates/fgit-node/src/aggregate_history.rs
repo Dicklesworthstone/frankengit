@@ -14,13 +14,13 @@ use fgit_types::{
 
 use crate::OneNode;
 
-pub(crate) const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 // Includes the entry, synchronization, Arc allocations and allocation bookkeeping.
 // Actual owned path capacity and index allocations are charged separately.
 const ENTRY_OVERHEAD: usize = 4096;
 
 #[derive(Clone, Copy)]
-pub(crate) enum HistoryKind {
+pub enum HistoryKind {
     PullRequests,
     Issues,
 }
@@ -61,7 +61,7 @@ impl Entry {
 /// an evicted Arc; this bounds cache custody, not the entire process RSS.
 /// Contention or poisoning is a miss, and no lock spans storage I/O.
 #[derive(Debug)]
-pub(crate) struct AggregateHistoryIndexCache {
+pub struct AggregateHistoryIndexCache {
     max_bytes: usize,
     entries: [Mutex<Option<Entry>>; 2],
     #[cfg(test)]
@@ -69,7 +69,7 @@ pub(crate) struct AggregateHistoryIndexCache {
 }
 
 impl AggregateHistoryIndexCache {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    pub(crate) const fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             entries: [Mutex::new(None), Mutex::new(None)],

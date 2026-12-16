@@ -143,7 +143,7 @@ fn lower_hex(text: &str) -> bool {
 }
 fn reference(text: &str) -> Result<RefName, ApiError> {
     if text.is_empty()
-        || text.len() % 2 != 0
+        || !text.len().is_multiple_of(2)
         || text.len() > MAX_REF_NAME_LEN * 2
         || !lower_hex(text)
     {
@@ -151,7 +151,9 @@ fn reference(text: &str) -> Result<RefName, ApiError> {
     }
     let bytes: Vec<u8> = text
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |value: u8| {
                 if value <= b'9' {

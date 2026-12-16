@@ -259,7 +259,7 @@ fn inventory(
                 return Err("LFS native blob framing changed".into());
             }
             let mut prefix = Vec::with_capacity(1024);
-            let mut buffer = [0_u8; 64 * 1024];
+            let mut buffer = vec![0_u8; 64 * 1024];
             loop {
                 deadline.request(request)?;
                 let count = stream

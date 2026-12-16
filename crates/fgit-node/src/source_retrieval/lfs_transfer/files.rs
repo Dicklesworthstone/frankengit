@@ -1,6 +1,6 @@
 //! Private host paths and an unlinked operation spool. No live input is reread
 //! after archive verification; only this owned file handle survives the copy.
-use super::*;
+use super::{Deadline, File, Path, PathBuf, Read, Seek, SeekFrom, Write, io};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Component;
@@ -134,7 +134,7 @@ pub(super) fn spool(
     }
     let mut spool = selected.ok_or("no unused LFS spool slot")?;
     let mut copied = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         deadline.check()?;
         let count = match input.read(&mut buffer) {

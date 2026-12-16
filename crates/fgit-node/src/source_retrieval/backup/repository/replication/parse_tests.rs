@@ -53,7 +53,7 @@ fn independent_trust_and_native_profiles_are_required_and_preserved() {
         parsed.max_read_bytes,
         6 * Profile::default().transfer.max_archive_bytes
     );
-    let mut full = basic.clone();
+    let mut full = basic;
     full.extend(
         [
             "--max-archive-bytes",

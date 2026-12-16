@@ -50,7 +50,7 @@ impl Inventory {
         archive.scan_stream(deadline, |record, body| {
             let mut prefix = [0_u8; POINTER_BYTES];
             let mut prefix_bytes = 0_usize;
-            let mut buffer = [0_u8; CHUNK_BYTES];
+            let mut buffer = vec![0_u8; CHUNK_BYTES];
             loop {
                 deadline.check()?;
                 let count = match body.read(&mut buffer) {

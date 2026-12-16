@@ -315,7 +315,7 @@ impl SelectedLfsAudit {
         self.complete
     }
     #[must_use]
-    pub fn healthy(&self) -> bool {
+    pub const fn healthy(&self) -> bool {
         self.complete && self.pointer_inventory_complete && self.findings.is_empty()
     }
 
@@ -559,7 +559,7 @@ impl OneNode {
         prefix
             .try_reserve_exact(POINTER_BYTES)
             .map_err(|_| LfsAuditRefusal::Allocation)?;
-        let mut buffer = [0_u8; CHUNK_BYTES];
+        let mut buffer = vec![0_u8; CHUNK_BYTES];
         loop {
             let read = read_audit_blob(&mut stream, &mut buffer, checks);
             checks.check()?;
@@ -622,7 +622,7 @@ fn observe_pointer(
     Ok(())
 }
 
-fn limit(field: &'static str, observed: u64, maximum: u64) -> Result<(), LfsAuditRefusal> {
+const fn limit(field: &'static str, observed: u64, maximum: u64) -> Result<(), LfsAuditRefusal> {
     if observed > maximum {
         Err(LfsAuditRefusal::Limit {
             field,

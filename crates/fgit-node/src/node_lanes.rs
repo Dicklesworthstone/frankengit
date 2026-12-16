@@ -59,7 +59,7 @@ pub struct CatalogResidencyPolicy {
 
 impl CatalogResidencyPolicy {
     /// Validates and builds a finite catalog residency policy.
-    pub fn try_new(
+    pub const fn try_new(
         max_resident_routes: usize,
         route_idle_timeout: Duration,
         max_concurrent_opens: usize,
@@ -133,14 +133,14 @@ impl std::error::Error for NodeLaneRefusal {}
 /// Listener-wide semaphore bounding peak simultaneous repository opens across
 /// all catalog routes.
 #[derive(Debug)]
-pub(crate) struct OpenConcurrencyLimiter {
+pub struct OpenConcurrencyLimiter {
     max_concurrent_opens: usize,
     in_flight: Mutex<usize>,
     peak_in_flight: AtomicUsize,
     cvar: Condvar,
 }
 
-pub(crate) struct OpenSlotGuard<'a> {
+pub struct OpenSlotGuard<'a> {
     limiter: &'a OpenConcurrencyLimiter,
 }
 
@@ -249,7 +249,7 @@ pub struct CatalogResidencySnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HeadWatermark {
+pub struct HeadWatermark {
     pub(crate) generation: HeadGeneration,
     pub(crate) head_id: RepositoryAuthorityHeadId,
 }
@@ -296,7 +296,7 @@ type OpenHook = Arc<dyn Fn() + Send + Sync>;
 /// Deferred eviction batch whose idle nodes can be shut down off the accept
 /// loop while guaranteeing `Evicting` -> `Dormant`/`Warm` transition even on
 /// drop or panic.
-pub(crate) struct EvictionBatch {
+pub struct EvictionBatch {
     lanes: Arc<NodeLanes>,
     nodes: Vec<OneNode>,
     entered_evicting: bool,
@@ -701,7 +701,6 @@ impl NodeLanes {
                                 .wait_timeout(state, WAIT_STEP)
                                 .unwrap_or_else(PoisonError::into_inner);
                             state = next;
-                            continue;
                         }
                         ResidencyState::Waking { epoch } => {
                             if !counted_coalesced {
@@ -734,7 +733,6 @@ impl NodeLanes {
                                     Err(refusal) => return Err(refusal.clone()),
                                 }
                             }
-                            continue;
                         }
                         ResidencyState::Dormant | ResidencyState::Warm => {
                             if let Some(entry) = state.idle.pop() {
@@ -837,7 +835,6 @@ impl NodeLanes {
                         self.cvar.notify_all();
                         // Retry via fresh open_existing so canonical storage
                         // is checked directly against route config.
-                        continue;
                     }
                     Err(RevalidateError::Fatal(refusal)) => {
                         self.close_one(node);
@@ -1256,11 +1253,11 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
     let bytes = raw.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("odd hex length".to_owned());
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| "invalid hex digit".to_owned())?;
         let lo = hex_nibble(chunk[1]).ok_or_else(|| "invalid hex digit".to_owned())?;
         out.push((hi << 4) | lo);
@@ -1454,7 +1451,7 @@ fn classify_open_refusal(error: &NodeRefusal, watermark: Option<HeadWatermark>) 
     }
 }
 
-fn record_refusal_counter(state: &mut LanesState, refusal: &NodeLaneRefusal) {
+const fn record_refusal_counter(state: &mut LanesState, refusal: &NodeLaneRefusal) {
     match refusal {
         NodeLaneRefusal::Cancelled => {
             state.cancelled_opens = state.cancelled_opens.saturating_add(1);
@@ -2182,7 +2179,7 @@ mod tests {
         // Brand-new NodeLanes (simulating full listener process restart!) MUST
         // load the persisted watermark and refuse silent rollback to gen-1!
         let restarted = NodeLanes::with_limiter(
-            config.clone(),
+            config,
             1,
             Arc::new(OpenConcurrencyLimiter::new(2)),
             Some(Duration::from_millis(10)),

@@ -336,8 +336,13 @@ fn prepared_with_parent<A: GitHashAlgorithm>(
         ],
     )
     .unwrap();
-    let evidence =
-        evidence::Evidence::new(&workspace, &proposal, &[context.clone()], &overlay, &export);
+    let evidence = evidence::Evidence::new(
+        &workspace,
+        &proposal,
+        std::slice::from_ref(&context),
+        &overlay,
+        &export,
+    );
     let transaction = workspace
         .prepare_ref_transaction(proposal, &[context], evidence.input(&overlay, &export))
         .unwrap();

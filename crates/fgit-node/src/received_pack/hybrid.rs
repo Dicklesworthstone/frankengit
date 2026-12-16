@@ -100,7 +100,7 @@ pub(super) struct Replay {
 }
 
 /// Private custody and exact complement of a caller-authorized selection.
-pub(crate) struct PartialReceivedPack<'a> {
+pub struct PartialReceivedPack<'a> {
     cache: &'a ReceivedPackCache,
     received: ReceivedPackPayload,
     missing: Vec<PackOrderKey>,

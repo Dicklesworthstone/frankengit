@@ -467,9 +467,7 @@ pub(super) fn read_packed_refs(
             continue;
         }
         let Some(separator) = line.iter().position(|byte| *byte == b' ') else {
-            return Err(LooseGitImportRefusal::PackedRefContents(Box::new(
-                packed.clone(),
-            )));
+            return Err(LooseGitImportRefusal::PackedRefContents(Box::new(packed)));
         };
         let identity = std::str::from_utf8(&line[..separator])
             .map_err(|_| LooseGitImportRefusal::PackedRefContents(Box::new(packed.clone())))?;

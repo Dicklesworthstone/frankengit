@@ -418,7 +418,7 @@ fn expired_deadline() -> GitDaemonSessionDeadline {
         GitDaemonSessionTimeout::try_new(Duration::from_secs(1)).unwrap(),
         GitDaemonSessionWorkScaling::FLAT,
     );
-    deadline.started = Instant::now() - Duration::from_secs(2);
+    deadline.started = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
     deadline
 }
 

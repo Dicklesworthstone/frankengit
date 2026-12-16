@@ -9,7 +9,9 @@ fn body_bytes(value: &Value) -> Vec<u8> {
         .text()
         .unwrap()
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -258,7 +260,7 @@ fn current_commit_reauthenticates_rotation_and_refuses_the_old_snapshot() {
     status(&current, 200);
     assert_eq!(body_bytes(&decode(&current)), body_bytes(&first));
     fixture.selected.nodes.close().unwrap();
-    let node = reopen(fixture.config.clone());
+    let node = reopen(fixture.config);
     assert_eq!(generation(&node), after);
     node.shutdown().unwrap();
 }

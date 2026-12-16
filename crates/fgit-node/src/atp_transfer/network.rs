@@ -369,7 +369,7 @@ async fn rpc_round_trip(
         if elapsed >= budget {
             Err(AtpNetError::TimedOut)
         } else {
-            Ok(budget - elapsed)
+            Ok(budget.checked_sub(elapsed).unwrap())
         }
     };
 

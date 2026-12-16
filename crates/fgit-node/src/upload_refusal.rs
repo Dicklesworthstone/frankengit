@@ -9,7 +9,7 @@ use fgit_pack::{PackError, PackWriteError};
 /// Whether a serving bound refused the request. Retrying the same selection
 /// cannot clear it. A fixed buffered limit also replaces generic HTTP retry
 /// advice, even though there is no flag to raise it.
-pub(super) fn is_configured_bound(refusal: &NodePackMaterializationRefusal) -> bool {
+pub fn is_configured_bound(refusal: &NodePackMaterializationRefusal) -> bool {
     matches!(
         refusal,
         NodePackMaterializationRefusal::BufferedObjectLimit { .. }
@@ -26,7 +26,7 @@ pub(super) fn is_configured_bound(refusal: &NodePackMaterializationRefusal) -> b
     )
 }
 
-pub(super) fn pack_line(refusal: &NodePackMaterializationRefusal) -> Option<Vec<u8>> {
+pub fn pack_line(refusal: &NodePackMaterializationRefusal) -> Option<Vec<u8>> {
     let message = match refusal {
         refusal if is_configured_bound(refusal) => refusal.to_string(),
         NodePackMaterializationRefusal::BudgetClassExhausted { .. } => refusal.to_string(),
@@ -56,7 +56,7 @@ pub(super) fn pack_line(refusal: &NodePackMaterializationRefusal) -> Option<Vec<
     Some(bounded_line(&message))
 }
 
-pub(super) fn transport_line(refusal: &GitDaemonTransportRefusal) -> Option<Vec<u8>> {
+pub fn transport_line(refusal: &GitDaemonTransportRefusal) -> Option<Vec<u8>> {
     match refusal {
         GitDaemonTransportRefusal::SessionDeadlineExceeded { .. } => Some(bounded_line(
             "upload-pack work exceeded this server's finite session allowance; the operator can configure --session-timeout-secs, --session-secs-per-mib and --session-max-extension-secs",

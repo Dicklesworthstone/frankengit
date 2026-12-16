@@ -143,7 +143,7 @@ pub struct IdentityAuthorityConfig {
 
 impl IdentityAuthorityConfig {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         storage_root: PathBuf,
         tenant_id: TenantId,
         repository_id: RepositoryId,
@@ -569,7 +569,7 @@ impl AuthenticatedAccountSession {
     /// Builds a verified host-side session bound to this account's canonical
     /// principal (recorded as `HttpToken` non-operator provenance).
     #[must_use]
-    pub fn receive_session(&self, idempotency_key: IdempotencyKey) -> LoopbackReceiveSession {
+    pub const fn receive_session(&self, idempotency_key: IdempotencyKey) -> LoopbackReceiveSession {
         LoopbackReceiveSession::Authenticated(
             AuthenticatedReceiveSession::new(self.principal, idempotency_key)
                 .with_authentication(AdmissionAuthentication::HttpToken),
@@ -579,7 +579,7 @@ impl AuthenticatedAccountSession {
 
 /// Validates that a requested sponsored agent credential lifetime is positive
 /// and does not exceed the 30-day maximum (`MAX_LIFETIME_SECONDS`).
-pub fn validate_agent_credential_lifetime(
+pub const fn validate_agent_credential_lifetime(
     issued_at: u64,
     expires_at: u64,
 ) -> Result<(), AccountOperationRefusal> {
@@ -2871,7 +2871,7 @@ impl OneNode {
     }
 }
 
-fn check_account_writable_for_account_op(
+const fn check_account_writable_for_account_op(
     account: &AccountSnapshot,
 ) -> Result<(), AccountOperationRefusal> {
     match &account.lifecycle {
@@ -2891,7 +2891,7 @@ fn check_account_writable_for_account_op(
     }
 }
 
-fn check_account_writable_for_repo_access(
+const fn check_account_writable_for_repo_access(
     account: &AccountSnapshot,
 ) -> Result<(), RepositoryAccessRefusal> {
     match &account.lifecycle {

@@ -120,7 +120,7 @@ impl PersistentTransferEffectBroker {
 
     /// Returns all currently persisted effect records keyed by `TransferEffectKey`.
     #[must_use]
-    pub fn effects(&self) -> &BTreeMap<TransferEffectKey, PersistedEffectRecord> {
+    pub const fn effects(&self) -> &BTreeMap<TransferEffectKey, PersistedEffectRecord> {
         &self.effects
     }
 
@@ -754,7 +754,7 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0]).ok_or("invalid hex")?;
         let lo = hex_nibble(pair[1]).ok_or("invalid hex")?;
         out.push((hi << 4) | lo);

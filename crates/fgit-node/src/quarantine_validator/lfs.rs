@@ -254,7 +254,7 @@ impl ProductionQuarantineValidator<'_> {
                 if stream.declared_length() != header.payload_length {
                     return Err(RefusalCode::EvidenceInvalid);
                 }
-                let mut buffer = [0_u8; 64 * 1024];
+                let mut buffer = vec![0_u8; 64 * 1024];
                 loop {
                     checkpoint(deadline)?;
                     let count = stream.read_tentative(&mut buffer).map_err(native_refusal)?;

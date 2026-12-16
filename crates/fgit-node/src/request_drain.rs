@@ -10,7 +10,7 @@ use crate::OneNode;
 /// Consume each completed tick once. A replacement may already be ready when
 /// first polled, so do not poll it here and discard that completion. Wake the
 /// owner to register or consume the replacement on its next bounded poll.
-pub(crate) fn rearm_stop_tick<T: Future<Output = ()>>(
+pub fn rearm_stop_tick<T: Future<Output = ()>>(
     mut tick: Pin<&mut T>,
     context: &mut Context<'_>,
     next: impl FnOnce() -> T,
@@ -22,7 +22,7 @@ pub(crate) fn rearm_stop_tick<T: Future<Output = ()>>(
 }
 
 /// A peer reset or caller stop does not wake a parked authority future.
-pub(crate) async fn drain_with_checkpoints<F: Future>(
+pub async fn drain_with_checkpoints<F: Future>(
     node: &OneNode,
     operation: F,
     next_tick: impl Fn() -> Duration,

@@ -519,7 +519,7 @@ impl SharedLedgerState {
         }
     }
 
-    fn current_tick(&mut self, now_ms: u64) -> u64 {
+    const fn current_tick(&mut self, now_ms: u64) -> u64 {
         let elapsed_ticks = now_ms.saturating_sub(self.epoch_unix_ms) / JOINT_TICK_MS;
         let wall_tick = 1_u64.saturating_add(elapsed_ticks);
         if wall_tick > self.last_tick {
@@ -1491,9 +1491,7 @@ fn fail_closed_snapshot(profile: JointBudgetProfile) -> JointBudgetSnapshot {
 /// without creating files if the shared ledger has not been initialized yet.
 /// Used by `fg serve-http`'s `GET /metrics` endpoint and live inspection tools.
 #[must_use]
-pub(crate) fn read_shared_joint_budget_snapshot(
-    storage_root: &Path,
-) -> Option<JointBudgetSnapshot> {
+pub fn read_shared_joint_budget_snapshot(storage_root: &Path) -> Option<JointBudgetSnapshot> {
     let maintenance_root = storage_root.join("maintenance");
     let lock = match SharedLedgerLock::acquire(&maintenance_root, false) {
         Ok(Some(lock)) => lock,
@@ -1564,7 +1562,7 @@ impl JointBudgetLedgerRecovery {
 /// Shared node-scoped joint budget owner backed by the per-repository
 /// cross-process ledger `<storage_root>/maintenance/joint-budget.v1`.
 #[derive(Debug)]
-pub(crate) struct NodeJointBudget {
+pub struct NodeJointBudget {
     profile: JointBudgetProfile,
     local_quiescence: JointBudgetController,
     local_active_permits: Arc<Mutex<u64>>,
@@ -1779,7 +1777,7 @@ impl Drop for ScopedJointPermit<'_> {
 
 /// Conservative cost vector for one foreground ref-admission decision batch.
 #[must_use]
-pub(crate) fn foreground_branch_cost(
+pub fn foreground_branch_cost(
     command_count: usize,
     profile: &JointBudgetProfile,
 ) -> ResourceVector {
@@ -1814,7 +1812,7 @@ pub(crate) fn foreground_branch_cost(
 /// class's declared service floor when non-zero so tight profiles remain
 /// admissible without weakening slot or conservation limits.
 #[must_use]
-pub(crate) fn repair_walk_cost(max_targets: u16, profile: &JointBudgetProfile) -> ResourceVector {
+pub fn repair_walk_cost(max_targets: u16, profile: &JointBudgetProfile) -> ResourceVector {
     let repair_floor = profile.policy(ServiceClass::Repair).service_floor;
     let targets = u64::from(max_targets.max(1));
     let desired_bytes = targets.saturating_mul(64 * 1024).min(16 * 1024 * 1024);
@@ -1844,10 +1842,7 @@ pub(crate) fn repair_walk_cost(max_targets: u16, profile: &JointBudgetProfile) -
 
 /// Conservative cost vector for one outcome or full-closure repository checkpoint.
 #[must_use]
-pub(crate) fn checkpoint_cost(
-    estimated_objects: usize,
-    profile: &JointBudgetProfile,
-) -> ResourceVector {
+pub fn checkpoint_cost(estimated_objects: usize, profile: &JointBudgetProfile) -> ResourceVector {
     let floor = profile.policy(ServiceClass::Checkpoint).service_floor;
     let objs = u64::try_from(estimated_objects.max(1)).unwrap_or(1);
     let desired_bytes = objs
@@ -1879,7 +1874,7 @@ pub(crate) fn checkpoint_cost(
 
 /// Conservative cost vector for one durable forge outbox delivery/dispatch pass.
 #[must_use]
-pub(crate) fn outbox_drain_cost(work_units: usize, profile: &JointBudgetProfile) -> ResourceVector {
+pub fn outbox_drain_cost(work_units: usize, profile: &JointBudgetProfile) -> ResourceVector {
     let floor = profile.policy(ServiceClass::Outbox).service_floor;
     let units = u64::try_from(work_units.max(1)).unwrap_or(1);
     let desired_bytes = units

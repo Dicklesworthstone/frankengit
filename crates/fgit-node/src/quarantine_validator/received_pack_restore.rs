@@ -11,7 +11,7 @@ use crate::received_pack::{
 };
 use crate::{CeiledFabricSource, fabric_object_kind};
 
-pub(crate) enum Restoration<'a> {
+pub enum Restoration<'a> {
     Received(Option<&'a CeiledFabricSource<'a, 'a>>),
     Captured(StreamedCaptureReservation),
 }
@@ -323,7 +323,7 @@ impl ProductionQuarantineValidator<'_> {
     }
 }
 
-fn restore_pack_refusal(error: PackError) -> RefusalCode {
+const fn restore_pack_refusal(error: PackError) -> RefusalCode {
     match error {
         // The ordinary receive mapping groups this with malformed/deep delta
         // graphs. Here the work budget is shared across optional candidates,

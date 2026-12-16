@@ -397,7 +397,11 @@ fn sponsored_http_verified_blob_retains_operation_deadline_egress_and_current_re
     .err()
     .unwrap();
     assert_eq!(error.status, Status::TooLarge);
-    request.constrain_deadline(std::time::Instant::now() - Duration::from_secs(1));
+    request.constrain_deadline(
+        std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap(),
+    );
     assert_eq!(
         execute(Some(&request), MAXIMUM as u64)
             .err()

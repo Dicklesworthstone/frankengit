@@ -31,7 +31,7 @@ use request::{Command, Operation};
 pub(super) use request::{Page, Request};
 
 impl Request<'_> {
-    pub(super) fn agent_operation(&self) -> Option<u32> {
+    pub(super) const fn agent_operation(&self) -> Option<u32> {
         use fgit_identity::agent::{ISSUES_READ, ISSUES_WRITE, MILESTONES_READ, MILESTONES_WRITE};
         match self.operation {
             Operation::List(_) | Operation::Show { .. } | Operation::Search => Some(ISSUES_READ),
@@ -103,7 +103,7 @@ pub(super) fn ref_fields(name: &'static str, reference: &fgit_types::RefName) ->
 
 /// Pure read-only archive JSON encoders shared with `crate::account_export` so
 /// Rust-generated issue/milestone read archives match the live HTTP API byte-for-byte.
-pub(crate) fn encode_issue_list_page_for_archive(
+pub fn encode_issue_list_page_for_archive(
     node: &OneNode,
     after: u64,
     limit: u16,
@@ -124,7 +124,7 @@ pub(crate) fn encode_issue_list_page_for_archive(
     )
 }
 
-pub(crate) fn encode_issue_history_page_for_archive(
+pub fn encode_issue_history_page_for_archive(
     node: &OneNode,
     number: fgit_forge::IssueNumber,
     after_version: u64,
@@ -147,7 +147,7 @@ pub(crate) fn encode_issue_history_page_for_archive(
     )
 }
 
-pub(crate) fn encode_milestone_list_page_for_archive(
+pub fn encode_milestone_list_page_for_archive(
     node: &OneNode,
     after: u64,
     limit: u16,
@@ -168,7 +168,7 @@ pub(crate) fn encode_milestone_list_page_for_archive(
     )
 }
 
-pub(crate) fn encode_milestone_history_page_for_archive(
+pub fn encode_milestone_history_page_for_archive(
     node: &OneNode,
     number: fgit_forge::MilestoneNumber,
     after_version: u64,

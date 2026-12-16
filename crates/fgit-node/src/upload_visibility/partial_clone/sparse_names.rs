@@ -35,13 +35,13 @@ pub(super) fn supported(name: &[u8]) -> bool {
     expression(name).is_some()
 }
 
-fn unavailable() -> NodePackMaterializationRefusal {
+const fn unavailable() -> NodePackMaterializationRefusal {
     NodePackMaterializationRefusal::UnsupportedFetch(
         "sparse filter requires a visible ref:path blob",
     )
 }
 
-fn invalid() -> NodePackMaterializationRefusal {
+const fn invalid() -> NodePackMaterializationRefusal {
     disclosure_refusal(RefusalCode::EvidenceInvalid)
 }
 

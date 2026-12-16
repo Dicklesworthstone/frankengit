@@ -443,7 +443,7 @@ fn bytes<const N: usize>(text: &str) -> Result<[u8; N], TrustedWorkflowFailure> 
         return Err(invalid("watch custody identity length differs"));
     }
     let mut bytes = [0; N];
-    for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         bytes[index] = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Ok(bytes)
@@ -453,14 +453,14 @@ fn path_bytes(text: &str) -> Result<Vec<u8>, TrustedWorkflowFailure> {
         return Err(invalid("watch custody path length invalid"));
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
     }
     fgit_treefs::TreePath::parse_default(&bytes)
         .map_err(|_| invalid("watch custody path invalid"))?;
     Ok(bytes)
 }
-fn digit(byte: u8) -> Result<u8, TrustedWorkflowFailure> {
+const fn digit(byte: u8) -> Result<u8, TrustedWorkflowFailure> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),

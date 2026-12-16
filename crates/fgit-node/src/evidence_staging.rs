@@ -16,7 +16,7 @@ use super::{
 use fgit_admission::PreparedCanonicalCommit;
 use fgit_authority::{MAX_IMMUTABLE_BATCH_BYTES, MAX_IMMUTABLE_BATCH_ITEMS};
 
-pub(super) struct RefBatch<'a, 'm> {
+pub struct RefBatch<'a, 'm> {
     projection: &'a super::DurableAsyncAdmissionProjection<'m>,
     store: &'a super::FsqliteAuthorityStore,
     cx: &'a super::FsqliteCx,
@@ -73,7 +73,7 @@ impl fgit_admission::microbatch::RefBatchStaging for RefBatch<'_, '_> {
     }
 }
 
-pub(super) async fn stage_decision_in<S, C>(
+pub async fn stage_decision_in<S, C>(
     store: &S,
     cx: &S::Context,
     bodies: &DecisionEvidenceBodies,
@@ -95,7 +95,7 @@ where
 /// Native object promotion and every semantic check precede this call; an RCR
 /// and its authority head may be published only after it completes.
 #[cfg(test)]
-pub(super) async fn stage_commit_in<S, C>(
+pub async fn stage_commit_in<S, C>(
     store: &S,
     cx: &S::Context,
     bodies: &DecisionEvidenceBodies,
@@ -112,7 +112,7 @@ where
 /// Hold only the immutable bytes of the current CAS attempt. Storage errors
 /// discard the private attempt. Even a successful flush never decides a ref.
 #[derive(Default)]
-pub(super) struct PendingRefEvidence {
+pub struct PendingRefEvidence {
     entries: Vec<(ImmutableKey, Vec<u8>)>,
     bytes: usize,
 }
@@ -150,7 +150,7 @@ impl PendingRefEvidence {
     }
 }
 
-pub(super) async fn prepare_commit_in<S, C>(
+pub async fn prepare_commit_in<S, C>(
     store: &S,
     cx: &S::Context,
     bodies: &DecisionEvidenceBodies,
@@ -206,7 +206,7 @@ where
     }
 }
 
-pub(super) struct EvidenceBatch<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> {
+pub struct EvidenceBatch<'a, S: AsyncAuthorityStore + ?Sized, C: Fn() -> bool + Sync> {
     store: &'a S,
     cx: &'a S::Context,
     cancelled: &'a C,

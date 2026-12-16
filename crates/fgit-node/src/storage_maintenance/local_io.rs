@@ -78,7 +78,7 @@ pub(super) fn open_directory(
 /// `tombstones.log`), amortizing directory traversal, `flock`, and `fsync`
 /// across one bounded GC page without weakening `O_NOFOLLOW`/inode checks.
 #[cfg(unix)]
-pub(crate) struct SyncedAppendLog {
+pub struct SyncedAppendLog {
     directory: File,
     file: File,
     buffer: Vec<u8>,

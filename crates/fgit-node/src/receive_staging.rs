@@ -46,7 +46,7 @@ use crate::received_pack::PendingReceivedPack;
 use crate::{NodeRefusal, OneNode, VerifiedFabricPackSource};
 
 /// Bulk import and receive use the same lower bound to avoid tiny segments.
-pub(crate) const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
+pub const SEGMENT_BATCH_MIN_OBJECTS: usize = 64;
 
 /// One receive's staged, synced and unpublished verified objects.
 #[derive(Default)]
@@ -446,7 +446,7 @@ const STAGING_CUSTODY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
 const STAGING_CUSTODY_MAX_BACKOFF: Duration = Duration::from_millis(25);
 const STAGING_CUSTODY_MAX_WAIT: Duration = Duration::from_secs(5);
 
-pub(crate) fn is_staging_custody_busy(error: &StoreRefusal) -> bool {
+pub const fn is_staging_custody_busy(error: &StoreRefusal) -> bool {
     matches!(
         error,
         StoreRefusal::StorageIo {
@@ -465,7 +465,7 @@ pub(crate) fn is_staging_custody_busy(error: &StoreRefusal) -> bool {
 /// promptly on caller cancellation/deadline expiry (`!live()` ->
 /// `RuntimeCheckpointRejected`) or at the bounded `STAGING_CUSTODY_MAX_WAIT`
 /// ceiling (returning the original `WouldBlock` refusal).
-pub(crate) fn retry_while_staging_busy<T, F>(
+pub fn retry_while_staging_busy<T, F>(
     live: &mut F,
     attempt: impl FnMut(&mut F) -> Result<T, NodeRefusal>,
 ) -> Result<T, NodeRefusal>
@@ -475,7 +475,7 @@ where
     retry_while_staging_busy_within(live, STAGING_CUSTODY_MAX_WAIT, attempt)
 }
 
-pub(crate) fn retry_while_staging_busy_within<T, F>(
+pub fn retry_while_staging_busy_within<T, F>(
     live: &mut F,
     max_wait: Duration,
     mut attempt: impl FnMut(&mut F) -> Result<T, NodeRefusal>,

@@ -447,7 +447,7 @@ fn resolve_store_path_without_creating(
             })?
             .join(store_path)
     };
-    let mut existing = abs.clone();
+    let mut existing = abs;
     let mut suffix = Vec::new();
     while !existing.exists() {
         let Some(name) = existing.file_name() else {

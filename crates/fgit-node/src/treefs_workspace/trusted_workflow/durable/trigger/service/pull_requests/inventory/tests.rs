@@ -215,7 +215,7 @@ fn integrity_scope_order_and_initialization_are_independently_validated() {
         )
         .is_err()
     );
-    let mut appended = bytes.clone();
+    let mut appended = bytes;
     appended.insert(appended.len() - 32, 0);
     resign(&mut appended);
     assert!(decode(&appended, &SCOPE, &BINDING, 2, Delivery::Latest).is_err());

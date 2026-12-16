@@ -106,7 +106,7 @@ impl IbltSummary {
     }
 
     #[must_use]
-    pub fn cell_count(&self) -> usize {
+    pub const fn cell_count(&self) -> usize {
         self.cells.len()
     }
 

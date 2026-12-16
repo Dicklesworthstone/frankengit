@@ -246,7 +246,7 @@ impl TrustedWorkflowArtifactConfig {
         Ok(())
     }
 
-    pub(super) fn has_inputs(&self) -> bool {
+    pub(super) const fn has_inputs(&self) -> bool {
         !self.inputs.is_empty() || !self.retained_inputs.is_empty()
     }
 

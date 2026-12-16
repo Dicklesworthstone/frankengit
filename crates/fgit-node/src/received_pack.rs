@@ -35,14 +35,14 @@ use fgit_types::GitOid;
 mod composition;
 mod generated;
 mod hybrid;
-pub(crate) mod persistence;
-pub(crate) mod placement;
+pub mod persistence;
+pub mod placement;
 mod selective;
 mod spans;
 
-pub(crate) use generated::GeneratedPackSelection;
+pub use generated::GeneratedPackSelection;
 pub use hybrid::HybridPackReceipt;
-pub(crate) use hybrid::PartialReceivedPack;
+pub use hybrid::PartialReceivedPack;
 use spans::WireEntry;
 
 const DEFAULT_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -616,7 +616,7 @@ struct Reservation {
 
 /// A pre-allocation charge for one optional import representation. Its private
 /// fields prevent callers from widening the retained raw or metadata bounds.
-pub(crate) struct StreamedCaptureReservation {
+pub struct StreamedCaptureReservation {
     reservation: Reservation,
     raw_bytes: usize,
     objects: usize,
@@ -712,7 +712,7 @@ pub struct ReceivedPackPayload {
 }
 
 impl ReceivedPackPayload {
-    pub(crate) fn receipt(&self) -> &ReceivedPackReceipt {
+    pub(crate) const fn receipt(&self) -> &ReceivedPackReceipt {
         &self.receipt
     }
 

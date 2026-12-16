@@ -8,7 +8,13 @@ use fgit_object_fabric::fabric::ManifestEntry;
 use fgit_raptorq::ProtectedKeyMetadata;
 
 use super::custody::BundleStamp;
-use super::*;
+use super::{
+    AuthenticatedScrubBatch, AuthenticatedScrubTarget, BTreeSet, GitOid, ManifestLimits,
+    NodeRepairCursor, NodeScrubSource, OneNode, PlacementReceipt, ProtectedInventory,
+    RaptorRefusal, RepositoryAuthorityHeadId, ScopedSymbol, ScrubRefusal, SegmentManifest,
+    SegmentManifestId, StorageMaintenanceRefusal, StoreRefusal, hex_encode, sha256_digest,
+    unwrap_protected_bundle,
+};
 
 pub(super) const MAX_PAGE_TARGETS: usize = 512;
 pub(super) const MAX_PAGE_TARGET_BYTES: usize = 8 * 1024 * 1024;
@@ -36,7 +42,7 @@ impl SelectedTarget {
     }
 }
 
-pub(super) fn selection_bytes(targets: &Vec<SelectedTarget>) -> usize {
+pub(super) const fn selection_bytes(targets: &Vec<SelectedTarget>) -> usize {
     targets.capacity() * size_of::<SelectedTarget>()
 }
 

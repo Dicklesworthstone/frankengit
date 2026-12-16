@@ -66,7 +66,7 @@ pub struct TrustedLocalAgentPublicationApproval {
 
 impl TrustedLocalAgentPublicationApproval {
     #[must_use]
-    pub fn new(
+    pub const fn new(
         principal: PrincipalId,
         key: IdempotencyKey,
         independently_approved_binding: [u8; 32],
@@ -169,7 +169,7 @@ pub struct UndispatchedNativeAgentPublication {
 
 impl UndispatchedNativeAgentPublication {
     #[must_use]
-    pub fn binding(&self) -> &RefTransactionBinding {
+    pub const fn binding(&self) -> &RefTransactionBinding {
         self.pending.binding()
     }
 

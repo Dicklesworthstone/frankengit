@@ -78,7 +78,7 @@ fn ids(objects: &[VerifiedReceivedObject]) -> BTreeSet<GitOid> {
     objects.iter().map(|object| object.id).collect()
 }
 
-fn charge(raw_bytes: usize, count: usize) -> usize {
+const fn charge(raw_bytes: usize, count: usize) -> usize {
     ENTRY_OVERHEAD + count * OBJECT_OVERHEAD + raw_bytes
 }
 

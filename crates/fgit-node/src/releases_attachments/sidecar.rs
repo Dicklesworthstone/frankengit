@@ -975,7 +975,7 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    const fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
         match self {
             Self::Object(map) => Some(map),
             _ => None,
@@ -996,14 +996,14 @@ impl JsonValue {
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    const fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Uint(v) => Some(*v),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    const fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(v) => Some(*v),
             _ => None,
@@ -1018,7 +1018,7 @@ struct JsonParser<'a> {
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(text: &'a str) -> Self {
+    const fn new(text: &'a str) -> Self {
         Self {
             text,
             bytes: text.as_bytes(),

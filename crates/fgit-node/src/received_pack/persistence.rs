@@ -33,14 +33,14 @@ const LOCK: &str = "writer.lock";
 
 /// A fingerprint and object hints are not proof of canonical object membership.
 #[derive(Debug)]
-pub(crate) struct Candidate {
+pub struct Candidate {
     pub(crate) bytes: Vec<u8>,
     pub(crate) objects: Vec<VerifiedReceivedObject>,
     pub(crate) sha256: [u8; 32],
 }
 
 #[derive(Debug)]
-pub(crate) struct DurableStore {
+pub struct DurableStore {
     directory: PathBuf,
     binding: [u8; 50],
     format: GitHashAlgorithm,

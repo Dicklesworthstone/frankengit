@@ -148,7 +148,7 @@ impl OneNode {
             .map_err(|e| io_error("configure guarded daemon listener", e))?;
         let mut warmup = crate::upload_visibility::warmup::ProjectionWarmupController::new(vec![
             crate::upload_visibility::warmup::WarmupTarget {
-                config: nodes.config().clone(),
+                config: nodes.config(),
                 lanes: Some(Arc::clone(&nodes)),
                 wire_limits: fgit_wire::WireLimits::default(),
             },

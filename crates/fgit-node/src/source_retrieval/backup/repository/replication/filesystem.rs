@@ -381,7 +381,7 @@ fn scan_body(
         .seek(SeekFrom::Start(0))
         .map_err(|error| format!("replica archive seek: {error}"))?;
     let mut hash = Sha256Hasher::new();
-    let mut buffer = [0; BUFFER_BYTES];
+    let mut buffer = vec![0; BUFFER_BYTES];
     let mut at = 0_u64;
     while at < original.bytes {
         let maximum = (original.bytes - at).min(buffer.len() as u64) as usize;

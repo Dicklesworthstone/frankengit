@@ -164,7 +164,7 @@ fn slow_blob_headers_fund_the_next_read_but_stalled_and_repeated_walks_do_not() 
             .limits_for(BudgetClass::Database)
             .timeout
             .unwrap();
-        deadline.started -= base - Duration::from_secs(1);
+        deadline.started -= base.checked_sub(Duration::from_secs(1)).unwrap();
         deadline
     };
     let running = start();

@@ -566,7 +566,7 @@ impl LocalStore {
         bytes
             .try_reserve_exact(metadata.len() as usize)
             .map_err(|_| invalid("GC grace snapshot allocation refused"))?;
-        let mut chunk = [0; CHUNK_BYTES];
+        let mut chunk = vec![0; CHUNK_BYTES];
         loop {
             checkpoint(live)?;
             let count = file
@@ -726,7 +726,7 @@ fn checkpoint(live: &mut impl FnMut() -> bool) -> Result<(), StorageMaintenanceR
     }
 }
 
-fn invalid(detail: &'static str) -> StorageMaintenanceRefusal {
+const fn invalid(detail: &'static str) -> StorageMaintenanceRefusal {
     StorageMaintenanceRefusal::InvalidQuery(detail)
 }
 

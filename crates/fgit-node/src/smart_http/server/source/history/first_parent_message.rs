@@ -1,6 +1,10 @@
 //! Literal message search over bounded pages of an authenticated first-parent chain.
 
-use super::*;
+use super::{
+    ApiError, BTreeMap, FirstParentMessageOptions, GitHashAlgorithm, LogOptions, OneNode, Output,
+    RepositoryAuthorityHeadId, Selection, check_selection, checkpoint, commit, first_parent,
+    identity, number, quote, take_message,
+};
 use fgit_forge::history::first_parent::message::{
     DEFAULT_MESSAGE_SCAN_LIMIT, FirstParentMessageCursor, FirstParentMessagePage,
 };

@@ -162,7 +162,7 @@ mod tests {
         let expected = identity(b"ci", &prefixes, limits, Some(&original));
         assert_eq!(
             expected,
-            identity(b"ci", &prefixes, limits, Some(&original.clone()))
+            identity(b"ci", &prefixes, limits, Some(&original))
         );
         assert_ne!(expected, identity(b"ci", &prefixes, limits, None));
         for changed in [
@@ -221,7 +221,7 @@ mod tests {
         let expected = identity(b"ci", &prefixes, limits, Some(&original));
         assert_eq!(
             expected,
-            identity(b"ci", &prefixes, limits, Some(&original.clone()))
+            identity(b"ci", &prefixes, limits, Some(&original))
         );
         for changed in [
             config(b"ci/other.yml", "test", 1, 2, b"out", b"prior", 128),

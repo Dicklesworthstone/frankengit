@@ -83,7 +83,7 @@ pub(super) fn copy_ranges(
     after_assembly_reads: u64,
 ) -> Result<(), String> {
     let original = catalog.archive;
-    let mut buffer = [0; BUFFER_BYTES];
+    let mut buffer = vec![0; BUFFER_BYTES];
     for chunk in 0..catalog.count() {
         let start = chunk as u64 * CHUNK_BYTES;
         let end = original.bytes.min(start + CHUNK_BYTES);

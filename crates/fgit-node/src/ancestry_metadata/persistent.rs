@@ -287,14 +287,14 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn format_tag(format: GitHashAlgorithm) -> u8 {
+const fn format_tag(format: GitHashAlgorithm) -> u8 {
     match format {
         GitHashAlgorithm::Sha1 => 1,
         GitHashAlgorithm::Sha256 => 2,
     }
 }
 
-fn format_from_tag(tag: u8) -> Option<GitHashAlgorithm> {
+const fn format_from_tag(tag: u8) -> Option<GitHashAlgorithm> {
     match tag {
         1 => Some(GitHashAlgorithm::Sha1),
         2 => Some(GitHashAlgorithm::Sha256),
@@ -778,7 +778,7 @@ struct CanonicalCommitReader<'a> {
 }
 
 impl<'a> CanonicalCommitReader<'a> {
-    fn new(
+    const fn new(
         source: &'a VerifiedFabricPackSource<'a>,
         format: GitHashAlgorithm,
         closure: &'a BTreeSet<GitOid>,

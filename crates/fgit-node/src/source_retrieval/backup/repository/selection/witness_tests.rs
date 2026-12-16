@@ -294,7 +294,7 @@ fn failed_retention_of_authenticated_higher_evidence_keeps_the_exclusive_lease()
     let fixture = Fixture::new(GitHashAlgorithm::Sha256, b"retention failure is sticky");
     let first = Statement::new(&fixture);
     let original = sign(&fixture, "first", &first);
-    let mut higher = first.clone();
+    let mut higher = first;
     higher.generation += 1;
     let newest = sign(&fixture, "next", &higher);
     let directory = fixture.root.join("witness");

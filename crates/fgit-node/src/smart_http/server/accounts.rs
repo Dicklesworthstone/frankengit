@@ -1692,11 +1692,11 @@ fn read_optional_bounded_body(
 
 /// Parses either a 64-character lowercase hex Ed25519 public key or an OpenSSH
 /// `ssh-ed25519 <base64>[ comment]` public key line.
-pub(crate) fn parse_ed25519_key_input(raw: &str) -> Result<[u8; 32], String> {
+pub fn parse_ed25519_key_input(raw: &str) -> Result<[u8; 32], String> {
     let trimmed = raw.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = [0_u8; 32];
-        for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = hex_nibble(chunk[0]).ok_or_else(|| "invalid hex Ed25519 key".to_owned())?;
             let lo = hex_nibble(chunk[1]).ok_or_else(|| "invalid hex Ed25519 key".to_owned())?;
             out[idx] = (hi << 4) | lo;
@@ -1724,7 +1724,7 @@ pub(crate) fn parse_ed25519_key_input(raw: &str) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -1735,11 +1735,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() > 512 || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || bytes.len() > 512 || !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length".to_owned());
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = (chunk_idx + 1) * 4 == bytes.len();
         let a = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
         let b = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
@@ -1764,7 +1764,7 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn b64_val(b: u8) -> Option<u8> {
+const fn b64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
@@ -1784,7 +1784,7 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
+    const fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
@@ -1855,14 +1855,14 @@ struct JsonParser<'a> {
 }
 
 impl<'a> JsonParser<'a> {
-    fn new(text: &'a str) -> Self {
+    const fn new(text: &'a str) -> Self {
         Self {
             bytes: text.as_bytes(),
             pos: 0,
         }
     }
 
-    fn is_eof(&self) -> bool {
+    const fn is_eof(&self) -> bool {
         self.pos >= self.bytes.len()
     }
 
@@ -2005,7 +2005,7 @@ mod tests {
         blob.extend_from_slice(&raw);
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut b64 = String::new();
-        for chunk in blob.chunks_exact(3) {
+        for chunk in blob.as_chunks::<3>().0 {
             let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
             b64.push(char::from(alphabet[((n >> 18) & 63) as usize]));
             b64.push(char::from(alphabet[((n >> 12) & 63) as usize]));

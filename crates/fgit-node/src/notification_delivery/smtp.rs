@@ -362,10 +362,7 @@ fn write_all_bounded(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
+                ) => {}
             Err(e) => {
                 let verdict = if data_submitted {
                     DeliveryVerdict::AmbiguousTimeout
@@ -444,10 +441,7 @@ fn read_reply(
                         io::ErrorKind::WouldBlock
                             | io::ErrorKind::TimedOut
                             | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
+                    ) => {}
                 Err(e) => {
                     let verdict = if data_submitted {
                         DeliveryVerdict::AmbiguousTimeout

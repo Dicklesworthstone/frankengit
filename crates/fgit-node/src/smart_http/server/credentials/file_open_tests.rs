@@ -44,7 +44,7 @@ impl Drop for Scratch {
     }
 }
 
-fn binding() -> Binding {
+const fn binding() -> Binding {
     Binding {
         tenant: TenantId::from_bytes([1; 16]),
         repository: RepositoryId::from_bytes([2; 16]),

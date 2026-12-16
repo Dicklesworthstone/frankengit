@@ -12,8 +12,8 @@ pub use import::BundleImportObjectPlan;
 pub use import::prepare_full_bundle_fetch_reader;
 #[cfg(test)]
 pub use import::prepare_full_bundle_import_reader;
-pub(crate) use import::prepare_full_bundle_reader_capturing;
-pub(crate) use incremental::prepare_incremental_bundle_reader_capturing;
+pub use import::prepare_full_bundle_reader_capturing;
+pub use incremental::prepare_incremental_bundle_reader_capturing;
 pub use incremental::{BundleOriginalObject, BundleOriginalSource};
 #[cfg(all(test, unix))]
 pub use incremental::{

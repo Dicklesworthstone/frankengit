@@ -35,13 +35,13 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
-pub(crate) mod object_info;
+pub mod object_info;
 mod partial_clone;
 pub use partial_clone::unserved_filter_name;
 mod persistence;
 pub mod shallow;
 pub mod tags;
-pub(crate) mod warmup;
+pub mod warmup;
 
 fn trace_visibility() -> bool {
     std::env::var_os("FGIT_TRACE_UPLOAD_VISIBILITY").as_deref() == Some("1".as_ref())
@@ -113,7 +113,7 @@ struct InFlightSlot {
 }
 
 impl InFlightSlot {
-    fn new(key: StoredKey) -> Self {
+    const fn new(key: StoredKey) -> Self {
         Self {
             key,
             state: Mutex::new(InFlightState::Running),
@@ -202,7 +202,7 @@ enum ProjectionSlot {
 }
 
 impl ProjectionSlot {
-    fn as_ref(&self) -> Option<&Arc<VisibleProjection>> {
+    const fn as_ref(&self) -> Option<&Arc<VisibleProjection>> {
         match self {
             Self::Published(projection) => Some(projection),
             Self::Empty | Self::Retired(_) => None,
@@ -1090,7 +1090,7 @@ impl<S: VisibilitySource> VisibilitySource for HookedVisibilitySource<'_, S> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WarmupOutcome {
+pub enum WarmupOutcome {
     Warmed {
         objects: usize,
         generation: HeadGeneration,
@@ -1581,7 +1581,7 @@ impl VisibilitySource for VerifiedFabricPackSource<'_> {
 /// admitted ID once. Start the per-walk count over on fallback, retaining
 /// actual I/O totals for the operator and the session high-water for credit.
 #[derive(Default)]
-pub(super) struct VisibilityReadCounts {
+pub struct VisibilityReadCounts {
     bodies: Cell<u64>,
     headers: Cell<u64>,
     previous_headers: Cell<u64>,
@@ -2806,7 +2806,7 @@ pub fn bundle_visible_graph_bounded(
 /// silently importing the incremental omitted-closure or upload edge caps.
 /// Root membership, native metadata verification and required edge kinds use
 /// the identical disclosure walker; this does not grant additional roots.
-pub(crate) fn bundle_stream_visible_graph_bounded(
+pub fn bundle_stream_visible_graph_bounded(
     source: &VerifiedFabricPackSource<'_>,
     admitted: &PermittedObjectClosure,
     roots: impl IntoIterator<Item = GitOid>,

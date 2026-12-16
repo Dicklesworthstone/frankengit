@@ -268,7 +268,7 @@ fn missing_or_corrupt_companion_refuses_before_destination_or_verify_scratch() {
     assert!(!request.output.exists());
 
     let bytes = fs::read(&pair.companion).unwrap();
-    let mut changed = bytes.clone();
+    let mut changed = bytes;
     changed[0] ^= 1;
     fs::write(&pair.companion, changed).unwrap();
     let verify_root = scratch.0.join("bad-verify");
@@ -378,7 +378,7 @@ fn optional_lfs_argument_pairs_are_explicit_and_checksum_pins_remain_independent
         ]);
         assert!(parse(&args).is_err());
     }
-    let mut args = base.clone();
+    let mut args = base;
     args.extend([
         "--lfs-archive".into(),
         "source.fglf".into(),

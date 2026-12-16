@@ -375,7 +375,7 @@ impl Drop for ProjectionLease<'_> {
     }
 }
 
-fn is_recoverable_projection_error(error: &InboxError) -> bool {
+const fn is_recoverable_projection_error(error: &InboxError) -> bool {
     match error {
         InboxError::Storage(
             fgit_projection::ProjectionError::Cancelled { .. }

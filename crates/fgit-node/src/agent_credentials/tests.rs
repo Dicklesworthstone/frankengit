@@ -607,7 +607,11 @@ fn authentication_enforces_scope_expiry_binding_request_budgets_and_cancellation
         ("missing-run-deadline", None),
         (
             "expired-run-deadline",
-            Some(Instant::now() - std::time::Duration::from_secs(1)),
+            Some(
+                Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap(),
+            ),
         ),
     ] {
         let unsupported = LoopbackReceiveSession::Authenticated(
@@ -766,7 +770,11 @@ fn adapter_api_keeps_the_original_key_and_only_shortens_request_authority() {
     let original_deadline = run.deadline();
     run.constrain_deadline(original_deadline + std::time::Duration::from_secs(60));
     assert_eq!(run.deadline(), original_deadline);
-    run.constrain_deadline(Instant::now() - std::time::Duration::from_secs(1));
+    run.constrain_deadline(
+        Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap(),
+    );
     assert!(!run.context(&node).is_live());
     assert!(run.check(0, 0).is_err());
     node.shutdown().unwrap();
@@ -812,7 +820,11 @@ fn history_requests_keep_independent_finite_authority_across_reopen_and_revocati
                     if matches!(*error, AdmissionError::AsyncProjectionUnavailable(RefusalCode::CapabilityScopeViolation))
             ));
         }
-        history.constrain_deadline(Instant::now() - std::time::Duration::from_secs(1));
+        history.constrain_deadline(
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
         assert!(!history.context(&node).is_live());
         assert!(history.check(0, 0).is_err());
         node.shutdown().unwrap();
@@ -977,7 +989,11 @@ fn mcp_source_bridge_keeps_verified_scope_namespace_sponsorship_and_deadline() {
         node.object_format = original.object_format;
         source.mcp_source_read_context(&node).unwrap();
 
-        source.constrain_deadline(Instant::now() - std::time::Duration::from_secs(1));
+        source.constrain_deadline(
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
         assert!(matches!(
             source.mcp_source_read_context(&node),
             Err(NodeReceiveTransportRefusal::Admission(error))
@@ -1068,7 +1084,11 @@ fn feedback_requests_preserve_explicit_read_authority_across_reopen_and_revocati
                 Err(NodeReceiveTransportRefusal::Unauthenticated)
             ));
         }
-        feedback.constrain_deadline(Instant::now() - std::time::Duration::from_secs(1));
+        feedback.constrain_deadline(
+            Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
         assert!(!feedback.context(&node).is_live());
         assert!(
             feedback

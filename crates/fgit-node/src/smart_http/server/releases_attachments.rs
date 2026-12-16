@@ -1245,7 +1245,7 @@ fn parse_endpoint_suffix(
                 number: parse_release_num(num)?,
             }),
             ("GET", [num, "assets", raw_name]) => {
-                let name = percent_decode_path(raw_name).map_err(|_| {
+                let name = percent_decode_path(raw_name).map_err(|()| {
                     (
                         Status::BadRequest,
                         "invalid_asset_name",

@@ -29,7 +29,7 @@ pub(super) fn is_route(target: &str) -> bool {
 }
 
 /// Pure read-only archive JSON encoders shared with `crate::account_export`.
-pub(crate) fn encode_discussion_list_page_for_archive(
+pub fn encode_discussion_list_page_for_archive(
     node: &OneNode,
     after: u64,
     limit: u16,
@@ -50,7 +50,7 @@ pub(crate) fn encode_discussion_list_page_for_archive(
     )
 }
 
-pub(crate) fn encode_discussion_history_page_for_archive(
+pub fn encode_discussion_history_page_for_archive(
     node: &OneNode,
     number: fgit_forge::DiscussionNumber,
     after_version: u64,

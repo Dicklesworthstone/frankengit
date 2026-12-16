@@ -111,7 +111,7 @@ impl OneNode {
     }
 }
 
-fn describe(view: &PullRequestView) -> SearchDocument<'_> {
+const fn describe(view: &PullRequestView) -> SearchDocument<'_> {
     SearchDocument {
         number: view.number,
         event: &view.event,

@@ -540,7 +540,9 @@ pub(super) fn branch(
         {
             value
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| {
                     let digit = |byte: u8| {
                         if byte.is_ascii_digit() {

@@ -1,7 +1,7 @@
 //! SSH protocol progress while the authenticated Git service is computing.
 //! Keep application bytes in the session's receive window until Git reads them.
 
-use super::*;
+use super::{BufRead, Read, SessionPhase, SshConnectionState, Write, io};
 
 impl SshConnectionState {
     /// At most one bounded input burst and two nonblocking writes per liveness

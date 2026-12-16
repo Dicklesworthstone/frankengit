@@ -1,7 +1,10 @@
 //! Sponsored candidate construction retains the verified request boundary.
 //! Repository text determines edits, never the authority for executing them.
 
-use super::*;
+use super::{
+    GitOid, MergeMetadata, NodeRequestContext, NodeWorkspaceRefusal, OneNode, PatchLimits,
+    PatchProfile, RefName, WorkspacePatchCandidate,
+};
 use crate::agent_credentials::SourceCandidateRequest;
 
 impl OneNode {

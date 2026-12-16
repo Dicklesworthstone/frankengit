@@ -557,7 +557,7 @@ struct CachingTreeSource<'a, 'b> {
 }
 
 impl<'a, 'b> CachingTreeSource<'a, 'b> {
-    fn new(inner: &'a SelectedSource<'b>, max_blob_bytes: usize) -> Self {
+    const fn new(inner: &'a SelectedSource<'b>, max_blob_bytes: usize) -> Self {
         Self {
             inner,
             max_blob_bytes,

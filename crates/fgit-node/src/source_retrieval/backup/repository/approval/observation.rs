@@ -2,7 +2,11 @@
 //! newer checkpoint remains evidence even if it cannot be used by this attempt.
 //! Only explicit eligibility conversion produces a native recovery approval.
 
-use super::*;
+use super::{
+    ApprovalFlags, Deadline, DigestHasher, Identity, MAX_ENVELOPE_BYTES, MAX_KEY_BYTES,
+    MAX_SIGNED_ARCHIVE_BYTES, Path, PathBuf, Policy, Statement, VerifiedApproval, VerifyingKey,
+    authenticated_statement, binding, hex, public_key, read_control, sha256,
+};
 
 /// The independent trust inputs shared by every supplied candidate. There is
 /// intentionally no approval pathname: the selector supplies each candidate.
@@ -96,7 +100,7 @@ pub(in super::super) struct LoadedApprovalTrust {
 
 impl LoadedApprovalTrust {
     #[cfg(unix)]
-    pub(super) fn policy(&self) -> Policy {
+    pub(super) const fn policy(&self) -> Policy {
         self.policy
     }
 
@@ -200,12 +204,12 @@ pub(in super::super) struct AuthenticatedApprovalObservation {
 }
 
 impl AuthenticatedApprovalObservation {
-    pub(in super::super) fn generation(&self) -> u64 {
+    pub(in super::super) const fn generation(&self) -> u64 {
         self.statement.generation
     }
 
     #[cfg(test)]
-    pub(in super::super) fn artifact_seal(&self) -> Seal {
+    pub(in super::super) const fn artifact_seal(&self) -> Seal {
         Seal {
             digest: self.statement.digest,
             bytes: self.statement.archive_bytes,

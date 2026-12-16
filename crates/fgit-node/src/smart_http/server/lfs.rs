@@ -911,7 +911,7 @@ fn send_download(
         }
         None => (0, size, Status::Success, String::new()),
     };
-    let mut chunk = [0_u8; DOWNLOAD_CHUNK_BYTES];
+    let mut chunk = vec![0_u8; DOWNLOAD_CHUNK_BYTES];
     // The verified reader deliberately exposes no writable descriptor or
     // unchecked seek. Skip under the original operation budget, in bounded
     // chunks, before sending success headers; resume saves network bytes.

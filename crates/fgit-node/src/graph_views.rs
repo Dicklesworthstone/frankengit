@@ -283,7 +283,7 @@ impl GraphViewKind {
         }
     }
 
-    fn builder_profile(self) -> &'static [u8] {
+    const fn builder_profile(self) -> &'static [u8] {
         match self {
             Self::ObjectClosure => b"graph-002-object-closure-v1",
             Self::DecisionLineage => b"graph-003-decision-lineage-v1",
@@ -296,7 +296,7 @@ impl GraphViewKind {
         }
     }
 
-    fn schema_id(self) -> GraphSchemaId {
+    const fn schema_id(self) -> GraphSchemaId {
         let family = match self {
             Self::ObjectClosure => SchemaFamily::from_static("graph-view-002-object-closure"),
             Self::DecisionLineage => SchemaFamily::from_static("graph-view-003-decision-lineage"),
@@ -377,7 +377,7 @@ pub struct GraphViewRequest {
 impl GraphViewRequest {
     /// Construct a bounded read request for `view`.
     #[must_use]
-    pub fn new(view: GraphViewKind, principal: Option<PrincipalId>) -> Self {
+    pub const fn new(view: GraphViewKind, principal: Option<PrincipalId>) -> Self {
         Self {
             view,
             principal,
@@ -778,7 +778,7 @@ struct LabelledGraphAccumulator {
 }
 
 impl LabelledGraphAccumulator {
-    fn new(directed: bool, limits: GraphLimits) -> Self {
+    const fn new(directed: bool, limits: GraphLimits) -> Self {
         Self {
             directed,
             limits,
@@ -2867,7 +2867,7 @@ fn synthetic_genesis_rcr(head: RepositoryAuthorityHeadId) -> RepositoryCommitId 
         DigestAlgorithmId::try_new(2).expect("SHA-256"),
         RepositoryCommitId::DOMAIN_TAG,
         fgit_types::CANONICAL_CODEC_VERSION,
-        hash.bytes().clone(),
+        *hash.bytes(),
     );
     RepositoryCommitId::from_internal_object_id(internal).expect("valid genesis RCR identity")
 }

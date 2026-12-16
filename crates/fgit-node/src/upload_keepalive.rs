@@ -121,7 +121,7 @@ impl<W: UploadResponseWriter + ?Sized> UploadResponseWriter for &mut W {
 /// preparation's result; the beat itself makes that failure visible to
 /// `prepare` (each session abandons its deadline) before returning it. `Err`
 /// means the keepalive thread could not be started and `prepare` did not run.
-pub(crate) fn prepare_with_keepalive<S, E, T>(
+pub fn prepare_with_keepalive<S, E, T>(
     interval: Option<Duration>,
     sink: &mut S,
     mut beat: impl FnMut(&mut S) -> Result<(), E> + Send,

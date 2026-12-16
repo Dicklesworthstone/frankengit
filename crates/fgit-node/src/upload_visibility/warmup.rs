@@ -31,7 +31,7 @@ const EXTERNAL_HEAD_PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const DRAIN_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone)]
-pub(crate) struct WarmupTarget {
+pub struct WarmupTarget {
     pub(crate) config: NodeConfig,
     pub(crate) lanes: Option<Arc<NodeLanes>>,
     pub(crate) wire_limits: WireLimits,
@@ -140,7 +140,7 @@ struct WorkItem {
 
 /// Listener-owned controller that schedules bounded, cancellable warm-up passes
 /// on the listener's own Asupersync runtime.
-pub(crate) struct ProjectionWarmupController {
+pub struct ProjectionWarmupController {
     targets: Vec<TrackedTarget>,
     cancel: Arc<AtomicBool>,
     active_task: Option<ActiveWarmup>,

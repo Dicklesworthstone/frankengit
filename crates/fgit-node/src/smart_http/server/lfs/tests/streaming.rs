@@ -15,7 +15,7 @@ impl Read for Generated {
 
 fn generated_object(size: u64) -> LfsObject {
     let mut hash = Sha256Hasher::new();
-    let chunk = [0x6d; DOWNLOAD_CHUNK_BYTES];
+    let chunk = vec![0x6d; DOWNLOAD_CHUNK_BYTES];
     let mut remaining = size;
     while remaining != 0 {
         let count = chunk.len().min(remaining as usize);

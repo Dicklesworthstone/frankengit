@@ -202,7 +202,7 @@ impl AccountPlaneIntent {
     }
 }
 
-fn check_length(observed: usize) -> Result<(), PlaneChannelRefusal> {
+const fn check_length(observed: usize) -> Result<(), PlaneChannelRefusal> {
     if observed > MAX_INTENT_BODY_BYTES {
         Err(PlaneChannelRefusal::OversizedBody {
             observed,

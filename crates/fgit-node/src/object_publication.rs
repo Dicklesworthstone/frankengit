@@ -41,7 +41,7 @@ pub(crate) use fence::{ObjectPublicationFenceRefusal, ObjectPublicationLease};
 
 /// One projection's lease and the exact node-owned physical storage it protects.
 #[derive(Debug)]
-pub(crate) struct PublicationCustody<'node> {
+pub struct PublicationCustody<'node> {
     node: &'node OneNode,
     lease: Option<ObjectPublicationLease>,
     // This is safe to reuse only while this exact lease still excludes GC.

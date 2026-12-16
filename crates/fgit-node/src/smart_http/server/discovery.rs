@@ -624,7 +624,7 @@ fn append(body: &mut String, text: &str, maximum: usize) -> Result<(), Status> {
     Ok(())
 }
 
-fn error_code(status: Status) -> &'static str {
+const fn error_code(status: Status) -> &'static str {
     match status {
         Status::Unauthorized => "authentication_required",
         Status::Forbidden => "read_scope_required",

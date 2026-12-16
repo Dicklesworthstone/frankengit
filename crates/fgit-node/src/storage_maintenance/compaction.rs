@@ -155,7 +155,7 @@ pub struct NodeCompactionReport {
     pub segment_manifests: Vec<SegmentManifestId>,
 }
 
-fn tier1_limits(base: &SegmentLimits) -> SegmentLimits {
+const fn tier1_limits(base: &SegmentLimits) -> SegmentLimits {
     SegmentLimits {
         max_segment_bytes: TIER1_MAX_SEGMENT_BYTES,
         max_records: COMPACTED_MAX_RECORDS,
@@ -166,7 +166,7 @@ fn tier1_limits(base: &SegmentLimits) -> SegmentLimits {
     }
 }
 
-fn tier2_limits(base: &SegmentLimits) -> SegmentLimits {
+const fn tier2_limits(base: &SegmentLimits) -> SegmentLimits {
     SegmentLimits {
         max_segment_bytes: COMPACTED_MAX_SEGMENT_BYTES,
         max_records: TIER2_MAX_RECORDS,

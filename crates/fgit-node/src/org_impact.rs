@@ -2203,7 +2203,7 @@ fn parse_hex_32(hex: &str) -> Result<[u8; 32], String> {
         ));
     }
     let mut out = [0_u8; 32];
-    for (idx, chunk) in raw.chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         out[idx] = (hi << 4) | lo;

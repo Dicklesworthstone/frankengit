@@ -299,7 +299,7 @@ impl VerifiedApproval {
         self.check_current()
     }
 
-    pub(super) fn artifact_seal(&self) -> Seal {
+    pub(super) const fn artifact_seal(&self) -> Seal {
         Seal {
             digest: self.statement.digest,
             bytes: self.statement.archive_bytes,

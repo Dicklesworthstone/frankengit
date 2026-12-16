@@ -956,7 +956,7 @@ fn predict_authority_db_bytes(
     Ok(AUTHORITY_DB_BASE_BYTES.saturating_add(dynamic_bytes))
 }
 
-fn predict_derived_index_bytes(tip: TipTreeStats, commits: u64) -> u64 {
+const fn predict_derived_index_bytes(tip: TipTreeStats, commits: u64) -> u64 {
     let lexical = tip
         .indexable_tip_bytes
         .saturating_mul(DERIVED_INDEX_DENSITY_NUM)

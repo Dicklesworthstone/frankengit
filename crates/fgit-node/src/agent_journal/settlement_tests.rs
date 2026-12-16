@@ -225,7 +225,7 @@ fn decide(
             repository_commit_id: rcr,
         },
     };
-    outcomes.push((tx_id, terminal.clone()));
+    outcomes.push((tx_id, terminal));
     let outcome_root = outcome_index_root(outcomes).unwrap();
     let batch = RepositoryDecisionBatchBody {
         repository_id: REPOSITORY,
@@ -235,7 +235,7 @@ fn decide(
         decisions: vec![RepositoryDecision {
             tx_id,
             decision_sequence: sequence,
-            outcome: terminal.outcome.clone(),
+            outcome: terminal.outcome,
         }],
         committed_rcrs: vec![record],
         resulting_ref_root: previous.ref_root,
@@ -587,7 +587,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn put_if_absent(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
         body: &[u8],
     ) -> impl Future<Output = Result<PutOutcome, AuthorityFailure>> + Send {
@@ -597,7 +597,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn read_immutable(
         &self,
-        _: &(),
+        (): &(),
         key: &ImmutableKey,
     ) -> impl Future<Output = Result<ImmutableRead, AuthorityFailure>> + Send {
         ready(self.inner.read_immutable(key))
@@ -605,7 +605,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn initialize_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         generation: HeadGeneration,
         body: &[u8],
@@ -616,7 +616,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn read_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
     ) -> impl Future<Output = Result<HeadRead, AuthorityFailure>> + Send {
         ready(self.inner.read_head(key))
@@ -624,7 +624,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn compare_exchange_head(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
@@ -639,7 +639,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn publish_head_with_outcomes(
         &self,
-        _: &(),
+        (): &(),
         key: &HeadKey,
         expected: AuthorityVersionToken,
         generation: HeadGeneration,
@@ -656,7 +656,7 @@ impl AsyncAuthorityStore for AsyncView<'_> {
 
     fn authenticate_head_receipt(
         &self,
-        _: &(),
+        (): &(),
         receipt: &HeadReadReceipt,
     ) -> impl Future<Output = Result<AuthenticatedHead, AuthorityFailure>> + Send {
         ready(self.inner.authenticate_head_receipt(receipt))

@@ -22,7 +22,7 @@ pub const MAX_RECEIVE_BLOB_BYTES: usize = 1 << 30;
 
 /// The per-type object bounds of a receive validator under the ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ReceiveBlobCeiling {
+pub struct ReceiveBlobCeiling {
     /// The largest blob body admitted, exactly as the operator selected it.
     pub(crate) blob: usize,
     /// The largest commit, tree or tag body admitted: the node's buffered
@@ -33,10 +33,7 @@ pub(crate) struct ReceiveBlobCeiling {
 /// The receive limits a node serves: the configured envelope with its
 /// per-object pack bound widened to `blob`, when one is selected. Applied at
 /// open, so the result does not depend on the order of the receive setters.
-pub(crate) fn widened_receive_limits(
-    mut limits: ReceiveLimits,
-    blob: Option<usize>,
-) -> ReceiveLimits {
+pub fn widened_receive_limits(mut limits: ReceiveLimits, blob: Option<usize>) -> ReceiveLimits {
     if let Some(blob) = blob {
         limits.pack.max_object_bytes = limits.pack.max_object_bytes.max(blob);
     }
@@ -151,7 +148,7 @@ mod tests {
         assert_eq!(widened.pack.max_object_bytes, 96 * MIB);
         assert_eq!(widened.pack.max_input_bytes, 512 * MIB);
         assert_eq!(widened.pack.max_total_expanded_bytes, 4096 * MIB);
-        let mut expected = before.git_daemon_receive_limits.clone();
+        let mut expected = before.git_daemon_receive_limits;
         expected.pack.max_object_bytes = 96 * MIB;
         assert_eq!(widened, expected);
 

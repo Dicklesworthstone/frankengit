@@ -497,7 +497,7 @@ impl Grant {
     /// canonically `Public` repository. Carries zero write, receive, outcomes,
     /// candidate, publish, landing, or administrative scopes.
     #[must_use]
-    pub(super) fn public_anonymous_read() -> Self {
+    pub(super) const fn public_anonymous_read() -> Self {
         Self {
             principal: Self::PUBLIC_ANONYMOUS_PRINCIPAL,
             scopes: Scopes::public_read_only(),

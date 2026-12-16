@@ -310,7 +310,11 @@ fn sponsored_object_proofs_keep_exact_egress_deadline_and_current_revocation_bou
         .status,
         Status::Timeout
     );
-    request.constrain_deadline(std::time::Instant::now() - Duration::from_secs(1));
+    request.constrain_deadline(
+        std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap(),
+    );
     assert_eq!(
         execute(Some(&request), MAXIMUM as u64)
             .err()

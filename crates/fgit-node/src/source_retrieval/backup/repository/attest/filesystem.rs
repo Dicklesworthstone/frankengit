@@ -191,7 +191,7 @@ impl Stage {
 
     /// Native composition may stream into this same owned descriptor. The
     /// caller must verify its artifact before publication.
-    pub(in super::super) fn file(&mut self) -> &mut File {
+    pub(in super::super) const fn file(&mut self) -> &mut File {
         &mut self.file
     }
 

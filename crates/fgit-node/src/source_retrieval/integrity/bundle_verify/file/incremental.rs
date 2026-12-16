@@ -93,7 +93,7 @@ impl IncrementalBundleImportPlan {
         self.objects.original_bytes
     }
 
-    pub(crate) fn take_received_pack(&mut self) -> Option<PlacementBoundPack> {
+    pub(crate) const fn take_received_pack(&mut self) -> Option<PlacementBoundPack> {
         self.capture.take()
     }
 
@@ -196,7 +196,7 @@ pub fn prepare_incremental_bundle_fetch_reader<R: Read + Seek>(
 
 /// Preserve original-only prerequisite verification and selected-upload scope
 /// while allowing the node to retain a bounded, placement-gated representation.
-pub(crate) fn prepare_incremental_bundle_reader_capturing<R: Read + Seek>(
+pub fn prepare_incremental_bundle_reader_capturing<R: Read + Seek>(
     input: &mut R,
     expected_format: GitHashAlgorithm,
     scratch_path: &Path,

@@ -21,7 +21,7 @@ pub use merge_prepare::{
     MAX_BATCH_COMMIT_DIFFS, NodeBrowseApiRefusal, PreparedQueuePrefixBundle, QueuePrefixEntry,
     SourceBlobsOptions, SourceBlobsReport, SourceBrowseAnchor,
 };
-pub(crate) mod native_merge;
+pub mod native_merge;
 mod outbox_delivery;
 pub use outbox_delivery::RetiredForgeDeliveryReceipt;
 mod patch;
@@ -39,7 +39,7 @@ mod protection;
 mod publication;
 mod pull_request;
 mod queue;
-pub(crate) mod read_refusal;
+pub mod read_refusal;
 mod review_dismissal;
 pub use discussions::DiscussionReadRefusal;
 pub use events::{ForgeEventDisclosureProfile, ForgeEventReadGrants};

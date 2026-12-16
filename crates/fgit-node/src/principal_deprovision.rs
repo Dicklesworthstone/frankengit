@@ -331,7 +331,7 @@ fn derive_sub_session(
         .expect("64-byte lowercase hex digest is always a valid IdempotencyKey");
     LoopbackReceiveSession::Authenticated(
         AuthenticatedReceiveSession::new(authenticated.principal_id(), key)
-            .with_authentication(authenticated.authentication().clone()),
+            .with_authentication(authenticated.authentication()),
     )
 }
 

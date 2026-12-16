@@ -477,7 +477,7 @@ impl OneNode {
     }
 }
 
-fn fetch_refusal(reason: fetch::Refusal) -> LooseGitImportRefusal {
+const fn fetch_refusal(reason: fetch::Refusal) -> LooseGitImportRefusal {
     LooseGitImportRefusal::Fetch {
         reason: reason.reason(),
         code: reason.code(),

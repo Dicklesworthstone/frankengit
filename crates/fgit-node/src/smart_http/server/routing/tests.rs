@@ -204,7 +204,7 @@ fn live_reload_refuses_during_shutdown_and_serializes_valid_and_invalid_reloads(
         let repo = RepositoryId::from_bytes([0x22; 16]);
         let principal = PrincipalId::from_bytes([0x44; 16]);
         let root = scratch.join(name);
-        let cfg = crate::NodeConfig::new(root.clone(), tenant, repo)
+        let cfg = crate::NodeConfig::new(root, tenant, repo)
             .with_object_format(GitHashAlgorithm::Sha1)
             .with_worker_threads(2);
         let (mut node, _) = OneNode::init(cfg).unwrap();
@@ -256,7 +256,7 @@ fn live_reload_refuses_during_shutdown_and_serializes_valid_and_invalid_reloads(
     let step_srv = Arc::clone(&reload_step);
     let done_srv = Arc::clone(&reload_done);
     let route_a_clone = route_a.clone();
-    let route_b_clone = route_b.clone();
+    let route_b_clone = route_b;
 
     let server_thread = std::thread::spawn(move || {
         let res = node_a.serve_http_repositories_until_stopped_with_reload(

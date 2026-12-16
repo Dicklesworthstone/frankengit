@@ -283,7 +283,7 @@ fn full_semantics_and_bindings_cannot_be_rewritten_under_an_original_key_or_ack(
     length_bomb[first_field..first_field + 4].fill(0xff);
     repair_checksum(&mut length_bomb);
     assert!(Attempt::decode(&node, refresher, identity, &original.name(), &length_bomb,).is_err());
-    let mut trailing = bytes.clone();
+    let mut trailing = bytes;
     trailing.insert(trailing.len() - 32, 0);
     repair_checksum(&mut trailing);
     assert!(Attempt::decode(&node, refresher, identity, &original.name(), &trailing).is_err());

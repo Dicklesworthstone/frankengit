@@ -120,7 +120,7 @@ fn sponsored_http_history_routes_require_their_independent_scope_in_both_formats
             match action {
                 "log" => assert_eq!(rows(field(&value, "commits")).len(), 1),
                 "blame" => {
-                    assert_eq!(field(&value, "content_hex"), &Value::String(hex(SOURCE)))
+                    assert_eq!(field(&value, "content_hex"), &Value::String(hex(SOURCE)));
                 }
                 "historical-tree" | "historical-blob" => {
                     assert_eq!(
@@ -274,7 +274,11 @@ fn sponsored_http_history_output_limits_and_original_request_deadlines_are_retai
             Status::TooLarge,
             "{action}"
         );
-        request.constrain_deadline(std::time::Instant::now() - Duration::from_secs(1));
+        request.constrain_deadline(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap(),
+        );
         assert!(
             execute(&request.authenticated_session(), MAXIMUM as u64).is_err(),
             "{action}"

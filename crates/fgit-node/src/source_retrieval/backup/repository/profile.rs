@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn later_phases_receive_only_the_original_deadlines_remaining_time() {
         let deadline = Deadline {
-            started: Instant::now() - Duration::from_secs(2),
+            started: Instant::now().checked_sub(Duration::from_secs(2)).unwrap(),
             timeout: Duration::from_secs(5),
         };
         let remaining = deadline.remaining().unwrap();
@@ -150,7 +150,7 @@ mod tests {
         assert!(remaining > Duration::ZERO);
         assert!(deadline.remaining().unwrap() <= remaining);
         let expired = Deadline {
-            started: Instant::now() - Duration::from_secs(5),
+            started: Instant::now().checked_sub(Duration::from_secs(5)).unwrap(),
             timeout: Duration::from_secs(5),
         };
         assert!(expired.remaining().is_err());

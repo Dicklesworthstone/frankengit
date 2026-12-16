@@ -20,7 +20,7 @@ use crate::OneNode;
 // Covers the cache entry, its scope, Arc allocations, and allocator bookkeeping.
 // The owned path allocation and the index's actual capacity are additional.
 const ENTRY_OVERHEAD: usize = 4096;
-pub(crate) const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 struct Entry {
@@ -53,7 +53,7 @@ impl Entry {
 /// the configured allowance bounds cache custody, not total process RSS.
 /// Poisoned or contended cache locks are misses. No lock spans storage I/O.
 #[derive(Debug)]
-pub(crate) struct EventHistoryIndexCache {
+pub struct EventHistoryIndexCache {
     max_bytes: usize,
     entry: Mutex<Option<Entry>>,
     #[cfg(test)]
@@ -65,7 +65,7 @@ pub(crate) struct EventHistoryIndexCache {
 }
 
 impl EventHistoryIndexCache {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    pub(crate) const fn new(max_bytes: usize) -> Self {
         Self {
             max_bytes,
             entry: Mutex::new(None),
@@ -125,7 +125,7 @@ impl EventHistoryIndexCache {
         Some(Arc::clone(&entry.index))
     }
 
-    pub(crate) fn record_hit(&self) {
+    pub(crate) const fn record_hit(&self) {
         #[cfg(test)]
         self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

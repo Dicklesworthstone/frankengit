@@ -57,7 +57,7 @@ struct Location {
     physical: PathBuf,
 }
 
-pub(crate) struct Separation {
+pub struct Separation {
     source: Location,
     lfs_source: Option<Location>,
     others: Vec<Location>,

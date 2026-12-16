@@ -447,11 +447,11 @@ fn read_dead_letter_file(path: &Path) -> Result<Vec<NotificationDeadLetterEntry>
 }
 
 fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err("odd hex length in notification store".into());
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.as_bytes().chunks_exact(2) {
+    for pair in raw.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| "non-UTF-8 hex")?;
         let byte = u8::from_str_radix(s, 16).map_err(|_| "invalid hex byte")?;
         out.push(byte);

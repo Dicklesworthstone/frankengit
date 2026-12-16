@@ -497,7 +497,7 @@ fn canonical_agent_http_metadata_scope_revocation_and_original_outcome_provenanc
     // state. Subsequent connections must observe revocation, never a cache or
     // the colliding local-file principal. A replacement authenticates the same
     // agent but recovery still returns the original write's entire witness.
-    let node = reopen(config.clone());
+    let node = reopen(config);
     credential(
         &node,
         &AgentCredentialCommand {

@@ -6,10 +6,10 @@
 use std::cell::Cell;
 use std::io::{self, Read};
 
-pub(crate) const BUFFER_BYTES: usize = 64 * 1024;
+pub const BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
-pub(crate) enum ReadFailure {
+pub enum ReadFailure {
     Io(io::Error),
     Gate(String),
 }
@@ -23,7 +23,7 @@ impl ReadFailure {
     }
 }
 
-pub(crate) struct ReadBudget {
+pub struct ReadBudget {
     maximum: u64,
     bytes: Cell<u64>,
     calls: Cell<u64>,
@@ -31,7 +31,7 @@ pub(crate) struct ReadBudget {
 }
 
 impl ReadBudget {
-    pub(crate) fn new(maximum: u64) -> Self {
+    pub(crate) const fn new(maximum: u64) -> Self {
         Self {
             maximum,
             bytes: Cell::new(0),
@@ -40,15 +40,15 @@ impl ReadBudget {
         }
     }
 
-    pub(crate) fn remaining(&self) -> u64 {
+    pub(crate) const fn remaining(&self) -> u64 {
         self.maximum.saturating_sub(self.bytes.get())
     }
 
-    pub(crate) fn bytes_read(&self) -> u64 {
+    pub(crate) const fn bytes_read(&self) -> u64 {
         self.bytes.get()
     }
 
-    pub(crate) fn read_calls(&self) -> u64 {
+    pub(crate) const fn read_calls(&self) -> u64 {
         self.calls.get()
     }
 

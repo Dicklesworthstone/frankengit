@@ -941,7 +941,7 @@ impl OneNode {
                 peer_alive,
             )
             .inspect_err(|refusal| {
-                self.report_upload_preflight_refusal(refusal, writer, &limits, deadline)
+                self.report_upload_preflight_refusal(refusal, writer, &limits, deadline);
             })?;
         let repository = disclosure.repository();
         let advertised_capabilities =

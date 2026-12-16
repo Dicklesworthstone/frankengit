@@ -18,7 +18,7 @@ pub(super) struct WireEntry {
     pub(super) kind: EntryKind,
 }
 
-pub(super) fn kind_code(kind: EntryKind) -> u8 {
+pub(super) const fn kind_code(kind: EntryKind) -> u8 {
     match kind {
         EntryKind::Commit => 1,
         EntryKind::Tree => 2,
