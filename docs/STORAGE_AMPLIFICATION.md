@@ -71,6 +71,8 @@ The `scripts/e2e/suites/storage/estimate_footprint.sh` suite uses the same verif
 
 Omit `ESTIMATE_REPOS` to run all 12 repositories. For a focused check, include both an admitted repository and the above-limit input, for example `ESTIMATE_REPOS=thiserror,asupersync`. The same error bounds and refusal checks apply to the selection.
 
+The suite supplies its 1,800-second per-command deadline to native estimation, import and indexing. The index command takes the global flag before `index`. Without it the database budget can cancel a large build after 15 seconds. A cancellation stops the run, even if the process exits within the outer deadline.
+
 ## 2. Baseline Results (`c9fec6f14`)
 
 All 12 manifest rows plus the combined `many_small_repositories_set` aggregate row are recorded in [`docs/evidence/amplification-ladder-2026-12-10.ndjson`](evidence/amplification-ladder-2026-12-10.ndjson):

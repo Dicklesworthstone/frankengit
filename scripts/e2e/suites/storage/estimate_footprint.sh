@@ -119,6 +119,8 @@ TENANT = "11" * 16
 REPO_ID = "22" * 16
 PRINCIPAL = "33" * 16
 DEFAULT_INDEX_NAME = "genesis"
+MEASUREMENT_TIMEOUT_SECS = 1800
+NATIVE_TIMEOUT = ("--timeout-secs", str(MEASUREMENT_TIMEOUT_SECS))
 
 REQUIRED_LOG_FIELDS = (
     "sha",
@@ -164,9 +166,9 @@ def pct_error(predicted: int, actual: int) -> float:
     return round(abs(predicted - actual) * 100.0 / actual, 4)
 
 
-def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 1800) -> tuple[subprocess.CompletedProcess[str], int]:
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess[str], int]:
     t0 = time.monotonic()
-    result = al.capture(cmd, env=env, timeout=timeout, terminate_grace=5)
+    result = al.capture(cmd, env=env, timeout=MEASUREMENT_TIMEOUT_SECS, terminate_grace=5)
     proc = subprocess.CompletedProcess(cmd, result.returncode, result.stdout.decode(), result.stderr.decode())
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return proc, elapsed_ms
@@ -238,7 +240,7 @@ for row in ladder:
     if row == readonly_row:
         ro_source_base = mirror
 
-    est_proc, est_ms = run_cmd([FG_BIN, "estimate", str(mirror), "--json"])
+    est_proc, est_ms = run_cmd([FG_BIN, "estimate", str(mirror), "--json", *NATIVE_TIMEOUT])
     if est_proc.returncode != 0:
         raise RuntimeError(
             f"fg estimate failed on {repo} (rc={est_proc.returncode}): {est_proc.stderr}"
@@ -288,6 +290,7 @@ for row in ladder:
                 PRINCIPAL,
                 f"est-{repo}",
                 str(mirror),
+                *NATIVE_TIMEOUT,
                 "--max-expanded-mib",
                 "16384",
                 "--json",
@@ -303,6 +306,9 @@ for row in ladder:
         idx_proc, idx_ms = run_cmd(
             [
                 FG_BIN,
+                # The index CLI takes a global deadline. Without it the
+                # database class can cancel the build after just 15 seconds.
+                *NATIVE_TIMEOUT,
                 "index",
                 str(storage_root),
                 TENANT,
@@ -313,11 +319,14 @@ for row in ladder:
                 DEFAULT_INDEX_NAME,
             ]
         )
-        index_outcome, reason, coverage = al.index_result(idx_proc, commit)
+        try:
+            index_outcome, reason, coverage = al.index_result(idx_proc, commit)
+        except al.LadderError as error:
+            raise RuntimeError(f"index on {repo} after {idx_ms}ms: {error}") from error
         if coverage is None:
             raise RuntimeError(f"fg index build refused on {repo}: {reason}")
         post_idx_measured, audit = al.audited_storage(
-            row, Path(FG_BIN), storage_root, obj_count, expanded_bytes, 1800,
+            row, Path(FG_BIN), storage_root, obj_count, expanded_bytes, MEASUREMENT_TIMEOUT_SECS,
             json.loads(idx_proc.stdout)["snapshot_token"],
         )
         sources[repo].update(source_audit=audit, index_outcome=index_outcome, index_coverage=coverage)
@@ -417,6 +426,7 @@ for row in ladder:
                 PRINCIPAL,
                 f"est-overbound-{repo}",
                 str(mirror),
+                *NATIVE_TIMEOUT,
                 "--max-expanded-mib",
                 "16384",
                 "--json",
@@ -484,7 +494,7 @@ try:
     chmod_tree(ro_tmp, add_write=False)
     ro_env = dict(os.environ)
     ro_env["TMPDIR"] = str(ro_tmp)
-    ro_proc, ro_elapsed_ms = run_cmd([FG_BIN, "estimate", str(ro_source), "--json"], env=ro_env)
+    ro_proc, ro_elapsed_ms = run_cmd([FG_BIN, "estimate", str(ro_source), "--json", *NATIVE_TIMEOUT], env=ro_env)
     ro_rc = ro_proc.returncode
     if ro_rc == 0:
         ro_parsed = json.loads(ro_proc.stdout)
@@ -608,6 +618,7 @@ summary = {
     "oracle_pin_matched": matched,
     "git_provenance": oracle.identity,
     "fg_sha256": binary_sha256,
+    "measurement_timeout_secs": MEASUREMENT_TIMEOUT_SECS,
     "dirty": dirty,
     "sources": sources,
     "readonly_repo": readonly_row.repo,
