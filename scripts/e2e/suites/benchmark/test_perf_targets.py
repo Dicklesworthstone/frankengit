@@ -54,13 +54,13 @@ class PerfTargetsUnitTests(unittest.TestCase):
         paired = dict(http_bytes=10000, requests_detail=requests)
         natural = dict(http_bytes=12000, requests_detail=[requests[0], dict(requests[1], request_bytes=55)])
         observation = dict(fg=served, upstream=natural, upstream_same_requests=paired)
-        self.assertEqual(pt.paired_clone_percent(observation), Fraction(16001, 100))
+        self.assertEqual(pt.paired_upload_percent(observation), Fraction(16001, 100))
         for altered in ([], requests[:1], requests[::-1], natural["requests_detail"],
                         [requests[0], dict(requests[1], request_sha256="c"*64)],
                         [requests[0], dict(requests[1], protocol="version=1")]):
             paired["requests_detail"] = altered
             with self.assertRaises(transport.Incomplete):
-                pt.paired_clone_percent(observation)
+                pt.paired_upload_percent(observation)
 
     def test_both_histories_use_the_recorded_bytes_and_regular_file_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -130,6 +130,24 @@ class PerfTargetsUnitTests(unittest.TestCase):
                             clone.replace(remote, remote.replace(tip, "b" * width))):
                 with self.subTest(changed=changed), self.assertRaises(transport.Incomplete):
                     pt.check_corpus_refs(changed, tip, cloned=True)
+
+    def test_fetch_updates_only_remote_tracking_refs_and_requires_exact_objects(self):
+        for width in (40, 64):
+            base, tip, tree, other = (c * width for c in "abcd")
+            refs = (f"HEAD\t{base}\trefs/heads/main\nrefs/heads/main\t{base}\t\n"
+                    f"refs/remotes/origin/HEAD\t{tip}\trefs/remotes/origin/main\n"
+                    f"refs/remotes/origin/main\t{tip}\t\n")
+            expected = {base, tip, tree}
+            pt.check_client_history(refs, expected.copy(), tip, expected, local_tip=base)
+            for changed in (refs.replace(tip, base), refs.replace(base, tip),
+                            refs + f"refs/remotes/origin/additional\t{other}\t\n",
+                            refs.replace("origin/HEAD", "origin/alias"),
+                            refs.replace("origin/main\n", "origin/other\n")):
+                with self.subTest(changed=changed), self.assertRaisesRegex(transport.Incomplete, "refs"):
+                    pt.check_client_history(changed, expected, tip, expected, local_tip=base)
+            for wrong in ({base, tip}, expected | {other}, {base, tip, other}):
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(transport.Incomplete, "objects"):
+                    pt.check_client_history(refs, wrong, tip, expected, local_tip=base)
 
     def test_restored_clone_binds_main_writer_tips_and_reachable_objects(self):
         tip, a, b, tree = (c * 40 for c in "abcd")
@@ -522,6 +540,21 @@ class PerfTargetsUnitTests(unittest.TestCase):
                              ("repository_changed", True), ("node_closed", False)):
             with self.subTest(field=field), self.assertRaises(transport.Incomplete):
                 pt.check_import_integrity(receipt | {field: wrong}, "repo", 151, 264694)
+
+    def test_post_push_audit_requires_the_correct_hash_domain_and_full_graph(self):
+        for fmt, refs in (("sha1", 5), ("sha256", 1)):
+            receipt = dict(type="repository_fsck", schema_version=1, scope="authority_selected_objects",
+                           tenant_id=pt.TENANT_HEX, repository_id="pushed", object_format=fmt,
+                           objects_verified=201, payload_bytes_verified=280001, references_checked=refs,
+                           complete=True, object_graph_verified=True, head_revalidated=True,
+                           repository_changed=False, node_closed=True)
+            pt.check_fsck(receipt, "push", "pushed", 201, 280001, refs, object_format=fmt)
+            for wrong in ({"object_format": "sha1" if fmt == "sha256" else "sha256"},
+                          {"objects_verified": 200}, {"references_checked": refs + 1},
+                          {"payload_bytes_verified": 280002}, {"node_closed": False},
+                          {"object_graph_verified": False}, {"complete": 1}):
+                with self.subTest(wrong=wrong), self.assertRaises(transport.Incomplete):
+                    pt.check_fsck(receipt | wrong, "push", "pushed", 201, 280001, refs, object_format=fmt)
 
     def test_prediction_must_describe_the_measured_corpus(self):
         estimate = dict(schema="frankengit.estimate.v1", schema_version=1, object_format="sha1",
