@@ -12,9 +12,20 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        let base = {
+            let env_tmp = std::env::temp_dir();
+            // Unix domain socket paths are capped at SUN_LEN (~108 bytes including
+            // NUL); fall back to `/tmp` if TMPDIR leaves too little headroom for
+            // `fg-tk-<pid>-<n>/tk`.
+            if env_tmp.as_os_str().len() > 80 {
+                PathBuf::from("/tmp")
+            } else {
+                env_tmp
+            }
+        };
         for _ in 0..128 {
-            let path = std::env::temp_dir().join(format!(
-                "fg-http-token-open-{}-{}",
+            let path = base.join(format!(
+                "fg-tk-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed),
             ));
@@ -28,7 +39,7 @@ impl Scratch {
     }
 
     fn path(&self) -> PathBuf {
-        self.0.join("token")
+        self.0.join("tk")
     }
 }
 
