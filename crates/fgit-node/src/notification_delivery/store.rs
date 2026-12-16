@@ -4,6 +4,7 @@
 //! SMTP auth secrets and push-digest HMAC keys are stored here), atomic temp
 //! writes with `sync_all`, and directory fsync. Never acts as repository authority.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,8 +14,8 @@ use std::time::Duration;
 use fgit_crypto::lowercase_hex;
 use fgit_forge::notification_delivery::{
     NotificationChannel, NotificationDeadLetterEntry, NotificationDeliveryMode,
-    NotificationRouteId, NotificationRouteRegistration, PushDigestConfig, SmtpAuthCredentials,
-    SmtpRelayConfig, SmtpRelayParams, ValidatedEmailAddress,
+    NotificationDeliveryRefusal, NotificationRouteId, NotificationRouteRegistration,
+    PushDigestConfig, SmtpAuthCredentials, SmtpRelayConfig, SmtpRelayParams, ValidatedEmailAddress,
 };
 use fgit_forge::webhook::{SsrfPolicy, WebhookRetrySchedule, WebhookSecret};
 use fgit_types::{AsciiSlug, Digest, DigestAlgorithmId, DigestBytes, PrincipalId};
@@ -51,26 +52,38 @@ impl NotificationRouteStore {
     }
 
     /// Registers or replaces a validated outbound notification route.
+    /// If a saved SMTP relay fails current address policy, only replacement
+    /// of a blocked SMTP route for its original recipient is permitted.
     pub fn register(&self, reg: NotificationRouteRegistration) -> Result<(), String> {
         reg.validate().map_err(|e| e.to_string())?;
         ensure_private_dir(&self.dir)?;
         let _lock = acquire_sidecar_lock(&self.dir.join(".routes.v1.lock"))?;
         let path = self.dir.join("routes.v1");
         let mut records = read_route_file(&path)?;
-        if let Some(slot) = records.iter_mut().find(|r| r.id == reg.id) {
-            *slot = reg;
-        } else {
-            if records.len() >= MAX_RECORDS {
-                return Err(format!(
-                    "notification route store exceeds {MAX_RECORDS} routes"
-                ));
+        if let Some(blocked) = records.values().find_map(|row| row.as_ref().err()) {
+            let repairing = matches!(
+                records.get(&reg.id),
+                Some(Err(old)) if old.recipient == reg.recipient
+                    && matches!(&reg.channel, NotificationChannel::SmtpEmail(_))
+            );
+            if !repairing {
+                return Err(blocked.refusal());
             }
-            records.push(reg);
         }
-        records.sort_by_key(|r| r.id);
+        if records.len() >= MAX_RECORDS && !records.contains_key(&reg.id) {
+            return Err(format!(
+                "notification route store exceeds {MAX_RECORDS} routes"
+            ));
+        }
+        records.insert(reg.id, Ok(reg));
         let mut out = String::new();
-        for item in &records {
-            out.push_str(&encode_route_line(item));
+        for item in records.values() {
+            match item {
+                Ok(route) => out.push_str(&encode_route_line(route)),
+                // Permit one repair at a time without losing a second blocked
+                // route or ever constructing a delivery config for it.
+                Err(blocked) => out.push_str(&blocked.line),
+            }
             out.push('\n');
         }
         if out.len() > MAX_STORE_BYTES {
@@ -81,7 +94,10 @@ impl NotificationRouteStore {
 
     /// Lists all configured notification routes sorted by route ID.
     pub fn list(&self) -> Result<Vec<NotificationRouteRegistration>, String> {
-        read_route_file(&self.dir.join("routes.v1"))
+        read_route_file(&self.dir.join("routes.v1"))?
+            .into_values()
+            .map(|row| row.map_err(|blocked| blocked.refusal()))
+            .collect()
     }
 
     /// Looks up one configured notification route by ID.
@@ -293,25 +309,52 @@ fn encode_route_line(reg: &NotificationRouteRegistration) -> String {
     }
 }
 
-fn read_route_file(path: &Path) -> Result<Vec<NotificationRouteRegistration>, String> {
+// A v1 file may contain a relay accepted by an older host parser. Keep it
+// opaque under the writer lock. Never return partial results to a reader.
+struct BlockedSmtp {
+    id: NotificationRouteId,
+    recipient: PrincipalId,
+    reason: &'static str,
+    line: String,
+}
+
+impl BlockedSmtp {
+    fn refusal(&self) -> String {
+        format!(
+            "SSRF blocked for SMTP route {} ({}). Re-register this ID for the same recipient with a permitted relay.",
+            self.id, self.reason
+        )
+    }
+}
+
+type StoredRoute = Result<NotificationRouteRegistration, BlockedSmtp>;
+
+fn read_route_file(path: &Path) -> Result<BTreeMap<NotificationRouteId, StoredRoute>, String> {
+    let mut out = BTreeMap::new();
     let Some(text) = read_regular_bounded(path)? else {
-        return Ok(Vec::new());
+        return Ok(out);
     };
-    let mut out = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
             continue;
         }
-        out.push(decode_route_line(line)?);
-        if out.len() > MAX_RECORDS {
+        if out.len() >= MAX_RECORDS {
             return Err("notification route store exceeds record ceiling".into());
+        }
+        let route = decode_route_line(line)?;
+        let id = match &route {
+            Ok(reg) => reg.id,
+            Err(blocked) => blocked.id,
+        };
+        if out.insert(id, route).is_some() {
+            return Err(format!("duplicate notification route ID {id}"));
         }
     }
     Ok(out)
 }
 
-fn decode_route_line(line: &str) -> Result<NotificationRouteRegistration, String> {
-    let cols: Vec<&str> = line.split('\t').collect();
+fn decode_route_line(line: &str) -> Result<StoredRoute, String> {
+    let cols: Vec<&str> = line.split('\t').take(16).collect();
     if cols.first().copied() != Some("v1") || cols.len() < 11 {
         return Err("corrupt notification route line".into());
     }
@@ -348,7 +391,7 @@ fn decode_route_line(line: &str) -> Result<NotificationRouteRegistration, String
             let auth = SmtpAuthCredentials::new(user, secret).map_err(|e| e.to_string())?;
             // Persisted routes are re-validated under the caller's live SsrfPolicy
             // before any socket/DNS call; here we preserve loopback test routes too.
-            let cfg = SmtpRelayConfig::new(SmtpRelayParams {
+            match SmtpRelayConfig::new(SmtpRelayParams {
                 relay_url: &relay_url,
                 ssrf_policy: SsrfPolicy::PERMISSIVE_FOR_TESTS,
                 ehlo_domain,
@@ -356,9 +399,18 @@ fn decode_route_line(line: &str) -> Result<NotificationRouteRegistration, String
                 recipient_address: to_addr,
                 auth,
                 require_starttls: false,
-            })
-            .map_err(|e| e.to_string())?;
-            NotificationChannel::SmtpEmail(cfg)
+            }) {
+                Ok(cfg) => NotificationChannel::SmtpEmail(cfg),
+                Err(NotificationDeliveryRefusal::SsrfBlocked { reason, .. }) => {
+                    return Ok(Err(BlockedSmtp {
+                        id,
+                        recipient,
+                        reason,
+                        line: line.to_owned(),
+                    }));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         }
         "push" => {
             if cols.len() != 11 {
@@ -382,7 +434,7 @@ fn decode_route_line(line: &str) -> Result<NotificationRouteRegistration, String
         retry_schedule,
     };
     reg.validate().map_err(|e| e.to_string())?;
-    Ok(reg)
+    Ok(Ok(reg))
 }
 
 fn encode_dead_letter_line(entry: &NotificationDeadLetterEntry) -> String {

@@ -14,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use fgit_authority::IdempotencyKey;
+use fgit_crypto::lowercase_hex;
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
 use fgit_forge::{ExpectedVersion, IssueNumber};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
@@ -402,6 +403,39 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
         // Avoid printing the credential-bearing store if this assertion fails.
         assert!(fs::read(&routes).unwrap() == before, "relay {relay:?}");
     }
+
+    // Simulate an older v1 registration with an ambiguous relay. A filter for
+    // the healthy push route must not enable partial delivery. The operator
+    // can still repair route 1 without editing the credential file by hand.
+    let blocked = std::str::from_utf8(&before).unwrap().replace(
+        &lowercase_hex(smtp_url.as_bytes()),
+        &lowercase_hex(format!("smtp://127.1:{}", smtp.addr.port()).as_bytes()),
+    );
+    fs::write(&routes, &blocked).unwrap();
+    let blocked_dispatch = fixture.fg(&[
+        "notification",
+        "dispatch",
+        storage,
+        TENANT,
+        REPO,
+        "--trusted-local",
+        "--canonical-principal",
+        OPERATOR,
+        "--route-id",
+        "2",
+        "--permissive-for-tests",
+    ]);
+    assert_eq!(blocked_dispatch.status.code(), Some(2));
+    assert!(blocked_dispatch.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&blocked_dispatch.stderr);
+    assert!(diagnostic.contains("SMTP route 1"));
+    assert!(!diagnostic.contains("top-secret-password"));
+    assert!(!diagnostic.contains(&secret_hex));
+    assert!(smtp.bodies.lock().unwrap().is_empty());
+    assert!(http.bodies.lock().unwrap().is_empty());
+    assert!(fs::read_to_string(&routes).unwrap() == blocked);
+    assert!(register_smtp(&smtp_url).status.success());
+    assert!(fs::read(&routes).unwrap() == before);
 
     // 3. `fg notification list` redacts both secrets!
     let list_out = fixture.fg(&[

@@ -50,9 +50,9 @@ usage: fg notification receipt <storage-root> <tenant-id> <repository-id> --trus
 
 Use a DNS name, dotted-decimal IPv4 or bracketed IPv6 for the SMTP relay. Control
 bytes and ambiguous numeric hosts are refused even with --permissive-for-tests.
-Before upgrading a store with ambiguous numeric relays, use the previous version
-to list routes and re-register each affected ID with a verified canonical host.
-An invalid stored route prevents loading or replacing routes.
+If an older store contains blocked SMTP relays, re-register each reported ID
+for its original recipient with a verified canonical host. Until all are fixed,
+route listing and dispatch remain unavailable.
 
 Outbound notifications evaluate CURRENT canonical hidden-ref policy and recipient
 preferences before rendering. TLS transports (smtps://, https://) refuse with
@@ -387,6 +387,31 @@ fn run_dead_letter(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
+// Always drain the node, including on a refused route file, before returning
+// control to an operator who may immediately repair the store and retry.
+fn with_notification_node<T>(
+    base: &BaseArgs,
+    format: GitHashAlgorithm,
+    operation: impl FnOnce(&OneNode) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut node = OneNode::open_existing(
+        NodeConfig::new(base.storage.clone(), base.tenant, base.repository)
+            .with_object_format(format),
+    )
+    .map_err(|e| format!("cannot open node: {e}"))?;
+    let result = node
+        .bring_into_service_at_current_head()
+        .map_err(|e| format!("cannot bring node into service: {e}"))
+        .and_then(|_| operation(&node));
+    match (result, node.shutdown()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(format!("notification node shutdown failed: {error}")),
+        (Err(cause), Err(error)) => Err(format!(
+            "{cause}. Notification node shutdown failed: {error}"
+        )),
+    }
+}
+
 fn run_dispatch(args: &[String]) -> Result<u8, String> {
     let base = parse_base_and_flags(
         args,
@@ -438,125 +463,118 @@ fn run_dispatch(args: &[String]) -> Result<u8, String> {
         SsrfPolicy::STRICT
     };
 
-    let mut node = OneNode::open_existing(
-        NodeConfig::new(base.storage.clone(), base.tenant, base.repository)
-            .with_object_format(format),
-    )
-    .map_err(|e| format!("cannot open node: {e}"))?;
-    node.bring_into_service_at_current_head()
-        .map_err(|e| format!("cannot bring node into service: {e}"))?;
-
-    let store = node.notification_route_store()?;
-    let mut routes: Vec<_> = store
-        .list()?
-        .into_iter()
-        .filter(|r| r.active && route_filter.is_none_or(|id| r.id == id))
-        .collect();
-    routes.sort_by_key(|r| r.id);
-    if routes.is_empty() {
-        let _ = node.shutdown();
-        return Err("no active notification routes matched".into());
-    }
-
-    let request = node.outbox_delivery_context();
-    let page = node
-        .runtime()
-        .block_on(node.read_forge_outbox_snapshot_in(&request, max_scan, None))
-        .map_err(|e| format!("cannot read outbox snapshot: {e}"))?;
-
-    let mut out = std::io::stdout().lock();
-    let mut total_sends: u32 = 0;
-    let mut accepted_routes: usize = 0;
-    let mut rejected_routes: usize = 0;
-    let mut pending_routes: usize = 0;
-    let mut unknown_routes: usize = 0;
-
-    for entry in page.entries {
-        if entry.effect_class() != AsciiSlug::from_static("forge-event") {
-            continue;
+    with_notification_node(&base, format, |node| {
+        let store = node.notification_route_store()?;
+        let routes: Vec<_> = store
+            .list()?
+            .into_iter()
+            .filter(|r| r.active && route_filter.is_none_or(|id| r.id == id))
+            .collect();
+        if routes.is_empty() {
+            return Err("no active notification routes matched".into());
         }
-        if destination_filter.is_some_and(|d| d != entry.destination()) {
-            continue;
-        }
-        let remaining_allowance = max_deliveries.saturating_sub(total_sends);
-        if remaining_allowance == 0 {
-            pending_routes += 1;
-            break;
-        }
-        let key = entry.delivery_key();
-        let session = LoopbackReceiveSession::authenticated(
-            principal,
-            IdempotencyKey::new(format!("canonical-notification/{}", key.as_str()).into_bytes())
-                .map_err(|e| e.to_string())?,
-        );
-        let cfg = NotificationDispatchConfig {
-            ssrf_policy,
-            attempt_timeout: Duration::from_secs(timeout_secs),
-            send_allowance: remaining_allowance,
-        };
-        let report = node
+
+        let request = node.outbox_delivery_context();
+        let page = node
             .runtime()
-            .block_on(node.dispatch_notification_outbox_in(
-                &request,
-                &session,
-                key,
-                entry.destination(),
-                routes.clone(),
-                cfg,
-                Default::default(),
-                &current_unix_millis,
-            ))
-            .map_err(|e| format!("canonical notification dispatch failed: {e}"))?;
-        total_sends = total_sends.saturating_add(report.dispatch.sends);
-        for member in report.dispatch.progress.routes() {
-            match member.state {
-                ReconcileState::Delivered { .. } => accepted_routes += 1,
-                ReconcileState::Undeliverable { .. } => rejected_routes += 1,
-                ReconcileState::Indeterminate { .. } => unknown_routes += 1,
-                _ => pending_routes += 1,
+            .block_on(node.read_forge_outbox_snapshot_in(&request, max_scan, None))
+            .map_err(|e| format!("cannot read outbox snapshot: {e}"))?;
+
+        let mut out = std::io::stdout().lock();
+        let mut total_sends: u32 = 0;
+        let mut accepted_routes: usize = 0;
+        let mut rejected_routes: usize = 0;
+        let mut pending_routes: usize = 0;
+        let mut unknown_routes: usize = 0;
+
+        for entry in page.entries {
+            if entry.effect_class() != AsciiSlug::from_static("forge-event") {
+                continue;
             }
-        }
-        let settled = report.dispatch.effect.as_ref().is_some_and(|e| {
-            matches!(
-                e.state(),
-                ObligationState::Acknowledged
-                    | ObligationState::TerminallyFailed
-                    | ObligationState::Escalated
+            if destination_filter.is_some_and(|d| d != entry.destination()) {
+                continue;
+            }
+            let remaining_allowance = max_deliveries.saturating_sub(total_sends);
+            if remaining_allowance == 0 {
+                pending_routes += 1;
+                break;
+            }
+            let key = entry.delivery_key();
+            let session = LoopbackReceiveSession::authenticated(
+                principal,
+                IdempotencyKey::new(
+                    format!("canonical-notification/{}", key.as_str()).into_bytes(),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+            let cfg = NotificationDispatchConfig {
+                ssrf_policy,
+                attempt_timeout: Duration::from_secs(timeout_secs),
+                send_allowance: remaining_allowance,
+            };
+            let report = node
+                .runtime()
+                .block_on(node.dispatch_notification_outbox_in(
+                    &request,
+                    &session,
+                    key,
+                    entry.destination(),
+                    routes.clone(),
+                    cfg,
+                    Default::default(),
+                    &current_unix_millis,
+                ))
+                .map_err(|e| format!("canonical notification dispatch failed: {e}"))?;
+            total_sends = total_sends.saturating_add(report.dispatch.sends);
+            for member in report.dispatch.progress.routes() {
+                match member.state {
+                    ReconcileState::Delivered { .. } => accepted_routes += 1,
+                    ReconcileState::Undeliverable { .. } => rejected_routes += 1,
+                    ReconcileState::Indeterminate { .. } => unknown_routes += 1,
+                    _ => pending_routes += 1,
+                }
+            }
+            let settled = report.dispatch.effect.as_ref().is_some_and(|e| {
+                matches!(
+                    e.state(),
+                    ObligationState::Acknowledged
+                        | ObligationState::TerminallyFailed
+                        | ObligationState::Escalated
+                )
+            });
+            let progress_root = report
+                .dispatch
+                .progress
+                .root()
+                .map_err(|e| e.to_string())?
+                .to_string();
+            writeln!(
+                out,
+                "{{\"type\":\"notification_dispatch_canonical\",\"schema_version\":1,\"delivery_id\":{},\"destination\":{},\"progress_root\":{},\"attempts\":{},\"canonical_settled\":{}}}",
+                quote(key.as_str()),
+                quote(entry.destination().as_str()),
+                quote(&progress_root),
+                report.dispatch.sends,
+                settled,
             )
-        });
-        let progress_root = report
-            .dispatch
-            .progress
-            .root()
-            .map_err(|e| e.to_string())?
-            .to_string();
+            .map_err(|e| e.to_string())?;
+        }
         writeln!(
             out,
-            "{{\"type\":\"notification_dispatch_canonical\",\"schema_version\":1,\"delivery_id\":{},\"destination\":{},\"progress_root\":{},\"attempts\":{},\"canonical_settled\":{}}}",
-            quote(key.as_str()),
-            quote(entry.destination().as_str()),
-            quote(&progress_root),
-            report.dispatch.sends,
-            settled,
+            "{{\"type\":\"notification_dispatch_sweep\",\"schema_version\":1,\"attempts\":{},\"accepted_routes\":{},\"rejected_routes\":{},\"pending_routes\":{},\"unknown_routes\":{}}}",
+            total_sends, accepted_routes, rejected_routes, pending_routes, unknown_routes,
         )
         .map_err(|e| e.to_string())?;
-    }
-    writeln!(
-        out,
-        "{{\"type\":\"notification_dispatch_sweep\",\"schema_version\":1,\"attempts\":{},\"accepted_routes\":{},\"rejected_routes\":{},\"pending_routes\":{},\"unknown_routes\":{}}}",
-        total_sends, accepted_routes, rejected_routes, pending_routes, unknown_routes,
-    )
-    .map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
-    node.shutdown().map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
 
-    if unknown_routes > 0 {
-        Ok(3)
-    } else if pending_routes > 0 {
-        Ok(1)
-    } else {
-        Ok(0)
-    }
+        if unknown_routes > 0 {
+            Ok(3)
+        } else if pending_routes > 0 {
+            Ok(1)
+        } else {
+            Ok(0)
+        }
+    })
 }
 
 fn run_receipt(args: &[String]) -> Result<u8, String> {
@@ -577,19 +595,12 @@ fn run_receipt(args: &[String]) -> Result<u8, String> {
     .map_err(|_| "invalid --destination")?;
     let format = parse_format(&base)?;
 
-    let mut node = OneNode::open_existing(
-        NodeConfig::new(base.storage.clone(), base.tenant, base.repository)
-            .with_object_format(format),
-    )
-    .map_err(|e| format!("cannot open node: {e}"))?;
-    node.bring_into_service_at_current_head()
-        .map_err(|e| format!("cannot bring node into service: {e}"))?;
-    let request = node.outbox_delivery_context();
-    let receipt = node
-        .runtime()
-        .block_on(node.read_retired_forge_receipt_in(&request, delivery_id, destination, None))
-        .map_err(|e| format!("cannot read canonical notification receipt: {e}"))?;
-    node.shutdown().map_err(|e| e.to_string())?;
+    let receipt = with_notification_node(&base, format, |node| {
+        let request = node.outbox_delivery_context();
+        node.runtime()
+            .block_on(node.read_retired_forge_receipt_in(&request, delivery_id, destination, None))
+            .map_err(|e| format!("cannot read canonical notification receipt: {e}"))
+    })?;
     let evidence_root = receipt
         .effect()
         .evidence_root()

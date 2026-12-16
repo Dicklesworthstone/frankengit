@@ -30,7 +30,7 @@ use fgit_forge::notification_delivery::{
 };
 use fgit_forge::webhook::{SsrfPolicy, WebhookRetrySchedule, WebhookSecret};
 use fgit_forge::{ExpectedVersion, IssueNumber, PullRequestNumber};
-use fgit_node::notification_delivery::NotificationDispatchConfig;
+use fgit_node::notification_delivery::{NotificationDispatchConfig, NotificationRouteStore};
 use fgit_node::webhook::{DeliveryVerdict, ObligationState};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_runtime::{BudgetClass, RuntimeProfile};
@@ -69,6 +69,106 @@ impl Drop for TempRoot {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn blocked_legacy_relays_require_explicit_replacement_before_routes_can_load() {
+    let root = TempRoot::new("legacy-relay");
+    let open = || NotificationRouteStore::open(root.0.join("notifications")).unwrap();
+    let path = root.0.join("notifications/routes.v1");
+    let route = |id, relay_url: &str| NotificationRouteRegistration {
+        id: NotificationRouteId(id),
+        recipient: ALICE,
+        channel: NotificationChannel::SmtpEmail(
+            SmtpRelayConfig::new(SmtpRelayParams {
+                relay_url,
+                ssrf_policy: SsrfPolicy::STRICT,
+                ehlo_domain: "frankengit.test".to_owned(),
+                from_address: ValidatedEmailAddress::parse("sender@example.org").unwrap(),
+                recipient_address: ValidatedEmailAddress::parse("alice@example.org").unwrap(),
+                auth: SmtpAuthCredentials::new("fg", b"local-test-only".to_vec()).unwrap(),
+                require_starttls: false,
+            })
+            .unwrap(),
+        ),
+        mode: NotificationDeliveryMode::Immediate,
+        active: true,
+        retry_schedule: WebhookRetrySchedule::default(),
+    };
+    let first = route(1, "smtp://93.184.216.34");
+    let second = route(2, "smtp://relay.example.org");
+    let other = route(3, "smtp://other.example.org");
+    for reg in [&other, &first, &second] {
+        open().register(reg.clone()).unwrap();
+    }
+    let canonical = fs::read_to_string(&path).unwrap();
+    // Earlier versions wrote the normalized port but retained numeric aliases.
+    let replace_url = |data: &str, from: &str, to: &str| {
+        data.replace(
+            &lowercase_hex(from.as_bytes()),
+            &lowercase_hex(to.as_bytes()),
+        )
+    };
+    let one_blocked = replace_url(
+        &canonical,
+        "smtp://93.184.216.34:587",
+        "smtp://93.184.55330:587",
+    );
+    let both_blocked = replace_url(
+        &one_blocked,
+        "smtp://relay.example.org:587",
+        "smtp://93.184.0xd8.34:587",
+    );
+    fs::write(&path, &both_blocked).unwrap();
+    let error = open().list().unwrap_err();
+    assert!(error.contains("SMTP route 1"));
+    assert!(!error.contains("local-test-only"));
+    assert!(open().get(other.id).is_err());
+    let mut wrong_recipient = first.clone();
+    wrong_recipient.recipient = BOB;
+    assert!(open().register(wrong_recipient).is_err());
+    let mut wrong_channel = first.clone();
+    wrong_channel.channel = NotificationChannel::PushDigestHttp(
+        PushDigestConfig::new(
+            "http://push.example.org/digest",
+            SsrfPolicy::STRICT,
+            WebhookSecret::new(vec![42; 32]).unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(open().register(wrong_channel).is_err());
+    assert!(open().register(other.clone()).is_err());
+    let mut invalid = first.clone();
+    invalid.retry_schedule.max_attempts = 0;
+    assert!(open().register(invalid).is_err());
+    assert!(fs::read_to_string(&path).unwrap() == both_blocked);
+
+    // Replacing either route first must preserve the other blocked record.
+    open().register(second.clone()).unwrap();
+    assert!(fs::read_to_string(&path).unwrap() == one_blocked);
+    assert!(open().list().is_err());
+    open().register(first.clone()).unwrap();
+    assert!(fs::read_to_string(&path).unwrap() == canonical);
+    assert!(open().list().unwrap() == [first.clone(), second, other]);
+    open().register(first.clone()).unwrap();
+    assert!(fs::read_to_string(&path).unwrap() == canonical);
+
+    // A genuinely corrupt sibling or ambiguous ID still forbids any rewrite.
+    for suffix in ["malformed", canonical.lines().next().unwrap()] {
+        let corrupt = format!("{one_blocked}{suffix}\n");
+        fs::write(&path, &corrupt).unwrap();
+        assert!(open().register(first.clone()).is_err());
+        assert!(open().list().is_err());
+        assert!(fs::read_to_string(&path).unwrap() == corrupt);
+    }
+    let invalid_url = replace_url(
+        &canonical,
+        "smtp://93.184.216.34:587",
+        "smtp://mail.example.org:587\r\n",
+    );
+    fs::write(&path, &invalid_url).unwrap();
+    assert!(open().register(first).is_err());
+    assert!(fs::read_to_string(&path).unwrap() == invalid_url);
 }
 
 fn session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
