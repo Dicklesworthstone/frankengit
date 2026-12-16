@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -235,13 +236,14 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             # Run A and Run B must produce exact same objects apparent bytes (A-A control).
             out_a = tdp / "run_a.ndjson"
             out_b = tdp / "run_b.ndjson"
-            def measure(fixture, name, limit, *, segmented=False):
+            def measure(fixture, name, limit, *, segmented=False, existing_root=None):
                 return al.measure_manifest_row(
                     fixture, fg_bin=fg_bin, fg_sha="testsha", git_bin=oracle, git_version=version,
                     oracle_pin_matched=True, host_desc=al.host_description(), work_dir=tdp / name,
                     local_mirror_dir=mirror_root, mirror_cache_dir=tdp / "cache",
                     bare_cache_dir=tdp / "prepared" if segmented else None,
                     max_expanded_mib=limit, import_timeout_secs=120, skip_index=segmented,
+                    existing_root=existing_root,
                 )
 
             rec_a = measure(row, "work-a", 64)
@@ -276,6 +278,18 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             aa = al.compare_aa_runs(out_a, out_b)
             self.assertTrue(aa["objects_exact_match"])
             self.assertTrue(aa["packed_exact_match"])
+            for change in ({"selected_closure_root": "alg:2:" + "0" * 64}, {"snapshot_token": ""},
+                           {"tip": "a" * 40}, {"objects_verified": 23}, {"object_graph_verified": False}):
+                with self.subTest(change=change):
+                    bad = dict(rec_b, source_audit=dict(rec_b["source_audit"], **change))
+                    out_b.write_text(json.dumps(bad) + "\n", encoding="utf-8")
+                    with self.assertRaises(al.LadderError):
+                        al.compare_aa_runs(out_a, out_b)
+            legacy = rec_b.copy()
+            del legacy["source_audit"]
+            out_b.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(al.LadderError, "source audit"):
+                al.compare_aa_runs(out_a, out_b)
 
             # Over-profile refusal test (max_expanded_mib=1 MiB against ~1.4 MiB expanded repo):
             # must record typed refusal cause and mode="predicted".
@@ -376,15 +390,73 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(list(sizing.iterdir()), [])
             root = tdp / "segmented" / "storage-tiny-delta"
 
+            # A different last message keeps the exact tree, parent, object
+            # counts and expanded sizes. Only the pinned tip distinguishes it.
+            other_tip = source("commit-tree", "HEAD^{tree}", "-p", "HEAD^", "-m", "tick 24")
+            other = al.ManifestRow(row.repo, row.corpus_class, row.history_kind, other_tip, row.source_url, row.notes)
+            other_sample = measure(other, "other", 64, segmented=True)
+            self.assertNotEqual(other_tip, batch.pinned_commit)
+            for field in ("objects", "by_kind", "expanded_bytes"):
+                self.assertEqual(other_sample[field], measured[field])
+            with self.assertRaisesRegex(al.LadderError, "pinned ref"):
+                measure(batch, "wrong-store", 64, segmented=True, existing_root=tdp / "other" / root.name)
+            with self.assertRaisesRegex(al.LadderError, "changed authority head"):
+                al.audited_storage(batch, fg_bin, root, measured["objects"], measured["expanded_bytes"],
+                                   120, rec_a["source_audit"]["snapshot_token"])
+            for count, payload in [(73, measured["expanded_bytes"]), (72, measured["expanded_bytes"] + 1)]:
+                with self.subTest(count=count), self.assertRaisesRegex(al.LadderError, "fg fsck mismatch"):
+                    al.audited_storage(batch, fg_bin, root, count, payload, 120)
+            damaged = tdp / "damaged"
+            shutil.copytree(root, damaged)
+            segment = next((damaged / "segments").rglob("*.seg"))
+            with segment.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                last = stream.read(1)[0]
+                stream.seek(-1, os.SEEK_END)
+                stream.write(bytes([last ^ 1]))
+            broken_digest = al.digest(segment)
+            with self.assertRaisesRegex(al.LadderError, "fg (refs|fsck)"):
+                measure(batch, "broken", 64, segmented=True, existing_root=damaged)
+            self.assertEqual(al.digest(segment), broken_digest)
+            os.link(segment, segment.with_name("alias.seg"))
+            with self.assertRaisesRegex(al.LadderError, "linked"):
+                measure(batch, "linked", 64, segmented=True, existing_root=damaged)
+
             def allocations():
                 return {p: p.stat().st_blocks * 512 for p in root.rglob("*") if p.is_file()}
 
+            def inventory():
+                return {p: (p.stat().st_ino, p.stat().st_ctime_ns, al.digest(p) if p.is_file() else None)
+                        for p in [root, *root.rglob("*")]}
+
+            original = inventory()
+            reuse = ["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
+                     "--bare-cache-dir", str(cache), "--output", str(out_b), "--existing-root"]
+            binding = f"{batch.repo}={root}"
+            previous = out_b.read_bytes()
+            for invalid in [["other=" + str(root)], [binding, "--existing-root", binding],
+                            [batch.repo + "=."], [batch.repo + "=" + str(sizing)],
+                            [binding, "--output", str(root / "report")], [binding, "--work-dir", str(root / "work")],
+                            [binding, "--bare-cache-dir", str(root / "cache")], [binding, "--git-bin", "/missing"]]:
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(al.main([*reuse, *invalid]), 1)
+                    self.assertEqual(out_b.read_bytes(), previous)
+            self.assertEqual(list(sizing.iterdir()), [])
             before = allocations()
-            self.assertEqual(al.main(["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
-                                      "--offline", "--bare-cache-dir", str(cache), "--existing-root",
-                                      f"{batch.repo}={root}", "--output", str(out_b)]), 0)
+            self.assertEqual(al.main([*reuse, binding]), 0)
             after = allocations()
+            self.assertEqual(inventory(), original)
             existing = json.loads(out_b.read_text())
+            self.assertTrue(existing["oracle_pin_matched"])
+            self.assertEqual(existing["source_audit"], measured["source_audit"])
+            for sample in (existing, rec_a, rec_b):
+                audit = sample["source_audit"]
+                self.assertEqual(audit["tip"], sample["commit"])
+                self.assertEqual(audit["objects_verified"], sample["objects"])
+                self.assertEqual(audit["payload_bytes_verified"], sample["expanded_bytes"])
+                self.assertTrue(audit["object_graph_verified"])
+                self.assertRegex(audit["snapshot_token"], r"^alg:2:[0-9a-f]{64}$")
+            self.assertNotIn("source_audit", first)
             # ZFS can update st_blocks after close, even for unchanged bytes.
             # Compare logical sizes and counts across time, and reconcile exact
             # allocation against each sample and stable per-file stat readings.
@@ -407,6 +479,16 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             self.assertEqual(existing["index_outcome"], "unobserved")
             self.assertIsNone(existing["a_total_with_index"])
             self.assertIsNone(existing["a_total_with_index_allocated"])
+            reused = dict(existing, repo="reused", corpus_class="many_small_repositories")
+            for samples, outcome in [([reused], "unobserved"), ([complete, reused], "mixed")]:
+                total = al.aggregate_many_small_tenant(samples)
+                self.assertEqual(total["member_repos"], [sample["repo"] for sample in samples])
+                for field in ("objects", "packed_bytes", "expanded_bytes", "apparent_bytes", "allocated_bytes"):
+                    self.assertEqual(total[field], sum(sample[field] for sample in samples))
+                self.assertEqual(total["index_outcome"], outcome)
+                for field in ("a_total_with_index", "a_total_with_index_allocated",
+                              "pre_index_apparent_bytes", "a_total_pre_index"):
+                    self.assertIsNone(total[field])
             self.assertEqual(al.main(["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
                                       "--offline", "--bare-cache-dir", str(cache), "--max-expanded-mib", "1",
                                       "--output", str(out_b)]), 0)

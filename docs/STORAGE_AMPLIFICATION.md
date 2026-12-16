@@ -41,11 +41,19 @@ Ratios are defined over deterministic `packed_bytes` (`pack-*.pack` apparent byt
 - **`A_total (with idx)`** = `sum(all components apparent_bytes) / packed_bytes` for a complete index
 - **`A_total (with idx, alloc)`** = `sum(all components allocated_bytes) / packed_bytes`
 
+### Checking a measurement against its source
+
+For each fresh or reused store the ladder checks that `fg refs` returns exactly `refs/heads/main` at the manifest tip. It runs `fg fsck --expected-head` against that snapshot and requires a complete native graph check, one checked ref, and the same object count and payload bytes as the reachable Git closure. A successful index activation must identify the same snapshot. Each repository row records the tip, snapshot token, selected closure root and verified totals in `source_audit`. Independent imports can have different authority heads. A/A compares their selected closure roots.
+
+Use a quiescent, trusted local benchmark store. The ladder runs both native readers in network-disabled Bubblewrap sandboxes with disposable writable overlays (`--tmp-overlay`). The source directory supplies the measured bytes. Database recovery and reader locks stay in the overlays. The ladder rejects duplicate file inodes within a store and checks the file and directory identities, sizes and change times again after the audit. This detects concurrent changes without locking out writers. Native verification covers selected objects. Physical accounting includes all classified files, even unselected ones.
+
+The audit adds time to each measurement. The native limits include one million objects, 16 GiB of payload, eight million edges and at most 3,600 seconds for `fsck`. If verification or the overlay is unavailable, the run stops before emitting that row. Standalone `measure-root` remains a filesystem inspection and makes no source identity claim.
+
 ### Reading index results
 
 Each new import records the apparent bytes before indexing. A whole-tree build must return an activation for the pinned source commit. When it reports omissions, the ladder records `index_outcome=partial` and the omitted file and source byte counts in `index_coverage`. The component bytes still describe the files on disk. Both full-index ratios stay null for skipped, refused or partial builds, including a group with any such member. A group with different member outcomes reports `mixed`.
 
-An existing root supplied for read-only measurement has no build receipt. Its index status is `unobserved` and the component counts remain available.
+An existing root supplied for read-only measurement has no build receipt. Its index status is `unobserved` and the component counts remain available. The small-repository aggregate includes verified reused stores. If any member was reused, both the pre-index total and the full-index ratios stay null.
 
 Use a fresh `--work-dir` to retain the test stores for inspection. If publication is uncertain, the ladder stops and preserves the candidate token from the native error. Use [index recovery](NATIVE_SOURCE_INDEX.md) with that exact token on the retained store. Without a work directory the per-repository stores are temporary.
 
@@ -152,7 +160,7 @@ Two independent full 12-repository runs (Run A → [`docs/evidence/amplification
 
 - **Single-ref closure only:** Each measurement imports only the reachable object closure of the pinned commit on `refs/heads/main`, not arbitrary multi-branch or unreferenced packs.
 - **SHA-1 only:** All 12 pinned public repositories are SHA-1; SHA-256 envelope overhead differs by digest length and is not claimed by this baseline.
-- **`asupersync` is predicted, not written to disk:** `asupersync` exceeded `fg import`'s per-object and expanded bounds, so its `677.72x` `A_obj` is labelled `mode: "predicted"` (and carries no `A_total` claim). Supplying an existing populated root via `--existing-root asupersync=/abs/path` measures it read-only as `mode: "measured_existing_root"`.
+- **`asupersync` exceeded the historical import bounds.** Its `677.72x` `A_obj` is labelled `mode: "predicted"` and carries no `A_total` claim. An existing store can earn a measurement only within the native audit limits above.
 - **Two repositories lack post-index totals:** `beads_rust` and `rust-artwork` hit typed `fg index` lexical bounds, so `A_total (with idx)` is `null` rather than estimated.
 - **Filesystem allocation sensitivity:** `allocated_bytes` (`st_blocks * 512`) reflects the measurement host's 4 KiB block allocation and will vary across filesystems with different block sizes or transparent compression.
 - **No future storage-savings claim:** This baseline measures the current whole-object layout only. Reruns after `frankengit-root-doctrine-x2mv.4.87` and `frankengit-epic-zy8q.50` / `zy8q.51` are acceptance obligations of those beads, governed by [`docs/ADR-0004-SEGMENT-AND-COMPACTION-PROFILES.md`](ADR-0004-SEGMENT-AND-COMPACTION-PROFILES.md).
@@ -195,6 +203,14 @@ bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh \
 ```
 
 New A/A comparisons bind the host, executable digests, oracle provenance and per-repository pack digest. Compare two fresh artifacts from the same build. A legacy artifact lacks these identities. Without `--offline` the original mirror acquisition path can access the network and never earns verified oracle credit. Supply `--fg-sha` for prebuilt binaries since the default revision comes from the checkout.
+
+To remeasure a retained ladder import, give each selected repository its own absolute path. Each `--existing-root` implies `--offline` for the whole run. Keep output and scratch directories outside those stores.
+
+```bash
+python3 scripts/bench/amplification_ladder.py run --fg-bin "$FG_BIN" --fg-sha "$FG_SHA" \
+  --bare-cache-dir /path/to/prepared --repos thiserror \
+  --existing-root thiserror=/path/to/work/storage-thiserror --output reused.ndjson
+```
 
 For direct A/A verification, read-only root inspection and historical summary, run
 

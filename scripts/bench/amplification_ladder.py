@@ -19,6 +19,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -36,7 +37,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/suites/benchmark"))
 try:
-    from perf_transport import USER_AGENT, Incomplete, PinnedGit, digest
+    from perf_transport import USER_AGENT, Incomplete, PinnedGit, capture, digest
 finally:
     sys.path.pop(0)
 
@@ -198,6 +199,11 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
     Raises UnknownStoragePathError if any file, symlink, or unknown top-level
     directory appears outside the closed component classifier.
     """
+    return _scan_storage_root(root, audit=False)[0]
+
+
+def _scan_storage_root(root: Path, *, audit: bool) -> tuple[Dict[str, ComponentBytes], bytes]:
+    """Fingerprint a quiescent store while counting its original inodes."""
     if root.is_symlink():
         raise UnknownStoragePathError(f"unexpected symlink at storage root: {root}")
     if not root.is_dir():
@@ -229,10 +235,22 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
     def scan_error(error: OSError) -> None:
         raise LadderError(f"cannot scan storage directory: {error}") from error
 
+    # Detect replacement and same-size edits during the native audit. Ignore
+    # atime and deferred block allocation, both of which can change on reads.
+    fingerprint = hashlib.sha256()
+    linked = set()
+
+    def observe(path: str, st: os.stat_result) -> None:
+        identity = (path, st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        fingerprint.update(ascii(identity).encode("ascii"))
+
     for dirpath, dirnames, filenames in os.walk(root, onerror=scan_error, followlinks=False):
         dp = Path(dirpath)
+        if audit:
+            observe(dp.relative_to(root).as_posix(), dp.lstat())
+        dirnames.sort()
         # os.walk lists directory symlinks here but never descends into them.
-        for dname in sorted(dirnames):
+        for dname in dirnames:
             directory = dp / dname
             if directory.is_symlink():
                 raise UnknownStoragePathError(
@@ -251,6 +269,13 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
                     f"expected regular file in FrankenGit storage root: {rel}"
                 )
             component = classify_storage_path(rel)
+            if audit:
+                if st.st_nlink > 1:
+                    identity = (st.st_dev, st.st_ino)
+                    if identity in linked:
+                        raise LadderError(f"storage measurement would double-count linked file: {rel}")
+                    linked.add(identity)
+                observe(rel, st)
             apparent[component] += int(st.st_size)
             allocated[component] += int(getattr(st, "st_blocks", 0)) * 512
             counts[component] += 1
@@ -262,7 +287,7 @@ def measure_storage_root(root: Path) -> Dict[str, ComponentBytes]:
             file_count=counts[c],
         )
         for c in STORAGE_COMPONENTS
-    }
+    }, fingerprint.digest()
 
 
 def compute_amplification(
@@ -767,6 +792,10 @@ def import_refusal(result: subprocess.CompletedProcess) -> Optional[str]:
     raise LadderError(f"import did not establish a storage limit (exit {result.returncode}): {cause}")
 
 
+def is_token(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"alg:[1-9][0-9]*:[0-9a-f]{64}", value) is not None
+
+
 def index_result(result: subprocess.CompletedProcess, commit: str):
     """Read a whole-tree ASCII genesis build receipt, including v2 omissions."""
     if result.returncode:
@@ -793,8 +822,7 @@ def index_result(result: subprocess.CompletedProcess, commit: str):
             or type(receipt.get("index_number")) is not int or receipt["index_number"] != 1
             or not isinstance(receipt.get("root_tree"), str)
             or not re.fullmatch(r"[0-9a-f]{40}", receipt["root_tree"])
-            or not all(isinstance(receipt.get(key), str) and re.fullmatch(r"alg:[1-9][0-9]*:[0-9a-f]{64}", receipt[key])
-                       for key in ("index_token", "snapshot_token"))):
+            or not all(is_token(receipt.get(key)) for key in ("index_token", "snapshot_token"))):
         raise LadderError("expected a genesis index activation for the pinned commit")
     if not any(key in receipt for key in ("schema_version", "coverage_complete", "omitted_files", "omitted_source_bytes")):
         return "pass", None, dict(complete=True, omitted_files=0, omitted_source_bytes=0)
@@ -855,6 +883,64 @@ def import_for_measurement(row: ManifestRow, fg_bin: Path, bare_dir: Path, stora
     return cause
 
 
+def audited_storage(row: ManifestRow, fg_bin: Path, root: Path, objects: int, payload: int,
+                    timeout: int, expected_head: Optional[str] = None) -> tuple[Dict[str, ComponentBytes], dict]:
+    """Bind a physical measurement to the pinned tip and complete selected graph."""
+    components, before = _scan_storage_root(root, audit=True)
+    # Opening the authority database may create locks or recover a WAL. Give
+    # each reader private copy-on-write state. Never open the original writable.
+    sandbox = [
+        "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+        "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--ro-bind", str(fg_bin.resolve(strict=True)), "/fg",
+        "--overlay-src", str(root.resolve(strict=True)), "--tmp-overlay", "/store", "--", "/fg",
+    ]
+
+    def read(command, *flags, **expected):
+        result = capture([*sandbox, command, "/store", TENANT_HEX, REPO_HEX,
+                          "--trusted-local", "--object-format", "sha1", *flags], timeout=timeout + 5)
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()[:512]
+            raise LadderError(f"fg {command} failed for {row.repo} (exit {result.returncode}): {detail}")
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError as error:
+            raise LadderError(f"invalid fg {command} output for {row.repo}") from error
+        expected.update(schema_version=1, tenant_id=TENANT_HEX, repository_id=REPO_HEX,
+                        object_format="sha1", node_closed=True)
+        for key, value in expected.items():
+            if (not isinstance(receipt, dict) or key not in receipt
+                    or type(receipt[key]) is not type(value) or receipt[key] != value):
+                raise LadderError(f"fg {command} mismatch for {row.repo}: {key}")
+        return receipt
+
+    refs = read("refs", "--limit", "1", type="reference_page", has_more=False, next_after_hex=None)
+    if refs.get("references") != [{"reference_hex": b"refs/heads/main".hex(), "tip": row.pinned_commit}]:
+        raise LadderError(f"expected only pinned ref refs/heads/main in storage for {row.repo}")
+    token = refs.get("snapshot_token")
+    if not is_token(token) or (expected_head is not None and token != expected_head):
+        raise LadderError(f"invalid or changed authority head for {row.repo}")
+    # A matching tip alone does not exclude additional admitted history.
+    # Check every selected object and local edge under the same authority.
+    audit = read(
+        "fsck", "--expected-head", token, "--max-objects", str(objects), "--max-bytes", str(payload),
+        "--max-object-bytes", str(min(payload, 256 << 20)), "--max-blob-bytes", str(payload),
+        "--max-edges", "8000000", "--timeout-secs", str(min(timeout, 3600)),
+        type="repository_fsck", snapshot_token=token, scope="authority_selected_objects",
+        graph_profile="native-closure-v1", references_checked=1, objects_verified=objects,
+        payload_bytes_verified=payload, object_graph_verified=True, graph_acyclic=True,
+        complete=True, head_revalidated=True, repository_changed=False,
+    )
+    if not is_token(audit.get("selected_closure_root")):
+        raise LadderError(f"invalid selected closure for {row.repo}")
+    if _scan_storage_root(root, audit=True)[1] != before:
+        raise LadderError(f"storage changed during audit for {row.repo}")
+    fields = ("snapshot_token", "selected_closure_root", "objects_verified", "payload_bytes_verified",
+              "object_graph_verified")
+    return components, {"tip": refs["references"][0]["tip"], **{k: audit[k] for k in fields}}
+
+
 def measure_manifest_row(
     row: ManifestRow,
     *,
@@ -879,6 +965,8 @@ def measure_manifest_row(
     if estimate_only and (existing_root is not None or max_expanded_mib != IMPORT_MAX_EXPANDED_MIB_DEFAULT):
         raise LadderError("estimation cannot measure a storage root or apply a custom import limit")
     oracle_pin_matched = oracle_pin_matched and isinstance(git_bin, PinnedGit)
+    if existing_root is not None and not oracle_pin_matched:
+        raise LadderError("existing storage requires the verified offline oracle")
     t0 = time.monotonic()
     t_repack = time.monotonic()
     if bare_cache_dir is not None:
@@ -942,7 +1030,8 @@ def measure_manifest_row(
 
     # Read-only measurement of a supplied pre-populated storage root.
     if existing_root is not None:
-        components = measure_storage_root(existing_root)
+        components, audit = audited_storage(row, fg_bin, existing_root, objects_count,
+                                           expanded_bytes, import_timeout_secs)
         ratios = compute_amplification(components, packed_bytes)
         # Existing files do not establish a complete activation at this commit.
         ratios["a_total_with_index"] = None
@@ -955,6 +1044,7 @@ def measure_manifest_row(
             oracle_pin_matched=oracle_pin_matched,
             host_desc=host_desc,
             mode="measured_existing_root",
+            source_audit=audit,
             index_outcome="unobserved",
             objects_count=objects_count,
             expanded_bytes=expanded_bytes,
@@ -1034,6 +1124,7 @@ def measure_manifest_row(
     pre_index_components = measure_storage_root(storage_root)
 
     index_coverage = None
+    index_head = None
     if not skip_index:
         t_idx = time.monotonic()
         idx_proc = subprocess.run(
@@ -1057,13 +1148,16 @@ def measure_manifest_row(
         )
         idx_ms = int((time.monotonic() - t_idx) * 1000)
         index_outcome, index_refusal_cause, index_coverage = index_result(idx_proc, row.pinned_commit)
+        if index_coverage is not None:
+            index_head = json.loads(idx_proc.stdout)["snapshot_token"]
         detail = index_refusal_cause or index_coverage
         print(f"[ladder]   {row.repo} fg index {index_outcome} ({idx_ms}ms): {detail}", file=sys.stderr, flush=True)
     else:
         index_outcome = "skipped"
         index_refusal_cause = None
 
-    post_index_components = measure_storage_root(storage_root)
+    post_index_components, audit = audited_storage(row, fg_bin, storage_root, objects_count,
+                                                  expanded_bytes, import_timeout_secs, index_head)
     ratios = compute_amplification(post_index_components, packed_bytes)
     if index_outcome != "pass":
         ratios["a_total_with_index"] = None
@@ -1080,6 +1174,7 @@ def measure_manifest_row(
         oracle_pin_matched=oracle_pin_matched,
         host_desc=host_desc,
         mode="measured",
+        source_audit=audit,
         objects_count=objects_count,
         expanded_bytes=expanded_bytes,
         packed_bytes=packed_bytes,
@@ -1116,6 +1211,7 @@ def _build_record(
     index_refusal_cause: Optional[str] = None,
     index_coverage: Optional[dict] = None,
     prediction: Optional[dict] = None,
+    source_audit: Optional[dict] = None,
 ) -> Dict[str, object]:
     if prediction is not None:
         comp_map = {name: dict(apparent_bytes=None, allocated_bytes=None, file_count=None)
@@ -1154,6 +1250,7 @@ def _build_record(
         "allocated_bytes": ratios["total_allocated_with_index"],
         "components": comp_map,
         **({"prediction": prediction} if prediction is not None else {}),
+        **({"source_audit": source_audit} if source_audit is not None else {}),
         "a_obj": ratios["a_obj"],
         "a_total_without_index": ratios["a_total_without_index"],
         "a_total_with_index": ratios["a_total_with_index"],
@@ -1182,7 +1279,7 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
         r
         for r in records
         if r.get("corpus_class") == "many_small_repositories"
-        and r.get("mode") == "measured"
+        and r.get("mode") in ("measured", "measured_existing_root")
         and r.get("outcome") == "pass"
     ]
     if not small:
@@ -1203,7 +1300,9 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
     if index_outcome != "pass":
         ratios["a_total_with_index"] = None
         ratios["a_total_with_index_allocated"] = None
-    pre_index_bytes = sum(r["pre_index_apparent_bytes"] for r in small)
+    pre_index_bytes = None
+    if all(r["pre_index_apparent_bytes"] is not None for r in small):
+        pre_index_bytes = sum(r["pre_index_apparent_bytes"] for r in small)
     first = small[0]
     size_hist = {
         label: sum(int(r["object_size_histogram"][label]) for r in small)
@@ -1246,7 +1345,7 @@ def aggregate_many_small_tenant(records: Sequence[Dict[str, object]]) -> Optiona
         "a_obj": ratios["a_obj"],
         "a_total_without_index": ratios["a_total_without_index"],
         "a_total_with_index": ratios["a_total_with_index"],
-        "a_total_pre_index": round(pre_index_bytes / packed_bytes, 6),
+        "a_total_pre_index": None if pre_index_bytes is None else round(pre_index_bytes / packed_bytes, 6),
         "pre_index_apparent_bytes": pre_index_bytes,
         "a_obj_allocated": ratios["a_obj_allocated"],
         "a_total_without_index_allocated": ratios["a_total_without_index_allocated"],
@@ -1295,6 +1394,20 @@ def compare_aa_runs(
                     "index_coverage", "index_refusal_cause", "member_repos"):
             if ra.get(key) != rb.get(key):
                 raise LadderError(f"A-A {key} mismatch for {repo}")
+        # Independent imports create different authority heads. The selected
+        # object closure must still agree, including for reused stores.
+        if "source_audit" in ra or "source_audit" in rb:
+            for record in (ra, rb):
+                audit = record.get("source_audit")
+                if (not isinstance(audit, dict) or not audit.get("tip") or audit["tip"] != record.get("commit")
+                        or type(audit.get("objects_verified")) is not int or audit["objects_verified"] != record.get("objects")
+                        or type(audit.get("payload_bytes_verified")) is not int
+                        or audit["payload_bytes_verified"] != record.get("expanded_bytes")
+                        or audit.get("object_graph_verified") is not True
+                        or not is_token(audit.get("snapshot_token")) or not is_token(audit.get("selected_closure_root"))):
+                    raise LadderError(f"A-A missing or invalid source audit for {repo}")
+            if ra["source_audit"]["selected_closure_root"] != rb["source_audit"]["selected_closure_root"]:
+                raise LadderError(f"A-A selected closure mismatch for {repo}")
         if ra.get("mode") != rb.get("mode") or ra.get("outcome") != rb.get("outcome"):
             raise LadderError(
                 f"A-A mode/outcome mismatch for {repo}: "
@@ -1400,11 +1513,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--existing-root",
         action="append",
         default=[],
-        help="Read-only pre-populated root override in the form repo=/abs/path",
+        help="Verify a quiescent benchmark store via fg refs and fsck, repo=/abs/path (implies --offline)",
     )
     p_run.add_argument("--max-expanded-mib", type=int, default=IMPORT_MAX_EXPANDED_MIB_DEFAULT)
     p_run.add_argument("--import-timeout-secs", type=int, default=1800,
-                       help="Native time budget for each import, estimate and index build (default 1800 seconds)")
+                       help="Seconds per import, estimate, index build and audit command (default 1800, fsck cap 3600)")
     p_run.add_argument("--skip-index", action="store_true")
     p_run.add_argument("--no-aggregate", action="store_true")
     p_run.add_argument("--output", type=Path, required=True)
@@ -1487,6 +1600,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.cmd == "run":
+            # Hash, execute and mount the same file even when --fg-bin has
+            # no directory component and another fg is available on PATH.
+            args.fg_bin = args.fg_bin.resolve(strict=True)
             if args.estimate_only:
                 if args.existing_root or args.max_expanded_mib != IMPORT_MAX_EXPANDED_MIB_DEFAULT:
                     raise LadderError("--estimate-only conflicts with --existing-root and custom --max-expanded-mib")
@@ -1501,10 +1617,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 manifest_rows = [r for r in manifest_rows if r.repo in wanted]
             existing_map: Dict[str, Path] = {}
             for spec in args.existing_root:
-                if "=" not in spec:
-                    raise LadderError(f"invalid --existing-root {spec!r}; expected repo=/path")
-                name, path_s = spec.split("=", 1)
-                existing_map[name] = Path(path_s)
+                name, _, path_s = spec.partition("=")
+                root = Path(path_s)
+                if name in existing_map or name not in {row.repo for row in manifest_rows}:
+                    raise LadderError(f"duplicate or unselected --existing-root repository: {name!r}")
+                if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+                    raise LadderError(f"expected --existing-root {name}=/absolute/directory")
+                root = root.resolve(strict=True)
+                if root in existing_map.values():
+                    raise LadderError(f"duplicate --existing-root directory for {name}")
+                destinations = [args.output, args.work_dir, args.bare_cache_dir]
+                destinations.extend(Path(os.environ[k]) for k in ("TMPDIR", "TEMP", "TMP") if os.getenv(k))
+                if any(path is not None and path.resolve().is_relative_to(root) for path in destinations):
+                    raise LadderError(f"output and scratch paths must be outside --existing-root for {name}")
+                if args.output.exists() and args.output.stat().st_nlink > 1:
+                    raise LadderError("expected an unshared output file for --existing-root")
+                existing_map[name] = root
+                args.offline = True
 
             host_desc = host_description()
             with ExitStack() as run:
