@@ -4,7 +4,7 @@
 - **Baseline date:** `2026-12-10`
 - **Measured `fg` commit SHA:** `c9fec6f14d89d547bafeab0968fe46828768739f`
 - **Measured `fg` binary:** `--profile release-perf`, `sha256:2afc1bbafe68ec24edeea9b4c24a62361917c10a84b5c3380f1e5ae3a9d3f1aa`
-- **Pinned oracle Git:** `git version 2.54.0` (`oracle_pin_matched=true`, from [`scripts/e2e/oracle/pins.tsv`](../scripts/e2e/oracle/pins.tsv))
+- **Historical Git version** was `git version 2.54.0`. The original `oracle_pin_matched=true` checked the version string against [the pins](../scripts/e2e/oracle/pins.tsv). That field alone cannot establish which binary ran.
 - **Deterministic repack profile:** `git -c pack.threads=1 -c pack.packSizeLimit=0 repack -a -d -f --window=10 --depth=50`
 - **Host:** `Linux 7.0.0-44-generic x86_64 (cpus=64)` (4 KiB filesystem allocation blocks)
 - **Ladder manifest:** [`scripts/bench/amplification_ladder.tsv`](../scripts/bench/amplification_ladder.tsv)
@@ -150,31 +150,53 @@ Two independent full 12-repository runs (Run A → [`docs/evidence/amplification
 
 ## 8. Replay Commands
 
-Smoke suite (unit + real-`fg` synthetic integration + two pinned ladder repos with A-A check + planted unknown-path refusal):
+### Size repositories before import
+
+Set `FGIT_ORACLE_ROOT` to the [verified Git installation](../scripts/e2e/oracle/README.md) root. Use local mirrors named `<repo>` or `<repo>.git`, a prepared bare cache, or both. To size two repositories and retain their prepared packs, run
 
 ```bash
-FG_BIN=/path/to/fg bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh
+export FGIT_ORACLE_ROOT=/path/to/git-oracle FG_BIN=/path/to/fg
+export FG_SHA='replace-with-fg-build-revision'
+python3 scripts/bench/amplification_ladder.py run --estimate-only \
+  --fg-bin "$FG_BIN" --fg-sha "$FG_SHA" --repos thiserror anyhow \
+  --local-mirror-dir /path/to/mirrors --bare-cache-dir /path/to/prepared \
+  --output /tmp/forecast.ndjson
+python3 scripts/bench/amplification_ladder.py summarize /tmp/forecast.ndjson
 ```
 
-Full 12-repository ladder via the same suite:
+`--estimate-only` implies `--offline`. It can prepare Git inputs and writes the requested report. It never initializes a FrankenGit store, attempts import or builds a search index. Each `predicted` row records `outcome=estimated`. The forecast table shows estimated bytes with and without indexing. `prediction.import_admission` reports the native estimator's default limits. A smaller import profile can still refuse. Actual import refusals retain `outcome=refused`.
+
+### Reproduce measurements
+
+Offline runs use the verified Git 2.54.0 snapshot in a network-disabled sandbox. Missing sources and custom Git overrides stop the run. A cache hit saves the fetch and repack. The ladder still checks the single pinned ref, reachable object set, pack and index, byte length, object statistics and delta depths. Older cache entries without a digest undergo the same inspection. Use a fresh cache directory if an entry is incomplete or disagrees with its pack.
+
+The smoke suite measures two fresh stores per repository and keeps both runs alongside the A/A report. To check independent repacks, supply only `--local-mirror-dir` in place of the prepared cache.
 
 ```bash
-TMPDIR=/tmp FGIT_ORACLE_ROOT=/path/to/git-oracle FG_BIN=/path/to/fg \
-  bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh --full
+bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh \
+  --offline --bare-cache-dir /path/to/prepared
 ```
 
-Direct baseline run, A-A verification, read-only root inspection, and table summary:
+To measure all 12 repositories, add `--full` and supply the remaining mirrors. For example,
 
 ```bash
-TMPDIR=/tmp FGIT_ORACLE_ROOT=/path/to/git-oracle \
-  python3 scripts/bench/amplification_ladder.py run \
-    --manifest scripts/bench/amplification_ladder.tsv \
-    --fg-bin /path/to/fg \
-    --output /tmp/amplification-run-a.ndjson
+bash scripts/e2e/suites/storage/amplification_ladder_smoke.sh \
+  --full --offline --local-mirror-dir /path/to/mirrors
+```
+
+New A/A comparisons bind the host, executable digests, oracle provenance and per-repository pack digest. Compare two fresh artifacts from the same build. A legacy artifact lacks these identities. Without `--offline` the original mirror acquisition path can access the network and never earns verified oracle credit. Supply `--fg-sha` for prebuilt binaries since the default revision comes from the checkout.
+
+For direct A/A verification, read-only root inspection and historical summary, run
+
+```bash
+for run in a b; do
+  python3 scripts/bench/amplification_ladder.py run --offline \
+    --fg-bin "$FG_BIN" --fg-sha "$FG_SHA" --local-mirror-dir /path/to/mirrors \
+    --output "/tmp/amplification-run-$run.ndjson"
+done
 
 python3 scripts/bench/amplification_ladder.py check-aa \
-  docs/evidence/amplification-ladder-2026-12-10.ndjson \
-  /tmp/amplification-run-a.ndjson \
+  /tmp/amplification-run-a.ndjson /tmp/amplification-run-b.ndjson \
   --max-non-object-pct-drift 1.0
 
 python3 scripts/bench/amplification_ladder.py measure-root /path/to/storage-root

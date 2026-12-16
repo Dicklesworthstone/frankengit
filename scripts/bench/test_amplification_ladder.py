@@ -237,7 +237,7 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             out_b = tdp / "run_b.ndjson"
             def measure(fixture, name, limit, *, segmented=False):
                 return al.measure_manifest_row(
-                    fixture, fg_bin=fg_bin, fg_sha="testsha", git_bin=git, git_version=version,
+                    fixture, fg_bin=fg_bin, fg_sha="testsha", git_bin=oracle, git_version=version,
                     oracle_pin_matched=True, host_desc=al.host_description(), work_dir=tdp / name,
                     local_mirror_dir=mirror_root, mirror_cache_dir=tdp / "cache",
                     bare_cache_dir=tdp / "prepared" if segmented else None,
@@ -306,6 +306,75 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             with self.assertRaises(al.LadderError):
                 measure(batch, "invalid-profile", 0, segmented=True)
 
+            cache = tdp / "prepared"
+            key = f"{batch.repo}-{tip[:12]}"
+            meta = cache / f"{key}.stats.json"
+            bare = cache / f"{key}.bare"
+            clean = meta.read_bytes()
+            for field in ("packed_bytes", "objects", "repo", "pack_sha256"):
+                stale = json.loads(clean)
+                if field == "objects":
+                    stale["pack_stats"]["objects"] += 1
+                elif field == "pack_sha256":
+                    stale["pack_stats"]["pack_sha256"] = "0" * 64
+                else:
+                    stale[field] = 1 if field == "packed_bytes" else "other"
+                meta.write_text(json.dumps(stale))
+                with self.subTest(field=field), self.assertRaisesRegex(al.LadderError, "cache entry mismatch"):
+                    measure(batch, field, 64, segmented=True)
+                self.assertFalse((tdp / field / "storage-tiny-delta").exists())
+            meta.write_bytes(clean)
+            # Keep a real commit and intact pack, but point main at the wrong tip.
+            def update(*args):
+                subprocess.run([*git, "-C", str(bare), "update-ref", *args], check=True, timeout=30)
+            update("refs/heads/main", row.pinned_commit)
+            with self.assertRaisesRegex(al.LadderError, "pinned ref"):
+                measure(batch, "wrong-tip", 64, segmented=True)
+            update("refs/heads/main", tip)
+            update("refs/heads/extra", tip)
+            with self.assertRaisesRegex(al.LadderError, "pinned ref"):
+                measure(batch, "extra", 64, segmented=True)
+            update("-d", "refs/heads/extra")
+            self.assertEqual(measure(batch, "restored", 1, segmented=True)["prediction"], refused["prediction"])
+            self.assertEqual(meta.read_bytes(), clean)
+            with self.assertRaisesRegex(al.LadderError, "offline"):
+                al.prepare_exact_closure_bare_repo(oracle, batch, tdp / "absent", None, tdp / "cache")
+            self.assertFalse((tdp / "absent").exists())
+
+            manifest = tdp / "one.tsv"
+            manifest.write_text("\t".join(al.MANIFEST_COLUMNS) + "\n" +
+                                "\t".join(getattr(batch, col) for col in al.MANIFEST_COLUMNS) + "\n")
+            sizing = tdp / "sizing"
+            args = ["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin), "--estimate-only",
+                    "--bare-cache-dir", str(cache), "--work-dir", str(sizing), "--output", str(out_a)]
+            self.assertEqual(al.main(args), 0)
+            first = json.loads(out_a.read_text())
+            self.assertEqual(first["mode"], "predicted")
+            self.assertEqual(first["outcome"], "estimated")
+            self.assertIsNone(first["refusal_cause"])
+            self.assertIsNone(first["allocated_bytes"])
+            self.assertEqual(first["prediction"], refused["prediction"])
+            self.assertTrue(first["prediction"]["import_admission"]["admitted"])
+            self.assertTrue(first["oracle_pin_matched"])
+            self.assertEqual(first["git_provenance"], oracle.identity)
+            self.assertEqual(first["fg_sha256"], al.digest(fg_bin))
+            self.assertEqual(first["pack_sha256"], al.digest(next((bare / "objects/pack").glob("*.pack"))))
+            self.assertEqual(list(sizing.iterdir()), [])
+            self.assertEqual(al.main(["run", "--manifest", str(manifest), "--fg-bin", str(fg_bin),
+                                      "--offline", "--bare-cache-dir", str(cache), "--max-expanded-mib", "1",
+                                      "--output", str(out_b)]), 0)
+            self.assertEqual(json.loads(out_b.read_text())["outcome"], "refused")
+            with self.assertRaisesRegex(al.LadderError, "mode/outcome mismatch"):
+                al.compare_aa_runs(out_a, out_b)
+            self.assertEqual(al.main([*args, "--git-bin", "/missing"]), 1)
+            self.assertEqual(al.main([*args, "--existing-root", f"{batch.repo}={sizing}"]), 1)
+            self.assertEqual(al.main([*args, "--max-expanded-mib", "1"]), 1)
+            self.assertEqual(json.loads(out_a.read_text()), first)
+            subprocess.run([*git, "-C", str(bare), "hash-object", "-w", "--stdin"],
+                           input=b"not reachable from the pinned tip", capture_output=True, check=True, timeout=30)
+            with self.assertRaisesRegex(al.LadderError, "object set differs from pinned closure"):
+                measure(batch, "unreachable", 64, segmented=True)
+
     def test_operational_failures_are_never_storage_forecasts(self) -> None:
         suffix = ("; signal observer error: None; shutdown error: None. "
                   "Refused before the import was sealed: nothing was published.")
@@ -356,6 +425,9 @@ class AmplificationLadderUnitTests(unittest.TestCase):
             with self.assertRaises(al.LadderError):
                 al.compare_aa_runs(p_a, p_c)
             for bad in ("", json.dumps(base_row) + "\n" + json.dumps(base_row),
+                        json.dumps(dict(base_row, fg_sha256="f" * 64)),
+                        json.dumps(dict(base_row, pack_sha256="f" * 64)),
+                        json.dumps(dict(base_row, git_provenance={"git_sha256": "a" * 64})),
                         json.dumps(dict(base_row, commit="f" * 40))):
                 p_c.write_text(bad, encoding="utf-8")
                 with self.assertRaises(al.LadderError):

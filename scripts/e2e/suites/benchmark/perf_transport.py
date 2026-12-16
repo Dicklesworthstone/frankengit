@@ -193,6 +193,17 @@ class PinnedGit:
             cmd += ["--ro-bind", str(self.config), "/oracle/client.config"]
         return cmd + ["--"]
 
+    def file_command(self, directory: Path, *, readonly=True, source: Path | None = None):
+        """Networkless Git with an optional single read-only fetch source at /source."""
+        cmd = self._command(directory.resolve(), readonly=readonly, env={
+            "GIT_ALLOW_PROTOCOL": "file", "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
+        })
+        if source is not None:
+            cmd[-1:-1] = ["--ro-bind", str(source.resolve()), "/source"]
+        return cmd + ["/oracle/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                      "-c", "gc.auto=0"]
+
     def metadata(self):
         cmd = self._command(self.repo_root, readonly=True) + [
             "/oracle/git", "--no-optional-locks", "-c", "core.fsmonitor=false"]

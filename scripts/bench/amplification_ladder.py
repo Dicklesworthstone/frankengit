@@ -29,9 +29,18 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e2e/suites/benchmark"))
+try:
+    from perf_transport import USER_AGENT, Incomplete, PinnedGit, digest
+finally:
+    sys.path.pop(0)
+
+GitCommand = str | Sequence[str] | PinnedGit
 
 SCHEMA = "frankengit.amplification.v1"
 TENANT_HEX = "11111111111111111111111111111111"
@@ -309,7 +318,7 @@ def load_manifest(path: Path) -> List[ManifestRow]:
                 f"{path}:{line_no}: expected {len(MANIFEST_COLUMNS)} columns, got {len(fields)}"
             )
         repo, corpus_class, history_kind, commit, source_url, notes = fields
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", repo):
+        if repo in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", repo):
             raise LadderError(f"{path}:{line_no}: invalid repo name {repo!r}")
         if repo in seen_repos:
             raise LadderError(f"{path}:{line_no}: duplicate repo {repo!r}")
@@ -359,6 +368,7 @@ def git_env_for_bin(git_bin: str) -> Dict[str, str]:
     env["GIT_ASKPASS"] = "/bin/false"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_HTTP_USER_AGENT"] = USER_AGENT
     exec_path = Path(git_bin).resolve().parent.parent / "libexec" / "git-core"
     if exec_path.is_dir():
         env["GIT_EXEC_PATH"] = str(exec_path)
@@ -390,10 +400,10 @@ def resolve_git_bin(repo_root: Path, explicit: Optional[str]) -> Tuple[str, str,
         raise LadderError("no git executable found")
     git_bin = candidates[0]
     ver_out = subprocess.check_output(
-        [git_bin, "--version"], text=True, env=git_env_for_bin(git_bin)
+        [git_bin, "--version"], text=True, env=git_env_for_bin(git_bin), timeout=30
     ).strip()
-    matched = any(ver in ver_out for _pin_id, ver in pins)
-    return git_bin, ver_out, matched
+    # A version string alone cannot identify a verified executable or its helpers.
+    return git_bin, ver_out, False
 
 
 def bucket_size(size: int) -> str:
@@ -509,8 +519,16 @@ def parse_verify_pack_delta_depths(output: str) -> Dict[str, object]:
     }
 
 
+def git_command(git_bin: GitCommand, directory: Path, *, writable=False, source=None):
+    if isinstance(git_bin, PinnedGit):
+        return git_bin.file_command(directory, readonly=not writable, source=source), {}
+    if isinstance(git_bin, str):
+        return [git_bin], git_env_for_bin(git_bin)
+    return list(git_bin), {}
+
+
 def prepare_exact_closure_bare_repo(
-    git_bin: str | Sequence[str],
+    git_bin: GitCommand,
     row: ManifestRow,
     bare_dest: Path,
     local_mirror_dir: Optional[Path],
@@ -521,54 +539,58 @@ def prepare_exact_closure_bare_repo(
     Runs deterministic `git -c pack.threads=1 repack -a -d -f --window=10 --depth=50`
     and returns `(packed_bytes, pack_stats)`.
     """
-    # File-only callers can supply the verified sandbox command, including
-    # its in-sandbox Git path. Keep every subprocess inside the same boundary.
-    command = [git_bin] if isinstance(git_bin, str) else list(git_bin)
-    env = git_env_for_bin(git_bin) if isinstance(git_bin, str) else {}
-
-    # Prefer a local mirror with the exact commit if provided, else cache a bare mirror
-    # from the pinned public URL.
-    source_repo: Optional[Path] = None
+    bare_dest = bare_dest.resolve()
+    cached = mirror_cache_dir.resolve() / f"{row.repo}.git"
+    candidates = []
     if local_mirror_dir is not None:
-        for candidate_name in (row.repo, f"{row.repo}.git"):
-            cand = local_mirror_dir / candidate_name
-            if cand.exists():
-                chk = subprocess.run(
-                    [*command, "-C", str(cand), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
-                    stdout=subprocess.DEVNULL,
-                    env=env,
-                )
-                if chk.returncode == 0:
-                    source_repo = cand
-                    break
-
-    if source_repo is None:
-        cached = mirror_cache_dir / f"{row.repo}.git"
+        candidates.extend((local_mirror_dir / row.repo, local_mirror_dir / f"{row.repo}.git"))
+    candidates.append(cached)
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        # Do not expose a working tree or its siblings to the oracle.
+        source_repo = (candidate / ".git" if (candidate / ".git").is_dir() else candidate).resolve()
+        command, env = git_command(git_bin, source_repo)
+        chk = subprocess.run(
+            [*command, "-C", str(source_repo), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
+            stdout=subprocess.DEVNULL, env=env, timeout=60,
+        )
+        if chk.returncode == 0:
+            break
+    else:
+        if not isinstance(git_bin, str):
+            raise LadderError(f"offline source missing for {row.repo} at {row.pinned_commit}")
+        command, env = git_command(git_bin, mirror_cache_dir)
         if not cached.exists():
             subprocess.run(
                 [*command, "clone", "--bare", "--quiet", row.source_url, str(cached)],
                 check=True,
                 env=env,
+                timeout=1800,
             )
         chk = subprocess.run(
             [*command, "-C", str(cached), "cat-file", "-e", f"{row.pinned_commit}^{{commit}}"],
             stdout=subprocess.DEVNULL,
             env=env,
+            timeout=60,
         )
         if chk.returncode != 0:
             subprocess.run(
                 [*command, "-C", str(cached), "fetch", "--quiet", "origin", row.pinned_commit],
                 check=True,
                 env=env,
+                timeout=1800,
             )
         source_repo = cached
 
     # Materialize exact closure of `row.pinned_commit` into a clean bare repo with refs/heads/main.
-    bare_dest.mkdir(parents=True, exist_ok=True)
+    bare_dest.mkdir(parents=True)
+    command, env = git_command(git_bin, bare_dest, writable=True, source=source_repo)
     subprocess.run(
         [*command, "init", "--bare", "--quiet", "-b", "main", str(bare_dest)],
         check=True,
         env=env,
+        timeout=60,
     )
     subprocess.run(
         [
@@ -578,11 +600,12 @@ def prepare_exact_closure_bare_repo(
             "fetch",
             "--quiet",
             "--no-tags",
-            str(source_repo),
+            "/source" if isinstance(git_bin, PinnedGit) else str(source_repo),
             f"{row.pinned_commit}:refs/heads/main",
         ],
         check=True,
         env=env,
+        timeout=1800,
     )
     # Deterministic full repack with fixed window, depth, pack.threads=1, and unbounded single pack.
     subprocess.run(
@@ -604,7 +627,29 @@ def prepare_exact_closure_bare_repo(
         ],
         check=True,
         env=env,
+        timeout=1800,
     )
+    return inspect_bare_repo(git_bin, row, bare_dest)
+
+
+def inspect_bare_repo(git_bin: GitCommand, row: ManifestRow, bare_dest: Path) -> Tuple[int, Dict[str, object]]:
+    """Recompute the denominator and corpus from the same single-ref pack fg will read."""
+    bare_dest = bare_dest.resolve()
+    command, env = git_command(git_bin, bare_dest)
+
+    def read(*args):
+        return subprocess.check_output(
+            [*command, "-C", str(bare_dest), *args], text=True, env=env, timeout=1800,
+        )
+
+    if (not stat.S_ISREG((bare_dest / "HEAD").lstat().st_mode)
+            or (bare_dest / "HEAD").read_bytes() != b"ref: refs/heads/main\n"
+            or read("for-each-ref", "--format=%(refname) %(objectname) %(symref)")
+            != f"refs/heads/main {row.pinned_commit} \n"):
+        raise LadderError(f"expected only pinned ref refs/heads/main for {row.repo}")
+    for path in ("shallow", "objects/info/alternates", "info/grafts"):
+        if (bare_dest / path).exists():
+            raise LadderError(f"non-standalone source for {row.repo}: {path}")
     pack_dir = bare_dest / "objects" / "pack"
     pack_files = sorted(pack_dir.glob("pack-*.pack"))
     idx_files = sorted(pack_dir.glob("pack-*.idx"))
@@ -613,24 +658,15 @@ def prepare_exact_closure_bare_repo(
             f"expected exactly 1 pack+idx after deterministic repack in {pack_dir}, "
             f"got {len(pack_files)} pack(s) and {len(idx_files)} idx(es)"
         )
+    if (idx_files[0] != pack_files[0].with_suffix(".idx")
+            or not all(stat.S_ISREG(p.lstat().st_mode) for p in (*pack_files, *idx_files))):
+        raise LadderError(f"expected matching regular pack and index for {row.repo}")
     packed_bytes = pack_files[0].stat().st_size
-    cat_out = subprocess.check_output(
-        [
-            *command,
-            "-C",
-            str(bare_dest),
-            "cat-file",
-            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-            "--batch-all-objects",
-        ],
-        text=True,
-        env=env,
-    )
-    vpack = subprocess.check_output(
-        [*command, "-C", str(bare_dest), "verify-pack", "-v", str(idx_files[0])],
-        text=True,
-        env=env,
-    )
+    cat_out = read("cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", "--batch-all-objects")
+    reachable = read("rev-list", "--objects", "--no-object-names", row.pinned_commit)
+    if set(reachable.splitlines()) != {line.partition(" ")[0] for line in cat_out.splitlines()}:
+        raise LadderError(f"object set differs from pinned closure for {row.repo}")
+    vpack = read("-c", "pack.threads=1", "verify-pack", "-v", str(idx_files[0]))
     size_stats = parse_cat_file_batch_check(cat_out)
     depth_stats = parse_verify_pack_delta_depths(vpack)
     if size_stats["objects"] != depth_stats["objects"]:
@@ -640,6 +676,7 @@ def prepare_exact_closure_bare_repo(
         )
     stats = {
         **size_stats,
+        "pack_sha256": digest(pack_files[0]),
         "delta_depth_histogram": depth_stats["delta_depth_histogram"],
         "delta_objects": depth_stats["delta_objects"],
         "max_delta_depth": depth_stats["max_delta_depth"],
@@ -730,12 +767,61 @@ def import_refusal(result: subprocess.CompletedProcess) -> Optional[str]:
     raise LadderError(f"import did not establish a storage limit (exit {result.returncode}): {cause}")
 
 
+def import_for_measurement(row: ManifestRow, fg_bin: Path, bare_dir: Path, storage_root: Path,
+                           import_timeout_secs: int, max_expanded_mib: int) -> Optional[str]:
+    if storage_root.exists():
+        raise LadderError(f"storage work subdir already exists (use a fresh --work-dir): {storage_root}")
+    storage_root.mkdir(parents=True, mode=0o700)
+
+    subprocess.run(
+        [str(fg_bin), "init", str(storage_root), TENANT_HEX, REPO_HEX, "sha1"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        timeout=60,
+        text=True,
+    )
+    t_imp = time.monotonic()
+    imp = subprocess.run(
+        [
+            str(fg_bin),
+            "import",
+            str(storage_root),
+            TENANT_HEX,
+            REPO_HEX,
+            PRINCIPAL_HEX,
+            f"amp-{row.repo}-{row.pinned_commit[:12]}",
+            str(bare_dir),
+            "--timeout-secs",
+            str(import_timeout_secs),
+            "--max-expanded-mib",
+            str(max_expanded_mib),
+            "--json",
+        ],
+        timeout=import_timeout_secs + 5,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    imp_ms = int((time.monotonic() - t_imp) * 1000)
+
+    cause = import_refusal(imp)
+    if cause is not None:
+        print(
+            f"[ladder]   {row.repo} fg import refused ({imp_ms}ms, exit {imp.returncode}): {cause}",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(f"[ladder]   {row.repo} fg import ok ({imp_ms}ms)", file=sys.stderr, flush=True)
+    return cause
+
+
 def measure_manifest_row(
     row: ManifestRow,
     *,
     fg_bin: Path,
     fg_sha: str,
-    git_bin: str | Sequence[str],
+    git_bin: GitCommand,
     git_version: str,
     oracle_pin_matched: bool,
     host_desc: str,
@@ -747,7 +833,13 @@ def measure_manifest_row(
     max_expanded_mib: int = IMPORT_MAX_EXPANDED_MIB_DEFAULT,
     import_timeout_secs: int = 1800,
     skip_index: bool = False,
+    estimate_only: bool = False,
 ) -> Dict[str, object]:
+    if import_timeout_secs <= 0:
+        raise LadderError("expected a positive timeout")
+    if estimate_only and (existing_root is not None or max_expanded_mib != IMPORT_MAX_EXPANDED_MIB_DEFAULT):
+        raise LadderError("estimation cannot measure a storage root or apply a custom import limit")
+    oracle_pin_matched = oracle_pin_matched and isinstance(git_bin, PinnedGit)
     t0 = time.monotonic()
     t_repack = time.monotonic()
     if bare_cache_dir is not None:
@@ -755,16 +847,27 @@ def measure_manifest_row(
         cache_key = f"{row.repo}-{row.pinned_commit[:12]}"
         bare_dir = bare_cache_dir / f"{cache_key}.bare"
         stats_file = bare_cache_dir / f"{cache_key}.stats.json"
+        if bare_dir.is_symlink() or stats_file.is_symlink():
+            raise LadderError(f"unexpected bare cache symlink for {cache_key}")
         if bare_dir.is_dir() and stats_file.is_file():
-            cached = json.loads(stats_file.read_text(encoding="utf-8"))
-            if cached.get("git_version") == git_version and cached.get("commit") == row.pinned_commit:
-                packed_bytes = int(cached["packed_bytes"])
-                pack_stats = cached["pack_stats"]
-            else:
+            try:
+                cached = json.loads(stats_file.read_bytes())
+            except ValueError as exc:
+                raise LadderError(f"invalid bare cache metadata for {cache_key}") from exc
+            if (not isinstance(cached, dict) or cached.get("git_version") != git_version
+                    or cached.get("commit") != row.pinned_commit or cached.get("repo") != row.repo):
                 raise LadderError(f"bare cache entry mismatch for {cache_key} in {bare_cache_dir}")
+            packed_bytes, pack_stats = inspect_bare_repo(git_bin, row, bare_dir)
+            stored_stats = cached.get("pack_stats")
+            # Older entries lack a pack digest. Compare every recorded field
+            # after full reinspection, without rewriting the caller's cache.
+            if isinstance(stored_stats, dict):
+                stored_stats.setdefault("pack_sha256", pack_stats["pack_sha256"])
+            if cached.get("packed_bytes") != packed_bytes or stored_stats != pack_stats:
+                raise LadderError(f"bare cache entry mismatch for {cache_key} against measured pack")
         else:
-            if bare_dir.exists():
-                raise LadderError(f"partial bare cache dir exists: {bare_dir}")
+            if bare_dir.exists() or stats_file.exists():
+                raise LadderError(f"partial bare cache entry for {cache_key}")
             packed_bytes, pack_stats = prepare_exact_closure_bare_repo(
                 git_bin, row, bare_dir, local_mirror_dir, mirror_cache_dir
             )
@@ -822,47 +925,10 @@ def measure_manifest_row(
         )
 
     storage_root = work_dir / f"storage-{row.repo}"
-    if storage_root.exists():
-        raise LadderError(f"storage work subdir already exists (use a fresh --work-dir): {storage_root}")
-    storage_root.mkdir(parents=True, mode=0o700)
-
-    subprocess.run(
-        [str(fg_bin), "init", str(storage_root), TENANT_HEX, REPO_HEX, "sha1"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    t_imp = time.monotonic()
-    imp = subprocess.run(
-        [
-            str(fg_bin),
-            "import",
-            str(storage_root),
-            TENANT_HEX,
-            REPO_HEX,
-            PRINCIPAL_HEX,
-            f"amp-{row.repo}-{row.pinned_commit[:12]}",
-            str(bare_dir),
-            "--timeout-secs",
-            str(import_timeout_secs),
-            "--max-expanded-mib",
-            str(max_expanded_mib),
-            "--json",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    imp_ms = int((time.monotonic() - t_imp) * 1000)
-
-    cause = import_refusal(imp)
-    if cause is not None:
-        print(
-            f"[ladder]   {row.repo} fg import refused ({imp_ms}ms, exit {imp.returncode}): {cause}",
-            file=sys.stderr,
-            flush=True,
-        )
+    cause = None
+    if not estimate_only:
+        cause = import_for_measurement(row, fg_bin, bare_dir, storage_root, import_timeout_secs, max_expanded_mib)
+    if estimate_only or cause is not None:
         # Native estimation accounts for batch segments and oversized loose
         # objects. Never infer a physical layout or allocation from object count.
         try:
@@ -873,8 +939,17 @@ def measure_manifest_row(
             if estimate.returncode:
                 detail = parse_import_refusal_cause(estimate.stdout, estimate.stderr)
                 raise LadderError(f"fg estimate failed for {row.repo}: {detail}")
-            prediction = storage_prediction(json.loads(estimate.stdout), objects_count, packed_bytes,
+            native = json.loads(estimate.stdout)
+            prediction = storage_prediction(native, objects_count, packed_bytes,
                                             pack_stats["by_kind"]["commit"], expanded_bytes)
+            admission = native.get("import_admission")
+            if (native["objects"].get("by_kind") != pack_stats["by_kind"]
+                    or not isinstance(admission, dict) or not isinstance(admission.get("refusals"), list)
+                    or admission.get("admitted") is not (admission["refusals"] == [])
+                    or any(not isinstance(item, dict) or not isinstance(item.get("cause"), str)
+                           or not item["cause"] for item in admission["refusals"])):
+                raise LadderError(f"inconsistent native object kinds or admission for {row.repo}")
+            prediction["import_admission"] = admission
         except (ValueError, subprocess.TimeoutExpired) as error:
             raise LadderError(f"invalid or timed-out estimate for {row.repo}") from error
         predicted_obj_bytes = prediction["components"]["objects"]
@@ -906,13 +981,12 @@ def measure_manifest_row(
             prediction=prediction,
             ratios=ratios,
             elapsed_ms=elapsed_ms,
-            outcome="refused",
+            outcome="estimated" if estimate_only else "refused",
             refusal_cause=cause,
             index_outcome="skipped",
             index_refusal_cause=None,
         )
 
-    print(f"[ladder]   {row.repo} fg import ok ({imp_ms}ms)", file=sys.stderr, flush=True)
     # Measure before building the search index (still captures any graph index created on import).
     pre_index_components = measure_storage_root(storage_root)
 
@@ -930,6 +1004,7 @@ def measure_manifest_row(
                 "build",
                 "genesis",
             ],
+            timeout=import_timeout_secs + 5,
             capture_output=True,
             text=True,
             check=False,
@@ -1036,6 +1111,7 @@ def _build_record(
         "corpus_class": row.corpus_class,
         "history_kind": row.history_kind,
         "mode": mode,
+        "pack_sha256": pack_stats["pack_sha256"],
         "objects": objects_count,
         "by_kind": pack_stats["by_kind"],
         "expanded_bytes": expanded_bytes,
@@ -1173,8 +1249,8 @@ def compare_aa_runs(
         ra, rb = rows_a[repo], rows_b[repo]
         if ra["fg_sha"] != rb["fg_sha"]:
             raise LadderError(f"A-A fg_sha mismatch for {repo}: {ra['fg_sha']} vs {rb['fg_sha']}")
-        for key in ("commit", "git_version", "oracle_pin_matched", "repack_profile", "objects",
-                    "expanded_bytes", "by_kind", "prediction"):
+        for key in ("commit", "fg_sha256", "git_provenance", "git_version", "oracle_pin_matched", "host",
+                    "repack_profile", "pack_sha256", "objects", "expanded_bytes", "by_kind", "prediction"):
             if ra.get(key) != rb.get(key):
                 raise LadderError(f"A-A {key} mismatch for {repo}")
         if ra.get("mode") != rb.get("mode") or ra.get("outcome") != rb.get("outcome"):
@@ -1198,7 +1274,7 @@ def compare_aa_runs(
                 f"A-A packed_bytes mismatch for {repo}: {ra['packed_bytes']} vs {rb['packed_bytes']}"
             )
         if ra["mode"] == "predicted":
-            # No physical non-object cost was observed in either refused run.
+            # No physical non-object cost was observed in either forecast.
             diffs.append(dict(repo=repo, objects_diff_bytes=0, packed_diff_bytes=0,
                               non_object_a_bytes=None, non_object_b_bytes=None,
                               non_object_diff_bytes=None, non_object_diff_pct=None))
@@ -1245,7 +1321,7 @@ def detect_repo_sha(repo_root: Path) -> str:
         return subprocess.check_output(
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
             text=True,
-            stderr=subprocess.DEVNULL,
+            timeout=30,
         ).strip()
     except Exception:
         return "unknown"
@@ -1269,6 +1345,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_run.add_argument("--fg-bin", type=Path, required=True)
     p_run.add_argument("--fg-sha", default=None)
     p_run.add_argument("--git-bin", default=None)
+    p_run.add_argument("--offline", action="store_true",
+                       help="Require the verified Git oracle and use only local mirrors or prepared packs")
+    p_run.add_argument("--estimate-only", action="store_true",
+                       help="Forecast the verified local corpus without initializing or importing a store (implies --offline)")
     p_run.add_argument("--repos", nargs="*", default=None, help="Subset of manifest repo names")
     p_run.add_argument("--local-mirror-dir", type=Path, default=None)
     p_run.add_argument("--mirror-cache-dir", type=Path, default=None)
@@ -1342,9 +1422,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"| `{r['repo']}` | `{r['corpus_class']}` | `{r['mode']}` | {r['objects']:,} "
                     f"| {p_mib:.2f} | {e_mib:.2f} | {a_obj} | {a_no} | {a_wi} |"
                 )
+            forecasts = [r for r in rows if r.get("prediction")]
+            if forecasts:
+                print("\n### Forecasts in bytes\n")
+                print("| Repo | Without index | With index | Default admission |")
+                print("| --- | ---: | ---: | --- |")
+                for row in forecasts:
+                    pred = row["prediction"]
+                    admission = pred.get("import_admission")
+                    status = "unknown"
+                    if admission:
+                        status = "admitted" if admission["admitted"] else ", ".join(
+                            item["cause"] for item in admission["refusals"]
+                        )
+                    totals = pred["totals"]
+                    print(f"| `{row['repo']}` | {totals['without_index']:,} | {totals['with_index']:,} | {status} |")
             return 0
 
         if args.cmd == "run":
+            if args.estimate_only:
+                if args.existing_root or args.max_expanded_mib != IMPORT_MAX_EXPANDED_MIB_DEFAULT:
+                    raise LadderError("--estimate-only conflicts with --existing-root and custom --max-expanded-mib")
+                args.offline = True
             manifest_rows = load_manifest(args.manifest)
             if args.repos:
                 wanted = set(args.repos)
@@ -1360,25 +1459,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 name, path_s = spec.split("=", 1)
                 existing_map[name] = Path(path_s)
 
-            fg_sha = args.fg_sha or detect_repo_sha(repo_root)
-            git_bin, git_version, oracle_matched = resolve_git_bin(repo_root, args.git_bin)
             host_desc = host_description()
-
-            mirror_temp_ctx = None
-            if args.mirror_cache_dir is not None:
-                mirror_cache_dir = args.mirror_cache_dir
-                mirror_cache_dir.mkdir(parents=True, exist_ok=True)
-            elif args.work_dir is not None:
-                mirror_cache_dir = args.work_dir / "mirrors"
-                mirror_cache_dir.mkdir(parents=True, exist_ok=True)
-            else:
-                mirror_temp_ctx = tempfile.TemporaryDirectory(prefix="fg-amp-mirrors-")
-                mirror_cache_dir = Path(mirror_temp_ctx.name)
-
-            if args.work_dir is not None:
-                args.work_dir.mkdir(parents=True, exist_ok=True)
-
-            try:
+            with ExitStack() as run:
+                if args.offline:
+                    if args.git_bin is not None or os.environ.get("FGIT_GIT_ORACLE_BIN"):
+                        raise LadderError("custom Git is not permitted for offline replay")
+                    sandbox = run.enter_context(tempfile.TemporaryDirectory(prefix="fg-amp-oracle-"))
+                    git_bin = PinnedGit(repo_root, Path(sandbox), "")
+                    git_version = subprocess.check_output(
+                        [*git_bin.file_command(git_bin.work), "--version"], text=True, timeout=30,
+                    ).strip()
+                    fg_sha = args.fg_sha or git_bin.metadata()[0]
+                    provenance = git_bin.identity
+                else:
+                    git_bin, git_version, _ = resolve_git_bin(repo_root, args.git_bin)
+                    fg_sha = args.fg_sha or detect_repo_sha(repo_root)
+                    provenance = {"git_sha256": digest(Path(shutil.which(git_bin) or git_bin))}
+                identity = {"fg_sha256": digest(args.fg_bin), "git_provenance": provenance}
+                if args.work_dir is not None:
+                    args.work_dir.mkdir(parents=True, exist_ok=True)
+                if args.mirror_cache_dir is not None:
+                    mirror_cache_dir = args.mirror_cache_dir
+                elif args.work_dir is not None:
+                    mirror_cache_dir = args.work_dir / "mirrors"
+                else:
+                    mirror_cache_dir = Path(run.enter_context(tempfile.TemporaryDirectory(prefix="fg-amp-mirrors-")))
+                if not args.offline:
+                    mirror_cache_dir.mkdir(parents=True, exist_ok=True)
                 records: List[Dict[str, object]] = []
                 total_rows = len(manifest_rows)
                 for idx, row in enumerate(manifest_rows, 1):
@@ -1387,16 +1494,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
-                    if args.work_dir is not None:
+                    with ExitStack() as sample:
+                        work_dir = args.work_dir
+                        if work_dir is None:
+                            work_dir = Path(sample.enter_context(tempfile.TemporaryDirectory(prefix=f"fg-amp-{row.repo}-")))
                         rec = measure_manifest_row(
                             row,
                             fg_bin=args.fg_bin,
                             fg_sha=fg_sha,
                             git_bin=git_bin,
                             git_version=git_version,
-                            oracle_pin_matched=oracle_matched,
+                            oracle_pin_matched=isinstance(git_bin, PinnedGit),
                             host_desc=host_desc,
-                            work_dir=args.work_dir,
+                            work_dir=work_dir,
                             local_mirror_dir=args.local_mirror_dir,
                             mirror_cache_dir=mirror_cache_dir,
                             bare_cache_dir=args.bare_cache_dir,
@@ -1404,26 +1514,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             max_expanded_mib=args.max_expanded_mib,
                             import_timeout_secs=args.import_timeout_secs,
                             skip_index=args.skip_index,
+                            estimate_only=args.estimate_only,
                         )
-                    else:
-                        with tempfile.TemporaryDirectory(prefix=f"fg-amp-{row.repo}-") as td:
-                            rec = measure_manifest_row(
-                                row,
-                                fg_bin=args.fg_bin,
-                                fg_sha=fg_sha,
-                                git_bin=git_bin,
-                                git_version=git_version,
-                                oracle_pin_matched=oracle_matched,
-                                host_desc=host_desc,
-                                work_dir=Path(td),
-                                local_mirror_dir=args.local_mirror_dir,
-                                mirror_cache_dir=mirror_cache_dir,
-                                bare_cache_dir=args.bare_cache_dir,
-                                existing_root=existing_map.get(row.repo),
-                                max_expanded_mib=args.max_expanded_mib,
-                                import_timeout_secs=args.import_timeout_secs,
-                                skip_index=args.skip_index,
-                            )
+                    rec.update(identity)
                     records.append(rec)
                     # Flush progress after each repo so long runs expose completed rows immediately.
                     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -1442,20 +1535,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if not args.no_aggregate:
                     agg = aggregate_many_small_tenant(records)
                     if agg is not None:
+                        agg.update(identity)
                         records.append(agg)
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 args.output.write_text(
                     "\n".join(json.dumps(r, sort_keys=True) for r in records) + "\n",
                     encoding="utf-8",
                 )
-            finally:
-                if mirror_temp_ctx is not None:
-                    mirror_temp_ctx.cleanup()
             return 0
     except UnknownStoragePathError as exc:
         print(f"amplification_ladder: unknown storage path: {exc}", file=sys.stderr)
         return 2
-    except LadderError as exc:
+    except (LadderError, Incomplete, OSError, subprocess.SubprocessError) as exc:
         print(f"amplification_ladder: error: {exc}", file=sys.stderr)
         return 1
     return 1
