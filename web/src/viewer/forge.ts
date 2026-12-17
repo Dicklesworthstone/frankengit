@@ -131,6 +131,9 @@ interface PageWindow {
   next: number | null;
 }
 
+// Native issues and pulls both cap their uncompressed JSON replies at 48 MiB.
+const MAX_DISCUSSION_REPLY = 48 * 1024 * 1024;
+
 async function numberedPages<T>(
   forge: Forge,
   path: string,
@@ -145,7 +148,13 @@ async function numberedPages<T>(
     query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
     const r = await get(forge, `${path}?${query}`);
-    const body = await r.text();
+    const bytes = await boundedBytes(r, MAX_DISCUSSION_REPLY);
+    let body: string;
+    try {
+      body = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new ForgePageError("invalid UTF-8 in discussion page");
+    }
     if (!r.ok) {
       const error = new ForgeHttpError(path, r.status, body);
       // Retry a bounded JSON reply at the same head and cursor with fewer rows.
@@ -296,16 +305,20 @@ export interface IssueRecord {
   labels: string[];
   state: "open" | "closed";
   opened_by: string;
+  last_actor: string;
   comments: number;
   assignees: string[];
   locked: boolean;
-  milestone: string | null;
+  milestone: number | null;
 }
 
 export interface IssueEvent {
   version: number;
   actor: string;
-  action: { name: string; title?: string; body?: string; labels?: string[]; assignees?: string[]; [k: string]: unknown };
+  action: {
+    name: string; title?: string; body?: string; labels?: string[]; assignees?: string[];
+    milestone?: number; anchor?: { target_version: number }; [k: string]: unknown;
+  };
 }
 
 export interface IssueHistory {
@@ -313,25 +326,120 @@ export interface IssueHistory {
   events: IssueEvent[];
 }
 
+// Native issue v1 omits the incarnation. Compare every coordinate it does return,
+// including on an empty listing and on subsequent history windows.
+type IssuePage = Omit<SourceSelection, "repository_incarnation"> & { type: string; repository_incarnation?: string };
+
+function checkIssuePage(page: IssuePage, expected: SourceSelection, type: "issue_page" | "issue_history") {
+  if (page.type !== type || page.schema_version !== expected.schema_version ||
+      page.tenant_id !== expected.tenant_id || page.repository_id !== expected.repository_id ||
+      page.object_format !== expected.object_format || page.source_head !== expected.source_head ||
+      page.snapshot_token !== expected.snapshot_token ||
+      (page.repository_incarnation !== undefined && page.repository_incarnation !== expected.repository_incarnation)) {
+    throw new ForgePageError("inconsistent issue selection");
+  }
+}
+
+function checkIssue(issue: IssueRecord) {
+  if (typeof issue.title !== "string" || typeof issue.body !== "string" || typeof issue.locked !== "boolean" ||
+      (issue.state !== "open" && issue.state !== "closed") ||
+      !Number.isSafeInteger(issue.comments) || issue.comments < 0 || issue.comments >= issue.version ||
+      (issue.milestone !== null && (!Number.isSafeInteger(issue.milestone) || issue.milestone <= 0)) ||
+      [issue.labels, issue.assignees].some(list => !Array.isArray(list) || list.some(value => typeof value !== "string"))) {
+    throw new ForgePageError("invalid issue snapshot");
+  }
+}
+
+function sameIssue(a: IssueRecord, b: IssueRecord) {
+  const same = (x: string[], y: string[]) => Array.isArray(y) && x.length === y.length && x.every((v, i) => v === y[i]);
+  return a.number === b?.number && a.version === b.version && a.title === b.title && a.body === b.body &&
+    a.state === b.state && a.locked === b.locked && a.milestone === b.milestone && a.comments === b.comments &&
+    a.opened_by === b.opened_by && a.last_actor === b.last_actor && same(a.labels, b.labels) && same(a.assignees, b.assignees);
+}
+
+// Reconcile the discussion with the selected snapshot before rendering it.
+// A title-only edit preserves the description, while an explicit empty body clears it.
+function checkIssueHistory(issue: IssueRecord, events: IssueEvent[]) {
+  let title: string | undefined;
+  let body: string | undefined;
+  let comments = 0, closed = false, locked = false;
+  let milestone: number | null = null;
+  for (const { actor, version, action } of events) {
+    if (typeof actor !== "string" || !actor || typeof action?.name !== "string" ||
+        (version === 1) !== (action.name === "open") ||
+        (action.title !== undefined && typeof action.title !== "string") ||
+        (action.body !== undefined && typeof action.body !== "string") ||
+        (action.labels !== undefined && (!Array.isArray(action.labels) || action.labels.some(label => typeof label !== "string")))) {
+      throw new ForgePageError("invalid issue event");
+    }
+    switch (action.name) {
+      case "open":
+        if (actor !== issue.opened_by || action.title === undefined || action.body === undefined) {
+          throw new ForgePageError("invalid issue opening");
+        }
+        title = action.title;
+        body = action.body;
+        break;
+      case "edit":
+        if (action.title === undefined && action.body === undefined && action.labels === undefined) {
+          throw new ForgePageError("empty issue edit");
+        }
+        title = action.title ?? title;
+        body = action.body ?? body;
+        break;
+      case "comment":
+      case "comment-anchored": {
+        const target = action.anchor?.target_version;
+        if (locked || !action.body?.trim() || (action.name === "comment-anchored" &&
+            (target === undefined || !Number.isSafeInteger(target) || target < 1 || target >= version))) {
+          throw new ForgePageError("invalid issue comment");
+        }
+        comments++;
+        break;
+      }
+      case "close": closed = true; break;
+      case "reopen": closed = false; break;
+      case "lock": locked = true; break;
+      case "unlock": locked = false; break;
+      case "set-milestone":
+        if (!action.milestone || !Number.isSafeInteger(action.milestone) || action.milestone < 1) {
+          throw new ForgePageError("invalid issue milestone");
+        }
+        milestone = action.milestone;
+        break;
+      case "clear-milestone": milestone = null; break;
+    }
+  }
+  if (issue.title !== title || issue.body !== body || issue.comments !== comments ||
+      issue.last_actor !== events.at(-1)?.actor || closed !== (issue.state === "closed") ||
+      issue.locked !== locked || issue.milestone !== milestone) {
+    throw new ForgePageError("inconsistent issue history");
+  }
+}
+
 /** Every issue at one forge snapshot, ascending by number, with its full event history. */
-export async function issues(forge: Forge, snapshot: string): Promise<{ snapshot: string; issues: IssueHistory[] }> {
+export async function issues(forge: Forge, snapshot: string, expected: SourceSelection): Promise<{ snapshot: string; issues: IssueHistory[] }> {
   const all: IssueRecord[] = [];
-  await numberedPages<{ issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
+  await numberedPages<IssuePage & { issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
+    checkIssuePage(page, expected, "issue_page");
     checkList(page.issues, window);
+    for (const row of page.issues) checkIssue(row);
     all.push(...page.issues);
   });
   const out: IssueHistory[] = [];
   for (const issue of all) {
     const events: IssueEvent[] = [];
-    await numberedPages<{ found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
+    await numberedPages<IssuePage & { found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
       forge, `/api/v1/issues/${issue.number}`, snapshot, (page, window) => {
-        if (page.found !== true || page.issue?.number !== issue.number || page.issue.version !== issue.version) {
+        checkIssuePage(page, expected, "issue_history");
+        if (page.found !== true || !sameIssue(issue, page.issue)) {
           throw new ForgePageError("missing or mismatched issue detail");
         }
         checkHistory(page.events, issue.version, window);
         events.push(...page.events);
       }, "after_version",
     );
+    checkIssueHistory(issue, events);
     out.push({ issue, events });
   }
   return { snapshot, issues: out };
@@ -486,6 +594,7 @@ export function imported(body: string): Imported | undefined {
   } catch {
     return undefined;
   }
+  if (meta === null || typeof meta !== "object" || Array.isArray(meta)) return undefined;
   return {
     url: m[1]!,
     login: typeof meta.source_author?.login === "string" ? meta.source_author.login : undefined,

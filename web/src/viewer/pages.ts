@@ -51,7 +51,7 @@ export interface Repo {
   ids: string[];
   /** The principal that ran the GitHub import; see provenance(). */
   importer?: string;
-  /** Issue and pull request numbers that exist. */
+  /** Numbers that identify exactly one visible issue or pull request. */
   numbers: Map<number, "issues" | "pulls">;
   /** Blob ids with a published raw copy. */
   raw: Set<string>;
@@ -700,17 +700,27 @@ export function issuePage(r: Repo, h: IssueHistory): Fragment {
   const openEvent = h.events.find((e) => e.action.name === "open");
   const openProv = openEvent ? provenance(r, openEvent.actor, openEvent.action.body) : provenance(r, is.opened_by, is.body);
   const who = opener(openEvent?.actor ?? is.opened_by, openProv);
+  const openedAt = isoSeconds(openProv?.createdAt);
+  // Only the opening event can attribute the original import. A replacement
+  // description belongs to its editor, even if it contains an attribution block.
+  const edit = h.events.findLast(e => e.action.name === "edit" && e.action.body !== undefined);
   // The import records one closing time, the last; only the last close event can carry it.
   const lastClose = h.events.findLastIndex((e) => e.action.name === "close");
   const timeline: string[] = [];
   for (const [i, e] of h.events.entries()) {
     const a = e.action;
-    const prov = provenance(r, e.actor, a.body);
     if (a.name === "open") {
-      timeline.push(post(r, who, isoSeconds(openProv?.createdAt), openProv ? openProv.body : String(a.body ?? ""), openProv?.url, ` <span class="badge">author</span>`));
-    } else if (a.name === "comment") {
+      timeline.push(edit
+        ? post(r, opener(edit.actor, undefined), undefined, is.body, undefined, ` <span class="badge">edited description</span>`)
+        : post(r, who, openedAt, openProv?.body ?? is.body, openProv?.url, ` <span class="badge">author</span>`));
+    } else if (a.name === "comment" || a.name === "comment-anchored") {
+      const prov = provenance(r, e.actor, a.body);
       const by = opener(e.actor, prov);
-      timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov ? prov.body : String(a.body ?? ""), prov?.url, by.name === who.name ? ` <span class="badge">author</span>` : ""));
+      const sameAuthor = e.actor === is.opened_by &&
+        ((!openProv && !prov) || (openProv?.login && openProv.login === prov?.login));
+      const author = sameAuthor ? ` <span class="badge">author</span>` : "";
+      const anchor = a.name === "comment-anchored" ? ` <span class="badge">on version ${a.anchor!.target_version}</span>` : "";
+      timeline.push(post(r, by, isoSeconds(prov?.createdAt), prov?.body ?? a.body!, prov?.url, author + anchor));
     } else if (a.name === "close") {
       const when = i === lastClose && is.state !== "open" ? isoSeconds(openProv?.closedAt) : undefined;
       const reason = openProv?.stateReason === "not_planned" ? " as not planned" : openProv?.stateReason === "completed" ? " as completed" : "";
@@ -718,17 +728,22 @@ export function issuePage(r: Repo, h: IssueHistory): Fragment {
     } else if (a.name === "reopen") {
       timeline.push(eventLine(ICON.issue, "open", `<b>Reopened</b>`));
     } else {
-      const detail = Array.isArray(a.labels) ? ` ${a.labels.map((l) => labelPill(String(l))).join(" ")}` : typeof a.title === "string" ? `: ${escape(a.title)}` : "";
-      timeline.push(eventLine(ICON.history, "", `${escape(a.name.replace(/_/g, " "))}${detail}`));
+      const changes = [];
+      if (a.name === "edit" && a.body !== undefined) changes.push(a.body ? "updated description" : "cleared description");
+      if (a.title !== undefined) changes.push(`renamed to ${escape(a.title)}`);
+      if (Array.isArray(a.labels)) changes.push(a.labels.length ? a.labels.map(l => labelPill(String(l))).join(" ") : "cleared labels");
+      const action = a.name === "set-milestone" ? `set milestone #${a.milestone}` : escape(a.name.replace(/[-_]/g, " "));
+      const summary = a.name === "edit" ? changes.join(" · ") : [action, ...changes].join(" ");
+      timeline.push(eventLine(ICON.history, "", `${opener(e.actor, undefined).html} ${summary}`));
     }
   }
   const state = is.state === "open" ? `<span class="state open">${ICON.issue}Open</span>` : `<span class="state closed">${ICON.issueClosed}Closed</span>`;
-  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>${is.milestone ? `<section><h2>Milestone</h2><p>${escape(is.milestone)}</p></section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
+  const side = `<aside><section><h2>Labels</h2>${is.labels.length ? is.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>Assignees</h2>${is.assignees.length ? is.assignees.map((x) => `<p>${escape(x)}</p>`).join("") : `<p class="meta">None</p>`}</section>${is.milestone ? `<section><h2>Milestone</h2><p>#${is.milestone}</p></section>` : ""}<section><h2>On the forge</h2><p class="prov">Forge record version ${is.version}${is.locked ? ", locked" : ""}. ${openProv ? `Imported from <a href="${escape(openProv.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.` : ""}</p></section></aside>`;
   return {
     title: `${is.title} · Issue #${is.number}`,
     tab: "issues",
     description: `Issue #${is.number}: ${is.title}`,
-    html: `<div class="ihead"><h1>${escape(is.title)} <span>#${is.number}</span></h1><div class="sub">${state}<span>${who.html} opened this issue${openProv?.createdAt ? ` ${date(isoSeconds(openProv.createdAt)!)}` : ""} · ${plural(is.comments, "comment")}</span></div></div><div class="cols"><div class="timeline">${timeline.join("")}</div>${side}</div>`,
+    html: `<div class="ihead"><h1>${escape(is.title)} <span>#${is.number}</span></h1><div class="sub">${state}<span>${who.html} opened this issue${openedAt !== undefined ? ` ${date(openedAt)}` : ""} · ${plural(is.comments, "comment")}</span></div></div><div class="cols"><div class="timeline">${timeline.join("")}</div>${side}</div>`,
   };
 }
 

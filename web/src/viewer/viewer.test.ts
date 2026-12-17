@@ -33,7 +33,7 @@ import {
 } from "./forge";
 import { type Commit, splitOn } from "./git";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
-import { commitPage, diffSection, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
+import { commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { Store } from "./store";
 import { date, type FileDiff, language, languageName, markdown } from "./render";
@@ -142,6 +142,12 @@ const pullScope = {
   schema_version: 1, tenant_id: "a".repeat(32), repository_id: "1234567890abcdef1234567890abcdef",
   repository_incarnation: "b".repeat(32), source_head: "c".repeat(64), object_format: "sha1",
 } as const;
+// Native issue responses share the source coordinates except for repository_incarnation.
+const { repository_incarnation: _incarnation, ...issueScope } = pullScope;
+const openedIssue = {
+  number: 7, version: 1, title: "Newly opened", body: "linked", labels: [], state: "open" as const,
+  opened_by: "Ada", last_actor: "Ada", comments: 0, assignees: [], locked: false, milestone: null,
+};
 const refRow = (ref: string, object_id: string) => ({ ref, ref_hex: strToHex(ref), object_id });
 function lastHeaders(start_commit: string, repository_id: string = pullScope.repository_id) {
   const ref = "refs/heads/main";
@@ -389,9 +395,57 @@ describe("provenance", () => {
     expect(provenance(repo([A], "importer"), "someone-else", block(url))).toBeUndefined();
     expect(provenance(repo([A]), "importer", block(url))).toBeUndefined();
   });
+  test("the opening record alone supplies attribution, including after a body edit or clear", () => {
+    const r = repo([A], "importer");
+    const issue = { ...openedIssue, opened_by: "importer", last_actor: "importer", body: block(url) };
+    const open = { version: 1, actor: "importer", action: { name: "open", body: issue.body, title: issue.title } };
+    const renamed = issuePage(r, {
+      issue: { ...issue, title: "Renamed", version: 2, last_actor: "Ada" },
+      events: [open, { version: 2, actor: "Ada", action: { name: "edit", title: "Renamed" } }],
+    }).html;
+    expect(renamed).toContain("Body text");
+    expect(renamed).not.toContain("Imported GitHub snapshot:");
+    for (const body of [block(url).replace("octo", "impostor").replace("Body text", "Replacement"), ""]) {
+      const html = issuePage(r, {
+        issue: { ...issue, body, version: 2, last_actor: "Eve" },
+        events: [open, { version: 2, actor: "Eve", action: { name: "edit", body } }],
+      }).html;
+      expect(html).toContain(">octo</span> opened this issue");
+      expect(html).toContain("principal Eve");
+      expect(html).not.toContain("Body text");
+      expect(html).not.toContain(">impostor</span>");
+      expect(html).toContain(body ? "Replacement" : "No description provided");
+    }
+  });
+  test("matching display prefixes do not confer the opening author's badge", () => {
+    const ada = "a".repeat(32), bob = "a".repeat(8) + "b".repeat(24);
+    const html = issuePage(repo([A]), {
+      issue: { ...openedIssue, opened_by: ada, last_actor: bob, comments: 2, version: 3 },
+      events: [
+        { version: 1, actor: ada, action: { name: "open", body: openedIssue.body, title: openedIssue.title } },
+        { version: 2, actor: ada, action: { name: "comment", body: "Author reply" } },
+        { version: 3, actor: bob, action: { name: "comment", body: "Different author" } },
+      ],
+    }).html;
+    expect(html.match(/badge">author</g)).toHaveLength(2);
+    expect(html.slice(html.indexOf("Author reply"))).not.toContain('badge">author<');
+  });
   test("a source that is not a GitHub issue or pull request URL is refused", () => {
     expect(provenance(repo([A], "importer"), "importer", block("javascript:alert(1)"))).toBeUndefined();
     expect(provenance(repo([A], "importer"), "importer", block("https://evil.example/o/demo/issues/7"))).toBeUndefined();
+  });
+  test("malformed import metadata cannot interrupt a native discussion", () => {
+    const r = repo([A], "importer");
+    for (const value of ["null", "[]", "42"]) {
+      expect(provenance(r, "importer", block(url).replace(/\{.*\}/, value))).toBeUndefined();
+    }
+    const body = block(url).replace("2026-01-02T03:04:05Z", "invalid date");
+    const html = issuePage(r, {
+      issue: { ...openedIssue, opened_by: "importer", last_actor: "importer", body },
+      events: [{ version: 1, actor: "importer", action: { name: "open", title: openedIssue.title, body } }],
+    }).html;
+    expect(html).toContain("Body text");
+    expect(html).not.toContain("<time");
   });
 });
 
@@ -1284,6 +1338,8 @@ describe("native Forge Source API viewer client", () => {
 
   test("issue and pull pages and details stay on the tree head and reject inconsistent continuations", async () => {
     const head = "alg:1:" + "a".repeat(64);
+    const selection = { ...pullScope, snapshot_token: head };
+    const record = { ...openedIssue, number: 3, version: 101, comments: 100, last_actor: "reader" };
     const seen: URL[] = [];
     let fault = "none";
     const versions = Array.from({ length: 101 }, (_, i) => i + 1);
@@ -1300,12 +1356,12 @@ describe("native Forge Source API viewer client", () => {
         if (list) {
           const limit = Number(url.searchParams.get("limit"));
           if (limit > 50) return Response.json({ code: "resource_limit" }, { status: 413 });
-          const record = { number: 3, version: 101 };
           const native = { ...pull([]).pull, number: 3, merge_only: false };
           return Response.json({
-            ...pullScope, snapshot_token: fault === "missing" ? undefined : head,
+            snapshot_token: fault === "missing" ? undefined : head,
             after: cursor, limit, next_after: null,
-            ...(url.pathname.endsWith("issues") ? { issues: [record] } : { pull_requests: [native] }),
+            ...(url.pathname.endsWith("issues") ? { ...issueScope, type: "issue_page", issues: [record] }
+              : { ...pullScope, pull_requests: [native] }),
           });
         }
         const next = (cursor && fault !== "stalled") || fault === "truncated" ? null : 100;
@@ -1313,25 +1369,31 @@ describe("native Forge Source API viewer client", () => {
         const items = versions.slice(cursor, cursor + 100).map(version => ({
           version: cursor && fault === "repeated" ? 100 : version, actor: "reader", body: "message",
         }));
-        const common = { ...pullScope, snapshot_token, found: fault !== "absent", limit: 100 };
+        const common = { snapshot_token, found: fault !== "absent", limit: 100 };
         const after = fault === "cursor" ? 2 : cursor;
         if (fault === "drift" && cursor) items.push({ version: 102, actor: "reader", body: "another head" });
-        return url.pathname.endsWith("comments")
-          ? Response.json({ ...common, number, comments: items, next_after: next, after,
-              complete: fault === "complete" || next === null, discussion_version: fault === "drift" && cursor ? 102 : 101 })
-          : Response.json({ ...common, issue: { number, version: 101 }, events: items, after_version: after, next_after_version: next });
+        if (url.pathname.endsWith("comments")) {
+          return Response.json({ ...common, ...pullScope, number, comments: items, next_after: next, after,
+            complete: fault === "complete" || next === null, discussion_version: fault === "drift" && cursor ? 102 : 101 });
+        }
+        const events = items.map(({ version, actor, body }) => version === 1
+          ? { version, actor: "Ada", action: { name: "open", title: record.title, body: record.body } }
+          : { version, actor, action: { name: "comment", body } });
+        return Response.json({ ...issueScope, ...common, type: "issue_history", after_version: after, next_after_version: next,
+          ...(cursor && fault === "scope" ? { source_head: "other" } : {}),
+          issue: { ...record, number, ...(cursor && fault === "changed" ? { labels: ["unexpected"] } : {}) }, events });
       },
     });
     try {
       const forge = { url: server.url.origin, token: "" };
-      expect((await issues(forge, head)).issues[0]!.events.map(e => e.version)).toEqual(versions);
+      expect((await issues(forge, head, selection)).issues[0]!.events.map(e => e.version)).toEqual(versions);
       expect((await pulls(forge, head)).pulls[0]!.comments.map(e => e.version)).toEqual(versions);
       expect(seen.map(u => u.searchParams.get("expected_head"))).toEqual(Array(8).fill(head));
       expect(seen.map(u => u.searchParams.get("limit"))).toEqual(["100", "50", "100", "100", "100", "50", "100", "100"]);
       for (const read of [issues, pulls]) {
         for (fault of ["moved", "absent", "stalled", "missing", "wrong-number", "truncated", "repeated", "cursor"]) {
           seen.length = 0;
-          await expect(read(forge, head)).rejects.toThrow(/snapshot|continuation|detail/);
+          await expect(read(forge, head, selection)).rejects.toThrow(/snapshot|continuation|detail/);
           expect(seen.length).toBeLessThanOrEqual(4);
         }
       }
@@ -1339,6 +1401,95 @@ describe("native Forge Source API viewer client", () => {
         seen.length = 0;
         await expect(pulls(forge, head)).rejects.toThrow(/continuation|detail/);
       }
+      for (fault of ["scope", "changed"]) {
+        seen.length = 0;
+        await expect(issues(forge, head, selection)).rejects.toThrow(/issue/);
+        expect(seen).toHaveLength(4);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("issue snapshots agree with the displayed description, milestone and ordinary and anchored replies", async () => {
+    const snapshot_token = "alg:1:" + "a".repeat(64);
+    const selection = { ...pullScope, snapshot_token };
+    const shared = { ...issueScope, snapshot_token, limit: 100 };
+    const record = { ...openedIssue, version: 5, body: "Now **edited**", milestone: 23, comments: 2, last_actor: "Bob" };
+    const anchor = { target_version: 1, byte_start: 0, byte_end: 3, anchor_id: "f".repeat(64), parse_profile_sha256: "a".repeat(64) };
+    const actions = [
+      { name: "open", title: record.title, body: "Stale text" },
+      { name: "comment", body: "Earlier reply" },
+      { name: "edit", body: record.body },
+      { name: "set-milestone", milestone: 23, expected_milestone_version: 1 },
+      { name: "comment-anchored", body: "Later reply", anchor },
+    ];
+    const events = actions.map((action, i) => ({ version: i + 1, actor: i ? "Bob" : "Ada", action }));
+    const list = { ...shared, type: "issue_page", after: 0, next_after: null, issues: [record] };
+    const detail = { ...shared, type: "issue_history", found: true, issue: record, after_version: 0, next_after_version: null, events };
+    let listing: unknown = list;
+    let history: unknown = detail;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+      return Response.json(new URL(req.url).pathname.endsWith("/issues") ? listing : history);
+    } });
+    try {
+      const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, selection);
+      const html = issuePage(repo([A]), (await read()).issues[0]!).html;
+      expect(html).toContain("Now <strong>edited</strong>");
+      expect(html).not.toContain("Stale text");
+      expect(html).toContain("<h2>Milestone</h2><p>#23</p>");
+      expect(html).toContain("2 comments");
+      expect(html).toContain("version 1");
+      expect(html.match(/Earlier reply|Later reply/g)).toEqual(["Earlier reply", "Later reply"]);
+      for (const mismatch of [{ schema_version: 2 }, { object_format: "sha256" }, { tenant_id: undefined },
+        { repository_id: "other" }, { repository_incarnation: "other" }, { source_head: "other" }, { type: "other" }]) {
+        listing = { ...list, ...mismatch, issues: [] };
+        await expect(read()).rejects.toThrow(/issue selection/);
+        listing = list;
+        history = { ...detail, ...mismatch };
+        await expect(read()).rejects.toThrow(/issue selection/);
+        history = detail;
+      }
+      for (const mismatch of [{ body: "Different" }, { assignees: ["Bob"] }, { last_actor: "Ada" }, { state: "closed" },
+        { comments: 1 }, { locked: true }, { milestone: null }, { title: "Different" }]) {
+        history = { ...detail, issue: { ...record, ...mismatch } };
+        await expect(read()).rejects.toThrow(/issue detail/);
+      }
+      for (const mismatch of [{ milestone: "23" }, { milestone: 2 ** 53 }, { comments: 1 }, { opened_by: "Bob" },
+        { body: "Stale text" }, { title: "Foreign title" }, { state: "closed" }, { last_actor: "Ada" }]) {
+        const issue = { ...record, ...mismatch };
+        listing = { ...list, issues: [issue] };
+        history = { ...detail, issue };
+        await expect(read()).rejects.toThrow(/issue/);
+      }
+      listing = list;
+      for (const action of [{ name: "comment" }, { name: "open" }, { name: "comment-anchored", body: "Missing anchor" },
+        { name: "comment-anchored", body: "Future anchor", anchor: { ...anchor, target_version: 5 } }]) {
+        history = { ...detail, events: [...events.slice(0, -1), { ...events.at(-1), action }] };
+        await expect(read()).rejects.toThrow(/issue/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("numbered pages refuse corrupt text and replies over the native 48 MiB limit", async () => {
+    const snapshot_token = "alg:1:" + "a".repeat(64);
+    const selection = { ...pullScope, snapshot_token };
+    const page = { ...issueScope, type: "issue_page", snapshot_token, after: 0, limit: 100, next_after: null, issues: [] };
+    const json = JSON.stringify(page);
+    const bytes = Buffer.alloc(48 * 1024 * 1024 + 1, " ");
+    bytes.write(json);
+    let response = bytes.subarray(0, -1);
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(response) });
+    try {
+      const read = () => issues({ url: server.url.origin, token: "" }, snapshot_token, selection);
+      expect((await read()).issues).toEqual([]);
+      response = bytes;
+      await expect(read()).rejects.toThrow("oversized response body");
+      response = Buffer.from(JSON.stringify({ ...page, text: "?" }));
+      response[response.indexOf("?")] = 0xff;
+      await expect(read()).rejects.toThrow("UTF-8");
     } finally {
       server.stop(true);
     }
@@ -1359,9 +1510,10 @@ describe("native Forge Source API viewer client", () => {
         if (after && (limit > 1 || fault === "single")) {
           return Response.json({ code: fault === "other" ? "other_limit" : "resource_limit" }, { status: 413 });
         }
-        const rows = Array.from({ length: limit }, (_, i) => ({ ...receipt, number: after + i + 1 }));
+        const isIssue = url.pathname.endsWith("issues");
+        const rows = Array.from({ length: limit }, (_, i) => ({ ...(isIssue ? openedIssue : receipt), number: after + i + 1 }));
         return Response.json({
-          ...pullScope, snapshot_token: after && fault === "missing" ? undefined : snapshot_token,
+          ...(isIssue ? { ...issueScope, type: "issue_page" } : pullScope), snapshot_token: after && fault === "missing" ? undefined : snapshot_token,
           after, limit, next_after: after ? null : 100, issues: rows, pull_requests: rows,
         });
       },
@@ -1375,7 +1527,7 @@ describe("native Forge Source API viewer client", () => {
       for (const read of [issues, pulls]) {
         for (fault of ["single", "other", "missing"]) {
           attempts.length = 0;
-          await expect(read(forge, snapshot_token)).rejects.toThrow(fault === "missing" ? /snapshot/ : /413/);
+          await expect(read(forge, snapshot_token, { ...pullScope, snapshot_token })).rejects.toThrow(fault === "missing" ? /snapshot/ : /413/);
           expect(attempts).toEqual(fault === "other" ? windows.slice(0, 2) : windows);
         }
       }
@@ -1860,10 +2012,7 @@ describe("native Forge Source API viewer client", () => {
     let sawAdaptiveHalving = false;
     const listingHeads: (string | null)[] = [];
     let moved = "";
-    const issue = {
-      number: 7, version: 1, title: "Newly opened", body: "linked", labels: [], state: "open",
-      opened_by: "Ada", comments: 0, assignees: [], locked: false, milestone: null,
-    };
+    const issue = { ...openedIssue, version: 3, body: "Updated text. See #9", milestone: 23 };
     let issueVisible = false;
     const readme = "See #7\n";
     let fault = "";
@@ -1945,10 +2094,14 @@ describe("native Forge Source API viewer client", () => {
         if (p === "/api/v1/issues" || p === "/api/v1/pulls") {
           listingHeads.push(u.searchParams.get("expected_head"));
           const merge = { ...receipt.merge, merge_commit: tipOid };
-          const rows = p.endsWith("issues") ? { issues: issueVisible ? [issue] : [] }
-            : { pull_requests: [ordinary, { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" }] };
+          const rows = p.endsWith("issues") ? { type: "issue_page", ...issueScope, issues: issueVisible ? [issue] : [] }
+            : { pull_requests: [
+              ...(fault === "shared-number" ? [{ ...receipt, number: 7, merge }] : []),
+              ordinary, { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" },
+            ] };
           return Response.json({ ...pullScope, snapshot_token: p === moved ? "changed" : snap, after: 0, limit: 100, next_after: null, ...rows,
-            ...(fault === "repository" && p.endsWith("pulls") ? { repository_id: "f".repeat(32) } : {}) });
+            ...(fault === "repository" && p.endsWith("pulls") ? { repository_id: "f".repeat(32) } : {}),
+            ...(fault === "issue-source" && p.endsWith("issues") ? { tenant_id: "f".repeat(32) } : {}) });
         }
         if (p === "/api/v1/pulls/9/comments") {
           return Response.json({ ...pullScope, snapshot_token: snap, found: true, number: 9, discussion_version: 0,
@@ -1964,8 +2117,13 @@ describe("native Forge Source API viewer client", () => {
         }
         if (p === "/api/v1/issues/7" && issueVisible) {
           return Response.json({
-            snapshot_token: snap, issue, found: true, after_version: 0, limit: 100, next_after_version: null,
-            events: [{ version: 1, actor: "Ada", action: { name: "open", body: issue.body } }],
+            ...issueScope, type: "issue_history", snapshot_token: snap, found: true, after_version: 0, limit: 100, next_after_version: null,
+            issue: fault === "issue-body" ? { ...issue, body: "Different" } : issue,
+            events: [
+              { version: 1, actor: "Ada", action: { name: "open", title: issue.title, body: "Old text" } },
+              { version: 2, actor: "Ada", action: { name: "edit", body: issue.body } },
+              { version: 3, actor: "Ada", action: { name: "set-milestone", milestone: 23, expected_milestone_version: 1 } },
+            ],
           });
         }
         if (mode === "legacy404" && p.startsWith("/api/v1/source/")) {
@@ -2188,7 +2346,7 @@ describe("native Forge Source API viewer client", () => {
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
       const faults = scenario === "snapshot"
         ? ["history-missing", "history-start", "history-commit", "landed", "retired", "changed-tip", "default",
-          "incarnation", "oversize", "receipt", "crossed", "repository"]
+          "incarnation", "oversize", "receipt", "crossed", "repository", "issue-source"]
         : ["bytes", "replacement", "commit", "tree"];
       for (fault of faults) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
@@ -2235,6 +2393,13 @@ describe("native Forge Source API viewer client", () => {
       expect(await links("commit/" + tipOid)).toBe(0);
       issueVisible = true;
       snap = "alg:1:" + "1".repeat(64);
+      const beforeIssue = readFileSync(join(nativeOut, chromeName));
+      fault = "issue-body";
+      const inconsistent = await runGen(["--config", nativeCfg, "--local", nativeOut]);
+      expect(inconsistent.exitCode).not.toBe(0);
+      expect(inconsistent.stderr).toContain("issue detail");
+      expect(readFileSync(join(nativeOut, chromeName))).toEqual(beforeIssue);
+      fault = "";
       const linked = await runGen(["--config", nativeCfg, "--local", nativeOut]);
       expect(linked.exitCode).toBe(0);
       expect(await links("blob/README.md")).toBe(2);
@@ -2268,6 +2433,10 @@ describe("native Forge Source API viewer client", () => {
       const fresh = await read(later, "issues/7");
       expect(fresh.status).toBe(200);
       expect(fresh.text).toContain("Newly opened");
+      expect(fresh.text).toContain("Updated text.");
+      expect(fresh.text).not.toContain("Old text");
+      expect(fresh.text).toContain("<h2>Milestone</h2><p>#23</p>");
+      expect(fresh.text).toContain('href="/forge/demo/pulls/9"');
       expect((await read(frame, "issues/7")).status).toBe(404);
       const earlierList = await read(frame, "issues/");
       expect(earlierList.status).toBe(200);
@@ -2275,6 +2444,21 @@ describe("native Forge Source API viewer client", () => {
       expect((await read(later, "issues/")).text).toContain("Newly opened");
       expect((await read(frame, "commit/" + tipOid)).text).not.toContain('href="/forge/demo/issues/7"');
 
+      // The two namespaces can both have a #7. Refresh the cached links without changing Git.
+      fault = "shared-number";
+      snap = "alg:1:" + "3".repeat(64);
+      expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
+      const shared = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      for (const path of ["blob/main/README.md", "commit/" + tipOid]) {
+        const current = await read(shared, path);
+        expect(current.status).toBe(200);
+        expect(current.text).toContain("#7");
+        expect(current.text).not.toMatch(/href="\/forge\/demo\/(issues|pulls)\/7"/);
+        expect((await read(later, path)).text).toContain('href="/forge/demo/issues/7"');
+      }
+      expect((await read(shared, "issues/7")).text).toContain("Updated text.");
+      expect((await read(shared, "pulls/7")).text).toContain("Merge receipt #7");
+      fault = "";
       issueVisible = false;
       snap = "alg:1:" + "2".repeat(64);
       expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
@@ -3455,7 +3639,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
             { status: 200, headers: { "content-type": "application/x-git-upload-pack-advertisement" } },
           );
         }
-        if (p === "/api/v1/issues") return Response.json({ snapshot_token: snap, after: 0, limit: 100, next_after: null, issues: [] });
+        if (p === "/api/v1/issues") return Response.json({ ...issueScope, type: "issue_page", repository_id: REPO_ID,
+          snapshot_token: snap, after: 0, limit: 100, next_after: null, issues: [] });
         if (p === "/api/v1/pulls") return Response.json({ ...pullScope, repository_id: REPO_ID, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
         const form = new URLSearchParams(await req.text());
         if (p === "/api/v1/source/whole-tree") {

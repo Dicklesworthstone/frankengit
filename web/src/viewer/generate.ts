@@ -259,14 +259,19 @@ let chrome: Chrome;
   }
 
   const [issueData, pullData] = await Promise.all([
-    forgeIssues(forge, snapshotHead),
+    forgeIssues(forge, snapshotHead, selection),
     forgePulls(forge, snapshotHead, selection),
   ]);
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
   const numbers = new Map<number, "issues" | "pulls">();
   for (const h of issueData.issues) numbers.set(h.issue.number, "issues");
-  for (const h of pullData.pulls) numbers.set(h.pull.number, "pulls");
+  // Each listing is strictly increasing, but the two namespaces can overlap.
+  // A bare #number has no unique destination in that case.
+  for (const { pull } of pullData.pulls) {
+    if (numbers.has(pull.number)) numbers.delete(pull.number);
+    else numbers.set(pull.number, "pulls");
+  }
 
   const raw = new Set(entries.filter((e) => e.type === "blob" && e.size >= 0 && e.size <= RAW_MAX).map((e) => e.oid));
   const branches = refs.filter((r) => r.name.startsWith("refs/heads/")).length;
