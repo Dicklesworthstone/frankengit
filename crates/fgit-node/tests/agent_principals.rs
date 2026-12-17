@@ -1134,3 +1134,430 @@ fn ac3_concurrent_revocation_and_inflight_writes_resolve_to_single_terminal_deci
         reopened.shutdown().unwrap();
     }
 }
+
+#[test]
+fn split_identity_authority_enforces_private_access_collaborator_revocation_and_account_lifecycle()
+{
+    use fgit_admission::{AdmissionError, AdmissionLimits};
+    use fgit_crypto::sha256_digest;
+    use fgit_forge::aggregate::AccountNumber;
+    use fgit_forge::event::account::{
+        AccountAction, AccountCommand, AccountIdentityKey, AccountKind,
+    };
+    use fgit_forge::event::repository_access::{
+        CollaboratorPermission, RepositoryAccessAction, RepositoryAccessCommand,
+        RepositoryVisibility,
+    };
+    use fgit_forge::event::repository_ownership::{
+        RepositoryOwnershipAction, RepositoryOwnershipCommand,
+    };
+    use fgit_identity::agent::{ISSUES_READ, ISSUES_WRITE};
+    use fgit_node::IdentityAuthorityConfig;
+
+    let scratch = Scratch::new("split-id-access-lifecycle");
+    let admin = actor(0x90);
+    let alice = actor(0x91);
+    let carol = actor(0x92);
+    let bob = actor(0x93);
+    let agent_alice = actor(0xa1);
+    let agent_carol = actor(0xa2);
+    let agent_bob = actor(0xa3);
+    let id_repo = repo(0x9a);
+    let target_repo = repo(0x9b);
+
+    let id_root = scratch.0.join("identity");
+    let repo_root = scratch.0.join("target-repo");
+    let id_node = init_node(&scratch.0, "identity", id_repo, GitHashAlgorithm::Sha1);
+    let id_req = id_node.request_context();
+    let limits = AdmissionLimits::default();
+
+    // Create canonical accounts in shared identity_authority: Alice (1), Carol (2), Bob (3).
+    for (num, principal, handle) in [
+        (1_u64, alice, "alice"),
+        (2, carol, "carol"),
+        (3, bob, "bob"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.admit_account_durable_in(
+                &id_req,
+                &operator(admin, &format!("create-acct-{num}")),
+                &AccountCommand {
+                    number: AccountNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.to_owned(),
+                        },
+                    },
+                },
+                limits,
+            ))
+            .expect("create canonical account");
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Assign private ownership of target_repo to Alice and grant Carol write access in id_node ONLY.
+    let (_, own_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_ownership_durable_in(
+            &id_req,
+            &operator(admin, "assign-target-owner"),
+            &RepositoryOwnershipCommand {
+                repository_id: target_repo,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryOwnershipAction::Assign {
+                    owner_account: AccountNumber::FIRST,
+                    owner_principal: alice,
+                    route: "alice/private-agent-repo.git".to_owned(),
+                },
+            },
+            limits,
+        ))
+        .expect("assign ownership");
+    assert!(matches!(own_out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, vis_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &operator(alice, "set-private"),
+            &RepositoryAccessCommand {
+                repository_id: target_repo,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryAccessAction::SetVisibility {
+                    visibility: RepositoryVisibility::Private,
+                },
+            },
+            limits,
+        ))
+        .expect("set private visibility");
+    assert!(matches!(vis_out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, grant_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &operator(alice, "grant-carol-write"),
+            &RepositoryAccessCommand {
+                repository_id: target_repo,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                action: RepositoryAccessAction::GrantCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                    principal: carol,
+                    permission: CollaboratorPermission::Write,
+                },
+            },
+            limits,
+        ))
+        .expect("grant carol write");
+    assert!(matches!(
+        grant_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Initialize target_repo with shared identity_authority (NO local ownership/access on repo_node!).
+    let id_cfg =
+        IdentityAuthorityConfig::new(id_root.clone(), tenant(), id_repo, GitHashAlgorithm::Sha1);
+    let repo_cfg = NodeConfig::new(repo_root.clone(), tenant(), target_repo)
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_worker_threads(2)
+        .with_identity_authority(id_cfg);
+    let (mut repo_node, _) = OneNode::init(repo_cfg).expect("init target repo");
+    repo_node
+        .bring_into_service(HeadGeneration::FIRST)
+        .expect("serve target repo");
+
+    let tok_alice = bearer('a');
+    let tok_carol = bearer('c');
+    let tok_bob = bearer('b');
+    let ops = ISSUES_READ | ISSUES_WRITE;
+    let _ = issue_agent(
+        &repo_node,
+        alice,
+        agent_alice,
+        &tok_alice,
+        ops,
+        None,
+        &[],
+        "iss-alice",
+    );
+    let _ = issue_agent(
+        &repo_node,
+        carol,
+        agent_carol,
+        &tok_carol,
+        ops,
+        None,
+        &[],
+        "iss-carol",
+    );
+    let _ = issue_agent(
+        &repo_node,
+        bob,
+        agent_bob,
+        &tok_bob,
+        ops,
+        None,
+        &[],
+        "iss-bob",
+    );
+
+    // 1. Outsider Bob MUST fail Unauthenticated via split identity_authority (not Uncontrolled!).
+    assert!(matches!(
+        auth(&repo_node, &tok_bob, "bob-outsider-read", ISSUES_READ),
+        Err(NodeReceiveTransportRefusal::Unauthenticated)
+    ));
+    assert!(matches!(
+        auth(&repo_node, &tok_bob, "bob-outsider-write", ISSUES_WRITE),
+        Err(NodeReceiveTransportRefusal::Unauthenticated)
+    ));
+    // Permitted twins: owner Alice and write collaborator Carol succeed on read and write.
+    auth(&repo_node, &tok_alice, "alice-read-1", ISSUES_READ).expect("alice read");
+    auth(&repo_node, &tok_alice, "alice-write-1", ISSUES_WRITE).expect("alice write");
+    auth(&repo_node, &tok_carol, "carol-read-1", ISSUES_READ).expect("carol read");
+    auth(&repo_node, &tok_carol, "carol-write-1", ISSUES_WRITE).expect("carol write");
+
+    // 2. Live collaborator revocation in identity_authority immediately blocks Carol's agent.
+    let (_, rev_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &operator(alice, "revoke-carol"),
+            &RepositoryAccessCommand {
+                repository_id: target_repo,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap()),
+                action: RepositoryAccessAction::RevokeCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                },
+            },
+            limits,
+        ))
+        .expect("revoke carol");
+    assert!(matches!(rev_out.outcome, DecisionOutcome::Committed { .. }));
+    assert!(matches!(
+        auth(&repo_node, &tok_carol, "carol-revoked-read", ISSUES_READ),
+        Err(NodeReceiveTransportRefusal::Unauthenticated)
+    ));
+    // Re-grant Carol Read-only: Read succeeds, Write fails CapabilityScopeViolation.
+    let (_, grant_ro_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &operator(alice, "grant-carol-read"),
+            &RepositoryAccessCommand {
+                repository_id: target_repo,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(3).unwrap()),
+                action: RepositoryAccessAction::GrantCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                    principal: carol,
+                    permission: CollaboratorPermission::Read,
+                },
+            },
+            limits,
+        ))
+        .expect("grant carol read");
+    assert!(matches!(
+        grant_ro_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    auth(&repo_node, &tok_carol, "carol-ro-read", ISSUES_READ).expect("carol read-only read");
+    assert!(matches!(
+        auth(&repo_node, &tok_carol, "carol-ro-write", ISSUES_WRITE),
+        Err(NodeReceiveTransportRefusal::Admission(err))
+            if matches!(
+                err.as_ref(),
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::CapabilityScopeViolation)
+            )
+    ));
+
+    // Re-grant Carol Write for lifecycle enforcement tests.
+    let (_, grant_w2_out) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &operator(alice, "grant-carol-write-2"),
+            &RepositoryAccessCommand {
+                repository_id: target_repo,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(4).unwrap()),
+                action: RepositoryAccessAction::GrantCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                    principal: carol,
+                    permission: CollaboratorPermission::Write,
+                },
+            },
+            limits,
+        ))
+        .expect("re-grant carol write");
+    assert!(matches!(
+        grant_w2_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // 3. Sponsor ReadOnly blocks Carol's writes while permitting reads and owner Alice's writes.
+    let now = now_secs();
+    let (_, carol_ro_out) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &id_req,
+            &operator(admin, "carol-account-ro"),
+            AccountNumber::try_new(2).unwrap(),
+            now,
+            "sponsor read-only".to_owned(),
+            limits,
+        ))
+        .expect("set carol read-only");
+    assert!(matches!(
+        carol_ro_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    auth(&repo_node, &tok_carol, "carol-acct-ro-read", ISSUES_READ)
+        .expect("read-only sponsor still reads");
+    assert!(matches!(
+        auth(&repo_node, &tok_carol, "carol-acct-ro-write", ISSUES_WRITE),
+        Err(NodeReceiveTransportRefusal::Admission(err))
+            if matches!(
+                err.as_ref(),
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::CapabilityScopeViolation)
+            )
+    ));
+    auth(&repo_node, &tok_alice, "alice-active-write", ISSUES_WRITE)
+        .expect("active owner twin still writes");
+
+    // 4. Owner ReadOnly blocks owner Alice's writes while permitting reads.
+    let (_, alice_ro_out) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &id_req,
+            &operator(admin, "alice-account-ro"),
+            AccountNumber::FIRST,
+            now,
+            "owner read-only".to_owned(),
+            limits,
+        ))
+        .expect("set alice read-only");
+    assert!(matches!(
+        alice_ro_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    auth(&repo_node, &tok_alice, "alice-acct-ro-read", ISSUES_READ)
+        .expect("read-only owner still reads");
+    assert!(matches!(
+        auth(&repo_node, &tok_alice, "alice-acct-ro-write", ISSUES_WRITE),
+        Err(NodeReceiveTransportRefusal::Admission(err))
+            if matches!(
+                err.as_ref(),
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::CapabilityScopeViolation)
+            )
+    ));
+    // Restore Alice to Active.
+    let (_, alice_act_out) = id_node
+        .runtime()
+        .block_on(id_node.restore_account_active_in(
+            &id_req,
+            &operator(admin, "alice-restore-active"),
+            AccountNumber::FIRST,
+            now + 1,
+            "owner restored".to_owned(),
+            limits,
+        ))
+        .expect("restore alice active");
+    assert!(matches!(
+        alice_act_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // 5. Deleted sponsor account blocks BOTH authenticate_agent_request_in AND inspect_agent_sponsor_in.
+    let (_, carol_close_out) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &operator(carol, "carol-close"),
+            AccountNumber::try_new(2).unwrap(),
+            now + 2,
+            now + 60,
+            58,
+            "carol closing".to_owned(),
+            limits,
+        ))
+        .expect("begin carol close");
+    assert!(matches!(
+        carol_close_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, carol_del_out) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &operator(admin, "carol-delete"),
+            AccountNumber::try_new(2).unwrap(),
+            now + 61,
+            sha256_digest(b"carol deleted retention root"),
+            "carol deleted".to_owned(),
+            limits,
+        ))
+        .expect("delete carol account");
+    assert!(matches!(
+        carol_del_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    assert!(matches!(
+        auth(&repo_node, &tok_carol, "carol-deleted-read", ISSUES_READ),
+        Err(NodeReceiveTransportRefusal::Unauthenticated)
+    ));
+    assert!(matches!(
+        repo_node.runtime().block_on(
+            repo_node.inspect_agent_sponsor_in(&repo_node.request_context(), tok_carol.as_bytes())
+        ),
+        Err(NodeReceiveTransportRefusal::Unauthenticated)
+    ));
+    // Permitted twin: active owner Alice still authenticates AND inspects sponsor cleanly!
+    assert_eq!(
+        repo_node
+            .runtime()
+            .block_on(
+                repo_node
+                    .inspect_agent_sponsor_in(&repo_node.request_context(), tok_alice.as_bytes())
+            )
+            .expect("active owner sponsor inspection"),
+        alice
+    );
+    auth(
+        &repo_node,
+        &tok_alice,
+        "alice-after-carol-del",
+        ISSUES_WRITE,
+    )
+    .expect("active owner twin still writes after carol deletion");
+
+    // 6. Cross-tenant identity_authority mismatch fails closed with DurabilityProfileUnavailable.
+    let bad_tenant = TenantId::from_bytes([0xee; 16]);
+    let bad_id_cfg =
+        IdentityAuthorityConfig::new(id_root, bad_tenant, id_repo, GitHashAlgorithm::Sha1);
+    let mut bad_repo = OneNode::open_existing(
+        NodeConfig::new(repo_root, tenant(), target_repo)
+            .with_object_format(GitHashAlgorithm::Sha1)
+            .with_worker_threads(2)
+            .with_identity_authority(bad_id_cfg),
+    )
+    .expect("reopen with mismatched tenant identity config");
+    let gen_id = bad_repo
+        .runtime()
+        .block_on(bad_repo.authenticate_authority_head())
+        .expect("auth head")
+        .receipt()
+        .generation();
+    bad_repo.bring_into_service(gen_id).expect("serve bad repo");
+    assert!(matches!(
+        auth(&bad_repo, &tok_alice, "bad-tenant-read", ISSUES_READ),
+        Err(NodeReceiveTransportRefusal::Admission(err))
+            if matches!(
+                err.as_ref(),
+                AdmissionError::AsyncProjectionUnavailable(RefusalCode::DurabilityProfileUnavailable)
+            )
+    ));
+
+    bad_repo.shutdown().expect("shutdown bad repo");
+    repo_node.shutdown().expect("shutdown target repo");
+    id_node.shutdown().expect("shutdown identity node");
+}
