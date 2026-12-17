@@ -83,11 +83,12 @@ impl Fixture {
         }
         native.reopen();
         let credentials = native.root.join("prefix-http-credentials");
+        let node = native.node();
         let mut contents = format!(
             "frankengit-http-credentials-v2 {} {} {}\n",
-            native::TENANT,
-            native::REPOSITORY,
-            native.node().repository_incarnation_id(),
+            node.tenant_id(),
+            node.repository_id(),
+            node.repository_incarnation_id(),
         );
         for (token, scopes, refs) in [
             ('a', "read,pulls-read,queues-read", "none"),
