@@ -19,12 +19,13 @@ use fgit_admission::merge::native::agent_credentials::{self as ledger, AgentCred
 use fgit_admission::merge::native::{
     accounts, organisations, repository_access, repository_ownership,
 };
-use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits, PublicationBasis};
+use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_agent::{AuthorityReadReceipt, ClassSet, IntentRun, LogicalTime, OperationClass, RunId};
 use fgit_authority::{
-    AsyncAuthorityStore, FsqliteAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup,
+    AsyncAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup, PublicationBasis,
     TerminalOutcome, authority_head_identity,
 };
+use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_crypto::sha256_digest;
 use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
 use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
