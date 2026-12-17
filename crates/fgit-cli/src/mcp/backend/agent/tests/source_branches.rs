@@ -60,14 +60,18 @@ impl BranchFixture {
         );
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x81);
-        options.issues = false;
-        options.discussions = false;
-        options.pulls = operations & PULLS_FEEDBACK_READ != 0;
-        options.source = operations & SOURCE_CANDIDATES != 0;
-        options.outcomes = operations & OUTCOMES_READ != 0;
+        options.reads = options.reads.with_issues(false);
+        options.reads = options.reads.with_discussions(false);
+        options.reads = options
+            .reads
+            .with_pulls(operations & PULLS_FEEDBACK_READ != 0);
+        options.reads = options
+            .reads
+            .with_source(operations & SOURCE_CANDIDATES != 0);
+        options.reads = options.reads.with_outcomes(operations & OUTCOMES_READ != 0);
         options.writes = Default::default();
-        options.writes.source = true;
-        options.writes.pulls = operations & PULLS_WRITE != 0;
+        options.writes = options.writes.with_source(true);
+        options.writes = options.writes.with_pulls(operations & PULLS_WRITE != 0);
         Self {
             fixture,
             options,
@@ -343,7 +347,7 @@ fn task_branch_creation_needs_its_independent_grant_and_source_write_ceiling() {
         );
     }
     assert!(
-        !creator.options.source,
+        !creator.options.reads.source(),
         "write-only creation must not require source-read launch authority"
     );
     assert_eq!(
@@ -359,7 +363,7 @@ fn task_branch_creation_needs_its_independent_grant_and_source_write_ceiling() {
     creator.close().unwrap();
     for (index, _) in older_grants.iter().enumerate() {
         let mut options = fixture.fixture.replacement(0x90 + index as u8);
-        options.writes.source = true;
+        options.writes = options.writes.with_source(true);
         let mut older = NodeTools::open(options).unwrap();
         assert_eq!(
             older.call(source_writes::CREATE, &args).unwrap_err().code,
@@ -369,9 +373,9 @@ fn task_branch_creation_needs_its_independent_grant_and_source_write_ceiling() {
         older.close().unwrap();
     }
     let mut options = fixture.options.clone();
-    options.writes.source = false;
+    options.writes = options.writes.with_source(false);
     // Keep a valid launch group while disabling the source mutation ceiling.
-    options.source = true;
+    options.reads = options.reads.with_source(true);
     let mut disabled = NodeTools::open(options).unwrap();
     assert!(
         !disabled
@@ -511,7 +515,7 @@ fn task_branch_handler_retains_original_operation_key_and_deadline() {
         );
         backend.agent.as_mut().unwrap().request = None;
     }
-    backend.options.outcomes = true;
+    backend.options.reads = backend.options.reads.with_outcomes(true);
     let creation = reservation(&backend, SOURCE_BRANCH_CREATE, RETRY);
     backend.agent.as_mut().unwrap().request = Some(creation);
     assert_eq!(

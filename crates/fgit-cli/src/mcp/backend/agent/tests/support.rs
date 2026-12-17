@@ -143,25 +143,21 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xd2; 16]),
             format,
             incarnation: None,
-            issues: true,
-            discussions: true,
-            pulls: true,
-            source: false,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
-            writes: super::super::super::super::WriteGrants {
-                issues: true,
-                discussions: true,
-                pulls: true,
-                ..Default::default()
-            },
-            outcomes: true,
+            writes: super::super::super::super::Default::default()
+                .with_issues(true)
+                .with_discussions(true)
+                .with_pulls(true),
             principal: None,
             agent_token_file: Some(root.join("agent.token")),
             max_messages: 256,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_issues(true)
+                .with_discussions(true)
+                .with_pulls(true)
+                .with_outcomes(true),
         };
         private_token(options.agent_token_file.as_ref().unwrap(), &token(0xaa));
         let config = config(&options).with_root_layout(layout);

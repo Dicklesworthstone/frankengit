@@ -150,7 +150,7 @@ fn binary_refactor_prepares_inspects_and_publishes_exact_bytes_modes_and_tree() 
         assert_eq!(head_bytes(&backend), before);
         backend.close().unwrap();
 
-        options.writes.source = true;
+        options.writes = options.writes.with_source(true);
         options.principal = Some(sponsor());
         let mut backend = NodeTools::open(options.clone()).unwrap();
         let mut server = super::server(&mut backend);

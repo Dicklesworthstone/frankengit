@@ -93,20 +93,14 @@ impl Fixture {
             repository,
             format,
             incarnation: Some(incarnation),
-            source: true,
-            issues: false,
-            discussions: false,
-            pulls: false,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_source(true),
         })
         .unwrap();
         Self {
@@ -277,8 +271,8 @@ fn actual_protocol_returns_regex_results_and_write_permission_cannot_grant_reads
     let result = response.object().unwrap()["result"].object().unwrap();
     assert_eq!(result["isError"], Value::Bool(false));
     assert_eq!(rows(&result["structuredContent"]).len(), 1);
-    backend.options.source = false;
-    backend.options.writes.source = true;
+    backend.options.reads = backend.options.reads.with_source(false);
+    backend.options.writes = backend.options.writes.with_source(true);
     assert_eq!(
         call(backend, &Object::new()).unwrap_err().code,
         "tool_not_granted"

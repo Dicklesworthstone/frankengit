@@ -170,20 +170,14 @@ fn empty(format: GitHashAlgorithm) -> (Scratch, NodeTools) {
         repository,
         format,
         incarnation: Some(incarnation),
-        source: true,
-        issues: false,
-        discussions: false,
-        pulls: false,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 32,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend)
@@ -244,8 +238,8 @@ fn empty_repository_prepares_over_mcp_without_staging_or_publication() {
         assert_eq!(head(&backend), before);
         assert!(!backend.is_mutation(NAME));
         // Writing does not implicitly authorize preparation, even for empty repos.
-        backend.options.source = false;
-        backend.options.writes.source = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.writes = backend.options.writes.with_source(true);
         backend.options.principal = Some(PrincipalId::from_bytes([0xc3; 16]));
         assert_eq!(
             backend.call(NAME, &arguments()).unwrap_err().code,

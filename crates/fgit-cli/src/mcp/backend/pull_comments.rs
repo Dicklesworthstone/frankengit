@@ -127,7 +127,7 @@ fn append_command(
 }
 
 pub(super) fn append(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.pulls {
+    if !backend.options.writes.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let command = command(args, backend.options.format)?;
@@ -159,7 +159,7 @@ pub(super) fn append(backend: &NodeTools, args: &Object) -> Result<Value, ToolEr
 }
 
 pub(super) fn append_comment(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.pulls {
+    if !backend.options.writes.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let command = append_command(args, backend.options.format)?;
@@ -260,7 +260,7 @@ fn query(args: &Object) -> Result<Query, ToolError> {
 }
 
 pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.pulls {
+    if !backend.options.reads.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let query = query(args)?;

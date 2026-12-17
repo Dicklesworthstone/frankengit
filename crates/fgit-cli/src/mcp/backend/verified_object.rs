@@ -120,7 +120,7 @@ fn parse(args: &Object) -> Result<Query, ToolError> {
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // A broad source launch ceiling cannot supply a sponsored proof grant.
     // Check the operation before parsing caller-controlled selectors.
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let sponsored = backend.options.agent_token_file.is_some() || backend.agent.is_some();

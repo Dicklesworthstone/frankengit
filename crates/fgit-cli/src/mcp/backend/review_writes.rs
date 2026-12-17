@@ -202,7 +202,7 @@ pub(super) fn subject_fields(subject: &ReviewSubject, candidate: CandidateBindin
 
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // Direct adapter callers have the same ceiling as discovery and dispatch.
-    if !backend.options.writes.reviews {
+    if !backend.options.writes.reviews() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let (command, bundle, rebase) = parse(args, backend.options.format)?;

@@ -337,7 +337,7 @@ fn direct_index_handlers_require_an_active_live_source_request_before_parsing_or
 
     let mut options = fixture.options.clone();
     options.agent_token_file = fixture.fixture.replacement(0x42).agent_token_file;
-    options.issues = true;
+    options.reads = options.reads.with_issues(true);
     let mut metadata = NodeTools::open(options).unwrap();
     metadata
         .call("frankengit_issue_list", &Object::new())

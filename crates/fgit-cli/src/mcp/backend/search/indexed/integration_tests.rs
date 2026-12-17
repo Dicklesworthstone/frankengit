@@ -135,20 +135,14 @@ fn seeded_with_profile(
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 32,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend, commit)
@@ -507,8 +501,8 @@ fn source_write_or_unverified_agent_context_never_enables_the_indexed_read_handl
     let (_scratch, mut backend, _) = seeded(GitHashAlgorithm::Sha1, true);
     let before = head_bytes(&backend);
     let hostile = Object::new();
-    backend.options.source = false;
-    backend.options.writes.source = true;
+    backend.options.reads = backend.options.reads.with_source(false);
+    backend.options.writes = backend.options.writes.with_source(true);
     backend.options.principal = Some(principal());
     assert!(backend.tools().iter().all(|tool| tool.name != NAME));
     assert_eq!(
@@ -519,14 +513,14 @@ fn source_write_or_unverified_agent_context_never_enables_the_indexed_read_handl
         super::call(&backend, &hostile).unwrap_err().code,
         "tool_not_granted"
     );
-    backend.options.source = true;
+    backend.options.reads = backend.options.reads.with_source(true);
     backend.options.agent_token_file = Some(PathBuf::from("must-not-open"));
     assert_eq!(
         super::call(&backend, &hostile).unwrap_err().code,
         "agent_request_required"
     );
     backend.options.agent_token_file = None;
-    backend.options.writes.source = false;
+    backend.options.writes = backend.options.writes.with_source(false);
     backend.options.principal = None;
     assert_eq!(head_bytes(&backend), before);
     backend.close().unwrap();

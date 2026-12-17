@@ -217,17 +217,17 @@ fn conflicted_pr_rebase_resolves_at_the_original_snapshot_then_inspects_reviews_
 
         for (source, pulls) in [(true, false), (false, true)] {
             let mut options = f.options();
-            options.source = source;
-            options.pulls = pulls;
+            options.reads = options.reads.with_source(source);
+            options.reads = options.reads.with_pulls(pulls);
             f.reopen(options);
             let hostile = fields([("operation", text(REBASE_RESOLVE))]);
             assert_eq!(f.call(NAME, &hostile).unwrap_err().code, "tool_not_granted");
             assert_eq!(f.head(), before);
         }
         let mut reviewer = f.options();
-        reviewer.source = false;
-        reviewer.pulls = false;
-        reviewer.writes.reviews = true;
+        reviewer.reads = reviewer.reads.with_source(false);
+        reviewer.reads = reviewer.reads.with_pulls(false);
+        reviewer.writes = reviewer.writes.with_reviews(true);
         reviewer.principal = Some(actor(2));
         f.reopen(reviewer);
         let mut approval = candidate_arguments;
@@ -240,7 +240,7 @@ fn conflicted_pr_rebase_resolves_at_the_original_snapshot_then_inspects_reviews_
         assert_eq!(content(&approved)["outcome"].text(), Some("committed"));
         let mut merger = f.options();
         merger.writes = Default::default();
-        merger.writes.merges = true;
+        merger.writes = merger.writes.with_merges(true);
         merger.principal = Some(actor(3));
         f.reopen(merger.clone());
         let mut publication = prepared["publication_arguments"].object().unwrap().clone();
@@ -350,9 +350,9 @@ fn rebase_series_survives_independent_review_atomic_merge_and_restart_through_re
             "tool_not_granted"
         );
         let mut reviewer = f.options();
-        reviewer.source = false;
-        reviewer.pulls = false;
-        reviewer.writes.reviews = true;
+        reviewer.reads = reviewer.reads.with_source(false);
+        reviewer.reads = reviewer.reads.with_pulls(false);
+        reviewer.writes = reviewer.writes.with_reviews(true);
         reviewer.principal = Some(actor(2));
         f.reopen(reviewer);
         // The generic single-commit validator must not silently accept a series.
@@ -375,7 +375,7 @@ fn rebase_series_survives_independent_review_atomic_merge_and_restart_through_re
 
         let mut merger = f.options();
         merger.writes = Default::default();
-        merger.writes.merges = true;
+        merger.writes = merger.writes.with_merges(true);
         merger.principal = Some(actor(3));
         f.reopen(merger.clone());
         let mut publication = prepared["publication_arguments"].object().unwrap().clone();
@@ -483,9 +483,9 @@ fn rebase_preparation_and_inspection_refuse_stale_inputs_limits_and_missing_read
         );
         for (source, pulls) in [(true, false), (false, true), (false, false)] {
             let mut options = f.options();
-            options.source = source;
-            options.pulls = pulls;
-            options.writes.merges = true;
+            options.reads = options.reads.with_source(source);
+            options.reads = options.reads.with_pulls(pulls);
+            options.writes = options.writes.with_merges(true);
             options.principal = Some(actor(3));
             f.reopen(options);
             for operation in [REBASE_PREPARE, REBASE_INSPECT] {

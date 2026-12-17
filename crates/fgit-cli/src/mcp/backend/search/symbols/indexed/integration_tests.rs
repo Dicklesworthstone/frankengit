@@ -132,20 +132,14 @@ fn seeded(format: GitHashAlgorithm, indexed: bool, partial: bool) -> (Scratch, N
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 64,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend, commit)
@@ -520,8 +514,8 @@ fn absent_indexes_floors_and_read_limits_refuse_without_fallback_or_publication(
 fn source_writes_or_unverified_agent_context_do_not_grant_index_modes() {
     let (_scratch, mut backend, _) = seeded(GitHashAlgorithm::Sha1, true, false);
     let before = head_bytes(&backend);
-    backend.options.source = false;
-    backend.options.writes.source = true;
+    backend.options.reads = backend.options.reads.with_source(false);
+    backend.options.writes = backend.options.writes.with_source(true);
     assert_eq!(
         super::call(&backend, &Object::new()).unwrap_err().code,
         "tool_not_granted"
@@ -532,7 +526,7 @@ fn source_writes_or_unverified_agent_context_do_not_grant_index_modes() {
             .code,
         "tool_not_granted"
     );
-    backend.options.source = true;
+    backend.options.reads = backend.options.reads.with_source(true);
     backend.options.agent_token_file = Some(PathBuf::from("must-not-open"));
     assert_eq!(
         super::call(&backend, &Object::new()).unwrap_err().code,
@@ -545,7 +539,7 @@ fn source_writes_or_unverified_agent_context_do_not_grant_index_modes() {
         );
     }
     backend.options.agent_token_file = None;
-    backend.options.writes.source = false;
+    backend.options.writes = backend.options.writes.with_source(false);
     assert_eq!(head_bytes(&backend), before);
     assert!(backend.call(NAME, &query("indexed-current")).is_ok());
     backend.close().unwrap();

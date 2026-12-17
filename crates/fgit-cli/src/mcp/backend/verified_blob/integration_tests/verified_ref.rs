@@ -248,7 +248,7 @@ fn mcp_ref_tool_requires_launch_and_sponsored_grants_before_caller_parsing() {
         .object()
         .unwrap()
         .clone();
-    fixture.backend_mut().options.source = false;
+    fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(false);
     assert!(
         !fixture
             .backend()
@@ -262,7 +262,7 @@ fn mcp_ref_tool_requires_launch_and_sponsored_grants_before_caller_parsing() {
             .code,
         "tool_not_granted"
     );
-    fixture.backend_mut().options.source = true;
+    fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(true);
     fixture.backend_mut().options.agent_token_file =
         Some(std::path::PathBuf::from("must-not-be-read"));
     assert_eq!(

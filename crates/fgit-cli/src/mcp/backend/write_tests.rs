@@ -66,24 +66,16 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xa2; 16]),
             format: self.format,
             incarnation: Some(self.incarnation),
-            issues: reads,
-            discussions: false,
-            pulls: false,
-            source: false,
-            writes: super::super::WriteGrants {
-                issues: writes,
-                discussions: false,
-                ..Default::default()
-            },
-            outcomes,
+            writes: super::super::Default::default().with_issues(writes),
             principal: (writes || outcomes).then_some(PrincipalId::from_bytes([principal; 16])),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 128,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_issues(reads)
+                .with_outcomes(outcomes),
         }
     }
 }

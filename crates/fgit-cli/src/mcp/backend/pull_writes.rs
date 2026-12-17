@@ -166,7 +166,7 @@ pub(super) fn parse(
     })
 }
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.pulls {
+    if !backend.options.writes.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let command = parse(name, args, backend.options.format)?;

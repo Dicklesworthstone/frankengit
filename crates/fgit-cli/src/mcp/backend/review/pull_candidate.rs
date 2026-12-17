@@ -14,7 +14,7 @@ pub(in super::super) fn render(
     options: ReviewOptions,
     report: &SourceReview,
 ) -> Result<Object, ToolError> {
-    if !backend.options.source || !backend.options.pulls {
+    if !backend.options.reads.source() || !backend.options.reads.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if options.mode != ComparisonMode::Direct || !options.paths.is_empty() {

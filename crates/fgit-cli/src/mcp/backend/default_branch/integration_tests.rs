@@ -46,23 +46,16 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0x72; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: true,
-            writes: WriteGrants {
-                default_branch: true,
-                ..Default::default()
-            },
-            outcomes: true,
+            writes: Default::default().with_default_branch(true),
             principal: Some(actor()),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 128,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_source(true)
+                .with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(config(&options)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -448,7 +441,7 @@ fn original_key_retry_survives_changed_default_deleted_target_policy_rotation_an
         backend.close().unwrap();
 
         let mut options = fixture.options.clone();
-        options.source = false;
+        options.reads = options.reads.with_source(false);
         let mut stopped = NodeTools {
             agent: None,
             maintenance: None,
@@ -476,14 +469,14 @@ fn cancellation_and_missing_host_grants_never_become_administrator_authority() {
     let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
     let args = command(Some(MAIN), TOPIC, tip, "cancelled-default");
     let before = state(&backend.node);
-    backend.options.writes.default_branch = false;
-    backend.options.writes.source = true;
+    backend.options.writes = backend.options.writes.with_default_branch(false);
+    backend.options.writes = backend.options.writes.with_source(true);
     assert_eq!(
         backend.call(WRITE, &args).unwrap_err().code,
         "tool_not_granted"
     );
     assert_eq!(write(&backend, &args).unwrap_err().code, "tool_not_granted");
-    backend.options.writes.default_branch = true;
+    backend.options.writes = backend.options.writes.with_default_branch(true);
     backend.options.incarnation = None;
     assert_eq!(
         write(&backend, &args).unwrap_err().code,

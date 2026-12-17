@@ -169,9 +169,9 @@ impl FeedbackFixture {
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x83);
         options.writes = Default::default();
-        options.issues = false;
-        options.discussions = false;
-        options.outcomes = false;
+        options.reads = options.reads.with_issues(false);
+        options.reads = options.reads.with_discussions(false);
+        options.reads = options.reads.with_outcomes(false);
         Self {
             fixture,
             options,
@@ -258,7 +258,7 @@ fn feedback_reads_real_reviews_with_pinned_pages_and_no_other_authority() {
                 "agent_request_required"
             );
         }
-        backend.options.source = true;
+        backend.options.reads = backend.options.reads.with_source(true);
         for name in [
             "frankengit_pull_show",
             "frankengit_source_blob",
@@ -275,7 +275,7 @@ fn feedback_reads_real_reviews_with_pinned_pages_and_no_other_authority() {
                 "tool_not_granted"
             );
         }
-        backend.options.pulls = false;
+        backend.options.reads = backend.options.reads.with_pulls(false);
         for name in [pull_reviews::NAME, checks::NAME] {
             assert!(!backend.tools().iter().any(|tool| tool.name == name));
             assert_eq!(

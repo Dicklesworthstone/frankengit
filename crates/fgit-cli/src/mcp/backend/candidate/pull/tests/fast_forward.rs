@@ -139,9 +139,9 @@ fn exact_source_inspection_approval_and_protected_fast_forward_cross_real_mcp_gr
         publication.remove("policy_epoch");
         publication.insert("idempotency_key".into(), text("missing-ff-review"));
         let mut merger = f.options();
-        merger.source = false;
-        merger.pulls = false;
-        merger.writes.merges = true;
+        merger.reads = merger.reads.with_source(false);
+        merger.reads = merger.reads.with_pulls(false);
+        merger.writes = merger.writes.with_merges(true);
         merger.principal = Some(actor(3));
         f.reopen(merger.clone());
         let refused = f
@@ -150,7 +150,7 @@ fn exact_source_inspection_approval_and_protected_fast_forward_cross_real_mcp_gr
         assert_eq!(refused.object().unwrap()["outcome"].text(), Some("refused"));
         let mut reviewer = merger.clone();
         reviewer.writes = Default::default();
-        reviewer.writes.reviews = true;
+        reviewer.writes = reviewer.writes.with_reviews(true);
         reviewer.principal = Some(actor(2));
         f.reopen(reviewer);
         let response = f.protocol_call(reviews::NAME, approval.clone());

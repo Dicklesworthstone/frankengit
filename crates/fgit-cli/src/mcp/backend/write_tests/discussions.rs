@@ -7,8 +7,8 @@ const NUMBER: &str = "9007199254740993";
 
 fn options(fixture: &Fixture, reads: bool, writes: bool, outcomes: bool) -> Options {
     let mut options = fixture.options(false, outcomes, false, 0xa3);
-    options.discussions = reads;
-    options.writes.discussions = writes;
+    options.reads = options.reads.with_discussions(reads);
+    options.writes = options.writes.with_discussions(writes);
     options.principal = (writes || outcomes).then_some(PrincipalId::from_bytes([0xa3; 16]));
     options
 }

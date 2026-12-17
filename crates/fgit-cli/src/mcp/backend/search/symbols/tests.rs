@@ -167,20 +167,14 @@ fn seeded(format: GitHashAlgorithm, patch: &[u8]) -> (Scratch, NodeTools) {
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 16,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend)

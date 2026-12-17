@@ -104,7 +104,7 @@ fn parse(args: &Object, read: bool) -> Result<Query, ToolError> {
 }
 
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.artifacts || !is_tool(name) {
+    if !backend.options.reads.artifacts() || !is_tool(name) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     #[cfg(unix)]

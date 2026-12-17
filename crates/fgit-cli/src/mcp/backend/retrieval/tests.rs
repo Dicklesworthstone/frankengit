@@ -255,20 +255,14 @@ fn seeded_with_profile(
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 16,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend)
@@ -486,8 +480,8 @@ fn agent_context_uses_the_real_native_packet_with_launch_sponsorship_in_both_for
             "tool_not_granted"
         );
         let mut options = source_backend.options.clone();
-        options.source = false;
-        options.agent_context = true;
+        options.reads = options.reads.with_source(false);
+        options.reads = options.reads.with_agent_context(true);
         options.principal = Some(PrincipalId::from_bytes([0xc8; 16]));
         source_backend.close().unwrap();
         let mut backend = NodeTools::open(options).unwrap();
@@ -639,8 +633,8 @@ fn agent_context_missing_index_refuses_without_rebuilding_or_moving_authority() 
     use super::super::agent_context;
     let (_scratch, source_backend) = seeded(GitHashAlgorithm::Sha1, false);
     let mut options = source_backend.options.clone();
-    options.source = false;
-    options.agent_context = true;
+    options.reads = options.reads.with_source(false);
+    options.reads = options.reads.with_agent_context(true);
     options.principal = Some(PrincipalId::from_bytes([0xc8; 16]));
     source_backend.close().unwrap();
     let mut backend = NodeTools::open(options).unwrap();

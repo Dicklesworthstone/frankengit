@@ -39,23 +39,14 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0x82; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: false,
-            writes: WriteGrants {
-                pulls: true,
-                ..Default::default()
-            },
-            outcomes: true,
+            writes: Default::default().with_pulls(true),
             principal: Some(actor()),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(config(&options)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -349,7 +340,7 @@ fn native_pr_lifecycle_is_versioned_read_independent_and_recoverable_after_reope
 fn pull_write_grants_do_not_imply_reads_issues_or_recovery_and_descriptors_are_mutating() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256);
     let mut options = fixture.options.clone();
-    options.outcomes = false;
+    options.reads = options.reads.with_outcomes(false);
     let mut backend = NodeTools::open(options).unwrap();
     // PR lifecycle, comment, append and independent label mutation tools.
     assert_eq!(backend.tools().len(), 9);
@@ -400,9 +391,9 @@ fn pull_write_grants_do_not_imply_reads_issues_or_recovery_and_descriptors_are_m
     assert_eq!(head(&backend.node), before);
     backend.close().unwrap();
     let mut options = fixture.options.clone();
-    options.writes.pulls = false;
-    options.pulls = true;
-    options.outcomes = false;
+    options.writes = options.writes.with_pulls(false);
+    options.reads = options.reads.with_pulls(true);
+    options.reads = options.reads.with_outcomes(false);
     options.principal = None;
     let mut reader = NodeTools::open(options).unwrap();
     assert!(reader.call(OPEN, &fields).unwrap_err().invalid);

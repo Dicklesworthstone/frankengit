@@ -150,7 +150,7 @@ fn parse(name: &str, args: &Object) -> Result<MilestoneCommand, ToolError> {
     })
 }
 pub(super) fn write(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.issues {
+    if !backend.options.writes.issues() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let command = parse(name, args)?;
@@ -263,7 +263,7 @@ fn read_error(error: fgit_node::MilestoneReadRefusal) -> ToolError {
     }
 }
 pub(super) fn read(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.issues || !is_read(name) {
+    if !backend.options.reads.issues() || !is_read(name) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let show = name == "frankengit_milestone_show";

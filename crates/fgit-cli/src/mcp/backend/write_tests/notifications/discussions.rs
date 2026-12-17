@@ -3,8 +3,8 @@ use super::*;
 
 fn personal(fixture: &Fixture, issue: bool, discussion: bool, writes: bool) -> Options {
     let mut options = super::options(fixture, 0xa3, writes);
-    options.issues = issue;
-    options.discussions = discussion;
+    options.reads = options.reads.with_issues(issue);
+    options.reads = options.reads.with_discussions(discussion);
     options
 }
 fn selected(number: &str, before: &str, key: &str, fields: &[(&str, Value)]) -> Value {
@@ -72,7 +72,7 @@ fn actual_dispatch_checks_each_selected_kind_before_reads_writes_or_retry_recove
         backend.close().unwrap();
     }
     let mut content_writer = personal(&fixture, false, true, false);
-    content_writer.writes.discussions = true;
+    content_writer.writes = content_writer.writes.with_discussions(true);
     let mut backend = NodeTools::open(content_writer).unwrap();
     let before = current_head(&backend);
     for name in [
@@ -103,7 +103,7 @@ fn discussion_inbox_pagination_activity_and_exact_recovery_stay_separate_after_r
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format);
         let mut author_options = fixture.options(true, false, false, 0xa4);
-        author_options.writes.discussions = true;
+        author_options.writes = author_options.writes.with_discussions(true);
         let mut author = NodeTools::open(author_options.clone()).unwrap();
         let mut server = initialized(&mut author);
         let mut next = 2;

@@ -105,7 +105,7 @@ fn source_history_legacy_and_expired_credentials_cannot_gain_ref_proof_scope() {
     let fixture = ProofFixture::new(GitHashAlgorithm::Sha256);
     for byte in [0x72, 0x73, 0x74] {
         let mut options = fixture.fixture.replacement(byte);
-        options.source = true;
+        options.reads = options.reads.with_source(true);
         let mut backend = NodeTools::open(options).unwrap();
         assert!(backend.tools().iter().any(|tool| tool.name == REF_TOOL));
         assert_eq!(
@@ -115,7 +115,7 @@ fn source_history_legacy_and_expired_credentials_cannot_gain_ref_proof_scope() {
         backend.close().unwrap();
     }
     let mut expired = fixture.fixture.replacement(0x75);
-    expired.source = true;
+    expired.reads = expired.reads.with_source(true);
     let mut backend = NodeTools::open(expired).unwrap();
     assert_eq!(
         backend.call(REF_TOOL, &Object::new()).unwrap_err().code,
@@ -124,7 +124,7 @@ fn source_history_legacy_and_expired_credentials_cannot_gain_ref_proof_scope() {
     backend.close().unwrap();
     let mut backend = NodeTools::open(fixture.options).unwrap();
     let before = authority(&backend.node);
-    backend.options.source = false;
+    backend.options.reads = backend.options.reads.with_source(false);
     assert!(!backend.tools().iter().any(|tool| tool.name == REF_TOOL));
     assert_eq!(
         backend.call(REF_TOOL, &Object::new()).unwrap_err().code,

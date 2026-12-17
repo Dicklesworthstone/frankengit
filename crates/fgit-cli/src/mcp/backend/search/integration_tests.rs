@@ -93,20 +93,14 @@ fn open(format: GitHashAlgorithm) -> (Scratch, NodeTools) {
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 16,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend)
@@ -200,8 +194,8 @@ fn reopened_sha1_and_sha256_search_is_pinned_complete_and_read_only() {
         // A final pinned read succeeding proves these calls did not publish a
         // new authority head, including refusal paths and truncated searches.
         assert!(backend.call(NAME, &pinned).is_ok());
-        backend.options.source = false;
-        backend.options.issues = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.reads = backend.options.reads.with_issues(true);
         assert!(backend.tools().iter().all(|tool| tool.name != NAME));
         assert_eq!(
             backend.call(NAME, &request()).unwrap_err().code,
@@ -301,14 +295,14 @@ fn reopened_batch_shares_source_work_preserves_slots_and_enforces_read_grants() 
             "resource_limit"
         );
         // Also cover the protocol's fixed registry cap under all launch grants.
-        backend.options.issues = true;
-        backend.options.pulls = true;
-        backend.options.writes.issues = true;
-        backend.options.writes.pulls = true;
-        backend.options.writes.source = true;
-        backend.options.writes.reviews = true;
-        backend.options.writes.merges = true;
-        backend.options.outcomes = true;
+        backend.options.reads = backend.options.reads.with_issues(true);
+        backend.options.reads = backend.options.reads.with_pulls(true);
+        backend.options.writes = backend.options.writes.with_issues(true);
+        backend.options.writes = backend.options.writes.with_pulls(true);
+        backend.options.writes = backend.options.writes.with_source(true);
+        backend.options.writes = backend.options.writes.with_reviews(true);
+        backend.options.writes = backend.options.writes.with_merges(true);
+        backend.options.reads = backend.options.reads.with_outcomes(true);
         backend.options.principal = Some(PrincipalId::from_bytes([0xa3; 16]));
         assert!(backend.options.validate_access().is_ok());
         assert!(Server::new(&backend).is_ok());
@@ -319,7 +313,7 @@ fn reopened_batch_shares_source_work_preserves_slots_and_enforces_read_grants() 
             "reads and errors must not publish"
         );
         // A source-write grant never implies the source-read grant.
-        backend.options.source = false;
+        backend.options.reads = backend.options.reads.with_source(false);
         assert!(
             backend
                 .tools()

@@ -45,23 +45,16 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xc2; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: true,
-            source: false,
-            writes: WriteGrants {
-                pulls: true,
-                ..Default::default()
-            },
-            outcomes: true,
+            writes: Default::default().with_pulls(true),
             principal: Some(ACTOR),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_pulls(true)
+                .with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(config(&options)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -326,7 +319,7 @@ fn append_comments_keep_one_original_outcome_across_other_comments_and_stopped_i
 
         let mut reader = fixture.options.clone();
         reader.writes = WriteGrants::default();
-        reader.outcomes = false;
+        reader.reads = reader.reads.with_outcomes(false);
         reader.principal = None;
         let mut reader = NodeTools::open(reader).unwrap();
         assert!(!reader.tools().iter().any(|tool| tool.name == APPEND));
@@ -419,7 +412,7 @@ fn comments_are_durable_independent_and_identical_retries_survive_stopped_intake
         stopped.close().unwrap();
         let mut reader = fixture.options.clone();
         reader.writes = WriteGrants::default();
-        reader.outcomes = false;
+        reader.reads = reader.reads.with_outcomes(false);
         reader.principal = None;
         let mut reader = NodeTools::open(reader).unwrap();
         assert!(!reader.tools().iter().any(|tool| tool.name == WRITE));
@@ -437,8 +430,8 @@ fn comments_are_durable_independent_and_identical_retries_survive_stopped_intake
 fn write_only_launch_does_not_grant_comment_reads_or_original_key_lookup() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256);
     let mut options = fixture.options.clone();
-    options.pulls = false;
-    options.outcomes = false;
+    options.reads = options.reads.with_pulls(false);
+    options.reads = options.reads.with_outcomes(false);
     let mut backend = NodeTools::open(options).unwrap();
     assert!(backend.tools().iter().any(|tool| tool.name == WRITE));
     assert!(backend.tools().iter().any(|tool| tool.name == APPEND));

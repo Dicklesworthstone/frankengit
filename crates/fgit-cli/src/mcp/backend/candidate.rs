@@ -128,7 +128,7 @@ fn agent_request<'a>(
     backend: &'a NodeTools,
     args: &Object,
 ) -> Result<Option<fgit_node::agent_credentials::SourceCandidateRequest<'a>>, ToolError> {
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if backend.options.agent_token_file.is_none() && backend.agent.is_none() {
@@ -140,7 +140,7 @@ fn agent_request<'a>(
 
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // Also protect direct handler callers, before parsing or touching the node.
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     agent_request(backend, args)?;

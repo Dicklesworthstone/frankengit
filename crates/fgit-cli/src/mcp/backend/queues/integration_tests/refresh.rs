@@ -7,7 +7,7 @@ use fgit_types::GitOid;
 
 fn refresh_options(fixture: &Fixture) -> Options {
     let mut options = fixture.options.clone();
-    options.writes.pulls = true;
+    options.writes = options.writes.with_pulls(true);
     options.queues.land = false;
     options
 }
@@ -258,7 +258,7 @@ fn refresh_cannot_use_one_grant_or_modify_metadata_outside_the_exact_head() {
     let held = selected_head(&backend);
     for (queue_write, pull_write) in [(false, false), (true, false), (false, true)] {
         backend.options.queues.write = queue_write;
-        backend.options.writes.pulls = pull_write;
+        backend.options.writes = backend.options.writes.with_pulls(pull_write);
         backend.options.queues.land = true;
         assert!(!backend.tools().iter().any(|tool| tool.name == REFRESH));
         assert!(!backend.is_mutation(REFRESH));
@@ -269,7 +269,7 @@ fn refresh_cannot_use_one_grant_or_modify_metadata_outside_the_exact_head() {
         assert_eq!(selected_head(&backend), held);
     }
     backend.options.queues.write = true;
-    backend.options.writes.pulls = true;
+    backend.options.writes = backend.options.writes.with_pulls(true);
     backend.options.queues.land = false;
     assert!(backend.tools().iter().any(|tool| tool.name == REFRESH));
     assert!(backend.is_mutation(REFRESH));

@@ -38,7 +38,7 @@ fn intent(args: &Object) -> Result<PullRequestLabelsIntent, ToolError> {
 }
 
 pub(in crate::mcp::backend) fn add(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.pulls {
+    if !backend.options.writes.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let intent = intent(args)?;

@@ -147,10 +147,10 @@ fn independent_read_grants_precede_parsing_despite_review_and_merge_write_grants
     let before = f.head();
     for (source, pulls) in [(true, false), (false, true), (false, false)] {
         let mut options = f.options();
-        options.source = source;
-        options.pulls = pulls;
-        options.writes.reviews = true;
-        options.writes.merges = true;
+        options.reads = options.reads.with_source(source);
+        options.reads = options.reads.with_pulls(pulls);
+        options.writes = options.writes.with_reviews(true);
+        options.writes = options.writes.with_merges(true);
         options.principal = Some(actor(2));
         f.reopen(options);
         let hostile = fields([("operation", text(INSPECT))]);

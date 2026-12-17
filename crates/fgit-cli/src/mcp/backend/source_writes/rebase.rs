@@ -124,7 +124,7 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // A sponsored run needs its own checked broker adapter. An operator entry
     // point must never turn an agent session into an OperatorAssertion.
-    if !backend.options.writes.source || backend.options.agent_token_file.is_some() {
+    if !backend.options.writes.source() || backend.options.agent_token_file.is_some() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let key = common::key(args)?;

@@ -28,17 +28,17 @@ fn sponsored_profile_lists_only_exact_tools_even_with_operator_flags_planted() {
     let mut options = fixture.options.clone();
     // Defense in depth: even bypassing launch validation cannot widen either
     // discovery or central dispatch into broad operator groups.
-    options.source = true;
-    options.agent_context = true;
-    options.artifacts = true;
+    options.reads = options.reads.with_source(true);
+    options.reads = options.reads.with_agent_context(true);
+    options.reads = options.reads.with_artifacts(true);
     options.queues.read = true;
     options.queues.write = true;
     options.queues.land = true;
-    options.writes.source = true;
-    options.writes.default_branch = true;
-    options.writes.notifications = true;
-    options.writes.reviews = true;
-    options.writes.merges = true;
+    options.writes = options.writes.with_source(true);
+    options.writes = options.writes.with_default_branch(true);
+    options.writes = options.writes.with_notifications(true);
+    options.writes = options.writes.with_reviews(true);
+    options.writes = options.writes.with_merges(true);
     options.principal = Some(SPONSOR);
     let tools = super::super::tools_for_options(&options);
     assert_eq!(tools.len(), 76);
@@ -210,12 +210,12 @@ fn canonical_scope_and_launch_ceiling_are_separate_for_all_nine_metadata_operati
     // The converse also holds: a full canonical credential cannot override a
     // narrower launch ceiling, and write-only discovery contains no reads.
     let mut options = fixture.options.clone();
-    options.issues = false;
-    options.discussions = false;
-    options.pulls = false;
-    options.writes.discussions = false;
-    options.writes.pulls = false;
-    options.outcomes = false;
+    options.reads = options.reads.with_issues(false);
+    options.reads = options.reads.with_discussions(false);
+    options.reads = options.reads.with_pulls(false);
+    options.writes = options.writes.with_discussions(false);
+    options.writes = options.writes.with_pulls(false);
+    options.reads = options.reads.with_outcomes(false);
     let mut backend = NodeTools::open(options).unwrap();
     assert_eq!(backend.tools().len(), 18);
     assert!(
@@ -413,9 +413,9 @@ fn declared_agents_cannot_select_defaults_using_local_operator_provenance() {
         let mut options = fixture.options.clone();
         options.agent_token_file = None;
         options.principal = Some(AGENT);
-        options.source = true;
+        options.reads = options.reads.with_source(true);
         options.writes = Default::default();
-        options.writes.default_branch = true;
+        options.writes = options.writes.with_default_branch(true);
         let mut backend = NodeTools::open(options).unwrap();
         for (key, revoke_first) in [
             ("declared-agent-default", false),

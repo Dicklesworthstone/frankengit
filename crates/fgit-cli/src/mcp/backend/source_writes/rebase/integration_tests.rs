@@ -10,7 +10,7 @@ use support::*;
 fn complete_series_publishes_with_write_only_grant_and_recovers_after_movement_and_reopen() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let mut fixture = Fixture::new(format);
-        assert!(!fixture.backend().options.source);
+        assert!(!fixture.backend().options.reads.source());
         assert!(
             fixture
                 .backend()
@@ -266,8 +266,9 @@ fn read_only_and_sponsored_profiles_cannot_reach_operator_rebase_publication() {
         let original = fixture.backend().options.clone();
         let before = fixture.state();
         let hostile = Object::new();
-        fixture.backend_mut().options.source = true;
-        fixture.backend_mut().options.writes.source = false;
+        fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(true);
+        fixture.backend_mut().options.writes =
+            fixture.backend_mut().options.writes.with_source(false);
         fixture.backend_mut().options.principal = None;
         assert!(
             fixture
@@ -284,7 +285,8 @@ fn read_only_and_sponsored_profiles_cannot_reach_operator_rebase_publication() {
             super::call(fixture.backend(), &hostile).unwrap_err().code,
             "tool_not_granted"
         );
-        fixture.backend_mut().options.writes.source = true;
+        fixture.backend_mut().options.writes =
+            fixture.backend_mut().options.writes.with_source(true);
         fixture.backend_mut().options.principal = Some(actor());
         fixture.backend_mut().options.agent_token_file =
             Some(std::path::PathBuf::from("must-not-open"));

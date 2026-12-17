@@ -223,7 +223,7 @@ fn missing_indexes_and_invalid_or_ungranted_initial_requests_expose_no_phases() 
         backend.call(INITIAL, &query()).unwrap_err().code,
         "unknown_argument"
     );
-    backend.options.source = false;
+    backend.options.reads = backend.options.reads.with_source(false);
     assert_eq!(
         backend.call(CONTEXT, &query()).unwrap_err().code,
         "tool_not_granted"

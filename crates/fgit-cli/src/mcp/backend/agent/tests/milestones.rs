@@ -270,8 +270,8 @@ fn legacy_credentials_and_unselected_launch_ceilings_do_not_gain_milestone_tools
     legacy.close().unwrap();
 
     let mut narrow = fixture.options.clone();
-    narrow.issues = false;
-    narrow.writes.issues = false;
+    narrow.reads = narrow.reads.with_issues(false);
+    narrow.writes = narrow.writes.with_issues(false);
     let mut backend = NodeTools::open(narrow).unwrap();
     for (name, args) in operations {
         assert!(!backend.tools().iter().any(|tool| tool.name == name));

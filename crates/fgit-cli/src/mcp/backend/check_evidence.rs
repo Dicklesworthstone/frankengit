@@ -175,12 +175,12 @@ fn parse(args: &Object) -> Result<Query, ToolError> {
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // Direct handler callers must retain the authenticated operation, not just
     // the launch ceiling. Agent evidence reads never inherit artifact custody.
-    if !backend.options.pulls {
+    if !backend.options.reads.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if backend.agent.is_some() || backend.options.agent_token_file.is_some() {
         super::agent::check_operation(backend, fgit_identity::agent::PULLS_CHECK_EVIDENCE_READ)?;
-    } else if !backend.options.artifacts {
+    } else if !backend.options.reads.artifacts() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let query = parse(args)?;

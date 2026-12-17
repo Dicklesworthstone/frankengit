@@ -57,7 +57,7 @@ impl NodeTools {
     pub(super) fn open(options: Options) -> Result<Self, String> {
         options.validate_access()?;
         let allow_stopped_intake =
-            options.writes.any() || options.queues.mutation() || options.outcomes;
+            options.writes.any() || options.queues.mutation() || options.reads.outcomes();
         Self::open_authorized(options, allow_stopped_intake)
     }
     // Each profile validates its own launch grants before sharing this node
@@ -94,7 +94,7 @@ impl NodeTools {
                 .block_on(node.authenticate_authority_head())
                 .map_err(|_| "MCP repository authority could not be authenticated")?;
             #[cfg(unix)]
-            if options.artifacts {
+            if options.reads.artifacts() {
                 node.validate_workflow_artifact_storage().map_err(|error| {
                     format!("MCP workflow artifact storage refused: {}", error.code())
                 })?;
@@ -228,31 +228,31 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
     if notifications::write_permitted(options) {
         tools.extend(notifications::write_tools());
     }
-    tools.extend(queues::tools(options.queues, options.writes.pulls));
-    if options.agent_context {
+    tools.extend(queues::tools(options.queues, options.writes.pulls()));
+    if options.reads.agent_context() {
         tools.push(agent_context::tool());
     }
-    if options.artifacts {
+    if options.reads.artifacts() {
         tools.extend(artifacts::tools());
     }
-    if options.issues {
+    if options.reads.issues() {
         tools.extend(issues::tools());
         tools.extend(milestones::read_tools());
     }
-    if options.discussions {
+    if options.reads.discussions() {
         tools.extend(discussions::read_tools());
     }
-    if options.pulls {
+    if options.reads.pulls() {
         tools.extend(pulls::tools());
         tools.push(checks::tool());
-        if options.artifacts || options.agent_token_file.is_some() {
+        if options.reads.artifacts() || options.agent_token_file.is_some() {
             tools.push(check_evidence::tool());
         }
         tools.push(pull_comments::read_tool());
         tools.push(pull_labels::read_tool());
         tools.push(pull_reviews::tool());
     }
-    if options.source {
+    if options.reads.source() {
         tools.extend(source::tools());
         tools.push(verified_blob::tool());
         tools.push(verified_object::tool());
@@ -269,21 +269,21 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
         tools.extend(retrieval::tools());
         tools.push(tags::read_tool());
     }
-    if options.writes.issues {
+    if options.writes.issues() {
         tools.extend(issue_writes::tools());
         tools.extend(milestones::write_tools());
     }
-    if options.writes.discussions {
+    if options.writes.discussions() {
         tools.extend(discussions::write_tools());
     }
-    if options.writes.pulls {
+    if options.writes.pulls() {
         tools.extend(pull_writes::tools());
         tools.push(pull_comments::write_tool());
         tools.push(pull_comments::append_tool());
         tools.push(pull_labels::write_tool());
         tools.push(pull_labels::add_tool());
     }
-    if options.writes.source {
+    if options.writes.source() {
         if options.agent_token_file.is_some() {
             tools.push(source_writes::agent_tool());
             tools.push(source_writes::agent_branch_tool());
@@ -292,23 +292,23 @@ pub(super) fn tools_for_options(options: &Options) -> Vec<Tool> {
             tools.extend(tags::write_tools());
         }
     }
-    if options.writes.default_branch && options.agent_token_file.is_none() {
+    if options.writes.default_branch() && options.agent_token_file.is_none() {
         tools.push(default_branch::write_tool());
     }
-    if options.writes.reviews {
+    if options.writes.reviews() {
         tools.extend(review_writes::tools());
     }
-    if options.writes.merges {
+    if options.writes.merges() {
         tools.extend(merge_writes::tools());
     }
-    if options.outcomes {
+    if options.reads.outcomes() {
         tools.extend(outcomes::tools());
     }
-    if options.issues || options.pulls || options.discussions {
+    if options.reads.issues() || options.reads.pulls() || options.reads.discussions() {
         tools.push(events::tool());
     }
-    tools.extend(review::tools(options.source, options.pulls));
-    if options.source {
+    tools.extend(review::tools(options.reads.source(), options.reads.pulls()));
+    if options.reads.source() {
         tools.extend(history::tools());
         tools.push(related::tool());
     }
@@ -325,33 +325,33 @@ pub(super) fn all_registered_tool_names() -> Vec<&'static str> {
         repository: fgit_types::RepositoryId::from_bytes([0x22; 16]),
         format: fgit_types::GitHashAlgorithm::Sha1,
         incarnation: Some(fgit_types::RepositoryIncarnationId::from_bytes([0x33; 16])),
-        issues: true,
-        discussions: true,
-        pulls: true,
-        source: true,
         queues: super::QueueGrants {
             read: true,
             write: true,
             land: true,
         },
-        agent_context: true,
-        artifacts: true,
         artifact_root: None,
         agent_token_file: None,
-        writes: super::WriteGrants {
-            issues: true,
-            discussions: true,
-            notifications: true,
-            pulls: true,
-            source: true,
-            default_branch: true,
-            reviews: true,
-            merges: true,
-        },
-        outcomes: true,
+        writes: super::WriteGrants::default()
+            .with_issues(true)
+            .with_discussions(true)
+            .with_notifications(true)
+            .with_pulls(true)
+            .with_source(true)
+            .with_default_branch(true)
+            .with_reviews(true)
+            .with_merges(true),
         principal: Some(fgit_types::PrincipalId::from_bytes([0x44; 16])),
         max_messages: 1,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default()
+            .with_issues(true)
+            .with_discussions(true)
+            .with_pulls(true)
+            .with_source(true)
+            .with_agent_context(true)
+            .with_artifacts(true)
+            .with_outcomes(true),
     };
     let mut names: Vec<&'static str> = tools_for_options(&full_options)
         .into_iter()
@@ -397,11 +397,11 @@ impl ReadTools for NodeTools {
             return agent::operation(&self.options, name).is_some_and(agent::is_write);
         }
         (notifications::write_permitted(&self.options) && notifications::is_write(name))
-            || (self.options.writes.issues && issue_writes::is_tool(name))
-            || (self.options.writes.issues && milestones::is_write(name))
-            || (self.options.writes.discussions && discussions::is_write(name))
-            || (self.options.writes.pulls && pull_writes::is_tool(name))
-            || (self.options.writes.pulls
+            || (self.options.writes.issues() && issue_writes::is_tool(name))
+            || (self.options.writes.issues() && milestones::is_write(name))
+            || (self.options.writes.discussions() && discussions::is_write(name))
+            || (self.options.writes.pulls() && pull_writes::is_tool(name))
+            || (self.options.writes.pulls()
                 && matches!(
                     name,
                     pull_comments::WRITE
@@ -409,12 +409,12 @@ impl ReadTools for NodeTools {
                         | pull_labels::WRITE
                         | pull_labels::ADD
                 ))
-            || (self.options.writes.source && source_writes::is_tool(name))
-            || (self.options.writes.source && tags::is_write(name))
-            || (self.options.writes.default_branch && name == default_branch::WRITE)
-            || (self.options.writes.reviews && name == review_writes::NAME)
-            || (self.options.writes.merges && merge_writes::is_tool(name))
-            || queues::is_mutation(self.options.queues, self.options.writes.pulls, name)
+            || (self.options.writes.source() && source_writes::is_tool(name))
+            || (self.options.writes.source() && tags::is_write(name))
+            || (self.options.writes.default_branch() && name == default_branch::WRITE)
+            || (self.options.writes.reviews() && name == review_writes::NAME)
+            || (self.options.writes.merges() && merge_writes::is_tool(name))
+            || queues::is_mutation(self.options.queues, self.options.writes.pulls(), name)
     }
     fn result_is_error(&self, name: &str, value: &Value) -> bool {
         retrieval::result_is_error(name, value)
@@ -443,63 +443,65 @@ impl NodeTools {
         if notifications::write_permitted(&self.options) && notifications::is_write(name) {
             return notifications::write(self, name, args);
         }
-        if queues::permitted(self.options.queues, self.options.writes.pulls, name) {
+        if queues::permitted(self.options.queues, self.options.writes.pulls(), name) {
             return queues::call(self, name, args);
         }
         if name == events::NAME
-            && (self.options.issues || self.options.pulls || self.options.discussions)
+            && (self.options.reads.issues()
+                || self.options.reads.pulls()
+                || self.options.reads.discussions())
         {
             return events::call(self, args);
         }
-        if self.options.writes.issues && issue_writes::is_tool(name) {
+        if self.options.writes.issues() && issue_writes::is_tool(name) {
             return issue_writes::call(self, name, args);
         }
-        if self.options.writes.issues && milestones::is_write(name) {
+        if self.options.writes.issues() && milestones::is_write(name) {
             return milestones::write(self, name, args);
         }
-        if self.options.writes.discussions && discussions::is_write(name) {
+        if self.options.writes.discussions() && discussions::is_write(name) {
             return discussions::write(self, name, args);
         }
-        if self.options.writes.pulls && pull_writes::is_tool(name) {
+        if self.options.writes.pulls() && pull_writes::is_tool(name) {
             return pull_writes::call(self, name, args);
         }
-        if self.options.writes.pulls && name == pull_comments::WRITE {
+        if self.options.writes.pulls() && name == pull_comments::WRITE {
             return pull_comments::append(self, args);
         }
-        if self.options.writes.pulls && name == pull_comments::APPEND {
+        if self.options.writes.pulls() && name == pull_comments::APPEND {
             return pull_comments::append_comment(self, args);
         }
-        if self.options.writes.pulls && name == pull_labels::WRITE {
+        if self.options.writes.pulls() && name == pull_labels::WRITE {
             return pull_labels::write(self, args);
         }
-        if self.options.writes.pulls && name == pull_labels::ADD {
+        if self.options.writes.pulls() && name == pull_labels::ADD {
             return pull_labels::add(self, args);
         }
-        if self.options.writes.source && source_writes::is_tool(name) {
+        if self.options.writes.source() && source_writes::is_tool(name) {
             return source_writes::call(self, name, args);
         }
-        if self.options.writes.source && tags::is_write(name) {
+        if self.options.writes.source() && tags::is_write(name) {
             return tags::write(self, name, args);
         }
-        if self.options.writes.default_branch && name == default_branch::WRITE {
+        if self.options.writes.default_branch() && name == default_branch::WRITE {
             return default_branch::write(self, args);
         }
-        if self.options.writes.reviews && name == review_writes::NAME {
+        if self.options.writes.reviews() && name == review_writes::NAME {
             return review_writes::call(self, args);
         }
-        if self.options.writes.merges && merge_writes::is_tool(name) {
+        if self.options.writes.merges() && merge_writes::is_tool(name) {
             return merge_writes::call(self, name, args);
         }
-        if self.options.outcomes && name == outcomes::NAME {
+        if self.options.reads.outcomes() && name == outcomes::NAME {
             return outcomes::call(self, args);
         }
-        if self.options.agent_context && name == agent_context::NAME {
+        if self.options.reads.agent_context() && name == agent_context::NAME {
             return agent_context::call(self, args);
         }
-        if self.options.artifacts && artifacts::is_tool(name) {
+        if self.options.reads.artifacts() && artifacts::is_tool(name) {
             return artifacts::call(self, name, args);
         }
-        if self.options.issues
+        if self.options.reads.issues()
             && matches!(
                 name,
                 "frankengit_issue_list" | "frankengit_issue_show" | "frankengit_issue_search"
@@ -507,13 +509,13 @@ impl NodeTools {
         {
             return issues::call(self, name, args);
         }
-        if self.options.issues && milestones::is_read(name) {
+        if self.options.reads.issues() && milestones::is_read(name) {
             return milestones::read(self, name, args);
         }
-        if self.options.discussions && discussions::is_read(name) {
+        if self.options.reads.discussions() && discussions::is_read(name) {
             return discussions::read(self, name, args);
         }
-        if self.options.pulls
+        if self.options.reads.pulls()
             && matches!(
                 name,
                 "frankengit_pull_list" | "frankengit_pull_show" | "frankengit_pull_search"
@@ -521,25 +523,25 @@ impl NodeTools {
         {
             return pulls::call(self, name, args);
         }
-        if self.options.pulls
-            && (self.options.artifacts || self.options.agent_token_file.is_some())
+        if self.options.reads.pulls()
+            && (self.options.reads.artifacts() || self.options.agent_token_file.is_some())
             && name == check_evidence::NAME
         {
             return check_evidence::call(self, args);
         }
-        if self.options.pulls && name == checks::NAME {
+        if self.options.reads.pulls() && name == checks::NAME {
             return checks::call(self, args);
         }
-        if self.options.pulls && name == pull_comments::READ {
+        if self.options.reads.pulls() && name == pull_comments::READ {
             return pull_comments::read(self, args);
         }
-        if self.options.pulls && name == pull_labels::READ {
+        if self.options.reads.pulls() && name == pull_labels::READ {
             return pull_labels::read(self, args);
         }
-        if self.options.pulls && name == pull_reviews::NAME {
+        if self.options.reads.pulls() && name == pull_reviews::NAME {
             return pull_reviews::call(self, args);
         }
-        if self.options.source
+        if self.options.reads.source()
             && matches!(
                 name,
                 "frankengit_source_tree"
@@ -550,52 +552,56 @@ impl NodeTools {
         {
             return source::call(self, name, args);
         }
-        if self.options.source && name == verified_blob::NAME {
+        if self.options.reads.source() && name == verified_blob::NAME {
             return verified_blob::call(self, args);
         }
-        if self.options.source && name == verified_object::NAME {
+        if self.options.reads.source() && name == verified_object::NAME {
             return verified_object::call(self, args);
         }
-        if self.options.source && name == verified_ref::NAME {
+        if self.options.reads.source() && name == verified_ref::NAME {
             return verified_ref::call(self, args);
         }
-        if self.options.source && name == candidate::NAME {
+        if self.options.reads.source() && name == candidate::NAME {
             return candidate::call(self, args);
         }
-        if self.options.source && name == default_branch::READ {
+        if self.options.reads.source() && name == default_branch::READ {
             return default_branch::read(self, args);
         }
-        if self.options.source && name == graph_views::READ {
+        if self.options.reads.source() && name == graph_views::READ {
             return graph_views::read(self, args);
         }
-        if self.options.source && name == refs::NAME {
+        if self.options.reads.source() && name == refs::NAME {
             return refs::call(self, args);
         }
-        if self.options.source && name == tags::INSPECT {
+        if self.options.reads.source() && name == tags::INSPECT {
             return tags::inspect(self, args);
         }
-        if self.options.source && matches!(name, retrieval::INITIAL | retrieval::CONTEXT) {
+        if self.options.reads.source() && matches!(name, retrieval::INITIAL | retrieval::CONTEXT) {
             return retrieval::call(self, name, args);
         }
-        if self.options.source && name == search::INDEXED_NAME {
+        if self.options.reads.source() && name == search::INDEXED_NAME {
             return search::call_indexed(self, args);
         }
-        if self.options.source && name == search::NAME {
+        if self.options.reads.source() && name == search::NAME {
             return search::call(self, args);
         }
-        if self.options.source && name == search::BATCH_NAME {
+        if self.options.reads.source() && name == search::BATCH_NAME {
             return search::call_batch(self, args);
         }
-        if self.options.source && name == search::SYMBOLS_NAME {
+        if self.options.reads.source() && name == search::SYMBOLS_NAME {
             return search::call_symbols(self, args);
         }
-        if review::permitted(self.options.source, self.options.pulls, name) {
+        if review::permitted(
+            self.options.reads.source(),
+            self.options.reads.pulls(),
+            name,
+        ) {
             return review::call(self, name, args);
         }
-        if self.options.source && matches!(name, history::LOG | history::BLAME) {
+        if self.options.reads.source() && matches!(name, history::LOG | history::BLAME) {
             return history::call(self, name, args);
         }
-        if self.options.source && name == related::NAME {
+        if self.options.reads.source() && name == related::NAME {
             return related::call(self, args);
         }
         Err(ToolError::invalid("tool_not_granted"))

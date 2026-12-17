@@ -88,7 +88,7 @@ fn issue(
     writeln!(file, "{bearer}").unwrap();
     let mut options = fixture.options.clone();
     options.agent_token_file = Some(path);
-    options.artifacts = false;
+    options.reads = options.reads.with_artifacts(false);
     options.artifact_root = None;
     options.validate_access().unwrap();
     Credential {
@@ -187,7 +187,7 @@ fn sponsored_mcp_reads_real_failed_check_ranges_without_general_disclosure_autho
         let mut backend = NodeTools::open(reader.options.clone()).unwrap();
         assert!(backend.tools().iter().any(|tool| tool.name == NAME));
         assert!(!backend.is_mutation(NAME));
-        assert!(!backend.options.artifacts);
+        assert!(!backend.options.reads.artifacts());
         assert!(backend.options.artifact_root.is_none());
         assert_eq!(
             call(&backend, &arguments).unwrap_err().code,
@@ -252,7 +252,7 @@ fn sponsored_mcp_reads_real_failed_check_ranges_without_general_disclosure_autho
 
         // Launch groups only restrict the canonical grant. Enabling a broad
         // source group cannot turn diagnostic evidence into metadata or code.
-        backend.options.source = true;
+        backend.options.reads = backend.options.reads.with_source(true);
         for name in [
             "frankengit_pull_show",
             "frankengit_pull_checks",
@@ -264,7 +264,7 @@ fn sponsored_mcp_reads_real_failed_check_ranges_without_general_disclosure_autho
                 "agent_operation_not_granted"
             );
         }
-        backend.options.artifacts = true;
+        backend.options.reads = backend.options.reads.with_artifacts(true);
         for name in [
             "frankengit_artifact_read",
             "frankengit_artifact_inspect",
@@ -284,15 +284,15 @@ fn sponsored_mcp_reads_real_failed_check_ranges_without_general_disclosure_autho
             "agent_request_required"
         );
         backend.options.agent_token_file = reader.options.agent_token_file.clone();
-        backend.options.artifacts = false;
-        backend.options.source = false;
-        backend.options.pulls = false;
+        backend.options.reads = backend.options.reads.with_artifacts(false);
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.reads = backend.options.reads.with_pulls(false);
         assert!(!backend.tools().iter().any(|tool| tool.name == NAME));
         assert_eq!(
             backend.call(NAME, &arguments).unwrap_err().code,
             "tool_not_granted"
         );
-        backend.options.pulls = true;
+        backend.options.reads = backend.options.reads.with_pulls(true);
         assert_eq!(head(&backend), before);
 
         fixture.advance_source(&backend);

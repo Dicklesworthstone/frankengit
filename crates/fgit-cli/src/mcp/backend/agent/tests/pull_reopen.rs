@@ -54,7 +54,7 @@ fn sponsored_reopen_needs_both_the_pull_write_scope_and_launch_ceiling_and_recov
         reader.close().unwrap();
 
         let mut narrow = fixture.options.clone();
-        narrow.writes.pulls = false;
+        narrow.writes = narrow.writes.with_pulls(false);
         let mut no_ceiling = NodeTools::open(narrow).unwrap();
         assert!(!no_ceiling.tools().iter().any(|tool| tool.name == REOPEN));
         assert_eq!(
@@ -64,12 +64,12 @@ fn sponsored_reopen_needs_both_the_pull_write_scope_and_launch_ceiling_and_recov
         no_ceiling.close().unwrap();
 
         let mut writer_options = fixture.replacement(0x61);
-        writer_options.issues = false;
-        writer_options.discussions = false;
-        writer_options.pulls = false;
-        writer_options.outcomes = false;
-        writer_options.writes.issues = false;
-        writer_options.writes.discussions = false;
+        writer_options.reads = writer_options.reads.with_issues(false);
+        writer_options.reads = writer_options.reads.with_discussions(false);
+        writer_options.reads = writer_options.reads.with_pulls(false);
+        writer_options.reads = writer_options.reads.with_outcomes(false);
+        writer_options.writes = writer_options.writes.with_issues(false);
+        writer_options.writes = writer_options.writes.with_discussions(false);
         let mut writer = NodeTools::open(writer_options).unwrap();
         // Name the pull-write surface exactly, so a new tool is a deliberate
         // change here rather than a silently stale count.

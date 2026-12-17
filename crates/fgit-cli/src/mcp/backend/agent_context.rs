@@ -57,7 +57,7 @@ fn fields(args: &Object) -> Result<Vec<(String, String)>, ToolError> {
 }
 
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.agent_context {
+    if !backend.options.reads.agent_context() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if backend.options.incarnation != Some(backend.node.repository_incarnation_id()) {

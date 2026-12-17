@@ -93,20 +93,14 @@ fn setup(format: GitHashAlgorithm) -> (Scratch, NodeTools, GitOid) {
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 32,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend, plan.commit)
@@ -229,8 +223,8 @@ fn prepare_over_mcp_is_reproducible_unstaged_and_refuses_without_side_effects() 
             "reference_unavailable"
         );
         assert_eq!(head_bytes(&backend), before);
-        backend.options.source = false;
-        backend.options.writes.source = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.writes = backend.options.writes.with_source(true);
         assert!(!backend.tools().iter().any(|tool| tool.name == NAME));
         assert_eq!(
             backend.call(NAME, &input(base)).unwrap_err().code,
@@ -291,7 +285,7 @@ fn explicit_symlink_profile_reaches_native_review_and_the_independently_granted_
             "tool_not_granted"
         );
         let mut options = backend.options.clone();
-        options.writes.source = true;
+        options.writes = options.writes.with_source(true);
         options.principal = Some(sponsor());
         backend.close().unwrap();
         let mut backend = NodeTools::open(options).unwrap();
@@ -324,14 +318,14 @@ fn explicit_symlink_profile_reaches_native_review_and_the_independently_granted_
 #[test]
 fn candidate_fits_the_existing_full_registry_without_gaining_mutation_annotations() {
     let (_scratch, mut backend, base) = setup(GitHashAlgorithm::Sha1);
-    backend.options.issues = true;
-    backend.options.pulls = true;
-    backend.options.writes.issues = true;
-    backend.options.writes.pulls = true;
-    backend.options.writes.source = true;
-    backend.options.writes.reviews = true;
-    backend.options.writes.merges = true;
-    backend.options.outcomes = true;
+    backend.options.reads = backend.options.reads.with_issues(true);
+    backend.options.reads = backend.options.reads.with_pulls(true);
+    backend.options.writes = backend.options.writes.with_issues(true);
+    backend.options.writes = backend.options.writes.with_pulls(true);
+    backend.options.writes = backend.options.writes.with_source(true);
+    backend.options.writes = backend.options.writes.with_reviews(true);
+    backend.options.writes = backend.options.writes.with_merges(true);
+    backend.options.reads = backend.options.reads.with_outcomes(true);
     backend.options.principal = Some(sponsor());
     backend.options.validate_access().unwrap();
     // Full issue, pull and source groups, including independent PR labels,
@@ -480,7 +474,7 @@ fn prepare_inspect_publish_and_lost_reply_retry_preserve_exact_bytes_and_sibling
         // A separately launched operator grant, not tool arguments or mutable
         // repository text, enables publication as the sponsor principal.
         let mut options = backend.options.clone();
-        options.writes.source = true;
+        options.writes = options.writes.with_source(true);
         options.principal = Some(sponsor());
         backend.close().unwrap();
         let mut backend = NodeTools::open(options.clone()).unwrap();
@@ -522,7 +516,7 @@ fn prepare_inspect_publish_and_lost_reply_retry_preserve_exact_bytes_and_sibling
             "old inspection pins cannot survive a ref move"
         );
         backend.close().unwrap();
-        options.writes.source = false;
+        options.writes = options.writes.with_source(false);
         options.principal = None;
         let mut backend = NodeTools::open(options).unwrap();
         assert_eq!(head_bytes(&backend), after);
@@ -580,8 +574,8 @@ fn corrupt_candidates_stale_pins_and_incomplete_diffs_never_disclose_success() {
         assert!(backend.call(NAME, &wrong).is_err());
         assert_eq!(backend.call(NAME, &arguments).unwrap(), full);
         assert_eq!(head_bytes(&backend), before);
-        backend.options.source = false;
-        backend.options.writes.source = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.writes = backend.options.writes.with_source(true);
         assert_eq!(
             call(&backend, &arguments).unwrap_err().code,
             "tool_not_granted"

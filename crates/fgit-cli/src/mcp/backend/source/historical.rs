@@ -92,7 +92,7 @@ fn parse(args: &Object, file: bool, format: GitHashAlgorithm) -> Result<Query, T
 }
 
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.source || !matches!(name, TREE | BLOB) {
+    if !backend.options.reads.source() || !matches!(name, TREE | BLOB) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let query = parse(args, name == BLOB, backend.options.format)?;

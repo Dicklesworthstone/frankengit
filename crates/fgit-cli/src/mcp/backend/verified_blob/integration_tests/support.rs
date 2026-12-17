@@ -141,20 +141,14 @@ impl Fixture {
             repository,
             format,
             incarnation: Some(incarnation),
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: true,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             agent_token_file: None,
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_source(true),
         })
         .unwrap();
         Self {

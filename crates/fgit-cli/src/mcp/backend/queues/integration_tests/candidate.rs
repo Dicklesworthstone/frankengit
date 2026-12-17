@@ -155,7 +155,7 @@ fn divergent_candidate_lands_atomically_and_replays_without_upload_or_current_in
         backend.options.queues.land = true;
         backend.options.queues.write = false;
         backend.options.queues.read = false;
-        assert!(!backend.options.pulls && !backend.options.source);
+        assert!(!backend.options.reads.pulls() && !backend.options.reads.source());
 
         // Framed but invalid bytes carry no terminal claim. The identical
         // original command/key may still be retried with its actual artifact.

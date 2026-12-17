@@ -109,7 +109,7 @@ pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Val
 }
 
 fn call_reviewed(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.merges {
+    if !backend.options.writes.merges() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let principal = backend
@@ -228,7 +228,7 @@ fn parse_fast_forward(
 }
 
 fn call_fast_forward(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.merges {
+    if !backend.options.writes.merges() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let input = parse_fast_forward(args, backend.options.format)?;

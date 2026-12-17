@@ -35,20 +35,14 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xe5; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: true,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 32,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_source(true),
         }
     }
 }
@@ -275,8 +269,8 @@ fn mcp_message_search_reads_native_history_and_continues_matching_pages_after_re
             backend.call(LOG, &arguments).unwrap_err().code,
             "reference_unavailable"
         );
-        backend.options.source = false;
-        backend.options.pulls = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.reads = backend.options.reads.with_pulls(true);
         assert_eq!(
             backend.call(LOG, &arguments).unwrap_err().code,
             "tool_not_granted"

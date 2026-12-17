@@ -120,8 +120,8 @@ impl DiffFixture {
         }
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x65);
-        options.source = true;
-        options.pulls = true;
+        options.reads = options.reads.with_source(true);
+        options.reads = options.reads.with_pulls(true);
         options.writes = Default::default();
         Self {
             fixture,
@@ -216,7 +216,7 @@ fn sponsored_pull_diff_requires_its_new_grant_and_both_launch_ceilings() {
     let fixture = DiffFixture::new(GitHashAlgorithm::Sha256);
     for byte in [0x66, 0x67, 0x68] {
         let mut options = fixture.fixture.replacement(byte);
-        options.source = true;
+        options.reads = options.reads.with_source(true);
         let mut backend = NodeTools::open(options).unwrap();
         assert!(
             backend
@@ -269,8 +269,8 @@ fn sponsored_pull_diff_requires_its_new_grant_and_both_launch_ceilings() {
             .is_ok()
     );
     for (source, pulls) in [(false, true), (true, false)] {
-        backend.options.source = source;
-        backend.options.pulls = pulls;
+        backend.options.reads = backend.options.reads.with_source(source);
+        backend.options.reads = backend.options.reads.with_pulls(pulls);
         assert!(
             !backend
                 .tools()

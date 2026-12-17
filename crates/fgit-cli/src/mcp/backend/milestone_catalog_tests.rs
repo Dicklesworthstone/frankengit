@@ -10,20 +10,14 @@ fn options() -> Options {
         repository: RepositoryId::from_bytes([2; 16]),
         format: GitHashAlgorithm::Sha1,
         incarnation: Some(RepositoryIncarnationId::from_bytes([3; 16])),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: false,
         writes: Default::default(),
         queues: Default::default(),
-        outcomes: false,
         principal: Some(PrincipalId::from_bytes([4; 16])),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 10,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default(),
     }
 }
 struct Catalog(Options);
@@ -45,23 +39,22 @@ impl ReadTools for Catalog {
 #[test]
 fn every_active_native_tool_fits_one_bounded_protocol_discovery() {
     let mut full = options();
-    full.issues = true;
-    full.discussions = true;
-    full.pulls = true;
-    full.source = true;
-    full.agent_context = true;
-    full.artifacts = true;
-    full.outcomes = true;
-    full.writes = crate::mcp::WriteGrants {
-        issues: true,
-        discussions: true,
-        notifications: true,
-        pulls: true,
-        source: true,
-        default_branch: true,
-        reviews: true,
-        merges: true,
-    };
+    full.reads = full.reads.with_issues(true);
+    full.reads = full.reads.with_discussions(true);
+    full.reads = full.reads.with_pulls(true);
+    full.reads = full.reads.with_source(true);
+    full.reads = full.reads.with_agent_context(true);
+    full.reads = full.reads.with_artifacts(true);
+    full.reads = full.reads.with_outcomes(true);
+    full.writes = crate::mcp::WriteGrants::default()
+        .with_issues(true)
+        .with_discussions(true)
+        .with_notifications(true)
+        .with_pulls(true)
+        .with_source(true)
+        .with_default_branch(true)
+        .with_reviews(true)
+        .with_merges(true);
     full.queues = crate::mcp::QueueGrants {
         read: true,
         write: true,
@@ -128,13 +121,13 @@ fn milestone_catalog_reuses_only_each_explicit_issue_grant_and_declares_exact_fi
     for read in [false, true] {
         for write in [false, true] {
             let mut launch = options();
-            launch.issues = read;
-            launch.writes.issues = write;
+            launch.reads = launch.reads.with_issues(read);
+            launch.writes = launch.writes.with_issues(write);
             // Adjacent capabilities do not imply issue/milestone access.
-            launch.source = true;
-            launch.pulls = true;
-            launch.writes.pulls = true;
-            launch.outcomes = true;
+            launch.reads = launch.reads.with_source(true);
+            launch.reads = launch.reads.with_pulls(true);
+            launch.writes = launch.writes.with_pulls(true);
+            launch.reads = launch.reads.with_outcomes(true);
             let tools = tools_for_options(&launch);
             for name in ["frankengit_milestone_list", "frankengit_milestone_show"] {
                 assert_eq!(tools.iter().any(|tool| tool.name == name), read);
@@ -179,13 +172,13 @@ fn discussion_catalog_requires_its_own_grants_and_matches_registered_fields() {
     for read in [false, true] {
         for write in [false, true] {
             let mut launch = options();
-            launch.issues = true;
-            launch.writes.issues = true;
-            launch.pulls = true;
-            launch.source = true;
-            launch.outcomes = true;
-            launch.discussions = read;
-            launch.writes.discussions = write;
+            launch.reads = launch.reads.with_issues(true);
+            launch.writes = launch.writes.with_issues(true);
+            launch.reads = launch.reads.with_pulls(true);
+            launch.reads = launch.reads.with_source(true);
+            launch.reads = launch.reads.with_outcomes(true);
+            launch.reads = launch.reads.with_discussions(read);
+            launch.writes = launch.writes.with_discussions(write);
             let tools = tools_for_options(&launch);
             for name in ["frankengit_discussion_list", "frankengit_discussion_show"] {
                 assert_eq!(tools.iter().any(|tool| tool.name == name), read);

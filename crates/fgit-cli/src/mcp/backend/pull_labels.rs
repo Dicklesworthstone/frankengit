@@ -106,7 +106,7 @@ fn command(args: &Object) -> Result<PullRequestLabelsCommand, ToolError> {
 }
 
 pub(super) fn write(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.pulls {
+    if !backend.options.writes.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let command = command(args)?;
@@ -162,7 +162,7 @@ pub(super) fn write(backend: &NodeTools, args: &Object) -> Result<Value, ToolErr
 }
 
 pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.pulls {
+    if !backend.options.reads.pulls() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     require_fields(args, &["number", "expected_head"])?;

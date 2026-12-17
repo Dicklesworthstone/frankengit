@@ -199,7 +199,7 @@ fn personal_grants_require_selected_domain_disclosure_and_launch_identity() {
     ])))
     .unwrap();
     assert!(write_permitted(&notification_writer));
-    assert!(!notification_writer.writes.issues && !notification_writer.outcomes);
+    assert!(!notification_writer.writes.issues() && !notification_writer.reads.outcomes());
     assert!(
         crate::mcp::parse_options(&launch(&["--allow-issues", "--allow-notification-writes"]))
             .is_err()
@@ -241,7 +241,7 @@ fn personal_grants_require_selected_domain_disclosure_and_launch_identity() {
         for kind in kinds {
             assert_eq!(read_kind_permitted(&writer, kind), kind == allowed);
         }
-        assert!(!writer.writes.issues && !writer.writes.discussions && !writer.writes.pulls);
+        assert!(!writer.writes.issues() && !writer.writes.discussions() && !writer.writes.pulls());
         assert!(
             crate::mcp::parse_options(&launch(&[grant, "--allow-notification-writes"])).is_err()
         );

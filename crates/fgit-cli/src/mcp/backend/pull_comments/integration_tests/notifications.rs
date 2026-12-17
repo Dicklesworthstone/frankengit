@@ -13,12 +13,10 @@ const WATCHER: PrincipalId = PrincipalId::from_bytes([0xc5; 16]);
 fn options(fixture: &Fixture, principal: PrincipalId, pull_writes: bool) -> Options {
     let mut options = fixture.options.clone();
     options.principal = Some(principal);
-    options.outcomes = false;
-    options.writes = WriteGrants {
-        pulls: pull_writes,
-        notifications: true,
-        ..Default::default()
-    };
+    options.reads = options.reads.with_outcomes(false);
+    options.writes = Default::default()
+        .with_pulls(pull_writes)
+        .with_notifications(true);
     options
 }
 
@@ -294,7 +292,7 @@ fn pull_request_notifications_require_independent_read_and_preference_grants() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha1);
     let subscribe = preference("0", "notification-grants", None);
     let mut pull_writer = options(&fixture, ACTOR, true);
-    pull_writer.writes.notifications = false;
+    pull_writer.writes = pull_writer.writes.with_notifications(false);
     let mut pull_writer = Mcp::open(pull_writer);
     assert_eq!(pull_writer.show()["activity_version"], text("1"));
     for (name, args) in [
@@ -347,9 +345,9 @@ fn pull_request_notifications_require_independent_read_and_preference_grants() {
 
     for discussions in [false, true] {
         let mut unrelated = options(&fixture, ACTOR, false);
-        unrelated.pulls = false;
-        unrelated.issues = !discussions;
-        unrelated.discussions = discussions;
+        unrelated.reads = unrelated.reads.with_pulls(false);
+        unrelated.reads = unrelated.reads.with_issues(!discussions);
+        unrelated.reads = unrelated.reads.with_discussions(discussions);
         let mut unrelated = Mcp::open(unrelated);
         for (name, args) in [
             (LIST, object([("kind", text("pull_request"))])),

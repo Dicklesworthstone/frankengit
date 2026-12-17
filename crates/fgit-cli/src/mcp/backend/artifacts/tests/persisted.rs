@@ -58,20 +58,14 @@ impl Fixture {
                 repository,
                 format,
                 incarnation: Some(incarnation),
-                issues: false,
-                discussions: false,
-                pulls: false,
-                source: false,
                 queues: Default::default(),
-                agent_context: false,
-                artifacts: true,
                 artifact_root: Some(artifact_root),
                 agent_token_file: None,
                 writes: Default::default(),
-                outcomes: false,
                 principal: None,
                 max_messages: 32,
                 index_maintenance: None,
+                reads: crate::mcp::ReadGrants::default().with_artifacts(true),
             },
             root,
         }
@@ -354,7 +348,7 @@ fn startup_checks_exact_incarnation_existing_private_root_and_independent_grant(
     assert!(NodeTools::open(fixture.options.clone()).is_err());
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let mut unsponsored_context = fixture.options.clone();
-    unsponsored_context.agent_context = true;
+    unsponsored_context.reads = unsponsored_context.reads.with_agent_context(true);
     let refusal = NodeTools::open(unsponsored_context)
         .map(|backend| backend.close().unwrap())
         .unwrap_err();
@@ -363,7 +357,7 @@ fn startup_checks_exact_incarnation_existing_private_root_and_independent_grant(
         "writes, recovery, agent context and personal inbox reads require --principal and --expected-incarnation"
     );
     let mut sponsored_context = fixture.options.clone();
-    sponsored_context.agent_context = true;
+    sponsored_context.reads = sponsored_context.reads.with_agent_context(true);
     sponsored_context.principal = Some(fgit_types::PrincipalId::from_bytes([0xa3; 16]));
     let combined = NodeTools::open(sponsored_context).unwrap();
     assert_eq!(
@@ -391,9 +385,9 @@ fn startup_checks_exact_incarnation_existing_private_root_and_independent_grant(
     );
     backend.close().unwrap();
     let mut source_only = fixture.options.clone();
-    source_only.artifacts = false;
+    source_only.reads = source_only.reads.with_artifacts(false);
     source_only.artifact_root = None;
-    source_only.source = true;
+    source_only.reads = source_only.reads.with_source(true);
     let mut source_only = NodeTools::open(source_only).unwrap();
     assert!(!source_only.tools().iter().any(|tool| is_tool(tool.name)));
     for name in [INSPECT, READ] {

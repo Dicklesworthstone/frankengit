@@ -212,7 +212,7 @@ fn read_source_writes_default_administration_and_recovery_are_independent() {
                 .collect();
             assert_eq!(names.contains(READ), read);
             assert_eq!(names.contains(WRITE), write);
-            assert!(!options.outcomes);
+            assert!(!options.reads.outcomes());
             options.agent_token_file = Some("/private/agent.token".into());
             assert_eq!(agent::operation(&options, WRITE), None);
             let sponsored = tools_for_options(&options);

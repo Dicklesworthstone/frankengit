@@ -84,7 +84,7 @@ fn mcp_retargets_existing_pr_and_recovers_original_action_without_read_or_ref_wr
             .unwrap()
             .contains_key("error")
         );
-        backend.options.pulls = true;
+        backend.options.reads = backend.options.reads.with_pulls(true);
         let shown = backend
             .call(
                 "frankengit_pull_show",

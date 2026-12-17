@@ -282,7 +282,7 @@ fn parse(name: &str, args: &Object, format: GitHashAlgorithm) -> Result<Input, T
     Ok(Input { commands, bundle })
 }
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.source || !is_tool(name) {
+    if !backend.options.writes.source() || !is_tool(name) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let sponsored = backend.options.agent_token_file.is_some() || backend.agent.is_some();

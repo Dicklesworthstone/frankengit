@@ -65,7 +65,7 @@ struct Selection {
 
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // This defense remains in the adapter as well as the immutable registry.
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if args.contains_key("operation") {

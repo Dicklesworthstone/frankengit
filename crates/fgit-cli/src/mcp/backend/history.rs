@@ -374,7 +374,7 @@ fn parse(args: &Object, blame: bool, format: GitHashAlgorithm) -> Result<Query, 
 }
 
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.source || !matches!(name, LOG | BLAME) {
+    if !backend.options.reads.source() || !matches!(name, LOG | BLAME) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let query = parse(args, name == BLAME, backend.options.format)?;

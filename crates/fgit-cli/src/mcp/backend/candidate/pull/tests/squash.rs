@@ -72,10 +72,10 @@ fn squash_candidates_keep_their_method_through_inspection_review_publication_and
             "tool_not_granted"
         );
         let mut reviewer = f.options();
-        reviewer.source = false;
-        reviewer.pulls = false;
+        reviewer.reads = reviewer.reads.with_source(false);
+        reviewer.reads = reviewer.reads.with_pulls(false);
         reviewer.writes = Default::default();
-        reviewer.writes.reviews = true;
+        reviewer.writes = reviewer.writes.with_reviews(true);
         reviewer.principal = Some(actor(2));
         f.reopen(reviewer);
         let mut inappropriate = approval.clone();
@@ -96,7 +96,7 @@ fn squash_candidates_keep_their_method_through_inspection_review_publication_and
 
         let mut merger = f.options();
         merger.writes = Default::default();
-        merger.writes.merges = true;
+        merger.writes = merger.writes.with_merges(true);
         merger.principal = Some(actor(3));
         f.reopen(merger.clone());
         let mut publication = publication_arguments;

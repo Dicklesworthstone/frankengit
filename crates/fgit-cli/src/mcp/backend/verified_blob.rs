@@ -51,7 +51,7 @@ pub(super) fn tool() -> Tool {
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // This is deliberately checked before parsing or reading a caller selector.
     // The existing SOURCE_READ class never gains original full-tree disclosure.
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let sponsored = backend.options.agent_token_file.is_some() || backend.agent.is_some();

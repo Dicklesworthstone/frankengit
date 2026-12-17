@@ -167,20 +167,14 @@ fn issue_search_retains_assignment_snapshot_across_restart_and_empty_partial_pag
             repository: RepositoryId::from_bytes([0xe2; 16]),
             format,
             incarnation: Some(node.repository_incarnation_id()),
-            issues: true,
-            discussions: false,
-            pulls: false,
-            source: false,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 16,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_issues(true),
         };
         node.shutdown().unwrap();
         let mut backend = NodeTools::open(options.clone()).unwrap();

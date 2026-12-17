@@ -38,20 +38,14 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xe2; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: true,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 32,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_source(true),
         }
     }
 }
@@ -324,8 +318,8 @@ fn mcp_recent_history_pages_large_reopened_native_nodes_and_rejects_stale_cursor
             backend.call(LOG, &arguments).unwrap().object().unwrap()["snapshot_token"].text(),
             Some(head_token(advanced).as_str())
         );
-        backend.options.source = false;
-        backend.options.pulls = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.reads = backend.options.reads.with_pulls(true);
         assert!(!backend.tools().iter().any(|tool| tool.name == LOG));
         assert_eq!(
             backend.call(LOG, &arguments).unwrap_err().code,
@@ -345,8 +339,8 @@ fn first_parent_history_keeps_operator_source_and_sponsored_grants_separate() {
             .iter()
             .any(|tool| tool.name == LOG)
     );
-    options.source = false;
-    options.pulls = true;
+    options.reads = options.reads.with_source(false);
+    options.reads = options.reads.with_pulls(true);
     assert!(
         !super::super::super::tools_for_options(&options)
             .iter()
@@ -359,7 +353,7 @@ fn first_parent_history_keeps_operator_source_and_sponsored_grants_separate() {
             .any(|tool| tool.name == LOG)
     );
     assert_eq!(super::super::super::agent::operation(&options, LOG), None);
-    options.source = true;
+    options.reads = options.reads.with_source(true);
     assert!(
         super::super::super::tools_for_options(&options)
             .iter()

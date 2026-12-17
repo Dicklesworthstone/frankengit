@@ -91,10 +91,10 @@ fn stale_subjects_pins_and_work_exhaustion_never_refresh_or_return_a_partial_can
         );
         for (source, pulls) in [(true, false), (false, true), (false, false)] {
             let mut options = f.options();
-            options.source = source;
-            options.pulls = pulls;
-            options.writes.merges = true;
-            options.writes.reviews = true;
+            options.reads = options.reads.with_source(source);
+            options.reads = options.reads.with_pulls(pulls);
+            options.writes = options.writes.with_merges(true);
+            options.writes = options.writes.with_reviews(true);
             options.principal = Some(actor(2));
             f.reopen(options);
             // Even an invalid payload must be refused by the grant check first.

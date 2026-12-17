@@ -129,7 +129,7 @@ fn sponsored_symlink_candidates_preserve_inert_targets_and_inspectable_handoff()
                     .code,
                 "tool_not_granted"
             );
-            backend.options.writes.source = true;
+            backend.options.writes = backend.options.writes.with_source(true);
             backend.options.principal = Some(SPONSOR);
             assert_eq!(
                 backend
@@ -138,7 +138,7 @@ fn sponsored_symlink_candidates_preserve_inert_targets_and_inspectable_handoff()
                     .code,
                 "agent_operation_not_granted"
             );
-            backend.options.writes.source = false;
+            backend.options.writes = backend.options.writes.with_source(false);
             backend.options.principal = None;
             assert_eq!(authority(&backend), before);
         }

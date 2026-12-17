@@ -57,7 +57,11 @@ struct Query {
 
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
     // Defense in depth for direct handler callers, before even parsing input.
-    if !permitted(backend.options.source, backend.options.pulls, name) {
+    if !permitted(
+        backend.options.reads.source(),
+        backend.options.reads.pulls(),
+        name,
+    ) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let sponsored_operation = if name == PULL_DIFF {
@@ -365,7 +369,7 @@ pub(super) fn render_candidate(
     options: ReviewOptions,
     report: &SourceReview,
 ) -> Result<Object, ToolError> {
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if options.mode != ComparisonMode::Direct || !options.paths.is_empty() {

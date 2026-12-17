@@ -88,8 +88,8 @@ fn explicit_operator_maintenance_is_independent_of_tool_profile_and_grants() {
                             .collect::<Vec<_>>()
                     );
                     assert!(!options.writes.any());
-                    assert_eq!(options.source, !context_only);
-                    assert_eq!(options.agent_context, context_only);
+                    assert_eq!(options.reads.source(), !context_only);
+                    assert_eq!(options.reads.agent_context(), context_only);
                     assert_eq!(options.principal.is_some(), !agent && context_only);
                     assert!(with.iter().all(
                         |name| !name.contains("index_build") && !name.contains("index_refresh")

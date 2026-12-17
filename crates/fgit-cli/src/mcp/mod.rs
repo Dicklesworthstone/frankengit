@@ -83,28 +83,148 @@ A revoked/expired token cannot recover a prior request. An authorized replacemen
 for that same agent can recover the original outcome without changing its author.
 MCP responses retain their existing schema and durable retry semantics.";
 
-/// Independent launch-time mutation ceilings. None implies a read/recovery grant.
-#[derive(Clone, Copy, Debug, Default)]
-struct WriteGrants {
-    issues: bool,
-    discussions: bool,
-    notifications: bool,
-    pulls: bool,
-    source: bool,
-    default_branch: bool,
-    reviews: bool,
-    merges: bool,
-}
-impl WriteGrants {
+/// Independent launch-time read and recovery ceilings. None implies a write grant.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ReadGrants(u8);
+impl ReadGrants {
+    const ISSUES: u8 = 1 << 0;
+    const DISCUSSIONS: u8 = 1 << 1;
+    const PULLS: u8 = 1 << 2;
+    const SOURCE: u8 = 1 << 3;
+    const AGENT_CONTEXT: u8 = 1 << 4;
+    const ARTIFACTS: u8 = 1 << 5;
+    const OUTCOMES: u8 = 1 << 6;
+
+    const fn get(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+    const fn with(self, bit: u8, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
+        }
+    }
     const fn any(self) -> bool {
-        self.issues
-            || self.discussions
-            || self.notifications
-            || self.pulls
-            || self.source
-            || self.default_branch
-            || self.reviews
-            || self.merges
+        self.0 != 0
+    }
+    const fn issues(self) -> bool {
+        self.get(Self::ISSUES)
+    }
+    const fn discussions(self) -> bool {
+        self.get(Self::DISCUSSIONS)
+    }
+    const fn pulls(self) -> bool {
+        self.get(Self::PULLS)
+    }
+    const fn source(self) -> bool {
+        self.get(Self::SOURCE)
+    }
+    const fn agent_context(self) -> bool {
+        self.get(Self::AGENT_CONTEXT)
+    }
+    const fn artifacts(self) -> bool {
+        self.get(Self::ARTIFACTS)
+    }
+    const fn outcomes(self) -> bool {
+        self.get(Self::OUTCOMES)
+    }
+    const fn with_issues(self, enabled: bool) -> Self {
+        self.with(Self::ISSUES, enabled)
+    }
+    const fn with_discussions(self, enabled: bool) -> Self {
+        self.with(Self::DISCUSSIONS, enabled)
+    }
+    const fn with_pulls(self, enabled: bool) -> Self {
+        self.with(Self::PULLS, enabled)
+    }
+    const fn with_source(self, enabled: bool) -> Self {
+        self.with(Self::SOURCE, enabled)
+    }
+    const fn with_agent_context(self, enabled: bool) -> Self {
+        self.with(Self::AGENT_CONTEXT, enabled)
+    }
+    const fn with_artifacts(self, enabled: bool) -> Self {
+        self.with(Self::ARTIFACTS, enabled)
+    }
+    const fn with_outcomes(self, enabled: bool) -> Self {
+        self.with(Self::OUTCOMES, enabled)
+    }
+}
+
+/// Independent launch-time mutation ceilings. None implies a read/recovery grant.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WriteGrants(u8);
+impl WriteGrants {
+    const ISSUES: u8 = 1 << 0;
+    const DISCUSSIONS: u8 = 1 << 1;
+    const NOTIFICATIONS: u8 = 1 << 2;
+    const PULLS: u8 = 1 << 3;
+    const SOURCE: u8 = 1 << 4;
+    const DEFAULT_BRANCH: u8 = 1 << 5;
+    const REVIEWS: u8 = 1 << 6;
+    const MERGES: u8 = 1 << 7;
+
+    const fn get(self, bit: u8) -> bool {
+        self.0 & bit != 0
+    }
+    const fn with(self, bit: u8, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
+        }
+    }
+    const fn any(self) -> bool {
+        self.0 != 0
+    }
+    const fn issues(self) -> bool {
+        self.get(Self::ISSUES)
+    }
+    const fn discussions(self) -> bool {
+        self.get(Self::DISCUSSIONS)
+    }
+    const fn notifications(self) -> bool {
+        self.get(Self::NOTIFICATIONS)
+    }
+    const fn pulls(self) -> bool {
+        self.get(Self::PULLS)
+    }
+    const fn source(self) -> bool {
+        self.get(Self::SOURCE)
+    }
+    const fn default_branch(self) -> bool {
+        self.get(Self::DEFAULT_BRANCH)
+    }
+    const fn reviews(self) -> bool {
+        self.get(Self::REVIEWS)
+    }
+    const fn merges(self) -> bool {
+        self.get(Self::MERGES)
+    }
+    const fn with_issues(self, enabled: bool) -> Self {
+        self.with(Self::ISSUES, enabled)
+    }
+    const fn with_discussions(self, enabled: bool) -> Self {
+        self.with(Self::DISCUSSIONS, enabled)
+    }
+    const fn with_notifications(self, enabled: bool) -> Self {
+        self.with(Self::NOTIFICATIONS, enabled)
+    }
+    const fn with_pulls(self, enabled: bool) -> Self {
+        self.with(Self::PULLS, enabled)
+    }
+    const fn with_source(self, enabled: bool) -> Self {
+        self.with(Self::SOURCE, enabled)
+    }
+    const fn with_default_branch(self, enabled: bool) -> Self {
+        self.with(Self::DEFAULT_BRANCH, enabled)
+    }
+    const fn with_reviews(self, enabled: bool) -> Self {
+        self.with(Self::REVIEWS, enabled)
+    }
+    const fn with_merges(self, enabled: bool) -> Self {
+        self.with(Self::MERGES, enabled)
     }
 }
 
@@ -131,16 +251,10 @@ struct Options {
     repository: RepositoryId,
     format: GitHashAlgorithm,
     incarnation: Option<RepositoryIncarnationId>,
-    issues: bool,
-    discussions: bool,
-    pulls: bool,
-    source: bool,
+    reads: ReadGrants,
     queues: QueueGrants,
-    agent_context: bool,
-    artifacts: bool,
     artifact_root: Option<PathBuf>,
     writes: WriteGrants,
-    outcomes: bool,
     principal: Option<PrincipalId>,
     agent_token_file: Option<PathBuf>,
     max_messages: usize,
@@ -148,23 +262,14 @@ struct Options {
 }
 impl Options {
     fn validate_access(&self) -> Result<(), String> {
-        if !(self.issues
-            || self.discussions
-            || self.pulls
-            || self.source
-            || self.queues.any()
-            || self.agent_context
-            || self.artifacts
-            || self.writes.any()
-            || self.outcomes)
-        {
+        if !(self.reads.any() || self.queues.any() || self.writes.any()) {
             return Err("at least one explicit MCP grant is required".into());
         }
         if let Some(group) = &self.index_maintenance {
             if !cfg!(unix) {
                 return Err("MCP index maintenance requires Unix progress ownership".into());
             }
-            if !(self.source || self.agent_context) || self.incarnation.is_none() {
+            if !(self.reads.source() || self.reads.agent_context()) || self.incarnation.is_none() {
                 return Err("MCP index maintenance requires --expected-incarnation and an independent --allow-source or --allow-agent-context grant".into());
             }
             if group
@@ -183,18 +288,18 @@ impl Options {
                 return Err("agent MCP identity comes only from its canonical credential; --principal is forbidden".into());
             }
             if self.queues.any()
-                || self.artifacts
+                || self.reads.artifacts()
                 || self.artifact_root.is_some()
-                || self.writes.notifications
-                || self.writes.default_branch
-                || self.writes.reviews
-                || self.writes.merges
+                || self.writes.notifications()
+                || self.writes.default_branch()
+                || self.writes.reviews()
+                || self.writes.merges()
             {
                 return Err("agent MCP permits only independent current-source, scoped source-publication, agent-context, issue, discussion, pull metadata and outcome grants".into());
             }
             return Ok(());
         }
-        if self.artifacts != self.artifact_root.is_some() {
+        if self.reads.artifacts() != self.artifact_root.is_some() {
             return Err("--allow-artifacts and --artifact-root must be supplied together".into());
         }
         if let Some(root) = &self.artifact_root {
@@ -217,14 +322,17 @@ impl Options {
                 );
             }
         }
-        if self.writes.notifications && !(self.issues || self.discussions || self.pulls) {
+        if self.writes.notifications()
+            && !(self.reads.issues() || self.reads.discussions() || self.reads.pulls())
+        {
             return Err("--allow-notification-writes also requires --allow-issues, --allow-discussions or --allow-pulls for the selected thread domain".into());
         }
         let principal_scoped = self.writes.any()
             || self.queues.mutation()
-            || self.outcomes
-            || self.agent_context
-            || ((self.issues || self.discussions || self.pulls) && self.principal.is_some());
+            || self.reads.outcomes()
+            || self.reads.agent_context()
+            || ((self.reads.issues() || self.reads.discussions() || self.reads.pulls())
+                && self.principal.is_some());
         if principal_scoped && (self.principal.is_none() || self.incarnation.is_none()) {
             return Err(
                 "writes, recovery, agent context and personal inbox reads require --principal and --expected-incarnation"
@@ -369,31 +477,31 @@ fn parse_options(arguments: &[String]) -> Result<Options, String> {
         repository,
         format,
         incarnation,
-        issues: flags.contains_key("--allow-issues"),
-        discussions: flags.contains_key("--allow-discussions"),
-        pulls: flags.contains_key("--allow-pulls"),
-        source: flags.contains_key("--allow-source"),
+        reads: ReadGrants::default()
+            .with_issues(flags.contains_key("--allow-issues"))
+            .with_discussions(flags.contains_key("--allow-discussions"))
+            .with_pulls(flags.contains_key("--allow-pulls"))
+            .with_source(flags.contains_key("--allow-source"))
+            .with_agent_context(flags.contains_key("--allow-agent-context"))
+            .with_artifacts(flags.contains_key("--allow-artifacts"))
+            .with_outcomes(flags.contains_key("--allow-outcomes")),
         queues: QueueGrants {
             read: flags.contains_key("--allow-queues"),
             write: flags.contains_key("--allow-queue-writes"),
             land: flags.contains_key("--allow-queue-landings"),
         },
-        agent_context: flags.contains_key("--allow-agent-context"),
-        artifacts: flags.contains_key("--allow-artifacts"),
         artifact_root: flags
             .get("--artifact-root")
             .map(|value| PathBuf::from(*value)),
-        writes: WriteGrants {
-            issues: flags.contains_key("--allow-issue-writes"),
-            discussions: flags.contains_key("--allow-discussion-writes"),
-            notifications: flags.contains_key("--allow-notification-writes"),
-            pulls: flags.contains_key("--allow-pull-writes"),
-            source: flags.contains_key("--allow-source-writes"),
-            default_branch: flags.contains_key("--allow-default-branch-writes"),
-            reviews: flags.contains_key("--allow-review-writes"),
-            merges: flags.contains_key("--allow-reviewed-merges"),
-        },
-        outcomes: flags.contains_key("--allow-outcomes"),
+        writes: WriteGrants::default()
+            .with_issues(flags.contains_key("--allow-issue-writes"))
+            .with_discussions(flags.contains_key("--allow-discussion-writes"))
+            .with_notifications(flags.contains_key("--allow-notification-writes"))
+            .with_pulls(flags.contains_key("--allow-pull-writes"))
+            .with_source(flags.contains_key("--allow-source-writes"))
+            .with_default_branch(flags.contains_key("--allow-default-branch-writes"))
+            .with_reviews(flags.contains_key("--allow-review-writes"))
+            .with_merges(flags.contains_key("--allow-reviewed-merges")),
         principal,
         agent_token_file: flags
             .get("--agent-token-file")
@@ -480,22 +588,22 @@ mod tests {
             assert!(parse_options(&args).is_err());
             args.extend(["--expected-incarnation".into(), "44".repeat(16)]);
             let options = parse_options(&args).unwrap();
-            assert!(!options.issues && !options.pulls && !options.source);
-            assert!(!options.discussions);
-            assert_eq!(options.writes.issues, flag == "--allow-issue-writes");
+            assert!(!options.reads.issues() && !options.reads.pulls() && !options.reads.source());
+            assert!(!options.reads.discussions());
+            assert_eq!(options.writes.issues(), flag == "--allow-issue-writes");
             assert_eq!(
-                options.writes.discussions,
+                options.writes.discussions(),
                 flag == "--allow-discussion-writes"
             );
-            assert_eq!(options.writes.pulls, flag == "--allow-pull-writes");
-            assert_eq!(options.writes.source, flag == "--allow-source-writes");
+            assert_eq!(options.writes.pulls(), flag == "--allow-pull-writes");
+            assert_eq!(options.writes.source(), flag == "--allow-source-writes");
             assert_eq!(
-                options.writes.default_branch,
+                options.writes.default_branch(),
                 flag == "--allow-default-branch-writes"
             );
-            assert_eq!(options.writes.reviews, flag == "--allow-review-writes");
-            assert_eq!(options.writes.merges, flag == "--allow-reviewed-merges");
-            assert_eq!(options.outcomes, flag == "--allow-outcomes");
+            assert_eq!(options.writes.reviews(), flag == "--allow-review-writes");
+            assert_eq!(options.writes.merges(), flag == "--allow-reviewed-merges");
+            assert_eq!(options.reads.outcomes(), flag == "--allow-outcomes");
         }
         let mut args = arguments();
         args.extend(["--principal".into(), "33".repeat(16)]);
@@ -530,11 +638,15 @@ mod grant_tests {
                 assert!(parsed.is_err());
             } else {
                 let options = parsed.unwrap();
-                assert_eq!(options.issues, mask & 1 != 0);
-                assert_eq!(options.pulls, mask & 2 != 0);
-                assert_eq!(options.source, mask & 4 != 0);
-                assert_eq!(options.discussions, mask & 8 != 0);
-                assert!(!options.writes.any() && !options.outcomes && options.principal.is_none());
+                assert_eq!(options.reads.issues(), mask & 1 != 0);
+                assert_eq!(options.reads.pulls(), mask & 2 != 0);
+                assert_eq!(options.reads.source(), mask & 4 != 0);
+                assert_eq!(options.reads.discussions(), mask & 8 != 0);
+                assert!(
+                    !options.writes.any()
+                        && !options.reads.outcomes()
+                        && options.principal.is_none()
+                );
             }
         }
     }
@@ -585,16 +697,16 @@ mod mutation_grant_tests {
                 continue;
             }
             let options = result.unwrap();
-            assert_eq!(options.issues, mask & 1 != 0);
-            assert_eq!(options.pulls, mask & 2 != 0);
-            assert_eq!(options.source, mask & 4 != 0);
-            assert_eq!(options.writes.issues, mask & 8 != 0);
-            assert_eq!(options.writes.pulls, mask & 16 != 0);
-            assert_eq!(options.writes.source, mask & 32 != 0);
-            assert_eq!(options.outcomes, mask & 64 != 0);
-            assert_eq!(options.writes.reviews, mask & 128 != 0);
-            assert_eq!(options.writes.merges, mask & 256 != 0);
-            assert_eq!(options.writes.default_branch, mask & 512 != 0);
+            assert_eq!(options.reads.issues(), mask & 1 != 0);
+            assert_eq!(options.reads.pulls(), mask & 2 != 0);
+            assert_eq!(options.reads.source(), mask & 4 != 0);
+            assert_eq!(options.writes.issues(), mask & 8 != 0);
+            assert_eq!(options.writes.pulls(), mask & 16 != 0);
+            assert_eq!(options.writes.source(), mask & 32 != 0);
+            assert_eq!(options.reads.outcomes(), mask & 64 != 0);
+            assert_eq!(options.writes.reviews(), mask & 128 != 0);
+            assert_eq!(options.writes.merges(), mask & 256 != 0);
+            assert_eq!(options.writes.default_branch(), mask & 512 != 0);
             assert_eq!(options.writes.any(), mask & 0x3b8 != 0);
         }
     }

@@ -128,13 +128,13 @@ impl SourceFixture {
         }
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x41);
-        options.issues = false;
-        options.discussions = false;
-        options.pulls = false;
+        options.reads = options.reads.with_issues(false);
+        options.reads = options.reads.with_discussions(false);
+        options.reads = options.reads.with_pulls(false);
         options.writes = Default::default();
-        options.outcomes = false;
-        options.source = true;
-        options.agent_context = true;
+        options.reads = options.reads.with_outcomes(false);
+        options.reads = options.reads.with_source(true);
+        options.reads = options.reads.with_agent_context(true);
         Self {
             fixture,
             options,
@@ -524,8 +524,8 @@ fn source_and_agent_context_launch_grants_are_independent() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha256, true);
     for (source, context, count) in [(true, false, SOURCE_TOOLS.len() + 10), (false, true, 1)] {
         let mut options = fixture.options.clone();
-        options.source = source;
-        options.agent_context = context;
+        options.reads = options.reads.with_source(source);
+        options.reads = options.reads.with_agent_context(context);
         let mut backend = NodeTools::open(options).unwrap();
         assert_eq!(backend.tools().len(), count);
         for name in SOURCE_TOOLS.into_iter().chain([CONTEXT]) {
@@ -550,7 +550,7 @@ fn source_read_and_metadata_scopes_never_authorize_each_other() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha1, true);
     let mut metadata_options = fixture.options.clone();
     metadata_options.agent_token_file = fixture.fixture.replacement(0x42).agent_token_file;
-    metadata_options.issues = true;
+    metadata_options.reads = metadata_options.reads.with_issues(true);
     let mut metadata = NodeTools::open(metadata_options).unwrap();
     assert!(
         metadata
@@ -569,9 +569,9 @@ fn source_read_and_metadata_scopes_never_authorize_each_other() {
     metadata.close().unwrap();
 
     let mut options = fixture.options.clone();
-    options.issues = true;
-    options.writes.issues = true;
-    options.outcomes = true;
+    options.reads = options.reads.with_issues(true);
+    options.writes = options.writes.with_issues(true);
+    options.reads = options.reads.with_outcomes(true);
     let mut source = NodeTools::open(options).unwrap();
     let before = source
         .node

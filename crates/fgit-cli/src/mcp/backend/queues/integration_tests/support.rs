@@ -61,7 +61,7 @@ pub(super) fn invoke(backend: &mut NodeTools, name: &str, args: Object) -> Value
         .unwrap();
     let result = reply.object().unwrap()["result"].object().unwrap();
     let value = result["structuredContent"].clone();
-    if is_mutation(backend.options.queues, backend.options.writes.pulls, name) {
+    if is_mutation(backend.options.queues, backend.options.writes.pulls(), name) {
         assert_eq!(
             result["isError"],
             Value::Bool(value.object().unwrap()["outcome"].text() == Some("refused"))
@@ -154,24 +154,18 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0x82; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: false,
             queues: QueueGrants {
                 read: true,
                 write: true,
                 land: true,
             },
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             writes: Default::default(),
-            outcomes: true,
             principal: Some(actor()),
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(configuration(&options)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();

@@ -42,7 +42,7 @@ fn labels_have_independent_versions_retained_reads_and_exact_historical_retries_
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format);
         let mut options = fixture.options.clone();
-        options.pulls = true;
+        options.reads = options.reads.with_pulls(true);
         let mut backend = NodeTools::open(options.clone()).unwrap();
         let mut server = start(&mut backend);
         committed(&invoke(
@@ -155,7 +155,7 @@ fn labels_have_independent_versions_retained_reads_and_exact_historical_retries_
 fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256);
     let mut options = fixture.options.clone();
-    options.pulls = true;
+    options.reads = options.reads.with_pulls(true);
     let mut backend = NodeTools::open(options).unwrap();
     let mut server = start(&mut backend);
     let mut next_id = 2_u64;
@@ -235,7 +235,7 @@ fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate()
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].object().unwrap()["number"], text("7"));
     assert_eq!(result(&next)["next_after"], Value::Null);
-    backend.options.writes.pulls = false;
+    backend.options.writes = backend.options.writes.with_pulls(false);
     for name in [WRITE, ADD] {
         assert!(!backend.tools().iter().any(|tool| tool.name == name));
         assert_eq!(
@@ -244,8 +244,8 @@ fn native_and_filter_precedes_pagination_and_read_write_grants_remain_separate()
         );
     }
     assert!(backend.tools().iter().any(|tool| tool.name == READ));
-    backend.options.writes.pulls = true;
-    backend.options.pulls = false;
+    backend.options.writes = backend.options.writes.with_pulls(true);
+    backend.options.reads = backend.options.reads.with_pulls(false);
     assert_eq!(
         backend.call(READ, &Object::new()).unwrap_err().code,
         "tool_not_granted"
@@ -260,7 +260,7 @@ fn additions_preserve_union_and_original_receipts_across_exact_clear_and_restart
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format);
         let mut options = fixture.options.clone();
-        options.pulls = true;
+        options.reads = options.reads.with_pulls(true);
         let mut backend = NodeTools::open(options.clone()).unwrap();
         let mut server = start(&mut backend);
         committed(&invoke(

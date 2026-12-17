@@ -30,7 +30,7 @@ pub(super) fn tool() -> Tool {
 }
 
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     // A configured agent must retain this invocation's verified SOURCE_READ

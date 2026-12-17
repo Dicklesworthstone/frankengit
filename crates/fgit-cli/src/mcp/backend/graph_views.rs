@@ -103,7 +103,7 @@ fn parse_bound(args: &Object, name: &str, default: u32, max: u32) -> Result<u32,
 }
 
 pub(super) fn read(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if backend.options.agent_token_file.is_some() {

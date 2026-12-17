@@ -137,7 +137,7 @@ fn sponsored_binary_refactor_retains_authenticated_request_and_inspectable_hando
         assert_eq!(authority(&backend), before);
         // Even planted operator flags cannot make a candidate credential a
         // publisher or let the new profile disclose ordinary source reads.
-        backend.options.writes.source = true;
+        backend.options.writes = backend.options.writes.with_source(true);
         backend.options.principal = Some(SPONSOR);
         let mut publication = result["publication_arguments"].object().unwrap().clone();
         publication.insert(

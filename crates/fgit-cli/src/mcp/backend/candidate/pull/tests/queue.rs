@@ -179,8 +179,8 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
         assert_eq!(f.call(tool, &landing).unwrap_err().code, "tool_not_granted");
 
         let mut merger = f.options();
-        merger.source = false;
-        merger.pulls = false;
+        merger.reads = merger.reads.with_source(false);
+        merger.reads = merger.reads.with_pulls(false);
         merger.queues.read = false;
         merger.queues.land = true;
         merger.principal = Some(actor(3));
@@ -196,7 +196,7 @@ fn exact_queue_preparation_inspection_review_and_landing_cross_independent_mcp_g
 
         let mut reviewer = merger.clone();
         reviewer.queues.land = false;
-        reviewer.writes.reviews = true;
+        reviewer.writes = reviewer.writes.with_reviews(true);
         reviewer.principal = Some(actor(2));
         f.reopen(reviewer);
         let mut approval = review;
@@ -333,13 +333,13 @@ fn queue_reads_precede_parsing_and_stale_exact_subjects_never_become_prepared_ca
         }
         for mask in 0..7 {
             let mut options = f.options();
-            options.source = mask & 1 != 0;
-            options.pulls = mask & 2 != 0;
+            options.reads = options.reads.with_source(mask & 1 != 0);
+            options.reads = options.reads.with_pulls(mask & 2 != 0);
             options.queues.read = mask & 4 != 0;
             options.queues.write = true;
             options.queues.land = true;
-            options.writes.merges = true;
-            options.writes.reviews = true;
+            options.writes = options.writes.with_merges(true);
+            options.writes = options.writes.with_reviews(true);
             options.principal = Some(actor(3));
             f.reopen(options);
             let hostile = fields([("operation", text(QUEUE_PREPARE))]);

@@ -178,20 +178,14 @@ impl Fixture {
             repository,
             format,
             incarnation: Some(incarnation),
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: true,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_source(true),
         })
         .unwrap();
         Self {
@@ -237,7 +231,7 @@ impl Fixture {
     }
     pub fn allow_publication(&mut self) {
         let mut options = self.options();
-        options.writes.source = true;
+        options.writes = options.writes.with_source(true);
         options.principal = Some(actor());
         self.reopen(options);
     }

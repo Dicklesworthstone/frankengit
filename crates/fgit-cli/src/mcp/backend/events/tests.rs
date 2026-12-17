@@ -248,20 +248,14 @@ fn open(scratch: &Scratch, format: GitHashAlgorithm, body: &str) -> NodeTools {
         repository: RepositoryId::from_bytes([0xb2; 16]),
         format,
         incarnation: Some(incarnation),
-        issues: true,
-        discussions: false,
-        pulls: false,
-        source: false,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 64,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_issues(true),
     })
     .unwrap()
 }
@@ -511,8 +505,8 @@ fn independent_read_grants_filter_before_disclosure_and_do_not_break_the_full_re
     let visible = backend
         .call(NAME, &fields([("limit", json::number(1))]))
         .unwrap();
-    backend.options.issues = false;
-    backend.options.pulls = true;
+    backend.options.reads = backend.options.reads.with_issues(false);
+    backend.options.reads = backend.options.reads.with_pulls(true);
     let hidden = backend
         .call(
             NAME,
@@ -538,8 +532,8 @@ fn independent_read_grants_filter_before_disclosure_and_do_not_break_the_full_re
         .unwrap();
     assert!(events(&next).is_empty());
     assert_eq!(next.object().unwrap()["next_after"], Value::Null);
-    backend.options.pulls = false;
-    backend.options.writes.issues = true;
+    backend.options.reads = backend.options.reads.with_pulls(false);
+    backend.options.writes = backend.options.writes.with_issues(true);
     backend.options.principal = Some(actor());
     assert!(backend.tools().iter().all(|tool| tool.name != NAME));
     assert_eq!(
@@ -569,15 +563,15 @@ fn independent_read_grants_filter_before_disclosure_and_do_not_break_the_full_re
             .public_code(),
         "events_not_granted"
     );
-    backend.options.issues = true;
-    backend.options.pulls = true;
-    backend.options.discussions = true;
-    backend.options.source = true;
-    backend.options.writes.pulls = true;
-    backend.options.writes.source = true;
-    backend.options.writes.reviews = true;
-    backend.options.writes.merges = true;
-    backend.options.outcomes = true;
+    backend.options.reads = backend.options.reads.with_issues(true);
+    backend.options.reads = backend.options.reads.with_pulls(true);
+    backend.options.reads = backend.options.reads.with_discussions(true);
+    backend.options.reads = backend.options.reads.with_source(true);
+    backend.options.writes = backend.options.writes.with_pulls(true);
+    backend.options.writes = backend.options.writes.with_source(true);
+    backend.options.writes = backend.options.writes.with_reviews(true);
+    backend.options.writes = backend.options.writes.with_merges(true);
+    backend.options.reads = backend.options.reads.with_outcomes(true);
     assert!(backend.options.validate_access().is_ok());
     assert!(Server::new(&backend).is_ok());
     assert_eq!(
@@ -685,9 +679,9 @@ fn collaboration_profile_discloses_native_families_under_launch_grants_and_survi
 
         let args = fields([("profile", text("collaboration-v2"))]);
         for mask in 1_u8..8 {
-            backend.options.issues = mask & 1 != 0;
-            backend.options.pulls = mask & 2 != 0;
-            backend.options.discussions = mask & 4 != 0;
+            backend.options.reads = backend.options.reads.with_issues(mask & 1 != 0);
+            backend.options.reads = backend.options.reads.with_pulls(mask & 2 != 0);
+            backend.options.reads = backend.options.reads.with_discussions(mask & 4 != 0);
             assert_eq!(
                 backend
                     .tools()
@@ -708,10 +702,10 @@ fn collaboration_profile_discloses_native_families_under_launch_grants_and_survi
                         None,
                         ForgeEventDisclosureProfile::CollaborationV2,
                         ForgeEventReadGrants::NONE
-                            .with_issues(backend.options.issues)
-                            .with_pulls(backend.options.pulls)
-                            .with_discussions(backend.options.discussions)
-                            .with_reviews(backend.options.pulls),
+                            .with_issues(backend.options.reads.issues())
+                            .with_pulls(backend.options.reads.pulls())
+                            .with_discussions(backend.options.reads.discussions())
+                            .with_reviews(backend.options.reads.pulls()),
                     ),
                 )
                 .unwrap();
@@ -725,12 +719,12 @@ fn collaboration_profile_discloses_native_families_under_launch_grants_and_survi
             );
             assert_eq!(
                 actual.object().unwrap()["reviews_read"],
-                Value::Bool(backend.options.pulls)
+                Value::Bool(backend.options.reads.pulls())
             );
         }
-        backend.options.issues = false;
-        backend.options.pulls = false;
-        backend.options.discussions = true;
+        backend.options.reads = backend.options.reads.with_issues(false);
+        backend.options.reads = backend.options.reads.with_pulls(false);
+        backend.options.reads = backend.options.reads.with_discussions(true);
         assert_eq!(
             backend.call(NAME, &Object::new()).unwrap_err().code,
             "events_not_granted"
@@ -751,8 +745,8 @@ fn collaboration_profile_discloses_native_families_under_launch_grants_and_survi
         backend.close().unwrap();
         let mut backend = NodeTools::open(options).unwrap();
         assert_eq!(backend.call(NAME, &args).unwrap(), expected);
-        backend.options.discussions = false;
-        backend.options.writes.discussions = true;
+        backend.options.reads = backend.options.reads.with_discussions(false);
+        backend.options.writes = backend.options.writes.with_discussions(true);
         backend.options.principal = Some(actor());
         assert!(backend.tools().iter().all(|tool| tool.name != NAME));
         assert_eq!(

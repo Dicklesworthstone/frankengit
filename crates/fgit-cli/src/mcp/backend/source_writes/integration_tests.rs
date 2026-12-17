@@ -41,24 +41,17 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0x62; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: true,
-            source: true,
-            writes: WriteGrants {
-                source: true,
-                pulls: true,
-                ..Default::default()
-            },
-            outcomes: true,
+            writes: Default::default().with_source(true).with_pulls(true),
             principal: Some(actor()),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 128,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_pulls(true)
+                .with_source(true)
+                .with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(config(&options)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -522,10 +515,10 @@ fn lost_published_reply_is_recoverable_and_no_following_request_runs() {
 fn source_write_grant_never_implies_other_tools_and_denial_precedes_body_intake() {
     let f = Fixture::new(GitHashAlgorithm::Sha1);
     let mut options = f.options.clone();
-    options.source = false;
-    options.pulls = false;
-    options.outcomes = false;
-    options.writes.pulls = false;
+    options.reads = options.reads.with_source(false);
+    options.reads = options.reads.with_pulls(false);
+    options.reads = options.reads.with_outcomes(false);
+    options.writes = options.writes.with_pulls(false);
     let mut writer = NodeTools::open(options).unwrap();
     assert_eq!(
         writer
@@ -564,7 +557,7 @@ fn source_write_grant_never_implies_other_tools_and_denial_precedes_body_intake(
     writer.close().unwrap();
     let mut options = f.options.clone();
     options.writes = WriteGrants::default();
-    options.outcomes = false;
+    options.reads = options.reads.with_outcomes(false);
     options.principal = None;
     let mut reader = NodeTools::open(options).unwrap();
     let held = state(&reader.node);

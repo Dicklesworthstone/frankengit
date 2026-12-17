@@ -18,7 +18,7 @@ pub(super) fn tools() -> Vec<Tool> {
     }]
 }
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.outcomes {
+    if !backend.options.reads.outcomes() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     require_fields(args, &["idempotency_key"])?;

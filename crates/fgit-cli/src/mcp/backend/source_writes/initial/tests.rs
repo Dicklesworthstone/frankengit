@@ -210,20 +210,14 @@ fn empty(format: GitHashAlgorithm) -> (Scratch, NodeTools) {
         repository,
         format,
         incarnation: Some(incarnation),
-        issues: false,
-        discussions: false,
-        pulls: false,
-        source: true,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 32,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend)
@@ -259,8 +253,8 @@ fn publication(prepared: &Value, key: &str) -> Object {
 }
 fn writer(backend: NodeTools, reads: bool) -> NodeTools {
     let mut options = backend.options.clone();
-    options.source = reads;
-    options.writes.source = true;
+    options.reads = options.reads.with_source(reads);
+    options.writes = options.writes.with_source(true);
     options.principal = Some(actor());
     backend.close().unwrap();
     NodeTools::open(options).unwrap()

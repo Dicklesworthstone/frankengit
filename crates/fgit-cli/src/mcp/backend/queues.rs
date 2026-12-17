@@ -113,7 +113,7 @@ pub(super) fn parse_rebase_landing(
 }
 
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !permitted(backend.options.queues, backend.options.writes.pulls, name) {
+    if !permitted(backend.options.queues, backend.options.writes.pulls(), name) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if matches!(name, LIST | SHOW) {

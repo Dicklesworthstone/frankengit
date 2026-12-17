@@ -253,7 +253,7 @@ fn grant_removal_and_invalid_scope_cannot_acquire_a_queue_identity() {
     );
     backend.close().unwrap();
     options.queues.land = false;
-    options.outcomes = false;
+    options.reads = options.reads.with_outcomes(false);
     options.principal = None;
     let mut reader = NodeTools::open(options).unwrap();
     assert_eq!(reader.tools().len(), 2);

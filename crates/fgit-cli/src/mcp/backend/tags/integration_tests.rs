@@ -47,23 +47,16 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xd2; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: true,
-            writes: WriteGrants {
-                source: true,
-                ..Default::default()
-            },
-            outcomes: true,
+            writes: Default::default().with_source(true),
             principal: Some(actor()),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 128,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_source(true)
+                .with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(
             NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
@@ -486,8 +479,8 @@ fn native_tags_complete_the_mcp_release_lifecycle_and_recover_original_decisions
 fn source_grants_visibility_and_native_kind_checks_precede_any_false_success() {
     let fixture = Fixture::new(GitHashAlgorithm::Sha256);
     let mut writer_options = fixture.options.clone();
-    writer_options.source = false;
-    writer_options.outcomes = false;
+    writer_options.reads = writer_options.reads.with_source(false);
+    writer_options.reads = writer_options.reads.with_outcomes(false);
     let mut writer = NodeTools::open(writer_options).unwrap();
     let before = state(&writer.node);
     assert_eq!(
@@ -553,7 +546,7 @@ fn source_grants_visibility_and_native_kind_checks_precede_any_false_success() {
 
     let mut read_options = fixture.options.clone();
     read_options.writes = Default::default();
-    read_options.outcomes = false;
+    read_options.reads = read_options.reads.with_outcomes(false);
     read_options.principal = None;
     let mut reader = NodeTools::open(read_options).unwrap();
     let before = state(&reader.node);

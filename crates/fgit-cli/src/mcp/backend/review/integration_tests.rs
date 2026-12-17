@@ -32,20 +32,16 @@ impl Scratch {
             repository: RepositoryId::from_bytes([0xd2; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: true,
-            source: true,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 32,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_pulls(true)
+                .with_source(true),
         }
     }
 }
@@ -348,8 +344,8 @@ fn reopened_nodes_review_real_changes_and_recorded_pr_tips_without_publication()
         );
         assert_ne!(tip, later);
         for (source, pulls) in [(false, true), (true, false), (false, false)] {
-            backend.options.source = source;
-            backend.options.pulls = pulls;
+            backend.options.reads = backend.options.reads.with_source(source);
+            backend.options.reads = backend.options.reads.with_pulls(pulls);
             assert!(!backend.tools().iter().any(|tool| tool.name == PULL_DIFF));
             assert!(
                 backend
@@ -374,7 +370,7 @@ fn history_and_blame_page_reopened_native_nodes_with_exact_line_origins() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
         let mut options = scratch.options(format);
-        options.pulls = false;
+        options.reads = options.reads.with_pulls(false);
         let (mut node, _) = OneNode::init(
             NodeConfig::new(options.storage.clone(), options.tenant, options.repository)
                 .with_object_format(format)
@@ -532,8 +528,8 @@ fn history_and_blame_page_reopened_native_nodes_with_exact_line_origins() {
             ]),
         );
         tool_error(&stale);
-        backend.options.source = false;
-        backend.options.pulls = true;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.reads = backend.options.reads.with_pulls(true);
         for name in [LOG, BLAME] {
             assert!(!backend.tools().iter().any(|tool| tool.name == name));
             assert!(backend.call(name, &Object::new()).is_err());

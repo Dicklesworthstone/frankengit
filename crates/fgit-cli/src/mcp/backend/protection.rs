@@ -110,19 +110,13 @@ fn parse(arguments: &[String]) -> Result<Launch, String> {
             format,
             incarnation: Some(incarnation),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: maximum as usize,
             index_maintenance: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: false,
             writes: Default::default(),
-            outcomes: recover,
             principal,
+            reads: crate::mcp::ReadGrants::default().with_outcomes(recover),
         },
         read,
         write,
@@ -149,7 +143,7 @@ struct ProtectionTools {
 }
 impl ProtectionTools {
     fn open(launch: Launch) -> Result<Self, String> {
-        let allow_stopped_intake = launch.write || launch.options.outcomes;
+        let allow_stopped_intake = launch.write || launch.options.reads.outcomes();
         Ok(Self {
             backend: NodeTools::open_authorized(launch.options, allow_stopped_intake)?,
             read: launch.read,
@@ -388,7 +382,7 @@ impl ReadTools for ProtectionTools {
             tools.push(write::tool());
             tools.push(dismissal::tool());
         }
-        if self.backend.options.outcomes {
+        if self.backend.options.reads.outcomes() {
             tools.extend(outcomes::tools());
         }
         tools
@@ -414,7 +408,7 @@ impl ReadTools for ProtectionTools {
         if self.write && name == dismissal::NAME {
             return dismissal::call(self, args);
         }
-        if self.backend.options.outcomes && name == outcomes::NAME {
+        if self.backend.options.reads.outcomes() && name == outcomes::NAME {
             return outcomes::call(&self.backend, args);
         }
         Err(ToolError::invalid("tool_not_granted"))

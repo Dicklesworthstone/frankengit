@@ -21,9 +21,14 @@ fn sponsored_context_requires_its_own_grant_principal_and_incarnation() {
     assert!(parse_options(&arguments).is_err());
     arguments.extend(["--expected-incarnation".into(), "44".repeat(16)]);
     let options = parse_options(&arguments).unwrap();
-    assert!(options.agent_context);
-    assert!(!options.source && !options.issues && !options.pulls && !options.artifacts);
-    assert!(!options.writes.any() && !options.outcomes);
+    assert!(options.reads.agent_context());
+    assert!(
+        !options.reads.source()
+            && !options.reads.issues()
+            && !options.reads.pulls()
+            && !options.reads.artifacts()
+    );
+    assert!(!options.writes.any() && !options.reads.outcomes());
     let tools = backend::tools_for_options(&options);
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "frankengit_agent_context");
@@ -40,7 +45,7 @@ fn sponsored_context_requires_its_own_grant_principal_and_incarnation() {
     assert!(parse_options(&without_context).is_err());
     without_context.push("--allow-outcomes".into());
     let read_and_recovery = parse_options(&without_context).unwrap();
-    assert!(!read_and_recovery.agent_context);
+    assert!(!read_and_recovery.reads.agent_context());
     assert!(
         backend::tools_for_options(&read_and_recovery)
             .iter()

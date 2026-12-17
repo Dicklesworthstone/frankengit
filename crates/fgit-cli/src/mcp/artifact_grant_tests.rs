@@ -20,18 +20,18 @@ fn artifacts_require_the_independent_root_grant_and_incarnation_binding() {
     #[cfg(unix)]
     {
         let options = parse_options(&complete).unwrap();
-        assert!(options.artifacts);
+        assert!(options.reads.artifacts());
         assert_eq!(
             options.artifact_root,
             Some(PathBuf::from("/unused/private-artifacts"))
         );
-        assert!(!options.issues && !options.pulls && !options.source);
-        assert!(!options.writes.any() && !options.outcomes && options.principal.is_none());
+        assert!(!options.reads.issues() && !options.reads.pulls() && !options.reads.source());
+        assert!(!options.writes.any() && !options.reads.outcomes() && options.principal.is_none());
         let mut combined = complete.clone();
         combined.push("--allow-source".into());
         let options = parse_options(&combined).unwrap();
-        assert!(options.source && options.artifacts);
-        assert!(!options.issues && !options.pulls && !options.writes.any());
+        assert!(options.reads.source() && options.reads.artifacts());
+        assert!(!options.reads.issues() && !options.reads.pulls() && !options.writes.any());
     }
     #[cfg(not(unix))]
     assert!(

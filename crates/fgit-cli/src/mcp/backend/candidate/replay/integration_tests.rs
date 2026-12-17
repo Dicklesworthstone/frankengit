@@ -426,20 +426,20 @@ fn direct_replay_handlers_require_source_read_and_keep_sponsored_agents_excluded
     let mut f = Fixture::new(GitHashAlgorithm::Sha1, false);
     let before = f.head();
     let hostile = fields([("operation", text(PREPARE))]);
-    f.backend_mut().options.source = false;
-    f.backend_mut().options.writes.source = true;
+    f.backend_mut().options.reads = f.backend_mut().options.reads.with_source(false);
+    f.backend_mut().options.writes = f.backend_mut().options.writes.with_source(true);
     assert_eq!(
         super::call(f.backend(), &hostile).unwrap_err().code,
         "tool_not_granted"
     );
-    f.backend_mut().options.source = true;
+    f.backend_mut().options.reads = f.backend_mut().options.reads.with_source(true);
     f.backend_mut().options.agent_token_file = Some(std::path::PathBuf::from("must-not-open"));
     assert_eq!(
         super::call(f.backend(), &hostile).unwrap_err().code,
         "tool_not_granted"
     );
     f.backend_mut().options.agent_token_file = None;
-    f.backend_mut().options.writes.source = false;
+    f.backend_mut().options.writes = f.backend_mut().options.writes.with_source(false);
     assert_eq!(f.head(), before);
 }
 

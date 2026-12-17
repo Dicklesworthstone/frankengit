@@ -19,20 +19,20 @@ use fgit_node::{
 };
 
 pub(super) const fn read_permitted(options: &Options) -> bool {
-    (options.issues || options.discussions || options.pulls)
+    (options.reads.issues() || options.reads.discussions() || options.reads.pulls())
         && options.principal.is_some()
         && options.incarnation.is_some()
 }
 fn read_kind_permitted(options: &Options, kind: NotificationTargetKind) -> bool {
     read_permitted(options)
         && match kind {
-            NotificationTargetKind::Issue => options.issues,
-            NotificationTargetKind::Discussion => options.discussions,
-            NotificationTargetKind::PullRequest => options.pulls,
+            NotificationTargetKind::Issue => options.reads.issues(),
+            NotificationTargetKind::Discussion => options.reads.discussions(),
+            NotificationTargetKind::PullRequest => options.reads.pulls(),
         }
 }
 pub(super) fn write_permitted(options: &Options) -> bool {
-    read_permitted(options) && options.writes.notifications
+    read_permitted(options) && options.writes.notifications()
 }
 pub(super) fn is_read(name: &str) -> bool {
     matches!(name, "frankengit_inbox_list" | "frankengit_inbox_show")

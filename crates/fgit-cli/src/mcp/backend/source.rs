@@ -36,7 +36,7 @@ pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Val
     if matches!(name, HISTORICAL_TREE | HISTORICAL_BLOB) {
         return historical::call(backend, name, args);
     }
-    if !backend.options.source
+    if !backend.options.reads.source()
         || !matches!(name, "frankengit_source_tree" | "frankengit_source_blob")
     {
         return Err(ToolError::invalid("tool_not_granted"));

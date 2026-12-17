@@ -207,7 +207,7 @@ fn unicode_initial_context_progressive_and_agent_packets_read_real_cold_indexes(
             "tool_not_granted"
         );
         let mut options = backend.options.clone();
-        options.agent_context = true;
+        options.reads = options.reads.with_agent_context(true);
         options.principal = Some(PrincipalId::from_bytes([0xc8; 16]));
         backend.close().unwrap();
         let mut backend = NodeTools::open(options).unwrap();

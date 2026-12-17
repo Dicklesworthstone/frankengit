@@ -563,20 +563,18 @@ fn options() -> Options {
         repository: RepositoryId::from_bytes([2; 16]),
         format: GitHashAlgorithm::Sha1,
         incarnation: Some(RepositoryIncarnationId::from_bytes([3; 16])),
-        issues: true,
-        discussions: true,
-        pulls: true,
-        source: false,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         writes: Default::default(),
-        outcomes: true,
         principal: Some(PrincipalId::from_bytes([4; 16])),
         agent_token_file: None,
         max_messages: 10,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default()
+            .with_issues(true)
+            .with_discussions(true)
+            .with_pulls(true)
+            .with_outcomes(true),
     }
 }
 
@@ -585,8 +583,8 @@ fn discovery_uses_only_explicit_source_grants_and_preserves_the_closed_agent_pro
     for read in [false, true] {
         for write in [false, true] {
             let mut options = options();
-            options.source = read;
-            options.writes.source = write;
+            options.reads = options.reads.with_source(read);
+            options.writes = options.writes.with_source(write);
             let tools = tools_for_options(&options);
             for name in [INSPECT, CREATE, ANNOTATE, DELETE] {
                 assert_eq!(

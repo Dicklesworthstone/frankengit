@@ -240,22 +240,18 @@ impl Fixture {
             repository,
             format,
             incarnation: Some(incarnation),
-            issues: false,
-            discussions: false,
-            pulls: true,
-            source: true,
             writes: Default::default(),
-            outcomes: false,
             principal: Some(actor(1)),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 64,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_pulls(true)
+                .with_source(true),
         };
-        options.writes.pulls = true;
+        options.writes = options.writes.with_pulls(true);
         let mut backend = NodeTools::open(options.clone()).unwrap();
         let subject = ReviewSubject {
             pull_request: PullRequestNumber::try_new(1).unwrap(),

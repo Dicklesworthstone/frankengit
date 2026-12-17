@@ -321,7 +321,7 @@ enum MutationCommand {
 }
 
 pub(super) fn call(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.issues {
+    if !backend.options.writes.issues() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let command = if name == "frankengit_issue_append_comment" {

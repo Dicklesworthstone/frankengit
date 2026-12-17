@@ -43,7 +43,7 @@ pub(super) fn schema(operation: &str) -> Value {
 }
 
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.source || backend.options.agent_token_file.is_some() {
+    if !backend.options.reads.source() || backend.options.agent_token_file.is_some() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if required(args, "operation")? == INSPECT {

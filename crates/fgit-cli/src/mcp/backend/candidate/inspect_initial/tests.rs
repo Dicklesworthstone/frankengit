@@ -205,20 +205,14 @@ fn empty(format: GitHashAlgorithm) -> (Scratch, NodeTools) {
         repository,
         format,
         incarnation: Some(incarnation),
-        source: true,
-        issues: false,
-        discussions: false,
-        pulls: false,
         writes: Default::default(),
-        outcomes: false,
         principal: None,
         queues: Default::default(),
-        agent_context: false,
-        artifacts: false,
         artifact_root: None,
         agent_token_file: None,
         max_messages: 32,
         index_maintenance: None,
+        reads: crate::mcp::ReadGrants::default().with_source(true),
     })
     .unwrap();
     (scratch, backend)
@@ -320,8 +314,8 @@ fn root_prepare_inspect_separately_publish_retry_and_reopen_preserve_exact_conte
             "tool_not_granted"
         );
         let mut options = backend.options.clone();
-        options.source = false;
-        options.writes.source = true;
+        options.reads = options.reads.with_source(false);
+        options.writes = options.writes.with_source(true);
         options.principal = Some(PrincipalId::from_bytes([0xd3; 16]));
         backend.close().unwrap();
         let mut backend = NodeTools::open(options.clone()).unwrap();
@@ -348,8 +342,8 @@ fn root_prepare_inspect_separately_publish_retry_and_reopen_preserve_exact_conte
         );
         assert_eq!(head(&backend), after);
         let mut options = backend.options.clone();
-        options.source = true;
-        options.writes.source = false;
+        options.reads = options.reads.with_source(true);
+        options.writes = options.writes.with_source(false);
         options.principal = None;
         backend.close().unwrap();
         let mut backend = NodeTools::open(options).unwrap();

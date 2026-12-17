@@ -56,18 +56,18 @@ impl Profile {
 pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
     match name {
         "frankengit_issue_list" | "frankengit_issue_show" | "frankengit_issue_search"
-            if options.issues =>
+            if options.reads.issues() =>
         {
             Some(ISSUES_READ)
         }
-        "frankengit_milestone_list" | "frankengit_milestone_show" if options.issues => {
+        "frankengit_milestone_list" | "frankengit_milestone_show" if options.reads.issues() => {
             Some(MILESTONES_READ)
         }
         "frankengit_milestone_open"
         | "frankengit_milestone_edit"
         | "frankengit_milestone_close"
         | "frankengit_milestone_reopen"
-            if options.writes.issues =>
+            if options.writes.issues() =>
         {
             Some(MILESTONES_WRITE)
         }
@@ -85,7 +85,7 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         | "frankengit_issue_unassign"
         | "frankengit_issue_set_milestone"
         | "frankengit_issue_clear_milestone"
-            if options.writes.issues =>
+            if options.writes.issues() =>
         {
             Some(ISSUES_WRITE)
         }
@@ -94,7 +94,7 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         | "frankengit_pull_search"
         | "frankengit_pull_comments"
         | "frankengit_pull_labels"
-            if options.pulls =>
+            if options.reads.pulls() =>
         {
             Some(PULLS_READ)
         }
@@ -107,11 +107,13 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         | "frankengit_pull_append_comment"
         | "frankengit_pull_set_labels"
         | "frankengit_pull_add_labels"
-            if options.writes.pulls =>
+            if options.writes.pulls() =>
         {
             Some(PULLS_WRITE)
         }
-        "frankengit_discussion_list" | "frankengit_discussion_show" if options.discussions => {
+        "frankengit_discussion_list" | "frankengit_discussion_show"
+            if options.reads.discussions() =>
+        {
             Some(DISCUSSIONS_READ)
         }
         "frankengit_discussion_open"
@@ -122,11 +124,11 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         | "frankengit_discussion_unlock"
         | "frankengit_discussion_close"
         | "frankengit_discussion_reopen"
-            if options.writes.discussions =>
+            if options.writes.discussions() =>
         {
             Some(DISCUSSIONS_WRITE)
         }
-        "frankengit_transaction_outcome" if options.outcomes => Some(OUTCOMES_READ),
+        "frankengit_transaction_outcome" if options.reads.outcomes() => Some(OUTCOMES_READ),
         "frankengit_source_tree"
         | "frankengit_source_blob"
         | "frankengit_source_search"
@@ -138,31 +140,33 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
         | super::graph_views::READ
         | "frankengit_source_initial"
         | "frankengit_source_context"
-            if options.source =>
+            if options.reads.source() =>
         {
             Some(SOURCE_READ)
         }
-        "frankengit_agent_context" if options.agent_context => Some(SOURCE_READ),
-        super::candidate::NAME if options.source => Some(SOURCE_CANDIDATES),
-        super::source_writes::PUBLISH if options.writes.source => Some(SOURCE_PUBLISH),
-        super::source_writes::CREATE if options.writes.source => Some(SOURCE_BRANCH_CREATE),
+        "frankengit_agent_context" if options.reads.agent_context() => Some(SOURCE_READ),
+        super::candidate::NAME if options.reads.source() => Some(SOURCE_CANDIDATES),
+        super::source_writes::PUBLISH if options.writes.source() => Some(SOURCE_PUBLISH),
+        super::source_writes::CREATE if options.writes.source() => Some(SOURCE_BRANCH_CREATE),
         super::verified_blob::NAME | super::verified_object::NAME | super::verified_ref::NAME
-            if options.source =>
+            if options.reads.source() =>
         {
             Some(SOURCE_VERIFIED_READ)
         }
-        super::review::PULL_DIFF if options.source && options.pulls => Some(PULLS_DIFF_READ),
-        super::pull_reviews::NAME | super::checks::NAME if options.pulls => {
+        super::review::PULL_DIFF if options.reads.source() && options.reads.pulls() => {
+            Some(PULLS_DIFF_READ)
+        }
+        super::pull_reviews::NAME | super::checks::NAME if options.reads.pulls() => {
             Some(PULLS_FEEDBACK_READ)
         }
-        super::check_evidence::NAME if options.pulls => Some(PULLS_CHECK_EVIDENCE_READ),
+        super::check_evidence::NAME if options.reads.pulls() => Some(PULLS_CHECK_EVIDENCE_READ),
         "frankengit_source_log"
         | "frankengit_source_blame"
         | "frankengit_source_related"
         | "frankengit_source_historical_tree"
         | "frankengit_source_historical_blob"
         | "frankengit_source_compare"
-            if options.source =>
+            if options.reads.source() =>
         {
             Some(SOURCE_HISTORY_READ)
         }

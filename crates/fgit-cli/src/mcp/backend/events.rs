@@ -162,7 +162,10 @@ fn cursor(cursor: Option<(u64, u32)>) -> Value {
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // Direct handler calls have the same guard as registry/dispatch, before
     // parsing or authority I/O. Write or source grants cannot disclose events.
-    if !backend.options.issues && !backend.options.pulls && !backend.options.discussions {
+    if !backend.options.reads.issues()
+        && !backend.options.reads.pulls()
+        && !backend.options.reads.discussions()
+    {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let query = parse(args)?;
@@ -179,10 +182,10 @@ pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolErro
                 query.disclosure_profile,
                 // MCP review reads already share the trusted-local pulls grant.
                 ForgeEventReadGrants::NONE
-                    .with_issues(backend.options.issues)
-                    .with_pulls(backend.options.pulls)
-                    .with_discussions(backend.options.discussions)
-                    .with_reviews(backend.options.pulls),
+                    .with_issues(backend.options.reads.issues())
+                    .with_pulls(backend.options.reads.pulls())
+                    .with_discussions(backend.options.reads.discussions())
+                    .with_reviews(backend.options.reads.pulls()),
                 query.wait_ms,
             ),
         )

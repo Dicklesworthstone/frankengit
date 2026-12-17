@@ -160,7 +160,7 @@ fn read_in(
     args: &Object,
     request: &NodeRequestContext,
 ) -> Result<Value, ToolError> {
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if backend.options.agent_token_file.is_some() {
@@ -245,7 +245,7 @@ fn write_in(
 ) -> Result<Value, ToolError> {
     // Repeat the host boundary here: direct adapter invocation cannot turn a
     // sponsored source credential into a trusted-local administrator session.
-    if !backend.options.writes.default_branch
+    if !backend.options.writes.default_branch()
         || backend.options.agent_token_file.is_some()
         || backend.agent.is_some()
     {

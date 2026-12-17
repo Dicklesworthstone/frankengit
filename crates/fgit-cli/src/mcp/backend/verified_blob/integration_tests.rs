@@ -206,7 +206,8 @@ fn launch_grant_and_direct_sponsored_guard_precede_caller_parsing() {
             .object()
             .unwrap()
             .clone();
-        fixture.backend_mut().options.source = false;
+        fixture.backend_mut().options.reads =
+            fixture.backend_mut().options.reads.with_source(false);
         assert!(
             !fixture
                 .backend()
@@ -218,7 +219,7 @@ fn launch_grant_and_direct_sponsored_guard_precede_caller_parsing() {
             call(fixture.backend(), &invalid).unwrap_err().code,
             "tool_not_granted"
         );
-        fixture.backend_mut().options.source = true;
+        fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(true);
         fixture.backend_mut().options.agent_token_file =
             Some(std::path::PathBuf::from("must-not-be-read"));
         assert!(

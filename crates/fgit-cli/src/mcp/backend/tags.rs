@@ -67,7 +67,7 @@ fn default_limits() -> TagReadLimits {
 }
 
 pub(super) fn inspect(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.source || backend.options.agent_token_file.is_some() {
+    if !backend.options.reads.source() || backend.options.agent_token_file.is_some() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let query = input::inspection(args, backend.options.format)?;
@@ -101,7 +101,7 @@ pub(super) fn inspect(backend: &NodeTools, args: &Object) -> Result<Value, ToolE
 }
 
 pub(super) fn write(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.source
+    if !backend.options.writes.source()
         || !is_write(name)
         || backend.options.agent_token_file.is_some()
     {

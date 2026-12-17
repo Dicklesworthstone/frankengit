@@ -148,7 +148,7 @@ fn parse(name: &str, args: &Object) -> Result<DiscussionCommand, ToolError> {
     })
 }
 pub(super) fn write(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.writes.discussions {
+    if !backend.options.writes.discussions() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     if name == "frankengit_discussion_append_comment" {
@@ -302,7 +302,7 @@ fn read_error(error: fgit_node::DiscussionReadRefusal) -> ToolError {
     }
 }
 pub(super) fn read(backend: &NodeTools, name: &str, args: &Object) -> Result<Value, ToolError> {
-    if !backend.options.discussions || !is_read(name) {
+    if !backend.options.reads.discussions() || !is_read(name) {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let show = name == "frankengit_discussion_show";

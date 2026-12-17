@@ -37,8 +37,8 @@ fn queue_bound_rebase_planning_inspection_and_landing_use_the_same_series() {
             (true, false, true),
             (true, true, false),
         ] {
-            backend.options.source = source;
-            backend.options.pulls = pulls;
+            backend.options.reads = backend.options.reads.with_source(source);
+            backend.options.reads = backend.options.reads.with_pulls(pulls);
             backend.options.queues.read = queue;
             assert_eq!(
                 backend.call(CANDIDATE, &args).unwrap_err().code,
@@ -71,8 +71,8 @@ fn queue_bound_rebase_planning_inspection_and_landing_use_the_same_series() {
             "tool_not_granted"
         );
         assert_eq!(selected_head(&backend), held);
-        backend.options.source = false;
-        backend.options.pulls = false;
+        backend.options.reads = backend.options.reads.with_source(false);
+        backend.options.reads = backend.options.reads.with_pulls(false);
         backend.options.queues.read = false;
         backend.options.queues.land = true;
         publish.insert("idempotency_key".into(), text("land-mcp-prepared-rebase"));

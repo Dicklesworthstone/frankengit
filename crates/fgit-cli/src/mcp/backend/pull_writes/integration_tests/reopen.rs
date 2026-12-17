@@ -48,7 +48,7 @@ fn reopening_refreshes_explicit_tips_and_metadata_without_moving_refs_and_retrie
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format);
         let mut options = fixture.options.clone();
-        options.pulls = true;
+        options.reads = options.reads.with_pulls(true);
         let mut backend = NodeTools::open(options).unwrap();
         let mut server = start(&mut backend);
         for (id, action, version, key) in [(2, OPEN, "0", "opening"), (3, CLOSE, "1", "closing")] {

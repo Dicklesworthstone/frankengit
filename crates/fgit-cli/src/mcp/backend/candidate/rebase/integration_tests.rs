@@ -469,12 +469,13 @@ fn snapshot_tip_budget_integrity_and_capability_refusals_leave_source_unchanged(
         bad.insert("bundle_hex_chunks".into(), encoded_chunks(&bytes).unwrap());
         bad.remove("expected_bundle_sha256");
         assert!(fixture.call(&bad).is_err());
-        fixture.backend_mut().options.source = false;
+        fixture.backend_mut().options.reads =
+            fixture.backend_mut().options.reads.with_source(false);
         assert_eq!(
             super::call(fixture.backend(), &args).unwrap_err().code,
             "tool_not_granted"
         );
-        fixture.backend_mut().options.source = true;
+        fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(true);
         fixture.backend_mut().options.agent_token_file =
             Some(std::path::PathBuf::from("must-not-be-read"));
         assert_eq!(

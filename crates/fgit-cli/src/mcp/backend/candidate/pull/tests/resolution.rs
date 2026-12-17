@@ -189,10 +189,10 @@ fn resolution_and_nested_inspection_never_reset_the_request_or_infer_read_grants
     );
     for (source, pulls) in [(true, false), (false, true), (false, false)] {
         let mut options = f.options();
-        options.source = source;
-        options.pulls = pulls;
-        options.writes.reviews = true;
-        options.writes.merges = true;
+        options.reads = options.reads.with_source(source);
+        options.reads = options.reads.with_pulls(pulls);
+        options.writes = options.writes.with_reviews(true);
+        options.writes = options.writes.with_merges(true);
         options.principal = Some(actor(2));
         f.reopen(options);
         let hostile = fields([("operation", text(RESOLVE))]);
@@ -271,9 +271,9 @@ fn resolved_candidate_crosses_independent_review_and_merge_grants_then_recovers_
 
             // A distinct launch identity owns merge authority, not the resolver.
             let mut merger = f.options();
-            merger.source = false;
-            merger.pulls = false;
-            merger.writes.merges = true;
+            merger.reads = merger.reads.with_source(false);
+            merger.reads = merger.reads.with_pulls(false);
+            merger.writes = merger.writes.with_merges(true);
             merger.principal = Some(actor(3));
             f.reopen(merger.clone());
             let unapproved = f.call("frankengit_pull_merge_reviewed", &publication);
@@ -285,7 +285,7 @@ fn resolved_candidate_crosses_independent_review_and_merge_grants_then_recovers_
             // Neither the PR opener (1) nor merge submitter (3) supplies the vote.
             let mut reviewer = merger.clone();
             reviewer.writes = Default::default();
-            reviewer.writes.reviews = true;
+            reviewer.writes = reviewer.writes.with_reviews(true);
             reviewer.principal = Some(actor(2));
             f.reopen(reviewer);
             let approved = f.call(reviews::NAME, &review).unwrap();
@@ -342,8 +342,7 @@ fn resolved_candidate_crosses_independent_review_and_merge_grants_then_recovers_
             let mut reader = merger;
             reader.writes = Default::default();
             reader.principal = None;
-            reader.source = true;
-            reader.pulls = true;
+            reader.reads = reader.reads.with_source(true).with_pulls(true);
             f.reopen(reader);
             for (path, expected) in [
                 (b"README".as_slice(), b"resolved\n".as_slice()),

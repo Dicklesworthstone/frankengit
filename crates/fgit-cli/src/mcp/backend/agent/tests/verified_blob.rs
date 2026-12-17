@@ -83,7 +83,7 @@ impl ProofFixture {
         issue(&administrator.node, &token(0x75), expired, "proof-expired");
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x71);
-        options.source = true;
+        options.reads = options.reads.with_source(true);
         Self {
             fixture,
             options,
@@ -149,7 +149,7 @@ fn sponsored_verified_blob_requires_explicit_scope_and_launch_ceiling_without_re
     let fixture = ProofFixture::new(GitHashAlgorithm::Sha256);
     for byte in [0x72, 0x73, 0x74] {
         let mut options = fixture.fixture.replacement(byte);
-        options.source = true;
+        options.reads = options.reads.with_source(true);
         let mut backend = NodeTools::open(options).unwrap();
         assert!(backend.tools().iter().any(|tool| tool.name == NAME));
         assert_eq!(
@@ -159,7 +159,7 @@ fn sponsored_verified_blob_requires_explicit_scope_and_launch_ceiling_without_re
         backend.close().unwrap();
     }
     let mut expired = fixture.fixture.replacement(0x75);
-    expired.source = true;
+    expired.reads = expired.reads.with_source(true);
     let mut backend = NodeTools::open(expired).unwrap();
     assert_eq!(
         backend.call(NAME, &Object::new()).unwrap_err().code,
@@ -195,7 +195,7 @@ fn sponsored_verified_blob_requires_explicit_scope_and_launch_ceiling_without_re
         backend.call(NAME, &limited).unwrap_err().code,
         "verified_blob_byte_limit"
     );
-    backend.options.source = false;
+    backend.options.reads = backend.options.reads.with_source(false);
     assert!(!backend.tools().iter().any(|tool| tool.name == NAME));
     assert_eq!(
         backend.call(NAME, &Object::new()).unwrap_err().code,

@@ -81,20 +81,14 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0x72; 16]),
             format,
             incarnation: None,
-            issues: false,
-            discussions: false,
-            pulls: false,
-            source: false,
             writes: WriteGrants::default(),
-            outcomes: true,
             principal: Some(actor(OPENER)),
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 128,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_outcomes(true),
         };
         let (mut node, _) = OneNode::init(config(&options)).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -239,11 +233,7 @@ impl Fixture {
     fn options(&self, principal: u8, reviews: bool, merges: bool) -> Options {
         let mut options = self.options.clone();
         options.principal = Some(actor(principal));
-        options.writes = WriteGrants {
-            reviews,
-            merges,
-            ..Default::default()
-        };
+        options.writes = Default::default().with_reviews(reviews).with_merges(merges);
         options
     }
     fn review(&self, key: &str, version: &str, decision: &str) -> Object {
@@ -644,7 +634,7 @@ fn review_pages_are_readable_through_mcp_after_an_mcp_review_in_both_formats() {
         reviewer.close().unwrap();
 
         let mut options = fixture.options(MERGER, false, false);
-        options.pulls = true;
+        options.reads = options.reads.with_pulls(true);
         let mut reader = NodeTools::open(options).unwrap();
         assert!(!reader.is_mutation(REVIEWS));
         let mut server = start(&mut reader);

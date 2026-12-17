@@ -209,7 +209,7 @@ fn progressive_requires_both_launch_grant_and_current_canonical_read_credential(
     assert!(metadata_only.agent.as_ref().unwrap().response.is_none());
     metadata_only.close().unwrap();
     let mut options = fixture.options.clone();
-    options.source = false;
+    options.reads = options.reads.with_source(false);
     let mut disabled = NodeTools::open(options).unwrap();
     assert_eq!(
         disabled.call(NAME, &progressive()).unwrap_err().code,

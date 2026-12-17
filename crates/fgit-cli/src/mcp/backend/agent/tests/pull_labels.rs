@@ -95,7 +95,7 @@ fn sponsored_labels_need_the_exact_read_or_write_scope_and_launch_ceiling() {
     assert!(writer.agent.as_ref().unwrap().request.is_none());
     writer.close().unwrap();
     let mut narrow = writer_options;
-    narrow.writes.pulls = false;
+    narrow.writes = narrow.writes.with_pulls(false);
     let mut backend = NodeTools::open(narrow).unwrap();
     assert!(!backend.tools().iter().any(|tool| tool.name == WRITE));
     assert_eq!(

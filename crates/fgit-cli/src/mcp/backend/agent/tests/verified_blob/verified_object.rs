@@ -81,7 +81,7 @@ fn narrower_expired_and_disabled_credentials_cannot_request_object_proofs() {
     let fixture = proof_fixture(GitHashAlgorithm::Sha256);
     for byte in [0x72, 0x73, 0x74] {
         let mut options = fixture.fixture.replacement(byte);
-        options.source = true;
+        options.reads = options.reads.with_source(true);
         let mut backend = NodeTools::open(options).unwrap();
         assert!(backend.tools().iter().any(|tool| tool.name == OBJECT_TOOL));
         assert_eq!(
@@ -91,7 +91,7 @@ fn narrower_expired_and_disabled_credentials_cannot_request_object_proofs() {
         backend.close().unwrap();
     }
     let mut expired = fixture.fixture.replacement(0x75);
-    expired.source = true;
+    expired.reads = expired.reads.with_source(true);
     let mut backend = NodeTools::open(expired).unwrap();
     assert_eq!(
         backend.call(OBJECT_TOOL, &Object::new()).unwrap_err().code,
@@ -100,7 +100,7 @@ fn narrower_expired_and_disabled_credentials_cannot_request_object_proofs() {
     backend.close().unwrap();
     let mut backend = NodeTools::open(fixture.options).unwrap();
     let before = authority(&backend.node);
-    backend.options.source = false;
+    backend.options.reads = backend.options.reads.with_source(false);
     assert!(!backend.tools().iter().any(|tool| tool.name == OBJECT_TOOL));
     assert_eq!(
         backend.call(OBJECT_TOOL, &Object::new()).unwrap_err().code,

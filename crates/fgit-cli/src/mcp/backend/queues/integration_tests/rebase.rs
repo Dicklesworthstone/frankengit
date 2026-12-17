@@ -107,7 +107,11 @@ fn complete_rebase_lands_atomically_and_recovers_without_upload_after_reopen() {
         backend.options.queues.land = true;
         backend.options.queues.read = false;
         backend.options.queues.write = false;
-        assert!(!backend.options.source && !backend.options.pulls && !backend.options.writes.any());
+        assert!(
+            !backend.options.reads.source()
+                && !backend.options.reads.pulls()
+                && !backend.options.writes.any()
+        );
 
         let mut absent = offered.clone();
         absent.remove("bundle_hex_chunks");

@@ -83,11 +83,11 @@ impl HistoryFixture {
         ));
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x51);
-        options.source = true;
-        options.issues = false;
-        options.discussions = false;
-        options.pulls = false;
-        options.outcomes = false;
+        options.reads = options.reads.with_source(true);
+        options.reads = options.reads.with_issues(false);
+        options.reads = options.reads.with_discussions(false);
+        options.reads = options.reads.with_pulls(false);
+        options.reads = options.reads.with_outcomes(false);
         options.writes = Default::default();
         Self {
             fixture,
@@ -292,9 +292,9 @@ fn sponsored_history_scope_is_independent_of_prior_scopes_and_launch_flags() {
         backend.close().unwrap();
     }
     let mut options = fixture.options;
-    options.agent_context = true;
-    options.issues = true;
-    options.pulls = true;
+    options.reads = options.reads.with_agent_context(true);
+    options.reads = options.reads.with_issues(true);
+    options.reads = options.reads.with_pulls(true);
     let mut backend = NodeTools::open(options).unwrap();
     for name in [
         "frankengit_source_blob",
@@ -335,7 +335,7 @@ fn sponsored_history_scope_is_independent_of_prior_scopes_and_launch_flags() {
             .code,
         "agent_operation_not_granted"
     );
-    backend.options.source = false;
+    backend.options.reads = backend.options.reads.with_source(false);
     for name in TOOLS {
         assert!(!backend.tools().iter().any(|tool| tool.name == name));
         assert_eq!(

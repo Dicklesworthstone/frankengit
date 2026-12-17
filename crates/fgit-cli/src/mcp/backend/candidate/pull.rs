@@ -52,7 +52,7 @@ struct Selection {
 }
 
 const fn permitted(backend: &NodeTools) -> Result<(), ToolError> {
-    if backend.options.source && backend.options.pulls {
+    if backend.options.reads.source() && backend.options.reads.pulls() {
         Ok(())
     } else {
         Err(ToolError::invalid("tool_not_granted"))

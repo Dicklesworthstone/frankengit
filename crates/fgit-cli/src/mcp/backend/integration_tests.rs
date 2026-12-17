@@ -97,20 +97,14 @@ fn real_mcp_reads_reopened_sha1_and_sha256_nodes_without_publishing() {
             repository: RepositoryId::from_bytes([0x92; 16]),
             format,
             incarnation: Some(incarnation),
-            issues: true,
-            discussions: false,
-            pulls: false,
-            source: false,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 16,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default().with_issues(true),
         })
         .unwrap();
         let mut server = Server::new(&backend).unwrap();
@@ -312,20 +306,16 @@ fn real_source_and_pr_tools_preserve_bytes_snapshots_and_independent_grants() {
             repository: RepositoryId::from_bytes([0x92; 16]),
             format,
             incarnation: Some(incarnation),
-            issues: false,
-            discussions: false,
-            pulls: true,
-            source: true,
             writes: Default::default(),
-            outcomes: false,
             principal: None,
             queues: Default::default(),
-            agent_context: false,
-            artifacts: false,
             artifact_root: None,
             agent_token_file: None,
             max_messages: 32,
             index_maintenance: None,
+            reads: crate::mcp::ReadGrants::default()
+                .with_pulls(true)
+                .with_source(true),
         })
         .unwrap();
         let mut server = Server::new(&backend).unwrap();

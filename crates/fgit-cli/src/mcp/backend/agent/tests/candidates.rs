@@ -35,11 +35,11 @@ impl CandidateFixture {
         );
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x61);
-        options.source = true;
-        options.issues = false;
-        options.pulls = false;
-        options.discussions = false;
-        options.outcomes = false;
+        options.reads = options.reads.with_source(true);
+        options.reads = options.reads.with_issues(false);
+        options.reads = options.reads.with_pulls(false);
+        options.reads = options.reads.with_discussions(false);
+        options.reads = options.reads.with_outcomes(false);
         options.writes = Default::default();
         Self {
             fixture,
@@ -217,13 +217,13 @@ fn candidate_scope_is_independent_of_old_masks_reads_writes_and_publication() {
         );
     }
     // Even planted operator flags cannot turn candidate data into publication.
-    backend.options.issues = true;
-    backend.options.agent_context = true;
-    backend.options.writes.issues = true;
-    backend.options.writes.source = true;
-    backend.options.writes.reviews = true;
-    backend.options.writes.merges = true;
-    backend.options.outcomes = true;
+    backend.options.reads = backend.options.reads.with_issues(true);
+    backend.options.reads = backend.options.reads.with_agent_context(true);
+    backend.options.writes = backend.options.writes.with_issues(true);
+    backend.options.writes = backend.options.writes.with_source(true);
+    backend.options.writes = backend.options.writes.with_reviews(true);
+    backend.options.writes = backend.options.writes.with_merges(true);
+    backend.options.reads = backend.options.reads.with_outcomes(true);
     for (name, args) in [
         ("frankengit_source_tree", Object::new()),
         ("frankengit_source_log", Object::new()),
@@ -285,7 +285,7 @@ fn candidate_scope_is_independent_of_old_masks_reads_writes_and_publication() {
             "{name}"
         );
     }
-    backend.options.source = false;
+    backend.options.reads = backend.options.reads.with_source(false);
     assert!(!backend.tools().iter().any(|tool| tool.name == NAME));
     assert_eq!(
         backend.call(NAME, &fixture.preparation()).unwrap_err().code,

@@ -58,13 +58,13 @@ impl PublicationFixture {
         );
         administrator.close().unwrap();
         let mut options = fixture.replacement(0x71);
-        options.issues = false;
-        options.discussions = false;
-        options.pulls = false;
-        options.source = true;
-        options.outcomes = operations & OUTCOMES_READ != 0;
+        options.reads = options.reads.with_issues(false);
+        options.reads = options.reads.with_discussions(false);
+        options.reads = options.reads.with_pulls(false);
+        options.reads = options.reads.with_source(true);
+        options.reads = options.reads.with_outcomes(operations & OUTCOMES_READ != 0);
         options.writes = Default::default();
-        options.writes.source = true;
+        options.writes = options.writes.with_source(true);
         Self {
             fixture,
             options,
@@ -315,7 +315,7 @@ fn source_publication_needs_its_independent_credential_and_launch_grant() {
 
     // The pre-existing broad credential deliberately lacks source-publish.
     let mut options = fixture.fixture.options.clone();
-    options.writes.source = true;
+    options.writes = options.writes.with_source(true);
     let mut legacy = NodeTools::open(options).unwrap();
     assert_eq!(
         legacy.call(source_writes::PUBLISH, &args).unwrap_err().code,
@@ -325,7 +325,7 @@ fn source_publication_needs_its_independent_credential_and_launch_grant() {
     legacy.close().unwrap();
 
     let mut options = fixture.options.clone();
-    options.writes.source = false;
+    options.writes = options.writes.with_source(false);
     let mut disabled = NodeTools::open(options).unwrap();
     assert!(
         !disabled
@@ -467,7 +467,7 @@ fn source_publication_direct_handler_retains_operation_key_and_original_deadline
     }
     // The same key and agent identity cannot turn publication authority into
     // independent outcome disclosure when a direct handler bypasses discovery.
-    backend.options.outcomes = true;
+    backend.options.reads = backend.options.reads.with_outcomes(true);
     let publication = reservation(&backend, SOURCE_PUBLISH, RETRY);
     backend.agent.as_mut().unwrap().request = Some(publication);
     assert_eq!(

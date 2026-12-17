@@ -75,7 +75,7 @@ fn sponsored_issue_search_rechecks_read_scope_launch_ceiling_and_revocation() {
     pull_reader.close().unwrap();
 
     let mut narrow = reader_options.clone();
-    narrow.issues = false;
+    narrow.reads = narrow.reads.with_issues(false);
     let mut backend = NodeTools::open(narrow).unwrap();
     assert!(!backend.tools().iter().any(|tool| tool.name == SEARCH));
     assert_eq!(

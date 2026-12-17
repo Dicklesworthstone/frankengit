@@ -59,8 +59,8 @@ fn issue_publisher(
 fn publisher_options(fixture: &CandidateFixture, byte: u8) -> Options {
     let mut options = fixture.options.clone();
     options.agent_token_file = fixture.fixture.replacement(byte).agent_token_file;
-    options.outcomes = true;
-    options.writes.source = true;
+    options.reads = options.reads.with_outcomes(true);
+    options.writes = options.writes.with_source(true);
     options
 }
 
@@ -184,7 +184,7 @@ fn sponsored_mcp_gitlinks_prepare_inspect_publish_and_recover_exact_native_chang
         for object in [candidate, modules_blob, target] {
             assert!(backend.node.read_git_object(object).is_err());
         }
-        backend.options.writes.source = true;
+        backend.options.writes = backend.options.writes.with_source(true);
         assert_eq!(
             backend.call(PUBLISH, &publish).unwrap_err().code,
             "agent_operation_not_granted"

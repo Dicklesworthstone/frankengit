@@ -243,9 +243,13 @@ fn launch_grants_require_principal_for_write_or_recovery_and_never_imply_read() 
         let launch = parse(&args).unwrap();
         assert_eq!(launch.read, mask & 1 != 0);
         assert_eq!(launch.write, mask & 2 != 0);
-        assert_eq!(launch.options.outcomes, mask & 4 != 0);
+        assert_eq!(launch.options.reads.outcomes(), mask & 4 != 0);
         assert_eq!(launch.options.principal.is_some(), mask & 6 != 0);
-        assert!(!launch.options.issues && !launch.options.pulls && !launch.options.source);
+        assert!(
+            !launch.options.reads.issues()
+                && !launch.options.reads.pulls()
+                && !launch.options.reads.source()
+        );
         assert!(!launch.options.writes.any());
         let mut missing_incarnation = args.clone();
         missing_incarnation.drain(4..6);

@@ -305,7 +305,7 @@ fn mcp_object_proof_grants_precede_caller_selectors_and_cannot_use_a_completed_r
         .object()
         .unwrap()
         .clone();
-    fixture.backend_mut().options.source = false;
+    fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(false);
     assert!(
         !fixture
             .backend()
@@ -319,7 +319,7 @@ fn mcp_object_proof_grants_precede_caller_selectors_and_cannot_use_a_completed_r
             .code,
         "tool_not_granted"
     );
-    fixture.backend_mut().options.source = true;
+    fixture.backend_mut().options.reads = fixture.backend_mut().options.reads.with_source(true);
     fixture.backend_mut().options.agent_token_file =
         Some(std::path::PathBuf::from("must-not-be-read"));
     assert_eq!(

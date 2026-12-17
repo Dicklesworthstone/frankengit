@@ -57,7 +57,7 @@ fn sponsored_retarget_requires_write_scope_and_keeps_original_authenticated_acto
         reader.close().unwrap();
         let writer_options = fixture.replacement(0x65);
         let mut no_write = writer_options.clone();
-        no_write.writes.pulls = false;
+        no_write.writes = no_write.writes.with_pulls(false);
         let mut no_write = NodeTools::open(no_write).unwrap();
         assert_eq!(
             no_write.call(RETARGET, &input).unwrap_err().code,

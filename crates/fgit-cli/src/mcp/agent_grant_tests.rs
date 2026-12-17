@@ -72,19 +72,22 @@ fn agent_profile_rejects_every_operator_only_group_and_keeps_grants_independent(
         let mut input = args();
         *input.last_mut().unwrap() = flag.into();
         let options = parse_options(&input).unwrap();
-        assert_eq!(options.issues, flag == "--allow-issues");
-        assert_eq!(options.discussions, flag == "--allow-discussions");
-        assert_eq!(options.pulls, flag == "--allow-pulls");
-        assert_eq!(options.writes.issues, flag == "--allow-issue-writes");
+        assert_eq!(options.reads.issues(), flag == "--allow-issues");
+        assert_eq!(options.reads.discussions(), flag == "--allow-discussions");
+        assert_eq!(options.reads.pulls(), flag == "--allow-pulls");
+        assert_eq!(options.writes.issues(), flag == "--allow-issue-writes");
         assert_eq!(
-            options.writes.discussions,
+            options.writes.discussions(),
             flag == "--allow-discussion-writes"
         );
-        assert_eq!(options.writes.pulls, flag == "--allow-pull-writes");
-        assert_eq!(options.outcomes, flag == "--allow-outcomes");
-        assert_eq!(options.source, flag == "--allow-source");
-        assert_eq!(options.writes.source, flag == "--allow-source-writes");
-        assert_eq!(options.agent_context, flag == "--allow-agent-context");
+        assert_eq!(options.writes.pulls(), flag == "--allow-pull-writes");
+        assert_eq!(options.reads.outcomes(), flag == "--allow-outcomes");
+        assert_eq!(options.reads.source(), flag == "--allow-source");
+        assert_eq!(options.writes.source(), flag == "--allow-source-writes");
+        assert_eq!(
+            options.reads.agent_context(),
+            flag == "--allow-agent-context"
+        );
         assert!(options.principal.is_none());
     }
 }
@@ -147,18 +150,18 @@ fn agent_source_and_context_grants_have_independent_closed_tool_inventories() {
         input.pop();
         input.extend(flags.iter().map(|flag| (*flag).to_owned()));
         let options = parse_options(&input).unwrap();
-        assert_eq!(options.source, flags.contains(&"--allow-source"));
+        assert_eq!(options.reads.source(), flags.contains(&"--allow-source"));
         assert_eq!(
-            options.agent_context,
+            options.reads.agent_context(),
             flags.contains(&"--allow-agent-context")
         );
-        assert!(!options.issues && !options.discussions && !options.pulls);
+        assert!(!options.reads.issues() && !options.reads.discussions() && !options.reads.pulls());
         assert_eq!(
-            options.writes.source,
+            options.writes.source(),
             flags.contains(&"--allow-source-writes")
         );
-        assert_eq!(options.writes.any(), options.writes.source);
-        assert!(!options.outcomes);
+        assert_eq!(options.writes.any(), options.writes.source());
+        assert!(!options.reads.outcomes());
         let observed: BTreeSet<_> = backend::tools_for_options(&options)
             .iter()
             .map(|tool| tool.name)

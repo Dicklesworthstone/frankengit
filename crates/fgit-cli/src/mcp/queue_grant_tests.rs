@@ -48,10 +48,10 @@ fn all_queue_grant_combinations_are_independent_and_writes_pin_the_operator() {
         assert_eq!(options.queues.land, mask & 4 != 0);
         assert!(
             !options.writes.any()
-                && !options.outcomes
-                && !options.issues
-                && !options.pulls
-                && !options.source
+                && !options.reads.outcomes()
+                && !options.reads.issues()
+                && !options.reads.pulls()
+                && !options.reads.source()
         );
         let names: std::collections::BTreeSet<_> = backend::tools_for_options(&options)
             .into_iter()
@@ -148,8 +148,8 @@ fn queue_refresh_requires_both_independent_metadata_grants() {
             mask & 3 == 3,
             "grant mask {mask}"
         );
-        assert_eq!(options.writes.pulls, mask & 2 != 0);
-        assert!(!options.writes.source && !options.writes.merges && !options.writes.reviews);
+        assert_eq!(options.writes.pulls(), mask & 2 != 0);
+        assert!(!options.writes.source() && !options.writes.merges() && !options.writes.reviews());
     }
 }
 

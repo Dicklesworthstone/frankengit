@@ -79,8 +79,8 @@ fn assert_no_authority(value: &Value) {
 
 fn grant_matrix(backend: &mut NodeTools, fixture: &Fixture, selection: &Object) {
     for (pulls, artifacts) in [(false, false), (true, false), (false, true), (true, true)] {
-        backend.options.pulls = pulls;
-        backend.options.artifacts = artifacts;
+        backend.options.reads = backend.options.reads.with_pulls(pulls);
+        backend.options.reads = backend.options.reads.with_artifacts(artifacts);
         assert_eq!(
             backend.tools().iter().any(|tool| tool.name == NAME),
             pulls && artifacts
@@ -382,7 +382,7 @@ fn sponsored_feedback_reads_actual_failed_check_summary_without_execution_output
 
         let mut options = fixture.options.clone();
         options.agent_token_file = Some(token_file);
-        options.artifacts = false;
+        options.reads = options.reads.with_artifacts(false);
         options.artifact_root = None;
         let mut backend = NodeTools::open(options).unwrap();
         let before = head(&backend);

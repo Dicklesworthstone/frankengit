@@ -40,7 +40,7 @@ pub(super) fn schema(resolving: bool) -> Value {
 pub(super) fn call(backend: &NodeTools, args: &Object) -> Result<Value, ToolError> {
     // Keep direct handler calls inside the operator-owned source read profile.
     // This operation is deliberately absent from the sponsored agent allowlist.
-    if !backend.options.source || backend.options.agent_token_file.is_some() {
+    if !backend.options.reads.source() || backend.options.agent_token_file.is_some() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let input = input::parse(args, backend.options.format)?;

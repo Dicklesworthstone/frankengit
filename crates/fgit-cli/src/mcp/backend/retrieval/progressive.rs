@@ -74,7 +74,7 @@ pub(super) fn call_with_maximum(
     args: &Object,
     maximum: usize,
 ) -> Result<Value, ToolError> {
-    if !backend.options.source {
+    if !backend.options.reads.source() {
         return Err(ToolError::invalid("tool_not_granted"));
     }
     let fields = selectors(args)?;
