@@ -390,7 +390,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     let secret_hex = "42".repeat(32);
 
     // 1. smtps:// registration fails closed with exit 2 (TlsTransportNotAdmitted).
-    let tls_refused = Fixture::fg(&[
+    let tls_refused = CliFixture::fg(&[
         "notification",
         "register-smtp",
         storage,
@@ -421,7 +421,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
 
     // 2. Register authenticated SMTP route and signed HTTP push-digest route.
     let register_smtp = |relay: &str| {
-        Fixture::fg(&[
+        CliFixture::fg(&[
             "notification",
             "register-smtp",
             storage,
@@ -451,7 +451,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
         "stderr={}",
         String::from_utf8_lossy(&reg_smtp.stderr)
     );
-    let reg_push = Fixture::fg(&[
+    let reg_push = CliFixture::fg(&[
         "notification",
         "register-push",
         storage,
@@ -501,7 +501,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
         &lowercase_hex(format!("smtp://127.1:{}", smtp.addr.port()).as_bytes()),
     );
     fs::write(&routes, &blocked).unwrap();
-    let blocked_dispatch = Fixture::fg(&[
+    let blocked_dispatch = CliFixture::fg(&[
         "notification",
         "dispatch",
         storage,
@@ -527,7 +527,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     assert_eq!(fs::read(&routes).unwrap(), before);
 
     // 3. `fg notification list` redacts both secrets!
-    let list_out = Fixture::fg(&[
+    let list_out = CliFixture::fg(&[
         "notification",
         "list",
         storage,
@@ -545,7 +545,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     assert!(!list_stdout.contains(&secret_hex));
 
     // 4. `fg notification dispatch` settles canonical outbox across both routes.
-    let disp = Fixture::fg(&[
+    let disp = CliFixture::fg(&[
         "notification",
         "dispatch",
         storage,
@@ -576,7 +576,7 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     assert!(http_bodies[0].contains("X-FrankenGit-Notification-Signature-256: sha256="));
 
     // 5. `fg notification receipt` reads the settled canonical receipt from authority.
-    let rec = Fixture::fg(&[
+    let rec = CliFixture::fg(&[
         "notification",
         "receipt",
         storage,

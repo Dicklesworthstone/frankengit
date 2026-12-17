@@ -108,7 +108,7 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
-        result.map_err(|error| error.clone())
+        result
     })();
     let node_cleanup = node.shutdown().err().map(|error| error.to_string());
     let result = match settled_result(operation, monitor_cleanup, node_cleanup) {
@@ -141,7 +141,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
     let signals = fgit_node::TerminationSignals::install()
         .map_err(|error| format!("workspace signal registration failed: {error}"))?;
     let mut node = OneNode::open_existing(NodeConfig::new(
-        first.storage,
+        first.storage.clone(),
         first.tenant,
         first.repository,
     ))
@@ -190,7 +190,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
-        result.map_err(|error| error.clone())
+        result
     })();
     let node_cleanup = node.shutdown().err().map(|error| error.to_string());
     let batch_result = match settled_result(operation, monitor_cleanup, node_cleanup) {
@@ -428,7 +428,7 @@ fn bench_shared(arguments: &[String]) -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
-        result.map_err(|error| error.clone())
+        result
     })();
     let node_cleanup = node.shutdown().err().map(|error| error.to_string());
     let report = settled_result(operation, monitor_cleanup, node_cleanup)?;

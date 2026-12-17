@@ -495,7 +495,7 @@ pub fn audit_evidence_receipt(
         EvidenceText::parse(field, value).map_err(|error| error.to_string())
     };
     let head_internal = input.head.as_internal_object_id();
-    let head_digest = Digest::new(head_internal.algorithm(), head_internal.digest());
+    let head_digest = Digest::new(head_internal.algorithm(), *head_internal.digest());
     let mut closure_preimage = b"frankengit/audit-closure-root/v1\0".to_vec();
     closure_preimage.extend_from_slice(input.closure_root.as_bytes());
     let closure_digest = Digest::new(

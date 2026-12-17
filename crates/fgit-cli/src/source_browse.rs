@@ -562,8 +562,8 @@ mod export_tests {
                             );
                         }
                         _ => {
-                            changed.repository_id =;
-                                fgit_types::RepositoryId::from_hex(&"03".repeat(16)).unwrap()
+                            changed.repository_id =
+                                fgit_types::RepositoryId::from_hex(&"03".repeat(16)).unwrap();
                         }
                     }
                     Ok(changed)

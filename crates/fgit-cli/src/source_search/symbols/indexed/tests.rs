@@ -56,7 +56,7 @@ fn report() -> data::Report {
         complete: true,
         coverage_complete: true,
         omissions: Vec::new(),
-        generation: generation.as_internal_object_id(),
+        generation: *generation.as_internal_object_id(),
         generation_number: u64::MAX,
         indexed_files: 4,
         indexed_declarations: 17,

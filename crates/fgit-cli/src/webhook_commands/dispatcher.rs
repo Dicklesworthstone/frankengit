@@ -431,7 +431,7 @@ struct Summary {
     stopped: bool,
 }
 impl Summary {
-    const fn exit_code(&self) -> u8 {
+    fn exit_code(&self) -> u8 {
         if self.unknown > 0 {
             3
         } else if self.rejected > 0 {

@@ -54,7 +54,7 @@ fn native_catalog_and_reconstruction_charge_failed_copies_and_restore_the_origin
             size < 4 * 1024 * 1024,
             "this process fixture has one catalog range"
         );
-        receipt(fixture.run(&fixture.attest(
+        receipt(fixture.run(&Fixture::attest(
             &export,
             "source.approval.json",
             "attestation-scratch",
@@ -152,7 +152,7 @@ fn native_catalog_and_reconstruction_charge_failed_copies_and_restore_the_origin
         assert_eq!(fs::read(fixture.0.join("recovered.fgit")).unwrap(), bytes);
         assert!(!fixture.0.join("repeated-scratch").exists());
 
-        let mut restore = fixture.verify_or_restore(&export, "restore", "restored");
+        let mut restore = Fixture::verify_or_restore(&export, "restore", "restored");
         restore[2] = "recovered.fgit".into();
         let restored = receipt(fixture.run(&restore));
         assert_eq!(field(&restored, "signature_verified"), &Value::Bool(true));

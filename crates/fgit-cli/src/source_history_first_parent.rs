@@ -3,6 +3,8 @@ use super::{
     BTreeMap, FirstParentOptions, FirstParentPage, GitHashAlgorithm, HistoryLimits, Options, Query,
     RefName, RepositoryAuthorityHeadId, append, header, quote, records,
 };
+#[cfg(test)]
+use super::{GitOid, HistoryCommit, head_token, hex, parse_head};
 use fgit_forge::history::first_parent::FirstParentCursor;
 
 pub(super) fn parse(

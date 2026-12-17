@@ -35,15 +35,23 @@ fn native_witness_remembers_unavailable_checkpoints_conflicts_and_stronger_floor
         let fixture = Fixture::new();
         fixture.seed(format);
         let older = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&older, "older.approval.json", "attest-old")));
+        receipt(fixture.run(&Fixture::attest(
+            &older,
+            "older.approval.json",
+            "attest-old",
+        )));
         fs::rename(fixture.0.join("source.fgit"), fixture.0.join("older.fgit")).unwrap();
 
         let opened = fixture.issue("node", format, false);
         let newer = fixture.export(format);
         let generation = count(&newer, "head_generation");
         assert!(generation > count(&older, "head_generation"));
-        receipt(fixture.run(&fixture.attest(&newer, "newer.approval.json", "attest-new")));
-        let mut conflict = fixture.attest(&newer, "conflict.approval.json", "attest-conflict");
+        receipt(fixture.run(&Fixture::attest(
+            &newer,
+            "newer.approval.json",
+            "attest-new",
+        )));
+        let mut conflict = Fixture::attest(&newer, "conflict.approval.json", "attest-conflict");
         replace(&mut conflict, "--expires-at", "9998-12-31T23:59:59Z");
         receipt(fixture.run(&conflict));
         fs::rename(fixture.0.join("source.fgit"), fixture.0.join("newer.fgit")).unwrap();
@@ -170,7 +178,7 @@ fn native_witness_remembers_unavailable_checkpoints_conflicts_and_stronger_floor
             format,
         ]));
         assert!(count(&successor, "head_generation") > generation);
-        let mut attest = fixture.attest(&successor, "successor.approval.json", "attest-successor");
+        let mut attest = Fixture::attest(&successor, "successor.approval.json", "attest-successor");
         attest[2] = "successor.fgit".into();
         receipt(fixture.run(&attest));
         let mut successor_check = witnessed(

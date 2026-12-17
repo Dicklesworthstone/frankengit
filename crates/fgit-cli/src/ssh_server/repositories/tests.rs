@@ -750,8 +750,8 @@ fn lfs_startup_refusal_closes_the_open_node_and_private_custody_allows_reopen() 
     let lfs = scratch.0.join("lfs");
     record.lfs = Some(lfs.clone());
     let config = configuration(&record, &options, 1).unwrap();
-    assert_eq!(config.clone().receive_lfs_root(), Some(lfs.as_path()));
-    let error = open_route(&record, config, false).err().unwrap();
+    assert_eq!(config.receive_lfs_root(), Some(lfs.as_path()));
+    let error = open_route(&record, config.clone(), false).err().unwrap();
     assert!(
         error.contains("cannot open required LFS custody"),
         "{error}"
@@ -985,8 +985,8 @@ fn catalog_v2_parses_per_route_identity_and_enforces_tenant_and_canonical_key_ru
     let shared_id_cfg =
         IdentityAuthorityConfig::new(id_dir.clone(), TENANT, id_repo, GitHashAlgorithm::Sha1);
     rec_a.keys = None;
-    rec_a.identity = Some(shared_id_cfg.clone());
-    let mut rec_b = rec_a;
+    rec_a.identity = Some(shared_id_cfg);
+    let mut rec_b = rec_a.clone();
     rec_b.route = "team/second.git".into();
     rec_b.root = repo_b_dir;
     rec_b.repository = repo_b_id;

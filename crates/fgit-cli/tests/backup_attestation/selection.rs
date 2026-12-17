@@ -40,16 +40,24 @@ fn native_selected_recovery_keeps_the_highest_checkpoint_and_exact_resume_identi
         let fixture = Fixture::new();
         fixture.seed(format);
         let older = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&older, "older.approval.json", "old-attest")));
+        receipt(fixture.run(&Fixture::attest(
+            &older,
+            "older.approval.json",
+            "old-attest",
+        )));
         fs::rename(fixture.0.join("source.fgit"), fixture.0.join("older.fgit")).unwrap();
 
         let opened = fixture.issue("node", format, false);
         let newer = fixture.export(format);
         assert!(count(&newer, "head_generation") > count(&older, "head_generation"));
         assert!(count(&newer, "bytes") > count(&older, "bytes"));
-        receipt(fixture.run(&fixture.attest(&newer, "newer.approval.json", "new-attest")));
+        receipt(fixture.run(&Fixture::attest(
+            &newer,
+            "newer.approval.json",
+            "new-attest",
+        )));
         let mut conflicting =
-            fixture.attest(&newer, "conflicting.approval.json", "conflict-attest");
+            Fixture::attest(&newer, "conflicting.approval.json", "conflict-attest");
         replace(&mut conflicting, "--expires-at", "9998-12-31T23:59:59Z");
         receipt(fixture.run(&conflicting));
         fs::rename(fixture.0.join("source.fgit"), fixture.0.join("newer.fgit")).unwrap();

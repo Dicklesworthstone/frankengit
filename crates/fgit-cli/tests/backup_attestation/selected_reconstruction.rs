@@ -31,11 +31,19 @@ fn native_selected_reconstruction_recovers_and_resumes_under_the_original_signed
         let fixture = Fixture::new();
         fixture.seed(format);
         let older = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&older, "older.approval.json", "old-attest")));
+        receipt(fixture.run(&Fixture::attest(
+            &older,
+            "older.approval.json",
+            "old-attest",
+        )));
         fs::rename(fixture.0.join("source.fgit"), fixture.0.join("older.fgit")).unwrap();
         let opened = fixture.issue("node", format, false);
         let newer = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&newer, "source.approval.json", "new-attest")));
+        receipt(fixture.run(&Fixture::attest(
+            &newer,
+            "source.approval.json",
+            "new-attest",
+        )));
         let bytes = fs::read(fixture.0.join("source.fgit")).unwrap();
         let length = bytes.len() as u64;
         assert!(length < 4 * 1024 * 1024, "one native catalog range");

@@ -35,7 +35,7 @@ fn native_replica_cli_retries_exact_files_then_recovers_after_source_loss_withou
         fixture.seed(format);
         let opened = fixture.issue("node", format, false);
         let export = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&export, "source.approval.json", "attest")));
+        receipt(fixture.run(&Fixture::attest(&export, "source.approval.json", "attest")));
         let original = fs::read(fixture.0.join("source.fgit")).unwrap();
         let length = original.len() as u64;
         let approval = fs::read(fixture.0.join("source.approval.json")).unwrap();

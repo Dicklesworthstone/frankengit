@@ -26,12 +26,20 @@ fn native_replica_recovery_preserves_one_approval_and_resume_binding_across_payl
         let fixture = Fixture::new();
         fixture.seed(format);
         let older = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&older, "older.approval.json", "old-attest")));
+        receipt(fixture.run(&Fixture::attest(
+            &older,
+            "older.approval.json",
+            "old-attest",
+        )));
         fs::rename(fixture.0.join("source.fgit"), fixture.0.join("older.fgit")).unwrap();
 
         let opened = fixture.issue("node", format, false);
         let newer = fixture.export(format);
-        receipt(fixture.run(&fixture.attest(&newer, "anchor.approval.json", "new-attest")));
+        receipt(fixture.run(&Fixture::attest(
+            &newer,
+            "anchor.approval.json",
+            "new-attest",
+        )));
         let bytes = fs::read(fixture.0.join("source.fgit")).unwrap();
         let length = bytes.len() as u64;
         let approval = fs::read(fixture.0.join("anchor.approval.json")).unwrap();

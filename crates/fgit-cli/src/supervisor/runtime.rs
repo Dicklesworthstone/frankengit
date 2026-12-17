@@ -616,7 +616,7 @@ impl SupervisorRuntime {
         // Trigger all stop files first so every listener drains in parallel under
         // one shared shutdown deadline and accurate per-listener `drain_ms`.
         let stop_started = Instant::now();
-        let mut children: Vec<ManagedListener> = drained.into_values().collect();
+        let children: Vec<ManagedListener> = drained.into_values().collect();
         for child in &children {
             let _ = write_private_file_atomic(&child.stop_path, b"stop\n");
         }

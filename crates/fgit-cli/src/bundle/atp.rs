@@ -1045,7 +1045,7 @@ pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
 }
 
 fn open_node_parts(
-    storage: &Path,
+    storage: &std::path::Path,
     tenant: TenantId,
     repository: RepositoryId,
     format: GitHashAlgorithm,

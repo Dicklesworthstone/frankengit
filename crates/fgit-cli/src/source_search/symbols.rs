@@ -205,7 +205,7 @@ fn append_matches(
         }
         let location = &hit.location;
         let _ = std::fmt::Write::write_fmt(
-            &mut out,
+            out,
             format_args!(
                 concat!(
                     "{{\"name_hex\":{},\"kind\":{},\"raw_identifier\":{},\"path_hex\":{},\"blob\":{},",

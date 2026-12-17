@@ -110,7 +110,7 @@ fn workflow_option_order_does_not_change_the_typed_query() {
     let pairs: Vec<_> = args[4..].as_chunks::<2>().0.iter().collect();
     for rotation in 0..pairs.len() {
         let mut reordered = args[..3].to_vec();
-        for pair in pairs.iter().cycle().skip(rotation).take(pairs.len()) {
+        for &pair in pairs.iter().cycle().skip(rotation).take(pairs.len()) {
             reordered.extend_from_slice(pair);
         }
         reordered.push("--trusted-local".into());

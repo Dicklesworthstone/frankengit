@@ -75,12 +75,12 @@ fn notification_retry_bounds_and_route_commitment_use_canonical_milliseconds() {
         "ab3596418aeccfd320a3a8cbd1857d091bd33473b76f8166f577d1b18f2b6bab"
     );
     let ns = Duration::from_nanos(1);
-    let day = Duration::from_secs(86_400);
+    let day = Duration::from_hours(24);
     for (initial, max, expected) in [
         (Duration::ZERO, Duration::ZERO, (0, 0)),
         (ns, ns, (1, 1)),
         (ns, Duration::from_millis(1) + ns, (1, 2)),
-        (day - ns, day, (86_400_000, 86_400_000)),
+        (day.checked_sub(ns).unwrap(), day, (86_400_000, 86_400_000)),
     ] {
         route.retry_schedule.initial_delay = initial;
         route.retry_schedule.max_delay = max;

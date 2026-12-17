@@ -3,14 +3,13 @@
 //! held: no cooperating old or new worker can send during the conversion.
 //! This command has no node, registration, signing or network dependency.
 
-#[cfg(test)]
-use super::{AsciiSlug, chained};
+#[cfg(all(test, unix))]
+use super::{AsciiSlug, MetadataExt, PermissionsExt, Read, chained};
 use super::{
-    BTreeMap, Decoded, File, Journal, MAX_BYTES, MAX_RECORD, MetadataExt, NEXT, OpenOptions,
-    OpenOptionsExt, Ordering, Path, PathBuf, PermissionsExt, Read, Seek, SeekFrom, Stage,
-    Temporary, Write, checked_line, decimal, decode, encode, fence_header, fence_path, header, hex,
-    parse_record, private_slot, read_bounded, same_file, sha256_digest, unhex, validate_transition,
-    verify_owned,
+    BTreeMap, Decoded, File, Journal, MAX_BYTES, MAX_RECORD, NEXT, OpenOptions, OpenOptionsExt,
+    Ordering, Path, PathBuf, Seek, SeekFrom, Stage, Temporary, Write, checked_line, decimal,
+    decode, encode, fence_header, fence_path, header, hex, parse_record, private_slot,
+    read_bounded, same_file, sha256_digest, unhex, validate_transition, verify_owned,
 };
 use crate::publication_support::quote;
 
