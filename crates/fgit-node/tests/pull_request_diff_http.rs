@@ -441,5 +441,5 @@ fn both_grants_are_required_before_body_intake_and_reads_never_create_reviews() 
     assert_eq!(generation(&node), before);
     let server = Server::start(node, &path, 1, true, false); // source on, PR API off
     status(&diff(&server.client, 1, '9', query, false), 403);
-    server.finish();
+    let _ = server.finish();
 }

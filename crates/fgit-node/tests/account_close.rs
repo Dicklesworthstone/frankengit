@@ -1804,17 +1804,17 @@ fn deletion_and_paginated_gc_purge_every_planted_marker_across_all_surfaces() {
 
     let receipt_path = work.path().join("deletion-receipt.json");
     let mut opts = AccountDeletionOptions::new(del_date);
-    opts.external_index_dirs.push(ext_idx);
-    opts.external_cache_dirs.push(ext_cache);
+    opts.external_index_dirs.push(ext_idx.clone());
+    opts.external_cache_dirs.push(ext_cache.clone());
     opts.http_credential_targets
         .push(HttpCredentialRegenTarget {
-            path: http_creds_file,
+            path: http_creds_file.clone(),
             target_tenant: TENANT,
             target_repository: REPO_A,
             target_incarnation: fx.repo_incarnation,
         });
     opts.ssh_deploy_key_targets.push(SshKeyRegenTarget {
-        path: ssh_keys_file,
+        path: ssh_keys_file.clone(),
         target_repository: REPO_A,
     });
     opts.receipt_out = Some(receipt_path.clone());

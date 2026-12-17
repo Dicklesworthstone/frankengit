@@ -189,7 +189,7 @@ fn fixture(root: &Path, format: GitHashAlgorithm, mode: u8) -> Fixture {
                 (b"keep", 0o100644, keep),
                 (b"selected", 0o100755, target_only),
             ]),
-            2 => expected_tree,
+            2 => expected_tree.clone(),
             4 => tree(&[
                 (b"keep", 0o100644, keep),
                 (b"later", 0o100644, target_only),

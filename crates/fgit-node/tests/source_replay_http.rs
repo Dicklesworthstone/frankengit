@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Real HTTP replay -> native bundle -> independent inspection -> sealed apply.
-mod source_replay_http {
+pub mod source_replay_http {
     pub mod support;
 }
 use fgit_types::{GitHashAlgorithm, GitOid};
@@ -14,7 +14,7 @@ fn native_cherry_pick_and_inverse_are_reproducible_read_only_and_target_complete
         let (node, data) = non_clean_fixture(&root, format, false);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = SourceServer::start(node, &path, 8);
         // topic is the root/base; main adds a new blob absent from topic history.
         let pick = form(
@@ -131,7 +131,7 @@ fn nested_content_byte_limits_return_resource_refusal_without_publication() {
             .block_on(node.authenticate_authority_head())
             .unwrap();
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = SourceServer::start(node, &path, 8);
         let pick = form(
             &data.target_ref,
@@ -193,7 +193,7 @@ fn replay_artifact_is_inspected_and_published_only_by_explicit_recoverable_write
         let (node, data) = non_clean_fixture(&root, format, false);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = SourceServer::start(node, &path, 5);
         let pick = form(
             &data.source_ref,

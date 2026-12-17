@@ -443,7 +443,7 @@ fn lost_source_receipt_recovers_after_restart_with_write_permission_revoked() {
         socket.write_all(&bytes).unwrap();
         socket.shutdown(Shutdown::Write).unwrap();
         drop(socket); // Intentionally discard the receipt; do not infer rollback.
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         replace(

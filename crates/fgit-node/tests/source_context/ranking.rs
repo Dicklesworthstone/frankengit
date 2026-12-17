@@ -235,4 +235,5 @@ fn ranked_source_pins_cancellation_and_unpolled_reads_preserve_existing_state() 
     node.shutdown().unwrap();
 }
 
+#[path = "ranking/http.rs"]
 mod http;

@@ -114,18 +114,14 @@ pub fn protect(node: &OneNode, data: &PullRequestData, principal: PrincipalId) {
 }
 
 pub struct QueueFixture {
-    pub(super) native: native::Fixture,
-    pub(super) data: PullRequestData,
-    pub(super) epoch: PolicyEpoch,
-    pub(super) credentials: PathBuf,
+    pub native: native::Fixture,
+    pub data: PullRequestData,
+    pub epoch: PolicyEpoch,
+    pub credentials: PathBuf,
 }
 impl QueueFixture {
-    pub(super) fn new(
-        format: GitHashAlgorithm,
-        reviewed: bool,
-        management: bool,
-        landings: bool,
-    ) -> Self {
+    #[must_use]
+    pub fn new(format: GitHashAlgorithm, reviewed: bool, management: bool, landings: bool) -> Self {
         Self::from_native(
             native::Fixture::new(format, native::WORKFLOW),
             reviewed,
@@ -133,7 +129,8 @@ impl QueueFixture {
             landings,
         )
     }
-    pub(super) fn new_rebase(
+    #[must_use]
+    pub fn new_rebase(
         format: GitHashAlgorithm,
         reviewed: bool,
         management: bool,
@@ -190,10 +187,12 @@ impl QueueFixture {
             credentials,
         }
     }
-    pub(super) const fn node(&self) -> &OneNode {
+    #[must_use]
+    pub const fn node(&self) -> &OneNode {
         self.native.node()
     }
-    pub(super) fn start(&mut self, requests: usize, pulls: bool) -> Server {
+    #[must_use]
+    pub fn start(&mut self, requests: usize, pulls: bool) -> Server {
         Server::start(
             self.native.node.take().unwrap(),
             &self.credentials,
@@ -202,13 +201,15 @@ impl QueueFixture {
             true,
         )
     }
-    pub(super) fn reopen(&mut self) {
+    pub fn reopen(&mut self) {
         self.native.reopen();
     }
-    pub(super) fn form(&self, message: &[u8]) -> String {
+    #[must_use]
+    pub fn form(&self, message: &[u8]) -> String {
         preparation(self.node(), &self.data, self.epoch, message)
     }
-    pub(super) fn expected_tree(&self) -> GitOid {
+    #[must_use]
+    pub fn expected_tree(&self) -> GitOid {
         let format = self.data.source_tip.algorithm();
         let left = fgit_crypto::git_object_id(format, GitObjectKind::Blob, b"target\n");
         let right = fgit_crypto::git_object_id(format, GitObjectKind::Blob, b"source\n");

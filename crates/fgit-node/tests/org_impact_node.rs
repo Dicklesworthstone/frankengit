@@ -702,7 +702,7 @@ fn live_onenode_org_impact_binds_real_heads_generations_fg060_releases_and_revoc
         oid: org.producer_v1_commit,
     };
     let query = NodeOrgImpactQuery {
-        seed: seed,
+        seed,
         budget: OrgImpactWorkBudget::default(),
         max_edges_per_step: None,
     };
@@ -1488,11 +1488,8 @@ fn live_onenode_blocks_deprovisioned_principal_including_sole_org_owner() {
     //    while the pre-deprovisioning checkpoint STILL fails closed because the
     //    lifecycle stream version advanced.
     {
-        let id_node = open_serving_node(
-            org.identity_storage.clone(),
-            IDENTITY_REPO,
-            GitHashAlgorithm::Sha1,
-        );
+        let id_node =
+            open_serving_node(org.identity_storage, IDENTITY_REPO, GitHashAlgorithm::Sha1);
         let ireq = id_node.request_context();
         id_node
             .runtime()

@@ -522,6 +522,6 @@ fn current_hidden_source_or_target_refuses_new_additions_but_preserves_original_
             .body,
             original.body
         ); // 3
-        server.finish();
+        let _ = server.finish();
     }
 }

@@ -200,7 +200,7 @@ fn labels_preserve_content_versions_and_original_receipts_across_close_and_resta
             ),
             400,
         ); // 22
-        server.finish();
+        let _ = server.finish();
 
         let node = reopen(&config);
         let server = Server::start(node, &credentials, 4, true, true);
@@ -236,7 +236,7 @@ fn labels_preserve_content_versions_and_original_receipts_across_close_and_resta
             post(client, 1, "labels", 'b', "first-labels", original, false).body,
             first.body
         ); // 4
-        server.finish();
+        let _ = server.finish();
     }
 }
 
@@ -314,5 +314,5 @@ fn label_filters_run_before_page_limits_and_preserve_pinned_numeric_order() {
     status(&none, 200);
     assert!(none.body.contains("\"pull_requests\":[]"));
     status(&get(client, "/api/v1/pulls?label=bug&label=bug", 'a'), 400); // 11
-    server.finish();
+    let _ = server.finish();
 }

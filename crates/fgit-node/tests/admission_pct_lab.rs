@@ -1968,7 +1968,7 @@ fn pct_basis_bound_receive_revalidates_across_unrelated_head_advances() {
         .expect("valid basis-bound source import");
         let import_cx = WriterContext::new(1);
         let import_actx = AdmissionContext {
-            head_key: head_key,
+            head_key,
             tenant_id: TENANT,
             repository_id: REPO,
             principal_id: OWNER,
@@ -2103,7 +2103,7 @@ fn pct_basis_bound_receive_revalidates_across_unrelated_head_advances() {
 
         let delete_cx = WriterContext::new(1);
         let delete_actx = AdmissionContext {
-            head_key: head_key,
+            head_key,
             tenant_id: TENANT,
             repository_id: REPO,
             principal_id: OWNER,

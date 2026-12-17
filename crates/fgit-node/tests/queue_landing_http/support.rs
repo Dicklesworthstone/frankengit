@@ -1,6 +1,7 @@
 //! Native fixture and HTTP client shared with the existing PR/review campaigns.
-#[path = "../review_merge_http/support.rs"]
-pub mod review;
+#[path = "../queue_preparation_http/support.rs"]
+pub mod prep;
+pub use prep::http::review_http as review;
 pub use review::*;
 
 use fgit_authority::IdempotencyKey;

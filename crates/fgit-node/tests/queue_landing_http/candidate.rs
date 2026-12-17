@@ -403,7 +403,7 @@ fn divergent_queue_candidate_lands_atomically_and_recovers_unknown_reply_after_r
         let original_objects = before.selected_closure().closure().objects().clone();
         let original_generation = generation(&node);
         let credentials = root.0.join("credentials");
-        queue_credentials(
+        let _ = queue_credentials(
             &node,
             &credentials,
             &format!("exact:{}", hex(candidate.data.target_ref.as_bytes())),

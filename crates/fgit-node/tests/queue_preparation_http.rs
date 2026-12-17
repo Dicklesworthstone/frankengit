@@ -240,7 +240,7 @@ fn source_pull_and_queue_read_grants_are_required_before_any_continue_or_body() 
     // The allowed credential has no write/landing grant, and landing is disabled.
     let allowed = queue_prepare(&server.client, &body, false);
     let (_, metadata) = extract(&allowed, f.data.clone());
-    landing(&metadata);
+    let _ = landing(&metadata);
     let oversized_chunked = queue_prepare(&server.client, &"a".repeat(256 * 1024 + 1), true);
     assert_eq!(oversized_chunked.status, 413);
     let forged = queue_prepare(&server.client, &(body + "&principal=attacker"), false);
@@ -397,7 +397,7 @@ fn conflicts_and_already_integrated_heads_return_exact_reports_without_landing_a
             let before = generation(&node);
             let body = preparation(&node, &data, PolicyEpoch::FIRST, MESSAGE);
             let credentials = root.0.join("queue-credentials");
-            let _ = grants(
+            grants(
                 &credentials,
                 &header(&node).replace("credentials-v1", "credentials-v2"),
                 &data.target_ref,

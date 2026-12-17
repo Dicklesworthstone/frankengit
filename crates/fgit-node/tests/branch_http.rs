@@ -493,7 +493,7 @@ fn client_lost_rename_receipts_recover_read_only_and_keys_remain_principal_scope
             ),
             403,
         ); // 4
-        readonly.finish();
+        let _ = readonly.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 2);
         let server = BranchServer::start(node, &path, 4);

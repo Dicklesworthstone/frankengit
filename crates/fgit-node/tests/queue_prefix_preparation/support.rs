@@ -2,7 +2,7 @@
 #[path = "../trusted_merge_workflow/support.rs"]
 pub mod imported;
 pub(super) use imported::{
-    Fixture, OWNER, REPOSITORY, TENANT, WORKFLOW, commit_bytes, generation, source_ref, target_ref,
+    Fixture, OWNER, WORKFLOW, commit_bytes, generation, source_ref, target_ref,
 };
 
 use fgit_authority::IdempotencyKey;

@@ -88,7 +88,7 @@ fn http_lands_one_exact_queue_head_and_recovers_lost_response_after_restart_in_b
         let original_refs = before.snapshot().refs.clone();
         let original_closure = before.selected_closure().closure().clone();
         let credentials = root.0.join("credentials");
-        queue_credentials(
+        let _ = queue_credentials(
             &node,
             &credentials,
             &format!("exact:{}", hex(candidate.data.target_ref.as_bytes())),
@@ -483,7 +483,7 @@ fn http_queue_landing_requires_an_actual_exact_candidate_review_and_preserves_th
         let root = Scratch::new();
         let (node, candidate, config) = initialized(&root, format, false, true, true);
         let credentials = root.0.join("credentials");
-        queue_credentials(
+        let _ = queue_credentials(
             &node,
             &credentials,
             &format!("exact:{}", hex(candidate.data.target_ref.as_bytes())),

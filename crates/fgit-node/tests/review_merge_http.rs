@@ -374,7 +374,7 @@ fn a_lost_merge_reply_is_recovered_after_restart_and_write_revocation_without_a_
         assert_eq!(lookup(&server.client, 'f', "lost-merge-reply"), recovered); // 2
         status(&get(&server.client, "/api/v1/pulls/1/reviews", 'f'), 403); // 3
         status(&lookup(&server.client, 'c', "lost-merge-reply"), 401); // 4
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),

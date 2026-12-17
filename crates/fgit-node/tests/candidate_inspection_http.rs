@@ -383,7 +383,7 @@ fn inspection_scopes_are_not_unioned_and_authentication_precedes_continue() {
     status(&key, 400);
     assert!(key.body.contains("inspection_has_no_transaction_key"));
     status(&withheld(&server.client, 'd', "", 65 * 1024 * 1024), 413); // 8
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();

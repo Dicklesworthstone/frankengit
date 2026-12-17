@@ -241,7 +241,7 @@ fn credentials_and_budgets_refuse_without_a_successful_partial_diff() {
         404,
     ); // 8
     status(&post(&server.client, "diff", 'a', &query, true), 200); // 9
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     assert_no_read_transaction(&node);

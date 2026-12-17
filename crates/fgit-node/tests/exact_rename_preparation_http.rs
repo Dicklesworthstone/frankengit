@@ -394,7 +394,7 @@ fn http_divergent_renames_return_typed_conflict_without_fallback_or_path_disclos
             assert!(!body.contains(private));
         }
         assert_eq!(prepare(&server.client, 1, 'd', &command, true), refused); // 5
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         assert!(node.read_git_object(candidate.binding.commit).is_err());

@@ -462,7 +462,7 @@ fn orphan_history_preserves_existing_refs_and_lost_receipts_recover_without_writ
             ),
             403,
         ); // 5
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         node.shutdown().unwrap();
@@ -578,7 +578,7 @@ fn deployment_scopes_and_complete_creation_only_input_gate_bootstrap() {
         "valid",
         true,
     )); // 11
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before + 1);
     let selected = node

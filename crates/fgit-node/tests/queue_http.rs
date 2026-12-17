@@ -370,7 +370,7 @@ fn queue_http_persists_exact_order_snapshots_actor_retries_and_outcomes_in_both_
             &lost_body,
             false,
         )); // 25
-        server.finish();
+        let _ = server.finish();
 
         let node = reopen(&config);
         assert_eq!(
@@ -498,7 +498,7 @@ fn queue_http_ceiling_revocation_incarnation_and_early_authentication_fail_close
     );
     cross_site = text.into_bytes();
     status(&exchange(client, &cross_site, true), 403); // 8
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&root.config(GitHashAlgorithm::Sha1));
     assert_eq!(generation(&node), before + 1);
     let queue = node

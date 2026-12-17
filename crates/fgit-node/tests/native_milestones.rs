@@ -76,7 +76,7 @@ const fn expected(version: u64) -> ExpectedVersion {
         ExpectedVersion::Exactly(AggregateVersion::try_new(version).unwrap())
     }
 }
-fn milestone(number: u64, version: u64, action: MilestoneAction) -> MilestoneCommand {
+const fn milestone(number: u64, version: u64, action: MilestoneAction) -> MilestoneCommand {
     MilestoneCommand {
         number: MilestoneNumber::try_new(number).unwrap(),
         expected_version: expected(version),
@@ -94,7 +94,7 @@ fn opening(number: u64) -> MilestoneCommand {
         },
     )
 }
-fn issue(number: u64, version: u64, action: IssueAction) -> IssueCommand {
+const fn issue(number: u64, version: u64, action: IssueAction) -> IssueCommand {
     IssueCommand {
         number: IssueNumber::try_new(number).unwrap(),
         expected_version: expected(version),

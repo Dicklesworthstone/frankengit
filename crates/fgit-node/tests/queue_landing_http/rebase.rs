@@ -1,8 +1,6 @@
 //! Real complete-series queue rebase over authenticated TCP, including durable
 //! original-outcome recovery and independently enforced network capabilities.
-#[path = "../queue_preparation_http/support.rs"]
-pub mod support;
-use support::*;
+use super::support::prep::*;
 
 use fgit_forge::event::queue::QueueAction;
 use fgit_forge::event::review::{CandidateBinding, ReviewSubject};

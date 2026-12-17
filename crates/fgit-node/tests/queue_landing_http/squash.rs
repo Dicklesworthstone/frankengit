@@ -1,8 +1,6 @@
 //! Supplemental remote queue squash regressions: lost responses, immutable
 //! refusals, reverse parent-shape confusion and live authorization changes.
-#[path = "../queue_preparation_http/support.rs"]
-pub mod support;
-use support::*;
+use super::support::prep::*;
 
 use fgit_forge::event::protection::{
     ProtectedBranch, ProtectionCommand, RequiredCandidateWorkflowCheck, ReviewProtection,
