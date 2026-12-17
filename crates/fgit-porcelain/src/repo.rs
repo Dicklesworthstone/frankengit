@@ -1184,7 +1184,11 @@ fn check_checkout_preconditions(
                     });
                 }
                 Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
                 Err(err) => return Err(PorcelainError::io("stat checkout target", &err)),
             },
             Some(old_entry) if old_entry.mode != entry.mode || old_entry.oid != entry.oid => {
