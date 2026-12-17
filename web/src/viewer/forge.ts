@@ -1,8 +1,7 @@
 // Reads what one `fg serve-http` forge publishes, for the page generator: its advertised refs
 // (the Git ref advertisement a clone starts with), its native Forge Source API (whole-tree,
 // last-changes, commit-range, commit-diff, blob, tag inspection, pull diff), and its issues and
-// pull requests. Reads may be anonymous for public generation; every page of a listing is pinned to
-// the snapshot token of its first page, so one generation never mixes two forge heads.
+// pull requests. The first tree page selects the snapshot for every subsequent read.
 import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
 import type { DiffLine, FileDiff, Hunk } from "./render";
@@ -102,11 +101,51 @@ async function get(forge: Forge, path: string, accept = "application/json"): Pro
   }
 }
 
-async function json<T>(forge: Forge, path: string): Promise<T> {
-  const r = await get(forge, path);
-  const body = await r.text();
-  if (!r.ok && r.status !== 404) throw new Error(`forge ${path.split("?")[0]}: ${r.status} ${body.slice(0, 300)}`);
-  return JSON.parse(body) as T;
+class ForgePageError extends Error {
+  constructor(reason: string) {
+    super(`Invalid forge page: ${reason}`);
+    this.name = "ForgePageError";
+  }
+}
+
+// A successful HTTP response still has to describe the requested immutable selection.
+function snapshotJson<T>(body: string, head?: string, tip?: string): T {
+  const page = JSON.parse(body);
+  if (typeof page?.snapshot_token !== "string" || !page.snapshot_token || (head !== undefined && page.snapshot_token !== head)) {
+    throw new ForgePageError("missing or mismatched snapshot token");
+  }
+  if (tip !== undefined && page.source_ref_tip !== tip) throw new ForgePageError("mismatched source ref tip");
+  return page;
+}
+
+// Whole-tree paths use component order. A string comparison of the hex cursors would reject valid pages.
+function continuation(next: string | null, seen: Set<string>): string {
+  if (typeof next !== "string" || !next || seen.has(next)) throw new ForgePageError("continuation made no progress");
+  seen.add(next);
+  return next;
+}
+
+async function numberedPages<T>(
+  forge: Forge,
+  path: string,
+  head: string,
+  rows: (page: T) => void,
+  cursor: "after" | "after_version" = "after",
+) {
+  const query = new URLSearchParams({ limit: "100", expected_head: head });
+  let after = 0;
+  for (;;) {
+    if (after || cursor === "after_version") query.set(cursor, String(after));
+    const r = await get(forge, `${path}?${query}`);
+    const body = await r.text();
+    if (!r.ok) throw new ForgeHttpError(path, r.status, body);
+    const page = snapshotJson<T & { next_after?: number | null; next_after_version?: number | null }>(body, head);
+    rows(page);
+    const next = cursor === "after" ? page.next_after : page.next_after_version;
+    if (next === null) return;
+    if (next === undefined || !Number.isSafeInteger(next) || next <= after) throw new ForgePageError("invalid numeric continuation");
+    after = next;
+  }
 }
 
 export interface Advertisement {
@@ -178,34 +217,22 @@ export interface IssueHistory {
 }
 
 /** Every issue at one forge snapshot, ascending by number, with its full event history. */
-export async function issues(forge: Forge): Promise<{ snapshot: string | null; issues: IssueHistory[] }> {
+export async function issues(forge: Forge, snapshot: string): Promise<{ snapshot: string; issues: IssueHistory[] }> {
   const all: IssueRecord[] = [];
-  let snapshot: string | null = null;
-  let after = 0;
-  for (;;) {
-    const page: { snapshot_token: string; next_after: number | null; issues: IssueRecord[] } = await json(
-      forge,
-      `/api/v1/issues?limit=100${after ? `&after=${after}&expected_head=${encodeURIComponent(snapshot!)}` : ""}`,
-    );
-    snapshot ??= page.snapshot_token;
+  await numberedPages<{ issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, page => {
     all.push(...page.issues);
-    if (page.next_after === null || page.next_after === undefined) break;
-    after = page.next_after;
-  }
+  });
   const out: IssueHistory[] = [];
   for (const issue of all) {
     const events: IssueEvent[] = [];
-    let afterVersion = 0;
-    for (;;) {
-      const h = await json<{ found: boolean; next_after_version: number | null; events: IssueEvent[]; issue: IssueRecord }>(
-        forge,
-        `/api/v1/issues/${issue.number}?limit=100&after_version=${afterVersion}&expected_head=${encodeURIComponent(snapshot!)}`,
-      );
-      if (!h.found) break;
-      events.push(...h.events);
-      if (h.next_after_version === null || h.next_after_version === undefined) break;
-      afterVersion = h.next_after_version;
-    }
+    await numberedPages<{ found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
+      forge, `/api/v1/issues/${issue.number}`, snapshot, page => {
+        if (page.found !== true || page.issue?.number !== issue.number || page.issue.version !== issue.version) {
+          throw new ForgePageError("missing or mismatched issue detail");
+        }
+        events.push(...page.events);
+      }, "after_version",
+    );
     out.push({ issue, events });
   }
   return { snapshot, issues: out };
@@ -240,34 +267,20 @@ export interface PullHistory {
 }
 
 /** Every pull request at one forge snapshot, with its comments. */
-export async function pulls(forge: Forge): Promise<{ snapshot: string | null; pulls: PullHistory[] }> {
+export async function pulls(forge: Forge, snapshot: string): Promise<{ snapshot: string; pulls: PullHistory[] }> {
   const all: PullRecord[] = [];
-  let snapshot: string | null = null;
-  let after = 0;
-  for (;;) {
-    const page: { snapshot_token: string; next_after: number | null; pull_requests: PullRecord[] } = await json(
-      forge,
-      `/api/v1/pulls?limit=100${after ? `&after=${after}&expected_head=${encodeURIComponent(snapshot!)}` : ""}`,
-    );
-    snapshot ??= page.snapshot_token;
+  await numberedPages<{ pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, page => {
     all.push(...page.pull_requests);
-    if (page.next_after === null || page.next_after === undefined) break;
-    after = page.next_after;
-  }
+  });
   const out: PullHistory[] = [];
   for (const pull of all) {
     const comments: PullComment[] = [];
-    let afterVersion = 0;
-    for (;;) {
-      const c = await json<{ found: boolean; next_after: number | null; comments: PullComment[] }>(
-        forge,
-        `/api/v1/pulls/${pull.number}/comments?limit=100${afterVersion ? `&after=${afterVersion}` : ""}&expected_head=${encodeURIComponent(snapshot!)}`,
-      );
-      if (!c.found) break;
-      comments.push(...c.comments);
-      if (c.next_after === null || c.next_after === undefined) break;
-      afterVersion = c.next_after;
-    }
+    await numberedPages<{ found: boolean; number: number; comments: PullComment[] }>(
+      forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, page => {
+        if (page.found !== true || page.number !== pull.number) throw new ForgePageError("missing or mismatched pull detail");
+        comments.push(...page.comments);
+      },
+    );
     out.push({ pull, comments });
   }
   return { snapshot, pulls: out };
@@ -488,7 +501,8 @@ async function postFormPairsJson<T>(forge: Forge, path: string, pairs: readonly 
   const r = await postFormBody(forge, path, params.toString());
   const body = await r.text();
   if (!r.ok) throw new ForgeHttpError(path, r.status, body);
-  return JSON.parse(body) as T;
+  const tip = params.get("expected_ref_tip") ?? params.get("expected_commit");
+  return snapshotJson(body, params.get("expected_head") ?? undefined, tip ?? undefined);
 }
 
 export class ForgeHttpError extends Error {
@@ -519,7 +533,7 @@ async function postFormJson<T>(forge: Forge, path: string, fields: Record<string
   const r = await postForm(forge, path, fields);
   const body = await r.text();
   if (!r.ok) throw new ForgeHttpError(path, r.status, body);
-  return JSON.parse(body) as T;
+  return snapshotJson(body, fields.expected_head, fields.expected_ref_tip);
 }
 
 function parsePerson(raw: string): Person {
@@ -583,6 +597,7 @@ export async function resolveForgeRefs(
         ref_hex: strToHex(name),
         expected_head: expectedHead,
       });
+      if (inspected.object_id !== oid) throw new ForgePageError("mismatched advertised tag");
       if (inspected.peeled_kind !== "commit") continue;
       out.push({
         name,
@@ -613,6 +628,7 @@ export async function wholeTree(
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let afterPathHex: string | undefined;
+  const paths = new Set<string>();
   const limit = String(params.limit ?? 2000);
   for (;;) {
     const page = await postFormJson<{
@@ -632,6 +648,7 @@ export async function wholeTree(
     });
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
+    if (typeof sourceRefTip !== "string" || !sourceRefTip) throw new ForgePageError("missing source ref tip");
     for (const e of page.entries) {
       const type: TreeEntry["type"] = e.kind === "directory" ? "tree" : e.kind === "gitlink" ? "commit" : "blob";
       entries.push({
@@ -642,8 +659,8 @@ export async function wholeTree(
         path: hexToStr(e.path_hex),
       });
     }
-    if (!page.next_after_path_hex) break;
-    afterPathHex = page.next_after_path_hex;
+    if (page.next_after_path_hex === null) break;
+    afterPathHex = continuation(page.next_after_path_hex, paths);
   }
   return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, entries };
 }
@@ -693,8 +710,10 @@ export async function forgeLastChanges(
   let remainingTipPaths = tipPaths ? tipPaths.size : undefined;
   let windows = 0;
   let totalCommitsScanned = 0;
+  const windowsSeen = new Set<string>();
 
   for (;;) {
+    const paths = new Set<string>();
     let afterPathHex: string | undefined;
     let nextCursor: string | null = null;
     let nextCommit: string | null = null;
@@ -747,8 +766,8 @@ export async function forgeLastChanges(
       for (const e of page.entries) {
         windowEntries.push([hexToStr(e.path_hex), e.commit_id]);
       }
-      if (page.next_after_path_hex) {
-        afterPathHex = page.next_after_path_hex;
+      if (page.next_after_path_hex !== null) {
+        afterPathHex = continuation(page.next_after_path_hex, paths);
       } else {
         nextCursor = page.next_cursor;
         nextCommit = page.next_commit;
@@ -777,11 +796,8 @@ export async function forgeLastChanges(
       windowCommits,
     });
 
-    if (remainingTipPaths === 0 || rootReached || (!nextCursor && !nextCommit)) break;
-
-    if ((nextCursor && nextCursor === cursor) || (!nextCursor && nextCommit && nextCommit === startCommit)) {
-      throw new Error(`forge /api/v1/source/last-changes made no progress at ${startCommit ?? cursor ?? "tip"}`);
-    }
+    if (remainingTipPaths === 0 || rootReached) break;
+    continuation(nextCursor ?? nextCommit, windowsSeen);
 
     // Grow window back gradually on sparse segments when far below tree-entry budget.
     if (
@@ -817,6 +833,7 @@ export async function commitRange(
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let cursor: string | undefined;
+  const cursors = new Set<string>();
   const pageLimit = params.limit ?? 500;
   for (;;) {
     const remaining = params.maxTotal === undefined ? pageLimit : Math.min(pageLimit, params.maxTotal - commits.length);
@@ -839,6 +856,7 @@ export async function commitRange(
     });
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
+    if (typeof sourceRefTip !== "string" || !sourceRefTip) throw new ForgePageError("missing source ref tip");
     let hitKnown = false;
     for (const row of page.commits) {
       if (params.stopWhenKnown?.has(row.object_id)) {
@@ -847,8 +865,8 @@ export async function commitRange(
       }
       commits.push(parseCommitBody(row.object_id, hexToBytes(row.body_hex)));
     }
-    if (hitKnown || page.root_reached || page.stop_reached || !page.next_cursor) break;
-    cursor = page.next_cursor;
+    if (hitKnown || page.root_reached || page.stop_reached) break;
+    cursor = continuation(page.next_cursor, cursors);
   }
   return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, commits };
 }
@@ -884,6 +902,7 @@ export async function readBlob(
     chunks.push(part);
     totalLen += part.length;
     if (page.next_offset === null) break;
+    if (!part.length || page.next_offset !== totalLen) throw new ForgePageError("invalid blob continuation");
     offset = page.next_offset;
   }
   if (chunks.length === 1) return chunks[0]!;
@@ -897,6 +916,16 @@ export async function readBlob(
 }
 
 const MAX_BATCH_BLOBS = 256;
+
+// Native byte budgets can split a batch only between items. A missing suffix without a
+// continuation would silently turn an omitted blob into a placeholder or leave an old diff.
+function checkBatch(requested: readonly string[], returned: string[], next: number | null) {
+  if (!returned.length || returned.length > requested.length ||
+      next !== (returned.length === requested.length ? null : returned.length) ||
+      returned.some((id, i) => id !== requested[i])) {
+    throw new ForgePageError("invalid batch response order or continuation");
+  }
+}
 
 /**
  * Reads many blobs at a pinned visible ref tip in bounded batches via `POST /api/v1/source/blobs`.
@@ -931,7 +960,8 @@ export async function readBlobs(
       ];
       if (params.maxTotalBytes !== undefined) pairs.push(["max_total_bytes", String(params.maxTotalBytes)]);
       if (params.maxBlobBytes !== undefined) pairs.push(["max_blob_bytes", String(params.maxBlobBytes)]);
-      for (const path of chunk) pairs.push(["path_hex", strToHex(path)]);
+      const paths = chunk.map(strToHex);
+      for (const path of paths) pairs.push(["path_hex", path]);
 
       const page = await postFormPairsJson<{
         next_index: number | null;
@@ -942,9 +972,7 @@ export async function readBlobs(
         )[];
       }>(forge, "/api/v1/source/blobs", pairs);
 
-      if (page.blobs.length === 0) {
-        throw new Error(`forge /api/v1/source/blobs made no progress at path ${chunk[0]}`);
-      }
+      checkBatch(paths, page.blobs.map(item => item.path_hex), page.next_index);
       for (const item of page.blobs) {
         const path = hexToStr(item.path_hex);
         if (item.status === "ok") {
@@ -955,11 +983,7 @@ export async function readBlobs(
           throw new Error(`forge /api/v1/source/blobs returned ${item.status} for pinned tip path ${path}`);
         }
       }
-      if (page.next_index === null || page.next_index === undefined) break;
-      if (page.next_index <= 0 || page.next_index > chunk.length) {
-        throw new Error(`forge /api/v1/source/blobs returned invalid next_index ${page.next_index}`);
-      }
-      offset += page.next_index;
+      offset += page.blobs.length;
     }
   }
   return out;
@@ -1165,7 +1189,7 @@ export async function commitDiff(
   const r = await postForm(forge, "/api/v1/source/commit-diff", fields);
   const text = await r.text();
   if (r.ok) {
-    const parsed = JSON.parse(text) as { entries: NativeReviewEntry[] };
+    const parsed = snapshotJson<{ entries: NativeReviewEntry[] }>(text, params.expectedHead, params.expectedRefTip);
     return { files: reviewEntriesToFileDiffs(parsed.entries), listedOnly: false };
   }
   if (r.status === 413) {
@@ -1177,7 +1201,7 @@ export async function commitDiff(
     });
     const listedText = await listedRes.text();
     if (listedRes.ok) {
-      const listed = JSON.parse(listedText) as { entries: NativeReviewEntry[] };
+      const listed = snapshotJson<{ entries: NativeReviewEntry[] }>(listedText, params.expectedHead, params.expectedRefTip);
       return { files: reviewEntriesToFileDiffs(listed.entries, why), listedOnly: true };
     }
     if (listedRes.status === 413) {
@@ -1262,9 +1286,7 @@ export async function commitDiffs(
         }[];
       }>(forge, "/api/v1/source/commit-diffs", pairs);
 
-      if (page.commits.length === 0) {
-        throw new Error(`forge /api/v1/source/commit-diffs made no progress at commit ${chunk[0]}`);
-      }
+      checkBatch(chunk, page.commits.map(item => item.commit), page.next_index);
       for (const item of page.commits) {
         if (item.too_many_paths) {
           out.push({
@@ -1292,11 +1314,7 @@ export async function commitDiffs(
           });
         }
       }
-      if (page.next_index === null || page.next_index === undefined) break;
-      if (page.next_index <= 0 || page.next_index > chunk.length) {
-        throw new Error(`forge /api/v1/source/commit-diffs returned invalid next_index ${page.next_index}`);
-      }
-      offset += page.next_index;
+      offset += page.commits.length;
     }
   }
   return out;
@@ -1318,7 +1336,12 @@ export async function pullDiff(
     { retry503: false },
   );
   const text = await r.text();
-  if (r.status === 404 || r.status === 409) return undefined;
+  if (r.status === 409) {
+    const error = new ForgeHttpError(`/api/v1/pulls/${params.number}/diff`, r.status, text);
+    if (error.code === "no_common_ancestor" || error.code === "multiple_merge_bases") return undefined;
+    throw error;
+  }
+  if (r.status === 404 && params.expectedHead === undefined) return undefined;
   if (r.status === 503) {
     // Imported external-fork PRs may reference commits outside the repository's object closure,
     // which fg reports as 503 pull_request_error code=repository_unavailable; render PR metadata
@@ -1345,7 +1368,7 @@ export async function pullDiff(
       },
     ];
   }
-  if (!r.ok) throw new Error(`forge /api/v1/pulls/${params.number}/diff: ${r.status} ${text.slice(0, 300)}`);
-  const parsed = JSON.parse(text) as { entries: NativeReviewEntry[] };
+  if (!r.ok) throw new ForgeHttpError(`/api/v1/pulls/${params.number}/diff`, r.status, text);
+  const parsed = snapshotJson<{ entries: NativeReviewEntry[] }>(text, params.expectedHead);
   return reviewEntriesToFileDiffs(parsed.entries);
 }

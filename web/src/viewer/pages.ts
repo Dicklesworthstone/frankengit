@@ -1,6 +1,7 @@
 // The generated page fragments: the repository home, trees and files at the default branch, the
 // commit list, every commit with its diff, branches, tags, issues and pull requests. Each returns
 // the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
+import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
 import { githubLink, type Imported, imported, type IssueHistory, type Observation, observations, type PullHistory } from "./forge";
 import {
@@ -150,6 +151,30 @@ function messageHtml(r: Repo, body: string) {
     const kind = r.numbers.get(Number(n));
     return kind ? `<a href="${r.base}/${kind}/${n}">${whole}</a>` : whole;
   });
+}
+
+const MARKDOWN = /\.(md|markdown|mdown)$/i;
+
+/** The key already names the file path or commit. Include the inputs that can change
+ * its rendered links while the underlying Git object stays exactly the same. */
+export function pageSources(r: Repo) {
+  const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+  // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
+  const markdownLinks = digest(r.tip.oid, [...r.numbers]);
+  return {
+    blob(entry: TreeEntry) {
+      const last = r.commits.get(r.last.get(entry.path) ?? r.tip.oid) ?? r.tip;
+      return digest(
+        entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
+        last.subject.includes("#") ? subjectHtml(r, last.subject, `${r.base}/commit/${last.oid}`) : null,
+        MARKDOWN.test(entry.path) ? markdownLinks : null,
+      );
+    },
+    commit(c: Commit) {
+      // Reuse the renderer's own resolution of potentially ambiguous abbreviated IDs.
+      return digest(subjectHtml(r, c.subject), messageHtml(r, c.body));
+    },
+  };
 }
 
 function linkContext(r: Repo, dir: string): LinkContext {
@@ -345,7 +370,7 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
     const table = `<div class="codewrap"><table class="code"><tbody>${lines
       .map((l, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}" data-n="${i + 1}">${i + 1}</a></td><td class="lc">${l || " "}</td></tr>`)
       .join("")}</tbody></table></div>`;
-    if (/\.(md|markdown|mdown)$/i.test(name)) {
+    if (MARKDOWN.test(name)) {
       const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
       toggle = `<div class="seg" role="tablist"><a href="#preview" data-view="preview" aria-current="true">Preview</a><a href="#code" data-view="code">Code</a></div>`;
       body = `<div data-pane="preview"><div class="md">${markdown(text, linkContext(r, dir))}</div></div><div data-pane="code" hidden>${table}</div>`;

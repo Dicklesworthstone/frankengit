@@ -1,8 +1,8 @@
 // Where generated pages go: Workers KV through `wrangler kv bulk put`, or a local directory for
 // previews. A manifest beside the generator's state records what each key last held, so a run
-// uploads only keys whose bytes changed, and skips rendering pages whose inputs did not.
+// can skip rendering and uploading entries with a known matching value.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { VisibilityPermitStage } from "../visibility";
 
@@ -31,12 +31,13 @@ const digest = (e: Entry) => {
 /** Upload batches stay well under the API's 10,000 keys and 100 MB per request. */
 const BATCH_KEYS = 5000;
 const BATCH_BYTES = 60 * 1024 * 1024;
+const localFile = (dir: string, key: string) => join(dir, createHash("sha256").update(key).digest("hex"));
 
 export type StoreTarget = { kind: "kv"; namespaceId: string; cwd: string } | { kind: "dir"; dir: string };
 
 export class Store {
   private manifest: Manifest;
-  private pending: Entry[] = [];
+  private pending: (Entry & { h: string })[] = [];
   private pendingBytes = 0;
   private readonly manifestPath: string;
   private readonly target: StoreTarget;
@@ -63,9 +64,29 @@ export class Store {
     if (target.kind === "dir") mkdirSync(target.dir, { recursive: true });
   }
 
+  // Local state can outlive its preview directory or a failed overwrite. Check both files before
+  // skipping either rendering or writing. Rebuild damaged entries and propagate I/O errors.
+  private matches(key: string, hash: string): boolean {
+    if (this.target.kind === "kv") return true;
+    const file = localFile(this.target.dir, key);
+    try {
+      for (const path of [file, file + ".json"]) {
+        const stat = statSync(path);
+        if (!stat.isFile() || stat.size > BATCH_BYTES) return false;
+      }
+      const sidecar = JSON.parse(readFileSync(file + ".json", "utf8"));
+      return sidecar?.key === key && Object.hasOwn(sidecar, "metadata") &&
+        digest({ key, value: readFileSync(file), metadata: sidecar.metadata }) === hash;
+    } catch (error) {
+      if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
   /** True when `key` was last written from exactly `source`, so rendering it again can be skipped. */
   current(key: string, source: string) {
-    const hit = this.manifest.entries[key]?.s === source;
+    const known = this.manifest.entries[key];
+    const hit = known?.s === source && this.matches(key, known.h);
     if (hit) this.skipped++;
     return hit;
   }
@@ -78,13 +99,12 @@ export class Store {
   async put(e: Entry) {
     const h = digest(e);
     const known = this.manifest.entries[e.key];
-    if (known?.h === h) {
-      if (e.source && known.s !== e.source) known.s = e.source;
+    if (known?.h === h && this.matches(e.key, h)) {
+      known.s = e.source;
       this.unchanged++;
       return;
     }
-    (e as Entry & { h: string }).h = h;
-    this.pending.push(e);
+    this.pending.push({ ...e, h });
     this.pendingBytes += e.value.length;
     if (this.pending.length >= BATCH_KEYS || this.pendingBytes >= BATCH_BYTES * 0.7) await this.flush();
   }
@@ -92,7 +112,7 @@ export class Store {
   async flush(): Promise<boolean> {
     let flushed = false;
     while (this.pending.length) {
-      const batch: Entry[] = [];
+      const batch: typeof this.pending = [];
       let size = 0;
       for (const next of this.pending) {
         if (batch.length >= BATCH_KEYS) break;
@@ -107,7 +127,7 @@ export class Store {
       await this.beforeWrite?.("post_batch_commit");
       this.pending.splice(0, batch.length);
       for (const e of batch) {
-        this.manifest.entries[e.key] = { h: (e as Entry & { h: string }).h, ...(e.source ? { s: e.source } : {}) };
+        this.manifest.entries[e.key] = { h: e.h, s: e.source };
         this.written.push(e.key);
       }
       this.pendingBytes = this.pending.reduce((n, e) => n + e.value.length, 0);
@@ -121,9 +141,9 @@ export class Store {
     if (this.target.kind === "dir") {
       await this.beforeWrite?.("batch_write");
       for (const e of batch) {
-        const name = createHash("sha256").update(e.key).digest("hex");
-        writeFileSync(join(this.target.dir, name), e.value);
-        writeFileSync(join(this.target.dir, `${name}.json`), JSON.stringify({ key: e.key, metadata: e.metadata ?? null }));
+        const file = localFile(this.target.dir, e.key);
+        writeFileSync(file, e.value);
+        writeFileSync(file + ".json", JSON.stringify({ key: e.key, metadata: e.metadata ?? null }));
       }
       return;
     }
@@ -133,6 +153,9 @@ export class Store {
     for (let attempt = 1; ; attempt++) {
       // Recheck on retries too: a failed upload must not retain an old visibility permit.
       await this.beforeWrite?.(attempt === 1 ? "batch_write" : "batch_retry");
+      // A bulk upload can partially succeed even when its acknowledgement or the final permit
+      // is lost. Forget old digests first, so a restart can never skip a required restoration.
+      if (attempt === 1) this.invalidateUpload(batch);
       const p = Bun.spawn([wrangler, "kv", "bulk", "put", "/dev/stdin", "--namespace-id", this.target.namespaceId, "--remote"], {
         cwd: this.target.cwd,
         stdin: new TextEncoder().encode(body),
@@ -143,6 +166,25 @@ export class Store {
       if (code === 0 && /Success/.test(out + err)) return;
       if (attempt >= 4) throw new Error(`wrangler kv bulk put failed (${code}): ${(err || out).trim().slice(-600)}`);
       await Bun.sleep(5000 * attempt);
+    }
+  }
+
+  private invalidateUpload(batch: Entry[]) {
+    const entries = this.manifest.entries;
+    const previous: Manifest["entries"] = {};
+    for (const { key } of batch) {
+      if (entries[key]) {
+        previous[key] = entries[key];
+        delete entries[key];
+      }
+    }
+    if (!Object.keys(previous).length) return;
+    try {
+      this.save();
+    } catch (error) {
+      // No upload has started. A same-process retry must try the invalidation again.
+      Object.assign(entries, previous);
+      throw error;
     }
   }
 

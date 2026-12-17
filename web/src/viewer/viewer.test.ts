@@ -3,7 +3,7 @@
 // bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -16,12 +16,14 @@ import {
   ForgeHttpError,
   forgeLastChanges,
   isRetryableTransportError,
+  issues,
   type NativeReviewEntry,
   observations,
   parseCommitBody,
   type PullComment,
   pullDiff,
   type PullHistory,
+  pulls,
   readBlobs,
   reviewEntriesToFileDiffs,
   strToHex,
@@ -29,9 +31,10 @@ import {
 } from "./forge";
 import { type Commit, splitOn } from "./git";
 import { chromeKey, pageKey, repositoryScope } from "./keys";
-import { commitPage, diffSection, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
+import { commitPage, diffSection, pageSources, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
-import type { FileDiff } from "./render";
+import { Store } from "./store";
+import { date, type FileDiff } from "./render";
 import { viewer } from "./route";
 import {
   checkPublicRepositoryVisibility,
@@ -123,6 +126,22 @@ describe("resolveCommit", () => {
 
 describe("commit message links", () => {
   const r = repo([A, B, C]);
+  test("cached pages track changed link targets while unrelated changes stay reusable", () => {
+    const collision = repo([A, B, C, "abc12340" + "9".repeat(32)]);
+    const linked = commit(C, "Reverts abc12340");
+    expect(commitPage(r, linked, []).html).toContain(`href="/forge/demo/commit/${A}"`);
+    expect(commitPage(collision, linked, []).html).not.toContain(`href="/forge/demo/commit/${A}"`);
+    expect(pageSources(r).commit(linked)).not.toBe(pageSources(collision).commit(linked));
+    expect(pageSources(r).commit(commit(C))).toBe(pageSources(collision).commit(commit(C)));
+    const newer = repo([B, A, C]);
+    const file = { type: "blob", mode: "100644", path: "guide.md", oid: C, size: 27 } as const;
+    for (const path of [file.path, "plain.txt"]) newer.last.set(path, A);
+    expect(pageSources(r).blob(file)).not.toBe(pageSources(newer).blob(file));
+    const plain = { ...file, path: "plain.txt" };
+    expect(pageSources(r).blob(plain)).toBe(pageSources(newer).blob(plain));
+    newer.name = "Renamed";
+    expect(pageSources(r).blob(plain)).not.toBe(pageSources(newer).blob(plain));
+  });
   test("ids that resolve to one commit and known issue numbers become links", () => {
     const html = commitPage(r, commit(C, "Reverts abc12340 and def5678; fixes #7, not #8 or 1234567."), []).html;
     expect(html).toContain(`<a class="cid" href="/forge/demo/commit/${A}">abc12340</a>`);
@@ -431,6 +450,8 @@ describe("native Forge Source API viewer client", () => {
         if (!body.get("cursor")) {
           return new Response(
             JSON.stringify({
+              snapshot_token: "alg:1:" + "0".repeat(64),
+              source_ref_tip: C,
               entries: [{ path_hex: strToHex("src"), commit_id: C }],
               next_after_path_hex: null,
               next_commit: B,
@@ -442,6 +463,8 @@ describe("native Forge Source API viewer client", () => {
         }
         return new Response(
           JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
             entries: [
               { path_hex: strToHex("src"), commit_id: A },
               { path_hex: strToHex("README.md"), commit_id: A },
@@ -486,6 +509,8 @@ describe("native Forge Source API viewer client", () => {
         }
         return new Response(
           JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
             entries: [
               {
                 path_hex: strToHex("big.rs"),
@@ -558,6 +583,8 @@ describe("native Forge Source API viewer client", () => {
       if (!cursor) {
         return new Response(
           JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
             entries: [{ path_hex: strToHex("src/lib.rs"), commit_id: C }],
             next_after_path_hex: null,
             next_commit: B,
@@ -573,6 +600,8 @@ describe("native Forge Source API viewer client", () => {
         // Sparse older window: triggers ramp-up (32 -> 64) and resolves remaining tip path README.md.
         return new Response(
           JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
             entries: [
               { path_hex: strToHex("src/lib.rs"), commit_id: B },
               { path_hex: strToHex("README.md"), commit_id: B },
@@ -684,6 +713,8 @@ describe("native Forge Source API viewer client", () => {
       const rows = windowBuckets[idx]!.map((r) => ({ path_hex: strToHex(r.path), commit_id: r.commit }));
       return new Response(
         JSON.stringify({
+          snapshot_token: "alg:1:" + "0".repeat(64),
+          source_ref_tip: C,
           entries: rows,
           next_after_path_hex: null,
           next_commit: (idx + 2).toString(16).repeat(40),
@@ -717,6 +748,8 @@ describe("native Forge Source API viewer client", () => {
       globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) =>
         new Response(
           JSON.stringify({
+            snapshot_token: "alg:1:" + "0".repeat(64),
+            source_ref_tip: C,
             entries: [],
             next_after_path_hex: null,
             next_commit: B,
@@ -762,6 +795,222 @@ describe("native Forge Source API viewer client", () => {
     expect(genSource).toContain("publicPageStore(");
   });
 
+  test("issue and pull pages and details stay on the tree head and reject inconsistent continuations", async () => {
+    const head = "alg:1:" + "a".repeat(64);
+    const seen: URL[] = [];
+    let fault: "none" | "moved" | "absent" | "stalled" | "missing" | "wrong-number" = "none";
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        seen.push(url);
+        if (seen.length > 8) return new Response("too many requests", { status: 500 });
+        const list = url.pathname === "/api/v1/issues" || url.pathname === "/api/v1/pulls";
+        const cursor = Number(url.searchParams.get("after") ?? url.searchParams.get("after_version"));
+        const snapshot_token = !list && cursor && fault === "moved" ? "other" : head;
+        if (list) {
+          const rows = cursor ? [] : [{ number: 3, version: 2 }];
+          return Response.json({
+            snapshot_token: cursor && fault === "missing" ? undefined : head,
+            next_after: cursor ? null : 3,
+            ...(url.pathname.endsWith("issues") ? { issues: rows } : { pull_requests: rows }),
+          });
+        }
+        const next = cursor && fault !== "stalled" ? null : 1;
+        const number = fault === "wrong-number" ? 4 : 3;
+        const item = { version: cursor + 1, actor: "reader" };
+        const common = { snapshot_token, found: fault !== "absent" };
+        return url.pathname.endsWith("comments")
+          ? Response.json({ ...common, number, comments: [item], next_after: next })
+          : Response.json({ ...common, issue: { number, version: 2 }, events: [item], next_after_version: next });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      expect((await issues(forge, head)).issues[0]!.events.map(e => e.version)).toEqual([1, 2]);
+      expect((await pulls(forge, head)).pulls[0]!.comments.map(e => e.version)).toEqual([1, 2]);
+      expect(seen.map(u => u.searchParams.get("expected_head"))).toEqual(Array(8).fill(head));
+      for (const read of [issues, pulls]) {
+        for (fault of ["moved", "absent", "stalled", "missing", "wrong-number"] as const) {
+          seen.length = 0;
+          await expect(read(forge, head)).rejects.toThrow(/snapshot|continuation|detail/);
+          expect(seen.length).toBeLessThanOrEqual(4);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("source pages reject crossed heads, moved tips and repeated cursors, preserving bounded PR omissions", async () => {
+    const head = "alg:1:" + "b".repeat(64);
+    const params = { ref: "refs/heads/main", format: "sha1", expectedHead: head, expectedRefTip: A } as const;
+    let calls = 0;
+    let response: object = {};
+    let status = 200;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        if (++calls > 4) return new Response("too many requests", { status: 500 });
+        return Response.json(response, { status });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const page = { snapshot_token: head, source_ref_tip: A, entries: [], commits: [] };
+      for (const read of [wholeTree, commitRange]) {
+        calls = 0;
+        response = { ...page, snapshot_token: "other" };
+        await expect(read(forge, params)).rejects.toThrow(/snapshot/);
+        response = { ...page, source_ref_tip: B };
+        await expect(read(forge, params)).rejects.toThrow(/tip/);
+        response = { ...page, next_cursor: "stuck", next_after_path_hex: "61" };
+        await expect(read(forge, params)).rejects.toThrow(/continuation|progress/);
+        expect(calls).toBeLessThanOrEqual(4);
+      }
+      calls = 0;
+      const diff = () => pullDiff(forge, { number: 1, format: "sha1", expectedHead: head });
+      status = 409;
+      response = { code: "no_common_ancestor" };
+      expect(await diff()).toBeUndefined();
+      response = { code: "source_snapshot_moved" };
+      await expect(diff()).rejects.toBeInstanceOf(ForgeHttpError);
+      status = 200;
+      response = { ...page, snapshot_token: "other" };
+      await expect(diff()).rejects.toThrow(/snapshot/);
+      response = page;
+      expect(await diff()).toEqual([]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("blob and diff batches must cover the requested prefix in order on the selected head", async () => {
+    const head = "alg:1:" + "c".repeat(64);
+    const params = { ref: "refs/heads/main", format: "sha1", expectedHead: head } as const;
+    let fault = "";
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const form = new URLSearchParams(await req.text());
+        const paths = form.getAll("path_hex");
+        const commits = form.getAll("commit");
+        const items = paths.length ? paths : commits;
+        if (fault === "short") items.pop();
+        if (fault === "order") items.reverse();
+        return Response.json({
+          snapshot_token: fault === "snapshot" ? "other" : head,
+          source_ref_tip: A,
+          next_index: fault === "skipped" ? 1 : null,
+          ...(paths.length
+            ? { blobs: items.map(path_hex => ({ path_hex, status: "ok", content_base64: "eA==" })) }
+            : { commits: items.map(commit => ({ commit, listed_only: false, too_many_paths: false, entries: [] })) }),
+        });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const blobs = () => readBlobs(forge, { ...params, expectedCommit: A, paths: ["a", "b"] });
+      const diffs = () => commitDiffs(forge, { ...params, expectedRefTip: A, commits: [A, B] });
+      expect([...(await blobs()).keys()]).toEqual(["a", "b"]);
+      expect((await diffs()).map(diff => diff.oid)).toEqual([A, B]);
+      for (fault of ["snapshot", "order", "short", "skipped"]) {
+        await expect(blobs()).rejects.toThrow(/snapshot|batch/);
+        await expect(diffs()).rejects.toThrow(/snapshot|batch/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("incremental preview checks actual bytes and sidecars and recovers after a rejected overwrite", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-preview-"));
+    try {
+      const target = { kind: "dir", dir: join(root, "preview") } as const;
+      const state = join(root, "state");
+      const key = "p:demo:home";
+      const file = join(target.dir, createHash("sha256").update(key).digest("hex"));
+      const entry = { key, value: bytes("original"), metadata: { title: "Home" }, source: "first" };
+      const initial = new Store(state, target, 1);
+      await initial.put(entry);
+      await initial.close();
+      expect(new Store(state, target, 1).current(key, entry.source)).toBe(true);
+      const interrupted = new Store(state, target, 1, async stage => {
+        if (stage === "post_batch_commit") throw new Error("permit revoked");
+      });
+      await interrupted.put({ ...entry, value: bytes("changed!"), source: "second" });
+      await expect(interrupted.close()).rejects.toThrow("permit revoked");
+      expect(readFileSync(file, "utf8")).toBe("changed!");
+      const restore = async () => {
+        const retry = new Store(state, target, 1);
+        expect(retry.current(key, entry.source)).toBe(false);
+        await retry.put(entry);
+        await retry.close();
+        expect(retry.written).toEqual([key]);
+        expect(readFileSync(file, "utf8")).toBe("original");
+        expect(JSON.parse(readFileSync(file + ".json", "utf8"))).toEqual({ key, metadata: entry.metadata });
+      };
+      await restore();
+      rmSync(file);
+      await restore();
+      rmSync(file + ".json");
+      await restore();
+      writeFileSync(file + ".json", "{");
+      await restore();
+      writeFileSync(file + ".json", JSON.stringify({ key: "different", metadata: entry.metadata }));
+      await restore();
+      const same = new Store(state, target, 1);
+      await same.put({ key, value: entry.value, metadata: entry.metadata });
+      await same.close();
+      expect(same.unchanged).toBe(1);
+      expect(new Store(state, target, 1).current(key, entry.source)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("KV drops only uncertain prior digests before invoking the uploader and retains them on pre-write refusal", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-upload-"));
+    try {
+      // Seed the same manifest format using a completed local publication. No remote credentials or network.
+      const local = new Store(root, { kind: "dir", dir: join(root, "preview") }, 1);
+      const original = { key: "first", value: bytes("original"), source: "old" };
+      await local.put(original);
+      await local.put({ ...original, key: "other" });
+      await local.close();
+      writeFileSync(join(root, "manifest-demo.json"), readFileSync(join(root, "manifest-local.json")));
+      const target = { kind: "kv", namespaceId: "demo", cwd: root } as const;
+      const upload = new Store(root, target, 1, async stage => {
+        if (stage === "batch_write") throw new Error("revoked before upload");
+      });
+      const change = { ...original, value: bytes("changed"), source: "new" };
+      await upload.put(change);
+      await expect(upload.flush()).rejects.toThrow("revoked before upload");
+      const allowed = new Store(root, target, 1);
+      expect(allowed.current(original.key, original.source)).toBe(true);
+      await allowed.put(change);
+      // A failed invalidation must still be persisted on a retry of this same Store.
+      const blocked = join(root, "manifest-demo.json.next");
+      mkdirSync(blocked);
+      await expect(allowed.flush()).rejects.toThrow(/directory|EISDIR/i);
+      rmSync(blocked, { recursive: true });
+      expect(allowed.current(original.key, original.source)).toBe(true);
+      // No pinned wrangler in this private directory. Even a failed launch must be safe to retry.
+      await expect(allowed.flush()).rejects.toThrow(/ENOENT|not found/i);
+      const restarted = new Store(root, target, 1);
+      expect(restarted.current(original.key, original.source)).toBe(false);
+      expect(restarted.current(change.key, change.source)).toBe(false);
+      expect(restarted.current("other", original.source)).toBe(true);
+      await restarted.put(original);
+      expect(restarted.unchanged).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
@@ -771,6 +1020,14 @@ describe("native Forge Source API viewer client", () => {
     let dataReads = 0;
     let credentialOnDataRequest = false;
     let sawAdaptiveHalving = false;
+    const listingHeads: (string | null)[] = [];
+    let moved = "";
+    const issue = {
+      number: 7, version: 1, title: "Newly opened", body: "linked", labels: [], state: "open",
+      opened_by: "Ada", comments: 0, assignees: [], locked: false, milestone: null,
+    };
+    let issueVisible = false;
+    const readme = "See #7\n";
 
     // A valid mirror is a trap: a missing native source API must refuse even when Git could read it.
     const workRepo = join(dir, "work");
@@ -790,15 +1047,15 @@ describe("native Forge Source API viewer client", () => {
       return res.stdout.toString().trim();
     };
     runGit(dir, ["init", "-b", "main", workRepo]);
-    writeFileSync(join(workRepo, "README.md"), "# Demo\n");
+    writeFileSync(join(workRepo, "README.md"), readme);
     runGit(workRepo, ["add", "README.md"]);
-    runGit(workRepo, ["commit", "-m", "Initial commit"]);
+    runGit(workRepo, ["commit", "-m", "Initial commit #7"]);
     const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
     const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
     runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
 
-    const snap = "alg:1:" + "0".repeat(64);
+    let snap = "alg:1:" + "0".repeat(64);
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -831,11 +1088,16 @@ describe("native Forge Source API viewer client", () => {
             headers: { "content-type": "application/x-git-upload-pack-advertisement" },
           });
         }
-        if (p === "/api/v1/issues") {
-          return Response.json({ snapshot_token: snap, next_after: null, issues: [] });
+        if (p === "/api/v1/issues" || p === "/api/v1/pulls") {
+          listingHeads.push(u.searchParams.get("expected_head"));
+          const rows = p.endsWith("issues") ? { issues: issueVisible ? [issue] : [] } : { pull_requests: [] };
+          return Response.json({ snapshot_token: p === moved ? "changed" : snap, next_after: null, ...rows });
         }
-        if (p === "/api/v1/pulls") {
-          return Response.json({ snapshot_token: snap, next_after: null, pull_requests: [] });
+        if (p === "/api/v1/issues/7" && issueVisible) {
+          return Response.json({
+            snapshot_token: snap, issue, found: true, next_after_version: null,
+            events: [{ version: 1, actor: "Ada", action: { name: "open", body: issue.body } }],
+          });
         }
         if (mode === "legacy404" && p.startsWith("/api/v1/source/")) {
           return Response.json({ error: "not_found" }, { status: 404 });
@@ -870,6 +1132,8 @@ describe("native Forge Source API viewer client", () => {
             return Response.json({ error: "tree_entries_limit_exceeded" }, { status: 413 });
           }
           return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
             entries: [{ path_hex: strToHex("README.md"), commit_id: tipOid }],
             next_after_path_hex: null,
             next_commit: null,
@@ -883,7 +1147,7 @@ describe("native Forge Source API viewer client", () => {
           if (form.get("path_hex") === strToHex("huge.jsonl")) {
             return Response.json({ type: "source_error", schema_version: 1, code: "repository_unavailable" }, { status: 503 });
           }
-          return Response.json({ content_hex: strToHex("# Demo\n"), next_offset: null });
+          return Response.json({ snapshot_token: snap, content_hex: strToHex(readme), next_offset: null });
         }
         if (p === "/api/v1/source/blobs") {
           const reqPaths = form.getAll("path_hex");
@@ -891,6 +1155,8 @@ describe("native Forge Source API viewer client", () => {
             return Response.json({ type: "source_error", schema_version: 1, code: "repository_unavailable" }, { status: 503 });
           }
           return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
             next_index: null,
             blobs: reqPaths.map((path_hex) => ({
               path_hex,
@@ -898,7 +1164,7 @@ describe("native Forge Source API viewer client", () => {
               object_id: blobOid,
               mode: "100644",
               size: 7,
-              content_base64: Buffer.from("# Demo\n").toString("base64"),
+              content_base64: Buffer.from(readme).toString("base64"),
             })),
           });
         }
@@ -920,7 +1186,7 @@ describe("native Forge Source API viewer client", () => {
                     old: { byte_start: 0, byte_end: 0, line_start: 0, line_count: 0 },
                     new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 1 },
                     before_hex: "",
-                    after_hex: strToHex("# Demo\n"),
+                    after_hex: strToHex(readme),
                   },
                 ],
               },
@@ -928,6 +1194,8 @@ describe("native Forge Source API viewer client", () => {
           ];
           if (p === "/api/v1/source/commit-diffs") {
             return Response.json({
+              snapshot_token: snap,
+              source_ref_tip: tipOid,
               next_index: null,
               commits: form.getAll("commit").map((c) => ({
                 commit: c,
@@ -937,7 +1205,7 @@ describe("native Forge Source API viewer client", () => {
               })),
             });
           }
-          return Response.json({ entries: demoEntries });
+          return Response.json({ snapshot_token: snap, source_ref_tip: tipOid, entries: demoEntries });
         }
         return new Response("unexpected " + p, { status: 500 });
       },
@@ -996,6 +1264,49 @@ describe("native Forge Source API viewer client", () => {
         const storedKey = JSON.parse(readFileSync(join(nativeOut, file), "utf8")).key as string;
         if (storedKey !== "c:demo") expect(storedKey).toContain(`:demo:${repositoryId}:`);
       }
+
+      expect(frame.snapshot).toBe(snap);
+      const secondOut = join(dir, "second-output");
+      const rerun = await runGen(["--config", nativeCfg, "--local", secondOut]);
+      expect(rerun.exitCode).toBe(0);
+      expect(readdirSync(secondOut).sort()).toEqual(readdirSync(nativeOut).sort());
+      const secondFrame = JSON.parse(readFileSync(join(secondOut, chromeName), "utf8"));
+      expect(secondFrame).toEqual({ ...frame, generatedAt: secondFrame.generatedAt });
+      const homeName = createHash("sha256").update(await pageKey(repositoryScope("demo", repositoryId), "")).digest("hex");
+      const html = (out: string, file: string) => new TextDecoder().decode(Bun.gunzipSync(readFileSync(join(out, file))));
+      const time = (iso: string) => date(Date.parse(iso) / 1000, false);
+      expect(html(nativeOut, homeName)).toContain(time(frame.generatedAt));
+      expect(html(secondOut, homeName)).toEqual(html(nativeOut, homeName).replace(time(frame.generatedAt), time(secondFrame.generatedAt)));
+      for (const name of readdirSync(nativeOut)) {
+        if (name !== chromeName && name !== homeName) expect(readFileSync(join(secondOut, name))).toEqual(readFileSync(join(nativeOut, name)));
+      }
+      expect(listingHeads).toEqual([snap, snap, snap, snap]);
+      const original = readFileSync(join(nativeOut, chromeName));
+      for (moved of ["/api/v1/issues", "/api/v1/pulls"]) {
+        const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
+        expect(refused.exitCode).not.toBe(0);
+        expect(refused.stderr).toContain("snapshot");
+        expect(readFileSync(join(nativeOut, chromeName))).toEqual(original);
+      }
+      moved = "";
+      const restored = await runGen(["--config", nativeCfg, "--local", nativeOut]);
+      expect(restored.exitCode).toBe(0);
+      expect(restored.stdout).toMatch(/[1-9]\d* skipped as current/);
+
+      // A new issue changes rendered links even if every Git object stayed identical.
+      const links = async (page: string) => {
+        const key = await pageKey(repositoryScope("demo", repositoryId), page);
+        const file = createHash("sha256").update(key).digest("hex");
+        return html(nativeOut, file).split('href="/forge/demo/issues/7"').length - 1;
+      };
+      expect(await links("blob/README.md")).toBe(0);
+      expect(await links("commit/" + tipOid)).toBe(0);
+      issueVisible = true;
+      snap = "alg:1:" + "1".repeat(64);
+      const linked = await runGen(["--config", nativeCfg, "--local", nativeOut]);
+      expect(linked.exitCode).toBe(0);
+      expect(await links("blob/README.md")).toBe(2);
+      expect(await links("commit/" + tipOid)).toBe(1);
 
       // 2. A missing native endpoint refuses, including with the compatibility CLI flag.
       mode = "legacy404";
@@ -1065,6 +1376,8 @@ describe("native Forge Source API viewer client", () => {
     const tipOid = "b".repeat(40);
     const adBody = pkt("# service=git-upload-pack\n") + "0000" + pkt(`${tipOid} refs/heads/main\n`) + "0000";
     const blobsJson = JSON.stringify({
+      snapshot_token: "alg:2:00",
+      source_ref_tip: tipOid,
       next_index: null,
       blobs: [
         {
@@ -1176,6 +1489,8 @@ describe("native Forge Source API viewer client", () => {
           const take = paths.length > 100 ? 100 : paths.length;
           const next_index = take < paths.length ? take : null;
           return Response.json({
+            snapshot_token: "alg:2:00",
+            source_ref_tip: "1".repeat(40),
             next_index,
             blobs: paths.slice(0, take).map((path_hex, idx) =>
               path_hex === strToHex("oversized.bin")
@@ -1195,6 +1510,8 @@ describe("native Forge Source API viewer client", () => {
           const take = commits.length > 2 ? 2 : commits.length;
           const next_index = take < commits.length ? take : null;
           return Response.json({
+            snapshot_token: "alg:2:00",
+            source_ref_tip: "1".repeat(40),
             next_index,
             commits: commits.slice(0, take).map((c) => {
               if (c === "2".repeat(40)) {
@@ -2027,6 +2344,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         }
         if (p === "/api/v1/source/last-changes") {
           return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
             entries: [{ path_hex: strToHex("README.md"), commit_id: tipOid }],
             next_after_path_hex: null,
             next_commit: null,
@@ -2038,6 +2357,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         }
         if (p === "/api/v1/source/blobs") {
           return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
             next_index: null,
             blobs: form.getAll("path_hex").map((path_hex) => ({
               path_hex,
@@ -2051,6 +2372,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         }
         if (p === "/api/v1/source/commit-diffs") {
           return Response.json({
+            snapshot_token: snap,
+            source_ref_tip: tipOid,
             next_index: null,
             commits: form.getAll("commit").map((c) => ({ commit: c, listed_only: false, too_many_paths: false, entries: [] })),
           });

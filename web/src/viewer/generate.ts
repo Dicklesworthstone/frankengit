@@ -13,8 +13,8 @@
  * The credential is used only to verify current public visibility, before any output and before
  * each publication batch. Source reads are anonymous so a privacy change cannot be bypassed by
  * the generator's credential. The native Forge Source API is required; missing endpoints never
- * fall back to a Git mirror. Commit pages and raw blobs are rendered once; other pages are re-rendered and re-uploaded only
- * when their bytes change. Nothing is deleted: a page whose source disappeared is reported, not
+ * fall back to a Git mirror. File and commit pages are reused when their rendering inputs
+ * still match. Nothing is deleted: a page whose source disappeared is reported, not
  * removed.
  */
 import { readFileSync, statSync } from "node:fs";
@@ -49,6 +49,7 @@ import {
   isBinary,
   type ListItem,
   MAX_INLINE_TEXT,
+  pageSources,
   provenance,
   pullCommentCount,
   pullImport,
@@ -173,7 +174,7 @@ const treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTi
 let entries: TreeEntry[];
 let chrome: Chrome;
 {
-  let snapshotHead: string | null = null;
+  const snapshotHead = treeData.snapshotToken;
   let refs: Ref[];
   let tipRef: Ref;
   let commits: Map<string, Commit>;
@@ -182,7 +183,6 @@ let chrome: Chrome;
   let last: Map<string, string>;
 
   {
-    snapshotHead = treeData.snapshotToken;
     entries = treeData.entries;
     refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
     tipRef = refs.find((r) => r.name === tipRefName)!;
@@ -200,12 +200,12 @@ let chrome: Chrome;
   for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
   {
-    step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead!.slice(0, 20)}…)`);
+    step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
     commits = new Map<string, Commit>();
     const defaultRange = await commitRange(forge, {
       ref: tipRef.name,
       format,
-      expectedHead: snapshotHead!,
+      expectedHead: snapshotHead,
       expectedRefTip: tipRef.commit,
     });
     order = [];
@@ -219,7 +219,7 @@ let chrome: Chrome;
       const branchRange = await commitRange(forge, {
         ref: r.name,
         format,
-        expectedHead: snapshotHead!,
+        expectedHead: snapshotHead,
         expectedRefTip: r.commit,
         stopWhenKnown: commits,
       });
@@ -235,7 +235,7 @@ let chrome: Chrome;
     last = await forgeLastChanges(forge, {
       ref: tipRef.name,
       format,
-      expectedHead: snapshotHead!,
+      expectedHead: snapshotHead,
       expectedRefTip: tipRef.commit,
       maxCommits: 128,
       maxTreeEntries: 500_000,
@@ -253,7 +253,7 @@ let chrome: Chrome;
     step(`last change found for ${last.size} paths`);
   }
 
-  const [issueData, pullData] = await Promise.all([forgeIssues(forge), forgePulls(forge)]);
+  const [issueData, pullData] = await Promise.all([forgeIssues(forge, snapshotHead), forgePulls(forge, snapshotHead)]);
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
   const numbers = new Map<number, "issues" | "pulls">();
@@ -284,6 +284,7 @@ let chrome: Chrome;
     counts: { commits: order.length, branches, tags },
   };
 
+  const sources = pageSources(repo);
   const issueCounts = { open: issueData.issues.filter((h) => h.issue.state === "open").length, closed: 0 };
   issueCounts.closed = issueData.issues.length - issueCounts.open;
   const pullCounts = { open: pullData.pulls.filter((h) => h.pull.state === "open").length, closed: 0 };
@@ -309,7 +310,7 @@ let chrome: Chrome;
       files: entries.filter((e) => e.type === "blob").length,
     },
     generatedAt,
-    snapshot: issueData.snapshot ?? snapshotHead,
+    snapshot: snapshotHead,
     cloneUrl: cfg.cloneUrl,
     liveUi: cfg.liveUi,
   };
@@ -347,7 +348,7 @@ let chrome: Chrome;
         ref: tipRef.name,
         paths: [...uniqueReadmeEntries.keys()],
         format,
-        expectedHead: snapshotHead!,
+        expectedHead: snapshotHead,
         expectedCommit: tipRef.commit,
         maxTotalBytes: 6 * 1024 * 1024,
         maxBlobBytes: RAW_MAX,
@@ -380,7 +381,7 @@ let chrome: Chrome;
     const pending: PendingBlob[] = [];
     for (const e of entries) {
       if (e.type !== "blob") continue;
-      const source = `${RENDER_VERSION}:${e.oid}:${last.get(e.path) ?? ""}:${branch}:${raw.has(e.oid)}:${commits.get(last.get(e.path) ?? "")?.subject ?? ""}`;
+      const source = sources.blob(e);
       const key = await pageKey(scope, `blob/${e.path}`);
       const needPage = !store.current(key, source);
       const needRaw = raw.has(e.oid) && !store.current(rawKey(scope, e.oid), "raw");
@@ -435,7 +436,7 @@ let chrome: Chrome;
                 ref: tipRef.name,
                 paths: toFetch,
                 format,
-                expectedHead: snapshotHead!,
+                expectedHead: snapshotHead,
                 expectedCommit: tipRef.commit,
                 maxTotalBytes: 6 * 1024 * 1024,
                 maxBlobBytes: RAW_MAX,
@@ -484,9 +485,8 @@ let chrome: Chrome;
 
   {
     const todo: string[] = [];
-    for (const oid of commits.keys()) {
-      const source = `${RENDER_VERSION}:commit`;
-      if (!store.current(await pageKey(scope, `commit/${oid}`), source)) todo.push(oid);
+    for (const [oid, commit] of commits) {
+      if (!store.current(await pageKey(scope, `commit/${oid}`), sources.commit(commit))) todo.push(oid);
     }
     step(`${todo.length} commit pages to render (${commits.size - todo.length} unchanged)`);
     let n = 0;
@@ -510,13 +510,13 @@ let chrome: Chrome;
           ref: anchor.ref,
           commits: group,
           format,
-          expectedHead: snapshotHead!,
+          expectedHead: snapshotHead,
           expectedRefTip: anchor.tip,
         });
         for (const item of batch) {
           if (item.listedOnly) oversized++;
           const commit = commits.get(item.oid)!;
-          await putPage(`commit/${commit.oid}`, commitPage(repo, commit, item.files), `${RENDER_VERSION}:commit`);
+          await putPage(`commit/${commit.oid}`, commitPage(repo, commit, item.files), sources.commit(commit));
           if (++n % 1000 === 0) step(`commit pages: ${n}/${todo.length}`);
         }
       }
@@ -585,15 +585,13 @@ let chrome: Chrome;
           const range = await commitRange(forge, {
             ref: d.source_ref,
             format,
-            expectedHead: snapshotHead!,
+            expectedHead: snapshotHead,
             expectedRefTip: d.source_tip,
             stopWhenKnown: stopSet,
             maxTotal: 250,
-          }).catch(() => undefined);
-          if (range) {
-            prCommits = [...range.commits].reverse();
-            for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
-          }
+          });
+          prCommits = [...range.commits].reverse();
+          for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
         } else {
           const chain: Commit[] = [];
           const seen = new Set<string>();
@@ -607,7 +605,7 @@ let chrome: Chrome;
           }
           prCommits = chain.reverse();
         }
-        files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead! });
+        files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead });
       }
     }
     await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
