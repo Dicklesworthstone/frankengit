@@ -3636,7 +3636,7 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         "",
         None,
     );
-    assert_eq!(disc_dave.status, 200);
+    assert_eq!(disc_dave.status, 401);
     assert_no_private_canary(&disc_dave, "outsider Dave org discovery");
 
     // 4. Org Owner Alice (PAT) -> discovery, Git read, visibility, collaborators,
@@ -3907,7 +3907,7 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         "",
         None,
     );
-    assert_eq!(disc_carol_after.status, 200);
+    assert_eq!(disc_carol_after.status, 401);
     assert_no_private_canary(&disc_carol_after, "removed Carol org discovery");
 
     // 9. Non-owner caller AccountLifecycleState (`ReadOnly` then `Deleted`) while
@@ -4128,11 +4128,26 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         "",
         None,
     );
-    assert_eq!(disc_bob_file.status, 200);
+    assert_eq!(disc_bob_file.status, 401);
     assert!(
         !disc_bob_file.body.contains(ORG_FILE_ROUTE),
         "deleted caller file token must not discover org repo: {}",
         disc_bob_file.body
+    );
+    let disc_alice_file = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&file_alice_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_alice_file.status, 200);
+    assert!(
+        disc_alice_file.body.contains(ORG_FILE_ROUTE),
+        "active org owner file token must still discover org repo: {}",
+        disc_alice_file.body
     );
     // Active owner twin Alice remains unaffected on both canonical PAT and file token.
     assert_eq!(
