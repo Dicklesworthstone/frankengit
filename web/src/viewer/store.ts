@@ -1,4 +1,4 @@
-// Where generated pages go: Workers KV through `wrangler kv bulk put`, or a local directory for
+// Where generated pages go: Workers KV through the bulk API, or a local directory for
 // previews. A manifest beside the generator's state records what each key last held, so a run
 // can skip rendering and uploading entries with a known matching value.
 import { createHash } from "node:crypto";
@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import { join } from "node:path";
 import type { VisibilityPermitStage } from "../visibility";
 import { INLINE_ENTRIES, type PageIndex, payloadIdentity, payloadKey, SHARD_BYTES, shardKey } from "./keys";
+import { kvUpload } from "./kv";
 import type { Tab } from "./shell";
 
 export interface Entry {
@@ -17,6 +18,8 @@ export interface Entry {
 }
 
 interface Manifest {
+  /** Legacy bulk CLI success did not establish that every key was stored. */
+  kvReceipt?: 1;
   /** Bumped when the renderer changes what an unchanged input renders to. */
   version: number;
   entries: Record<string, { h: string; s?: string; physical?: string }>;
@@ -86,12 +89,17 @@ export class Store {
   ) {
     this.target = target;
     this.beforeWrite = beforeWrite;
+    if (target.kind === "kv" && (typeof target.namespaceId !== "string" || !/^[a-f0-9]{32}$/i.test(target.namespaceId))) {
+      throw new Error("Invalid KV namespace ID");
+    }
     mkdirSync(stateDir, { recursive: true });
     this.manifestPath = join(stateDir, target.kind === "kv" ? `manifest-${target.namespaceId}.json` : "manifest-local.json");
     const loaded: Manifest | undefined = existsSync(this.manifestPath) ? JSON.parse(readFileSync(this.manifestPath, "utf8")) : undefined;
-    // A renderer change keeps the digests (so unchanged bytes are still not re-uploaded) but
-    // forgets the source digests, so every page is rendered again.
-    this.manifest = { version, entries: loaded?.entries ?? {} };
+    // A renderer change can keep verified payload digests. Legacy remote digests
+    // cannot justify either a render skip or an upload skip, even at the same version.
+    const usable = target.kind === "dir" || loaded?.kvReceipt === 1;
+    this.manifest = { version, entries: usable ? loaded?.entries ?? {} : {} };
+    if (target.kind === "kv") this.manifest.kvReceipt = 1;
     if (loaded && loaded.version !== version) for (const e of Object.values(this.manifest.entries)) delete e.s;
     if (target.kind === "dir") mkdirSync(target.dir, { recursive: true });
   }
@@ -239,24 +247,19 @@ export class Store {
       return;
     }
     const body = JSON.stringify(batch.map((e) => ({ key: e.key, value: Buffer.from(e.value).toString("base64"), base64: true, ...(e.metadata ? { metadata: e.metadata } : {}) })));
-    // The project's pinned wrangler (package.json), not whichever one a PATH lookup finds.
-    const wrangler = join(this.target.cwd, "node_modules", ".bin", "wrangler");
+    await this.beforeWrite?.("batch_write");
+    // An interrupted overwrite of a mutable key must be retried even if the
+    // caller restarts with the previous inputs. Immutable uploads at different
+    // addresses cannot overwrite the prior bytes.
+    this.invalidateUpload(batch);
+    const upload = await kvUpload(this.target.cwd, this.target.namespaceId);
     for (let attempt = 1; ; attempt++) {
-      // Recheck on retries too: a failed upload must not retain an old visibility permit.
+      // Account discovery can take time. Recheck after authentication and before
+      // each retry. Every attempt sends exactly the same keys and bytes.
       await this.beforeWrite?.(attempt === 1 ? "batch_write" : "batch_retry");
-      // A bulk upload can partially succeed even when its acknowledgement or the final permit
-      // is lost. Forget overwritten keys first. An immutable upload at a different address
-      // cannot overwrite the prior bytes, and only gets recorded after acknowledgement.
-      if (attempt === 1) this.invalidateUpload(batch);
-      const p = Bun.spawn([wrangler, "kv", "bulk", "put", "/dev/stdin", "--namespace-id", this.target.namespaceId, "--remote"], {
-        cwd: this.target.cwd,
-        stdin: new TextEncoder().encode(body),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-      if (code === 0 && /Success/.test(out + err)) return;
-      if (attempt >= 4) throw new Error(`wrangler kv bulk put failed (${code}): ${(err || out).trim().slice(-600)}`);
+      const failure = await upload(body, batch.length);
+      if (!failure) return;
+      if (attempt >= 4) throw new Error(failure);
       await Bun.sleep(5000 * attempt);
     }
   }

@@ -32,6 +32,7 @@ import {
   wholeTree,
 } from "./forge";
 import { type Commit, splitOn } from "./git";
+import { completeKvReceipt } from "./kv";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
 import { commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
@@ -2565,8 +2566,19 @@ describe("native Forge Source API viewer client", () => {
       await local.put(original);
       await local.put({ ...original, key: "other" });
       await local.close();
-      writeFileSync(join(root, "manifest-demo.json"), readFileSync(join(root, "manifest-local.json")));
-      const target = { kind: "kv", namespaceId: "demo", cwd: root } as const;
+      const localManifest = JSON.parse(readFileSync(join(root, "manifest-local.json"), "utf8"));
+      const namespaceId = "b".repeat(32);
+      const remoteManifest = join(root, `manifest-${namespaceId}.json`);
+      writeFileSync(remoteManifest, JSON.stringify(localManifest));
+      const target = { kind: "kv", namespaceId, cwd: root } as const;
+      expect(() => new Store(root, { ...target, namespaceId: "local" }, 1)).toThrow("namespace");
+      expect(() => new Store(root, { ...target, namespaceId: "../other" }, 1)).toThrow("namespace");
+      // Earlier uploads could record success even when the provider named failed keys.
+      const legacy = new Store(root, target, 1);
+      expect(legacy.current(original.key, original.source)).toBe(false);
+      await legacy.put(original);
+      expect(legacy.unchanged).toBe(0);
+      writeFileSync(remoteManifest, JSON.stringify({ ...localManifest, kvReceipt: 1 }));
       const upload = new Store(root, target, 1, async stage => {
         if (stage === "batch_write") throw new Error("revoked before upload");
       });
@@ -2577,7 +2589,7 @@ describe("native Forge Source API viewer client", () => {
       expect(allowed.current(original.key, original.source)).toBe(true);
       await allowed.put(change);
       // A failed invalidation must still be persisted on a retry of this same Store.
-      const blocked = join(root, "manifest-demo.json.next");
+      const blocked = remoteManifest + ".next";
       mkdirSync(blocked);
       await expect(allowed.flush()).rejects.toThrow(/directory|EISDIR/i);
       rmSync(blocked, { recursive: true });
@@ -2594,6 +2606,89 @@ describe("native Forge Source API viewer client", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("KV bulk receipts require every requested write and no conflicting failures", async () => {
+    const accepted = { successful_key_count: 2, unsuccessful_keys: [] };
+    const receipt = (result: unknown) => Response.json({ success: true, errors: [], result });
+    expect(await completeKvReceipt(receipt(accepted), 2)).toBe(true);
+    expect(await completeKvReceipt(receipt({ successful_key_count: 2 }), 2)).toBe(true);
+    for (const result of [
+      null, {}, { unsuccessful_keys: [] }, { successful_key_count: "2" },
+      { successful_key_count: 1 }, { successful_key_count: 3 },
+      { successful_key_count: 1, unsuccessful_keys: ["missing"] },
+      { ...accepted, unsuccessful_keys: ["missing"] }, { ...accepted, unsuccessful_keys: null },
+    ]) expect(await completeKvReceipt(receipt(result), 2)).toBe(false);
+    for (const response of [
+      Response.json({ success: false, result: accepted }),
+      Response.json({ success: true, errors: [{ code: 1 }], result: accepted }),
+      Response.json({ success: true, result: accepted }, { status: 503 }),
+      new Response("Success!"), new Response(null, { status: 204 }),
+      new Response('{"success":true,"result":'),
+      new Response(Buffer.concat([Buffer.from('{"note":"'), Buffer.of(255),
+        Buffer.from('","success":true,"result":{"successful_key_count":2}}')])),
+      new Response(" ".repeat(65536) + JSON.stringify({ success: true, result: accepted })),
+    ]) expect(await completeKvReceipt(response, 2)).toBe(false);
+    let cancelled = false;
+    const oversized = new Response(new ReadableStream({
+      pull(controller) { controller.enqueue(new Uint8Array(8192)); },
+      cancel() { cancelled = true; },
+    }));
+    expect(await completeKvReceipt(oversized, 2)).toBe(false);
+    expect(cancelled).toBe(true);
+  });
+
+  test("KV retries an incomplete HTTP 200 under a new permit before persisting the batch", async () => {
+    // Run the real store and pinned Wrangler with a private home and a fixture token.
+    // Only the bulk endpoint is substituted. Leave the five-second retry delay intact.
+    const root = mkdtempSync(join(tmpdir(), "fg-kv-ack-"));
+    try {
+      const p = Bun.spawn([process.execPath, "--no-env-file", "-e", `
+        import assert from "node:assert/strict";
+        import { Store } from "./src/viewer/store";
+        import { kvUpload } from "./src/viewer/kv";
+        const target = { kind: "kv", cwd: process.cwd(), namespaceId: "b".repeat(32) };
+        process.env.CLOUDFLARE_API_BASE_URL = "https://unrelated.example.invalid";
+        await assert.rejects(kvUpload(target.cwd, target.namespaceId), /Unsupported KV API endpoint/);
+        delete process.env.CLOUDFLARE_API_BASE_URL;
+        const reopen = () => new Store(process.env.HOME, target, 1);
+        const stages = [], bodies = [];
+        const writer = new Store(process.env.HOME, target, 1, async stage => stages.push(stage));
+        const entries = ["first", "second"].map(key => ({ key, value: Buffer.from(key), source: key }));
+        globalThis.fetch = async (url, init) => {
+          assert.equal(url, "https://api.cloudflare.com/client/v4/accounts/" + "c".repeat(32) +
+            "/storage/kv/namespaces/" + target.namespaceId + "/bulk");
+          assert.equal(init.method, "PUT");
+          assert.equal(init.redirect, "error");
+          assert.equal(init.headers.authorization === "Bearer fixture-only", true);
+          assert.equal(stages.at(-1), bodies.length ? "batch_retry" : "batch_write");
+          assert.deepEqual(writer.written, []);
+          for (const e of entries) assert.equal(reopen().current(e.key, e.source), false);
+          bodies.push(init.body);
+          const failed = bodies.length === 1 ? ["second"] : [];
+          return Response.json({ success: true, errors: [], result: {
+            successful_key_count: 2 - failed.length, unsuccessful_keys: failed,
+          } });
+        };
+        for (const entry of entries) await writer.put(entry);
+        await writer.close();
+        assert.equal(bodies.length, 2);
+        assert.equal(bodies[0], bodies[1]);
+        assert.deepEqual(JSON.parse(bodies[0]).map(e => e.key), ["first", "second"]);
+        assert.equal(stages.at(-1), "post_batch_commit");
+        assert.deepEqual(writer.written, ["first", "second"]);
+        for (const e of entries) assert.equal(reopen().current(e.key, e.source), true);
+      `], {
+        cwd: join(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe",
+        env: { HOME: root, PATH: process.env.PATH, CLOUDFLARE_API_TOKEN: "fixture-only",
+          CLOUDFLARE_ACCOUNT_ID: "c".repeat(32), WRANGLER_SEND_METRICS: "false" },
+      });
+      const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      expect(out + err).not.toContain("fixture-only");
+      expect(code, err).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   // Give each sequence its own initial frame, manifest and subprocesses under the normal test deadline.
   test("generate.ts end-to-end: inconsistent source observations preserve the frame through retry",

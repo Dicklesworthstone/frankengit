@@ -114,6 +114,10 @@ The generator checks the tenant, repository, incarnation, source head, object fo
 
 Keep the existing state directory when upgrading. The first run with a version 7 or older manifest rechecks file, raw blob and commit sources. It can reuse unchanged stored bytes. Later runs can again skip rendering pages with unchanged inputs.
 
+For KV publication, provide the 32-hex-digit namespace ID in `namespaceId`. The generator uses the pinned Wrangler installation for credentials. Set `CLOUDFLARE_ACCOUNT_ID` when Wrangler can access more than one account. Without an explicit account the generator accepts a single account from `wrangler whoami --json`. This publisher targets Cloudflare's public production API and refuses custom endpoints and redirects. Local previews need no Cloudflare credentials.
+
+The first upload after upgrading from the bulk CLI republishes all selected entries once. Old manifests could record an incomplete batch as successful. The generator now checks the bulk API's successful key count and rejects any reported failures before recording a batch. It retries the same bytes under a fresh visibility check. If four attempts fail, rerun with the same state directory. A missing receipt leaves the outcome uncertain, including for the final frame.
+
 Local previews and uploads use the same KV limits. The generator shortens the page title and description to fit 1,024 bytes of JSON metadata, including the tab and escaped characters. The page body retains the original text. A stored value over 25 MiB stops generation before the new frame is published.
 
 The generator writes immutable copies of each page, raw blob, file list and commit prefix list. It publishes the frame last. Its directory selects exactly the entries for that run, including unchanged entries reused from a previous run. Small directories fit in the frame. Larger ones split by the first byte of the logical key's SHA-256 digest, adding at most one directory read per request. A cached frame keeps selecting its original entries. A newer frame omits retired paths even if their bytes remain in storage.
