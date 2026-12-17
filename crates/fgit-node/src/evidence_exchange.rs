@@ -16,8 +16,8 @@
 //!   admission can enforce additional tightening requirements.
 
 use std::fmt;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -230,9 +230,18 @@ impl ArtifactResolver for LocalDirectoryArtifactResolver {
         if !meta.file_type().is_file() || meta.len() > MAX_EVIDENCE_ARTIFACT_BYTES as u64 {
             return ArtifactAvailability::CommitmentMismatch;
         }
-        let Ok(file) = fs::File::open(&path) else {
+        let Ok(file) = crate::bounded_file::open_readonly(&path) else {
             return ArtifactAvailability::Missing;
         };
+        let Ok(opened) = file.metadata() else {
+            return ArtifactAvailability::Missing;
+        };
+        if !opened.is_file()
+            || opened.len() > MAX_EVIDENCE_ARTIFACT_BYTES as u64
+            || !crate::bounded_file::same_identity(&meta, &opened)
+        {
+            return ArtifactAvailability::CommitmentMismatch;
+        }
         let mut bytes = Vec::new();
         if file
             .take((MAX_EVIDENCE_ARTIFACT_BYTES + 1) as u64)
@@ -1056,6 +1065,7 @@ fn write_artifact_file_atomic(
     path: &Path,
     bytes: &[u8],
 ) -> Result<(), EvidenceExchangeNodeRefusal> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().ok_or_else(|| {
         EvidenceExchangeNodeRefusal::Io("artifact output path has no parent directory".into())
     })?;
@@ -1063,11 +1073,26 @@ fn write_artifact_file_atomic(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| EvidenceExchangeNodeRefusal::Io("invalid artifact filename".into()))?;
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes)
-        .map_err(|e| EvidenceExchangeNodeRefusal::Io(format!("write artifact tmp: {e}")))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| EvidenceExchangeNodeRefusal::Io(format!("rename artifact: {e}")))?;
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| EvidenceExchangeNodeRefusal::Io(format!("create artifact tmp: {e}")))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(EvidenceExchangeNodeRefusal::Io(format!(
+            "write artifact tmp: {e}"
+        )));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(EvidenceExchangeNodeRefusal::Io(format!(
+            "rename artifact: {e}"
+        )));
+    }
     Ok(())
 }
 
