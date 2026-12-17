@@ -34,10 +34,10 @@ export async function completeKvReceipt(response: Response, count: number): Prom
 }
 
 // Never include auth output, response bodies or failed key names in diagnostics.
-async function wrangler(cwd: string, ...args: string[]) {
+async function wrangler(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]) {
   const cli = join(cwd, "node_modules", ".bin", "wrangler");
   const p = Bun.spawn([cli, ...args, "--json"], {
-    cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000,
   });
   const [out, code] = await Promise.all([new Response(p.stdout).text(), p.exited, new Response(p.stderr).text()]);
   if (code === 0) {
@@ -46,10 +46,10 @@ async function wrangler(cwd: string, ...args: string[]) {
   throw new Error(`Unable to read Wrangler ${args.join(" ")} (exit ${code})`);
 }
 
-async function accountId(cwd: string): Promise<string> {
-  const configured = process.env.CLOUDFLARE_ACCOUNT_ID ?? process.env.CF_ACCOUNT_ID;
+async function accountId(cwd: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const configured = env.CLOUDFLARE_ACCOUNT_ID ?? env.CF_ACCOUNT_ID;
   if (configured) return configured;
-  const identity = await wrangler(cwd, "whoami");
+  const identity = await wrangler(cwd, env, "whoami");
   if (identity?.loggedIn !== true || !Array.isArray(identity.accounts) || identity.accounts.length !== 1) {
     throw new Error("Set CLOUDFLARE_ACCOUNT_ID to select one KV account");
   }
@@ -57,21 +57,23 @@ async function accountId(cwd: string): Promise<string> {
 }
 
 export async function kvUpload(cwd: string, namespaceId: string) {
+  // Bun.spawn can otherwise inherit the launch environment even after a token
+  // rotation. Validate and use one environment for both Wrangler invocations.
+  const env = { ...process.env };
   // Only the public production endpoint is configured for this publisher. Never
   // forward a saved Wrangler credential to an overridden host or a redirect.
-  const env = process.env;
   const base = "https://api.cloudflare.com/client/v4";
   if ((env.CLOUDFLARE_API_BASE_URL ?? env.CF_API_BASE_URL ?? base) !== base ||
       (env.CLOUDFLARE_COMPLIANCE_REGION ?? "public") !== "public" ||
       (env.WRANGLER_API_ENVIRONMENT ?? "production") !== "production") {
     throw new Error("Unsupported KV API endpoint or region");
   }
-  const account = await accountId(cwd);
+  const account = await accountId(cwd, env);
   if (typeof account !== "string" || !/^[a-f0-9]{32}$/i.test(account) || !/^[a-f0-9]{32}$/i.test(namespaceId)) {
     throw new Error("Invalid Cloudflare account or KV namespace ID");
   }
   const url = `${base}/accounts/${account}/storage/kv/namespaces/${namespaceId}/bulk`;
-  const auth = await wrangler(cwd, "auth", "token");
+  const auth = await wrangler(cwd, env, "auth", "token");
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "user-agent": "frankengit-agent (+https://github.com/Dicklesworthstone/frankengit)",

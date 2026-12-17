@@ -2647,11 +2647,13 @@ describe("native Forge Source API viewer client", () => {
         import { Store } from "./src/viewer/store";
         import { kvUpload } from "./src/viewer/kv";
         const target = { kind: "kv", cwd: process.cwd(), namespaceId: "b".repeat(32) };
+        // A credential loaded after process startup must replace the inherited one.
+        process.env.CLOUDFLARE_API_TOKEN = "fixture-only";
         process.env.CLOUDFLARE_API_BASE_URL = "https://unrelated.example.invalid";
         await assert.rejects(kvUpload(target.cwd, target.namespaceId), /Unsupported KV API endpoint/);
         delete process.env.CLOUDFLARE_API_BASE_URL;
         const reopen = () => new Store(process.env.HOME, target, 1);
-        const stages = [], bodies = [];
+        const stages = [], bodies = [], currentTokens = [];
         const writer = new Store(process.env.HOME, target, 1, async stage => stages.push(stage));
         const entries = ["first", "second"].map(key => ({ key, value: Buffer.from(key), source: key }));
         globalThis.fetch = async (url, init) => {
@@ -2659,7 +2661,7 @@ describe("native Forge Source API viewer client", () => {
             "/storage/kv/namespaces/" + target.namespaceId + "/bulk");
           assert.equal(init.method, "PUT");
           assert.equal(init.redirect, "error");
-          assert.equal(init.headers.authorization === "Bearer fixture-only", true);
+          currentTokens.push(init.headers.authorization === "Bearer fixture-only");
           assert.equal(stages.at(-1), bodies.length ? "batch_retry" : "batch_write");
           assert.deepEqual(writer.written, []);
           for (const e of entries) assert.equal(reopen().current(e.key, e.source), false);
@@ -2671,6 +2673,7 @@ describe("native Forge Source API viewer client", () => {
         };
         for (const entry of entries) await writer.put(entry);
         await writer.close();
+        assert.deepEqual(currentTokens, [true, true], "both writes must use the current credential");
         assert.equal(bodies.length, 2);
         assert.equal(bodies[0], bodies[1]);
         assert.deepEqual(JSON.parse(bodies[0]).map(e => e.key), ["first", "second"]);
@@ -2679,11 +2682,12 @@ describe("native Forge Source API viewer client", () => {
         for (const e of entries) assert.equal(reopen().current(e.key, e.source), true);
       `], {
         cwd: join(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe",
-        env: { HOME: root, PATH: process.env.PATH, CLOUDFLARE_API_TOKEN: "fixture-only",
+        env: { HOME: root, PATH: process.env.PATH, CLOUDFLARE_API_TOKEN: "retired-credential",
           CLOUDFLARE_ACCOUNT_ID: "c".repeat(32), WRANGLER_SEND_METRICS: "false" },
       });
       const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
       expect(out + err).not.toContain("fixture-only");
+      expect(out + err).not.toContain("retired-credential");
       expect(code, err).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
