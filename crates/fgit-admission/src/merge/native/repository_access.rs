@@ -18,6 +18,8 @@ use fgit_authority::{
 };
 use fgit_chronicle::PublicationBasis;
 use fgit_codec::{CanonicalForgePositionState, CanonicalOutboxState};
+use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
+use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
 use fgit_forge::event::repository_access::{
     RepositoryAccessAction, RepositoryAccessCommand, RepositoryAccessSnapshot, apply_event,
 };
@@ -166,11 +168,13 @@ where
         let cancelled = || projection.merge_checkpoint(cx).is_err();
 
         // Repository ownership must exist at the exact same publication basis.
-        // Only the canonical repository owner may change visibility or grant
-        // collaborators. For `RevokeCollaborator`, either the repository owner
-        // or a trusted-local operator (`OperatorAssertion`, bounded by
-        // canonical protection administrators when installed, used by
-        // `deprovision_principal_in`) may revoke a collaborator grant.
+        // Only the canonical repository owner — or an active `Owner` member of
+        // the owning `AccountKind::Organisation` when uniquely resolved — may
+        // change visibility or grant/revoke collaborators, and both owning and
+        // acting accounts (when present) must permit writes. For
+        // `RevokeCollaborator`, a trusted-local operator (`OperatorAssertion`,
+        // bounded by canonical protection administrators when installed, used
+        // by `deprovision_principal_in`) may also revoke a collaborator grant.
         let Some(ownership) = super::repository_ownership::read_snapshot_at(
             store,
             cx,
@@ -182,22 +186,64 @@ where
         else {
             return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
         };
-        if ev.actor != ownership.owner_principal {
-            let operator_revoke_permitted =
-                matches!(
-                    (&ev.action, projection.admission_authentication()),
-                    (
-                        RepositoryAccessAction::RevokeCollaborator { .. },
-                        Some(crate::evidence::AdmissionAuthentication::OperatorAssertion),
-                    )
-                ) && super::protection::read_at(store, cx, basis, &cancelled)
-                    .await?
-                    .protection()
-                    .is_none_or(|policy| policy.administrators.contains(&ev.actor));
-            if !operator_revoke_permitted {
+        let operator_revoke_permitted =
+            matches!(
+                (&ev.action, projection.admission_authentication()),
+                (
+                    RepositoryAccessAction::RevokeCollaborator { .. },
+                    Some(crate::evidence::AdmissionAuthentication::OperatorAssertion),
+                )
+            ) && super::protection::read_at(store, cx, basis, &cancelled)
+                .await?
+                .protection()
+                .is_none_or(|policy| policy.administrators.contains(&ev.actor));
+        if !operator_revoke_permitted {
+            let all_accounts = super::accounts::read_all_from_roots(
+                store,
+                cx,
+                basis,
+                &resolved.forge,
+                &resolved.outbox,
+                &cancelled,
+            )
+            .await?;
+            let owner_account = all_accounts
+                .iter()
+                .find(|acc| acc.number == ownership.owner_account);
+            if owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes())
+                || all_accounts
+                    .iter()
+                    .any(|acc| acc.principal == ev.actor && !acc.lifecycle.permits_writes())
+            {
                 return Err(
                     ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied).into(),
                 );
+            }
+            if ev.actor != ownership.owner_principal {
+                let org_owner_permitted = if let Some(owner_acc) = owner_account
+                    && owner_acc.kind == AccountKind::Organisation
+                {
+                    let all_organisations = super::organisations::read_all_from_roots(
+                        store,
+                        cx,
+                        basis,
+                        &resolved.forge,
+                        &resolved.outbox,
+                        &cancelled,
+                    )
+                    .await?;
+                    resolve_owner_organisation_unique(owner_acc, &all_organisations).is_some_and(
+                        |org| org.members.get(&ev.actor) == Some(&OrganisationRole::Owner),
+                    )
+                } else {
+                    false
+                };
+                if !org_owner_permitted {
+                    return Err(ProjectionFailure::Refuse(
+                        RefusalCode::ProtectedRefTransitionDenied,
+                    )
+                    .into());
+                }
             }
         }
 
@@ -449,6 +495,34 @@ fn access_frontiers<C: Fn() -> bool + Sync>(
         frontiers.insert(repo_id, *entry);
     }
     Ok(frontiers)
+}
+
+fn resolve_owner_organisation_unique<'a>(
+    owner_account: &AccountSnapshot,
+    all_organisations: &'a [OrganisationSnapshot],
+) -> Option<&'a OrganisationSnapshot> {
+    if owner_account.kind != AccountKind::Organisation {
+        return None;
+    }
+    if let AccountIdentityKey::OperatorHandle { handle } = &owner_account.identity {
+        let slug_matches: Vec<&OrganisationSnapshot> = all_organisations
+            .iter()
+            .filter(|org| org.slug == *handle)
+            .collect();
+        match slug_matches.as_slice() {
+            [org] => return Some(org),
+            [] => {}
+            _ => return None,
+        }
+    }
+    let principal_matches: Vec<&OrganisationSnapshot> = all_organisations
+        .iter()
+        .filter(|org| org.members.get(&owner_account.principal) == Some(&OrganisationRole::Owner))
+        .collect();
+    match principal_matches.as_slice() {
+        [org] => Some(org),
+        _ => None,
+    }
 }
 
 fn checkpoint<C: Fn() -> bool>(cancelled: &C) -> Result<(), AdmissionError> {

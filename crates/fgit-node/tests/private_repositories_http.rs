@@ -45,7 +45,9 @@ use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DsseEd25519SigningKey, GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
 use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, SOURCE_READ};
-use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
+use fgit_forge::event::repository_access::{
+    CollaboratorPermission, RepositoryAccessAction, RepositoryAccessCommand, RepositoryVisibility,
+};
 use fgit_forge::{AccountNumber, ExpectedVersion};
 use fgit_identity::deploy_key::{DeployKeyRefusal, DeployKeyScope};
 use fgit_node::account_records::RepositoryAccessRefusal;
@@ -3684,6 +3686,210 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         alice_open.body
     );
 
+    // 4b. Org Owner Alice mutates org-owned repo collaborators & visibility over live HTTP
+    //     (backed by canonical `RepositoryAccessValidation` org-owner authorization):
+    //     - Grant outsider Dave (account 5) Read -> Dave immediately reads (200) and cannot write (403).
+    //     - Revoke Dave -> Dave immediately returns to 401 byte-identical to absent!
+    //     - Flip Private -> Public -> anonymous /api/v1/repositories/public lists PRIVATE_ROUTE & reads succeed.
+    //     - Flip Public -> Private -> anonymous returns to 401 byte-identical to absent!
+    //     - Non-Owner Maintainer Bob & Member Carol are refused (403); outsider Dave is refused 401 byte-identical.
+    for (role_label, tok) in [("maintainer_bob", &pat_bob), ("member_carol", &pat_carol)] {
+        assert_eq!(
+            http_raw(
+                addr,
+                "POST",
+                &format!("{PRIVATE_ROUTE}/api/v1/visibility"),
+                Some(tok),
+                Some("application/json"),
+                &format!("Idempotency-Key: deny-vis-{role_label}\r\n"),
+                Some("{\"visibility\":\"public\"}"),
+            )
+            .status,
+            403,
+            "{role_label} must be refused POST /api/v1/visibility"
+        );
+        assert_eq!(
+            http_raw(
+                addr,
+                "POST",
+                &format!("{PRIVATE_ROUTE}/api/v1/collaborators"),
+                Some(tok),
+                Some("application/json"),
+                &format!("Idempotency-Key: deny-collab-{role_label}\r\n"),
+                Some("{\"account\":5,\"permission\":\"read\"}"),
+            )
+            .status,
+            403,
+            "{role_label} must be refused POST /api/v1/collaborators"
+        );
+    }
+    let absent_vis_post = http_raw(
+        addr,
+        "POST",
+        &format!("{ABSENT_ROUTE}/api/v1/visibility"),
+        Some(&pat_dave),
+        Some("application/json"),
+        "Idempotency-Key: dave-vis-absent\r\n",
+        Some("{\"visibility\":\"public\"}"),
+    );
+    let priv_vis_post = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/api/v1/visibility"),
+        Some(&pat_dave),
+        Some("application/json"),
+        "Idempotency-Key: dave-vis-priv\r\n",
+        Some("{\"visibility\":\"public\"}"),
+    );
+    assert_eq!(absent_vis_post.status, 401);
+    assert_eq!(priv_vis_post.raw, absent_vis_post.raw);
+
+    let grant_dave = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/api/v1/collaborators"),
+        Some(&pat_alice),
+        Some("application/json"),
+        "Idempotency-Key: org-alice-grant-dave\r\n",
+        Some("{\"account\":5,\"permission\":\"read\"}"),
+    );
+    assert_eq!(
+        grant_dave.status, 200,
+        "org owner Alice grants Dave Read: {}",
+        grant_dave.body
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&pat_dave),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200,
+        "Dave immediately reads after org owner grant"
+    );
+    assert_eq!(
+        open_issue_raw(PRIVATE_ROUTE, 90, &pat_dave, "dave-read-only-write", "NOPE").status,
+        403,
+        "Read collaborator Dave still refused write"
+    );
+    let revoke_dave = http_raw(
+        addr,
+        "DELETE",
+        &format!("{PRIVATE_ROUTE}/api/v1/collaborators/5"),
+        Some(&pat_alice),
+        None,
+        "Idempotency-Key: org-alice-revoke-dave\r\n",
+        None,
+    );
+    assert_eq!(
+        revoke_dave.status, 200,
+        "org owner Alice revokes Dave: {}",
+        revoke_dave.body
+    );
+    let absent_dave_issues = http_raw(
+        addr,
+        "GET",
+        &format!("{ABSENT_ROUTE}/api/v1/issues"),
+        Some(&pat_dave),
+        None,
+        "",
+        None,
+    );
+    let revoked_dave_issues = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+        Some(&pat_dave),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(revoked_dave_issues.status, 401);
+    assert_eq!(revoked_dave_issues.raw, absent_dave_issues.raw);
+
+    let flip_public = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/api/v1/visibility"),
+        Some(&pat_alice),
+        Some("application/json"),
+        "Idempotency-Key: org-alice-flip-public\r\n",
+        Some("{\"visibility\":\"public\"}"),
+    );
+    assert_eq!(
+        flip_public.status, 200,
+        "org owner Alice flips org repo public: {}",
+        flip_public.body
+    );
+    assert!(flip_public.body.contains("\"visibility\":\"public\""));
+    let pub_list = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories/public",
+        None,
+        None,
+        "",
+        None,
+    );
+    assert_eq!(pub_list.status, 200);
+    assert!(
+        pub_list.body.contains(PRIVATE_ROUTE),
+        "public list must immediately show org repo after Alice flips public: {}",
+        pub_list.body
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            None,
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    let flip_private = http_raw(
+        addr,
+        "POST",
+        &format!("{PRIVATE_ROUTE}/api/v1/visibility"),
+        Some(&pat_alice),
+        Some("application/json"),
+        "Idempotency-Key: org-alice-flip-private\r\n",
+        Some("{\"visibility\":\"private\"}"),
+    );
+    assert_eq!(
+        flip_private.status, 200,
+        "org owner Alice restores org repo private: {}",
+        flip_private.body
+    );
+    let absent_anon_issues = http_raw(
+        addr,
+        "GET",
+        &format!("{ABSENT_ROUTE}/api/v1/issues"),
+        None,
+        None,
+        "",
+        None,
+    );
+    let priv_anon_issues = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+        None,
+        None,
+        "",
+        None,
+    );
+    assert_eq!(priv_anon_issues.status, 401);
+    assert_eq!(priv_anon_issues.raw, absent_anon_issues.raw);
+
     // 5. Org Maintainer Bob (PAT + sponsored agent) -> discovery, Git read, and
     //    issue write succeed (200); Admin routes (collaborators, usage) return 403.
     let disc_bob = http_raw(
@@ -4175,6 +4381,110 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         )
         .status,
         200
+    );
+
+    // 8. Transition org Owner Alice to ReadOnly while ORG_ACME stays Active ->
+    //    Alice retains GET /api/v1/collaborators (200), but POST /api/v1/visibility
+    //    (HTTP) AND direct `set_repository_visibility_in` are refused (`403` / `AccountReadOnly`)!
+    let alice_acct = AccountNumber::try_new(2).unwrap();
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-alice-ro"),
+            alice_acct,
+            now + 4_000,
+            "org owner read-only check".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let direct_ro_err = id_node
+        .runtime()
+        .block_on(id_node.set_repository_visibility_in(
+            &id_req,
+            &op_session(ALICE, "org-alice-ro-direct-vis"),
+            PRIVATE_REPO,
+            RepositoryVisibility::Public,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(
+            direct_ro_err,
+            RepositoryAccessRefusal::AccountReadOnly(num) if num == alice_acct
+        ),
+        "ReadOnly org owner direct mutation must refuse AccountReadOnly, got {direct_ro_err:?}"
+    );
+    // Also prove canonical admission itself refuses raw `admit_repository_access_durable_in`
+    // for ReadOnly org Owner Alice AND for active non-Owner Member Carol!
+    let cur_ver = id_node
+        .runtime()
+        .block_on(id_node.read_repository_access_in(&id_req, PRIVATE_REPO))
+        .unwrap()
+        .expect("access stream exists")
+        .version;
+    for (actor, key) in [
+        (ALICE, "org-adm-ro-alice-vis"),
+        (CAROL, "org-adm-member-carol-vis"),
+    ] {
+        let (_, adm_out) = id_node
+            .runtime()
+            .block_on(id_node.admit_repository_access_durable_in(
+                &id_req,
+                &op_session(actor, key),
+                &RepositoryAccessCommand {
+                    repository_id: PRIVATE_REPO,
+                    expected_version: ExpectedVersion::Exactly(cur_ver),
+                    action: RepositoryAccessAction::SetVisibility {
+                        visibility: RepositoryVisibility::Public,
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(
+            matches!(
+                adm_out.outcome,
+                DecisionOutcome::Refused {
+                    code: fgit_types::RefusalCode::ProtectedRefTransitionDenied,
+                    ..
+                }
+            ),
+            "canonical admission must refuse {key} with ProtectedRefTransitionDenied, got {:?}",
+            adm_out.outcome
+        );
+    }
+    drop(id_req);
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/collaborators"),
+            Some(&pat_alice),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200,
+        "ReadOnly org owner retains Admin GET /api/v1/collaborators"
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "POST",
+            &format!("{PRIVATE_ROUTE}/api/v1/visibility"),
+            Some(&pat_alice),
+            Some("application/json"),
+            "Idempotency-Key: org-alice-ro-http-vis\r\n",
+            Some("{\"visibility\":\"public\"}"),
+        )
+        .status,
+        403,
+        "ReadOnly org owner must be refused POST /api/v1/visibility"
     );
 
     stop_flag.store(true, Ordering::Release);

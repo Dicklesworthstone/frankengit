@@ -1677,8 +1677,62 @@ impl OneNode {
         Ok((tx, terminal))
     }
 
+    /// Verify that `actor` holds canonical repository `Admin` authority
+    /// (direct canonical owner OR uniquely resolved `OrganisationRole::Owner`
+    /// of the owning `AccountKind::Organisation`) AND that both the owning
+    /// account and `actor`'s own account (if any) currently permit writes.
+    async fn ensure_repository_admin_writable_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+        actor: PrincipalId,
+    ) -> Result<
+        (
+            RepositoryOwnershipSnapshot,
+            Option<RepositoryAccessSnapshot>,
+        ),
+        RepositoryAccessRefusal,
+    > {
+        let ctx = self
+            .read_repository_access_org_context_in(request, repository_id)
+            .await?;
+        let Some(ownership) = ctx.ownership else {
+            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
+        };
+        if !evaluate_repository_access_with_org(
+            Some(&ownership),
+            ctx.access.as_ref(),
+            ctx.owner_organisation.as_ref(),
+            Some(actor),
+            AccessRequirement::Admin,
+        )
+        .is_allowed()
+        {
+            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+                repository_id,
+                principal: actor,
+            });
+        }
+        if let Some(ref owner_account) = ctx.owner_account {
+            check_account_writable_for_repo_access(owner_account)?;
+        }
+        if ctx.deleted_principals.contains(&actor) || ctx.write_blocked_principals.contains(&actor)
+        {
+            if let Some(caller_account) = self.read_account_by_principal_in(request, actor).await? {
+                check_account_writable_for_repo_access(&caller_account)?;
+            } else {
+                return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+                    repository_id,
+                    principal: actor,
+                });
+            }
+        }
+        Ok((ownership, ctx.access))
+    }
+
     /// Set a repository's canonical visibility (`private` or `public`).
-    /// Strictly owner-only; checked both here and inside canonical admission.
+    /// Strictly owner-only (or active `OrganisationRole::Owner` of the owning
+    /// organisation); checked both here and inside canonical admission.
     pub async fn set_repository_visibility_in(
         &self,
         request: &NodeRequestContext,
@@ -1694,24 +1748,13 @@ impl OneNode {
                 .ok_or(RepositoryAccessRefusal::Transport(Box::new(
                     NodeReceiveTransportRefusal::Unauthenticated,
                 )))?;
-        let (ownership, current) = self
-            .read_repository_access_context_in(request, repository_id)
-            .await?;
-        let Some(ownership) = ownership else {
-            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
-        };
-        if authenticated.principal_id() != ownership.owner_principal {
-            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+        let (_ownership, current) = self
+            .ensure_repository_admin_writable_in(
+                request,
                 repository_id,
-                principal: authenticated.principal_id(),
-            });
-        }
-        if let Some(owner_account) = self
-            .read_account_in(request, ownership.owner_account)
-            .await?
-        {
-            check_account_writable_for_repo_access(&owner_account)?;
-        }
+                authenticated.principal_id(),
+            )
+            .await?;
         let expected = resolve_expected_access_version(
             repository_id,
             current.as_ref().map(|snap| snap.version),
@@ -1728,7 +1771,8 @@ impl OneNode {
     }
 
     /// Grant or update a named collaborator account's canonical access on a
-    /// repository. Strictly owner-only.
+    /// repository. Strictly owner-only (or active `OrganisationRole::Owner` of
+    /// the owning organisation).
     pub async fn grant_repository_collaborator_in(
         &self,
         request: &NodeRequestContext,
@@ -1746,23 +1790,12 @@ impl OneNode {
                     NodeReceiveTransportRefusal::Unauthenticated,
                 )))?;
         let (ownership, current) = self
-            .read_repository_access_context_in(request, repository_id)
-            .await?;
-        let Some(ownership) = ownership else {
-            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
-        };
-        if authenticated.principal_id() != ownership.owner_principal {
-            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+            .ensure_repository_admin_writable_in(
+                request,
                 repository_id,
-                principal: authenticated.principal_id(),
-            });
-        }
-        if let Some(owner_account) = self
-            .read_account_in(request, ownership.owner_account)
-            .await?
-        {
-            check_account_writable_for_repo_access(&owner_account)?;
-        }
+                authenticated.principal_id(),
+            )
+            .await?;
         if collaborator_account == ownership.owner_account {
             return Err(RepositoryAccessRefusal::CannotGrantOwnerAsCollaborator {
                 repository_id,
@@ -1794,7 +1827,8 @@ impl OneNode {
     }
 
     /// Revoke an active collaborator account's canonical access on a repository.
-    /// Strictly owner-only; takes effect on the very next request across every
+    /// Strictly owner-only (or active `OrganisationRole::Owner` of the owning
+    /// organisation); takes effect on the very next request across every
     /// surface (Git HTTP/SSH, UI, search, native APIs, events, and sponsored
     /// agent credentials).
     pub async fn revoke_repository_collaborator_in(
@@ -1812,24 +1846,13 @@ impl OneNode {
                 .ok_or(RepositoryAccessRefusal::Transport(Box::new(
                     NodeReceiveTransportRefusal::Unauthenticated,
                 )))?;
-        let (ownership, current) = self
-            .read_repository_access_context_in(request, repository_id)
-            .await?;
-        let Some(ownership) = ownership else {
-            return Err(RepositoryAccessRefusal::RepositoryNotOwned(repository_id));
-        };
-        if authenticated.principal_id() != ownership.owner_principal {
-            return Err(RepositoryAccessRefusal::NotRepositoryOwner {
+        let (_ownership, current) = self
+            .ensure_repository_admin_writable_in(
+                request,
                 repository_id,
-                principal: authenticated.principal_id(),
-            });
-        }
-        if let Some(owner_account) = self
-            .read_account_in(request, ownership.owner_account)
-            .await?
-        {
-            check_account_writable_for_repo_access(&owner_account)?;
-        }
+                authenticated.principal_id(),
+            )
+            .await?;
         let Some(current) = current else {
             return Err(RepositoryAccessRefusal::CollaboratorNotFound {
                 repository_id,
