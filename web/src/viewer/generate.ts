@@ -64,10 +64,11 @@ import {
 } from "./pages";
 import type { Chrome } from "./shell";
 import { generationRepository, publicPageStore } from "./publication";
+import { pageMetadata } from "./store";
 import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
 
-/** Recheck sources cached before the generator bound every batch to the selected repository. */
-const RENDER_VERSION = 7;
+/** Re-render cached sources whose page metadata could exceed KV limits or split a surrogate pair. */
+const RENDER_VERSION = 8;
 /** Blobs up to this size get a raw copy (KV values may be 25 MiB). */
 const RAW_MAX = 10 * 1024 * 1024;
 
@@ -157,8 +158,7 @@ const generatedAt = new Date().toISOString();
 const base = `/forge/${cfg.slug}`;
 
 async function putPage(page: string, f: Fragment, source?: string) {
-  const metadata: Record<string, string> = { t: f.title.slice(0, 300), b: f.tab };
-  if (f.description) metadata.d = f.description.slice(0, 300);
+  const metadata = pageMetadata(f.title, f.tab, f.description);
   await store.put({ key: await pageKey(scope, page), value: Bun.gzipSync(f.html, { level: 9 }), metadata, source });
 }
 

@@ -112,7 +112,9 @@ Commit pages check the reported first parent and tree IDs against the fetched hi
 
 The generator checks the tenant, repository, incarnation, source head, object format and snapshot token across the [native source reads](../docs/HTTP_SOURCE_API.md). Each history walk checks its own ref name, exact ref bytes and tip. Tree pages must agree on the root and commit. Commit ranges must report the bounds, tree and ordered parents that match the request and original Git bodies. A missing or conflicting coordinate stops publication even if the token matches.
 
-Keep the existing state directory when upgrading. The first run with a version 6 or older manifest rechecks file, raw blob and commit sources. It can reuse unchanged stored bytes. Later runs can again skip rendering pages with unchanged inputs.
+Keep the existing state directory when upgrading. The first run with a version 7 or older manifest rechecks file, raw blob and commit sources. It can reuse unchanged stored bytes. Later runs can again skip rendering pages with unchanged inputs.
+
+Local previews and uploads use the same KV limits. The generator shortens the page title and description to fit 1,024 bytes of JSON metadata, including the tab and escaped characters. The page body retains the original text. A stored value over 25 MiB stops generation before the new frame is published.
 
 The generator writes immutable copies of each page, raw blob, file list and commit prefix list. It publishes the frame last. Its directory selects exactly the entries for that run, including unchanged entries reused from a previous run. Small directories fit in the frame. Larger ones split by the first byte of the logical key's SHA-256 digest, adding at most one directory read per request. A cached frame keeps selecting its original entries. A newer frame omits retired paths even if their bytes remain in storage.
 

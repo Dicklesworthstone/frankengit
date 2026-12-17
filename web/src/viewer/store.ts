@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import { join } from "node:path";
 import type { VisibilityPermitStage } from "../visibility";
 import { INLINE_ENTRIES, type PageIndex, payloadIdentity, payloadKey, SHARD_BYTES, shardKey } from "./keys";
+import type { Tab } from "./shell";
 
 export interface Entry {
   key: string;
@@ -27,7 +28,30 @@ const digest = (e: Entry) => hash(payloadIdentity(hash(e.value), e.metadata));
 /** Upload batches stay well under the API's 10,000 keys and 100 MB per request. */
 const BATCH_KEYS = 5000;
 const BATCH_BYTES = 60 * 1024 * 1024;
+const VALUE_BYTES = 25 * 1024 * 1024;
+const METADATA_BYTES = 1024;
+const metadataBytes = (metadata: object) => Buffer.byteLength(JSON.stringify(metadata));
 const localFile = (dir: string, key: string) => join(dir, createHash("sha256").update(key).digest("hex"));
+
+/** Keep the existing display cap, then fit both fields to KV's serialized UTF-8 budget. */
+export function pageMetadata(title: string, tab: Tab, description?: string) {
+  function clipped(limit: number) {
+    // Slicing between a surrogate pair would change the text on a KV round trip.
+    const prefix = (text: string) => text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "").toWellFormed();
+    return { t: prefix(title), b: tab, ...(description ? { d: prefix(description) } : {}) };
+  }
+  let low = 0;
+  let high = 300;
+  const full = clipped(high);
+  if (metadataBytes(full) <= METADATA_BYTES) return full;
+  // Find the largest common cap that fits, including JSON escapes and the tab.
+  while (low + 1 < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (metadataBytes(clipped(mid)) <= METADATA_BYTES) low = mid;
+    else high = mid;
+  }
+  return clipped(low);
+}
 
 function replaceFile(path: string, value: string | Uint8Array) {
   const tmp = path + ".next";
@@ -151,6 +175,9 @@ export class Store {
   }
 
   async put(e: Entry) {
+    // A preview must not select a payload that an upload would refuse on every retry.
+    if (e.value.byteLength > VALUE_BYTES) throw new RangeError("KV value exceeds 25 MiB");
+    if (e.metadata && metadataBytes(e.metadata) > METADATA_BYTES) throw new RangeError("KV metadata exceeds 1024 bytes");
     const h = digest(e);
     if (!this.pages) return this.queue(e, e.key, h);
     const id = hash(e.key);

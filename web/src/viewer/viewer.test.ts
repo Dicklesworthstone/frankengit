@@ -36,7 +36,7 @@ import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from ".
 import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
 import { commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
-import { Store } from "./store";
+import { pageMetadata, Store } from "./store";
 import { date, type FileDiff, language, languageName, markdown, resolveUrl } from "./render";
 import { viewer } from "./route";
 import {
@@ -2471,6 +2471,43 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("page metadata counts JSON escapes and never splits a Unicode character", () => {
+    const ascii = "x".repeat(300);
+    expect(pageMetadata(ascii + "!", "code", ascii + "!")).toEqual({ t: ascii, b: "code", d: ascii });
+    expect(pageMetadata("x".repeat(299) + "🐙", "code")).toEqual({ t: "x".repeat(299), b: "code" });
+    const exact = "x".repeat(298) + "🐙";
+    expect(pageMetadata(exact, "code").t).toBe(exact);
+    for (const text of ["\u0001".repeat(300), '"\\'.repeat(150), "東京🐙".repeat(80)]) {
+      const meta = pageMetadata(text, "issues", text);
+      expect(meta.t.length).toBeGreaterThan(0);
+      expect(meta.d).toBe(meta.t);
+      expect(text.startsWith(meta.t) && meta.t.isWellFormed()).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(meta))).toBeLessThanOrEqual(1024);
+      const next = meta.t + Array.from(text.slice(meta.t.length))[0];
+      expect(Buffer.byteLength(JSON.stringify({ t: next, b: "issues", d: next }))).toBeGreaterThan(1024);
+    }
+  });
+
+  test("oversize KV entries fail before selection and permit a corrected write to the same key", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-kv-bounds-"));
+    try {
+      const store = new Store(root, { kind: "dir", dir: join(root, "preview") }, 1);
+      store.beginPages("demo");
+      const oversized = new Uint8Array(25 * 1024 * 1024 + 1);
+      const entry = { key: "p:demo:home", value: oversized.subarray(0, -1) };
+      const title = "x".repeat(1016);
+      await expect(store.put({ ...entry, metadata: { t: title + "x" } })).rejects.toThrow("metadata");
+      await expect(store.put({ ...entry, value: oversized })).rejects.toThrow("value");
+      await store.put({ ...entry, metadata: { t: title } });
+      const index = await store.sealPages();
+      await store.close();
+      expect(store.written).toEqual([entry.key]);
+      expect("entries" in index && Object.keys(index.entries)).toEqual([hash(entry.key)]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("incremental preview checks actual bytes and sidecars and recovers after a rejected overwrite", async () => {
     const root = mkdtempSync(join(tmpdir(), "fg-preview-"));
     try {
@@ -2571,7 +2608,9 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("unborn"));
   test("generate.ts end-to-end: one source selection across every reader, manifest upgrade and retry",
     () => exerciseGenerator("coordinates"));
-  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates") {
+  test("generate.ts end-to-end: Unicode commit metadata fits KV without shortening the commit page",
+    () => exerciseGenerator("metadata"));
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates" | "metadata") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -2592,9 +2631,10 @@ describe("native Forge Source API viewer client", () => {
     // A valid mirror is a trap: a missing native source API must refuse even when Git could read it.
     const workRepo = join(dir, "work");
     const bareMirror = join(dir, "mirror.git");
+    const subject = scenario === "metadata" ? "界".repeat(299) + "🐙 end" : "Initial commit #7";
     const gitEnv = {
       ...process.env,
-      GIT_AUTHOR_NAME: "Ada",
+      GIT_AUTHOR_NAME: scenario === "metadata" ? "名".repeat(280) : "Ada",
       GIT_AUTHOR_EMAIL: "ada@example.com",
       GIT_COMMITTER_NAME: "Ada",
       GIT_COMMITTER_EMAIL: "ada@example.com",
@@ -2620,7 +2660,7 @@ describe("native Forge Source API viewer client", () => {
         Buffer.from(`100644 ${oid}\t`), Buffer.from(byteName, "hex"), Buffer.of(0),
       ]));
     }
-    runGit(workRepo, ["commit", "-m", "Initial commit #7"]);
+    runGit(workRepo, ["commit", "-m", subject]);
     const rootOid = runGit(workRepo, ["rev-parse", "HEAD"]);
     const treeOid = runGit(workRepo, ["rev-parse", "HEAD^{tree}"]);
     // No other ref names these commits. The third parent shares history with the second.
@@ -2938,6 +2978,41 @@ describe("native Forge Source API viewer client", () => {
       );
       const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
       expect(r1.exitCode, r1.stderr).toBe(0);
+      if (scenario === "metadata") {
+        const frame = JSON.parse(readFileSync(join(nativeOut, hash(chromeKey("demo"))), "utf8"));
+        const scope = repositoryScope("demo", repositoryId);
+        const path = "commit/" + tipOid;
+        const id = hash(await pageKey(scope, path));
+        const key = `v:${scope}:${id}:${frame.pageIndex.entries[id]}`;
+        const pages = dirKv(nativeOut);
+        const { metadata } = await pages.getWithMetadata(key);
+        expect(Buffer.byteLength(JSON.stringify(metadata))).toBeLessThanOrEqual(1024);
+        expect(metadata.b).toBe("commits");
+        expect(metadata.t).toMatch(/^界+$/);
+        expect(metadata.d).toMatch(new RegExp(`^Commit ${tipOid} by 名+$`));
+        const url = new URL("https://example.invalid/forge/demo/" + path);
+        const response = await viewer(new Request(url), {
+          FORGE_TOKEN: "test-read-token", FORGE_ORIGIN: frame.repository.origin,
+          FORGE_REPOSITORIES: { demo: { route: "/repo.git", repositoryId } }, PAGES: pages,
+        }, url);
+        expect(response?.status).toBe(200);
+        const html = await response!.text();
+        expect(html).toContain("<title>" + metadata.t + " · ");
+        expect(html).toContain(subject);
+        expect(html).toContain(gitEnv.GIT_AUTHOR_NAME);
+
+        const manifest = join(dir, "state-native", "manifest-local.json");
+        const stored = JSON.parse(readFileSync(manifest, "utf8"));
+        writeFileSync(manifest, JSON.stringify({ ...stored, version: 7 }));
+        const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
+        const upgrade = await run();
+        expect(upgrade.exitCode, upgrade.stderr).toBe(0);
+        expect(upgrade.stdout).toContain("1 commit pages to render (0 unchanged)");
+        const repeat = await run();
+        expect(repeat.exitCode, repeat.stderr).toBe(0);
+        expect(repeat.stdout).toContain("0 commit pages to render (1 unchanged)");
+        return;
+      }
       if (scenario === "merges") {
         const { inner, shared, side, other } = merge!;
         expect(starts).toEqual([tipOid, side, other, inner]);
