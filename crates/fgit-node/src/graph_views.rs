@@ -2572,7 +2572,7 @@ async fn evaluate_graph_access_on_store(
     .await
     .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
 
-    if let Some(caller) = principal {
+    let caller_accounts = if let Some(caller) = principal {
         let deprovisioned = principal_lifecycle::read_snapshot_at(
             store,
             request.authority(),
@@ -2586,22 +2586,40 @@ async fn evaluate_graph_access_on_store(
         if deprovisioned {
             return Err(GraphViewRefusal::Unauthorized);
         }
-    }
+        let all_accounts = accounts::read_all_at(store, request.authority(), basis, &cancelled)
+            .await
+            .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
+        if all_accounts
+            .iter()
+            .any(|acc| acc.principal == caller && acc.lifecycle.is_deleted())
+        {
+            return Err(GraphViewRefusal::Unauthorized);
+        }
+        Some(all_accounts)
+    } else {
+        None
+    };
 
     let Some(owner) = owner else {
         // Standalone unowned repository: surface-level launch/transport read grant governs.
         return Ok(());
     };
 
-    let owner_account = accounts::read_snapshot_at(
-        store,
-        request.authority(),
-        basis,
-        owner.owner_account,
-        &cancelled,
-    )
-    .await
-    .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?;
+    let owner_account = if let Some(all_accounts) = caller_accounts {
+        all_accounts
+            .into_iter()
+            .find(|acc| acc.number == owner.owner_account)
+    } else {
+        accounts::read_snapshot_at(
+            store,
+            request.authority(),
+            basis,
+            owner.owner_account,
+            &cancelled,
+        )
+        .await
+        .map_err(|err| GraphViewRefusal::AuthorityUnavailable(err.to_string()))?
+    };
     if owner_account
         .as_ref()
         .is_some_and(|acc| acc.lifecycle.is_deleted())

@@ -732,6 +732,8 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
     admit_acct(1, ORG_ACME, AccountKind::Organisation, "acme", "acct-org");
     admit_acct(2, ALICE, AccountKind::Human, "alice", "acct-alice");
     admit_acct(3, BOB, AccountKind::Human, "bob", "acct-bob");
+    let carol = PrincipalId::from_bytes([0x06; 16]);
+    admit_acct(4, carol, AccountKind::Human, "carol", "acct-carol");
 
     let (_, t_org) = id_node
         .runtime()
@@ -769,6 +771,24 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
         ))
         .expect("add bob");
     assert!(matches!(t_bob.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, t_carol) = id_node
+        .runtime()
+        .block_on(id_node.admit_organisation_durable_in(
+            &id_req,
+            &op_session(ALICE, "org-add-carol"),
+            &OrganisationCommand {
+                number: OrganisationNumber::try_new(1).expect("org 1"),
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap()),
+                action: OrganisationAction::AddMember {
+                    principal: carol,
+                    role: OrganisationRole::Member,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .expect("add carol");
+    assert!(matches!(t_carol.outcome, DecisionOutcome::Committed { .. }));
 
     let (_, t_own) = id_node
         .runtime()
@@ -1050,7 +1070,69 @@ fn pre_disclosure_authorization_org_membership_and_hidden_ref_filtering() {
         )),
         Err(GraphViewRefusal::Unauthorized)
     ));
-    // Permitted twin: active owner Alice still succeeds!
+    // Permitted twin: active owner Alice and active org member Carol still succeed!
+    assert!(
+        node.runtime()
+            .block_on(node.read_graph_view_in(
+                &req,
+                &GraphViewRequest::new(GraphViewKind::ObjectClosure, Some(ALICE))
+            ))
+            .is_ok()
+    );
+    assert!(
+        node.runtime()
+            .block_on(node.read_graph_view_in(
+                &req,
+                &GraphViewRequest::new(GraphViewKind::ObjectClosure, Some(carol))
+            ))
+            .is_ok()
+    );
+
+    // Deleting Carol's account (WITHOUT deprovisioning Carol) must also
+    // immediately refuse graph views with Unauthorized, even though Carol
+    // remains listed in org.members and the owning org account is still Active.
+    let now = 1_700_000_000_u64;
+    let (_, carol_close) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &op_session(carol, "close-carol"),
+            AccountNumber::try_new(4).expect("acct 4"),
+            now,
+            now + 60,
+            60,
+            "close carol account".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .expect("close carol");
+    assert!(matches!(
+        carol_close.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, carol_delete) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &op_session(ADMIN, "delete-carol"),
+            AccountNumber::try_new(4).expect("acct 4"),
+            now + 61,
+            fgit_crypto::sha256_digest(b"carol deleted retention root"),
+            "delete carol account".to_owned(),
+            AdmissionLimits::default(),
+        ))
+        .expect("delete carol");
+    assert!(matches!(
+        carol_delete.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    assert!(matches!(
+        node.runtime().block_on(node.read_graph_view_in(
+            &req,
+            &GraphViewRequest::new(GraphViewKind::ObjectClosure, Some(carol))
+        )),
+        Err(GraphViewRefusal::Unauthorized)
+    ));
+    // Permitted twin: active owner Alice still succeeds after Carol's deletion.
     assert!(
         node.runtime()
             .block_on(node.read_graph_view_in(
