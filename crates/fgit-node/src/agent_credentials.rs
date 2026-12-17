@@ -16,18 +16,26 @@ use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
 use crate::{LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode};
 use fgit_admission::evidence::{AdmissionAuthentication, AgentAuthentication};
 use fgit_admission::merge::native::agent_credentials::{self as ledger, AgentCredentialState};
-use fgit_admission::merge::native::{repository_access, repository_ownership};
-use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
-use fgit_agent::{AuthorityReadReceipt, ClassSet, IntentRun, LogicalTime, OperationClass, RunId};
-use fgit_authority::{IdempotencyKey, OutcomeLookup, TerminalOutcome};
-use fgit_crypto::sha256_digest;
-use fgit_forge::event::repository_access::{
-    AccessDecision, AccessRequirement, evaluate_repository_access,
+use fgit_admission::merge::native::{
+    accounts, organisations, repository_access, repository_ownership,
 };
+use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits, PublicationBasis};
+use fgit_agent::{AuthorityReadReceipt, ClassSet, IntentRun, LogicalTime, OperationClass, RunId};
+use fgit_authority::{
+    AsyncAuthorityStore, FsqliteAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup,
+    TerminalOutcome, authority_head_identity,
+};
+use fgit_crypto::sha256_digest;
+use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
+use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
+use fgit_forge::event::repository_access::{
+    AccessDecision, AccessRequirement, RepositoryAccessSnapshot, evaluate_repository_access,
+};
+use fgit_forge::event::repository_ownership::RepositoryOwnershipSnapshot;
 use fgit_graph::lexical::LexicalNamespace;
 use fgit_identity::agent::{AgentCredentialCommand, AgentCredentialId};
 use fgit_resource::{ResourceVector, algebra::Grade};
-use fgit_types::{PrincipalId, RefusalCode, TxId};
+use fgit_types::{PrincipalId, RefusalCode, RepositoryId, TxId};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const TOKEN_PREFIX: &str = "fgagent_";
@@ -270,41 +278,13 @@ impl OneNode {
         {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
-        let ownership = repository_ownership::read_snapshot_at(
-            &self.authority,
-            request.authority(),
+        Box::pin(self.enforce_agent_access_and_lifecycle_in(
+            request,
             selected.basis(),
-            self.repository_id,
-            &|| !request.is_live(),
-        )
-        .await
-        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-        let access = repository_access::read_snapshot_at(
-            &self.authority,
-            request.authority(),
-            selected.basis(),
-            self.repository_id,
-            &|| !request.is_live(),
-        )
-        .await
-        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-        match evaluate_repository_access(
-            ownership.as_ref(),
-            access.as_ref(),
-            Some(state.grant.sponsor),
-            agent_operation_access_requirement(operation),
-        ) {
-            AccessDecision::Uncontrolled
-            | AccessDecision::AllowOwner
-            | AccessDecision::AllowCollaborator(_)
-            | AccessDecision::AllowPublicRead => {}
-            AccessDecision::DenyPrivate => {
-                return Err(NodeReceiveTransportRefusal::Unauthenticated);
-            }
-            AccessDecision::DenyUnauthenticated | AccessDecision::DenyInsufficientPermission => {
-                return Err(refused(RefusalCode::CapabilityScopeViolation));
-            }
-        }
+            state.grant.sponsor,
+            operation,
+        ))
+        .await?;
         let expiry = now
             .saturating_add(MAX_REQUEST_SECONDS)
             .min(state.grant.expires_at);
@@ -483,7 +463,293 @@ impl OneNode {
         {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
+        if Box::pin(self.is_agent_sponsor_account_deleted_in(
+            request,
+            selected.basis(),
+            state.grant.sponsor,
+        ))
+        .await?
+        {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
         Ok(state.grant.sponsor)
+    }
+
+    async fn read_configured_identity_agent_context_in(
+        &self,
+        request: &NodeRequestContext,
+        sponsor: PrincipalId,
+    ) -> Result<Option<AgentAccessContext>, NodeReceiveTransportRefusal> {
+        let Some(id_cfg) = self.service_config.identity_authority() else {
+            return Ok(None);
+        };
+        if id_cfg.tenant_id != self.tenant_id {
+            return Err(refused(RefusalCode::DurabilityProfileUnavailable));
+        }
+        let id_node_cfg = id_cfg.to_node_config();
+        let id_db_path = crate::authority_database_path(&id_cfg.storage_root)
+            .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+        let id_head_key = crate::head_key(id_cfg.repository_id)
+            .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+        let mut id_store = FsqliteAuthorityStore::open(
+            request.authority(),
+            id_db_path,
+            id_node_cfg.store_instance,
+            id_node_cfg.authority_limits,
+        )
+        .await
+        .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+        let outcome = async {
+            let HeadRead::Present(receipt) =
+                AsyncAuthorityStore::read_head(&id_store, request.authority(), &id_head_key)
+                    .await
+                    .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?
+            else {
+                return Err(refused(RefusalCode::DurabilityProfileUnavailable));
+            };
+            let current = AsyncAuthorityStore::authenticate_head_receipt(
+                &id_store,
+                request.authority(),
+                &receipt,
+            )
+            .await
+            .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+            let body = current
+                .body()
+                .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+            let head_id = authority_head_identity(&body)
+                .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?;
+            let id_basis = PublicationBasis::new(head_id, body);
+            read_agent_access_context_on_store(
+                &id_store,
+                request,
+                &id_basis,
+                self.repository_id,
+                sponsor,
+            )
+            .await
+        }
+        .await;
+        let _ = id_store.close(request.authority()).await;
+        outcome.map(Some)
+    }
+
+    async fn is_agent_sponsor_account_deleted_in(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        sponsor: PrincipalId,
+    ) -> Result<bool, NodeReceiveTransportRefusal> {
+        let local_accounts =
+            accounts::read_all_at(&self.authority, request.authority(), basis, &|| {
+                !request.is_live()
+            })
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        if local_accounts
+            .iter()
+            .any(|acc| acc.principal == sponsor && acc.lifecycle.is_deleted())
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .read_configured_identity_agent_context_in(request, sponsor)
+            .await?
+            .is_some_and(|ctx| ctx.sponsor_deleted))
+    }
+
+    async fn enforce_agent_access_and_lifecycle_in(
+        &self,
+        request: &NodeRequestContext,
+        basis: &PublicationBasis,
+        sponsor: PrincipalId,
+        operation: u32,
+    ) -> Result<(), NodeReceiveTransportRefusal> {
+        let local_ctx = read_agent_access_context_on_store(
+            &self.authority,
+            request,
+            basis,
+            self.repository_id,
+            sponsor,
+        )
+        .await?;
+        let id_ctx = self
+            .read_configured_identity_agent_context_in(request, sponsor)
+            .await?;
+
+        let sponsor_deleted =
+            local_ctx.sponsor_deleted || id_ctx.as_ref().is_some_and(|ctx| ctx.sponsor_deleted);
+        let sponsor_write_blocked = local_ctx.sponsor_write_blocked
+            || id_ctx.as_ref().is_some_and(|ctx| ctx.sponsor_write_blocked);
+
+        let (ownership, access, owner_account, owner_org_role) = match id_ctx {
+            Some(id) if id.ownership.is_some() || id.access.is_some() => {
+                (id.ownership, id.access, id.owner_account, id.owner_org_role)
+            }
+            _ => (
+                local_ctx.ownership,
+                local_ctx.access,
+                local_ctx.owner_account,
+                local_ctx.owner_org_role,
+            ),
+        };
+
+        let requirement = agent_operation_access_requirement(operation);
+        // Evaluate private-repository access BEFORE lifecycle state so
+        // unauthorized callers never gain a private-repository existence oracle.
+        match evaluate_repository_access(
+            ownership.as_ref(),
+            access.as_ref(),
+            Some(sponsor),
+            requirement,
+        ) {
+            AccessDecision::Uncontrolled
+            | AccessDecision::AllowOwner
+            | AccessDecision::AllowCollaborator(_)
+            | AccessDecision::AllowPublicRead => {}
+            AccessDecision::DenyPrivate => {
+                if !org_role_permits_agent_access(owner_org_role, requirement) {
+                    if owner_org_role.is_some() {
+                        return Err(refused(RefusalCode::CapabilityScopeViolation));
+                    }
+                    return Err(NodeReceiveTransportRefusal::Unauthenticated);
+                }
+            }
+            AccessDecision::DenyUnauthenticated | AccessDecision::DenyInsufficientPermission => {
+                if !org_role_permits_agent_access(owner_org_role, requirement) {
+                    return Err(refused(RefusalCode::CapabilityScopeViolation));
+                }
+            }
+        }
+
+        let owner_deleted = owner_account
+            .as_ref()
+            .is_some_and(|acc| acc.lifecycle.is_deleted());
+        if owner_deleted || sponsor_deleted {
+            return Err(NodeReceiveTransportRefusal::Unauthenticated);
+        }
+        let owner_write_blocked = owner_account
+            .as_ref()
+            .is_some_and(|acc| !acc.lifecycle.permits_writes());
+        if requirement == AccessRequirement::Write && (owner_write_blocked || sponsor_write_blocked)
+        {
+            return Err(refused(RefusalCode::CapabilityScopeViolation));
+        }
+        Ok(())
+    }
+}
+
+struct AgentAccessContext {
+    ownership: Option<RepositoryOwnershipSnapshot>,
+    access: Option<RepositoryAccessSnapshot>,
+    owner_account: Option<AccountSnapshot>,
+    owner_org_role: Option<OrganisationRole>,
+    sponsor_deleted: bool,
+    sponsor_write_blocked: bool,
+}
+
+async fn read_agent_access_context_on_store(
+    store: &FsqliteAuthorityStore,
+    request: &NodeRequestContext,
+    basis: &PublicationBasis,
+    repository_id: RepositoryId,
+    sponsor: PrincipalId,
+) -> Result<AgentAccessContext, NodeReceiveTransportRefusal> {
+    let cancelled = || !request.is_live();
+    let ownership = repository_ownership::read_snapshot_at(
+        store,
+        request.authority(),
+        basis,
+        repository_id,
+        &cancelled,
+    )
+    .await
+    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+    let access = repository_access::read_snapshot_at(
+        store,
+        request.authority(),
+        basis,
+        repository_id,
+        &cancelled,
+    )
+    .await
+    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+    let all_accounts = accounts::read_all_at(store, request.authority(), basis, &cancelled)
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+    let owner_account = ownership.as_ref().and_then(|own| {
+        all_accounts
+            .iter()
+            .find(|acc| acc.number == own.owner_account)
+            .cloned()
+    });
+    let sponsor_deleted = all_accounts
+        .iter()
+        .any(|acc| acc.principal == sponsor && acc.lifecycle.is_deleted());
+    let sponsor_write_blocked = all_accounts
+        .iter()
+        .any(|acc| acc.principal == sponsor && !acc.lifecycle.permits_writes());
+    let owner_org_role = if let Some(ref owner_acc) = owner_account
+        && owner_acc.kind == AccountKind::Organisation
+    {
+        let orgs = organisations::read_all_at(store, request.authority(), basis, &cancelled)
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        resolve_owner_org_for_agent(owner_acc, &orgs)
+            .and_then(|org| org.members.get(&sponsor).copied())
+    } else {
+        None
+    };
+    Ok(AgentAccessContext {
+        ownership,
+        access,
+        owner_account,
+        owner_org_role,
+        sponsor_deleted,
+        sponsor_write_blocked,
+    })
+}
+
+fn resolve_owner_org_for_agent<'a>(
+    owner_account: &AccountSnapshot,
+    all_organisations: &'a [OrganisationSnapshot],
+) -> Option<&'a OrganisationSnapshot> {
+    if owner_account.kind != AccountKind::Organisation {
+        return None;
+    }
+    if let AccountIdentityKey::OperatorHandle { handle } = &owner_account.identity {
+        let matches: Vec<&OrganisationSnapshot> = all_organisations
+            .iter()
+            .filter(|org| org.slug == *handle)
+            .collect();
+        match matches.as_slice() {
+            [org] => return Some(org),
+            [] => {}
+            _ => return None,
+        }
+    }
+    let principal_matches: Vec<&OrganisationSnapshot> = all_organisations
+        .iter()
+        .filter(|org| org.members.get(&owner_account.principal) == Some(&OrganisationRole::Owner))
+        .collect();
+    match principal_matches.as_slice() {
+        [org] => Some(org),
+        _ => None,
+    }
+}
+
+const fn org_role_permits_agent_access(
+    role: Option<OrganisationRole>,
+    requirement: AccessRequirement,
+) -> bool {
+    match requirement {
+        AccessRequirement::Read => role.is_some(),
+        AccessRequirement::Write | AccessRequirement::Admin => {
+            matches!(
+                role,
+                Some(OrganisationRole::Owner | OrganisationRole::Maintainer)
+            )
+        }
     }
 }
 
