@@ -2591,7 +2591,8 @@ impl OneNode {
     ///
     /// Preserves all canonical token scopes (including `source-*` and
     /// `milestones-*`) and exact per-token `expires_at` (`never` or
-    /// `expires:<unix_secs>`), enforcing the exact same ownership and
+    /// `expires:<unix_secs>`), enforcing the exact same ownership,
+    /// organisation-membership, collaborator, account-lifecycle, and
     /// administrator authorization rules as live canonical authentication.
     /// Regenerating from the same canonical head produces byte-identical grants.
     pub async fn render_http_credentials_v4_in(
@@ -2612,7 +2613,7 @@ impl OneNode {
         .await
         .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
 
-        let allowed_owner: Option<PrincipalId> = repository_ownership::read_snapshot_at(
+        let ownership = repository_ownership::read_snapshot_at(
             &self.authority,
             request.authority(),
             &basis,
@@ -2620,8 +2621,16 @@ impl OneNode {
             &|| checkpoint(request).is_err(),
         )
         .await
-        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
-        .map(|snap| snap.owner_principal);
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            target_repository,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
         let admins: BTreeSet<PrincipalId> = if target_repository == self.repository_id {
             fgit_admission::merge::native::protection::read_at(
                 &self.authority,
@@ -2648,16 +2657,35 @@ impl OneNode {
             .filter(|acc| acc.lifecycle.is_deleted())
             .map(|acc| acc.principal)
             .collect();
-        let owner_lifecycle = allowed_owner.and_then(|owner_p| {
+        let write_blocked_principals: BTreeSet<PrincipalId> = all_accounts
+            .iter()
+            .filter(|acc| !acc.lifecycle.permits_writes())
+            .map(|acc| acc.principal)
+            .collect();
+        let owner_account = ownership.as_ref().and_then(|own| {
             all_accounts
                 .iter()
-                .find(|acc| acc.principal == owner_p)
-                .map(|acc| &acc.lifecycle)
+                .find(|acc| acc.number == own.owner_account)
         });
-        let owner_is_deleted = owner_lifecycle.is_some_and(AccountLifecycleState::is_deleted);
-        let owner_read_only = owner_lifecycle.is_some_and(|l| !l.permits_writes());
+        let all_organisations =
+            if owner_account.is_some_and(|acc| acc.kind == AccountKind::Organisation) {
+                organisations::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+            } else {
+                Vec::new()
+            };
+        let owner_organisation = match owner_account {
+            Some(acc) => resolve_owner_organisation(acc, &all_organisations)
+                .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?,
+            None => None,
+        };
+        let owner_is_deleted = owner_account.is_some_and(|acc| acc.lifecycle.is_deleted());
+        let owner_read_only = owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes());
         let account_principals: BTreeSet<PrincipalId> =
-            if target_repository == self.repository_id && allowed_owner.is_none() {
+            if target_repository == self.repository_id && ownership.is_none() {
                 all_accounts.iter().map(|acc| acc.principal).collect()
             } else {
                 BTreeSet::new()
@@ -2677,20 +2705,43 @@ impl OneNode {
             {
                 continue;
             }
-            if target_repository != self.repository_id {
-                if allowed_owner != Some(token.principal) {
-                    continue;
+            let grant_read_only = match evaluate_repository_access_with_org(
+                ownership.as_ref(),
+                access.as_ref(),
+                owner_organisation,
+                Some(token.principal),
+                AccessRequirement::Read,
+            ) {
+                AccessDecision::AllowOwner
+                | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => false,
+                AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => true,
+                AccessDecision::AllowPublicRead
+                | AccessDecision::DenyPrivate
+                | AccessDecision::DenyUnauthenticated
+                | AccessDecision::DenyInsufficientPermission => {
+                    if target_repository == self.repository_id && admins.contains(&token.principal)
+                    {
+                        false
+                    } else {
+                        continue;
+                    }
                 }
-            } else if let Some(owner_principal) = allowed_owner {
-                if owner_principal != token.principal && !admins.contains(&token.principal) {
-                    continue;
+                AccessDecision::Uncontrolled => {
+                    if target_repository != self.repository_id {
+                        continue;
+                    }
+                    if account_principals.contains(&token.principal)
+                        && !admins.contains(&token.principal)
+                    {
+                        continue;
+                    }
+                    false
                 }
-            } else if account_principals.contains(&token.principal)
-                && !admins.contains(&token.principal)
-            {
-                continue;
-            }
-            let effective_token_scopes = if owner_read_only {
+            };
+            let effective_read_only = grant_read_only
+                || owner_read_only
+                || write_blocked_principals.contains(&token.principal);
+            let effective_token_scopes = if effective_read_only {
                 attenuate_scopes_to_read_only(&token.scopes)
             } else {
                 token.scopes.clone()
@@ -2705,7 +2756,7 @@ impl OneNode {
             if ordered_scopes.is_empty() {
                 continue;
             }
-            let ref_scope = if owner_read_only {
+            let ref_scope = if effective_read_only {
                 "none"
             } else if token.ref_scope_spec.is_empty() {
                 "all"
@@ -2737,11 +2788,14 @@ impl OneNode {
     }
 
     /// Deterministically render a `frankengit-ssh-deploy-keys-v2` file from
-    /// canonical account SSH keys (for the repository's canonical owner) and
-    /// canonical repository deploy keys (when `target_repository ==
-    /// self.repository_id`).
+    /// canonical account SSH keys (for the repository's canonical owner,
+    /// owning organisation members, and explicit collaborators) and canonical
+    /// repository deploy keys (when `target_repository == self.repository_id`).
     ///
-    /// Regenerating from the same canonical head produces byte-identical grants.
+    /// Enforces owner and principal account lifecycle (`ReadOnly`/`Closing` ->
+    /// `read`, `Deleted` -> omitted), deprovisioning, and revoked-key
+    /// non-shadowing. Regenerating from the same canonical head produces
+    /// byte-identical grants.
     pub async fn render_ssh_deploy_keys_v2_in(
         &self,
         request: &NodeRequestContext,
@@ -2755,7 +2809,7 @@ impl OneNode {
             .await
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
 
-        let allowed_account: Option<AccountNumber> = repository_ownership::read_snapshot_at(
+        let ownership = repository_ownership::read_snapshot_at(
             &self.authority,
             request.authority(),
             &basis,
@@ -2763,44 +2817,103 @@ impl OneNode {
             &|| checkpoint(request).is_err(),
         )
         .await
-        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
-        .map(|snap| snap.owner_account);
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            target_repository,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let deleted_principals: BTreeSet<PrincipalId> = all_accounts
+            .iter()
+            .filter(|acc| acc.lifecycle.is_deleted())
+            .map(|acc| acc.principal)
+            .collect();
+        let write_blocked_principals: BTreeSet<PrincipalId> = all_accounts
+            .iter()
+            .filter(|acc| !acc.lifecycle.permits_writes())
+            .map(|acc| acc.principal)
+            .collect();
+        let owner_account = ownership.as_ref().and_then(|own| {
+            all_accounts
+                .iter()
+                .find(|acc| acc.number == own.owner_account)
+        });
+        let all_organisations =
+            if owner_account.is_some_and(|acc| acc.kind == AccountKind::Organisation) {
+                organisations::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+            } else {
+                Vec::new()
+            };
+        let owner_organisation = match owner_account {
+            Some(acc) => resolve_owner_organisation(acc, &all_organisations)
+                .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?,
+            None => None,
+        };
+        let owner_deleted = owner_account.is_some_and(|acc| acc.lifecycle.is_deleted());
+        let owner_read_only = owner_account.is_some_and(|acc| !acc.lifecycle.permits_writes());
 
         let mut rows = BTreeMap::<[u8; 32], String>::new();
-        let mut owner_revoked_keys = BTreeSet::<[u8; 32]>::new();
-        let mut owner_deleted = false;
-        let mut owner_read_only = false;
+        let mut blocked_keys = BTreeSet::<[u8; 32]>::new();
         for account in &all_accounts {
-            if allowed_account != Some(account.number) {
-                continue;
-            }
-            if account.lifecycle.is_deleted() {
-                owner_deleted = true;
-                for key in account.ssh_keys.values() {
-                    owner_revoked_keys.insert(key.public_key);
-                }
-                continue;
-            }
-            if self
-                .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[account.principal])
-                .await?
+            let grant_write = match evaluate_repository_access_with_org(
+                ownership.as_ref(),
+                access.as_ref(),
+                owner_organisation,
+                Some(account.principal),
+                AccessRequirement::Read,
+            ) {
+                AccessDecision::AllowOwner
+                | AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => true,
+                AccessDecision::AllowCollaborator(CollaboratorPermission::Read) => false,
+                AccessDecision::AllowPublicRead
+                | AccessDecision::DenyPrivate
+                | AccessDecision::DenyUnauthenticated
+                | AccessDecision::DenyInsufficientPermission
+                | AccessDecision::Uncontrolled => continue,
+            };
+            if owner_deleted
+                || account.lifecycle.is_deleted()
+                || self
+                    .is_any_principal_deprovisioned_at_basis_in(
+                        request,
+                        &basis,
+                        &[account.principal],
+                    )
+                    .await?
             {
                 for key in account.ssh_keys.values() {
-                    owner_revoked_keys.insert(key.public_key);
+                    blocked_keys.insert(key.public_key);
+                    rows.remove(&key.public_key);
                 }
                 continue;
             }
-            if !account.lifecycle.permits_writes() {
-                owner_read_only = true;
-            }
-            let ssh_scopes = if account.lifecycle.permits_writes() {
-                "read,write"
-            } else {
-                "read"
-            };
+            let ssh_scopes =
+                if grant_write && !owner_read_only && account.lifecycle.permits_writes() {
+                    "read,write"
+                } else {
+                    "read"
+                };
             for key in account.ssh_keys.values() {
                 if !key.is_active() {
-                    owner_revoked_keys.insert(key.public_key);
+                    blocked_keys.insert(key.public_key);
+                    rows.remove(&key.public_key);
+                    continue;
+                }
+                if blocked_keys.contains(&key.public_key) {
+                    continue;
+                }
+                if rows.contains_key(&key.public_key) {
+                    // Fail closed on duplicate active key across eligible accounts.
+                    rows.remove(&key.public_key);
+                    blocked_keys.insert(key.public_key);
                     continue;
                 }
                 rows.insert(
@@ -2826,7 +2939,8 @@ impl OneNode {
             for dk in deploy_keys {
                 if !dk.is_active()
                     || rows.contains_key(&dk.public_key)
-                    || owner_revoked_keys.contains(&dk.public_key)
+                    || blocked_keys.contains(&dk.public_key)
+                    || deleted_principals.contains(&dk.principal)
                 {
                     continue;
                 }
@@ -2836,11 +2950,13 @@ impl OneNode {
                 {
                     continue;
                 }
+                let write_blocked =
+                    owner_read_only || write_blocked_principals.contains(&dk.principal);
                 let mut scopes = Vec::with_capacity(2);
                 if (dk.scope_bits & DEPLOY_KEY_SCOPE_READ) != 0 {
                     scopes.push("read");
                 }
-                if !owner_read_only && (dk.scope_bits & DEPLOY_KEY_SCOPE_WRITE) != 0 {
+                if !write_blocked && (dk.scope_bits & DEPLOY_KEY_SCOPE_WRITE) != 0 {
                     scopes.push("write");
                 }
                 if scopes.is_empty() {

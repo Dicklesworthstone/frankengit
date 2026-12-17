@@ -36,8 +36,10 @@ use fgit_crypto::{DsseEd25519SigningKey, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
 use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, MAX_LIFETIME_SECONDS};
 use fgit_forge::event::deploy_key::{DEPLOY_KEY_SCOPE_ALL, DeployKeyAction, DeployKeyCommand};
-use fgit_forge::event::repository_access::RepositoryVisibility;
-use fgit_forge::{AccountNumber, DeployKeyNumber, ExpectedVersion, PrincipalTokenNumber};
+use fgit_forge::event::repository_access::{CollaboratorPermission, RepositoryVisibility};
+use fgit_forge::{
+    AccountNumber, AggregateVersion, DeployKeyNumber, ExpectedVersion, PrincipalTokenNumber,
+};
 use fgit_identity::deploy_key::DeployKeyRefusal;
 use fgit_identity::session::AuthenticationStrength;
 use fgit_node::smart_http::server::{
@@ -2583,6 +2585,442 @@ fn read_only_collaborator_pat_is_attenuated_to_read_only_while_active_owner_reta
         .expect("restored collaborator pat");
     assert!(bob_restored.scopes.iter().any(|s| s == "receive"));
     assert_eq!(bob_restored.ref_write_scope.as_deref(), Some(bob_ref_scope));
+
+    node.shutdown().unwrap();
+}
+
+#[test]
+fn derived_credential_files_honor_org_roles_collaborators_and_caller_lifecycle() {
+    use fgit_forge::OrganisationNumber;
+    use fgit_forge::event::organisation::{
+        OrganisationAction, OrganisationCommand, OrganisationRole,
+    };
+
+    const ORG_ACME: PrincipalId = PrincipalId::from_bytes([0x60; 16]);
+    const CAROL: PrincipalId = PrincipalId::from_bytes([0xC3; 16]);
+    const DAVE: PrincipalId = PrincipalId::from_bytes([0xD4; 16]);
+    const EVE: PrincipalId = PrincipalId::from_bytes([0xE5; 16]);
+    const BOT: PrincipalId = PrincipalId::from_bytes([0xB0; 16]);
+
+    let dir = TempDir::new("derived-org-collab-lifecycle").unwrap();
+    let node = init_serving_node(dir.path(), REPO_A);
+    let req = node.request_context();
+    let limits = AdmissionLimits::default();
+    let now = now_secs();
+
+    // 1. Create Organisation account #1 (ORG_ACME) plus human accounts:
+    //    #2 ALICE (Org Owner), #3 BOB (Org Maintainer + canonical DK),
+    //    #4 CAROL (Org Member), #5 DAVE (direct Read collaborator),
+    //    #6 EVE (unrelated stranger).
+    for (num, principal, kind, handle, key_seed) in [
+        (1_u64, ORG_ACME, AccountKind::Organisation, "acme", 0x71_u8),
+        (2, ALICE, AccountKind::Human, "alice", 0x72),
+        (3, BOB, AccountKind::Human, "bob", 0x73),
+        (4, CAROL, AccountKind::Human, "carol", 0x74),
+        (5, DAVE, AccountKind::Human, "dave", 0x75),
+        (6, EVE, AccountKind::Human, "eve", 0x76),
+    ] {
+        let acct = AccountNumber::try_new(num).unwrap();
+        let (_, out) = node
+            .runtime()
+            .block_on(node.admit_account_durable_in(
+                &req,
+                &op_session(ADMIN, &format!("dc-acct-{num}")),
+                &AccountCommand {
+                    number: acct,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.into(),
+                        },
+                    },
+                },
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+        let (_, kout) = node
+            .runtime()
+            .block_on(node.admit_account_durable_in(
+                &req,
+                &op_session(ADMIN, &format!("dc-key-{num}")),
+                &AccountCommand {
+                    number: acct,
+                    expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                    action: AccountAction::AddSshKey {
+                        key_id: 1,
+                        public_key: test_pubkey(key_seed),
+                        label: format!("{handle}-key"),
+                    },
+                },
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(kout.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    let k_alice = test_pubkey(0x72);
+    let k_bob = test_pubkey(0x73);
+    let k_carol = test_pubkey(0x74);
+    let k_dave = test_pubkey(0x75);
+    let k_eve = test_pubkey(0x76);
+    let k_bob_dk = test_pubkey(0x83);
+    let k_bot_dk = test_pubkey(0x84);
+
+    let org_num = OrganisationNumber::try_new(1).unwrap();
+    for (actor, cmd, idem) in [
+        (
+            ADMIN,
+            OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::NewStream,
+                action: OrganisationAction::Create {
+                    slug: "acme".into(),
+                    display_name: "Acme".into(),
+                    initial_owners: vec![ADMIN, ALICE],
+                },
+            },
+            "dc-org-create",
+        ),
+        (
+            ALICE,
+            OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                action: OrganisationAction::AddMember {
+                    principal: BOB,
+                    role: OrganisationRole::Maintainer,
+                },
+            },
+            "dc-org-add-bob",
+        ),
+        (
+            ALICE,
+            OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap()),
+                action: OrganisationAction::AddMember {
+                    principal: CAROL,
+                    role: OrganisationRole::Member,
+                },
+            },
+            "dc-org-add-carol",
+        ),
+    ] {
+        let (_, out) = node
+            .runtime()
+            .block_on(node.admit_organisation_durable_in(
+                &req,
+                &op_session(actor, idem),
+                &cmd,
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Assign REPO_A to ORG_ACME (account #1) and grant DAVE direct Read collaborator.
+    let (_, own_out) = node
+        .runtime()
+        .block_on(node.assign_repository_owner_in(
+            &req,
+            &op_session(ADMIN, "dc-own-a"),
+            REPO_A,
+            AccountNumber::FIRST,
+            "/acme/core.git".into(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(own_out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, collab_out) = node
+        .runtime()
+        .block_on(node.grant_repository_collaborator_in(
+            &req,
+            &op_session(ORG_ACME, "dc-grant-dave"),
+            REPO_A,
+            AccountNumber::try_new(5).unwrap(),
+            CollaboratorPermission::Read,
+            None,
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(
+        collab_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    // Mint full read+receive PATs for Alice, Bob, Carol, Dave, and Eve.
+    let mint_pat = |num: u64, tag: &str| {
+        let issued = node
+            .runtime()
+            .block_on(node.create_account_token_in(
+                &req,
+                &op_session(ADMIN, tag),
+                CreateAccountTokenRequest {
+                    account_number: AccountNumber::try_new(num).unwrap(),
+                    explicit_number: None,
+                    scopes: vec![
+                        "read".into(),
+                        "receive".into(),
+                        "issues-read".into(),
+                        "issues-write".into(),
+                    ],
+                    ref_scope_spec: "all".into(),
+                    expires_at: None,
+                    label: tag.into(),
+                },
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(
+            issued.outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        issued
+    };
+    let alice_pat = mint_pat(2, "dc-pat-alice");
+    let bob_pat = mint_pat(3, "dc-pat-bob");
+    let carol_pat = mint_pat(4, "dc-pat-carol");
+    let dave_pat = mint_pat(5, "dc-pat-dave");
+    let eve_pat = mint_pat(6, "dc-pat-eve");
+
+    // Register two canonical repo deploy keys: #1 bound to BOB, #2 bound to standalone BOT.
+    for (num, principal, pubkey, tag) in [
+        (1_u64, BOB, k_bob_dk, "dc-dk-bob"),
+        (2, BOT, k_bot_dk, "dc-dk-bot"),
+    ] {
+        let (_, dk_out) = node
+            .runtime()
+            .block_on(node.admit_deploy_key_durable_in(
+                &req,
+                &op_session(ADMIN, tag),
+                &DeployKeyCommand {
+                    number: DeployKeyNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: DeployKeyAction::Create {
+                        principal,
+                        public_key: pubkey,
+                        scope_bits: DEPLOY_KEY_SCOPE_ALL,
+                        ref_scope_spec: String::new(),
+                        label: tag.into(),
+                    },
+                },
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(dk_out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    let find_line = |rendered: &str, needle: &str| -> Option<String> {
+        rendered
+            .lines()
+            .find(|line| line.starts_with(needle))
+            .map(ToOwned::to_owned)
+    };
+
+    // 2. Active baseline:
+    //    - HTTP v4: Alice (Owner) + Bob (Maintainer) get write scopes & ref_scope=all;
+    //      Carol (Member) + Dave (Read collaborator) get attenuated read-only & ref_scope=none;
+    //      stranger Eve is omitted!
+    let http_1 = node
+        .runtime()
+        .block_on(node.render_http_credentials_v4_in(
+            &req,
+            TENANT,
+            REPO_A,
+            node.repository_incarnation_id(),
+            now,
+        ))
+        .unwrap();
+    let alice_line = find_line(&http_1, &hex_32(&alice_pat.token_sha256)).expect("alice row");
+    assert!(alice_line.contains("receive") && alice_line.contains(" all token "));
+    let bob_line = find_line(&http_1, &hex_32(&bob_pat.token_sha256)).expect("bob row");
+    assert!(bob_line.contains("receive") && bob_line.contains(" all token "));
+    let carol_line = find_line(&http_1, &hex_32(&carol_pat.token_sha256)).expect("carol row");
+    assert!(
+        carol_line.contains("read,issues-read none token ")
+            && !carol_line.contains("receive")
+            && !carol_line.contains("issues-write"),
+        "org Member PAT must be attenuated to read-only: {carol_line}"
+    );
+    let dave_line = find_line(&http_1, &hex_32(&dave_pat.token_sha256)).expect("dave row");
+    assert!(
+        dave_line.contains("read,issues-read none token ") && !dave_line.contains("receive"),
+        "Read collaborator PAT must be attenuated to read-only: {dave_line}"
+    );
+    assert!(find_line(&http_1, &hex_32(&eve_pat.token_sha256)).is_none());
+
+    //    - SSH v2: Alice + Bob + Bob DK + Bot DK get read,write; Carol + Dave get read;
+    //      stranger Eve is omitted!
+    let ssh_1 = node
+        .runtime()
+        .block_on(node.render_ssh_deploy_keys_v2_in(&req, REPO_A))
+        .unwrap();
+    assert!(
+        find_line(&ssh_1, &hex_32(&k_alice))
+            .unwrap()
+            .contains(" read,write ")
+    );
+    assert!(
+        find_line(&ssh_1, &hex_32(&k_bob))
+            .unwrap()
+            .contains(" read,write ")
+    );
+    assert!(
+        find_line(&ssh_1, &hex_32(&k_bob_dk))
+            .unwrap()
+            .contains(" read,write ")
+    );
+    assert!(
+        find_line(&ssh_1, &hex_32(&k_bot_dk))
+            .unwrap()
+            .contains(" read,write ")
+    );
+    assert!(
+        find_line(&ssh_1, &hex_32(&k_carol))
+            .unwrap()
+            .contains(" read all")
+    );
+    assert!(
+        find_line(&ssh_1, &hex_32(&k_dave))
+            .unwrap()
+            .contains(" read all")
+    );
+    assert!(find_line(&ssh_1, &hex_32(&k_eve)).is_none());
+
+    // 3. Transition BOB (#3) to ReadOnly while ORG_ACME (#1) stays Active:
+    //    Bob's PAT, Bob's account SSH key, AND Bob's canonical repo deploy key
+    //    must ALL attenuate to read-only, while Alice and Bot retain write!
+    let bob_acct = AccountNumber::try_new(3).unwrap();
+    let (_, ro_out) = node
+        .runtime()
+        .block_on(node.set_account_read_only_in(
+            &req,
+            &op_session(ADMIN, "dc-bob-ro"),
+            bob_acct,
+            now + 1,
+            "bob read-only".into(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(ro_out.outcome, DecisionOutcome::Committed { .. }));
+
+    let http_ro = node
+        .runtime()
+        .block_on(node.render_http_credentials_v4_in(
+            &req,
+            TENANT,
+            REPO_A,
+            node.repository_incarnation_id(),
+            now + 2,
+        ))
+        .unwrap();
+    let bob_ro_line = find_line(&http_ro, &hex_32(&bob_pat.token_sha256)).expect("bob ro row");
+    assert!(
+        bob_ro_line.contains("read,issues-read none token ") && !bob_ro_line.contains("receive"),
+        "ReadOnly Maintainer PAT must attenuate to read-only: {bob_ro_line}"
+    );
+    assert!(
+        find_line(&http_ro, &hex_32(&alice_pat.token_sha256))
+            .unwrap()
+            .contains("receive")
+    );
+
+    let ssh_ro = node
+        .runtime()
+        .block_on(node.render_ssh_deploy_keys_v2_in(&req, REPO_A))
+        .unwrap();
+    assert!(
+        find_line(&ssh_ro, &hex_32(&k_bob))
+            .unwrap()
+            .contains(" read all")
+    );
+    assert!(
+        find_line(&ssh_ro, &hex_32(&k_bob_dk))
+            .unwrap()
+            .contains(" read all"),
+        "ReadOnly principal's canonical deploy key must attenuate to read-only: {ssh_ro}"
+    );
+    assert!(
+        find_line(&ssh_ro, &hex_32(&k_alice))
+            .unwrap()
+            .contains(" read,write ")
+    );
+    assert!(
+        find_line(&ssh_ro, &hex_32(&k_bot_dk))
+            .unwrap()
+            .contains(" read,write ")
+    );
+
+    // 4. Transition BOB (#3) to Deleted while ORG_ACME (#1) stays Active:
+    //    Bob's PAT, account SSH key, AND canonical repo deploy key must ALL be
+    //    omitted from derived files, while Alice and Bot remain present!
+    let (_, res_out) = node
+        .runtime()
+        .block_on(node.restore_account_active_in(
+            &req,
+            &op_session(ADMIN, "dc-bob-restore"),
+            bob_acct,
+            now + 3,
+            "restore".into(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(res_out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, cls_out) = node
+        .runtime()
+        .block_on(node.request_account_close_in(
+            &req,
+            &op_session(BOB, "dc-bob-close"),
+            bob_acct,
+            now + 4,
+            now + 64,
+            60,
+            "close".into(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(cls_out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, del_out) = node
+        .runtime()
+        .block_on(node.commit_account_deletion_in(
+            &req,
+            &op_session(ADMIN, "dc-bob-delete"),
+            bob_acct,
+            now + 65,
+            fgit_crypto::sha256_digest(b"dc-bob-delete-retention"),
+            "delete".into(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(del_out.outcome, DecisionOutcome::Committed { .. }));
+
+    let http_del = node
+        .runtime()
+        .block_on(node.render_http_credentials_v4_in(
+            &req,
+            TENANT,
+            REPO_A,
+            node.repository_incarnation_id(),
+            now + 66,
+        ))
+        .unwrap();
+    assert!(find_line(&http_del, &hex_32(&bob_pat.token_sha256)).is_none());
+    assert!(find_line(&http_del, &hex_32(&alice_pat.token_sha256)).is_some());
+
+    let ssh_del = node
+        .runtime()
+        .block_on(node.render_ssh_deploy_keys_v2_in(&req, REPO_A))
+        .unwrap();
+    assert!(find_line(&ssh_del, &hex_32(&k_bob)).is_none());
+    assert!(
+        find_line(&ssh_del, &hex_32(&k_bob_dk)).is_none(),
+        "Deleted principal's canonical deploy key must be omitted from ssh deploy keys file: {ssh_del}"
+    );
+    assert!(find_line(&ssh_del, &hex_32(&k_alice)).is_some());
+    assert!(find_line(&ssh_del, &hex_32(&k_bot_dk)).is_some());
 
     node.shutdown().unwrap();
 }
