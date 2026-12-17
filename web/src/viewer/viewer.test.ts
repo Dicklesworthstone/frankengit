@@ -2507,13 +2507,15 @@ describe("native Forge Source API viewer client", () => {
   // Give each sequence its own initial frame, manifest and subprocesses under the normal test deadline.
   test("generate.ts end-to-end: inconsistent source observations preserve the frame through retry",
     () => exerciseGenerator("snapshot"));
+  test("generate.ts end-to-end: Git object and history checks preserve the byte-path frame through retry",
+    () => exerciseGenerator("objects"));
   test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals",
     () => exerciseGenerator("publication"));
   test("generate.ts end-to-end: discussions before the first commit survive a racing push and retry",
     () => exerciseGenerator("unborn"));
   test("generate.ts end-to-end: one source selection across every reader, manifest upgrade and retry",
     () => exerciseGenerator("coordinates"));
-  async function exerciseGenerator(scenario: "snapshot" | "publication" | "unborn" | "coordinates") {
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "publication" | "unborn" | "coordinates") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -2543,8 +2545,8 @@ describe("native Forge Source API viewer client", () => {
       GIT_AUTHOR_DATE: "1700000000 +0000",
       GIT_COMMITTER_DATE: "1700000000 +0000",
     };
-    const runGit = (cwd: string, argv: string[]) => {
-      const res = Bun.spawnSync(["git", ...argv], { cwd, env: gitEnv });
+    const runGit = (cwd: string, argv: string[], stdin?: Buffer) => {
+      const res = Bun.spawnSync(["git", ...argv], { cwd, env: gitEnv, stdin });
       if (res.exitCode !== 0) throw new Error(`git ${argv.join(" ")}: ${res.stderr.toString()}`);
       return res.stdout.toString().trim();
     };
@@ -2554,6 +2556,14 @@ describe("native Forge Source API viewer client", () => {
     writeFileSync(join(workRepo, "huge.jsonl"), "");
     truncateSync(join(workRepo, "huge.jsonl"), 48_666_137);
     runGit(workRepo, ["add", "README.md", "huge.jsonl"]);
+    // Feed Git the real filename bytes. A string argv would turn FF into U+FFFD.
+    const byteName = scenario === "objects" ? "7a2dff2e6d64" : undefined;
+    if (byteName) {
+      const oid = runGit(workRepo, ["rev-parse", ":README.md"]);
+      runGit(workRepo, ["update-index", "-z", "--index-info"], Buffer.concat([
+        Buffer.from(`100644 ${oid}\t`), Buffer.from(byteName, "hex"), Buffer.of(0),
+      ]));
+    }
     runGit(workRepo, ["commit", "-m", "Initial commit #7"]);
     const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
     const treeOid = runGit(workRepo, ["rev-parse", "HEAD^{tree}"]);
@@ -2676,6 +2686,8 @@ describe("native Forge Source API viewer client", () => {
               { path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: fault === "tree" ? hugeOid : blobOid, size: 7 },
               // Simulate asupersync's 48.6 MiB .beads/issues.jsonl (> RAW_MAX & > 16 MiB source/blob cap).
               { path_hex: strToHex("huge.jsonl"), mode: "100644", kind: "file", object_id: hugeOid, size: 48_666_137 },
+              ...(byteName ? [{ path_hex: fault === "raw-alias" ? strToHex("z-�.md") : byteName,
+                mode: "100644", kind: "file", object_id: blobOid, size: 7 }] : []),
             ],
             next_after_path_hex: null,
           });
@@ -2707,6 +2719,7 @@ describe("native Forge Source API viewer client", () => {
             entries: [
               { path_hex: strToHex("README.md"), commit_id: fault === "history-commit" ? A : tipOid },
               ...(fault === "history-missing" ? [] : [{ path_hex: strToHex("huge.jsonl"), commit_id: tipOid }]),
+              ...(byteName ? [{ path_hex: byteName, commit_id: tipOid }] : []),
             ],
             next_after_path_hex: null,
             next_commit: null,
@@ -2735,7 +2748,7 @@ describe("native Forge Source API viewer client", () => {
             source_ref_tip: tipOid,
             next_index: null,
             commit: tipOid,
-            total_bytes: 7,
+            total_bytes: 7 * reqPaths.length,
             blobs: reqPaths.map((path_hex) => ({
               ...fixtureBlob(path_hex, fault === "replacement" ? "See #8\n" : readme),
               ...(fault === "bytes" ? { content_base64: Buffer.from("See #8\n").toString("base64") } : {}),
@@ -2766,6 +2779,7 @@ describe("native Forge Source API viewer client", () => {
               },
             },
           ];
+          if (byteName) demoEntries.push({ ...demoEntries[0]!, path_hex: byteName });
           if (p === "/api/v1/source/commit-diffs") {
             diffBatches++;
             return Response.json({
@@ -2860,7 +2874,7 @@ describe("native Forge Source API viewer client", () => {
         expect(credentialOnDataRequest).toBe(false);
         return;
       }
-      if (unborn) {
+      if (scenario === "unborn") {
         const current = () => readFileSync(join(nativeOut, hash(chromeKey("demo"))));
         const bytes = current();
         const initial = JSON.parse(bytes.toString());
@@ -2973,10 +2987,21 @@ describe("native Forge Source API viewer client", () => {
       expect(receiptHtml).toContain("feat&amp;fix");
       expect(receiptHtml).toContain(`href="/forge/demo/commit/${tipOid}"`);
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
-      const faults = scenario === "snapshot"
-        ? ["history-missing", "history-start", "history-commit", "landed", "retired", "changed-tip", "default",
-          "incarnation", "oversize", "receipt", "crossed", "repository", "issue-source", "anchor-status"]
-        : ["bytes", "replacement", "commit", "tree"];
+      if (byteName) {
+        expect(html(nativeOut, homeName)).toContain(`href="/forge/demo/blob-hex/main/${byteName}"`);
+        const file = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "blob-hex/" + byteName)))));
+        expect(file).toContain("z-%FF.md");
+        expect(file).toContain(`data-copy="${byteName}"`);
+        expect(file).toContain('data-pane="preview"');
+        expect(file).toContain("See #7");
+        expect(file).not.toContain("\0");
+      }
+      const faults = {
+        snapshot: ["landed", "retired", "changed-tip", "default", "incarnation", "oversize", "receipt",
+          "crossed", "repository", "issue-source", "anchor-status"],
+        objects: ["history-missing", "history-start", "history-commit", "bytes", "replacement", "commit", "tree", "raw-alias"],
+        publication: [],
+      }[scenario];
       for (fault of faults) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode, fault).not.toBe(0);
@@ -3003,14 +3028,17 @@ describe("native Forge Source API viewer client", () => {
         expect(credentialOnDataRequest).toBe(false);
         return;
       }
-      for (fault of ["parent", "diff-tree"]) {
-        const out = join(dir, "bad-" + fault);
-        const result = await runGen(["--config", nativeCfg, "--local", out]);
-        expect(result.exitCode, fault).not.toBe(0);
-        expect(result.stderr).toContain("commit comparison");
-        expect(existsSync(join(out, chromeName))).toBe(false);
+      if (scenario === "objects") {
+        for (fault of ["parent", "diff-tree"]) {
+          const out = join(dir, "bad-" + fault);
+          const result = await runGen(["--config", nativeCfg, "--local", out]);
+          expect(result.exitCode, fault).not.toBe(0);
+          expect(result.stderr).toContain("commit comparison");
+          expect(existsSync(join(out, chromeName))).toBe(false);
+        }
+        expect(credentialOnDataRequest).toBe(false);
+        return;
       }
-      fault = "";
 
       // A new issue changes rendered links even if every Git object stayed identical.
       const links = async (page: string) => {
