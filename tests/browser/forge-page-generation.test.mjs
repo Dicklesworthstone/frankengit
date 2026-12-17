@@ -58,6 +58,10 @@ function fixture(t) {
     if (state.visibility !== 'public') return Response.json({ error: 'unauthenticated' }, { status: 401 });
     if (url.pathname === `${ROUTE}/info/refs`) return new Response(advertisement, { headers: { 'content-type': 'application/x-git-upload-pack-advertisement' } });
     if (state.sourceStatus === 200) return Response.json({
+      type: 'source_whole_tree', schema_version: 1, tenant_id: '1'.repeat(32), repository_id: ID,
+      repository_incarnation: '2'.repeat(32), source_head: 'fixture-head', object_format: 'sha1',
+      ref: 'refs/heads/main', ref_hex: Buffer.from('refs/heads/main').toString('hex'),
+      read_only: true, transaction_created: false, published: false, commit: OID, root_tree: 'c'.repeat(40),
       snapshot_token: 'source-fixture', source_ref_tip: OID,
       entries: [{ path_hex: Buffer.from('note.txt').toString('hex'), mode: '100644', kind: 'file', object_id: BLOB, size: 11 }],
       next_after_path_hex: null,

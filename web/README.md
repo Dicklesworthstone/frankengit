@@ -100,7 +100,9 @@ Each pull request comparison uses the recorded PR version and target and source 
 
 Commit pages check the reported first parent and tree IDs against the fetched history. Both commit and PR diffs preserve final-newline changes, display carriage returns as `␍` and show non-UTF-8 lines in hex. These are review views. The generator does not reconstruct or independently verify a complete patch from the reported hunks.
 
-Keep the existing state directory when upgrading. The first run with these comparison checks refreshes commit pages and can still reuse unchanged file pages and raw copies. A version 5 or earlier manifest requires checking those sources again too.
+The generator checks the tenant, repository, incarnation, source head, object format and snapshot token across the [native source reads](../docs/HTTP_SOURCE_API.md). Each history walk checks its own ref name, exact ref bytes and tip. Tree pages must agree on the root and commit. Commit ranges must report the bounds, tree and ordered parents that match the request and original Git bodies. A missing or conflicting coordinate stops publication even if the token matches.
+
+Keep the existing state directory when upgrading. The first run with a version 6 or older manifest rechecks file, raw blob and commit sources. It can reuse unchanged stored bytes. Later runs can again skip rendering pages with unchanged inputs.
 
 The generator writes immutable copies of each page, raw blob, file list and commit prefix list. It publishes the frame last. Its directory selects exactly the entries for that run, including unchanged entries reused from a previous run. Small directories fit in the frame. Larger ones split by the first byte of the logical key's SHA-256 digest, adding at most one directory read per request. A cached frame keeps selecting its original entries. A newer frame omits retired paths even if their bytes remain in storage.
 

@@ -881,23 +881,32 @@ function parsePerson(raw: string): Person {
 export function parseCommitBody(oid: string, raw: Uint8Array): Commit {
   const text = utf8Text.decode(raw);
   const split = text.indexOf("\n\n");
-  const headerPart = split < 0 ? text : text.slice(0, split);
+  const headerPart = split < 0 ? text.replace(/\n$/, "") : text.slice(0, split);
   const msgPart = (split < 0 ? "" : text.slice(split + 2)).replace(/\n+$/, "");
-  let tree = "";
+  let tree: string | undefined;
+  let field: string | undefined;
   const parents: string[] = [];
   let author: Person = { name: "", email: "", time: 0, tz: "+0000" };
   let committer: Person = { name: "", email: "", time: 0, tz: "+0000" };
   for (const line of headerPart.split("\n")) {
-    if (line.startsWith(" ")) continue; // multiline header continuation (e.g. gpgsig)
+    if (line.startsWith(" ")) {
+      if (!field || field === "tree" || field === "parent") throw new ForgePageError("invalid commit header continuation");
+      continue; // Opaque continuation such as a signature.
+    }
     const sp = line.indexOf(" ");
-    if (sp < 0) continue;
-    const key = line.slice(0, sp);
+    if (sp < 1) throw new ForgePageError("malformed commit header");
+    field = line.slice(0, sp);
     const val = line.slice(sp + 1);
-    if (key === "tree") tree = val;
-    else if (key === "parent") parents.push(val);
-    else if (key === "author") author = parsePerson(val);
-    else if (key === "committer") committer = parsePerson(val);
+    // Like the native source reader, normalize only parsed edges. The object
+    // hash covers the original body, including the spelling of these IDs.
+    if (field === "tree") {
+      if (tree !== undefined) throw new ForgePageError("duplicate commit tree");
+      tree = val.toLowerCase();
+    } else if (field === "parent") parents.push(val.toLowerCase());
+    else if (field === "author") author = parsePerson(val);
+    else if (field === "committer") committer = parsePerson(val);
   }
+  if (!tree) throw new ForgePageError("missing commit tree");
   const nl = msgPart.indexOf("\n");
   return {
     oid,
@@ -922,6 +931,25 @@ function refSelection(page: RefRead, type: string, expected?: SourceSelection) {
     throw new ForgePageError("invalid ref observation");
   }
   return sourceSelection(page, expected, "ref");
+}
+
+interface BrowseRead extends RefRead {
+  ref: string;
+  ref_hex: string;
+  source_ref_tip: string;
+}
+
+// The repository selection spans all readers. The branch and its tip belong
+// to this walk only, since other branches can share a commit at the same head.
+function browseSelection(
+  page: BrowseRead, type: string, params: { ref: string; format: ObjectFormat }, expected?: SourceSelection,
+) {
+  const selection = refSelection(page, type, expected);
+  if (page.object_format !== params.format || page.ref !== params.ref || page.ref_hex !== strToHex(params.ref) ||
+      !validOid(params.format, page.source_ref_tip)) {
+    throw new ForgePageError("mismatched source ref or tip");
+  }
+  return selection;
 }
 
 interface RefPage extends RefRead {
@@ -1038,16 +1066,17 @@ function validDefaultRef(name: string) {
 export async function resolveForgeRefs(
   forge: Forge,
   ad: Advertisement,
-  expectedHead: string | undefined,
+  expected: SourceSelection | undefined,
   repositoryId: string,
 ) {
   const { format } = ad;
+  const expectedHead = expected?.snapshot_token;
   const path = "/api/v1/default-branch";
   const response = await get(forge, expectedHead === undefined ? path : `${path}?${new URLSearchParams({ expected_head: expectedHead })}`);
   const body = (await boundedBytes(response, 32 * 1024)).toString("utf8");
   if (!response.ok) throw new ForgeHttpError(path, response.status, body);
   const branch = snapshotJson<RefRead & { default_reference_hex: string | null; tip: string | null; unborn: boolean }>(body, expectedHead);
-  const selection = refSelection(branch, "default_branch");
+  const selection = refSelection(branch, "default_branch", expected);
   const hex = branch.default_reference_hex;
   if (typeof hex !== "string" || hex.length > 2 * 1024) throw new ForgePageError("missing or oversized default ref");
   const defaultRef = hexToStr(hex);
@@ -1124,8 +1153,9 @@ export async function wholeTree(
     atCommit?: string;
     limit?: number;
   },
-): Promise<{ snapshotToken: string; sourceRefTip: string; rootTree?: string; entries: TreeEntry[] }> {
+): Promise<{ selection: SourceSelection; snapshotToken: string; sourceRefTip: string; rootTree: string; entries: TreeEntry[] }> {
   const entries: TreeEntry[] = [];
+  let selection: SourceSelection | undefined;
   let rootTree: string | undefined;
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
@@ -1133,11 +1163,9 @@ export async function wholeTree(
   let previous: Buffer | undefined;
   let limit = params.limit ?? 2000;
   for (;;) {
-    const { page, count } = await browsePage(limit, n => postFormJson<{
-      snapshot_token: string;
-      source_ref_tip: string;
-      commit?: string;
-      root_tree?: string;
+    const { page, count } = await browsePage(limit, n => postFormJson<BrowseRead & {
+      commit: string;
+      root_tree: string;
       entries: { path_hex: string; mode: string; kind: string; object_id: string; size: number | null }[];
       next_after_path_hex: string | null;
     }>(forge, "/api/v1/source/whole-tree", {
@@ -1151,14 +1179,12 @@ export async function wholeTree(
       include_blob_sizes: "true",
     }, MAX_BROWSE_REPLY));
     limit = count;
+    selection = browseSelection(page, "source_whole_tree", params, selection);
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
-    if (!validOid(params.format, sourceRefTip)) throw new ForgePageError("invalid source ref tip");
-    if (page.commit !== undefined && page.commit !== (params.atCommit ?? sourceRefTip)) throw new ForgePageError("mismatched tree commit");
-    if (page.root_tree !== undefined) {
-      rootTree ??= page.root_tree;
-      if (page.root_tree !== rootTree || !validOid(params.format, rootTree)) throw new ForgePageError("mismatched root tree");
-    }
+    if (page.commit !== (params.atCommit ?? sourceRefTip)) throw new ForgePageError("mismatched tree commit");
+    rootTree ??= page.root_tree;
+    if (page.root_tree !== rootTree || !validOid(params.format, rootTree)) throw new ForgePageError("mismatched root tree");
     if (!Array.isArray(page.entries) || page.entries.length > limit) throw new ForgePageError("invalid tree page count");
     if (afterPathHex && !page.entries.length) throw new ForgePageError("empty tree continuation");
     for (const e of page.entries) {
@@ -1184,15 +1210,13 @@ export async function wholeTree(
     }
     afterPathHex = page.next_after_path_hex;
   }
-  return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, rootTree, entries };
+  return { selection, snapshotToken, sourceRefTip, rootTree, entries };
 }
 
 const SERVER_MAX_LAST_CHANGES_TREE_ENTRIES = 500_000;
 const SERVER_MAX_LAST_CHANGES_RESOLVED = 250_000;
 
-interface LastChangesPage extends RefRead {
-  ref: string;
-  ref_hex: string;
+interface LastChangesPage extends BrowseRead {
   start_commit: string;
   entries: { path_hex: string; commit_id: string }[];
   next_after_path_hex: string | null;
@@ -1312,9 +1336,8 @@ export async function forgeLastChanges(
         continue windows;
       }
 
-      selection = refSelection(page, "source_last_changes", selection);
-      if (page.object_format !== params.format || page.ref !== params.ref || page.ref_hex !== refHex ||
-          page.start_commit !== start || !validOid(params.format, start) || !Array.isArray(page.entries) ||
+      selection = browseSelection(page, "source_last_changes", params, selection);
+      if (page.start_commit !== start || !validOid(params.format, start) || !Array.isArray(page.entries) ||
           page.entries.length > limit || rows + page.entries.length > maxResolved) {
         throw new ForgePageError("mismatched last-change page");
       }
@@ -1385,6 +1408,7 @@ export async function commitRange(
   params: {
     ref: string;
     format: ObjectFormat;
+    selection?: SourceSelection;
     expectedHead?: string;
     expectedRefTip?: string;
     stopCommit?: string;
@@ -1394,6 +1418,7 @@ export async function commitRange(
   },
 ): Promise<{ snapshotToken: string; sourceRefTip: string; commits: Commit[] }> {
   const commits: Commit[] = [];
+  let selection = params.selection;
   let expected: string | undefined;
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
@@ -1403,12 +1428,11 @@ export async function commitRange(
   for (;;) {
     const remaining = params.maxTotal === undefined ? pageLimit : Math.min(pageLimit, params.maxTotal - commits.length);
     if (remaining <= 0) break;
-    const { page, count } = await browsePage(remaining, n => postFormJson<{
-      snapshot_token: string;
-      source_ref_tip: string;
-      start_commit?: string;
-      commits: { object_id: string; body_hex: string }[];
-      next_commit?: string | null;
+    const { page, count } = await browsePage(remaining, n => postFormJson<BrowseRead & {
+      start_commit: string;
+      stop_commit: string | null;
+      commits: { object_id: string; tree_id: string; parents: string[]; body_hex: string }[];
+      next_commit: string | null;
       next_cursor: string | null;
       root_reached: boolean;
       stop_reached: boolean;
@@ -1422,29 +1446,33 @@ export async function commitRange(
       limit: String(n),
     }, MAX_BROWSE_REPLY));
     pageLimit = count;
+    selection = browseSelection(page, "source_commit_range", params, selection);
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
-    if (!validOid(params.format, sourceRefTip)) throw new ForgePageError("invalid source ref tip");
     if (!cursor) expected = sourceRefTip;
-    if (page.start_commit !== undefined && page.start_commit !== expected) throw new ForgePageError("mismatched history start");
+    if (page.start_commit !== expected || page.stop_commit !== (params.stopCommit ?? null)) {
+      throw new ForgePageError("mismatched history bounds");
+    }
     if (!Array.isArray(page.commits) || page.commits.length > count) throw new ForgePageError("commit range exceeded requested count");
     for (const row of page.commits) {
       if (!expected || row.object_id !== expected || row.object_id === params.stopCommit) {
         throw new ForgePageError("mismatched first-parent history");
       }
-      if (params.stopWhenKnown?.has(row.object_id)) return { snapshotToken, sourceRefTip, commits };
       const body = hexToBytes(row.body_hex);
       verifyObject(params.format, "commit", expected, body);
       const commit = parseCommitBody(expected, body);
-      if (!validOid(params.format, commit.tree) || commit.parents.some(p => !validOid(params.format, p))) {
+      if (!validOid(params.format, commit.tree) || row.tree_id !== commit.tree ||
+          !Array.isArray(row.parents) || row.parents.length !== commit.parents.length ||
+          commit.parents.some((p, i) => p !== row.parents[i] || !validOid(params.format, p))) {
         throw new ForgePageError("invalid commit tree or parent");
       }
+      if (params.stopWhenKnown?.has(row.object_id)) return { snapshotToken, sourceRefTip, commits };
       commits.push(commit);
       expected = commit.parents[0];
     }
     const stopped = expected !== undefined && expected === params.stopCommit;
     if (page.root_reached !== (expected === undefined) || page.stop_reached !== stopped ||
-        (page.next_commit !== undefined && page.next_commit !== (stopped ? null : expected ?? null))) {
+        page.next_commit !== (stopped ? null : expected ?? null)) {
       throw new ForgePageError("inconsistent commit continuation");
     }
     if (page.root_reached || stopped) {
@@ -1522,6 +1550,7 @@ export async function readBlobs(
   forge: Forge,
   params: {
     ref: string;
+    selection?: SourceSelection;
     paths: readonly string[];
     /** During generation the whole-tree listing is independently bound to the selected tip. */
     expectedEntries?: ReadonlyMap<string, TreeEntry>;
@@ -1534,6 +1563,7 @@ export async function readBlobs(
 ): Promise<Map<string, Uint8Array | null>> {
   const out = new Map<string, Uint8Array | null>();
   if (params.paths.length === 0) return out;
+  let selection = params.selection;
   const blobLimit = params.maxBlobBytes ?? 10 * 1024 * 1024;
   const batchLimit = params.maxTotalBytes ?? 4 * 1024 * 1024;
   const refHex = strToHex(params.ref);
@@ -1551,7 +1581,7 @@ export async function readBlobs(
       ];
       if (params.maxTotalBytes !== undefined) pairs.push(["max_total_bytes", String(params.maxTotalBytes)]);
       if (params.maxBlobBytes !== undefined) pairs.push(["max_blob_bytes", String(params.maxBlobBytes)]);
-      const { page, requested } = await browseBatch<{
+      const { page, requested } = await browseBatch<BrowseRead & {
         commit: string;
         total_bytes: number;
         next_index: number | null;
@@ -1562,6 +1592,7 @@ export async function readBlobs(
         )[];
       }>(forge, "/api/v1/source/blobs", pairs, "path_hex", chunk);
 
+      selection = browseSelection(page, "source_blobs", params, selection);
       limit = requested.length;
       if (!Array.isArray(page.blobs)) throw new ForgePageError("missing blob batch");
       checkBatch(requested, page.blobs.map(item => item.path_hex), page.next_index);
@@ -1900,6 +1931,7 @@ export async function commitDiffs(
   forge: Forge,
   params: {
     ref: string;
+    selection?: SourceSelection;
     commits: readonly string[];
     history: ReadonlyMap<string, Commit>;
     format: ObjectFormat;
@@ -1913,6 +1945,7 @@ export async function commitDiffs(
 ): Promise<(CommitDiff & { oid: string })[]> {
   const out: (CommitDiff & { oid: string })[] = [];
   if (params.commits.length === 0) return out;
+  let selection = params.selection;
   const refHex = strToHex(params.ref);
   const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
 
@@ -1938,7 +1971,7 @@ export async function commitDiffs(
       if (params.maxBatchDiffLines !== undefined) {
         pairs.push(["max_batch_diff_lines", String(params.maxBatchDiffLines)]);
       }
-      const { page, requested } = await browseBatch<{
+      const { page, requested } = await browseBatch<BrowseRead & {
         next_index: number | null;
         commits: {
           commit: string;
@@ -1952,6 +1985,7 @@ export async function commitDiffs(
         }[];
       }>(forge, "/api/v1/source/commit-diffs", pairs, "commit", chunk);
 
+      selection = browseSelection(page, "source_commit_diffs", params, selection);
       limit = requested.length;
       if (!Array.isArray(page.commits)) throw new ForgePageError("missing commit diff batch");
       checkBatch(requested, page.commits.map(item => item.commit), page.next_index);

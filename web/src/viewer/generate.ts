@@ -63,8 +63,8 @@ import type { Chrome } from "./shell";
 import { generationRepository, publicPageStore } from "./publication";
 import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
 
-/** Re-read entries from before native object checks, including raw copies skipped by source. */
-const RENDER_VERSION = 6;
+/** Recheck sources cached before the generator bound every batch to the selected repository. */
+const RENDER_VERSION = 7;
 /** Blobs up to this size get a raw copy (KV values may be 25 MiB). */
 const RAW_MAX = 10 * 1024 * 1024;
 
@@ -175,7 +175,7 @@ const treeData = advertisedDefault && advertisedTip
 let entries: TreeEntry[];
 let chrome: Chrome;
 {
-  const { refs, selection, defaultRef } = await resolveForgeRefs(forge, ad, treeData?.snapshotToken, repository.repositoryId);
+  const { refs, selection, defaultRef } = await resolveForgeRefs(forge, ad, treeData?.selection, repository.repositoryId);
   const snapshotHead = selection.snapshot_token;
   const branch = defaultRef.slice("refs/heads/".length);
   const tipRef = refs.find(r => r.name === defaultRef);
@@ -204,12 +204,13 @@ let chrome: Chrome;
     step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
     const defaultRange = await commitRange(forge, {
       ref: tipRef.name,
+      selection,
       format,
       expectedHead: snapshotHead,
       expectedRefTip: tipRef.commit,
     });
     const root = defaultRange.commits[0]?.tree;
-    if (!root || (treeData.rootTree !== undefined && treeData.rootTree !== root)) throw new ForgePageError("mismatched tip tree");
+    if (!root || treeData.rootTree !== root) throw new ForgePageError("mismatched tip tree");
     verifyTree(format, root, byPath, children);
     for (const c of defaultRange.commits) {
       commits.set(c.oid, c);
@@ -242,6 +243,7 @@ let chrome: Chrome;
     if (r.name === defaultRef || r.annotated || commits.has(r.commit)) continue;
     const branchRange = await commitRange(forge, {
       ref: r.name,
+      selection,
       format,
       expectedHead: snapshotHead,
       expectedRefTip: r.commit,
@@ -358,6 +360,7 @@ let chrome: Chrome;
     if (tipRef && uniqueReadmeEntries.size > 0) {
       const fetched = await readBlobs(forge, {
         ref: tipRef.name,
+        selection,
         paths: [...uniqueReadmeEntries.keys()],
         expectedEntries: byPath,
         format,
@@ -447,6 +450,7 @@ let chrome: Chrome;
           toFetch.length > 0
             ? await readBlobs(forge, {
                 ref: tipRef.name,
+                selection,
                 paths: toFetch,
                 expectedEntries: byPath,
                 format,
@@ -523,6 +527,7 @@ let chrome: Chrome;
         }
         const batch = await commitDiffs(forge, {
           ref: anchor.ref,
+          selection,
           commits: group,
           history: commits,
           format,
