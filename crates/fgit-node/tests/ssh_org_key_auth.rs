@@ -872,3 +872,242 @@ fn cross_tenant_identity_authority_refused_in_authorizer_and_route() {
     id_a.shutdown().expect("shutdown id a");
     id_b.shutdown().expect("shutdown id b");
 }
+
+#[test]
+fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_public_refuse_revoked()
+ {
+    use fgit_crypto::sha256_digest;
+    use fgit_forge::event::repository_access::{
+        RepositoryAccessAction, RepositoryAccessCommand, RepositoryVisibility,
+    };
+
+    let scratch = TempDir::new("deleted-outsider-oracle");
+    let id_root = scratch.path().join("identity");
+    let priv_root = scratch.path().join("private-repo");
+    let pub_root = scratch.path().join("public-repo");
+
+    let public_repo = RepositoryId::from_bytes([0x66; 16]);
+    let id_node = init_serving_node(&id_root, TENANT_A, ID_REPO_A, None);
+    let id_cfg = IdentityAuthorityConfig::new(id_root, TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
+    let priv_node = init_serving_node(&priv_root, TENANT_A, REPO_SHARED, Some(id_cfg.clone()));
+    let pub_node = init_serving_node(&pub_root, TENANT_A, public_repo, Some(id_cfg));
+
+    let k_org = pubkey(0x51);
+    let k_alice = pubkey(0x52);
+    let k_carol = pubkey(0x53);
+    let k_dave = pubkey(0x54);
+
+    create_account_with_key(
+        &id_node,
+        1,
+        ORG_ACME,
+        AccountKind::Organisation,
+        AccountIdentityKey::OperatorHandle {
+            handle: "acme".to_owned(),
+        },
+        k_org,
+        "acme-org",
+    );
+    create_account_with_key(
+        &id_node,
+        2,
+        ALICE,
+        AccountKind::Human,
+        AccountIdentityKey::OperatorHandle {
+            handle: "alice".to_owned(),
+        },
+        k_alice,
+        "alice",
+    );
+    create_account_with_key(
+        &id_node,
+        3,
+        CAROL,
+        AccountKind::Human,
+        AccountIdentityKey::OperatorHandle {
+            handle: "carol".to_owned(),
+        },
+        k_carol,
+        "carol",
+    );
+    create_account_with_key(
+        &id_node,
+        4,
+        DAVE,
+        AccountKind::Human,
+        AccountIdentityKey::OperatorHandle {
+            handle: "dave".to_owned(),
+        },
+        k_dave,
+        "dave",
+    );
+
+    // Create org acme with Alice (Owner) and Carol (Member); Dave is an outsider.
+    let id_req = id_node.request_context();
+    let limits = AdmissionLimits::default();
+    let org_num = OrganisationNumber::try_new(1).expect("org 1");
+    admit_org(
+        &id_node,
+        ADMIN,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::NewStream,
+            action: OrganisationAction::Create {
+                slug: "acme".to_owned(),
+                display_name: "Acme Corp".to_owned(),
+                initial_owners: vec![ADMIN, ALICE],
+            },
+        },
+        "create-acme",
+    );
+    admit_org(
+        &id_node,
+        ALICE,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+            action: OrganisationAction::AddMember {
+                principal: CAROL,
+                role: OrganisationRole::Member,
+            },
+        },
+        "add-carol",
+    );
+
+    // Assign REPO_SHARED (private by default) and public_repo (explicitly public) to acme.
+    assign_repo_owner(
+        &id_node,
+        REPO_SHARED,
+        1,
+        ORG_ACME,
+        "acme/secret.git",
+        "own-priv",
+    );
+    assign_repo_owner(
+        &id_node,
+        public_repo,
+        1,
+        ORG_ACME,
+        "acme/public.git",
+        "own-pub",
+    );
+    let (_, pub_vis) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &op_session(ORG_ACME, "set-pub-vis"),
+            &RepositoryAccessCommand {
+                repository_id: public_repo,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryAccessAction::SetVisibility {
+                    visibility: RepositoryVisibility::Public,
+                },
+            },
+            limits,
+        ))
+        .expect("set public repo visibility");
+    assert!(matches!(pub_vis.outcome, DecisionOutcome::Committed { .. }));
+
+    // Delete outsider Dave's account AND member Carol's account (leaving SSH keys active in account snapshots).
+    let now = 1_700_000_000_u64;
+    for (acct_num, principal, tag) in [(4_u64, DAVE, "dave"), (3_u64, CAROL, "carol")] {
+        let num = AccountNumber::try_new(acct_num).unwrap();
+        let (_, close_out) = id_node
+            .runtime()
+            .block_on(id_node.request_account_close_in(
+                &id_req,
+                &op_session(principal, &format!("close-{tag}")),
+                num,
+                now,
+                now + 60,
+                60,
+                format!("close {tag}"),
+                limits,
+            ))
+            .expect("request close");
+        assert!(matches!(
+            close_out.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        let (_, del_out) = id_node
+            .runtime()
+            .block_on(id_node.commit_account_deletion_in(
+                &id_req,
+                &op_session(ADMIN, &format!("delete-{tag}")),
+                num,
+                now + 61,
+                sha256_digest(format!("delete {tag}").as_bytes()),
+                format!("delete {tag}"),
+                limits,
+            ))
+            .expect("commit delete");
+        assert!(matches!(del_out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    let priv_auth = CanonicalDeployKeyAuthorizer::for_node(&priv_node, None);
+    let pub_auth = CanonicalDeployKeyAuthorizer::for_node(&pub_node, None);
+
+    // 1. Deleted outsider Dave on PRIVATE repo MUST return NoBindingForKey (matching ABSENT_REPO),
+    //    never Revoked (which would leak private repo existence!).
+    for service in [SshGitService::UploadPack, SshGitService::ReceivePack] {
+        assert_eq!(
+            priv_auth.authorize_command_grant(&k_dave, REPO_SHARED, service),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+            "deleted outsider on private repo must match absent repo for {service:?}"
+        );
+        assert_eq!(
+            priv_auth.authorize_command_grant(&k_dave, ABSENT_REPO, service),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
+        );
+    }
+
+    // 2. Deleted outsider Dave on PUBLIC repo still fails closed with Revoked.
+    assert_eq!(
+        pub_auth.authorize_command_grant(&k_dave, public_repo, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
+    );
+
+    // 3. Deleted org member Carol on PRIVATE repo fails closed with Revoked (never granted read!).
+    assert_eq!(
+        priv_auth.authorize_command_grant(&k_carol, REPO_SHARED, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
+    );
+
+    // 4. Permitted twin: active org owner Alice still succeeds on both read and write!
+    assert_eq!(
+        priv_auth
+            .authorize_command_grant(&k_alice, REPO_SHARED, SshGitService::ReceivePack)
+            .expect("active owner alice push")
+            .principal(),
+        ALICE
+    );
+
+    // 5. Repo-local deprovisioning on priv_node (even when identity_node says active) fails closed!
+    let priv_req = priv_node.request_context();
+    let deprov = priv_node
+        .runtime()
+        .block_on(priv_node.deprovision_principal_in(
+            &priv_req,
+            &op_session(ADMIN, "repo-local-deprov-alice"),
+            &DeprovisionPrincipalRequest {
+                target_principal: ALICE,
+                reason: "repo-local emergency revoke".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
+            },
+            limits,
+        ))
+        .expect("repo-local deprovision alice");
+    assert!(deprov.receipt.containment_failures.is_empty());
+    assert_eq!(
+        priv_auth.authorize_command_grant(&k_alice, REPO_SHARED, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
+    );
+
+    drop(priv_auth);
+    drop(pub_auth);
+    priv_node.shutdown().expect("shutdown priv node");
+    pub_node.shutdown().expect("shutdown pub node");
+    id_node.shutdown().expect("shutdown id node");
+}

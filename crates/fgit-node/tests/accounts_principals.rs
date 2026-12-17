@@ -2378,3 +2378,211 @@ fn unrelated_account_removed_ssh_key_never_shadows_repo_deploy_key() {
     drop(auth);
     node.shutdown().unwrap();
 }
+
+#[test]
+fn read_only_collaborator_pat_is_attenuated_to_read_only_while_active_owner_retains_writes() {
+    use fgit_forge::event::repository_access::{
+        CollaboratorPermission, RepositoryAccessAction, RepositoryAccessCommand,
+    };
+    use fgit_forge::event::repository_ownership::{
+        RepositoryOwnershipAction, RepositoryOwnershipCommand,
+    };
+
+    let temp = TempDir::new("pat-ro-collab").unwrap();
+    let node = init_serving_node(temp.path(), TENANT, REPO_A);
+    let req = node.request_context();
+    let limits = AdmissionLimits::default();
+    let now = 1_700_000_000_u64;
+
+    for (num, principal, handle) in [(1_u64, ALICE, "alice"), (2, BOB, "bob")] {
+        let (_, out) = node
+            .runtime()
+            .block_on(node.admit_account_durable_in(
+                &req,
+                &op_session(ADMIN, &format!("ro-pat-acct-{num}")),
+                &AccountCommand {
+                    number: AccountNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.into(),
+                        },
+                    },
+                },
+                limits,
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    let (_, own_out) = node
+        .runtime()
+        .block_on(node.admit_repository_ownership_durable_in(
+            &req,
+            &op_session(ADMIN, "ro-pat-own"),
+            &RepositoryOwnershipCommand {
+                repository_id: REPO_A,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryOwnershipAction::Assign {
+                    owner_account: AccountNumber::FIRST,
+                    owner_principal: ALICE,
+                    route: "alice/repo-a.git".to_owned(),
+                },
+            },
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(own_out.outcome, DecisionOutcome::Committed { .. }));
+
+    let (_, grant_out) = node
+        .runtime()
+        .block_on(node.admit_repository_access_durable_in(
+            &req,
+            &op_session(ALICE, "ro-pat-grant-bob"),
+            &RepositoryAccessCommand {
+                repository_id: REPO_A,
+                expected_version: ExpectedVersion::NewStream,
+                action: RepositoryAccessAction::GrantCollaborator {
+                    account: AccountNumber::try_new(2).unwrap(),
+                    principal: BOB,
+                    permission: CollaboratorPermission::Write,
+                },
+            },
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(
+        grant_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let alice_pat = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(ALICE, "ro-pat-mint-alice"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::FIRST,
+                explicit_number: Some(PrincipalTokenNumber::try_new(1).unwrap()),
+                scopes: vec!["read".to_owned(), "receive".to_owned()],
+                label: "alice-rw".to_owned(),
+                ref_scope_spec: "all".to_owned(),
+                expires_at: None,
+            },
+            limits,
+        ))
+        .unwrap();
+    let bob_ref_scope = "prefix:726566732f68656164732f6465762f"; // hex("refs/heads/dev/")
+    let bob_pat = node
+        .runtime()
+        .block_on(node.create_account_token_in(
+            &req,
+            &op_session(BOB, "ro-pat-mint-bob"),
+            CreateAccountTokenRequest {
+                account_number: AccountNumber::try_new(2).unwrap(),
+                explicit_number: Some(PrincipalTokenNumber::try_new(2).unwrap()),
+                scopes: vec!["read".to_owned(), "receive".to_owned()],
+                label: "bob-rw".to_owned(),
+                ref_scope_spec: bob_ref_scope.to_owned(),
+                expires_at: None,
+            },
+            limits,
+        ))
+        .unwrap();
+
+    // Baseline: active write collaborator Bob retains receive scope and ref_write_scope.
+    let bob_before = node
+        .runtime()
+        .block_on(node.authenticate_principal_token_for_target_in(
+            &req,
+            bob_pat.raw_token.as_bytes(),
+            now,
+            REPO_A,
+        ))
+        .expect("bob active pat");
+    assert!(bob_before.scopes.iter().any(|s| s == "receive"));
+    assert_eq!(bob_before.ref_write_scope.as_deref(), Some(bob_ref_scope));
+
+    // Transition Bob's own account to ReadOnly while owner Alice stays Active:
+    // Bob's PAT must lose write scopes & ref_write_scope while keeping read!
+    let (_, bob_ro_out) = node
+        .runtime()
+        .block_on(node.set_account_read_only_in(
+            &req,
+            &op_session(ADMIN, "ro-pat-set-bob-ro"),
+            AccountNumber::try_new(2).unwrap(),
+            now,
+            "collaborator read-only".to_owned(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(
+        bob_ro_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+
+    let bob_ro = node
+        .runtime()
+        .block_on(node.authenticate_principal_token_for_target_in(
+            &req,
+            bob_pat.raw_token.as_bytes(),
+            now + 1,
+            REPO_A,
+        ))
+        .expect("read-only collaborator pat still authenticates for read");
+    assert!(bob_ro.scopes.iter().any(|s| s == "read"));
+    assert!(
+        !bob_ro.scopes.iter().any(|s| s == "receive"),
+        "read-only collaborator PAT must not retain receive scope: {:?}",
+        bob_ro.scopes
+    );
+    assert!(
+        bob_ro.ref_write_scope.is_none(),
+        "read-only collaborator PAT must clear ref_write_scope"
+    );
+
+    // Permitted twin: active owner Alice still retains receive scope and ref_write_scope!
+    let alice_ok = node
+        .runtime()
+        .block_on(node.authenticate_principal_token_for_target_in(
+            &req,
+            alice_pat.raw_token.as_bytes(),
+            now + 1,
+            REPO_A,
+        ))
+        .expect("active owner pat");
+    assert!(alice_ok.scopes.iter().any(|s| s == "receive"));
+    assert_eq!(alice_ok.ref_write_scope.as_deref(), Some("all"));
+
+    // Restoring Bob to Active restores write scopes cleanly.
+    let (_, bob_act_out) = node
+        .runtime()
+        .block_on(node.restore_account_active_in(
+            &req,
+            &op_session(ADMIN, "ro-pat-restore-bob"),
+            AccountNumber::try_new(2).unwrap(),
+            now + 2,
+            "restored".to_owned(),
+            limits,
+        ))
+        .unwrap();
+    assert!(matches!(
+        bob_act_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let bob_restored = node
+        .runtime()
+        .block_on(node.authenticate_principal_token_for_target_in(
+            &req,
+            bob_pat.raw_token.as_bytes(),
+            now + 3,
+            REPO_A,
+        ))
+        .expect("restored collaborator pat");
+    assert!(bob_restored.scopes.iter().any(|s| s == "receive"));
+    assert_eq!(bob_restored.ref_write_scope.as_deref(), Some(bob_ref_scope));
+
+    node.shutdown().unwrap();
+}

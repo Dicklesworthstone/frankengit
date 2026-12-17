@@ -287,9 +287,19 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
         }
         // 1. Check canonical Account SSH keys first; a removed account key
         //    fails closed immediately (`DeployKeyRefusal::Revoked`) and never
-        //    falls back to deploy keys or files.
+        //    falls back to deploy keys or files. When identity state lives in
+        //    a separate authority store, also enforce repo-local principal
+        //    deprovisioning before returning the grant.
         match self.check_account_keys(authenticated_key, repository_id, service) {
-            Ok(grant) => return Ok(grant),
+            Ok(grant) => {
+                if self.identity_lanes.is_some() {
+                    Self::check_principal_not_deprovisioned_in_lanes(
+                        &self.lanes,
+                        grant.principal(),
+                    )?;
+                }
+                return Ok(grant);
+            }
             Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)) => {}
             Err(other) => return Err(other),
         }

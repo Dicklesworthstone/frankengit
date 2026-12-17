@@ -1113,12 +1113,7 @@ impl OneNode {
                 // unless the principal is an explicit protection administrator.
                 // Standalone operator-issued `PrincipalToken` grants (not bound to
                 // any canonical `Account`) retain `x2mv.4.13` semantics.
-                let is_account_principal =
-                    accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
-                        checkpoint(request).is_err()
-                    })
-                    .await
-                    .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+                let is_account_principal = all_accounts
                     .iter()
                     .any(|acc| acc.principal == snap.principal);
                 if is_account_principal {
@@ -1137,6 +1132,22 @@ impl OneNode {
                     }
                 }
             }
+        }
+
+        // Attenuate PAT scopes to read-only whenever either the caller's own
+        // account or the target repository owner's account is in a non-writable
+        // lifecycle state (`ReadOnly` or `Closing`), matching SSH and agent auth.
+        let caller_write_restricted = all_accounts
+            .iter()
+            .any(|acc| acc.principal == snap.principal && !acc.lifecycle.permits_writes());
+        let owner_write_restricted = owner.as_ref().is_some_and(|own| {
+            all_accounts
+                .iter()
+                .any(|acc| acc.number == own.owner_account && !acc.lifecycle.permits_writes())
+        });
+        if caller_write_restricted || owner_write_restricted {
+            effective_scopes = attenuate_scopes_to_read_only(&effective_scopes);
+            effective_ref_write_scope = None;
         }
 
         Ok(AuthenticatedCanonicalToken {
@@ -1250,22 +1261,6 @@ impl OneNode {
                 DeployKeyRefusal::NoBindingForKey
             }));
         };
-        if account.lifecycle.is_deleted() {
-            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
-        }
-        let principal_deprovisioned = principal_lifecycle::read_snapshot_at(
-            &self.authority,
-            request.authority(),
-            &basis,
-            account.principal,
-            &|| checkpoint(request).is_err(),
-        )
-        .await
-        .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
-        .is_some_and(|snap| snap.status == PrincipalLifecycleStatus::Deprovisioned);
-        if principal_deprovisioned {
-            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
-        }
 
         let requirement = match service {
             SshGitService::UploadPack => AccessRequirement::Read,
@@ -1275,9 +1270,11 @@ impl OneNode {
             SshGitService::UploadPack => DeployKeyScope::Read,
             SshGitService::ReceivePack => DeployKeyScope::Write,
         };
-        // Evaluate repository access BEFORE owner lifecycle state so
-        // unauthorized callers on a private repository never get an existence
-        // oracle over SSH (`NoBindingForKey` instead of `Revoked` or `ScopeNotGranted`).
+        // Evaluate private-repository access BEFORE account, principal, and
+        // owner lifecycle checks so unauthorized callers (including deleted or
+        // deprovisioned outsiders) never get a private-repository existence
+        // oracle over SSH (`NoBindingForKey` matching an absent repository
+        // instead of `Revoked` or `ScopeNotGranted`).
         let decision = evaluate_repository_access(
             Some(&owner),
             access.as_ref(),
@@ -1288,6 +1285,16 @@ impl OneNode {
             owner_organisation.and_then(|org| org.members.get(&account.principal).copied());
         if matches!(decision, AccessDecision::DenyPrivate) && org_role.is_none() {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey));
+        }
+        if account.lifecycle.is_deleted() {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
+        }
+        let principal_deprovisioned = self
+            .is_any_principal_deprovisioned_at_basis_in(request, &basis, &[account.principal])
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?;
+        if principal_deprovisioned {
+            return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
         }
         if owner_account.is_some_and(|acc| acc.lifecycle.is_deleted()) {
             return Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked));
