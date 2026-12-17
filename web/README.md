@@ -86,7 +86,11 @@ The closed pull request list also shows merges recorded without a pull request. 
 
 The generator checks first-parent commit bodies against their Git IDs, reconstructs the default branch's directory hashes from the listing, and verifies each downloaded blob against its tree entry. These checks use the repository's SHA-1 or SHA-256 format. They catch inconsistent responses within a selected snapshot. The forge still supplies the advertised tip and visibility decision. The viewer requires UTF-8 paths and refuses paths that cannot round-trip to their original bytes. Files over the raw-copy limit remain metadata-only.
 
-The first run after upgrading from a version 5 or earlier manifest rechecks the source of cached pages and raw copies. Keep the existing state directory. Subsequent runs can reuse checked entries again.
+Each pull request comparison uses the recorded PR version and target and source commits. The viewer shows both tips and the merge base. It walks up to 250 first-parent commits from the recorded source, stopping before that base. A partial history is labelled. If a comparison exceeds the review limit, lacks a unique merge base or has unavailable history, the page explains the omission without claiming a file count. An inconsistent comparison stops generation before the new frame is published.
+
+Commit pages check the reported first parent and tree IDs against the fetched history. Both commit and PR diffs preserve final-newline changes, display carriage returns as `␍` and show non-UTF-8 lines in hex. These are review views. The generator does not reconstruct or independently verify a complete patch from the reported hunks.
+
+Keep the existing state directory when upgrading. The first run with these comparison checks refreshes commit pages and can still reuse unchanged file pages and raw copies. A version 5 or earlier manifest requires checking those sources again too.
 
 The generator writes immutable copies of each page, raw blob, file list and commit prefix list. It publishes the frame last. Its directory selects exactly the entries for that run, including unchanged entries reused from a previous run. Small directories fit in the frame. Larger ones split by the first byte of the logical key's SHA-256 digest, adding at most one directory read per request. A cached frame keeps selecting its original entries. A newer frame omits retired paths even if their bytes remain in storage.
 

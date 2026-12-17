@@ -61,7 +61,6 @@ import {
   type Repo,
   tree as treePage,
 } from "./pages";
-import type { FileDiff } from "./render";
 import type { Chrome } from "./shell";
 import { generationRepository, publicPageStore } from "./publication";
 import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
@@ -262,7 +261,10 @@ let chrome: Chrome;
     step(`last change found for ${last.size} paths`);
   }
 
-  const [issueData, pullData] = await Promise.all([forgeIssues(forge, snapshotHead), forgePulls(forge, snapshotHead, format)]);
+  const [issueData, pullData] = await Promise.all([
+    forgeIssues(forge, snapshotHead),
+    forgePulls(forge, snapshotHead, format, repository.repositoryId),
+  ]);
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
   const numbers = new Map<number, "issues" | "pulls">();
@@ -520,6 +522,7 @@ let chrome: Chrome;
         const batch = await commitDiffs(forge, {
           ref: anchor.ref,
           commits: group,
+          history: commits,
           format,
           expectedHead: snapshotHead,
           expectedRefTip: anchor.tip,
@@ -532,7 +535,7 @@ let chrome: Chrome;
         }
       }
     }
-    step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits listed by path only` : ""}`);
+    step(`${n} commit pages rendered${oversized ? `, ${oversized} exceeding bounded diff limits` : ""}`);
   }
 
   {
@@ -584,43 +587,9 @@ let chrome: Chrome;
     })),
     pullCounts,
   );
-  const defaultBranchCommits = new Set(order);
   for (const h of pullData.pulls) {
-    const d = h.pull.data;
-    let prCommits: Commit[] = [];
-    let files: FileDiff[] | undefined;
-    if (d) {
-      {
-        const stopSet = new Set<string>([d.target_tip]);
-        if (d.target_ref === tipRef.name) for (const oid of defaultBranchCommits) stopSet.add(oid);
-        if (d.source_ref && ad.refs.get(d.source_ref) === d.source_tip) {
-          const range = await commitRange(forge, {
-            ref: d.source_ref,
-            format,
-            expectedHead: snapshotHead,
-            expectedRefTip: d.source_tip,
-            stopWhenKnown: stopSet,
-            maxTotal: 250,
-          });
-          prCommits = [...range.commits].reverse();
-          for (const c of range.commits) if (!commits.has(c.oid)) commits.set(c.oid, c);
-        } else {
-          const chain: Commit[] = [];
-          const seen = new Set<string>();
-          let cur: string | undefined = d.source_tip;
-          while (cur && !stopSet.has(cur) && chain.length < 250 && !seen.has(cur)) {
-            seen.add(cur);
-            const c = commits.get(cur);
-            if (!c) break;
-            chain.push(c);
-            cur = c.parents[0];
-          }
-          prCommits = chain.reverse();
-        }
-        files = await pullDiff(forge, { number: h.pull.number, format, expectedHead: snapshotHead });
-      }
-    }
-    await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, prCommits, files));
+    const comparison = h.pull.data ? await pullDiff(forge, h.pull, pullData.selection, commits) : undefined;
+    await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, comparison));
   }
   step(`${pullData.pulls.length} pull request pages`);
 }

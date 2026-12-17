@@ -3,7 +3,7 @@
 // the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
 import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
-import { githubLink, type Imported, imported, type IssueHistory, type Observation, observations, type PullHistory } from "./forge";
+import { githubLink, type Imported, imported, type IssueHistory, type Observation, observations, type PullDiff, type PullHistory } from "./forge";
 import {
   bytes,
   codeLines,
@@ -98,6 +98,7 @@ function hsl(h: number, s: number, l: number): [number, number, number] {
 
 const short = (oid: string) => oid.slice(0, 7);
 const shaLink = (r: Repo, oid: string) => `<a class="sha" href="${r.base}/commit/${oid}">${short(oid)}</a>`;
+const commitReference = (r: Repo, id: string) => r.commits.has(id) ? shaLink(r, id) : `<code>${escape(id)}</code>`;
 const copyButton = (text: string, label: string) =>
   `<button type="button" class="btn small" data-copy="${escape(text)}" aria-label="${escape(label)}">${ICON.copy}</button>`;
 
@@ -172,7 +173,7 @@ export function pageSources(r: Repo) {
     },
     commit(c: Commit) {
       // Reuse the renderer's own resolution of potentially ambiguous abbreviated IDs.
-      return digest(subjectHtml(r, c.subject), messageHtml(r, c.body));
+      return digest("native-diff-v2", subjectHtml(r, c.subject), messageHtml(r, c.body), c.parents.map(id => r.commits.has(id)));
     },
   };
 }
@@ -504,7 +505,7 @@ export function diffSection(files: FileDiff[], note = "") {
 /** Message lines beyond which a commit page folds the message. */
 const MESSAGE_FOLD_LINES = 16;
 
-export function commitPage(r: Repo, c: Commit, files: FileDiff[]): Fragment {
+export function commitPage(r: Repo, c: Commit, files: FileDiff[] | null): Fragment {
   // A long message is folded to its first lines; the checkbox unfolds it without script.
   const lines = c.body ? c.body.split("\n").length : 0;
   const message = c.body ? messageHtml(r, c.body) : "";
@@ -516,14 +517,15 @@ export function commitPage(r: Repo, c: Commit, files: FileDiff[]): Fragment {
   const authorLine = personLine(c.author, "authored");
   const committer = c.committer.name !== c.author.name || c.committer.email !== c.author.email ? ` · <span class="who">${escape(c.committer.name)}</span> committed ${date(c.committer.time)}` : "";
   const parents = c.parents.length
-    ? `<span>${c.parents.length === 1 ? "parent" : `${c.parents.length} parents`} ${c.parents.map((p) => shaLink(r, p)).join(" ")}</span>`
+    ? `<span>${c.parents.length === 1 ? "parent" : `${c.parents.length} parents`} ${c.parents.map((p) => commitReference(r, p)).join(" ")}</span>`
     : `<span>root commit</span>`;
   const note = c.parents.length > 1 ? "Merge commit: the changes below are against its first parent. " : "";
+  const changes = files === null ? `<p class="note">${note}This commit has too many changed paths to list.</p>` : diffSection(files, note);
   return {
     title: `${c.subject || "(no message)"} · ${short(c.oid)}`,
     tab: "commits",
     description: `Commit ${c.oid} by ${c.author.name}`,
-    html: `<article><div class="box"><div class="commit-hero"><h1>${subjectHtml(r, c.subject) || "<i>(no message)</i>"}</h1>${body}</div><div class="commit-meta"><span class="byline">${authorLine}${committer}</span><span class="right">${parents}<span>commit <code class="sha">${c.oid}</code></span>${copyButton(c.oid, "Copy full commit id")}</span></div></div>${diffSection(files, note)}</article>`,
+    html: `<article><div class="box"><div class="commit-hero"><h1>${subjectHtml(r, c.subject) || "<i>(no message)</i>"}</h1>${body}</div><div class="commit-meta"><span class="byline">${authorLine}${committer}</span><span class="right">${parents}<span>commit <code class="sha">${c.oid}</code></span>${copyButton(c.oid, "Copy full commit id")}</span></div></div>${changes}</article>`,
   };
 }
 
@@ -728,12 +730,33 @@ export function issuePage(r: Repo, h: IssueHistory): Fragment {
   };
 }
 
-export function pullPage(r: Repo, h: PullHistory, commits: Commit[], files: FileDiff[] | undefined): Fragment {
+const comparisonOmission = {
+  no_common_ancestor: "The recorded branches have no common ancestor.",
+  multiple_merge_bases: "The recorded branches have multiple merge bases.",
+  resource_limit: "The comparison exceeded the forge’s review limit.",
+  repository_unavailable: "The recorded comparison is unavailable from the forge.",
+};
+
+// Use the same first-parent history that supplied the published commit pages.
+// The current default branch may already include this PR, or be unrelated to it.
+function pullCommits(r: Repo, source: string, base: string) {
+  const newest: Commit[] = [];
+  let next: string | undefined = source;
+  while (next && next !== base && newest.length < 250) {
+    const commit = r.commits.get(next);
+    if (!commit) break;
+    newest.push(commit);
+    next = commit.parents[0];
+  }
+  return { commits: newest.reverse(), complete: next === base };
+}
+
+export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined): Fragment {
   const p = h.pull;
+  const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
+  const oid = (id: string) => commitReference(r, id);
   if (p.merge_only && p.merge) {
     const m = p.merge;
-    const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
-    const oid = (id: string) => r.commits.has(id) ? shaLink(r, id) : `<code>${escape(id)}</code>`;
     const title = `Merge receipt #${p.number}`;
     return {
       title, tab: "pulls",
@@ -744,6 +767,8 @@ export function pullPage(r: Repo, h: PullHistory, commits: Commit[], files: File
     };
   }
   const d = p.data;
+  const range = d && comparison && "base" in comparison ? pullCommits(r, d.source_tip, comparison.base) : undefined;
+  const commits = range?.commits ?? [];
   const seen = pullRecords(r, h);
   const imp = pullImport(r, h, seen);
   const prov = imp?.prov;
@@ -769,23 +794,32 @@ export function pullPage(r: Repo, h: PullHistory, commits: Commit[], files: File
   const timeline = [post(r, who, isoSeconds(prov?.createdAt), d?.body ?? "", prov?.url, ` <span class="badge">author</span>`), ...entries.map((e) => e.html)];
   const closed = isoSeconds(prov?.closedAt);
   const closedAt = closed ? ` ${date(closed)}` : "";
-  if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${shaLink(r, p.merge.merge_commit)}${closedAt}`));
+  if (p.merge) timeline.push(eventLine(ICON.merged, "closed", `<b>Merged</b> as ${oid(p.merge.merge_commit)}${closedAt}`));
   else if (p.state === "closed") timeline.push(eventLine(ICON.pullClosed, "", `<b>Closed</b>${imp?.merged ? " (merged on GitHub)" : ""}${closedAt}`));
   const state = p.state === "open" ? `<span class="state open">${ICON.pull}Open</span>` : p.state === "merged" ? `<span class="state merged">${ICON.merged}Merged</span>` : `<span class="state declined">${ICON.pullClosed}Closed</span>`;
   // An imported pull request names its GitHub branches, as GitHub did; the forge's are in the sidebar.
   const refs =
     imp?.base && imp.head
-      ? `${commits.length ? `${plural(commits.length, "commit")} ` : ""}into <code>${escape(imp.base)}</code> from <code>${escape(imp.head)}</code>`
+      ? `${range?.complete && commits.length ? `${plural(commits.length, "commit")} ` : ""}into <code>${escape(imp.base)}</code> from <code>${escape(imp.head)}</code>`
       : d
-        ? `<code>${escape(branchName(d.target_ref))}</code> ← <code>${escape(branchName(d.source_ref))}</code>`
+        ? `${ref(d.target_ref, d.target_ref_hex)} ← ${ref(d.source_ref, d.source_ref_hex)}`
         : "";
   const forgeBranches = prov && d?.source_ref && d.target_ref ? ` Its commits are on the forge branch <code>${escape(branchName(d.source_ref))}</code>, based on <code>${escape(branchName(d.target_ref))}</code>.` : "";
+  const partial = range && !range.complete;
   const commitRows = commits.length
-    ? `<section><h2 class="h2">${plural(commits.length, "commit")}</h2><ul class="rows box">${commits
+    ? `<section><h2 class="h2">${partial ? "Source history" : plural(commits.length, "commit")}</h2><ul class="rows box">${commits
         .map((c) => `<li><div class="main"><a class="title" href="${r.base}/commit/${c.oid}">${escape(c.subject)}</a><div class="sub">${personLine(c.author, "committed")}</div></div><div class="side">${shaLink(r, c.oid)}</div></li>`)
         .join("")}</ul></section>`
     : "";
-  const filesHtml = files ? `<section><h2 class="h2">Files changed</h2>${diffSection(files)}</section>` : d ? `<p class="note">The source commit ${short(d.source_tip)} is not in the mirror these pages are generated from, so its changes are not shown.</p>` : "";
+  let filesHtml = "";
+  if (d && comparison) {
+    const tips = `Recorded target ${oid(d.target_tip)} · Recorded source ${oid(d.source_tip)}`;
+    const detail = "omitted" in comparison
+      ? `<p class="note">${comparisonOmission[comparison.omitted]}</p>`
+      : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files)}`;
+    const note = partial ? `<p class="note">The available first-parent history stops before reaching the merge base. This view includes up to 250 source commits.</p>` : "";
+    filesHtml = `${note}<section><h2 class="h2">Files changed</h2><p class="meta">${tips}</p>${detail}</section>`;
+  }
   const side = `<aside><section><h2>Labels</h2>${p.labels.length ? p.labels.map(labelPill).join(" ") : `<p class="meta">None</p>`}</section><section><h2>On the forge</h2><p class="prov">Forge record version ${p.version}. ${prov ? `Imported from <a href="${escape(prov.url)}" rel="nofollow noopener">GitHub</a>; author names and dates here are the import's attribution text, not forge accounts.${forgeBranches}` : ""}</p></section></aside>`;
   return {
     title: `${title} · Pull request #${p.number}`,

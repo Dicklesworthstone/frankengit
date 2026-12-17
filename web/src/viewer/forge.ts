@@ -347,18 +347,42 @@ function checkPull(p: PullRecord, format: ObjectFormat) {
   }
 }
 
+interface PullSelection {
+  schema_version: number;
+  tenant_id: string;
+  repository_id: string;
+  repository_incarnation: string;
+  source_head: string;
+  snapshot_token: string;
+  object_format: ObjectFormat;
+}
+
+// Keep only the coordinates, never the whole first page or a mutable last-page cursor.
+function pullSelection(page: PullSelection, previous?: PullSelection): PullSelection {
+  const { schema_version, tenant_id, repository_id, repository_incarnation, source_head, snapshot_token, object_format } = page;
+  const selected = { schema_version, tenant_id, repository_id, repository_incarnation, source_head, snapshot_token, object_format };
+  if (schema_version !== 1 || (object_format !== "sha1" && object_format !== "sha256") ||
+      [tenant_id, repository_id, repository_incarnation, source_head].some(id => typeof id !== "string" || !id || id.length > 256) ||
+      (previous && (Object.keys(selected) as (keyof PullSelection)[]).some(key => selected[key] !== previous[key]))) {
+    throw new ForgePageError("inconsistent pull selection");
+  }
+  return selected;
+}
+
 /** A merge-only receipt has no native PR and therefore no conversation endpoint. */
-export async function pulls(forge: Forge, snapshot: string, expectedFormat?: ObjectFormat): Promise<{ snapshot: string; pulls: PullHistory[] }> {
+export async function pulls(forge: Forge, snapshot: string, expectedFormat?: ObjectFormat, repositoryId?: string) {
   const all: PullRecord[] = [];
-  await numberedPages<{ pull_requests: PullRecord[]; object_format: ObjectFormat }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
-    expectedFormat ??= page.object_format;
-    if ((expectedFormat !== "sha1" && expectedFormat !== "sha256") || page.object_format !== expectedFormat) {
-      throw new ForgePageError("mismatched pull object format");
+  let selection: PullSelection | undefined;
+  await numberedPages<PullSelection & { pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
+    selection = pullSelection(page, selection);
+    if ((expectedFormat && page.object_format !== expectedFormat) || (repositoryId && page.repository_id !== repositoryId)) {
+      throw new ForgePageError("mismatched pull selection");
     }
     checkList(page.pull_requests, window);
-    for (const pull of page.pull_requests) checkPull(pull, expectedFormat);
+    for (const pull of page.pull_requests) checkPull(pull, page.object_format);
     all.push(...page.pull_requests);
   });
+  if (!selection) throw new ForgePageError("missing pull selection");
   const out: PullHistory[] = [];
   for (const pull of all) {
     const comments: PullComment[] = [];
@@ -367,8 +391,9 @@ export async function pulls(forge: Forge, snapshot: string, expectedFormat?: Obj
       continue;
     }
     let version: number | undefined;
-    await numberedPages<{ found: boolean; number: number; comments: PullComment[]; discussion_version: number; complete: boolean }>(
+    await numberedPages<PullSelection & { found: boolean; number: number; comments: PullComment[]; discussion_version: number; complete: boolean }>(
       forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, (page, window) => {
+        pullSelection(page, selection);
         version ??= page.discussion_version;
         if (page.found !== true || page.number !== pull.number || page.discussion_version !== version || page.complete !== (window.next === null)) {
           throw new ForgePageError("missing or mismatched pull detail");
@@ -379,7 +404,7 @@ export async function pulls(forge: Forge, snapshot: string, expectedFormat?: Obj
     );
     out.push({ pull, comments });
   }
-  return { snapshot, pulls: out };
+  return { snapshot, selection, pulls: out };
 }
 
 /**
@@ -1219,18 +1244,25 @@ export interface NativeReviewEntry {
       };
 }
 
-function splitChunkLines(text: string): { lines: string[]; missingFinalNl: boolean } {
-  if (text.length === 0) return { lines: [], missingFinalNl: false };
-  const missingFinalNl = !text.endsWith("\n");
-  const stripped = missingFinalNl ? text : text.slice(0, -1);
-  return { lines: stripped.split("\n"), missingFinalNl };
+function hunkLines(span: NativeReviewHunk["old"], hex: string, size: number, prior?: NativeReviewHunk["old"]) {
+  if (!span || typeof hex !== "string") throw new ForgePageError("missing review hunk span");
+  const { byte_start, byte_end, line_start, line_count } = span;
+  if (![byte_start, byte_end, line_start, line_count, size].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      size > 1024 * 1024 || line_count > 100_000 ||
+      byte_end > size || line_start > byte_start || (byte_end - byte_start) * 2 !== hex.length ||
+      (prior && (byte_start < prior.byte_end || line_start < prior.line_start + prior.line_count)) ||
+      (hex.length && byte_end < size && !hex.endsWith("0a"))) {
+    throw new ForgePageError("inconsistent review hunk span");
+  }
+  // Compare exact bytes, including the LF. Decode only for display so invalid UTF-8
+  // and a change to the last newline cannot turn into equal context.
+  const bytes = Buffer.from(hexToBytes(hex)).toString("latin1");
+  const lines = bytes ? bytes.split(/(?<=\n)/, line_count + 1) : [];
+  if (lines.length !== line_count || bytes.includes("\0")) throw new ForgePageError("inconsistent review hunk lines");
+  return lines;
 }
 
-function buildHunkLines(beforeText: string, afterText: string): DiffLine[] {
-  const oldSplit = splitChunkLines(beforeText);
-  const newSplit = splitChunkLines(afterText);
-  const a = oldSplit.lines;
-  const b = newSplit.lines;
+function buildHunkLines(a: string[], b: string[]): DiffLine[] {
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
   let aEnd = a.length;
@@ -1276,19 +1308,64 @@ function buildHunkLines(beforeText: string, afterText: string): DiffLine[] {
     for (const line of aMid) out.push({ t: "-", text: line });
     for (const line of bMid) out.push({ t: "+", text: line });
   }
-  if (aEnd === a.length && oldSplit.missingFinalNl && !newSplit.missingFinalNl) {
-    // Insert after the last deleted line when only the old file lacked a final newline.
-    let insertAt = out.length;
-    while (insertAt > 0 && out[insertAt - 1]!.t === "+") insertAt--;
-    out.splice(insertAt, 0, { t: "\\", text: "No newline at end of file" });
-  }
   for (let i = aEnd; i < a.length; i++) out.push({ t: " ", text: a[i]! });
-  if (newSplit.missingFinalNl) {
-    out.push({ t: "\\", text: "No newline at end of file" });
-  } else if (aEnd < a.length && oldSplit.missingFinalNl) {
-    out.push({ t: "\\", text: "No newline at end of file" });
+  const displayed: DiffLine[] = [];
+  for (const { t, text } of out) {
+    const lf = text.endsWith("\n");
+    const bytes = Buffer.from(lf ? text.slice(0, -1) : text, "latin1");
+    const decoded = utf8Text.decode(bytes);
+    const invalid = decoded.includes("\uFFFD") && !bytes.equals(Buffer.from(decoded));
+    displayed.push({ t, text: invalid ? "hex " + bytes.toString("hex") : decoded.replaceAll("\r", "␍") });
+    if (!lf) displayed.push({ t: "\\", text: "No newline at end of file" });
   }
-  return out;
+  return displayed;
+}
+
+/** Validate the native path list before the display layer omits directories. */
+function reviewFiles(entries: NativeReviewEntry[], format: ObjectFormat, listedOnly?: string) {
+  if (!Array.isArray(entries)) throw new ForgePageError("missing review entries");
+  const blob = (side: NativeReviewEntry["before"]) => side !== null && side.mode !== "040000" && side.mode !== "160000";
+  let last = "";
+  for (const e of entries) {
+    if (typeof e?.path_hex !== "string" || e.path_hex <= last || e.path_hex.length > 8192 ||
+        e.path_hex !== e.path_hex.toLowerCase()) throw new ForgePageError("invalid review path order");
+    const path = hexToStr(e.path_hex);
+    if (path.includes("\0") || path.split("/").some(p => !p || p === "." || p === "..")) {
+      throw new ForgePageError("invalid review path");
+    }
+    last = e.path_hex;
+    const { before, after, content } = e;
+    for (const side of [before, after]) {
+      if (side !== null && (!validOid(format, side?.object_id) || !sourceKinds.has(side.mode))) {
+        throw new ForgePageError("invalid review object");
+      }
+    }
+    const kind = !before ? (after ? "added" : null) : !after ? "deleted"
+      : before.mode.slice(0, 3) !== after.mode.slice(0, 3) ? "type_changed"
+      : before.mode !== after.mode ? "mode_changed"
+      : before.object_id !== after.object_id ? "modified" : null;
+    if (!kind || kind !== e.kind) throw new ForgePageError("inconsistent review change");
+    const hasBlob = blob(before) || blob(after);
+    if (listedOnly || !hasBlob) {
+      if (content?.kind !== "object_only") throw new ForgePageError("invalid review object listing");
+    } else if (content?.kind === "identical") {
+      if (!blob(before) || !blob(after) || before?.object_id !== after?.object_id) throw new ForgePageError("invalid review identity");
+    } else if (content?.kind === "binary" || content?.kind === "text") {
+      if (![content.before_bytes, content.after_bytes].every(n => Number.isSafeInteger(n) && n >= 0) ||
+          (!blob(before) && content.before_bytes) || (!blob(after) && content.after_bytes)) {
+        throw new ForgePageError("invalid review sizes");
+      }
+      if (content.kind === "text" && (!Array.isArray(content.hunks) || content.hunks.length > 4096 ||
+          !Number.isSafeInteger(content.additions) || content.additions < 0 || content.additions > content.after_bytes ||
+          !Number.isSafeInteger(content.deletions) || content.deletions < 0 || content.deletions > content.before_bytes ||
+          (!content.hunks.length && (content.before_bytes || content.after_bytes)))) {
+        throw new ForgePageError("invalid review text");
+      }
+    } else {
+      throw new ForgePageError("unknown review content");
+    }
+  }
+  return reviewEntriesToFileDiffs(entries, listedOnly);
 }
 
 /** Converts native Forge `source_commit_diff` / `source_diff` entries into viewer `FileDiff[]`. */
@@ -1300,7 +1377,8 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
       (e.before === null || e.before.mode === "040000") &&
       (e.after === null || e.after.mode === "040000");
     if (isDirOnly) continue;
-    const path = hexToStr(e.path_hex);
+    const decoded = hexToStr(e.path_hex);
+    const path = strToHex(decoded) === e.path_hex ? decoded : "hex " + e.path_hex;
     const status: FileDiff["status"] =
       e.kind === "added"
         ? "added"
@@ -1310,14 +1388,19 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
             ? "mode"
             : "modified";
     if (e.content.kind === "text") {
-      const hunks: Hunk[] = e.content.hunks.map((h) => {
+      const { before_bytes, after_bytes } = e.content;
+      const hunks: Hunk[] = e.content.hunks.map((h, i, all) => {
+        if (!h?.old || !h.new) throw new ForgePageError("missing review hunk");
         const headerOldStart = h.old.line_count === 0 ? h.old.line_start : h.old.line_start + 1;
         const headerNewStart = h.new.line_count === 0 ? h.new.line_start : h.new.line_start + 1;
         return {
           header: `@@ -${headerOldStart},${h.old.line_count} +${headerNewStart},${h.new.line_count} @@`,
           oldStart: h.old.line_start + 1,
           newStart: h.new.line_start + 1,
-          lines: buildHunkLines(hexToStr(h.before_hex), hexToStr(h.after_hex)),
+          lines: buildHunkLines(
+            hunkLines(h.old, h.before_hex, before_bytes, all[i - 1]?.old),
+            hunkLines(h.new, h.after_hex, after_bytes, all[i - 1]?.new),
+          ),
         };
       });
       files.push({
@@ -1365,6 +1448,7 @@ export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnR
 }
 
 /**
+ * A null file list denotes a path budget refusal. An empty array means zero files.
  * Fetches one commit's bounded first-parent diff from `POST /api/v1/source/commit-diff`.
  * If the diff exceeds the per-file or total line/byte ceiling (HTTP 413), falls back to
  * `paths_only=true` so changed paths are still listed cleanly without invoking stock git.
@@ -1380,7 +1464,7 @@ export async function commitDiff(
     maxFileLines?: number;
     maxTotalLines?: number;
   },
-): Promise<{ files: FileDiff[]; listedOnly: boolean }> {
+): Promise<CommitDiff> {
   const fields = {
     object_format: params.format,
     ref_hex: strToHex(params.ref),
@@ -1393,8 +1477,9 @@ export async function commitDiff(
   const r = await postForm(forge, "/api/v1/source/commit-diff", fields);
   const text = await r.text();
   if (r.ok) {
-    const parsed = snapshotJson<{ entries: NativeReviewEntry[] }>(text, params.expectedHead, params.expectedRefTip);
-    return { files: reviewEntriesToFileDiffs(parsed.entries), listedOnly: false };
+    const parsed = snapshotJson<{ commit: string; paths_only: boolean; entries: NativeReviewEntry[] }>(text, params.expectedHead, params.expectedRefTip);
+    if (parsed.commit !== params.atCommit || parsed.paths_only !== false) throw new ForgePageError("mismatched commit comparison");
+    return { files: reviewFiles(parsed.entries, params.format), listedOnly: false };
   }
   if (r.status === 413) {
     const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
@@ -1405,30 +1490,19 @@ export async function commitDiff(
     });
     const listedText = await listedRes.text();
     if (listedRes.ok) {
-      const listed = snapshotJson<{ entries: NativeReviewEntry[] }>(listedText, params.expectedHead, params.expectedRefTip);
-      return { files: reviewEntriesToFileDiffs(listed.entries, why), listedOnly: true };
+      const listed = snapshotJson<{ commit: string; paths_only: boolean; entries: NativeReviewEntry[] }>(listedText, params.expectedHead, params.expectedRefTip);
+      if (listed.commit !== params.atCommit || listed.paths_only !== true) throw new ForgePageError("mismatched commit comparison");
+      return { files: reviewFiles(listed.entries, params.format, why), listedOnly: true };
     }
-    if (listedRes.status === 413) {
-      return {
-        files: [
-          {
-            oldPath: "(too many changed paths to list)",
-            newPath: "(too many changed paths to list)",
-            status: "modified",
-            binary: false,
-            additions: 0,
-            deletions: 0,
-            hunks: [],
-            omitted: 0,
-            notDrawn: why,
-          },
-        ],
-        listedOnly: true,
-      };
-    }
+    if (listedRes.status === 413) return { files: null, listedOnly: true };
     throw new Error(`forge /api/v1/source/commit-diff (paths_only): ${listedRes.status} ${listedText.slice(0, 300)}`);
   }
   throw new Error(`forge /api/v1/source/commit-diff: ${r.status} ${text.slice(0, 300)}`);
+}
+
+interface CommitDiff {
+  files: FileDiff[] | null;
+  listedOnly: boolean;
 }
 
 const MAX_BATCH_COMMIT_DIFFS = 128;
@@ -1443,6 +1517,7 @@ export async function commitDiffs(
   params: {
     ref: string;
     commits: readonly string[];
+    history: ReadonlyMap<string, Commit>;
     format: ObjectFormat;
     expectedHead: string;
     expectedRefTip: string;
@@ -1451,8 +1526,8 @@ export async function commitDiffs(
     maxBatchOutputBytes?: number;
     maxBatchDiffLines?: number;
   },
-): Promise<{ oid: string; files: FileDiff[]; listedOnly: boolean }[]> {
-  const out: { oid: string; files: FileDiff[]; listedOnly: boolean }[] = [];
+): Promise<(CommitDiff & { oid: string })[]> {
+  const out: (CommitDiff & { oid: string })[] = [];
   if (params.commits.length === 0) return out;
   const refHex = strToHex(params.ref);
   const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
@@ -1484,6 +1559,10 @@ export async function commitDiffs(
         next_index: number | null;
         commits: {
           commit: string;
+          first_parent: string | null;
+          before_tree: string | null;
+          after_tree: string | null;
+          paths_only: boolean;
           listed_only: boolean;
           too_many_paths: boolean;
           entries: NativeReviewEntry[];
@@ -1492,29 +1571,26 @@ export async function commitDiffs(
 
       checkBatch(chunk, page.commits.map(item => item.commit), page.next_index);
       for (const item of page.commits) {
+        const commit = params.history.get(item.commit);
+        const parent = commit?.parents[0] ?? null;
+        if (!commit || item.first_parent !== parent || typeof item.listed_only !== "boolean" ||
+            item.paths_only !== item.listed_only || typeof item.too_many_paths !== "boolean" || !Array.isArray(item.entries)) {
+          throw new ForgePageError("mismatched commit comparison");
+        }
         if (item.too_many_paths) {
-          out.push({
-            oid: item.commit,
-            listedOnly: true,
-            files: [
-              {
-                oldPath: "(too many changed paths to list)",
-                newPath: "(too many changed paths to list)",
-                status: "modified",
-                binary: false,
-                additions: 0,
-                deletions: 0,
-                hunks: [],
-                omitted: 0,
-                notDrawn: why,
-              },
-            ],
-          });
+          if (!item.listed_only || item.entries.length || item.before_tree !== null || item.after_tree !== null) {
+            throw new ForgePageError("inconsistent commit comparison omission");
+          }
+          out.push({ oid: item.commit, listedOnly: true, files: null });
         } else {
+          const before = parent === null ? null : params.history.get(parent)?.tree;
+          if (before === undefined || item.before_tree !== before || item.after_tree !== commit.tree) {
+            throw new ForgePageError("mismatched commit comparison trees");
+          }
           out.push({
             oid: item.commit,
             listedOnly: item.listed_only,
-            files: reviewEntriesToFileDiffs(item.entries, item.listed_only ? why : undefined),
+            files: reviewFiles(item.entries, params.format, item.listed_only ? why : undefined),
           });
         }
       }
@@ -1524,55 +1600,80 @@ export async function commitDiffs(
   return out;
 }
 
-/** Fetches a pull request's bounded merge-base diff from `POST /api/v1/pulls/{n}/diff`. */
+export type PullDiff =
+  | { base: string; files: FileDiff[] }
+  | { omitted: "no_common_ancestor" | "multiple_merge_bases" | "resource_limit" | "repository_unavailable" };
+
+interface PullDiffReply extends PullSelection {
+  type: string;
+  profile: string;
+  mode: string;
+  pull_request: { number: number; version: number } | null;
+  complete: boolean;
+  read_only: boolean;
+  transaction_created: boolean;
+  published: boolean;
+  approval_created: boolean;
+  line_origin: number;
+  context_lines: number;
+  before_ref_hex: string;
+  after_ref_hex: string;
+  requested_before: string;
+  requested_after: string;
+  compared_before: string;
+  before_tree: string;
+  after_tree: string;
+  path_prefixes_hex: string[];
+  entry_count: number;
+  entries: NativeReviewEntry[];
+}
+
+/** Compare the PR's recorded tips, even after either live branch moves or disappears. */
 export async function pullDiff(
-  forge: Forge,
-  params: { number: number; format: ObjectFormat; expectedHead?: string },
-): Promise<FileDiff[] | undefined> {
-  const r = await postForm(
-    forge,
-    `/api/v1/pulls/${params.number}/diff`,
-    {
-      object_format: params.format,
-      mode: "merge-base",
-      expected_head: params.expectedHead,
-    },
-    { retry503: false },
-  );
+  forge: Forge, pull: PullRecord, selection: PullSelection, history?: ReadonlyMap<string, Commit>,
+): Promise<PullDiff> {
+  const data = pull.data;
+  if (!data || pull.merge_only) throw new ForgePageError("missing pull comparison coordinates");
+  const path = `/api/v1/pulls/${pull.number}/diff`;
+  const r = await postForm(forge, path, {
+    object_format: selection.object_format,
+    mode: "merge-base",
+    expected_head: selection.snapshot_token,
+    expected_version: String(pull.version),
+    expected_before: data.target_tip,
+    expected_after: data.source_tip,
+  }, { retry503: false });
   const text = await r.text();
-  if (r.status === 409) {
-    const error = new ForgeHttpError(`/api/v1/pulls/${params.number}/diff`, r.status, text);
-    if (error.code === "no_common_ancestor" || error.code === "multiple_merge_bases") return undefined;
+  if (!r.ok) {
+    // A missing fork history, ambiguous base or bounded refusal has no file count.
+    const error = new ForgeHttpError(path, r.status, text);
+    const code = error.code;
+    if ((r.status === 409 && (code === "no_common_ancestor" || code === "multiple_merge_bases")) ||
+        (r.status === 413 && code === "resource_limit") ||
+        (r.status === 503 && code === "repository_unavailable")) return { omitted: code };
     throw error;
   }
-  if (r.status === 404 && params.expectedHead === undefined) return undefined;
-  if (r.status === 503) {
-    // Imported external-fork PRs may reference commits outside the repository's object closure,
-    // which fg reports as 503 pull_request_error code=repository_unavailable; render PR metadata
-    // without a diff (matching legacy-mirror.ts).
-    try {
-      const parsed = JSON.parse(text) as { code?: unknown };
-      if (parsed.code === "repository_unavailable") return undefined;
-    } catch {
-      // Fall through to error.
-    }
+
+  const page = snapshotJson<PullDiffReply>(text, selection.snapshot_token);
+  pullSelection(page, selection);
+  const format = selection.object_format;
+  if (page.type !== "source_diff" || page.profile !== "native-tree-review-v1" || page.mode !== "merge-base" ||
+      page.complete !== true || page.read_only !== true || page.transaction_created !== false ||
+      page.published !== false || page.approval_created !== false || page.line_origin !== 0 || page.context_lines !== 3 ||
+      !Array.isArray(page.path_prefixes_hex) || page.path_prefixes_hex.length !== 0 ||
+      !Array.isArray(page.entries) || page.entries.length > 512 || page.entry_count !== page.entries.length) {
+    throw new ForgePageError("incomplete pull comparison");
   }
-  if (r.status === 413) {
-    return [
-      {
-        oldPath: `pull #${params.number}`,
-        newPath: `pull #${params.number}`,
-        status: "modified",
-        binary: false,
-        additions: 0,
-        deletions: 0,
-        hunks: [],
-        omitted: 0,
-        notDrawn: "This pull request diff exceeded the bounded review limit, so its lines are not drawn.",
-      },
-    ];
+  // A fork or a deleted ref can leave no local history for a recorded tip.
+  const base = history?.get(page.compared_before);
+  const source = history?.get(data.source_tip);
+  if (page.pull_request?.number !== pull.number || page.pull_request.version !== pull.version ||
+      (data.target_tip === data.source_tip && page.compared_before !== data.source_tip) ||
+      (base && base.tree !== page.before_tree) || (source && source.tree !== page.after_tree) ||
+      page.before_ref_hex !== data.target_ref_hex || page.after_ref_hex !== data.source_ref_hex ||
+      page.requested_before !== data.target_tip || page.requested_after !== data.source_tip ||
+      ![page.compared_before, page.before_tree, page.after_tree].every(id => validOid(format, id))) {
+    throw new ForgePageError("mismatched pull comparison");
   }
-  if (!r.ok) throw new ForgeHttpError(`/api/v1/pulls/${params.number}/diff`, r.status, text);
-  const parsed = snapshotJson<{ entries: NativeReviewEntry[] }>(text, params.expectedHead);
-  return reviewEntriesToFileDiffs(parsed.entries);
+  return { base: page.compared_before, files: reviewFiles(page.entries, format) };
 }

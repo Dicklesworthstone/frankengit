@@ -137,6 +137,21 @@ function repo(ids: string[], importer?: string): Repo {
 const A = "abc1234" + "0".repeat(33);
 const B = "abc1299" + "0".repeat(33);
 const C = "def5678" + "1".repeat(33);
+const pullScope = {
+  schema_version: 1, tenant_id: "a".repeat(32), repository_id: "1234567890abcdef1234567890abcdef",
+  repository_incarnation: "b".repeat(32), source_head: "c".repeat(64), object_format: "sha1",
+} as const;
+function comparison(p: PullHistory["pull"], snapshot_token: string, entries: NativeReviewEntry[] = []) {
+  const d = p.data!;
+  return {
+    ...pullScope, snapshot_token, type: "source_diff", profile: "native-tree-review-v1", mode: "merge-base",
+    read_only: true, transaction_created: false, published: false, approval_created: false, complete: true,
+    line_origin: 0, context_lines: 3, pull_request: { number: p.number, version: p.version },
+    before_ref_hex: d.target_ref_hex, after_ref_hex: d.source_ref_hex,
+    requested_before: d.target_tip, requested_after: d.source_tip, compared_before: C,
+    before_tree: "d".repeat(40), after_tree: "f".repeat(40), path_prefixes_hex: [], entry_count: entries.length, entries,
+  };
+}
 const receipt = {
   number: 14, version: 1, state: "merged", data: null, merge_only: true, labels: [],
   opened_by: null, last_metadata_actor: null,
@@ -177,6 +192,16 @@ describe("commit message links", () => {
     expect(pageSources(r).blob(plain)).toBe(pageSources(newer).blob(plain));
     newer.name = "Renamed";
     expect(pageSources(r).blob(plain)).not.toBe(pageSources(newer).blob(plain));
+  });
+  test("a merge parent without a generated page stays visible and gains a link when published", () => {
+    const merge = { ...commit(A), parents: [B, C] };
+    const partial = repo([A, B]);
+    const page = commitPage(partial, merge, []).html;
+    expect(page).toContain(`href="/forge/demo/commit/${B}"`);
+    expect(page).toContain(`<code>${C}</code>`);
+    expect(page).not.toContain(`href="/forge/demo/commit/${C}"`);
+    expect(pageSources(partial).commit(merge)).not.toBe(pageSources(r).commit(merge));
+    expect(commitPage(r, merge, []).html).toContain(`href="/forge/demo/commit/${C}"`);
   });
   test("ids that resolve to one commit and known issue numbers become links", () => {
     const html = commitPage(r, commit(C, "Reverts abc12340 and def5678; fixes #7, not #8 or 1234567."), []).html;
@@ -318,6 +343,38 @@ describe("imported pull request records", () => {
 });
 
 describe("pullPage", () => {
+  test("PR commits stop before the recorded merge base even when the target is another branch", () => {
+    const fork = repo([A, B, C]);
+    fork.commits.set(C, { ...commit(C), subject: "Shared ancestor" });
+    fork.commits.set(B, { ...commit(B), subject: "Source change", parents: [C] });
+    fork.commits.set(A, { ...commit(A), subject: "Target change", parents: [C] });
+    const selected = pull([]);
+    const html = pullPage(fork, selected, { base: C, files: [] }).html;
+    expect(html).toContain("Source change");
+    expect(html).not.toMatch(/Shared ancestor|Target change/);
+    fork.commits.delete(B);
+    const missing = pullPage(fork, selected, { base: C, files: [] }).html;
+    expect(missing).not.toContain(`href="/forge/demo/commit/${B}"`);
+    expect(missing).toContain(B);
+    expect(missing).toContain("first-parent");
+    expect(missing).toContain("0 changed files");
+  });
+
+  test("a bounded source history identifies an incomplete range without counting older commits", () => {
+    const ids = Array.from({ length: 251 }, (_, n) => (n + 1).toString(16).padStart(40, "0"));
+    const history = repo([A, C, ...ids]);
+    for (const [i, id] of ids.entries()) {
+      history.commits.set(id, { ...commit(id), subject: "History row " + i + ".", parents: [ids[i + 1] ?? C] });
+    }
+    const selected = pull([]);
+    selected.pull.data!.source_tip = ids[0]!;
+    const page = pullPage(history, selected, { base: C, files: [] }).html;
+    expect(page).toContain("up to 250");
+    expect(page).not.toContain("History row 250.");
+    expect(page).toContain("History row 249.");
+    expect(page.indexOf("History row 249.")).toBeLessThan(page.indexOf("History row 0."));
+  });
+
   const r = repo([A, B], "importer");
   const comments = [
     ...recordComments("pull-metadata", META),
@@ -327,7 +384,7 @@ describe("pullPage", () => {
     { version: 0, actor: "forge-user", body: "A note written on the forge after the import" },
   ];
   test("an imported pull request shows its GitHub authors, branches and comments in order, and no import JSON", () => {
-    const html = pullPage(r, pull(comments), [], undefined).html;
+    const html = pullPage(r, pull(comments), undefined).html;
     expect(html).toContain(`<span class="who">octo</span> wants to merge into <code>main</code> from <code>octo:fix/thing</code>`);
     expect(html).not.toContain("principal importe");
     expect(html).not.toContain("frankengit-imported-github-observation-v1");
@@ -343,7 +400,7 @@ describe("pullPage", () => {
     const h = pull(comments, "someone-else");
     expect(pullImport(r, h)).toBeUndefined();
     expect(pullCommentCount(r, h)).toBe(comments.length);
-    const html = pullPage(r, h, [], undefined).html;
+    const html = pullPage(r, h, undefined).html;
     expect(html).toContain("principal someone-");
     expect(html).not.toContain("wants to merge into <code>main</code>");
   });
@@ -431,12 +488,12 @@ describe("native Forge Source API viewer client", () => {
           kind: "text",
           additions: 1,
           deletions: 1,
-          before_bytes: 18,
-          after_bytes: 18,
+          before_bytes: 14,
+          after_bytes: 14,
           hunks: [
             {
-              old: { byte_start: 0, byte_end: 18, line_start: 0, line_count: 3 },
-              new: { byte_start: 0, byte_end: 18, line_start: 0, line_count: 3 },
+              old: { byte_start: 0, byte_end: 14, line_start: 0, line_count: 3 },
+              new: { byte_start: 0, byte_end: 14, line_start: 0, line_count: 3 },
               before_hex: strToHex("one\ntwo\nthree\n"),
               after_hex: strToHex("one\nTWO\nthree\n"),
             },
@@ -469,6 +526,36 @@ describe("native Forge Source API viewer client", () => {
     ]);
     expect(files[1]!.binary).toBe(true);
     expect(files[2]!.notDrawn).toBe("too large");
+  });
+
+  test("native hunks keep final newlines, invalid UTF-8 and byte spans distinct", () => {
+    const lines = (before: string, after: string, fault = "") => {
+      const span = (hex: string) => ({
+        byte_start: 0, byte_end: hex.length / 2, line_start: 0, line_count: hex ? 1 : 0,
+      });
+      const old = span(before);
+      const next = span(after);
+      const hunk = { old, new: next, before_hex: before, after_hex: after };
+      const before_bytes = old.byte_end;
+      if (fault === "bytes") old.byte_end--;
+      if (fault === "lines") next.line_count++;
+      if (fault === "offset") old.line_start++;
+      const [entry] = reviewEntriesToFileDiffs([{
+        path_hex: "61", kind: "modified", before: { object_id: A, mode: "100644" }, after: { object_id: B, mode: "100644" },
+        content: { kind: "text", before_bytes, after_bytes: next.byte_end, additions: 1, deletions: 1,
+          hunks: fault === "overlap" ? [hunk, hunk] : [hunk] },
+      }]);
+      return entry!.hunks[0]!.lines.map(line => line.t + line.text);
+    };
+    const noLF = "\\No newline at end of file";
+    expect(lines("610a", "61")).toEqual(["-a", "+a", noLF]);
+    expect(lines("61", "610a")).toEqual(["-a", noLF, "+a"]);
+    expect(lines("61", "62")).toEqual(["-a", noLF, "+b", noLF]);
+    expect(lines("610d0a", "610a")).toEqual(["-a␍", "+a"]);
+    expect(lines("ff0a", "fe0a")).toEqual(["-hex ff", "+hex fe"]);
+    for (const fault of ["bytes", "lines", "offset", "overlap"]) {
+      expect(() => lines("610a", "620a", fault)).toThrow(/hunk/);
+    }
   });
 
   test("wholeTree, forgeLastChanges, commitRange, and commitDiff 413 fallback paginate cleanly over HTTP", async () => {
@@ -574,6 +661,7 @@ describe("native Forge Source API viewer client", () => {
         }
         return new Response(
           JSON.stringify({
+            commit: C, paths_only: true,
             snapshot_token: "alg:1:" + "0".repeat(64),
             source_ref_tip: C,
             entries: [
@@ -619,9 +707,9 @@ describe("native Forge Source API viewer client", () => {
         atCommit: C,
       });
       expect(diff.listedOnly).toBe(true);
-      expect(diff.files.length).toBe(1);
-      expect(diff.files[0]!.newPath).toBe("big.rs");
-      expect(diff.files[0]!.notDrawn).toContain("bounded line or byte limit");
+      expect(diff.files).toHaveLength(1);
+      expect(diff.files![0]!.newPath).toBe("big.rs");
+      expect(diff.files![0]!.notDrawn).toContain("bounded line or byte limit");
       expect(detectObjectFormat(new Map([["refs/heads/main", "a".repeat(64)]]))).toBe("sha256");
       expect(seenCalls.length).toBe(8);
       const history = { ref: "refs/heads/main", format: "sha1", expectedHead: wt.snapshotToken, expectedRefTip: C } as const;
@@ -888,7 +976,7 @@ describe("native Forge Source API viewer client", () => {
           const record = { number: 3, version: 101 };
           const native = { ...pull([]).pull, number: 3, merge_only: false };
           return Response.json({
-            snapshot_token: fault === "missing" ? undefined : head, object_format: "sha1",
+            ...pullScope, snapshot_token: fault === "missing" ? undefined : head,
             after: cursor, limit, next_after: null,
             ...(url.pathname.endsWith("issues") ? { issues: [record] } : { pull_requests: [native] }),
           });
@@ -898,7 +986,7 @@ describe("native Forge Source API viewer client", () => {
         const items = versions.slice(cursor, cursor + 100).map(version => ({
           version: cursor && fault === "repeated" ? 100 : version, actor: "reader", body: "message",
         }));
-        const common = { snapshot_token, found: fault !== "absent", limit: 100 };
+        const common = { ...pullScope, snapshot_token, found: fault !== "absent", limit: 100 };
         const after = fault === "cursor" ? 2 : cursor;
         if (fault === "drift" && cursor) items.push({ version: 102, actor: "reader", body: "another head" });
         return url.pathname.endsWith("comments")
@@ -946,7 +1034,7 @@ describe("native Forge Source API viewer client", () => {
         }
         const rows = Array.from({ length: limit }, (_, i) => ({ ...receipt, number: after + i + 1 }));
         return Response.json({
-          snapshot_token: after && fault === "missing" ? undefined : snapshot_token, object_format: "sha1",
+          ...pullScope, snapshot_token: after && fault === "missing" ? undefined : snapshot_token,
           after, limit, next_after: after ? null : 100, issues: rows, pull_requests: rows,
         });
       },
@@ -981,7 +1069,7 @@ describe("native Forge Source API viewer client", () => {
         if (paths.length > 6 || url.searchParams.get("expected_head") !== snapshot_token) return new Response(null, { status: 400 });
         const after = Number(url.searchParams.get("after"));
         const limit = Number(url.searchParams.get("limit"));
-        const page = { snapshot_token, after, limit, next_after: null, object_format: "sha1" };
+        const page = { ...pullScope, snapshot_token, after, limit, next_after: null };
         if (url.pathname === "/api/v1/pulls") {
           if (!after) {
             const rows = Array.from({ length: 100 }, (_, n) => ({ ...receipt, number: 2 * (n + 1) }));
@@ -1002,12 +1090,14 @@ describe("native Forge Source API viewer client", () => {
             cross: { merge: { ...bytes, object_format: "sha256" } }, ref: { merge: { ...bytes, target_ref: "spliced" } },
             unsafe: { number: 2 ** 53 }, rewind: { number: 200 },
           };
-          return Response.json({ ...page, pull_requests: [merged, closed, { ...last, ...changes[fault] }] });
+          return Response.json({ ...page, pull_requests: [merged, closed, { ...last, ...changes[fault] }],
+            ...(fault === "tenant" ? { tenant_id: "9".repeat(32) } : {}) });
         }
         const number = Number(url.pathname.split("/")[4]);
         if (fault === "hidden" || (number !== 201 && number !== 202)) return new Response(null, { status: 404 });
         const comments = number === 201 ? [{ version: 1, actor: "reader", body: "After merge" }] : [];
-        return Response.json({ ...page, found: true, number, discussion_version: comments.length, complete: true, comments });
+        return Response.json({ ...page, found: true, number, discussion_version: comments.length, complete: true, comments,
+          ...(fault === "incarnation" ? { repository_incarnation: "9".repeat(32) } : {}) });
       },
     });
     try {
@@ -1017,7 +1107,7 @@ describe("native Forge Source API viewer client", () => {
       expect(paths).toEqual(["/api/v1/pulls", "/api/v1/pulls", "/api/v1/pulls/201/comments", "/api/v1/pulls/202/comments"]);
       expect(rows[100]!.comments[0]!.body).toBe("After merge");
       expect(rows[101]!.comments).toEqual([]);
-      const html = pullPage(repo([A, B]), rows[102]!, [], undefined).html;
+      const html = pullPage(repo([A, B]), rows[102]!, undefined).html;
       expect(html).toContain("Merge receipt");
       expect(html).toContain(receipt.merge.merge_commit);
       expect(html).not.toContain(`href="/forge/demo/commit/${C}"`);
@@ -1027,9 +1117,92 @@ describe("native Forge Source API viewer client", () => {
         await expect(pulls(forge, snapshot_token)).rejects.toThrow("Invalid forge page");
         expect(paths.length).toBeLessThanOrEqual(2);
       }
+      for (fault of ["tenant", "incarnation"]) {
+        paths.length = 0;
+        await expect(pulls(forge, snapshot_token)).rejects.toThrow(/pull.*selection/);
+      }
       paths.length = 0;
       fault = "hidden";
       await expect(pulls(forge, snapshot_token)).rejects.toThrow(/201\/comments: 404/);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("the recorded comparison binds the whole PR selection and distinguishes omissions from empty changes", async () => {
+    const selection = { ...pullScope, snapshot_token: "alg:2:" + "a".repeat(64) };
+    const h = pull([]);
+    const row = h.pull;
+    const valid = comparison(row, selection.snapshot_token);
+    const r = repo([A, B, C]);
+    let reply: object = valid;
+    let status = 200;
+    let fields: string[][] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname !== "/api/v1/pulls/9/diff") return new Response(null, { status: 400 });
+        fields = [...new URLSearchParams(await req.text())];
+        return Response.json(reply, { status });
+      },
+    });
+    try {
+      const diff = () => pullDiff({ url: server.url.origin, token: "" }, row, selection);
+      const empty = await diff();
+      expect(Object.fromEntries(fields)).toEqual({
+        expected_head: selection.snapshot_token, mode: "merge-base", object_format: "sha1",
+        expected_version: String(row.version), expected_before: A, expected_after: B,
+      });
+      expect(empty).toEqual({ base: C, files: [] });
+      const page = pullPage(r, h, empty).html;
+      expect(page).toContain("0 changed files");
+      expect(page).toContain("Merge base");
+      for (const id of [A, B, C]) expect(page).toContain('href="/forge/demo/commit/' + id + '"');
+      const history = new Map([[C, { ...commit(C), tree: valid.before_tree }], [B, { ...commit(B), tree: valid.after_tree }]]);
+      const known = () => pullDiff({ url: server.url.origin, token: "" }, row, selection, history);
+      expect(await known()).toEqual(empty);
+      for (const change of [{ before_tree: A }, { after_tree: C }]) {
+        reply = { ...valid, ...change };
+        await expect(known()).rejects.toThrow(/pull comparison/);
+      }
+      for (const change of [
+        { type: "source_commit_diff" }, { mode: "direct" }, { complete: false }, { line_origin: 1 },
+        { schema_version: 2 }, { source_head: "other" }, { object_format: "sha256" },
+        { repository_id: "f".repeat(32) }, { approval_created: true }, { published: true },
+        { pull_request: null }, { pull_request: { ...valid.pull_request, version: 1 } },
+        { pull_request: { ...valid.pull_request, number: 8 } }, { before_ref_hex: valid.after_ref_hex },
+        { after_ref_hex: valid.before_ref_hex }, { requested_before: C }, { requested_after: A },
+        { compared_before: "" }, { after_tree: "0".repeat(40) }, { before_tree: A.repeat(2) },
+        { path_prefixes_hex: ["61"] }, { entry_count: 1 }, { entries: null },
+      ]) {
+        reply = { ...valid, ...change };
+        await expect(diff()).rejects.toThrow(/pull/);
+      }
+      const added = { path_hex: "61", kind: "added", before: null, after: { object_id: B, mode: "100644" },
+        content: { kind: "binary", before_bytes: 0, after_bytes: 5 } } as const;
+      for (const entries of [[added, added], [{ ...added, path_hex: "62" }, added], [{ ...added, path_hex: "2e2e" }],
+        [{ ...added, content: { kind: "unknown" } }], [{ ...added, after: null }], [{ ...added, kind: "deleted" }]]) {
+        reply = { ...valid, entry_count: entries.length, entries };
+        await expect(diff()).rejects.toThrow(/review/);
+      }
+      for (const [code, http, label] of [
+        ["resource_limit", 413, "review limit"], ["no_common_ancestor", 409, "no common ancestor"],
+        ["multiple_merge_bases", 409, "multiple merge bases"], ["repository_unavailable", 503, "unavailable"],
+      ] as const) {
+        status = http;
+        reply = { code };
+        const skipped = await diff();
+        expect(skipped).toEqual({ omitted: code });
+        const fragment = pullPage(r, h, skipped).html;
+        expect(fragment).toContain(label);
+        expect(fragment).not.toMatch(/changed files?|mirror|filetoc/);
+      }
+      for (const [http, code] of [[409, "pull_request_version_moved"], [409, "source_commit_moved"],
+        [413, "upstream_fault"], [404, "not_found"], [503, "no_common_ancestor"]] as const) {
+        status = http;
+        reply = { code };
+        await expect(diff()).rejects.toBeInstanceOf(ForgeHttpError);
+      }
     } finally {
       server.stop(true);
     }
@@ -1074,17 +1247,18 @@ describe("native Forge Source API viewer client", () => {
       response = { ...tree, entries: [{ ...entry, kind: "directory" }] };
       await expect(wholeTree(forge, params)).rejects.toThrow(/tree entry/);
       calls = 0;
-      const diff = () => pullDiff(forge, { number: 1, format: "sha1", expectedHead: head });
+      const row = { ...pull([]).pull, number: 1 };
+      const diff = () => pullDiff(forge, row, { ...pullScope, snapshot_token: head });
       status = 409;
       response = { code: "no_common_ancestor" };
-      expect(await diff()).toBeUndefined();
+      expect(await diff()).toEqual({ omitted: "no_common_ancestor" });
       response = { code: "source_snapshot_moved" };
       await expect(diff()).rejects.toBeInstanceOf(ForgeHttpError);
       status = 200;
       response = { ...page, snapshot_token: "other" };
       await expect(diff()).rejects.toThrow(/snapshot/);
-      response = page;
-      expect(await diff()).toEqual([]);
+      response = comparison(row, head);
+      expect(await diff()).toEqual({ base: C, files: [] });
     } finally {
       server.stop(true);
     }
@@ -1110,20 +1284,25 @@ describe("native Forge Source API viewer client", () => {
           next_index: fault === "skipped" ? 1 : null,
           ...(paths.length
             ? { commit: A, total_bytes: items.length, blobs: items.map(path => fixtureBlob(path, "x")) }
-            : { commits: items.map(commit => ({ commit, listed_only: false, too_many_paths: false, entries: [] })) }),
+            : { commits: items.map(commit => ({ commit, listed_only: false, too_many_paths: false, entries: [],
+                first_parent: commit === A ? B : null, paths_only: false, after_tree: C,
+                before_tree: commit === A ? (fault === "splice" ? A : C) : null })) }),
         });
       },
     });
     try {
       const forge = { url: server.url.origin, token: "" };
       const blobs = () => readBlobs(forge, { ...params, expectedCommit: A, paths: ["a", "b"] });
-      const diffs = () => commitDiffs(forge, { ...params, expectedRefTip: A, commits: [A, B] });
+      const history = new Map([[A, { ...commit(A), tree: C, parents: [B] }], [B, { ...commit(B), tree: C }]]);
+      const diffs = () => commitDiffs(forge, { ...params, expectedRefTip: A, commits: [A, B], history });
       expect([...(await blobs()).keys()]).toEqual(["a", "b"]);
       expect((await diffs()).map(diff => diff.oid)).toEqual([A, B]);
       for (fault of ["snapshot", "order", "short", "skipped"]) {
         await expect(blobs()).rejects.toThrow(/snapshot|batch/);
         await expect(diffs()).rejects.toThrow(/snapshot|batch/);
       }
+      fault = "splice";
+      await expect(diffs()).rejects.toThrow(/commit comparison trees/);
     } finally {
       server.stop(true);
     }
@@ -1330,11 +1509,14 @@ describe("native Forge Source API viewer client", () => {
     runGit(workRepo, ["add", "README.md", "huge.jsonl"]);
     runGit(workRepo, ["commit", "-m", "Initial commit #7"]);
     const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
+    const treeOid = runGit(workRepo, ["rev-parse", "HEAD^{tree}"]);
     const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
     const hugeOid = runGit(workRepo, ["rev-parse", "HEAD:huge.jsonl"]);
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
     runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
 
+    const ordinary = { ...pull([]).pull, state: "open" as const };
+    let comparisonForm: URLSearchParams | undefined;
     let snap = "alg:1:" + "0".repeat(64);
     const server = Bun.serve({
       port: 0,
@@ -1372,8 +1554,21 @@ describe("native Forge Source API viewer client", () => {
           listingHeads.push(u.searchParams.get("expected_head"));
           const merge = { ...receipt.merge, merge_commit: tipOid };
           const rows = p.endsWith("issues") ? { issues: issueVisible ? [issue] : [] }
-            : { pull_requests: [{ ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" }] };
-          return Response.json({ snapshot_token: p === moved ? "changed" : snap, object_format: "sha1", after: 0, limit: 100, next_after: null, ...rows });
+            : { pull_requests: [ordinary, { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" }] };
+          return Response.json({ ...pullScope, snapshot_token: p === moved ? "changed" : snap, after: 0, limit: 100, next_after: null, ...rows,
+            ...(fault === "repository" && p.endsWith("pulls") ? { repository_id: "f".repeat(32) } : {}) });
+        }
+        if (p === "/api/v1/pulls/9/comments") {
+          return Response.json({ ...pullScope, snapshot_token: snap, found: true, number: 9, discussion_version: 0,
+            complete: true, comments: [], after: 0, limit: 100, next_after: null });
+        }
+        if (p === "/api/v1/pulls/9/diff") {
+          comparisonForm = new URLSearchParams(await req.text());
+          const entry: NativeReviewEntry = {
+            path_hex: strToHex("patch.png"), kind: "added", before: null, after: { mode: "100644", object_id: blobOid },
+            content: { kind: "binary", before_bytes: 0, after_bytes: 7 },
+          };
+          return Response.json(comparison(fault === "crossed" ? { ...ordinary, number: 10 } : ordinary, snap, [entry]));
         }
         if (p === "/api/v1/issues/7" && issueVisible) {
           return Response.json({
@@ -1479,6 +1674,8 @@ describe("native Forge Source API viewer client", () => {
               next_index: null,
               commits: form.getAll("commit").map((c) => ({
                 commit: c,
+                first_parent: fault === "parent" ? A : null, before_tree: null,
+                after_tree: fault === "diff-tree" ? B : treeOid, paths_only: false,
                 listed_only: false,
                 too_many_paths: false,
                 entries: demoEntries,
@@ -1574,6 +1771,8 @@ describe("native Forge Source API viewer client", () => {
       }
       expect(listingHeads).toEqual([snap, snap, snap, snap]);
       const original = readFileSync(join(nativeOut, chromeName));
+      const selectedPull = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "pulls/9")))));
+      expect(selectedPull).toContain("patch.png");
       const receiptPath = `pulls/${Number.MAX_SAFE_INTEGER}`;
       const receiptHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, receiptPath)))));
       const closedHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "pulls/closed/1")))));
@@ -1584,7 +1783,7 @@ describe("native Forge Source API viewer client", () => {
       expect(receiptHtml).toContain("feat&amp;fix");
       expect(receiptHtml).toContain(`href="/forge/demo/commit/${tipOid}"`);
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
-      for (fault of ["bytes", "replacement", "commit", "tree", "receipt"]) {
+      for (fault of ["bytes", "replacement", "commit", "tree", "receipt", "crossed", "repository"]) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode, fault).not.toBe(0);
         expect(refused.stderr).toContain("Invalid forge page");
@@ -1601,6 +1800,18 @@ describe("native Forge Source API viewer client", () => {
       const restored = await runGen(["--config", nativeCfg, "--local", nativeOut]);
       expect(restored.exitCode).toBe(0);
       expect(restored.stdout).toMatch(/[1-9]\d* skipped as current/);
+      expect(comparisonForm?.get("expected_before")).toBe(A);
+      expect(comparisonForm?.get("expected_after")).toBe(B);
+      expect(comparisonForm?.get("expected_version")).toBe("2");
+      expect(comparisonForm?.get("expected_head")).toBe(snap);
+      for (fault of ["parent", "diff-tree"]) {
+        const out = join(dir, "bad-" + fault);
+        const result = await runGen(["--config", nativeCfg, "--local", out]);
+        expect(result.exitCode, fault).not.toBe(0);
+        expect(result.stderr).toContain("commit comparison");
+        expect(existsSync(join(out, chromeName))).toBe(false);
+      }
+      fault = "";
 
       // A new issue changes rendered links even if every Git object stayed identical.
       const links = async (page: string) => {
@@ -1632,6 +1843,8 @@ describe("native Forge Source API viewer client", () => {
         return { status: response!.status, text: await response!.text() };
       };
       const later = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      expect((await read(later, "pulls/9")).text).toContain("patch.png");
+      expect(comparisonForm?.get("expected_head")).toBe(snap);
       const merged = await read(later, receiptPath);
       expect(merged.status).toBe(200);
       expect(merged.text).toContain(`Merge receipt #${Number.MAX_SAFE_INTEGER}`);
@@ -1872,6 +2085,7 @@ describe("native Forge Source API viewer client", () => {
               if (c === "2".repeat(40)) {
                 return {
                   commit: c,
+                  first_parent: null, before_tree: null, after_tree: C, paths_only: true,
                   listed_only: true,
                   too_many_paths: false,
                   entries: [
@@ -1886,9 +2100,11 @@ describe("native Forge Source API viewer client", () => {
                 };
               }
               if (c === "3".repeat(40)) {
-                return { commit: c, listed_only: true, too_many_paths: true, entries: [] };
+                return { commit: c, listed_only: true, too_many_paths: true, entries: [],
+                  first_parent: null, before_tree: null, after_tree: null, paths_only: true };
               }
-              return { commit: c, listed_only: false, too_many_paths: false, entries: [] };
+              return { commit: c, listed_only: false, too_many_paths: false, entries: [],
+                first_parent: null, before_tree: null, after_tree: C, paths_only: false };
             }),
           });
         }
@@ -1913,9 +2129,11 @@ describe("native Forge Source API viewer client", () => {
       expect(new TextDecoder().decode(map.get("dir/file-0.rs")!)).toContain("content-0-");
       expect(blobCalls).toBe(4);
 
+      const ids = ["1".repeat(40), "2".repeat(40), "3".repeat(40)];
       const diffs = await commitDiffs(forge, {
         ref: "refs/heads/main",
-        commits: ["1".repeat(40), "2".repeat(40), "3".repeat(40)],
+        commits: ids,
+        history: new Map(ids.map(id => [id, { ...commit(id), tree: C }])),
         format: "sha1",
         expectedHead: "alg:2:00",
         expectedRefTip: "1".repeat(40),
@@ -1924,16 +2142,19 @@ describe("native Forge Source API viewer client", () => {
       expect(diffs.length).toBe(3);
       expect(diffs[0]!.listedOnly).toBe(false);
       expect(diffs[1]!.listedOnly).toBe(true);
-      expect(diffs[1]!.files[0]!.oldPath).toBe("big.txt");
-      expect(diffs[1]!.files[0]!.notDrawn).toContain("bounded line or byte limit");
+      expect(diffs[1]!.files![0]!.oldPath).toBe("big.txt");
+      expect(diffs[1]!.files![0]!.notDrawn).toContain("bounded line or byte limit");
       expect(diffs[2]!.listedOnly).toBe(true);
-      expect(diffs[2]!.files[0]!.oldPath).toBe("(too many changed paths to list)");
+      expect(diffs[2]!.files).toBeNull();
+      const omitted = commitPage(repo(ids), commit(ids[2]!), diffs[2]!.files).html;
+      expect(omitted).toContain("too many changed paths to list");
+      expect(omitted).not.toMatch(/changed files?|filetoc/);
     } finally {
       server.stop(true);
     }
   });
 
-  test("pullDiff treats 503 repository_unavailable for orphan/fork PR tips as undefined without retrying, while failing on other 503s", async () => {
+  test("pullDiff identifies unavailable orphan/fork PR tips without retrying, while failing on other 503s", async () => {
     let pr3Calls = 0;
     let pr4Calls = 0;
     const server = Bun.serve({
@@ -1967,11 +2188,12 @@ describe("native Forge Source API viewer client", () => {
           observed.push([path, outcome, retried]);
         },
       };
-      const absent = await pullDiff(forge, { number: 3, format: "sha1", expectedHead: "alg:2:00" });
-      expect(absent).toBeUndefined();
+      const selection = { ...pullScope, snapshot_token: "alg:2:00" };
+      const absent = await pullDiff(forge, { ...pull([]).pull, number: 3 }, selection);
+      expect(absent).toEqual({ omitted: "repository_unavailable" });
       expect(pr3Calls).toBe(1);
       expect(observed[0]).toEqual(["/api/v1/pulls/3/diff", 503, false]);
-      await expect(pullDiff(forge, { number: 4, format: "sha1", expectedHead: "alg:2:00" })).rejects.toThrow("503");
+      await expect(pullDiff(forge, { ...pull([]).pull, number: 4 }, selection)).rejects.toThrow("503");
       expect(pr4Calls).toBe(1);
       expect(observed[1]).toEqual(["/api/v1/pulls/4/diff", 503, false]);
     } finally {
@@ -2803,7 +3025,7 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
           );
         }
         if (p === "/api/v1/issues") return Response.json({ snapshot_token: snap, after: 0, limit: 100, next_after: null, issues: [] });
-        if (p === "/api/v1/pulls") return Response.json({ snapshot_token: snap, object_format: "sha1", after: 0, limit: 100, next_after: null, pull_requests: [] });
+        if (p === "/api/v1/pulls") return Response.json({ ...pullScope, repository_id: REPO_ID, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
         const form = new URLSearchParams(await req.text());
         if (p === "/api/v1/source/whole-tree") {
           return Response.json({
@@ -2858,7 +3080,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
             snapshot_token: snap,
             source_ref_tip: tipOid,
             next_index: null,
-            commits: form.getAll("commit").map((c) => ({ commit: c, listed_only: false, too_many_paths: false, entries: [] })),
+            commits: form.getAll("commit").map((c) => ({ commit: c, listed_only: false, too_many_paths: false,
+              first_parent: null, before_tree: null, after_tree: tree, paths_only: false, entries: [] })),
           });
         }
         return new Response("unexpected " + p, { status: 500 });
