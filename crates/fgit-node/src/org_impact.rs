@@ -8,7 +8,8 @@
 //! 1. **Canonical authorization & membership**: reads [`OrganisationSnapshot`],
 //!    [`TeamSnapshot`], [`RepositoryOwnershipSnapshot`], [`RepositoryAccessSnapshot`],
 //!    and owning [`AccountSnapshot`] from the identity authority repository and
-//!    evaluates [`evaluate_repository_access`] strictly **before** opening any
+//!    evaluates `evaluate_repository_access_with_org` (including live membership
+//!    in an owning `AccountKind::Organisation`) strictly **before** opening any
 //!    target repository's [`OneNode`]. Denied repositories are never opened and
 //!    contribute zero bytes to `policy_snapshot`, `policy_epoch`, or the output.
 //! 2. **Authenticated repository state & `FG-031` retained generation**: opens each
@@ -44,7 +45,6 @@ use fgit_forge::event::account::AccountLifecycleState;
 use fgit_forge::event::principal_lifecycle::PrincipalLifecycleStatus;
 use fgit_forge::event::repository_access::{
     AccessDecision, AccessRequirement, CollaboratorPermission, RepositoryVisibility,
-    evaluate_repository_access,
 };
 use fgit_git_object::{
     AcceptanceProfile, ObjectType, ParseLimits, ParsedObject, parse_object_body, parse_tree,
@@ -69,6 +69,7 @@ use fgit_types::{
     RepositoryAuthorityHeadId, RepositoryCommitId, RepositoryId, RepositoryIncarnationId, TenantId,
 };
 
+use crate::account_records::{evaluate_repository_access_with_org, resolve_owner_organisation};
 use crate::ancestry_metadata::persistent::{GraphAncestryQueryOptions, GraphAncestryRefusal};
 use crate::releases_attachments::custody::custody_artifact_id;
 use crate::{NodeConfig, OneNode, VerifiedFabricPackSource};
@@ -592,9 +593,6 @@ fn evaluate_canonical_authorization(
                 &cancelled,
             ))
             .map_err(|err| NodeOrgImpactRefusal::Authority(format!("read accounts: {err}")))?;
-        let principal_account = all_accounts
-            .iter()
-            .find(|account| account.principal == config.principal);
         let accounts_by_number: BTreeMap<_, _> = all_accounts
             .iter()
             .map(|account| (account.number, account))
@@ -619,8 +617,10 @@ fn evaluate_canonical_authorization(
         let principal_lifecycle_version = principal_lifecycle
             .as_ref()
             .map_or(0_u64, |snap| snap.version.get());
-        let principal_account_allows_read = principal_account
-            .is_none_or(|account| account_lifecycle_allows_read(&account.lifecycle));
+        let principal_account_allows_read = all_accounts
+            .iter()
+            .filter(|account| account.principal == config.principal)
+            .all(|account| account_lifecycle_allows_read(&account.lifecycle));
         let is_active_org_member = org.members.contains_key(&config.principal)
             && principal_account_allows_read
             && !principal_deprovisioned;
@@ -696,9 +696,18 @@ fn evaluate_canonical_authorization(
                     continue;
                 }
 
-                let decision = evaluate_repository_access(
+                let owner_organisation = match owner_account {
+                    Some(account) => match resolve_owner_organisation(account, &organisations) {
+                        Ok(resolved) => resolved,
+                        Err(_) => continue,
+                    },
+                    None => None,
+                };
+
+                let decision = evaluate_repository_access_with_org(
                     ownership.as_ref(),
                     access.as_ref(),
+                    owner_organisation,
                     Some(config.principal),
                     AccessRequirement::Read,
                 );
@@ -710,6 +719,8 @@ fn evaluate_canonical_authorization(
 
                 let own_ver = ownership.as_ref().map_or(0, |o| o.version.get());
                 let acc_ver = access.as_ref().map_or(0, |a| a.version.get());
+                let owner_org_num = owner_organisation.map_or(0, |o| o.number.get());
+                let owner_org_ver = owner_organisation.map_or(0, |o| o.version.get());
                 let vis_tag: u8 = match access.as_ref().map(|a| a.visibility) {
                     Some(RepositoryVisibility::Private) => 1,
                     Some(RepositoryVisibility::Public) => 2,
@@ -717,11 +728,14 @@ fn evaluate_canonical_authorization(
                 };
                 policy_epoch_raw = policy_epoch_raw
                     .saturating_add(own_ver)
-                    .saturating_add(acc_ver);
+                    .saturating_add(acc_ver)
+                    .saturating_add(owner_org_ver);
 
                 DigestHasher::update(&mut policy_hasher, repo_id.as_bytes());
                 DigestHasher::update(&mut policy_hasher, &own_ver.to_be_bytes());
                 DigestHasher::update(&mut policy_hasher, &acc_ver.to_be_bytes());
+                DigestHasher::update(&mut policy_hasher, &owner_org_num.to_be_bytes());
+                DigestHasher::update(&mut policy_hasher, &owner_org_ver.to_be_bytes());
                 DigestHasher::update(&mut policy_hasher, &[vis_tag, decision_tag]);
             }
         }

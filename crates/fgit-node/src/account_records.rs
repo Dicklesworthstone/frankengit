@@ -3099,7 +3099,7 @@ pub(crate) fn evaluate_repository_access_with_org(
     }
 }
 
-fn resolve_owner_organisation<'a>(
+pub(crate) fn resolve_owner_organisation<'a>(
     owner_account: &AccountSnapshot,
     all_organisations: &'a [OrganisationSnapshot],
 ) -> Result<Option<&'a OrganisationSnapshot>, AuthRefusal> {

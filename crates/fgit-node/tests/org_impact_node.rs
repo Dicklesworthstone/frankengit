@@ -1531,3 +1531,545 @@ fn live_onenode_blocks_deprovisioned_principal_including_sole_org_owner() {
         }
     ));
 }
+
+struct OrgOwnedPrivateFixture {
+    _scratch: Scratch,
+    identity_storage: PathBuf,
+    producer_storage: PathBuf,
+    consumer_storage: PathBuf,
+    rival_unopened_storage: Option<PathBuf>,
+    producer_commit: GitOid,
+}
+
+impl OrgOwnedPrivateFixture {
+    fn build(label: &str, include_rival: bool) -> Self {
+        const ORG_ACME: PrincipalId = PrincipalId::from_bytes([0xb1; 16]);
+        const ORG_RIVAL: PrincipalId = PrincipalId::from_bytes([0xb2; 16]);
+
+        let scratch = Scratch::new(label);
+        let root = scratch.0.clone();
+        let identity_storage = root.join("identity-node");
+        let producer_storage = root.join("producer-node");
+        let consumer_storage = root.join("consumer-node");
+        let rival_unopened_storage = include_rival.then(|| root.join("must-never-open-rival"));
+
+        let id_node = init_serving_node(
+            identity_storage.clone(),
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let req = id_node.request_context();
+        let owner_acct = AccountNumber::try_new(1).unwrap();
+        let analyst_acct = AccountNumber::try_new(2).unwrap();
+        let org_acme_acct = AccountNumber::try_new(3).unwrap();
+        let org_rival_acct = AccountNumber::try_new(4).unwrap();
+        let peer_acct = AccountNumber::try_new(5).unwrap();
+
+        let mut accounts = vec![
+            (
+                owner_acct,
+                OWNER,
+                AccountKind::Human,
+                "org-owner",
+                "acct-owner",
+            ),
+            (
+                analyst_acct,
+                ANALYST,
+                AccountKind::Human,
+                "org-analyst",
+                "acct-analyst",
+            ),
+            (
+                org_acme_acct,
+                ORG_ACME,
+                AccountKind::Organisation,
+                "acme",
+                "acct-org-acme",
+            ),
+        ];
+        if include_rival {
+            accounts.push((
+                org_rival_acct,
+                ORG_RIVAL,
+                AccountKind::Organisation,
+                "rival",
+                "acct-org-rival",
+            ));
+            accounts.push((
+                peer_acct,
+                PEER,
+                AccountKind::Human,
+                "rival-owner",
+                "acct-rival-owner",
+            ));
+        }
+
+        for (number, principal, kind, handle, key) in accounts {
+            let cmd = AccountCommand {
+                number,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal,
+                    kind,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: handle.to_owned(),
+                    },
+                },
+            };
+            let (_, term) = id_node
+                .runtime()
+                .block_on(id_node.admit_account_durable_in(
+                    &req,
+                    &op_session(OWNER, key),
+                    &cmd,
+                    AdmissionLimits::default(),
+                ))
+                .expect("create account");
+            assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        let acme_org = OrganisationNumber::try_new(1).unwrap();
+        for (cmd, key) in [
+            (
+                OrganisationCommand {
+                    number: acme_org,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: OrganisationAction::Create {
+                        slug: "acme".to_owned(),
+                        display_name: "Acme Org".to_owned(),
+                        initial_owners: vec![OWNER],
+                    },
+                },
+                "org-acme-create",
+            ),
+            (
+                OrganisationCommand {
+                    number: acme_org,
+                    expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                    action: OrganisationAction::AddMember {
+                        principal: ANALYST,
+                        role: OrganisationRole::Member,
+                    },
+                },
+                "org-acme-add-analyst",
+            ),
+        ] {
+            let (_, term) = id_node
+                .runtime()
+                .block_on(id_node.admit_organisation_durable_in(
+                    &req,
+                    &op_session(OWNER, key),
+                    &cmd,
+                    AdmissionLimits::default(),
+                ))
+                .expect("admit acme org command");
+            assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        if include_rival {
+            let rival_org = OrganisationNumber::try_new(2).unwrap();
+            let (_, term) = id_node
+                .runtime()
+                .block_on(id_node.admit_organisation_durable_in(
+                    &req,
+                    &op_session(OWNER, "org-rival-create"),
+                    &OrganisationCommand {
+                        number: rival_org,
+                        expected_version: ExpectedVersion::NewStream,
+                        action: OrganisationAction::Create {
+                            slug: "rival".to_owned(),
+                            display_name: "Rival Org".to_owned(),
+                            initial_owners: vec![PEER],
+                        },
+                    },
+                    AdmissionLimits::default(),
+                ))
+                .expect("create rival org");
+            assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        }
+
+        // Assign private repos to AccountKind::Organisation accounts with ZERO
+        // individual collaborator grants.
+        let mut owned_repos = vec![
+            (PRODUCER_REPO, org_acme_acct, "acme/private-producer"),
+            (CONSUMER_OLD_REPO, org_acme_acct, "acme/private-consumer"),
+        ];
+        if include_rival {
+            owned_repos.push((SECRET_REPO, org_rival_acct, "rival/private-secret"));
+        }
+        for (idx, (repo_id, owner_account, route)) in owned_repos.into_iter().enumerate() {
+            let (_, term) = id_node
+                .runtime()
+                .block_on(id_node.assign_repository_owner_in(
+                    &req,
+                    &op_session(OWNER, &format!("org-own-{idx}")),
+                    repo_id,
+                    owner_account,
+                    route.to_owned(),
+                    AdmissionLimits::default(),
+                ))
+                .expect("assign org repo owner");
+            assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+            let (_, term) = id_node
+                .runtime()
+                .block_on(id_node.set_repository_visibility_in(
+                    &req,
+                    &op_session(OWNER, &format!("org-vis-{idx}")),
+                    repo_id,
+                    RepositoryVisibility::Private,
+                    None,
+                    AdmissionLimits::default(),
+                ))
+                .expect("set org repo private");
+            assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        }
+        id_node.shutdown().expect("shutdown identity node");
+
+        let payload = b"org-private-libcore-v1\n";
+        let payload_sha = sha256_digest(payload);
+        let prod_git = root.join("src-org-producer.git");
+        init_bare_git_dir(&prod_git, GitHashAlgorithm::Sha1);
+        let blob = write_blob(
+            &prod_git,
+            GitHashAlgorithm::Sha1,
+            b"pub const V: u32 = 1;\n",
+        );
+        let tree = write_tree(
+            &prod_git,
+            GitHashAlgorithm::Sha1,
+            vec![("100644", "lib.rs".to_owned(), blob)],
+        );
+        let producer_commit =
+            write_commit(&prod_git, GitHashAlgorithm::Sha1, tree, &[], "init v1", 100);
+        write_ref(&prod_git, "refs/heads/main", producer_commit);
+        write_ref(&prod_git, "refs/tags/v1", producer_commit);
+
+        let prod_node = init_serving_node(
+            producer_storage.clone(),
+            PRODUCER_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        seed_node_from_git_dir(&prod_node, &prod_git, b"seed-org-producer");
+        let preq = prod_node.request_context();
+        let rel_num = ReleaseNumber::try_new(1).unwrap();
+        let (_, snap) = prod_node
+            .runtime()
+            .block_on(prod_node.create_release_in(
+                &preq,
+                &op_session(OWNER, "org-rel-create-1"),
+                CreateReleaseInput {
+                    number: rel_num,
+                    tag_name: RefName::try_new(b"refs/tags/v1").unwrap(),
+                    name: "v1.0.0".to_owned(),
+                    body: "org private release".to_owned(),
+                    draft: false,
+                    prerelease: false,
+                },
+                AdmissionLimits::default(),
+            ))
+            .expect("create release");
+        let (_, _) = prod_node
+            .runtime()
+            .block_on(prod_node.attach_release_asset_bytes_in(
+                &preq,
+                &op_session(OWNER, "org-rel-asset-1"),
+                AttachReleaseAssetInput {
+                    number: rel_num,
+                    expected_version: ExpectedVersion::Exactly(snap.version),
+                    asset: ReleaseAssetMeta {
+                        name: "libcore.pkg".to_owned(),
+                        media_type: "application/octet-stream".to_owned(),
+                        byte_length: payload.len() as u64,
+                        sha256: payload_sha,
+                    },
+                },
+                payload,
+                AdmissionLimits::default(),
+            ))
+            .expect("attach release asset");
+        prod_node
+            .runtime()
+            .block_on(prod_node.build_graph_ancestry_index_in(&preq))
+            .expect("build GRAPH-001 on producer");
+        prod_node.shutdown().expect("shutdown producer");
+
+        seed_consumer_repo(
+            &root,
+            "org-private-consumer",
+            consumer_storage.clone(),
+            CONSUMER_OLD_REPO,
+            GitHashAlgorithm::Sha1,
+            Some(("org-consumer", PRODUCER_REPO, "libcore.pkg", &payload_sha)),
+        );
+
+        Self {
+            _scratch: scratch,
+            identity_storage,
+            producer_storage,
+            consumer_storage,
+            rival_unopened_storage,
+            producer_commit,
+        }
+    }
+
+    fn config_for(&self, principal: PrincipalId) -> NodeOrgImpactConfig {
+        let mut repositories = vec![
+            OrgRepoSpec {
+                repository_id: PRODUCER_REPO,
+                storage_root: self.producer_storage.clone(),
+                object_format: GitHashAlgorithm::Sha1,
+            },
+            OrgRepoSpec {
+                repository_id: CONSUMER_OLD_REPO,
+                storage_root: self.consumer_storage.clone(),
+                object_format: GitHashAlgorithm::Sha1,
+            },
+        ];
+        if let Some(rival_storage) = &self.rival_unopened_storage {
+            repositories.push(OrgRepoSpec {
+                repository_id: SECRET_REPO,
+                storage_root: rival_storage.clone(),
+                object_format: GitHashAlgorithm::Sha1,
+            });
+        }
+        NodeOrgImpactConfig {
+            tenant_id: TENANT,
+            identity_storage_root: self.identity_storage.clone(),
+            identity_repository_id: IDENTITY_REPO,
+            identity_object_format: GitHashAlgorithm::Sha1,
+            organisation_number: OrganisationNumber::try_new(1).unwrap(),
+            principal,
+            repositories,
+            require_retained_generation: true,
+        }
+    }
+}
+
+#[test]
+fn live_onenode_org_owned_private_repos_zero_oracle_and_membership_invalidation() {
+    let main_org = OrgOwnedPrivateFixture::build("org-owned-main", true);
+    let ctrl_org = OrgOwnedPrivateFixture::build("org-owned-ctrl", false);
+    assert_eq!(main_org.producer_commit, ctrl_org.producer_commit);
+
+    let seed = ImpactNodeKey::SourceCommit {
+        repo: PRODUCER_REPO,
+        oid: main_org.producer_commit,
+    };
+    let query = NodeOrgImpactQuery {
+        seed: seed.clone(),
+        budget: OrgImpactWorkBudget::default(),
+        max_edges_per_step: None,
+    };
+
+    // 1. Permitted twin: active OrganisationRole::Member (ANALYST) with ZERO
+    //    individual collaborator entries reads both private org-owned repos and
+    //    NEVER opens the rival org's private repo; output matches clean-room
+    //    control byte-for-byte (zero-oracle non-interference).
+    let analyst_cfg = main_org.config_for(ANALYST);
+    let main_out = execute_org_impact_from_storage(&analyst_cfg, &query)
+        .expect("org member must read org-owned private repos without collaborator grants");
+    let ctrl_out = execute_org_impact_from_storage(&ctrl_org.config_for(ANALYST), &query)
+        .expect("clean-room control query");
+    let (
+        NodeOrgImpactOutcome::Completed {
+            outcome: OrgImpactExecutionOutcome::Explained(report_main),
+            bound_repositories: bound_main,
+            ..
+        },
+        NodeOrgImpactOutcome::Completed {
+            outcome: OrgImpactExecutionOutcome::Explained(report_ctrl),
+            ..
+        },
+    ) = (main_out, ctrl_out)
+    else {
+        panic!("expected Explained reports for org-owned private query and control");
+    };
+    assert_eq!(bound_main.len(), 2);
+    assert!(
+        report_main.ordered_paths.iter().any(|p| p
+            .nodes
+            .iter()
+            .any(|n| n.repository_id() == CONSUMER_OLD_REPO)),
+        "org member must discover impact path into private org-owned consumer"
+    );
+    assert_eq!(
+        report_main.ordered_paths.len(),
+        report_ctrl.ordered_paths.len()
+    );
+    assert_eq!(report_main.ties.len(), report_ctrl.ties.len());
+    assert_eq!(report_main.omissions, report_ctrl.omissions);
+    assert_eq!(report_main.counters, report_ctrl.counters);
+    assert_eq!(
+        report_main.witness.policy_snapshot,
+        report_ctrl.witness.policy_snapshot
+    );
+    assert_eq!(
+        report_main.witness.policy_epoch,
+        report_ctrl.witness.policy_epoch
+    );
+    assert_eq!(
+        report_main.witness.witness_bytes,
+        report_ctrl.witness.witness_bytes
+    );
+
+    // 2. Direct query seeded on rival org's private repo returns SeedNotDisclosable
+    //    with 0 visited edges and never opens the rival repo's storage root.
+    let rival_seed_out = execute_org_impact_from_storage(
+        &analyst_cfg,
+        &NodeOrgImpactQuery {
+            seed: ImpactNodeKey::SourceCommit {
+                repo: SECRET_REPO,
+                oid: main_org.producer_commit,
+            },
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: None,
+        },
+    )
+    .expect("rival org seed query");
+    let NodeOrgImpactOutcome::Completed {
+        outcome:
+            OrgImpactExecutionOutcome::SeedNotDisclosable {
+                counters: rival_counters,
+                witness: rival_witness,
+            },
+        ..
+    } = rival_seed_out
+    else {
+        panic!("rival org private repo seed must return SeedNotDisclosable");
+    };
+    assert_eq!(rival_counters.visited_edges, 0);
+    assert_eq!(rival_witness.bound_repositories.len(), 2);
+
+    // 3. Pause mid-query as ANALYST, then remove ANALYST from owning org #1:
+    //    resume MUST fail closed with PolicySnapshotChanged and fresh query MUST
+    //    fail closed with EmptySnapshotVector.
+    let paused_analyst = execute_org_impact_from_storage(
+        &analyst_cfg,
+        &NodeOrgImpactQuery {
+            seed: seed.clone(),
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: Some(1),
+        },
+    )
+    .expect("pause analyst org query");
+    let NodeOrgImpactOutcome::Paused {
+        bundle: analyst_bundle,
+        ..
+    } = paused_analyst
+    else {
+        panic!("expected Paused for analyst org query");
+    };
+    let analyst_cp = analyst_bundle.encode_bytes().expect("encode analyst cp");
+
+    {
+        let id_node = open_serving_node(
+            main_org.identity_storage.clone(),
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let ireq = id_node.request_context();
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.admit_organisation_durable_in(
+                &ireq,
+                &op_session(OWNER, "org-acme-remove-analyst"),
+                &OrganisationCommand {
+                    number: OrganisationNumber::try_new(1).unwrap(),
+                    expected_version: ExpectedVersion::Exactly(
+                        AggregateVersion::try_new(2).unwrap(),
+                    ),
+                    action: OrganisationAction::RemoveMember { principal: ANALYST },
+                },
+                AdmissionLimits::default(),
+            ))
+            .expect("remove analyst from acme org");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        id_node.shutdown().expect("shutdown identity node");
+    }
+
+    let removed_resume =
+        resume_org_impact_from_storage(&analyst_cfg, &analyst_cp, 1024).unwrap_err();
+    assert!(
+        matches!(
+            removed_resume,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::SnapshotInvalidated(
+                InvalidationReason::PolicySnapshotChanged { .. }
+            ))
+        ),
+        "expected PolicySnapshotChanged after removing analyst from owning org, got {removed_resume:?}"
+    );
+    let removed_fresh = execute_org_impact_from_storage(&analyst_cfg, &query).unwrap_err();
+    assert!(
+        matches!(
+            removed_fresh,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::EmptySnapshotVector)
+        ),
+        "expected EmptySnapshotVector after removing analyst from owning org, got {removed_fresh:?}"
+    );
+
+    // 4. Permitted twin for OWNER, then close the owning AccountKind::Organisation
+    //    account (#3) while OWNER's human account (#1) remains Active: resume
+    //    and fresh queries MUST both fail closed immediately.
+    let owner_cfg = main_org.config_for(OWNER);
+    let paused_owner = execute_org_impact_from_storage(
+        &owner_cfg,
+        &NodeOrgImpactQuery {
+            seed,
+            budget: OrgImpactWorkBudget::default(),
+            max_edges_per_step: Some(1),
+        },
+    )
+    .expect("owner must read active org-owned private repos");
+    let NodeOrgImpactOutcome::Paused {
+        bundle: owner_bundle,
+        ..
+    } = paused_owner
+    else {
+        panic!("expected Paused for owner org query");
+    };
+    let owner_cp = owner_bundle.encode_bytes().expect("encode owner cp");
+
+    {
+        let id_node = open_serving_node(
+            main_org.identity_storage,
+            IDENTITY_REPO,
+            GitHashAlgorithm::Sha1,
+        );
+        let ireq = id_node.request_context();
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.request_account_close_in(
+                &ireq,
+                &op_session(OWNER, "close-acme-org-account"),
+                AccountNumber::try_new(3).unwrap(),
+                1_797_000_000,
+                1_797_086_400,
+                86_400,
+                "closing org account".to_owned(),
+                AdmissionLimits::default(),
+            ))
+            .expect("close org account");
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        id_node.shutdown().expect("shutdown identity node");
+    }
+
+    let closed_resume = resume_org_impact_from_storage(&owner_cfg, &owner_cp, 1024).unwrap_err();
+    assert!(
+        matches!(
+            closed_resume,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::SnapshotInvalidated(
+                InvalidationReason::PolicySnapshotChanged { .. }
+            ))
+        ),
+        "expected PolicySnapshotChanged after closing owning org account, got {closed_resume:?}"
+    );
+    let closed_fresh = execute_org_impact_from_storage(&owner_cfg, &query).unwrap_err();
+    assert!(
+        matches!(
+            closed_fresh,
+            NodeOrgImpactRefusal::Engine(OrgImpactRefusal::EmptySnapshotVector)
+        ),
+        "expected EmptySnapshotVector after closing owning org account, got {closed_fresh:?}"
+    );
+}
