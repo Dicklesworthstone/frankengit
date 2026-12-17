@@ -179,6 +179,7 @@ pub(super) fn authenticate(
     let access_ctx = super::access::read_live_access_org_context(profile, transport_deadline)?;
     let requirement = crate::agent_credentials::agent_operation_access_requirement(operation);
     let sponsor = request.authentication.sponsor();
+    let agent = request.authentication.agent();
     match crate::account_records::evaluate_repository_access_with_org(
         access_ctx.ownership.as_ref(),
         access_ctx.access.as_ref(),
@@ -188,8 +189,12 @@ pub(super) fn authenticate(
     ) {
         fgit_forge::event::repository_access::AccessDecision::Uncontrolled
         | fgit_forge::event::repository_access::AccessDecision::AllowOwner
-        | fgit_forge::event::repository_access::AccessDecision::AllowCollaborator(_)
-        | fgit_forge::event::repository_access::AccessDecision::AllowPublicRead => {}
+        | fgit_forge::event::repository_access::AccessDecision::AllowCollaborator(_) => {}
+        fgit_forge::event::repository_access::AccessDecision::AllowPublicRead => {
+            if operation == OUTCOMES_READ {
+                return Err(Status::Forbidden);
+            }
+        }
         fgit_forge::event::repository_access::AccessDecision::DenyPrivate => {
             return Err(Status::Unauthorized);
         }
@@ -199,6 +204,7 @@ pub(super) fn authenticate(
         }
     }
     if access_ctx.deleted_principals.contains(&sponsor)
+        || access_ctx.deleted_principals.contains(&agent)
         || access_ctx
             .owner_account
             .as_ref()
@@ -208,6 +214,7 @@ pub(super) fn authenticate(
     }
     if requirement != fgit_forge::event::repository_access::AccessRequirement::Read
         && (access_ctx.write_blocked_principals.contains(&sponsor)
+            || access_ctx.write_blocked_principals.contains(&agent)
             || access_ctx
                 .owner_account
                 .as_ref()

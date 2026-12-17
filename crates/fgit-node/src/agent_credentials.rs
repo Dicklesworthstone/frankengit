@@ -30,10 +30,10 @@ use fgit_authority::{
 };
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_crypto::sha256_digest;
-use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
-use fgit_forge::event::organisation::{OrganisationRole, OrganisationSnapshot};
+use fgit_forge::event::account::{AccountKind, AccountSnapshot};
+use fgit_forge::event::organisation::OrganisationSnapshot;
 use fgit_forge::event::repository_access::{
-    AccessDecision, AccessRequirement, RepositoryAccessSnapshot, evaluate_repository_access,
+    AccessDecision, AccessRequirement, RepositoryAccessSnapshot,
 };
 use fgit_forge::event::repository_ownership::RepositoryOwnershipSnapshot;
 use fgit_graph::lexical::LexicalNamespace;
@@ -286,6 +286,7 @@ impl OneNode {
             request,
             selected.basis(),
             state.grant.sponsor,
+            state.grant.agent,
             operation,
         ))
         .await?;
@@ -467,10 +468,11 @@ impl OneNode {
         {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
-        if Box::pin(self.is_agent_sponsor_account_deleted_in(
+        if Box::pin(self.is_any_agent_account_deleted_in(
             request,
             selected.basis(),
             state.grant.sponsor,
+            state.grant.agent,
         ))
         .await?
         {
@@ -483,6 +485,7 @@ impl OneNode {
         &self,
         request: &NodeRequestContext,
         sponsor: PrincipalId,
+        agent: PrincipalId,
     ) -> Result<Option<AgentAccessContext>, NodeReceiveTransportRefusal> {
         let Some(id_cfg) = self.service_config.identity_authority() else {
             return Ok(None);
@@ -530,6 +533,7 @@ impl OneNode {
                 &id_basis,
                 self.repository_id,
                 sponsor,
+                agent,
             )
             .await
         }
@@ -538,11 +542,12 @@ impl OneNode {
         outcome.map(Some)
     }
 
-    async fn is_agent_sponsor_account_deleted_in(
+    async fn is_any_agent_account_deleted_in(
         &self,
         request: &NodeRequestContext,
         basis: &PublicationBasis,
         sponsor: PrincipalId,
+        agent: PrincipalId,
     ) -> Result<bool, NodeReceiveTransportRefusal> {
         let local_accounts =
             accounts::read_all_at(&self.authority, request.authority(), basis, &|| {
@@ -550,16 +555,15 @@ impl OneNode {
             })
             .await
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-        if local_accounts
-            .iter()
-            .any(|acc| acc.principal == sponsor && acc.lifecycle.is_deleted())
-        {
+        if local_accounts.iter().any(|acc| {
+            (acc.principal == sponsor || acc.principal == agent) && acc.lifecycle.is_deleted()
+        }) {
             return Ok(true);
         }
         Ok(self
-            .read_configured_identity_agent_context_in(request, sponsor)
+            .read_configured_identity_agent_context_in(request, sponsor, agent)
             .await?
-            .is_some_and(|ctx| ctx.sponsor_deleted))
+            .is_some_and(|ctx| ctx.actor_deleted))
     }
 
     async fn enforce_agent_access_and_lifecycle_in(
@@ -567,6 +571,7 @@ impl OneNode {
         request: &NodeRequestContext,
         basis: &PublicationBasis,
         sponsor: PrincipalId,
+        agent: PrincipalId,
         operation: u32,
     ) -> Result<(), NodeReceiveTransportRefusal> {
         let local_ctx = read_agent_access_context_on_store(
@@ -575,68 +580,71 @@ impl OneNode {
             basis,
             self.repository_id,
             sponsor,
+            agent,
         )
         .await?;
         let id_ctx = self
-            .read_configured_identity_agent_context_in(request, sponsor)
+            .read_configured_identity_agent_context_in(request, sponsor, agent)
             .await?;
 
-        let sponsor_deleted =
-            local_ctx.sponsor_deleted || id_ctx.as_ref().is_some_and(|ctx| ctx.sponsor_deleted);
-        let sponsor_write_blocked = local_ctx.sponsor_write_blocked
-            || id_ctx.as_ref().is_some_and(|ctx| ctx.sponsor_write_blocked);
+        let actor_deleted =
+            local_ctx.actor_deleted || id_ctx.as_ref().is_some_and(|ctx| ctx.actor_deleted);
+        let actor_write_blocked = local_ctx.actor_write_blocked
+            || id_ctx.as_ref().is_some_and(|ctx| ctx.actor_write_blocked);
 
-        let (ownership, access, owner_account, owner_org_role) = match id_ctx {
-            Some(id) if id.ownership.is_some() || id.access.is_some() => {
-                (id.ownership, id.access, id.owner_account, id.owner_org_role)
-            }
+        let (ownership, access, owner_account, owner_organisation) = match id_ctx {
+            Some(id) if id.ownership.is_some() || id.access.is_some() => (
+                id.ownership,
+                id.access,
+                id.owner_account,
+                id.owner_organisation,
+            ),
             _ => (
                 local_ctx.ownership,
                 local_ctx.access,
                 local_ctx.owner_account,
-                local_ctx.owner_org_role,
+                local_ctx.owner_organisation,
             ),
         };
 
         let requirement = agent_operation_access_requirement(operation);
         // Evaluate private-repository access BEFORE lifecycle state so
         // unauthorized callers never gain a private-repository existence oracle.
-        match evaluate_repository_access(
+        match crate::account_records::evaluate_repository_access_with_org(
             ownership.as_ref(),
             access.as_ref(),
+            owner_organisation.as_ref(),
             Some(sponsor),
             requirement,
         ) {
             AccessDecision::Uncontrolled
             | AccessDecision::AllowOwner
-            | AccessDecision::AllowCollaborator(_)
-            | AccessDecision::AllowPublicRead => {}
-            AccessDecision::DenyPrivate => {
-                if !org_role_permits_agent_access(owner_org_role, requirement) {
-                    if owner_org_role.is_some() {
-                        return Err(refused(RefusalCode::CapabilityScopeViolation));
-                    }
-                    return Err(NodeReceiveTransportRefusal::Unauthenticated);
-                }
-            }
-            AccessDecision::DenyUnauthenticated | AccessDecision::DenyInsufficientPermission => {
-                if !org_role_permits_agent_access(owner_org_role, requirement) {
+            | AccessDecision::AllowCollaborator(_) => {}
+            AccessDecision::AllowPublicRead => {
+                // Transaction-outcome recovery is never granted to public
+                // non-collaborators (`attenuate_to_public_read_only`).
+                if operation == fgit_identity::agent::OUTCOMES_READ {
                     return Err(refused(RefusalCode::CapabilityScopeViolation));
                 }
+            }
+            AccessDecision::DenyPrivate => {
+                return Err(NodeReceiveTransportRefusal::Unauthenticated);
+            }
+            AccessDecision::DenyUnauthenticated | AccessDecision::DenyInsufficientPermission => {
+                return Err(refused(RefusalCode::CapabilityScopeViolation));
             }
         }
 
         let owner_deleted = owner_account
             .as_ref()
             .is_some_and(|acc| acc.lifecycle.is_deleted());
-        if owner_deleted || sponsor_deleted {
+        if owner_deleted || actor_deleted {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
         let owner_write_blocked = owner_account
             .as_ref()
             .is_some_and(|acc| !acc.lifecycle.permits_writes());
-        if requirement == AccessRequirement::Write && (owner_write_blocked || sponsor_write_blocked)
-        {
+        if requirement != AccessRequirement::Read && (owner_write_blocked || actor_write_blocked) {
             return Err(refused(RefusalCode::CapabilityScopeViolation));
         }
         Ok(())
@@ -647,9 +655,9 @@ struct AgentAccessContext {
     ownership: Option<RepositoryOwnershipSnapshot>,
     access: Option<RepositoryAccessSnapshot>,
     owner_account: Option<AccountSnapshot>,
-    owner_org_role: Option<OrganisationRole>,
-    sponsor_deleted: bool,
-    sponsor_write_blocked: bool,
+    owner_organisation: Option<OrganisationSnapshot>,
+    actor_deleted: bool,
+    actor_write_blocked: bool,
 }
 
 async fn read_agent_access_context_on_store(
@@ -658,6 +666,7 @@ async fn read_agent_access_context_on_store(
     basis: &PublicationBasis,
     repository_id: RepositoryId,
     sponsor: PrincipalId,
+    agent: PrincipalId,
 ) -> Result<AgentAccessContext, NodeReceiveTransportRefusal> {
     let cancelled = || !request.is_live();
     let ownership = repository_ownership::read_snapshot_at(
@@ -687,20 +696,21 @@ async fn read_agent_access_context_on_store(
             .find(|acc| acc.number == own.owner_account)
             .cloned()
     });
-    let sponsor_deleted = all_accounts
-        .iter()
-        .any(|acc| acc.principal == sponsor && acc.lifecycle.is_deleted());
-    let sponsor_write_blocked = all_accounts
-        .iter()
-        .any(|acc| acc.principal == sponsor && !acc.lifecycle.permits_writes());
-    let owner_org_role = if let Some(ref owner_acc) = owner_account
+    let actor_deleted = all_accounts.iter().any(|acc| {
+        (acc.principal == sponsor || acc.principal == agent) && acc.lifecycle.is_deleted()
+    });
+    let actor_write_blocked = all_accounts.iter().any(|acc| {
+        (acc.principal == sponsor || acc.principal == agent) && !acc.lifecycle.permits_writes()
+    });
+    let owner_organisation = if let Some(ref owner_acc) = owner_account
         && owner_acc.kind == AccountKind::Organisation
     {
         let orgs = organisations::read_all_at(store, request.authority(), basis, &cancelled)
             .await
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-        resolve_owner_org_for_agent(owner_acc, &orgs)
-            .and_then(|org| org.members.get(&sponsor).copied())
+        crate::account_records::resolve_owner_organisation(owner_acc, &orgs)
+            .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?
+            .cloned()
     } else {
         None
     };
@@ -708,53 +718,10 @@ async fn read_agent_access_context_on_store(
         ownership,
         access,
         owner_account,
-        owner_org_role,
-        sponsor_deleted,
-        sponsor_write_blocked,
+        owner_organisation,
+        actor_deleted,
+        actor_write_blocked,
     })
-}
-
-fn resolve_owner_org_for_agent<'a>(
-    owner_account: &AccountSnapshot,
-    all_organisations: &'a [OrganisationSnapshot],
-) -> Option<&'a OrganisationSnapshot> {
-    if owner_account.kind != AccountKind::Organisation {
-        return None;
-    }
-    if let AccountIdentityKey::OperatorHandle { handle } = &owner_account.identity {
-        let matches: Vec<&OrganisationSnapshot> = all_organisations
-            .iter()
-            .filter(|org| org.slug == *handle)
-            .collect();
-        match matches.as_slice() {
-            [org] => return Some(org),
-            [] => {}
-            _ => return None,
-        }
-    }
-    let principal_matches: Vec<&OrganisationSnapshot> = all_organisations
-        .iter()
-        .filter(|org| org.members.get(&owner_account.principal) == Some(&OrganisationRole::Owner))
-        .collect();
-    match principal_matches.as_slice() {
-        [org] => Some(org),
-        _ => None,
-    }
-}
-
-const fn org_role_permits_agent_access(
-    role: Option<OrganisationRole>,
-    requirement: AccessRequirement,
-) -> bool {
-    match requirement {
-        AccessRequirement::Read => role.is_some(),
-        AccessRequirement::Write | AccessRequirement::Admin => {
-            matches!(
-                role,
-                Some(OrganisationRole::Owner | OrganisationRole::Maintainer)
-            )
-        }
-    }
 }
 
 /// Maps one sponsored agent operation bit to the canonical repository access

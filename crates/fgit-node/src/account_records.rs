@@ -919,11 +919,48 @@ impl OneNode {
             )
             .await
             .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
-            if !owner.is_some_and(|snap| snap.owner_account == account.number) {
+            let owner_account = owner.as_ref().and_then(|own| {
+                all_accounts
+                    .iter()
+                    .find(|acc| acc.number == own.owner_account)
+            });
+            let all_organisations = if owner_account
+                .is_some_and(|acc| acc.kind == AccountKind::Organisation)
+            {
+                organisations::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+            } else {
+                Vec::new()
+            };
+            let owner_organisation = match owner_account {
+                Some(acc) => resolve_owner_organisation(acc, &all_organisations)
+                    .map_err(|_| AccountOperationRefusal::SessionUnauthenticated)?,
+                None => None,
+            };
+            let authorized = owner.as_ref().is_some_and(|snap| {
+                snap.owner_account == account.number
+                    || evaluate_repository_access_with_org(
+                        Some(snap),
+                        None,
+                        owner_organisation,
+                        Some(account.principal),
+                        AccessRequirement::Admin,
+                    )
+                    .is_allowed()
+            });
+            if !authorized {
                 return Err(AccountOperationRefusal::RepositoryNotOwnedByAccount {
                     repository_id: target_repo,
                     account: account.number,
                 });
+            }
+            if let Some(own_acc) = owner_account
+                && own_acc.lifecycle.is_deleted()
+            {
+                return Err(AccountOperationRefusal::AccountDeleted(own_acc.number));
             }
         }
 

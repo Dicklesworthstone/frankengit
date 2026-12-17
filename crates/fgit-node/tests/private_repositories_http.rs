@@ -44,7 +44,7 @@ use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DsseEd25519SigningKey, GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::event::account::{AccountAction, AccountCommand, AccountIdentityKey, AccountKind};
-use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, SOURCE_READ};
+use fgit_forge::event::agent_credential::{ISSUES_READ, ISSUES_WRITE, OUTCOMES_READ, SOURCE_READ};
 use fgit_forge::event::repository_access::{
     CollaboratorPermission, RepositoryAccessAction, RepositoryAccessCommand, RepositoryVisibility,
 };
@@ -3327,7 +3327,9 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
     use std::os::unix::fs::PermissionsExt;
 
     const ORG_ACME: PrincipalId = PrincipalId::from_bytes([0x60; 16]);
+    const AGENT_ALICE: PrincipalId = PrincipalId::from_bytes([0x51; 16]);
     const AGENT_DAVE: PrincipalId = PrincipalId::from_bytes([0x54; 16]);
+    const AGENT_MANAGED: PrincipalId = PrincipalId::from_bytes([0x55; 16]);
     const ORG_FILE_REPO: RepositoryId = RepositoryId::from_bytes([0x24; 16]);
     const ORG_FILE_ROUTE: &str = "/acme/org-file.git";
 
@@ -3362,10 +3364,13 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
     assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
     drop(id_req);
 
-    let (pat_alice, _, _) = create_account_with_pat_and_ssh(&id_node, 2, ALICE, "alice", 0x81);
-    let (pat_bob, _, _) = create_account_with_pat_and_ssh(&id_node, 3, BOB, "bob", 0x82);
+    let (pat_alice, _, ses_alice) =
+        create_account_with_pat_and_ssh(&id_node, 2, ALICE, "alice", 0x81);
+    let (pat_bob, _, ses_bob) = create_account_with_pat_and_ssh(&id_node, 3, BOB, "bob", 0x82);
     let (pat_carol, _, _) = create_account_with_pat_and_ssh(&id_node, 4, CAROL, "carol", 0x83);
-    let (pat_dave, _, _) = create_account_with_pat_and_ssh(&id_node, 5, DAVE, "dave", 0x84);
+    let (pat_dave, _, ses_dave) = create_account_with_pat_and_ssh(&id_node, 5, DAVE, "dave", 0x84);
+    let (_, _, _) =
+        create_account_with_pat_and_ssh(&id_node, 6, AGENT_MANAGED, "agent-managed", 0x85);
 
     let org_num = OrganisationNumber::try_new(1).unwrap();
     let admit_org = |actor: PrincipalId, cmd: &OrganisationCommand, key: &str| {
@@ -3463,9 +3468,14 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
     );
 
     // Seed matching sponsor accounts on `private_node` and issue sponsored
-    // `fgagent_` credentials for Maintainer Bob, Member Carol, and outsider Dave.
+    // `fgagent_` credentials for Owner Alice, Maintainer Bob, Member Carol, and outsider Dave.
     let priv_req = private_node.request_context();
-    for (num, principal, handle) in [(3_u64, BOB, "bob"), (4, CAROL, "carol"), (5, DAVE, "dave")] {
+    for (num, principal, handle) in [
+        (2_u64, ALICE, "alice"),
+        (3, BOB, "bob"),
+        (4, CAROL, "carol"),
+        (5, DAVE, "dave"),
+    ] {
         let (_, out) = private_node
             .runtime()
             .block_on(private_node.admit_account_durable_in(
@@ -3498,7 +3508,7 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
                     agent_principal: agent,
                     issued_at: now.saturating_sub(10),
                     expires_at: now + 3600,
-                    operations: ISSUES_READ | ISSUES_WRITE | SOURCE_READ,
+                    operations: ISSUES_READ | ISSUES_WRITE | SOURCE_READ | OUTCOMES_READ,
                     source_scope: None,
                 },
                 AdmissionLimits::default(),
@@ -3510,6 +3520,8 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         ));
         issued.raw_token
     };
+    let alice_agent = issue_agent(2, ALICE, AGENT_ALICE, "org-http-alice-agent");
+    let alice_managed_agent = issue_agent(2, ALICE, AGENT_MANAGED, "org-http-alice-managed-agent");
     let bob_agent = issue_agent(3, BOB, AGENT_BOB, "org-http-bob-agent");
     let carol_agent = issue_agent(4, CAROL, AGENT_CAROL, "org-http-carol-agent");
     let dave_agent = issue_agent(5, DAVE, AGENT_DAVE, "org-http-dave-agent");
@@ -3855,6 +3867,57 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
         .status,
         200
     );
+    // While org repo is Public: non-member stranger `dave_agent` retains
+    // `ISSUES_READ` (200) but MUST be refused `OUTCOMES_READ` (403), whereas
+    // org Owner/Maintainer/Member agents retain `OUTCOMES_READ` (200).
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&dave_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200,
+        "stranger agent ISSUES_READ on public org repo must succeed"
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "POST",
+            &format!("{PRIVATE_ROUTE}/api/v1/outcomes"),
+            Some(&dave_agent),
+            None,
+            "Idempotency-Key: dave-pub-outcome\r\n",
+            None,
+        )
+        .status,
+        403,
+        "stranger agent OUTCOMES_READ on public org repo must be refused 403"
+    );
+    for (label, tok) in [
+        ("owner_alice", &alice_agent),
+        ("maintainer_bob", &bob_agent),
+        ("member_carol", &carol_agent),
+    ] {
+        let resp = http_raw(
+            addr,
+            "POST",
+            &format!("{PRIVATE_ROUTE}/api/v1/outcomes"),
+            Some(tok),
+            None,
+            &format!("Idempotency-Key: org-pub-outcome-{label}\r\n"),
+            None,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "{label} agent OUTCOMES_READ on public org repo must succeed: {}",
+            resp.body
+        );
+    }
     let flip_private = http_raw(
         addr,
         "POST",
@@ -3889,6 +3952,202 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
     );
     assert_eq!(priv_anon_issues.status, 401);
     assert_eq!(priv_anon_issues.raw, absent_anon_issues.raw);
+
+    // 4c. Shared-identity account self-management (`fg_ses_`) on org-owned Private repo:
+    //     Org Owner Alice succeeds (200) on `/api/v1/account` and `/ui/account`;
+    //     non-owner Maintainer Bob and outsider Dave receive 401 byte-identical to absent!
+    for sub in ["/api/v1/account", "/ui/account"] {
+        let resp = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}{sub}"),
+            Some(&ses_alice),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "org owner Alice fg_ses_ on shared-identity org repo {sub}: {}",
+            resp.body
+        );
+    }
+    for (label, ses) in [("maintainer_bob", &ses_bob), ("outsider_dave", &ses_dave)] {
+        let absent_acct = http_raw(
+            addr,
+            "GET",
+            &format!("{ABSENT_ROUTE}/api/v1/account"),
+            Some(ses),
+            None,
+            "",
+            None,
+        );
+        let priv_acct = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/account"),
+            Some(ses),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(priv_acct.status, 401, "{label} fg_ses_ on private org repo");
+        assert_eq!(
+            priv_acct.raw, absent_acct.raw,
+            "{label} fg_ses_ on private org repo must match absent byte-for-byte"
+        );
+    }
+
+    // 4d. Agent principal's OWN canonical AccountLifecycleState (`ReadOnly` -> `Deleted`)
+    //     while sponsor Alice and owning org ORG_ACME both remain `Active`:
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            80,
+            &alice_managed_agent,
+            "org-agent-managed-active-80",
+            "MANAGED_ACTIVE",
+        )
+        .status,
+        200,
+        "active managed agent principal sponsored by Alice must write"
+    );
+    let managed_acct = AccountNumber::try_new(6).unwrap();
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-managed-agent-ro"),
+            managed_acct,
+            now + 100,
+            "agent principal read-only test".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            81,
+            &alice_managed_agent,
+            "org-agent-managed-ro-81",
+            "MANAGED_RO_DENY",
+        )
+        .status,
+        403,
+        "ReadOnly agent principal must be refused write even when sponsor Alice is Active"
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&alice_managed_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200,
+        "ReadOnly agent principal retains read"
+    );
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            81,
+            &alice_agent,
+            "org-agent-alice-twin-81",
+            "ALICE_AGENT_TWIN",
+        )
+        .status,
+        200,
+        "active agent twin sponsored by Alice must still write"
+    );
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.restore_account_active_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-managed-agent-restore"),
+            managed_acct,
+            now + 101,
+            "restore before close".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &op_session(AGENT_MANAGED, "org-http-managed-agent-close"),
+            managed_acct,
+            now + 102,
+            now + 3_702,
+            3_600,
+            "agent principal close test".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-managed-agent-delete"),
+            managed_acct,
+            now + 3_702,
+            sha256_digest(b"org-http-managed-agent-delete-retention"),
+            "agent principal delete test".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    for suffix in ["/api/v1/issues", "/info/refs?service=git-upload-pack"] {
+        let absent_del_ag = http_raw(
+            addr,
+            "GET",
+            &format!("{ABSENT_ROUTE}{suffix}"),
+            Some(&alice_managed_agent),
+            None,
+            "",
+            None,
+        );
+        let priv_del_ag = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}{suffix}"),
+            Some(&alice_managed_agent),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            priv_del_ag.status, 401,
+            "Deleted agent principal must fail closed 401 on {suffix}"
+        );
+        assert_eq!(
+            priv_del_ag.raw, absent_del_ag.raw,
+            "Deleted agent principal on {suffix} must match absent byte-for-byte"
+        );
+    }
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&alice_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200,
+        "active agent twin sponsored by Alice must remain unaffected"
+    );
 
     // 5. Org Maintainer Bob (PAT + sponsored agent) -> discovery, Git read, and
     //    issue write succeed (200); Admin routes (collaborators, usage) return 403.
