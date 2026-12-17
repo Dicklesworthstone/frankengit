@@ -38,9 +38,16 @@ type Route =
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+// Older frames always have a tip. Unborn frames must supply the native format.
+function oidLength(chrome: Chrome) {
+  if (chrome.objectFormat === "sha256") return 64;
+  if (chrome.objectFormat === "sha1") return 40;
+  return chrome.objectFormat === undefined ? chrome.tip?.length ?? 0 : 0;
+}
+
 // Forty digits identify a whole SHA-1 object, but only a prefix in a SHA-256 frame.
 function fullOid(chrome: Chrome, id: unknown): boolean {
-  return typeof id === "string" && id.length === chrome.tip.length && OID.test(id);
+  return typeof id === "string" && id.length === oidLength(chrome) && OID.test(id);
 }
 
 function decode(segment: string) {
@@ -72,7 +79,7 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     case "commit": {
       const oid = segs[1] ?? "";
       if (segs.length === 2 && fullOid(chrome, oid)) return { kind: "page", page: `commit/${oid}`, immutable: true };
-      if (segs.length === 2 && oid.length < chrome.tip.length && /^[0-9a-f]{4,63}$/.test(oid)) return { kind: "abbreviated", prefix: oid };
+      if (segs.length === 2 && oid.length < oidLength(chrome) && /^[0-9a-f]{4,63}$/.test(oid)) return { kind: "abbreviated", prefix: oid };
       break;
     }
     case "tree":
@@ -194,6 +201,9 @@ export async function viewer(request: Request, env: ViewerEnv, url: URL): Promis
     // The generator may reach this exact route over loopback while the Worker uses a TLS proxy;
     // the canonical repository ID and route must match, not their transport origins.
     if (!chrome || chrome.slug !== slug || !source || source.route !== binding.route || source.repositoryId !== binding.repositoryId) return repositoryUnavailable(request);
+    if (chrome.tip === null) {
+      if (!chrome.pageIndex || !chrome.snapshot || !oidLength(chrome)) return repositoryUnavailable(request);
+    } else if (!fullOid(chrome, chrome.tip)) return repositoryUnavailable(request);
     const response = await generatedResponse(request, env.PAGES, url, m[2], slug, chrome, repositoryScope(slug, binding.repositoryId));
     // A privacy change while KV was being read must not release the bytes already fetched.
     if (!(await readPublicRepositoryVisibility(binding, binding.token, { signal: request.signal }))) return repositoryUnavailable(request);

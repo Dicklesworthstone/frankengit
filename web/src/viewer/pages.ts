@@ -38,7 +38,8 @@ export interface Repo {
   description: string;
   upstream?: string;
   branch: string;
-  tip: Commit;
+  /** A named default branch can be unborn while other branches have history. */
+  tip: Commit | null;
   /** Every path at the tip (trees included). */
   entries: Map<string, TreeEntry>;
   /** Directory ("" for the root) -> its direct children, directories first. */
@@ -161,9 +162,10 @@ const MARKDOWN = /\.(md|markdown|mdown)$/i;
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
-  const markdownLinks = digest("record-links-v2", r.tip.oid, [...r.numbers]);
+  const markdownLinks = digest("record-links-v2", r.tip?.oid, [...r.numbers]);
   return {
     blob(entry: TreeEntry) {
+      if (!r.tip) throw new Error("Cannot render a file without a default tip");
       const last = r.commits.get(r.last.get(entry.path) ?? r.tip.oid) ?? r.tip;
       return digest(
         entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
@@ -198,6 +200,7 @@ export const rawUrl = (r: Repo, oid: string, path: string) => `${r.base}/raw/${o
 
 /** The newest commit touching `path`, as the bar above a file list or file. */
 function lastCommitBar(r: Repo, path: string, extra = "") {
+  if (!r.tip) throw new Error("Cannot render file history without a default tip");
   const oid = r.last.get(path) ?? r.tip.oid;
   const c = r.commits.get(oid) ?? r.tip;
   return `<div class="boxhead"><div class="headline">${avatar(c.author.name)}<span class="who">${escape(c.author.name)}</span><span class="msg">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)}</span></div><div class="right"><span class="meta">${shaLink(r, c.oid)} · ${date(c.committer.time)}</span>${extra}</div></div>`;
@@ -304,24 +307,26 @@ export interface HomeExtras {
   issues: { open: number; closed: number };
   pulls: { open: number; closed: number };
   generatedAt: string;
-  forgeTip: string;
 }
 
 export function home(r: Repo, x: HomeExtras): Fragment {
   const langs = languages(r.entries.values());
   const files = [...r.entries.values()].filter((e) => e.type === "blob").length;
   const toolbar = `<div class="toolbar"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span><a class="stat" href="${r.base}/branches/">${ICON.branch}<b>${grouped(r.counts.branches)}</b> ${r.counts.branches === 1 ? "branch" : "branches"}</a><a class="stat" href="${r.base}/tags/">${ICON.tag}<b>${grouped(r.counts.tags)}</b> ${r.counts.tags === 1 ? "tag" : "tags"}</a><span class="grow"></span><a class="stat" href="${r.base}/commits/">${ICON.history}<b>${grouped(r.counts.commits)}</b> commits</a></div>`;
-  const list = `<div class="box">${lastCommitBar(r, "")}${fileTable(r, "")}</div>`;
+  const list = r.tip
+    ? `<div class="box">${lastCommitBar(r, "")}${fileTable(r, "")}</div>`
+    : `<div class="box"><p class="note">The default branch <code>${escape(r.branch)}</code> has no commits yet. Files will appear here after its first commit.</p></div>`;
   const readme = x.readme ? documentBox(r, x.readme.entry, x.readme.text, x.readme.entry.path) : "";
   // The description already stands under the repository name, so About lists facts only.
   const about = `<section class="about"><h2>About</h2><ul class="facts">
 ${r.upstream ? `<li>${ICON.link}<a href="${escape(r.upstream)}" rel="nofollow noopener">${escape(r.upstream.replace(/^https:\/\//, ""))}</a></li>` : ""}
 <li>${ICON.history}<a href="${r.base}/commits/"><b>${grouped(r.counts.commits)}</b> commits on ${escape(r.branch)}</a></li>
-<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span></li>
+${r.tip ? `<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span></li>` : ""}
 <li>${ICON.issue}<a href="${r.base}/issues/"><b>${grouped(x.issues.open)}</b> open, <b>${grouped(x.issues.closed)}</b> closed issues</a></li>
 <li>${ICON.pull}<a href="${r.base}/pulls/"><b>${grouped(x.pulls.open)}</b> open, <b>${grouped(x.pulls.closed)}</b> closed pull requests</a></li>
 </ul></section>`;
-  const prov = `<section><h2>Where this comes from</h2><p class="prov">These pages are generated directly from FrankenGit's <code>fg serve-http</code> native source and forge APIs at ${date(Date.parse(x.generatedAt) / 1000, false)}, with no Git mirror. ${escape(r.branch)} is <a href="${r.base}/commit/${x.forgeTip}"><code>${short(x.forgeTip)}</code></a>. Issues and pull requests come from the forge's own API.</p></section>`;
+  const tip = r.tip ? ` ${escape(r.branch)} is <a href="${r.base}/commit/${r.tip.oid}"><code>${short(r.tip.oid)}</code></a>.` : "";
+  const prov = `<section><h2>Where this comes from</h2><p class="prov">These pages are generated directly from FrankenGit's <code>fg serve-http</code> native source and forge APIs at ${date(Date.parse(x.generatedAt) / 1000, false)}, with no Git mirror.${tip} Issues and pull requests come from the forge's own API.</p></section>`;
   return {
     title: r.description ? `${r.owner}/${r.name}: ${r.description}` : `${r.owner}/${r.name}`,
     tab: "code",
@@ -422,7 +427,8 @@ export function commitList(r: Repo, list: Commit[], page: number, pages: number)
   return {
     title: page > 1 ? `Commits on ${r.branch}, page ${page}` : `Commits on ${r.branch}`,
     tab: "commits",
-    html: head + html + pager(`${r.base}/commits/`, page, pages, (p) => (p === 1 ? "" : `?page=${p}`)),
+    html: head + (r.tip ? html + pager(`${r.base}/commits/`, page, pages, (p) => (p === 1 ? "" : `?page=${p}`))
+      : `<p class="note">The default branch has no commits yet.</p>`),
   };
 }
 

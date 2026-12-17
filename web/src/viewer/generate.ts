@@ -24,7 +24,6 @@ import {
   type Commit,
   commitDiffs,
   commitRange,
-  detectObjectFormat,
   type Forge,
   forgeLastChanges,
   ForgePageError,
@@ -164,28 +163,30 @@ async function putPage(page: string, f: Fragment, source?: string) {
 
 step(`reading the ref advertisement from ${cfg.forge.replace(/\/[0-9a-f]{32}\.git$/, "/<repository>.git")}`);
 const ad = await advertisedRefs(forge);
-const format = detectObjectFormat(ad.refs);
-const branch = (ad.head ?? "refs/heads/main").replace(/^refs\/heads\//, "");
-const tipRefName = `refs/heads/${branch}`;
-const advertisedTip = ad.refs.get(tipRefName);
-if (!advertisedTip) throw new ForgePageError("missing advertised default ref");
-
-const treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
+const { format } = ad;
+// An unborn HEAD has no tree. Never substitute a different advertised branch,
+// and never retry a failed tree read as an empty repository.
+const advertisedDefault = ad.head ?? (ad.refs.has("HEAD") ? "refs/heads/main" : undefined);
+const advertisedTip = advertisedDefault && ad.refs.get(advertisedDefault);
+const treeData = advertisedDefault && advertisedTip
+  ? await wholeTree(forge, { ref: advertisedDefault, format, expectedRefTip: advertisedTip })
+  : undefined;
 
 let entries: TreeEntry[];
 let chrome: Chrome;
 {
-  const snapshotHead = treeData.snapshotToken;
-  const { refs, selection } = await resolveForgeRefs(forge, ad, format, snapshotHead, repository.repositoryId);
-  const tipRef = refs.find((r) => r.name === tipRefName);
-  if (!tipRef) throw new ForgePageError("missing default ref");
-  step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
-  let commits: Map<string, Commit>;
+  const { refs, selection, defaultRef } = await resolveForgeRefs(forge, ad, treeData?.snapshotToken, repository.repositoryId);
+  const snapshotHead = selection.snapshot_token;
+  const branch = defaultRef.slice("refs/heads/".length);
+  const tipRef = refs.find(r => r.name === defaultRef);
+  if (!!treeData !== !!tipRef) throw new ForgePageError("mismatched default ref");
+  step(`${refs.length} refs (${format}); ${branch} ${tipRef ? "at " + tipRef.commit : "has no commits"}`);
+  const commits = new Map<string, Commit>();
   const commitAnchor = new Map<string, { ref: string; tip: string }>();
-  let order: string[];
-  let last: Map<string, string>;
+  const order: string[] = [];
+  let last = new Map<string, string>();
 
-  entries = treeData.entries;
+  entries = treeData?.entries ?? [];
   const byPath = new Map(entries.map((e) => [e.path, e]));
   if (byPath.size !== entries.length) throw new ForgePageError("duplicate tree path");
   const children = new Map<string, TreeEntry[]>([["", []]]);
@@ -199,9 +200,8 @@ let chrome: Chrome;
   const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
   for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-  {
+  if (treeData && tipRef) {
     step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
-    commits = new Map<string, Commit>();
     const defaultRange = await commitRange(forge, {
       ref: tipRef.name,
       format,
@@ -211,30 +211,11 @@ let chrome: Chrome;
     const root = defaultRange.commits[0]?.tree;
     if (!root || (treeData.rootTree !== undefined && treeData.rootTree !== root)) throw new ForgePageError("mismatched tip tree");
     verifyTree(format, root, byPath, children);
-    order = [];
     for (const c of defaultRange.commits) {
       commits.set(c.oid, c);
       commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
       order.push(c.oid);
     }
-    for (const r of refs) {
-      if (r.name === tipRef.name || r.annotated || commits.has(r.commit)) continue;
-      const branchRange = await commitRange(forge, {
-        ref: r.name,
-        format,
-        expectedHead: snapshotHead,
-        expectedRefTip: r.commit,
-        stopWhenKnown: commits,
-      });
-      for (const c of branchRange.commits) {
-        if (!commits.has(c.oid)) {
-          commits.set(c.oid, c);
-          commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
-        }
-      }
-    }
-    step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
-
     last = await forgeLastChanges(forge, {
       ref: tipRef.name,
       format,
@@ -257,6 +238,23 @@ let chrome: Chrome;
     if (!last.has("")) last.set("", tipRef.commit);
     step(`last change found for ${last.size} paths`);
   }
+  for (const r of refs) {
+    if (r.name === defaultRef || r.annotated || commits.has(r.commit)) continue;
+    const branchRange = await commitRange(forge, {
+      ref: r.name,
+      format,
+      expectedHead: snapshotHead,
+      expectedRefTip: r.commit,
+      stopWhenKnown: commits,
+    });
+    for (const c of branchRange.commits) {
+      if (!commits.has(c.oid)) {
+        commits.set(c.oid, c);
+        commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
+      }
+    }
+  }
+  step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);
 
   const [issueData, pullData] = await Promise.all([
     forgeIssues(forge, snapshotHead, selection),
@@ -285,7 +283,7 @@ let chrome: Chrome;
     description: cfg.description,
     upstream: cfg.upstream,
     branch,
-    tip: commits.get(tipRef.commit)!,
+    tip: tipRef ? commits.get(tipRef.commit)! : null,
     entries: byPath,
     children,
     last,
@@ -311,7 +309,8 @@ let chrome: Chrome;
     description: cfg.description,
     upstream: cfg.upstream,
     branch,
-    tip: tipRef.commit,
+    tip: tipRef?.commit ?? null,
+    objectFormat: format,
     counts: {
       commits: order.length,
       branches,
@@ -356,7 +355,7 @@ let chrome: Chrome;
       if (r) uniqueReadmeEntries.set(r.path, r);
     }
 
-    if (uniqueReadmeEntries.size > 0) {
+    if (tipRef && uniqueReadmeEntries.size > 0) {
       const fetched = await readBlobs(forge, {
         ref: tipRef.name,
         paths: [...uniqueReadmeEntries.keys()],
@@ -376,14 +375,14 @@ let chrome: Chrome;
       return bytes ? { entry: r, text: decodeText(bytes) } : undefined;
     };
 
-    await putPage("", home(repo, { readme: readmePayload(rootReadme), issues: issueCounts, pulls: pullCounts, generatedAt, forgeTip: tipRef.commit }));
+    await putPage("", home(repo, { readme: readmePayload(rootReadme), issues: issueCounts, pulls: pullCounts, generatedAt }));
     for (const { dir, readme } of dirReadmes) {
       await putPage(`tree/${dir.path}`, treePage(repo, dir.path, readmePayload(readme)));
     }
     step(`home and ${dirReadmes.length} directories`);
   }
 
-  {
+  if (tipRef) {
     let pages = 0;
     let raws = 0;
     interface PendingBlob {
@@ -511,13 +510,14 @@ let chrome: Chrome;
       let idx = 0;
       while (idx < todo.length) {
         const firstOid = todo[idx]!;
-        const anchor = commitAnchor.get(firstOid) ?? { ref: tipRef.name, tip: tipRef.commit };
+        const anchor = commitAnchor.get(firstOid);
+        if (!anchor) throw new ForgePageError("missing commit ref");
         const group: string[] = [firstOid];
         idx++;
         while (idx < todo.length && group.length < COMMIT_BATCH) {
           const nextOid = todo[idx]!;
-          const nextAnchor = commitAnchor.get(nextOid) ?? { ref: tipRef.name, tip: tipRef.commit };
-          if (nextAnchor.ref !== anchor.ref || nextAnchor.tip !== anchor.tip) break;
+          const nextAnchor = commitAnchor.get(nextOid);
+          if (nextAnchor?.ref !== anchor.ref || nextAnchor.tip !== anchor.tip) break;
           group.push(nextOid);
           idx++;
         }

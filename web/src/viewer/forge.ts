@@ -200,6 +200,8 @@ function checkHistory(rows: readonly { version: number }[], high: number, { afte
 }
 
 export interface Advertisement {
+  /** Even an empty native advertisement has a format-specific capabilities row. */
+  format: ObjectFormat;
   refs: Map<string, string>;
   peeled?: Map<string, string>;
   /** The branch HEAD names, from the symref capability. */
@@ -273,7 +275,7 @@ export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
     }
     const [oid, name, trailing] = row!.split(" ");
     if (!oid || !name || trailing !== undefined) throw new ForgePageError("invalid ref row");
-    format ??= oid.length === 64 ? "sha256" : "sha1";
+    format ??= detectObjectFormat(oid);
     for (const cap of caps?.split(" ") ?? []) {
       if (cap.startsWith("object-format=") && cap !== "object-format=" + format) throw new ForgePageError("ref format mismatch");
       if (cap.startsWith("symref=HEAD:")) {
@@ -294,7 +296,8 @@ export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
   if (refs.has("HEAD") && refs.get(head ?? "refs/heads/main") !== refs.get("HEAD")) {
     throw new ForgePageError("conflicting ref HEAD");
   }
-  return { refs, head, peeled };
+  if (!format) throw new ForgePageError("missing ref advertisement");
+  return { format, refs, head, peeled };
 }
 
 export interface IssueRecord {
@@ -707,12 +710,12 @@ function verifyObject(format: ObjectFormat, kind: "blob" | "commit" | "tag", oid
   }
 }
 
-export function detectObjectFormat(refs: Map<string, string>): ObjectFormat {
-  for (const oid of refs.values()) {
-    if (oid.length === 64) return "sha256";
-    if (oid.length === 40) return "sha1";
-  }
-  return "sha1";
+/** The capabilities row carries the format even when the resulting ref map is empty. */
+export function detectObjectFormat(input: ReadonlyMap<string, string> | string): ObjectFormat {
+  const oid = typeof input === "string" ? input : input.values().next().value;
+  if (oid?.length === 64) return "sha256";
+  if (oid?.length === 40) return "sha1";
+  throw new ForgePageError("missing or invalid Git object format");
 }
 
 export function bytesToHex(bytes: Uint8Array): string {
@@ -1022,23 +1025,43 @@ function checkTag(tag: TagRead, refHex: string, oid: string, peeled?: string) {
   if (expected !== tag.peeled_object) throw new ForgePageError("mismatched tag target");
 }
 
-/** Bind the clone advertisement, symbolic HEAD and direct refs to the selected tree before walking history. */
+// An unborn target is absent from the inventory. Check the native RefName
+// constraints here before using its name in the build log or page frame.
+function validDefaultRef(name: string) {
+  return name.startsWith("refs/heads/") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(name) &&
+    !name.includes("..") && !name.includes("@{") && !name.endsWith(".") &&
+    name.split("/").every(part => part !== "" && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+/** Bind the clone advertisement and direct refs to one authenticated symbolic HEAD.
+ * Without a tree to pin, only a named, explicitly unborn branch can select the snapshot. */
 export async function resolveForgeRefs(
   forge: Forge,
   ad: Advertisement,
-  format: ObjectFormat,
-  expectedHead: string,
+  expectedHead: string | undefined,
   repositoryId: string,
 ) {
+  const { format } = ad;
   const path = "/api/v1/default-branch";
-  const response = await get(forge, `${path}?${new URLSearchParams({ expected_head: expectedHead })}`);
+  const response = await get(forge, expectedHead === undefined ? path : `${path}?${new URLSearchParams({ expected_head: expectedHead })}`);
   const body = (await boundedBytes(response, 32 * 1024)).toString("utf8");
   if (!response.ok) throw new ForgeHttpError(path, response.status, body);
   const branch = snapshotJson<RefRead & { default_reference_hex: string | null; tip: string | null; unborn: boolean }>(body, expectedHead);
   const selection = refSelection(branch, "default_branch");
-  const head = ad.head ?? "refs/heads/main";
+  const hex = branch.default_reference_hex;
+  if (typeof hex !== "string" || hex.length > 2 * 1024) throw new ForgePageError("missing or oversized default ref");
+  const defaultRef = hexToStr(hex);
   if (selection.repository_id !== repositoryId || selection.object_format !== format ||
-      branch.default_reference_hex !== strToHex(head) || branch.unborn !== false || branch.tip !== ad.refs.get(head)) {
+      !validDefaultRef(defaultRef) ||
+      strToHex(defaultRef) !== hex || (ad.head !== undefined && defaultRef !== ad.head)) {
+    throw new ForgePageError("mismatched default ref");
+  }
+  if (expectedHead === undefined) {
+    if (branch.unborn !== true || branch.tip !== null || ad.refs.has("HEAD") || ad.refs.has(defaultRef)) {
+      throw new ForgePageError("inconsistent unborn default ref");
+    }
+  } else if (branch.unborn !== false || defaultRef !== (ad.head ?? "refs/heads/main") ||
+      !ad.refs.has(defaultRef) || branch.tip !== ad.refs.get(defaultRef)) {
     throw new ForgePageError("mismatched default ref");
   }
   await checkInventory(forge, ad, selection);
@@ -1049,7 +1072,7 @@ export async function resolveForgeRefs(
     if (name.startsWith("refs/tags/")) {
       const refHex = strToHex(name);
       const tag = await postFormJson<TagRead>(forge, "/api/v1/source/tags/inspect", {
-        object_format: format, ref_hex: refHex, expected_head: expectedHead, expected_object: oid,
+        object_format: format, ref_hex: refHex, expected_head: selection.snapshot_token, expected_object: oid,
       }, 12 * 1024 * 1024);
       refSelection(tag, "source_tag", selection);
       checkTag(tag, refHex, oid, ad.peeled?.get(name));
@@ -1059,7 +1082,7 @@ export async function resolveForgeRefs(
       refs.push({ name, oid, commit: oid, annotated: false });
     }
   }
-  return { refs, selection };
+  return { refs, selection, defaultRef };
 }
 
 const sourceKinds = new Map([

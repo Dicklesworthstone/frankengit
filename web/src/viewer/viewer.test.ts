@@ -187,6 +187,75 @@ const receipt = {
 };
 
 describe("reference snapshot", () => {
+  test("an unborn HEAD needs the native name, format and inventory even when no refs are advertised", async () => {
+    const snap = "alg:2:" + "e".repeat(64);
+    const name = "refs/heads/début/prochain";
+    const id = pullScope.repository_id;
+    const pkt = (line: string) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line;
+    const prefix = pkt("# service=git-upload-pack\n") + "0000";
+    let format: "sha1" | "sha256" = "sha256";
+    let fault = "";
+    let target = name;
+    let inventories = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const oid = "b".repeat(format === "sha1" ? 40 : 64);
+        if (url.pathname === "/info/refs") {
+          const first = "0".repeat(oid.length) + " capabilities^{}\0object-format=" + format;
+          const symref = fault === "symref" ? " symref=HEAD:refs/heads/wrong" : "";
+          return new Response(prefix + (fault === "missing" ? "" : pkt(first + symref + "\n")) + "0000",
+            { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
+        }
+        const { branch, page } = refReplies(snap, oid, id, target);
+        if (url.pathname === "/api/v1/default-branch" && !url.search) {
+          return Response.json({ ...branch, tip: fault === "tip" ? oid : null, unborn: fault !== "absent",
+            default_reference_hex: fault === "absent" ? null : fault === "bytes" ? strToHex("refs/heads/") + "ff"
+              : fault === "tag" ? strToHex("refs/tags/test") : branch.default_reference_hex,
+            ...(fault === "repository" ? { repository_id: "0".repeat(32) } : {}),
+            ...(fault === "format" ? { object_format: format === "sha1" ? "sha256" : "sha1" } : {}) });
+        }
+        const form = new URLSearchParams(await req.text());
+        if (url.pathname !== "/api/v1/source/refs" || form.get("expected_head") !== snap || form.get("object_format") !== format) {
+          return new Response("unexpected request", { status: 400 });
+        }
+        inventories++;
+        return Response.json({ ...page, refs: fault === "landed" ? page.refs : [], snapshot_token: fault === "moved" ? "other" : snap });
+      },
+    });
+    const forge = { url: server.url.origin, token: "" };
+    try {
+      for (format of ["sha1", "sha256"] as const) {
+        fault = "";
+        inventories = 0;
+        const ad = await advertisedRefs(forge);
+        expect(ad.format).toBe(format);
+        expect(ad.refs.size).toBe(0);
+        const selected = await resolveForgeRefs(forge, ad, undefined, id);
+        expect(selected.defaultRef).toBe(name);
+        expect(selected.refs).toEqual([]);
+        expect(selected.selection.snapshot_token).toBe(snap);
+        expect(inventories).toBe(1);
+        expect(() => detectObjectFormat(ad.refs)).toThrow("missing");
+        for (const suffix of ["", "a//b", "a/.b", "a.lock/b", "a..b", "a@{b", "a.", "a\nb", "a b", "a\\b", "a[b", "a".repeat(1014)]) {
+          target = "refs/heads/" + suffix;
+          await expect(resolveForgeRefs(forge, ad, undefined, id)).rejects.toThrow("Invalid forge page");
+        }
+        target = name;
+        expect(inventories).toBe(1);
+        for (fault of ["absent", "bytes", "tag", "symref", "tip", "repository", "format", "landed", "moved"]) {
+          const input = await advertisedRefs(forge);
+          await expect(resolveForgeRefs(forge, input, undefined, id)).rejects.toThrow("Invalid forge page");
+        }
+        fault = "missing";
+        await expect(advertisedRefs(forge)).rejects.toThrow("Invalid forge page");
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("the advertisement must be complete, unambiguous and losslessly decoded", async () => {
     const pkt = (line: string) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line;
     const prefix = pkt("# service=git-upload-pack\n") + "0000";
@@ -234,7 +303,7 @@ describe("reference snapshot", () => {
     const blob = refRow("refs/tags/artwork", "3".repeat(64));
     const rows = [...Array.from({ length: 99 }, (_, i) => refRow("refs/heads/b" + String(i).padStart(2, "0"), tip)),
       refRow(head, tip), refRow("refs/heads/é", tip), blob, tag];
-    const ad = { head, refs: new Map(rows.map(row => [row.ref, row.object_id])) };
+    const ad = { head, format: "sha256" as const, refs: new Map(rows.map(row => [row.ref, row.object_id])) };
     const requests: [number, string | null][] = [];
     let fault = "";
     const server = Bun.serve({
@@ -276,7 +345,7 @@ describe("reference snapshot", () => {
         });
       },
     });
-    const resolveRefs = () => resolveForgeRefs({ url: server.url.origin, token: "" }, ad, "sha256", snap, id);
+    const resolveRefs = () => resolveForgeRefs({ url: server.url.origin, token: "" }, ad, snap, id);
     try {
       const { refs } = await resolveRefs();
       expect(requests).toEqual([[100, null], [100, rows[99]!.ref_hex], [50, rows[99]!.ref_hex]]);
@@ -2001,7 +2070,9 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("snapshot"));
   test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals",
     () => exerciseGenerator("publication"));
-  async function exerciseGenerator(scenario: "snapshot" | "publication") {
+  test("generate.ts end-to-end: discussions before the first commit survive a racing push and retry",
+    () => exerciseGenerator("unborn"));
+  async function exerciseGenerator(scenario: "snapshot" | "publication" | "unborn") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -2013,7 +2084,8 @@ describe("native Forge Source API viewer client", () => {
     const listingHeads: (string | null)[] = [];
     let moved = "";
     const issue = { ...openedIssue, version: 3, body: "Updated text. See #9", milestone: 23 };
-    let issueVisible = false;
+    let unborn = scenario === "unborn";
+    let issueVisible = unborn;
     const readme = "See #7\n";
     let fault = "";
 
@@ -2073,12 +2145,18 @@ describe("native Forge Source API viewer client", () => {
         if (visibility !== "public") return new Response("unauthenticated", { status: 401 });
         const { branch, page } = refReplies(p === moved ? "changed" : snap, tipOid, repositoryId);
         if (p === "/api/v1/default-branch") {
+          if (unborn && !u.search) return Response.json({ ...branch, tip: null, unborn: true });
           if (u.searchParams.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
           if (fault === "oversize") return new Response(JSON.stringify(branch) + " ".repeat(32 * 1024));
           if (fault === "default") branch.default_reference_hex = strToHex("refs/heads/other");
           return Response.json(branch);
         }
         if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
+          if (unborn) {
+            const first = pkt("0".repeat(40) + " capabilities^{}\0object-format=sha1\n");
+            return new Response(pkt("# service=git-upload-pack\n") + "0000" + first + "0000",
+              { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
+          }
           const adBody =
             pkt("# service=git-upload-pack\n") +
             "0000" +
@@ -2093,6 +2171,9 @@ describe("native Forge Source API viewer client", () => {
         }
         if (p === "/api/v1/issues" || p === "/api/v1/pulls") {
           listingHeads.push(u.searchParams.get("expected_head"));
+          if (unborn && p.endsWith("pulls")) {
+            return Response.json({ ...pullScope, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
+          }
           const merge = { ...receipt.merge, merge_commit: tipOid };
           const rows = p.endsWith("issues") ? { type: "issue_page", ...issueScope, issues: issueVisible ? [issue] : [] }
             : { pull_requests: [
@@ -2116,6 +2197,7 @@ describe("native Forge Source API viewer client", () => {
           return Response.json(comparison(fault === "crossed" ? { ...ordinary, number: 10 } : ordinary, snap, [entry]));
         }
         if (p === "/api/v1/issues/7" && issueVisible) {
+          if (u.searchParams.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
           return Response.json({
             ...issueScope, type: "issue_history", snapshot_token: snap, found: true, after_version: 0, limit: 100, next_after_version: null,
             issue: fault === "issue-body" ? { ...issue, body: "Different" } : issue,
@@ -2132,11 +2214,13 @@ describe("native Forge Source API viewer client", () => {
         const form = new URLSearchParams(await req.text());
         if (p === "/api/v1/source/refs") {
           if (form.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
+          if (unborn && fault !== "landed") page.refs = [];
           if (fault === "landed") page.refs.unshift(refRow("refs/heads/landed", tipOid));
           if (fault === "changed-tip") page.refs[0]!.object_id = A;
           if (fault === "incarnation") page.repository_incarnation = "f".repeat(32);
           return Response.json(page);
         }
+        if (unborn) return new Response("no tree or history before the first commit", { status: 400 });
         if (p === "/api/v1/source/whole-tree") {
           return Response.json({
             snapshot_token: snap,
@@ -2289,6 +2373,61 @@ describe("native Forge Source API viewer client", () => {
       );
       const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
       expect(r1.exitCode).toBe(0);
+      if (unborn) {
+        const current = () => readFileSync(join(nativeOut, hash(chromeKey("demo"))));
+        const bytes = current();
+        const initial = JSON.parse(bytes.toString());
+        expect(initial).toMatchObject({ branch: "main", tip: null, objectFormat: "sha1", snapshot: snap,
+          counts: { branches: 0, commits: 0, files: 0, issuesOpen: 1 } });
+        expect(listingHeads).toEqual([snap, snap]);
+        const read = async (held: typeof initial, path: string) => {
+          const url = new URL("https://example.invalid/forge/demo/" + path);
+          const response = await viewer(new Request(url), {
+            FORGE_TOKEN: "test-read-token", FORGE_ORIGIN: initial.repository.origin,
+            FORGE_REPOSITORIES: { demo: { route: "/repo.git", repositoryId } },
+            PAGES: { ...dirKv(nativeOut), async get(key: string) {
+              return key === chromeKey("demo") ? held : dirKv(nativeOut).get(key);
+            } },
+          }, url);
+          return { status: response!.status, text: await response!.text() };
+        };
+        for (const path of ["", "commits/", "branches/", "tags/", "issues/", "issues/7", "pulls/"]) {
+          const result = await read(initial, path);
+          expect(result.status).toBe(200);
+          expect(result.text).not.toContain("/commit/");
+          expect(result.text).toContain("has no commits");
+        }
+        expect((await read(initial, "issues/7")).text).toContain("Updated text.");
+        expect(await read(initial, "_files.json")).toEqual({ status: 200, text: "[]" });
+        for (const invalid of [{ pageIndex: undefined }, { snapshot: null }, { objectFormat: undefined }, { objectFormat: "unknown" }]) {
+          expect((await read({ ...initial, ...invalid }, "issues/7")).status).toBe(404);
+        }
+        for (fault of ["landed", "incarnation"]) {
+          expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).not.toBe(0);
+          expect(current()).toEqual(bytes);
+        }
+        fault = "";
+        moved = "/api/v1/issues";
+        expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).not.toBe(0);
+        expect(current()).toEqual(bytes);
+        moved = "";
+        unborn = false;
+        snap = "alg:1:" + "9".repeat(64);
+        expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
+        const populated = JSON.parse(current().toString());
+        expect(populated.tip).toBe(tipOid);
+        expect(populated.snapshot).toBe(snap);
+        expect((await read({ ...populated, objectFormat: "sha256" }, "issues/7")).status).toBe(404);
+        expect((await read({ ...populated, objectFormat: undefined }, "issues/7")).status).toBe(200);
+        for (const path of ["commit/" + tipOid, "blob/main/README.md", "raw/" + blobOid + "/README.md"]) {
+          expect((await read(populated, path)).status).toBe(200);
+          expect((await read(initial, path)).status).toBe(404);
+        }
+        expect((await read(initial, "issues/7")).text).toContain("Updated text.");
+        expect((await read(populated, "issues/7")).text).toContain("Updated text.");
+        expect(credentialOnDataRequest).toBe(false);
+        return;
+      }
       expect(sawAdaptiveHalving).toBe(true);
       expect(r1.stdout).toContain("/api/v1/source/blobs=");
       expect(r1.stdout).toContain("/api/v1/source/commit-diffs=");

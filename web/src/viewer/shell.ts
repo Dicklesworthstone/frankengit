@@ -17,8 +17,10 @@ export interface Chrome {
   upstream?: string;
   /** The default branch. */
   branch: string;
-  /** The default branch's tip. */
-  tip: string;
+  /** Null only for a named, unborn default branch. */
+  tip: string | null;
+  /** Required when there is no tip. Older frames derive it from the tip. */
+  objectFormat?: "sha1" | "sha256";
   counts: {
     commits: number;
     branches: number;
@@ -433,16 +435,18 @@ export function page(o: { chrome: Chrome; title: string; tab: Tab; fragment: str
     const count = tabCount(tab, c.counts);
     return `<a href="${base}/${href}"${tab === o.tab ? ' aria-current="page"' : ""}>${ICON[icon]}${label}${count !== undefined ? ` <span class="count">${n(count)}</span>` : ""}</a>`;
   }).join("");
-  const clone = c.cloneUrl
+  const clone = c.cloneUrl && c.tip
     ? `<details class="clone"><summary class="btn primary">${ICON.code}Clone</summary><div class="pop"><p>Clone the latest snapshot over HTTPS from FrankenGit's own server:</p><div class="field"><input readonly value="git clone --depth 1 ${esc(c.cloneUrl)}" aria-label="Clone command"><button type="button" data-copy="git clone --depth 1 ${esc(c.cloneUrl)}" aria-label="Copy clone command">${ICON.copy}</button></div></div></details>`
     : "";
   const live = c.liveUi ? `<a class="btn" href="${esc(c.liveUi)}">${ICON.shield}fg serve-http UI</a>` : "";
+  const at = c.tip === null ? `${esc(c.branch)} has no commits yet`
+    : `${esc(c.branch)} at <a href="${base}/commit/${c.tip}"><code>${c.tip.slice(0, 10)}</code></a>`;
   return `<!doctype html><html lang="en" class="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>${esc(title)}</title><meta name="description" content="${esc(desc)}"><meta name="theme-color" content="#05070b"><meta property="og:title" content="${esc(title)}"><meta property="og:description" content="${esc(desc)}"><meta property="og:site_name" content="FrankenGit"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="preload" href="/fonts/inter-latin.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="${CSS_PATH}"><script src="${JS_PATH}" defer></script></head><body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="top"><div class="wrap"><a class="brand" href="/"><img src="/icon.svg" alt="" width="24" height="24"><span>FrankenGit</span></a><nav class="crumbs" aria-label="Location"><span class="sep">/</span><a href="/forge/">Forge</a><span class="sep">/</span><b><a href="${base}/" style="color:inherit">${esc(c.name)}</a></b></nav><span class="grow"></span><button type="button" class="finder-btn" data-finder aria-label="Go to file">${ICON.search}<span>Go to file</span><kbd>t</kbd></button></div></header>
+<header class="top"><div class="wrap"><a class="brand" href="/"><img src="/icon.svg" alt="" width="24" height="24"><span>FrankenGit</span></a><nav class="crumbs" aria-label="Location"><span class="sep">/</span><a href="/forge/">Forge</a><span class="sep">/</span><b><a href="${base}/" style="color:inherit">${esc(c.name)}</a></b></nav><span class="grow"></span>${c.tip ? `<button type="button" class="finder-btn" data-finder aria-label="Go to file">${ICON.search}<span>Go to file</span><kbd>t</kbd></button>` : ""}</div></header>
 <div class="repohead"><div class="wrap"><div class="repotitle"><h1>${ICON.repo}<a href="${base}/">${esc(c.owner)}</a><span>/</span><strong><a href="${base}/">${esc(c.name)}</a></strong></h1><span class="pill live" title="Served from FrankenGit's own forge (fg serve-http)"><i></i>FrankenGit forge</span><div class="repoactions">${live}${clone}</div></div>${c.description ? `<p class="repodesc">${esc(c.description)}</p>` : ""}<nav class="tabs" aria-label="Repository">${tabs}</nav></div></div>
 <main id="main"><div class="wrap">${o.fragment}</div></main>
-<footer><div class="wrap"><span>Rendered from the refs FrankenGit's <code>fg serve-http</code> advertised at ${esc(c.generatedAt.replace("T", " ").replace(/\.\d+Z$/, " UTC"))}, ${esc(c.branch)} at <a href="${base}/commit/${c.tip}"><code>${c.tip.slice(0, 10)}</code></a>.${c.upstream ? ` Migrated from <a href="${esc(c.upstream)}" rel="nofollow noopener">GitHub</a>; imported authors and dates are attribution text.` : ""}</span><span class="grow"></span><a href="/forge/">All repositories</a><a href="/">FrankenGit</a></div></footer>
-<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>
+<footer><div class="wrap"><span>Rendered from the refs FrankenGit's <code>fg serve-http</code> advertised at ${esc(c.generatedAt.replace("T", " ").replace(/\.\d+Z$/, " UTC"))}, ${at}.${c.upstream ? ` Migrated from <a href="${esc(c.upstream)}" rel="nofollow noopener">GitHub</a>; imported authors and dates are attribution text.` : ""}</span><span class="grow"></span><a href="/forge/">All repositories</a><a href="/">FrankenGit</a></div></footer>
+${c.tip ? `<dialog class="finder" data-base="${base}" data-branch="${esc(c.branch)}" aria-label="Go to file"><label>${ICON.search}<input type="text" placeholder="Go to file…" autocomplete="off" spellcheck="false" aria-label="File name"></label><ol role="listbox"></ol><div class="hint"><span>↑↓ to move</span><span>↵ to open</span><span>esc to close</span></div></dialog>` : ""}
 </body></html>`;
 }
