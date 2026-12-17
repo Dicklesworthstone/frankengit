@@ -509,10 +509,19 @@ The dispatcher still reconciles uncertain sends across the plan. Exit 3
 reports an indeterminate result. Inspect terminal evidence with
 `fg notification receipt` after retirement.
 
-An older filtered dispatcher may have recorded a one-member plan. Resume it
-using that exact route ID and the original configuration. A later registration
-cannot add a recipient to an existing plan. This change cannot redeliver
-events retired by earlier versions.
+If a plan started with one route and you later registered another, select the
+original route ID to finish that plan. A later registration cannot add a
+recipient to an existing plan. Use the original outbound network policy for
+every attempt. Switching into or out of the loopback test profile refuses
+the retry before it can spend an attempt or settle the event.
+
+**Before upgrading**, stop scheduling new sends and drain pending notification
+plans with the original dispatcher, configuration and policy. Older notification
+plans omitted the network policy from their route commitments. This version
+refuses to resume those plans because it cannot verify the original policy.
+Keep unresolved entries for reconciliation. Editing local registrations cannot
+repair missing canonical evidence. Stored registrations and retired receipts
+remain readable, and events already retired by an older dispatcher stay retired.
 
 ## Validation scope and remaining work
 

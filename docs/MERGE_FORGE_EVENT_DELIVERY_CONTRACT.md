@@ -363,6 +363,15 @@ membership, endpoint, policy, or budget by resuming the same delivery. Missing
 canonical ownership plus a legacy local attempt is refused before claiming;
 legacy acceptance cannot be promoted into a canonical dispatch marker.
 
+Notification delivery uses its existing non-secret notification route scope
+as the 32-byte input. Push digests use the HTTP binding above. SMTP uses the
+same framing and policy byte with the distinct tag
+`frankengit/canonical-smtp-route/v1` followed by one NUL byte. An active
+notification plan containing only the older scope digest cannot establish the
+original network policy. It fails the exact binding comparison. No progress
+body or retired receipt is rewritten. See the
+[upgrade instructions](NATIVE_NOTIFICATIONS.md#trusted-local-delivery-sweeps).
+
 Each subsequent body names one exact predecessor, one action, and every route's
 persisted state. A successful acknowledged marker CAS in this invocation alone
 grants a new send. CAS recovery and recovered markers grant only a probe at the

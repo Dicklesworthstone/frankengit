@@ -422,7 +422,17 @@ impl OneNode {
                     ),
                 )));
             }
-            let binding_raw = route.non_secret_binding(incarnation.as_bytes());
+            // Use the same policy for the immutable plan and the live socket
+            // checks. Never adopt an unbound pre-upgrade digest on a retry.
+            let scope = route.non_secret_binding(incarnation.as_bytes());
+            let binding_raw = match &route.channel {
+                NotificationChannel::PushDigestHttp(_) => {
+                    crate::webhook::canonical_http_route_binding(&scope, config.ssrf_policy)
+                }
+                NotificationChannel::SmtpEmail(_) => {
+                    crate::webhook::canonical_smtp_route_binding(&scope, config.ssrf_policy)
+                }
+            };
             let binding_bytes = DigestBytes::try_new(&binding_raw).map_err(|_| {
                 NodeReceiveTransportRefusal::Admission(Box::new(
                     fgit_admission::AdmissionError::AsyncProjectionUnavailable(

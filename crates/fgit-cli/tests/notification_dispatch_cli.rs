@@ -16,6 +16,7 @@ use std::time::Duration;
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::lowercase_hex;
 use fgit_forge::event::issue::{IssueAction, IssueCommand};
+use fgit_forge::webhook::SsrfPolicy;
 use fgit_forge::{ExpectedVersion, IssueNumber};
 use fgit_node::{LoopbackReceiveSession, NodeConfig, OneNode};
 use fgit_types::{
@@ -697,25 +698,24 @@ fn filtered_notification_sweeps_resume_the_same_plan_across_processes() {
     }
 }
 
-#[test]
-fn filtered_notification_recovery_preserves_an_existing_single_route_claim() {
-    let fixture = CliFixture::new(GitHashAlgorithm::Sha1);
-    let original = MiniHttp::start();
-    let later = MiniHttp::start();
-    fixture.register_push("2", original.addr);
-    // Persist the same singleton plan a filtered worker could have started
-    // before upgrade. A zero send allowance only records the deferral.
+fn reopen(fixture: &CliFixture, format: GitHashAlgorithm) -> OneNode {
     let mut node = OneNode::open_existing(
         NodeConfig::new(
             fixture.node_dir.clone(),
             TenantId::from_hex(TENANT).unwrap(),
             RepositoryId::from_hex(REPO).unwrap(),
         )
-        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_object_format(format)
         .with_worker_threads(2),
     )
     .unwrap();
     node.bring_into_service_at_current_head().unwrap();
+    node
+}
+
+fn defer_single_route(fixture: &CliFixture, format: GitHashAlgorithm, policy: SsrfPolicy) {
+    // A zero send allowance records the immutable deferral without transport I/O.
+    let node = reopen(fixture, format);
     let request = node.outbox_delivery_context();
     let entries = node
         .runtime()
@@ -741,7 +741,7 @@ fn filtered_notification_recovery_preserves_an_existing_single_route_claim() {
                     entry.destination(),
                     node.notification_route_store().unwrap().list().unwrap(),
                     fgit_node::notification_delivery::NotificationDispatchConfig {
-                        ssrf_policy: fgit_forge::webhook::SsrfPolicy::PERMISSIVE_FOR_TESTS,
+                        ssrf_policy: policy,
                         send_allowance: 0,
                         ..Default::default()
                     },
@@ -752,8 +752,22 @@ fn filtered_notification_recovery_preserves_an_existing_single_route_claim() {
             .unwrap();
         assert_eq!(report.dispatch.sends, 0);
         assert!(report.dispatch.effect.is_none());
+        assert_eq!(report.dispatch.progress.routes().len(), 1);
     }
     node.shutdown().unwrap();
+}
+
+#[test]
+fn filtered_notification_recovery_preserves_an_existing_single_route_claim() {
+    let fixture = CliFixture::new(GitHashAlgorithm::Sha1);
+    let original = MiniHttp::start();
+    let later = MiniHttp::start();
+    fixture.register_push("2", original.addr);
+    defer_single_route(
+        &fixture,
+        GitHashAlgorithm::Sha1,
+        SsrfPolicy::PERMISSIVE_FOR_TESTS,
+    );
     fixture.register_push("1", later.addr);
     for selection in [&[][..], &["--route-id", "1"][..]] {
         assert!(
@@ -775,4 +789,78 @@ fn filtered_notification_recovery_preserves_an_existing_single_route_claim() {
     );
     assert_eq!(original.bodies.lock().unwrap().len(), 1);
     assert!(later.bodies.lock().unwrap().is_empty());
+}
+
+#[test]
+fn notification_reopen_requires_the_original_network_policy_in_both_directions() {
+    for (algorithm, format) in [
+        (GitHashAlgorithm::Sha1, "sha1"),
+        (GitHashAlgorithm::Sha256, "sha256"),
+    ] {
+        for original in [SsrfPolicy::STRICT, SsrfPolicy::PERMISSIVE_FOR_TESTS] {
+            let fixture = CliFixture::new(algorithm);
+            let receiver = MiniHttp::start();
+            fixture.register_push("2", receiver.addr);
+            defer_single_route(&fixture, algorithm, original);
+            let snapshot = || {
+                let node = reopen(&fixture, algorithm);
+                let request = node.outbox_delivery_context();
+                let page = node
+                    .runtime()
+                    .block_on(node.read_forge_outbox_snapshot_in(&request, 2, None))
+                    .unwrap();
+                let plan = node
+                    .runtime()
+                    .block_on(node.read_forge_dispatch_in(
+                        &request,
+                        fixture.comment_key,
+                        Some(page.source_head),
+                    ))
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    node.notification_route_store()
+                        .unwrap()
+                        .dead_letters()
+                        .list()
+                        .unwrap()
+                        .is_empty()
+                );
+                node.shutdown().unwrap();
+                (page.source_head, plan)
+            };
+            let before = snapshot();
+            let dispatch = |policy: SsrfPolicy, exit| {
+                let mut args = vec![
+                    "--canonical-principal",
+                    OPERATOR,
+                    "--object-format",
+                    format,
+                    "--route-id",
+                    "2",
+                ];
+                if policy.allows_loopback() {
+                    args.push("--permissive-for-tests");
+                }
+                fixture.notification("dispatch", &args, exit)
+            };
+            let other = if original.allows_loopback() {
+                SsrfPolicy::STRICT
+            } else {
+                SsrfPolicy::PERMISSIVE_FOR_TESTS
+            };
+            assert!(dispatch(other, 2).contains("PublicationPolicyRefused"));
+            assert_eq!(snapshot(), before);
+            assert!(receiver.bodies.lock().unwrap().is_empty());
+            assert!(dispatch(original, 0).contains("\"pending_routes\":0"));
+            let receipt = fixture.receipt(format, 0);
+            if original.allows_loopback() {
+                assert!(receipt.contains("\"state\":\"Acknowledged\""));
+                assert_eq!(receiver.bodies.lock().unwrap().len(), 1);
+            } else {
+                assert!(receipt.contains("\"state\":\"TerminallyFailed\""));
+                assert!(receiver.bodies.lock().unwrap().is_empty());
+            }
+        }
+    }
 }

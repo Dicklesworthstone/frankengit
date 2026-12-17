@@ -56,7 +56,9 @@ route listing and dispatch remain unavailable.
 
 Dispatch starts each event with all active routes (maximum 32). --route-id
 limits fresh sends in this sweep. Other members remain pending until served.
-To resume an older single-route plan, use its original --route-id.
+Use the original principal, route configuration and network policy on retry.
+To resume a single-route plan after adding routes, select its original ID.
+Drain older plans that lack a network policy commitment before upgrading.
 
 Outbound notifications evaluate CURRENT canonical hidden-ref policy and recipient
 preferences before rendering. TLS transports (smtps://, https://) refuse with

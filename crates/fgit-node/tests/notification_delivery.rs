@@ -671,6 +671,17 @@ fn notification_selection_preflights_then_defers_every_unscheduled_member() {
     let plan = first.dispatch.progress.routes();
     assert_eq!(plan.len(), 2);
     assert_eq!((plan[0].route.id, plan[1].route.id), (1, 2));
+    for member in plan {
+        let scope =
+            route(member.route.id).non_secret_binding(node.repository_incarnation_id().as_bytes());
+        let mut expected = b"frankengit/canonical-http-route/v1\0".to_vec();
+        expected.extend_from_slice(&scope);
+        expected.push(1);
+        assert_eq!(
+            member.route.binding.bytes().as_bytes(),
+            fgit_crypto::sha256_digest(&expected)
+        );
+    }
     assert!(!plan[0].in_flight);
     assert!(matches!(
         plan[0].state,
@@ -827,6 +838,71 @@ fn loopback_authenticated_smtp_retry_idempotency_and_canonical_settlement_sha1_a
             report1.observations[0].verdict,
             DeliveryVerdict::TransientFailure
         );
+
+        // A change of policy cannot spend the owed retry, even after its
+        // backoff elapsed. A legacy commitment lacking the policy is distinct.
+        let progress = &report1.dispatch.progress;
+        let scope = route.non_secret_binding(node.repository_incarnation_id().as_bytes());
+        let mut legacy = progress.routes()[0].route.clone();
+        let mut expected = b"frankengit/canonical-smtp-route/v1\0".to_vec();
+        expected.extend_from_slice(&scope);
+        expected.push(1);
+        assert_eq!(
+            legacy.binding.bytes().as_bytes(),
+            fgit_crypto::sha256_digest(&expected)
+        );
+        legacy.binding = fgit_types::Digest::new(
+            legacy.binding.algorithm(),
+            DigestBytes::try_new(&scope).unwrap(),
+        );
+        let old_plan = fgit_node::webhook::CanonicalDispatchProgress::start(
+            REPO,
+            comment_entry.delivery_key(),
+            comment_entry.destination(),
+            comment_entry.payload_root(),
+            progress.origin_effect_root(),
+            OPERATOR,
+            vec![legacy.clone()],
+        )
+        .unwrap();
+        assert!(old_plan.matches_plan(OPERATOR, &[legacy]));
+        assert!(
+            !old_plan.matches_plan(OPERATOR, std::slice::from_ref(&progress.routes()[0].route))
+        );
+        let before = node
+            .runtime()
+            .block_on(node.read_forge_outbox_snapshot_in(&req, 100, None))
+            .unwrap();
+        let refused = node
+            .runtime()
+            .block_on(node.dispatch_notification_outbox_in(
+                &outbox_req,
+                &dispatch_session,
+                comment_entry.delivery_key(),
+                comment_entry.destination(),
+                vec![route.clone()],
+                NotificationDispatchConfig {
+                    ssrf_policy: SsrfPolicy::STRICT,
+                    ..cfg.clone()
+                },
+                Default::default(),
+                &|| Ok(t1 + 10_000),
+            ));
+        assert!(
+            matches!(refused, Err(fgit_node::NodeReceiveTransportRefusal::Admission(error))
+            if matches!(*error, fgit_admission::AdmissionError::AsyncProjectionUnavailable(fgit_types::RefusalCode::PublicationPolicyRefused)))
+        );
+        let after = node
+            .runtime()
+            .block_on(node.read_forge_dispatch_in(
+                &req,
+                comment_entry.delivery_key(),
+                Some(before.source_head),
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&after, progress);
+        assert_eq!(server.emails().len(), 1);
 
         // Attempt 2 after retry backoff elapses -> SMTP returns 250 Accepted and settles canonically!
         let t2 = t1 + 10_000;

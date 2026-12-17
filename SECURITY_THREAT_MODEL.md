@@ -128,6 +128,9 @@ Security cannot depend on one parser, local repository, cloud provider, model, g
   authorization. HTTP evidence commits actual transport evidence (a response or
   typed refusal) without publishing secrets or response text. SSRF and unsupported
   TLS refusals publish definite failure before connection, never delivery.
+  SMTP notifications and signed push digests bind the network policy at
+  deferral. A different policy or missing historical policy commitment
+  refuses a resume before marking a send or publishing a terminal failure.
   Recovery validates
   committed progress order, exact lifecycle predecessors, the original payload,
   the persisted retry ceiling, and bounded receipt evidence. Staged progress,

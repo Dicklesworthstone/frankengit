@@ -369,10 +369,10 @@ pub(super) fn canonical_scope(
     incarnation: RepositoryIncarnationId,
     registration: &WebhookRegistration,
 ) -> [u8; 32] {
-    let mut bytes = b"frankengit/canonical-http-route/v1\0".to_vec();
-    bytes.extend_from_slice(&scope(options, incarnation, registration));
-    bytes.push(u8::from(options.permissive));
-    sha256_digest(&bytes)
+    fgit_node::webhook::canonical_http_route_binding(
+        &scope(options, incarnation, registration),
+        options.policy(),
+    )
 }
 fn journal_path(options: &Options) -> PathBuf {
     // Endpoint/incarnation changes MUST hit the same slot and fail its header,

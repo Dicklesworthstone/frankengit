@@ -275,6 +275,13 @@ fresh marker CAS and retain owned observation/finalization after admission.
 No whole-bead credit follows until all original .4.55 acceptance execute at the
 reviewed revision.
 
+For outbound notifications, exercise both directions of network policy
+change after a cold reopen in SHA-1 and SHA-256. Require unchanged head,
+progress, receiver counts and dead letters. Check the SMTP retry after a
+transient reply, a signed push with the original policy, a strict loopback
+refusal and an older route commitment lacking the policy. A filtered sweep
+must leave a waiting sibling pending until every member has a terminal result.
+
 ## 9. Intent/effect and transaction semantics
 
 Test:

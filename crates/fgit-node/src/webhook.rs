@@ -31,6 +31,27 @@ mod persistence;
 mod store;
 pub use store::{DeadLetterQueue, WebhookStore};
 
+/// Bind a non-secret HTTP route scope to the network policy for its entire
+/// canonical delivery. Local registration and journal identities stay stable.
+#[must_use]
+pub fn canonical_http_route_binding(scope: &[u8; 32], policy: SsrfPolicy) -> [u8; 32] {
+    bind_route_policy(b"frankengit/canonical-http-route/v1\0", scope, policy)
+}
+
+pub(crate) fn canonical_smtp_route_binding(scope: &[u8; 32], policy: SsrfPolicy) -> [u8; 32] {
+    bind_route_policy(b"frankengit/canonical-smtp-route/v1\0", scope, policy)
+}
+
+fn bind_route_policy(tag: &[u8], scope: &[u8; 32], policy: SsrfPolicy) -> [u8; 32] {
+    use fgit_crypto::{DigestHasher, Sha256Hasher};
+
+    let mut hash = Sha256Hasher::new();
+    hash.update(tag);
+    hash.update(scope);
+    hash.update(&[u8::from(policy.allows_loopback())]);
+    hash.finish()
+}
+
 #[derive(Debug)]
 enum ResolutionFailure {
     Transient(String),
