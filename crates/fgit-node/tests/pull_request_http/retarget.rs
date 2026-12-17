@@ -41,7 +41,7 @@ fn retarget_http_keeps_identity_requires_write_and_replays_original_outcome_afte
             .refs
             .clone();
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = Server::start(node, &path, 9, true, true);
         let client = &server.client;
         committed(&post(
@@ -135,7 +135,7 @@ fn retarget_http_keeps_identity_requires_write_and_replays_original_outcome_afte
         let closed = get(client, "/api/v1/pulls/7", 'a'); // 9
         status(&closed, 200);
         assert!(closed.body.contains("\"state\":\"closed\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             node.runtime()
@@ -161,6 +161,6 @@ fn retarget_http_keeps_identity_requires_write_and_replays_original_outcome_afte
         let closed = get(&server.client, "/api/v1/pulls/7", 'a');
         status(&closed, 200);
         assert!(closed.body.contains("\"state\":\"closed\""));
-        server.finish();
+        let _ = server.finish();
     }
 }

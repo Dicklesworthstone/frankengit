@@ -3,7 +3,7 @@
 //! Real fg-index-scope process over a real native fixture. No fake binary or
 //! supplied index report. The Unix-only candidate directory profile is explicit.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_graph::lexical::scoped::LexicalScope;
 use fgit_graph::lexical::{LexicalChannel, LexicalQuery};
 use fgit_types::{GitHashAlgorithm, RefName};

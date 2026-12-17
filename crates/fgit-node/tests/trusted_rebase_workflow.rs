@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Actual two-commit rebase execution, retained evidence and protected PR merge.
 #[path = "trusted_rebase_workflow/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::{

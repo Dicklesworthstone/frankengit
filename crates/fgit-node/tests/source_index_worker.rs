@@ -2,7 +2,7 @@
 #![cfg(unix)]
 //! Execute the actual bounded operator against the real file-backed node.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_graph::lexical::{IndexError, LexicalChannel, LexicalQuery};
 use fgit_node::{NodeWorkspaceRefusal, OneNode};
 use fgit_types::{GitHashAlgorithm, RefName};

@@ -2,7 +2,7 @@
 //! Production TCP service over real native imports and node-owned persisted
 //! indexes. No replacement HTTP server, query engine or authority store.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_graph::GenerationActivation;
 use fgit_node::OneNode;
 use fgit_types::{GitHashAlgorithm, RefName};
@@ -54,7 +54,7 @@ fn authenticated_http_reports_omissions_across_pages_revalidation_and_initial_ch
             ))
             .unwrap();
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 6, true, false);
         let found = post(&server.client, "search-index", 'a', &form(format), false);
         status(&found, 200);
@@ -155,7 +155,7 @@ fn indexed_http_serves_native_content_path_and_binary_results_for_both_formats()
         let before = generation(&node);
         let activation = build(&node, None);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 4, true, false);
         let found = post(&server.client, "search-index", 'a', &form(format), false);
         status(&found, 200);
@@ -221,7 +221,7 @@ fn index_continuation_uses_old_generation_and_shared_resource_limits() {
     let first = build(&node, None);
     let second = build(&node, Some(&first));
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 5, true, false);
     let form = form(GitHashAlgorithm::Sha256);
     let first_page = format!(
@@ -289,7 +289,7 @@ fn indexed_reads_keep_independent_credentials_and_cannot_create_transactions() {
     build(&node, None);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 6, true, false);
     let form = form(GitHashAlgorithm::Sha1);
     status(
@@ -346,7 +346,7 @@ fn index_missing_and_disabled_are_not_complete_empty_results() {
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, false);
     let missing = post(
         &server.client,
@@ -361,7 +361,7 @@ fn index_missing_and_disabled_are_not_complete_empty_results() {
     assert_eq!(server.finish().accepted_sessions(), 1);
     let node = reopen(&config);
     build(&node, None);
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, false, false);
     status(
         &post(
@@ -385,7 +385,7 @@ fn explicit_exact_mode_refuses_forge_only_publication_without_an_implicit_rebuil
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
     let activation = build(&node, None);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 2, true, true);
     let body = b"expected_version=0&title=Index+staleness&body=";
     let changed = exchange(

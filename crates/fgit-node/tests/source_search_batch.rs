@@ -2,7 +2,7 @@
 //! Same-snapshot batch retrieval through real imported trees, native node APIs
 //! and the production authenticated HTTP listener. No substitute matcher/store.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -296,7 +296,7 @@ fn batch_http_uses_real_listener_lossless_results_shared_counters_and_reopen() {
         let (node, commit) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 5, true, false);
         let form = batch_form(format);
         let first = post(&server.client, "search-batch", 'a', &form, false); // 1
@@ -406,7 +406,7 @@ fn batch_http_read_scope_and_no_transaction_boundary_are_enforced_before_disclos
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 5, true, false);
     let form = batch_form(GitHashAlgorithm::Sha1);
     for (token, code) in [('b', 403), ('c', 403), ('f', 401)] {
@@ -452,7 +452,7 @@ fn batch_http_pinned_head_refuses_intervening_canonical_mutation() {
     let config = root.config(GitHashAlgorithm::Sha1);
     let (node, commit) = fixture(&root, GitHashAlgorithm::Sha1);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 4, true, true);
     let form = batch_form(GitHashAlgorithm::Sha1);
     let first = post(&server.client, "search-batch", 'a', &form, false); // 1

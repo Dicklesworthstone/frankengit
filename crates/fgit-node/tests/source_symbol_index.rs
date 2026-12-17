@@ -2,7 +2,7 @@
 //! Actual native trees, index publication, Fsqlite reopen, operator and TCP.
 //! These tests do not substitute a fake index or storage backend.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
@@ -731,7 +731,7 @@ fn http_distinguishes_an_unbuilt_index_from_an_authenticated_empty_inventory() {
         let config = root.config(format);
         let (node, _) = fixture(&root, format);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 1, true, false);
         let missing = post(
             &server.client,
@@ -742,7 +742,7 @@ fn http_distinguishes_an_unbuilt_index_from_an_authenticated_empty_inventory() {
         );
         status(&missing, 409);
         assert!(missing.body.contains("symbol_index_uninitialized"));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         let first = build(&node, None);
         let server = Server::start(node, &path, 2, true, false);
@@ -760,7 +760,7 @@ fn http_distinguishes_an_unbuilt_index_from_an_authenticated_empty_inventory() {
             assert_eq!(number(&reply.body, "source_blobs_read"), 0);
             assert_eq!(number(&reply.body, "indexed_files"), 0);
         }
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         let result = search(
             &node,
@@ -789,7 +789,7 @@ fn authenticated_http_reports_whole_corpus_omissions_separately_from_match_limit
         );
         build(&node, None);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 5, true, false);
         let input = form(format) + &format!("&path_prefix_hex={}", hex(b"src"));
         let first = post(&server.client, "search-symbols-index", 'a', &input, false);
@@ -844,7 +844,7 @@ fn authenticated_http_reports_whole_corpus_omissions_separately_from_match_limit
             )
         );
         assert!(current.body.contains("\"coverage_complete\":false"));
-        server.finish();
+        let _ = server.finish();
     }
 }
 
@@ -953,7 +953,7 @@ fn forge_only_write_invalidates_http_index_without_implicitly_rebuilding_it() {
     let (node, commit) = symbols(&root, format);
     let first = build(&node, None);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 2, true, true);
     let body = b"expected_version=0&title=Symbol+index+staleness&body=";
     let written = exchange(
@@ -980,7 +980,7 @@ fn forge_only_write_invalidates_http_index_without_implicitly_rebuilding_it() {
     );
     status(&stale, 409);
     assert!(stale.body.contains("symbol_index_stale"));
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     let before = generation(&node);
     let (source, second, stats) = node
@@ -1022,7 +1022,7 @@ fn forge_only_write_invalidates_http_index_without_implicitly_rebuilding_it() {
     status(&current, 200);
     assert_eq!(text(&current.body, "source_commit"), commit.to_string());
     assert_eq!(number(&current.body, "source_blobs_read"), 0);
-    server.finish();
+    let _ = server.finish();
 }
 #[test]
 fn operator_build_query_and_original_candidate_recovery_use_existing_nodes() {

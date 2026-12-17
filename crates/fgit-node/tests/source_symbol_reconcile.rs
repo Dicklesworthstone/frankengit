@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real native imports, patch admission, persisted indexes and operator floors.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
 use fgit_forge::source_symbols::index::{self as data, AccessError};
@@ -431,7 +431,7 @@ fn forge_only_changes_are_reconciled_without_implicit_query_maintenance() {
     let (node, commit) = symbols(&root, GitHashAlgorithm::Sha1);
     let first = reconcile(&node, None).unwrap();
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let body = b"expected_version=0&title=Symbol+maintenance&body=";
     let reply = exchange(
@@ -449,7 +449,7 @@ fn forge_only_changes_are_reconciled_without_implicit_query_maintenance() {
         true,
     );
     status(&reply, 200);
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     let canonical = generation(&node);
     assert!(matches!(search(&node), Err(AccessError::Stale)));

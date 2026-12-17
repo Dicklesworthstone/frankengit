@@ -3,7 +3,7 @@
 //! Real imports, persisted policy, original-key retries and reopen are exercised.
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_forge::ExpectedVersion;
@@ -226,7 +226,7 @@ fn dedicated_grant_neither_enables_the_gateway_nor_bootstraps_administrator_owne
         if enabled {
             assert_eq!(text(&reply.body, "code"), "PublicationPolicyRefused");
         }
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + u64::from(enabled));
         let (_, target, _) = node
@@ -251,7 +251,7 @@ fn unborn_default_is_readable_without_administrator_enablement_or_publication() 
         .unwrap();
     let before = generation(&node);
     let file = root.0.join("credentials");
-    credentials(&node, &file);
+    let _ = credentials(&node, &file);
     let server = Server::start(node, &file, 3, true, false);
     let read = get(&server.client, 'a', "");
     status(&read, 200);
@@ -263,7 +263,7 @@ fn unborn_default_is_readable_without_administrator_enablement_or_publication() 
     assert!(read.body.contains("\"transaction_created\":false"));
     status(&get(&server.client, 'b', ""), 403);
     status(&get(&server.client, 'a', "?principal_id=forged"), 400);
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();

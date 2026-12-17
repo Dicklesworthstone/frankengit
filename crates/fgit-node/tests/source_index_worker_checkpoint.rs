@@ -5,7 +5,7 @@
 #[path = "../src/bin/index_maintenance/state.rs"]
 mod progress;
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_graph::GraphGenerationId;
 use fgit_graph::lexical::{IndexError, LexicalChannel, LexicalQuery};
 use fgit_node::{NodeWorkspaceRefusal, OneNode};

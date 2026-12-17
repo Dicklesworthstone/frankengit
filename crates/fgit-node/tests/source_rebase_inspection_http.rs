@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real listener -> native untrusted bundle inspector -> existing source JSON.
 #[path = "source_rebase_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_types::{GitHashAlgorithm, GitOid};
 use support::*;
 
@@ -22,7 +22,7 @@ fn full_series_inspection_survives_restart_then_explicit_apply_retains_its_own_l
         let root = Scratch::new();
         let (node, history) = fixture(&root, format, 0);
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let before = generation(&node);
         let server = SourceServer::start(node, &credentials, 2);
         let prepared = post_form(
@@ -73,7 +73,7 @@ fn full_series_inspection_survives_restart_then_explicit_apply_retains_its_own_l
             field(&metadata, "sha256")
         );
         let head = field(json(&inspected), "snapshot_token").to_owned();
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert!(node.read_git_object(candidate).is_err());
@@ -121,7 +121,7 @@ fn full_series_inspection_survives_restart_then_explicit_apply_retains_its_own_l
             retried, applied,
             "inspection freshness must not change terminal retry semantics"
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before + 1);
         assert_eq!(tip(&node, b"refs/heads/topic"), candidate);
@@ -256,7 +256,7 @@ fn scope_keys_limits_and_corruption_fail_closed_and_rotation_does_not_change_con
             ),
             permitted
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert!(node.read_git_object(candidate).is_err());
@@ -312,7 +312,7 @@ fn zero_commit_series_still_inspects_the_result_and_requires_complete_multipart_
         let root = Scratch::new();
         let (node, history) = fixture(&root, format, 2);
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let before = generation(&node);
         let server = SourceServer::start(node, &credentials, 4);
         let prepared = post_form(
@@ -345,7 +345,7 @@ fn zero_commit_series_still_inspects_the_result_and_requires_complete_multipart_
             &chunked_inspect(&server.client, &command, &bundle, false),
             400,
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert_eq!(tip(&node, b"refs/heads/topic"), history.source);

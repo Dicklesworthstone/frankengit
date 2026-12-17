@@ -43,7 +43,7 @@ fn additions_union_and_keep_original_receipts_after_exact_clear_close_and_restar
         let config = root.config(format);
         let (node, data) = fixture(&root, format);
         let credentials = root.0.join("credentials");
-        grants(&node, &credentials);
+        let _ = grants(&node, &credentials);
         let server = Server::start(node, &credentials, 18, true, true);
         let client = &server.client;
         let original = "label=triage&label=urgent";
@@ -175,7 +175,7 @@ fn additions_union_and_keep_original_receipts_after_exact_clear_close_and_restar
                 .body
                 .contains("\"labels\":[\"archived\"],\"labels_version\":5")
         );
-        server.finish();
+        let _ = server.finish();
 
         let server = Server::start(reopen(&config), &credentials, 4, true, true);
         let client = &server.client;
@@ -201,7 +201,7 @@ fn additions_union_and_keep_original_receipts_after_exact_clear_close_and_restar
         let unchanged = get(client, "/api/v1/pulls/1", 'a'); // 4
         status(&unchanged, 200);
         assert_eq!(content(&unchanged), content(&closed));
-        server.finish();
+        let _ = server.finish();
     }
 }
 
@@ -227,7 +227,7 @@ fn malformed_additions_and_missing_write_permissions_never_publish() {
     let root = Scratch::new();
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha256);
     let credentials = root.0.join("credentials");
-    grants(&node, &credentials);
+    let _ = grants(&node, &credentials);
     let server = Server::start(node, &credentials, invalid.len() + 10, true, false);
     let client = &server.client;
     committed(&post(
@@ -302,7 +302,7 @@ fn malformed_additions_and_missing_write_permissions_never_publish() {
             .body
             .contains("\"labels\":[\"bug\"],\"labels_version\":1")
     );
-    server.finish();
+    let _ = server.finish();
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn additive_http_bounds_preserve_full_sets_and_report_capacity_refusals() {
     let root = Scratch::new();
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha256);
     let credentials = root.0.join("credentials");
-    grants(&node, &credentials);
+    let _ = grants(&node, &credentials);
     let server = Server::start(node, &credentials, 9, true, false);
     let client = &server.client;
     committed(&post(
@@ -404,7 +404,7 @@ fn additive_http_bounds_preserve_full_sets_and_report_capacity_refusals() {
     assert!(overlapped.body.contains("\"labels_version\":3"));
     assert!(overlapped.body.contains(&longest));
     assert!(overlapped.body.contains("label-30"));
-    server.finish();
+    let _ = server.finish();
 }
 
 fn hide(root: &Scratch, head_key: &fgit_authority::HeadKey, reference: &fgit_types::RefName) {
@@ -458,7 +458,7 @@ fn current_hidden_source_or_target_refuses_new_additions_but_preserves_original_
         let (node, data) = fixture(&root, GitHashAlgorithm::Sha256);
         let head_key = node.authority_head_key().clone();
         let credentials = root.0.join("credentials");
-        grants(&node, &credentials);
+        let _ = grants(&node, &credentials);
         let server = Server::start(node, &credentials, 2, true, true);
         committed(&post(
             &server.client,
@@ -479,7 +479,7 @@ fn current_hidden_source_or_target_refuses_new_additions_but_preserves_original_
             false,
         ); // 2
         added(&original, "[\"triage\"]");
-        server.finish();
+        let _ = server.finish();
         hide(
             &root,
             &head_key,

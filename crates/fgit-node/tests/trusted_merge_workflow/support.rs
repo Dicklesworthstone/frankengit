@@ -28,9 +28,11 @@ pub struct Fixture {
     pub genesis: RepositoryAuthorityHeadId,
 }
 impl Fixture {
+    #[must_use]
     pub fn new(format: GitHashAlgorithm, workflow_text: &str) -> Self {
         Self::with_source_series(format, workflow_text, false)
     }
+    #[must_use]
     pub fn new_rebase(format: GitHashAlgorithm, workflow_text: &str) -> Self {
         Self::with_source_series(format, workflow_text, true)
     }
@@ -154,9 +156,11 @@ impl Fixture {
             genesis,
         }
     }
+    #[must_use]
     pub const fn node(&self) -> &OneNode {
         self.node.as_ref().unwrap()
     }
+    #[must_use]
     pub fn parent(&self) -> PathBuf {
         self.root.join("runs")
     }
@@ -173,6 +177,7 @@ impl Fixture {
             .unwrap();
         self.node = Some(node);
     }
+    #[must_use]
     pub fn prepared(&self) -> (NativeMerge, Vec<u8>) {
         let prepared = self
             .node()
@@ -196,6 +201,7 @@ impl Fixture {
         };
         (self.coordinates(plan.commit), prepared.bundle.unwrap())
     }
+    #[must_use]
     pub fn coordinates(&self, candidate: GitOid) -> NativeMerge {
         NativeMerge {
             target_ref: target_ref(),
@@ -215,12 +221,15 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.root);
     }
 }
+#[must_use]
 pub fn target_ref() -> RefName {
     RefName::try_new(b"refs/heads/main").unwrap()
 }
+#[must_use]
 pub fn source_ref() -> RefName {
     RefName::try_new(b"refs/heads/topic").unwrap()
 }
+#[must_use]
 pub fn inputs() -> Vec<Vec<u8>> {
     vec![
         b"left".to_vec(),
@@ -228,6 +237,7 @@ pub fn inputs() -> Vec<Vec<u8>> {
         b"workflow.yml".to_vec(),
     ]
 }
+#[must_use]
 pub fn generation(node: &OneNode) -> u64 {
     node.runtime()
         .block_on(node.authenticate_authority_head())
@@ -236,6 +246,7 @@ pub fn generation(node: &OneNode) -> u64 {
         .generation()
         .get()
 }
+#[must_use]
 pub fn tree_bytes(left: GitOid, right: GitOid, workflow: GitOid) -> Vec<u8> {
     [
         b"100644 left\0".as_slice(),
@@ -247,6 +258,7 @@ pub fn tree_bytes(left: GitOid, right: GitOid, workflow: GitOid) -> Vec<u8> {
     ]
     .concat()
 }
+#[must_use]
 pub fn commit_bytes(tree: GitOid, parents: &[GitOid], message: &str) -> Vec<u8> {
     let mut body = format!("tree {tree}\n");
     for parent in parents {

@@ -10,7 +10,7 @@
 //! root-only control-byte edge cases, and entry-budget accounting.
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_crypto::{GitHashAlgorithm as CryptoAlg, GitObjectKind, Sha1, Sha256, git_object_id};
 use fgit_forge::source_search::batch::SourceQueryBatch;

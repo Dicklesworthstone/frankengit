@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real authenticated TCP queue landing, reference ceilings and durable recovery.
 #[path = "queue_landing_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 #[path = "queue_landing_http/candidate.rs"]
@@ -309,7 +309,7 @@ fn landing_deployment_and_credentials_are_independent_and_ref_scope_never_consum
         let denied = exchange(&server.client, &early(&server.client), true);
         status(&denied, 403);
         assert!(!denied.raw.contains("100 Continue"));
-        server.finish();
+        let _ = server.finish();
 
         let config = config.with_http_queue_landings();
         let node = reopen(&config);

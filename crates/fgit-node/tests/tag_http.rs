@@ -2,7 +2,7 @@
 //! Actual HTTP -> native tag objects/quarantine -> authority -> reopened reads.
 //! No test-local ref store, synthetic tag admission, or signature trust oracle.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -220,7 +220,7 @@ fn nested_tags_preserve_native_bytes_and_exact_delete_retries_do_not_resurrect()
         let original_outbox = original.snapshot().outbox.clone();
         let original_forge = original.basis().body().forge_position_root;
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let body = tag_body(INNER, main, "commit", MESSAGE);
         let inner = git_object_id(format, GitObjectKind::Tag, &body);
         let form = annotation(format, INNER, main, "commit", MESSAGE);
@@ -365,7 +365,7 @@ fn competing_release_tags_have_one_winner_and_stable_refused_and_committed_retri
         let (node, main) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = TagServer::start(node, &path, 5, true, true);
         let barrier = Arc::new(Barrier::new(2));
         let mut workers = Vec::new();
@@ -426,7 +426,7 @@ fn competing_release_tags_have_one_winner_and_stable_refused_and_committed_retri
                 *result
             );
         }
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 2);
         let selected = node
@@ -476,7 +476,7 @@ fn lost_release_receipt_recovers_after_restart_rotation_and_withdrawn_write_acce
         socket.shutdown(Shutdown::Write).unwrap();
         // Client never reads the receipt. This is receipt loss, not a simulated
         // pre-CAS crash or an assertion that disconnect cancelled publication.
-        server.finish();
+        let _ = server.finish();
         drop(socket);
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
@@ -525,7 +525,7 @@ fn lost_release_receipt_recovers_after_restart_rotation_and_withdrawn_write_acce
         let foreign = recovered(&server.client, 'd', "lost-tag"); // 5
         status(&foreign, 200);
         assert!(foreign.body.contains("\"state\":\"key_not_observed\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         let server = TagServer::start(node, &path, 4, true, true);
@@ -602,13 +602,13 @@ fn scopes_complete_bodies_and_actual_kinds_gate_creation_and_signatures_never_gr
     let (node, main) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let disabled = TagServer::start(node, &path, 1, false, true);
     status(
         &withheld(&disabled.client, "annotated", 'b', Some("disabled"), 10),
         403,
     );
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     let server = TagServer::start(node, &path, 14, true, true);
     status(

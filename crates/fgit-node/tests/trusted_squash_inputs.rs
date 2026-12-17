@@ -4,7 +4,7 @@
 #[path = "trusted_merge_workflow/custom.rs"]
 mod custom;
 #[path = "trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitHashAlgorithm as Hash, NativeObjectIdentity, Sha1, Sha256};
 use fgit_forge::preparation::MergeCommitStyle as Style;
 use fgit_node::BundleInspectionRefusal;

@@ -4,7 +4,7 @@
 #[path = "queue_preparation_http/squash.rs"]
 mod squash;
 #[path = "queue_preparation_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::key_recovery::RequestRecovery;
@@ -206,7 +206,7 @@ fn remote_exact_queue_head_yields_large_unstaged_artifact_then_reviewed_atomic_l
             ),
             published
         );
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), original_generation + 3);
     }
@@ -269,7 +269,7 @@ fn queue_and_pull_deployment_switches_are_independent_read_boundaries() {
         let denied = withheld(&server.client, 'a', "", 4096);
         assert_eq!(denied.status, 403);
         assert!(!denied.head.contains("100 Continue"));
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before);
     }
@@ -373,7 +373,7 @@ fn actual_queue_pull_ref_and_policy_changes_refuse_the_original_preparation_subj
             );
             assert!(response.head.contains("application/json"));
             assert!(!response.head.contains("multipart/mixed"));
-            server.finish();
+            let _ = server.finish();
             f.reopen();
             assert_eq!(generation(f.node()), before, "{moved:?}");
             let selected = f
@@ -397,7 +397,7 @@ fn conflicts_and_already_integrated_heads_return_exact_reports_without_landing_a
             let before = generation(&node);
             let body = preparation(&node, &data, PolicyEpoch::FIRST, MESSAGE);
             let credentials = root.0.join("queue-credentials");
-            grants(
+            let _ = grants(
                 &credentials,
                 &header(&node).replace("credentials-v1", "credentials-v2"),
                 &data.target_ref,
@@ -438,7 +438,7 @@ fn conflicts_and_already_integrated_heads_return_exact_reports_without_landing_a
                 assert!(!text.contains('\u{fffd}'));
             }
             assert_eq!(queue_prepare(&server.client, &body, false), first);
-            server.finish();
+            let _ = server.finish();
             let node = reopen(&config);
             assert_eq!(generation(&node), before);
             let selected = node

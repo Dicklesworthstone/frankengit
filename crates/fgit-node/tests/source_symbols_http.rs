@@ -2,7 +2,7 @@
 //! Real imported trees, native patch admission, OneNode and authenticated TCP.
 //! The Rust scanner and storage are production implementations, not doubles.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitHashAlgorithm as NativeFormat, GitObjectKind, Sha1, Sha256, git_object_id};
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
@@ -436,7 +436,7 @@ fn authenticated_http_returns_same_snapshot_bytes_for_fixed_and_chunked_requests
         let (node, commit) = symbols(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 5, true, false);
         let form = form(format);
         let first = post(&server.client, "search-symbols", 'a', &form, false);
@@ -528,7 +528,7 @@ fn http_authorization_revocation_source_switch_and_transaction_boundary_precede_
     assert_eq!(server.finish().accepted_sessions(), 5);
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, false, false);
     status(
         &post(&server.client, "search-symbols", 'a', &form, false),
@@ -541,7 +541,7 @@ fn http_snapshot_pins_refuse_intervening_forge_write_and_new_query_can_reselect(
     let root = Scratch::new();
     let (node, commit) = symbols(&root, GitHashAlgorithm::Sha1);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 4, true, true);
     let form = form(GitHashAlgorithm::Sha1);
     let first = post(&server.client, "search-symbols", 'a', &form, false);
@@ -601,7 +601,7 @@ fn http_unsupported_source_refuses_without_disclosing_diagnostic_paths_or_fallin
         b"unsupported-ident",
     );
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 3, true, false);
     let form = form(GitHashAlgorithm::Sha1);
     let error = post(&server.client, "search-symbols", 'a', &form, false);

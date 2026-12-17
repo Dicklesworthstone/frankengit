@@ -2,7 +2,7 @@
 //! Actual native index evidence, TreeFS blobs and storage reopen, not a fake
 //! context provider. Source read counts are per distinct selected path.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_symbols::SymbolMatchMode;
 use fgit_node::{

@@ -257,7 +257,7 @@ fn byte_exact_search_refs_keep_the_selected_commit_scope_and_authority() {
                 .unwrap();
             assert_eq!(before.snapshot().refs.get(&reference), Some(&commit));
             let credentials_path = root.0.join("credentials");
-            credentials(&node, &credentials_path);
+            let _ = credentials(&node, &credentials_path);
             let requests = SEARCHES.len() * if textual.is_some() { 5 } else { 4 };
             let server = Server::start(node, &credentials_path, requests, true, false);
             for (operation, query) in SEARCHES {

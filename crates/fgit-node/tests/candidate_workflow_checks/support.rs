@@ -1,7 +1,7 @@
 //! Real imported histories, saved runner journals and canonical queue operations.
 //! Reuse the existing divergent-tree fixture; no model result stands in for admission.
 #[path = "../trusted_merge_workflow/support.rs"]
-mod native;
+pub mod native;
 pub use native::*;
 
 use fgit_admission::merge::native::queue::QueueCandidateLandingCommand;
@@ -43,6 +43,7 @@ pub const REVIEWER: PrincipalId = PrincipalId::from_bytes([0x74; 16]);
 pub const OTHER_PUBLISHER: PrincipalId = PrincipalId::from_bytes([0x75; 16]);
 pub type Published = (TxId, TerminalOutcome);
 
+#[must_use]
 pub fn session(actor: PrincipalId, key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(actor, IdempotencyKey::new(key.to_vec()).unwrap())
 }
@@ -63,10 +64,12 @@ pub fn refused<E: Debug>(result: Result<Published, E>) {
     }
 }
 
+#[must_use]
 pub fn ci_ref() -> RefName {
     RefName::try_new(b"refs/heads/check-isolation").unwrap()
 }
 
+#[must_use]
 pub fn refs(node: &OneNode) -> BTreeMap<RefName, GitOid> {
     node.runtime()
         .block_on(node.materialize_admission())
@@ -76,6 +79,7 @@ pub fn refs(node: &OneNode) -> BTreeMap<RefName, GitOid> {
         .clone()
 }
 
+#[must_use]
 pub fn candidate_id(record: &CandidateWorkflowCheckRecord, actor: PrincipalId) -> WorkflowCheckId {
     let event = record
         .proposed_event(actor, record.candidate.commit.algorithm())
@@ -86,6 +90,7 @@ pub fn candidate_id(record: &CandidateWorkflowCheckRecord, actor: PrincipalId) -
     id
 }
 
+#[must_use]
 pub fn ordinary_id(record: &WorkflowCheckRecord, actor: PrincipalId) -> WorkflowCheckId {
     let event = record
         .proposed_event(actor, record.source_commit.algorithm())
@@ -96,6 +101,7 @@ pub fn ordinary_id(record: &WorkflowCheckRecord, actor: PrincipalId) -> Workflow
     id
 }
 
+#[must_use]
 pub fn required(record: &CandidateWorkflowCheckRecord) -> RequiredCandidateWorkflowCheck {
     RequiredCandidateWorkflowCheck {
         publisher: OWNER,
@@ -114,6 +120,7 @@ pub struct Saved {
 }
 
 impl Saved {
+    #[must_use]
     pub fn capture(run: TrustedWorkflowRun) -> Self {
         assert!(run.workspaces_closed);
         let scope = run.check_journal_scope();
@@ -143,6 +150,7 @@ impl Saved {
         panic!("native execution must retain the completed first job");
     }
 
+    #[must_use]
     pub fn record(&self, case: &Case) -> CandidateWorkflowCheckRecord {
         self.record_for(
             case.subject.clone(),
@@ -151,6 +159,7 @@ impl Saved {
         )
     }
 
+    #[must_use]
     pub fn record_for(
         &self,
         subject: ReviewSubject,
@@ -171,6 +180,7 @@ impl Saved {
         .unwrap()
     }
 
+    #[must_use]
     pub fn ordinary(&self, reference: RefName) -> WorkflowCheckRecord {
         OneNode::trusted_workflow_check_record(
             &self.directory,
@@ -195,6 +205,7 @@ pub struct Case {
 }
 
 impl Case {
+    #[must_use]
     pub fn new(format: GitHashAlgorithm) -> Self {
         let f = Fixture::new(format, WORKFLOW);
         let node = f.node();
@@ -296,10 +307,12 @@ impl Case {
         }
     }
 
+    #[must_use]
     pub const fn node(&self) -> &OneNode {
         self.f.node()
     }
 
+    #[must_use]
     pub fn execute(&self, nonce: u8, output_limit: usize) -> Saved {
         let node = self.node();
         let run = node
@@ -329,6 +342,7 @@ impl Case {
         Saved::capture(run)
     }
 
+    #[must_use]
     pub fn execute_ref(&self, reference: &RefName, tip: GitOid, nonce: u8) -> Saved {
         let node = self.node();
         Saved::capture(
@@ -465,6 +479,7 @@ impl Case {
             ))
     }
 
+    #[must_use]
     pub fn command(&self) -> QueueCandidateLandingCommand {
         QueueCandidateLandingCommand {
             number: QueueNumber::FIRST,
@@ -575,6 +590,7 @@ impl Case {
     /// A real caller-prepared two-parent merge can add a large file while its
     /// selected workflow inputs remain small. The native closure still validates
     /// every uploaded object; this does not fabricate execution or admission.
+    #[must_use]
     pub fn with_large_candidate_file(mut self, bytes: usize) -> Self {
         let format = self.f.target.algorithm();
         let mut objects = CandidateObjects(BTreeMap::new());

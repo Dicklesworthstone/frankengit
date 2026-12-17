@@ -2,7 +2,7 @@
 //! Real native bundle export through authenticated HTTP, exact snapshot replay
 //! and reopened embedded nodes. These tests do not invoke an external Git engine.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -104,7 +104,7 @@ fn complete_native_bundle_bytes_and_snapshot_survive_http_and_reopen_in_both_for
             ))
             .unwrap();
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 3, true, false);
         let browse = post(&server.client, "tree", 'a', &common(format), false);
         status(&browse, 200);
@@ -163,7 +163,7 @@ fn export_pins_the_whole_authority_snapshot_even_when_only_forge_state_changes()
     let config = root.config(GitHashAlgorithm::Sha1);
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 4, true, true);
     let first = export(&server.client, 'a', "object_format=sha1", "", false);
     assert_eq!(first.status, 200);
@@ -218,7 +218,7 @@ fn export_requires_source_enablement_and_read_scope_before_continue_or_disclosur
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 6, true, false);
     for (token, extra, expected) in [
         ('b', "", 403),

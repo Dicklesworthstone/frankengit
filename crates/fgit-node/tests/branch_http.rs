@@ -4,7 +4,7 @@
 #[path = "branch_http/authentication.rs"]
 mod authentication;
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -194,7 +194,7 @@ fn branch_lifecycle_and_original_transactions_survive_rename_delete_and_reopen()
             .unwrap();
         let before = generation(&node);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = BranchServer::start(node, &path, 14);
         let initial = list(&server.client, format, "&limit=1"); // 1
         status(&initial, 200);
@@ -287,7 +287,7 @@ fn branch_lifecycle_and_original_transactions_survive_rename_delete_and_reopen()
             advanced
         );
         assert_eq!(list(&server.client, format, ""), final_page);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 4);
         node.shutdown().unwrap();
@@ -303,7 +303,7 @@ fn conflicting_and_competing_renames_never_publish_half_a_move() {
         let parent = base(&node, tip);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = BranchServer::start(node, &path, 11);
         accepted(&change(
             &server.client,
@@ -398,7 +398,7 @@ fn conflicting_and_competing_renames_never_publish_half_a_move() {
                 *reply
             ); // 10, 11
         }
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 6);
         let selected = node
@@ -453,7 +453,7 @@ fn client_lost_rename_receipts_recover_read_only_and_keys_remain_principal_scope
         socket.shutdown(Shutdown::Write).unwrap();
         // The server finishes while the client never reads/stores its receipt.
         // This models a lost client receipt, not an injected pre-CAS crash.
-        server.finish();
+        let _ = server.finish();
         drop(socket);
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 2);
@@ -540,10 +540,10 @@ fn scopes_default_branch_native_kind_and_complete_envelopes_precede_publication(
     let (node, tip) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let disabled = Server::start(node, &path, 1, false, false);
     status(&list(&disabled.client, format, ""), 403);
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     let server = BranchServer::start(node, &path, 13);
     let command = create(format, "refs/heads/new", tip);
@@ -657,7 +657,7 @@ fn scopes_default_branch_native_kind_and_complete_envelopes_precede_publication(
     status(&rows, 200);
     assert!(contains_ref(&rows, "refs/heads/main", tip));
     assert_eq!(rows.body.matches("\"object_id\"").count(), 1);
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();
@@ -675,7 +675,7 @@ fn a_cross_origin_branch_creation_is_refused_and_its_same_origin_twin_commits() 
     let parent = base(&node, tip);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let server = BranchServer::start(node, &path, 4);
     let creation = create(format, "refs/heads/topic", parent);
     let sourced = |origin: &str, key: &str| {
@@ -729,7 +729,7 @@ fn a_directory_file_branch_conflict_is_refused_and_its_sibling_twin_commits() {
     let parent = base(&node, tip);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let server = BranchServer::start(node, &path, 4);
     accepted(&change(
         &server.client,

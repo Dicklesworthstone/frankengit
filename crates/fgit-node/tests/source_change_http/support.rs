@@ -1,7 +1,7 @@
 //! Test-only clients over the real node listener, reusing imported source
 //! fixtures. No substitute patch engine, candidate store or publication path.
 #[path = "../source_http/support.rs"]
-mod base;
+pub mod base;
 pub use base::{
     BINARY, BINARY_PATH, Endpoint, FOREIGN, LINK, OWNER, Reply, Scratch, TEXT, common, credentials,
     exchange, fixture, generation, hex, number, post, reopen, replace, request, row, status, text,
@@ -21,6 +21,7 @@ pub struct Server {
     worker: Option<JoinHandle<GitDaemonServerReceipt>>,
 }
 impl Server {
+    #[must_use]
     pub fn start(node: OneNode, path: &Path, count: usize, source: bool, receive: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Endpoint {
@@ -60,6 +61,7 @@ impl Server {
             worker: Some(worker),
         }
     }
+    #[must_use]
     pub fn finish(mut self) -> GitDaemonServerReceipt {
         self.worker.take().unwrap().join().unwrap()
     }
@@ -71,6 +73,7 @@ impl Drop for Server {
         }
     }
 }
+#[must_use]
 pub fn configure(node: &OneNode, path: &Path) -> String {
     let header = credentials(node, path);
     replace(
@@ -90,6 +93,7 @@ pub struct BinaryReply {
     pub head: String,
     pub body: Vec<u8>,
 }
+#[must_use]
 pub fn connect(client: &Endpoint) -> TcpStream {
     let socket = TcpStream::connect(client.address).unwrap();
     socket
@@ -100,6 +104,7 @@ pub fn connect(client: &Endpoint) -> TcpStream {
         .unwrap();
     socket
 }
+#[must_use]
 pub fn binary_exchange(client: &Endpoint, bytes: &[u8]) -> BinaryReply {
     let mut socket = connect(client);
     socket.write_all(bytes).unwrap();
@@ -136,6 +141,7 @@ fn part(name: &str, media: &str, bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"\r\n");
     out
 }
+#[must_use]
 pub fn change_bytes(
     client: &Endpoint,
     action: &str,
@@ -182,18 +188,21 @@ pub fn change_bytes(
         &wire,
     )
 }
+#[must_use]
 pub fn metadata(base: GitOid, message: &str) -> String {
     format!(
         "{}&expected_commit={base}&author=Editor+%3Ce%40example.invalid%3E&committer=Editor+%3Ce%40example.invalid%3E&timestamp=1&message={message}%0A",
         common(base.algorithm())
     )
 }
+#[must_use]
 pub fn candidate_form(base: GitOid, candidate: GitOid) -> String {
     format!(
         "{}&expected_commit={base}&candidate_commit={candidate}",
         common(base.algorithm())
     )
 }
+#[must_use]
 pub fn prepare(
     client: &Endpoint,
     base: GitOid,
@@ -220,6 +229,7 @@ pub struct Artifact {
     pub bundle: Vec<u8>,
     pub metadata: String,
 }
+#[must_use]
 pub fn extract(reply: &BinaryReply, format: GitHashAlgorithm) -> Artifact {
     assert_eq!(
         reply.status,
@@ -266,6 +276,7 @@ pub fn extract(reply: &BinaryReply, format: GitHashAlgorithm) -> Artifact {
         metadata,
     }
 }
+#[must_use]
 pub fn inspect(client: &Endpoint, base: GitOid, artifact: &Artifact) -> Reply {
     exchange(
         client,
@@ -281,6 +292,7 @@ pub fn inspect(client: &Endpoint, base: GitOid, artifact: &Artifact) -> Reply {
         true,
     )
 }
+#[must_use]
 pub fn apply(
     client: &Endpoint,
     base: GitOid,
@@ -302,6 +314,7 @@ pub fn apply(
         true,
     )
 }
+#[must_use]
 pub fn recover(client: &Endpoint, token: char, key: &str) -> Reply {
     exchange(
         client,
@@ -315,6 +328,7 @@ pub fn recover(client: &Endpoint, token: char, key: &str) -> Reply {
         true,
     )
 }
+#[must_use]
 pub fn blob(client: &Endpoint, format: GitHashAlgorithm, path: &[u8]) -> Reply {
     post(
         client,
@@ -328,6 +342,7 @@ pub fn committed(reply: &Reply) {
     status(reply, 200);
     assert!(reply.body.contains("\"outcome\":\"committed\""));
 }
+#[must_use]
 pub fn unhex(text: &str) -> Vec<u8> {
     assert_eq!(text.len() % 2, 0);
     (0..text.len())
@@ -335,6 +350,7 @@ pub fn unhex(text: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
         .collect()
 }
+#[must_use]
 pub fn patch() -> Vec<u8> {
     concat!("diff --git a/alpha.txt b/alpha.txt\n--- a/alpha.txt\n+++ b/alpha.txt\n@@ -1,2 +1,2 @@\n",
         "-Needle needle\r\n+Edited needle\r\n ababa\n",

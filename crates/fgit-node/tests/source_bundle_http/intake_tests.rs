@@ -101,7 +101,7 @@ fn source_bundle(root: &Scratch, format: GitHashAlgorithm) -> (Vec<u8>, GitOid, 
         DecisionOutcome::Committed { .. }
     ));
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, false);
     let reply = export(
         &server.client,
@@ -210,7 +210,7 @@ fn export_import_roundtrip_is_atomic_and_terminal_replay_survives_restart() {
             .block_on(node.materialize_admission_in(&node.request_context()))
             .unwrap();
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = WriteServer::start(node, &path, 2, true);
         let form = form(&bundle, format);
         let first = send(&server, "import", "whole-transfer", &form, &bundle, false);
@@ -276,7 +276,7 @@ fn one_existing_destination_ref_refuses_the_whole_import_without_a_new_ref_prefi
     let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
     let before = refs(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = WriteServer::start(node, &path, 2, true);
     let form = form(&bundle, GitHashAlgorithm::Sha1);
     let refused = send(&server, "import", "collision", &form, &bundle, false);
@@ -303,7 +303,7 @@ fn mapped_fetch_selects_only_named_objects_fast_forwards_and_preserves_old_repla
         let config = root.config(format);
         let node = empty(&root, format);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = WriteServer::start(node, &path, 1, true);
         let initial = mapped(&bundle, format, "refs/heads/base", None);
         let first = send(&server, "fetch", "fetch-base", &initial, &bundle, false);
@@ -356,7 +356,7 @@ fn malformed_uploads_artifact_mismatch_and_read_only_credentials_do_not_publish(
     let node = empty(&root, GitHashAlgorithm::Sha1);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = WriteServer::start(node, &path, 6, true);
     let form = form(&bundle, GitHashAlgorithm::Sha1);
     for (token, key, expected) in [
@@ -419,7 +419,7 @@ fn disconnect_after_publication_recovers_the_original_transaction_without_duplic
     let config = root.config(GitHashAlgorithm::Sha1);
     let node = empty(&root, GitHashAlgorithm::Sha1);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let form = form(&bundle, GitHashAlgorithm::Sha1);
     let server = WriteServer::start(node, &path, 1, true);
     let bytes = upload(
@@ -475,7 +475,7 @@ fn matching_transport_digest_cannot_admit_a_corrupt_pack_and_a_valid_retry_still
         let node = empty(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = WriteServer::start(node, &path, 1, true);
         let mut corrupt = bundle.clone();
         *corrupt.last_mut().unwrap() ^= 1;
@@ -526,7 +526,7 @@ fn mapped_fetch_above_sixty_four_refs_is_atomic_and_replays_after_restart() {
         let node = empty(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let mut command = form(&bundle, format);
         for i in 0..65 {
             let _ = std::fmt::Write::write_fmt(

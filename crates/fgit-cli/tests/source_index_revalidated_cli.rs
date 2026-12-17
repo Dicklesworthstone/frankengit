@@ -2,7 +2,7 @@
 //! Invoke the actual fg executable against native imported objects and persisted
 //! index generations. HTTP mutations use the existing production-listener fixture.
 #[path = "../../fgit-node/tests/source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_node::OneNode;
 use fgit_node::source_retrieval::current_index::{
@@ -85,7 +85,7 @@ fn generation_token(activation: &GenerationActivation) -> String {
 fn open_issue(root: &Scratch, format: GitHashAlgorithm) {
     let node = reopen(&root.config(format));
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let bytes = b"expected_version=0&title=CLI+metadata+write&body=";
     let response = exchange(

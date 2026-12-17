@@ -3,7 +3,7 @@
 //! reopened embedded storage. The inbox never substitutes for PR authorization.
 
 #[path = "review_merge_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_types::GitHashAlgorithm;
@@ -365,7 +365,7 @@ fn pull_notifications_require_pull_and_review_disclosure_and_an_independent_pref
         403,
     );
     status(&get(&server.client, "/ui/pull-notifications/", 'e'), 404);
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&configuration);
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();

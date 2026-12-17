@@ -2,9 +2,9 @@
 #![cfg(target_os = "linux")]
 //! Real pre-merge execution and durable output export, without candidate admission.
 #[path = "trusted_candidate_workflow/support.rs"]
-mod candidate;
+pub mod candidate;
 #[path = "trusted_merge_workflow/support.rs"]
-mod merge;
+pub mod merge;
 use fgit_crypto::sha256_digest;
 use fgit_node::{
     TRUSTED_WORKFLOW_ARTIFACT_TRUST, TrustedWorkflowArtifactConfig as Config,

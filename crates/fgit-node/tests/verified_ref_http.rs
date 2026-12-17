@@ -4,7 +4,7 @@
 
 #[allow(dead_code)]
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -98,7 +98,7 @@ fn tcp_presence_and_absence_are_proofs_only_after_authentication_and_exact_head_
         let (expected, trusted) = pin(&node);
         let before = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 9, true, false);
         for (name, present) in [
             (b"refs/heads/main".as_slice(), true),
@@ -178,7 +178,7 @@ fn tcp_presence_and_absence_are_proofs_only_after_authentication_and_exact_head_
             &hex(b"refs/heads/main").to_ascii_uppercase(),
         );
         assert_eq!(get(&server.client, &noncanonical, 'a', "", "GET").0, 400);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),
@@ -197,7 +197,7 @@ fn disabled_source_and_legacy_layout_refuse_without_migration_or_a_proof() {
         let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
         let (expected, _) = pin(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 1, enabled, false);
         let (status, _, bytes) = get(
             &server.client,
@@ -208,6 +208,6 @@ fn disabled_source_and_legacy_layout_refuse_without_migration_or_a_proof() {
         );
         assert_eq!(status, if enabled { 409 } else { 403 });
         assert!(decode_verified_read_envelope(&bytes, Default::default()).is_err());
-        server.finish();
+        let _ = server.finish();
     }
 }

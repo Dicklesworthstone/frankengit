@@ -7,6 +7,7 @@ use fgit_forge::event::pull_request::PullRequestData;
 use fgit_forge::event::review::CandidateBinding;
 use fgit_types::PolicyEpoch;
 
+#[must_use]
 pub fn common_parts(
     data: &PullRequestData,
     binding: CandidateBinding,
@@ -25,6 +26,7 @@ pub fn common_parts(
     )
 }
 
+#[must_use]
 pub fn review_form_parts(
     data: &PullRequestData,
     binding: CandidateBinding,
@@ -35,6 +37,7 @@ pub fn review_form_parts(
         + &format!("&expected_version={version}&reason=Reviewed+exact+candidate")
 }
 
+#[must_use]
 pub fn mutation_bytes(
     endpoint: &Endpoint,
     action: &str,
@@ -86,6 +89,7 @@ pub fn mutation_bytes(
     )
 }
 
+#[must_use]
 pub fn send(
     endpoint: &Endpoint,
     action: &str,

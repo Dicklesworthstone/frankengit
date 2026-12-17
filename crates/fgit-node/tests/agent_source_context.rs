@@ -5,7 +5,7 @@ mod native_tasks;
 #[path = "agent_source_context/ranked.rs"]
 mod ranked;
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_agent::{
     AuthorityReadReceipt, ClassSet, ContextControl, IntentRun, LogicalTime, OperationClass, RunId,

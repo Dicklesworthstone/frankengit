@@ -2,7 +2,7 @@
 //! the node's production importer; no alternate HTTP or authority server exists.
 
 #[path = "wire.rs"]
-mod wire;
+pub mod wire;
 pub use wire::*;
 
 use std::fmt::Write as _;
@@ -22,6 +22,7 @@ pub const OWNER: PrincipalId = PrincipalId::from_bytes([0x42; 16]);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct Scratch(pub PathBuf);
 impl Scratch {
+    #[must_use]
     pub fn new() -> Self {
         // This file is compiled into several modules of one test binary
         // (queue_landing_http includes it via support::base, rebase and
@@ -40,6 +41,7 @@ impl Scratch {
             }
         }
     }
+    #[must_use]
     pub fn config(&self, format: GitHashAlgorithm) -> NodeConfig {
         NodeConfig::new(
             self.0.join("node"),
@@ -53,11 +55,17 @@ impl Scratch {
         )
     }
 }
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+#[must_use]
 pub fn reopen(config: &NodeConfig) -> OneNode {
     let mut node = OneNode::open_existing(config.clone()).unwrap();
     let head = node
@@ -68,6 +76,7 @@ pub fn reopen(config: &NodeConfig) -> OneNode {
         .unwrap();
     node
 }
+#[must_use]
 pub fn generation(node: &OneNode) -> u64 {
     node.runtime()
         .block_on(node.authenticate_authority_head())
@@ -111,6 +120,7 @@ fn commit(tree: GitOid, parent: Option<GitOid>, message: &str) -> Vec<u8> {
     body.push('\n');
     body.into_bytes()
 }
+#[must_use]
 pub fn fixture(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, PullRequestData) {
     let (mut node, _) = OneNode::init(root.config(format)).unwrap();
     let head = node
@@ -170,6 +180,7 @@ pub fn fixture(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, PullReques
         },
     )
 }
+#[must_use]
 pub fn form(data: &PullRequestData, version: u64) -> String {
     format!(
         "expected_version={version}&object_format={}&source_ref={}&target_ref={}&source_tip={}&target_tip={}&title={}&body={}",

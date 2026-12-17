@@ -2,7 +2,7 @@
 //! Production HTTP -> verified native line ancestry -> embedded authority.
 //! The transport must not widen a selected line range or create a transaction.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -38,7 +38,7 @@ fn blame_returns_exact_requested_lines_and_origin_records_in_both_formats_after_
         assert_eq!(direct.origins.len(), 1);
         assert!(direct.lines.iter().all(|line| line.origin_commit == main));
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 12, true, false);
         let query = format!("{}&path_hex={}", common(format), hex(b"alpha.txt"));
         let full = post(&server.client, "blame", 'a', &query, false); // 1
@@ -260,7 +260,7 @@ fn blame_ranges_cannot_mix_snapshots_across_an_intervening_authority_write() {
     let (node, main) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 5, true, true);
     let query = format!("{}&path_hex={}", common(format), hex(b"alpha.txt"));
     let first = post(

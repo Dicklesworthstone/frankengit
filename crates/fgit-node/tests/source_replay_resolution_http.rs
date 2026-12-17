@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Native conflict reproduction and exact resolution through the real listener.
 #[path = "source_replay_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::GitHashAlgorithm;
 use support::*;
@@ -76,7 +76,7 @@ fn all_side_choices_and_deletion_use_the_exact_replay_triple_without_publication
         let (node, data) = non_clean_fixture(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = SourceServer::start(node, &path, 12);
         let command = form(
             &data.target_ref,
@@ -165,7 +165,7 @@ fn empty_and_binary_file_resolutions_survive_inspection_explicit_apply_and_resta
         let (node, data) = non_clean_fixture(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = SourceServer::start(node, &path, 8);
         let command = form(
             &data.target_ref,
@@ -306,7 +306,7 @@ fn stale_ambiguous_extra_and_unscoped_resolutions_refuse_without_staging() {
         let (node, data) = non_clean_fixture(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = SourceServer::start(node, &path, 16);
         let command = form(
             &data.target_ref,

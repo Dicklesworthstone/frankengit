@@ -106,7 +106,7 @@ fn zip_http_preserves_native_source_and_unix_modes_deterministically_after_resta
         let (node, commit, tree) = safe_fixture_with_name(&root, format, binary_name);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 4, true, false);
         let form = common(format) + "&archive_format=zip";
         let first = archive(&server.client, 'a', &form, false);
@@ -201,7 +201,7 @@ fn zip_refuses_lossy_names_and_unsupported_formats_but_preserves_safe_subtrees()
         let (node, commit, _) = safe_fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 10, true, false);
         let base = common(format);
         let zip = base.clone() + "&archive_format=zip";
@@ -269,7 +269,7 @@ fn zip_exports_long_utf8_names_that_ustar_cannot_represent_without_extensions() 
         let name = vec![b'b'; 180];
         let (node, _, _) = safe_fixture_with_name(&root, format, &name);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 2, true, false);
         archive(&server.client, 'a', &common(format), false)
             .error(409, "source_archive_profile_refused");

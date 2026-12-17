@@ -144,7 +144,7 @@ fn protected_source_tip_is_inspected_and_approved_before_http_fast_forward_and_r
             .closure()
             .clone();
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 4, true, false);
         open(&server.client, &candidate); // 1
         let command = fast_forward_form(&candidate);

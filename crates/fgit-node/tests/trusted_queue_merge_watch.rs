@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Real canonical queue selection, exact-candidate CI and retained execution custody.
 #[path = "trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 #[path = "trusted_queue_merge_watch/automatic_landing.rs"]

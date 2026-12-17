@@ -1,7 +1,7 @@
 //! Whole-result expectations are computed from fixture intent, not the reply.
 #![forbid(unsafe_code)]
 #[path = "source_change_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::{GitHashAlgorithm, GitOid};
 use support::*;
@@ -66,7 +66,7 @@ fn complete_tree_pin_refuses_valid_extra_effect_and_returns_no_candidate() {
         let wanted = expected(format, "100644");
         let alternate = expected(format, "100755");
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let server = Server::start(node, &credentials, 6, true, true);
         let ordinary = extract(
             &prepare(&server.client, base, &patch(), "Result+intent", false),
@@ -93,7 +93,7 @@ fn complete_tree_pin_refuses_valid_extra_effect_and_returns_no_candidate() {
         mismatch(&pinned(&server.client, base, &extra, wanted));
         let permitted = extract(&pinned(&server.client, base, &extra, alternate), format);
         assert_eq!(permitted.bundle, unbound.bundle);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert!(node.read_git_object(bound.commit).is_err());

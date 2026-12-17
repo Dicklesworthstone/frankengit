@@ -6,7 +6,7 @@ mod fast_forward;
 #[path = "candidate_inspection_http/raw_refs.rs"]
 mod raw_refs;
 #[path = "candidate_inspection_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -190,7 +190,7 @@ fn inspected_result_is_not_the_source_diff_and_does_not_vote_or_stage_after_rest
         let stale = inspect(&server.client, &candidate, '9', false); // 7
         status(&stale, 409);
         assert!(stale.body.contains("inspection_subject_moved"));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 3);
         let selected = node
@@ -219,7 +219,7 @@ fn corrupt_mismatched_and_incomplete_uploads_never_disclose_a_partial_inspection
         open_local(&node, &candidate);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 9, true, false);
         let command = common(&candidate);
         let mut broken = candidate.bundle.clone();
@@ -349,7 +349,7 @@ fn corrupt_mismatched_and_incomplete_uploads_never_disclose_a_partial_inspection
         status(&inspect(&server.client, &candidate, 'd', false), 200); // 9
         assert!(!corrupt.body.contains("\"type\":\"candidate_inspection\""));
         assert!(!corrupt.body.contains("\"outcome_unknown\":true"));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         assert!(node.read_git_object(candidate.binding.commit).is_err());
@@ -364,10 +364,10 @@ fn inspection_scopes_are_not_unioned_and_authentication_precedes_continue() {
     let (node, _) = resolved(&root, GitHashAlgorithm::Sha1, TEXT);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let disabled = Server::start(node, &path, 1, false, false);
     status(&withheld(&disabled.client, 'd', "", 1024), 403);
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     let server = Server::start(node, &path, 8, true, false);
     for token in ['a', 'b', 'c', 'e', 'f'] {
@@ -398,7 +398,7 @@ fn binary_candidates_are_visible_changes_not_successful_empty_text_diffs() {
         open_local(&node, &candidate);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 1, true, false);
         let reply = inspect(&server.client, &candidate, 'd', false);
         status(&reply, 200);
@@ -406,7 +406,7 @@ fn binary_candidates_are_visible_changes_not_successful_empty_text_diffs() {
         assert!(reply.body.contains("\"body_included\":false"));
         assert!(!reply.body.contains("\"hunks\":[]"));
         assert!(reply.body.contains(&hex(PATH)));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         assert!(node.read_git_object(candidate.binding.commit).is_err());

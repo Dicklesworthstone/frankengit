@@ -72,7 +72,7 @@ fn exact_source_comments_survive_http_retries_metadata_changes_and_restart() {
         let config = root.config(format);
         let (node, data, blob) = source_fixture(&root, format);
         let credentials = root.0.join("credentials");
-        grants(&node, &credentials);
+        let _ = grants(&node, &credentials);
         let request = anchored_form(&data, blob);
         let server = Server::start(node, &credentials, 11, true, true);
         let client = &server.client;
@@ -192,7 +192,7 @@ fn exact_source_comments_survive_http_retries_metadata_changes_and_restart() {
         assert!(mixed.body.contains("\"discussion_version\":2"));
         assert_eq!(mixed.body.matches("\"anchor\":{").count(), 1);
         assert!(mixed.body.contains("Plain follow-up"));
-        server.finish();
+        let _ = server.finish();
 
         let node = reopen(&config);
         let page = node

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real PR diffs through the production listener and canonical PR/ref engines.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{
@@ -216,7 +216,7 @@ fn recorded_pr_diff_survives_close_branch_advance_delete_and_restart_in_both_for
         let (node, data) = pr_fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = PullServer::start(node, &path, 3, false);
         let query = format!("object_format={}", format.as_str());
         let original = diff(&server.client, 1, 'd', &query, false);

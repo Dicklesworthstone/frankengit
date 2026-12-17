@@ -2,7 +2,7 @@
 //! Native source edits and refresh through the actual node, TreeFS, index,
 //! file-backed authority and existing HTTP listener. No replacement searcher.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
@@ -219,7 +219,7 @@ fn refresh_after_forge_only_write_restores_http_queries_without_reading_source_b
     let first = build(&node, None);
     let original = query(&node, LexicalChannel::Content, b"needle");
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let body = b"expected_version=0&title=Refresh+source&body=";
     let result = exchange(

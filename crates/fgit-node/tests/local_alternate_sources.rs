@@ -5,7 +5,7 @@
 //! no foreign Git process or replacement importer participates in these tests.
 
 #[path = "import_pack_reuse/support.rs"]
-mod packed;
+pub mod packed;
 #[path = "local_alternate_sources/support.rs"]
 mod support;
 

@@ -2,7 +2,7 @@
 //! Real authenticated TCP requests, native authority and persisted source index.
 //! No packet, search result, source provider or credential service is mocked.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_node::source_retrieval::agent_context::document::{
     AgentContextDocumentError, AgentContextRequest, read_agent_context_in,
@@ -87,7 +87,7 @@ fn http_ranked_agent_context_selects_cross_channel_evidence_under_the_same_crede
         index(&node);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 6, true, false);
         let input = format!(
             "{}&term_hex=6e6573746564&context_max_files=1",
@@ -198,7 +198,7 @@ fn http_agent_packet_binds_credential_authority_and_exact_untrusted_native_bytes
         let before = generation(&node);
         let incarnation = node.repository_incarnation_id().to_string();
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 6, true, false);
         let input = form(format);
         let first = post(&server.client, "agent-context", 'a', &input, false);

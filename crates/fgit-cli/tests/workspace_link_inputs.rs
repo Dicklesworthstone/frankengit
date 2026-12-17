@@ -3,7 +3,7 @@
 //! Real command execution, candidate custody and recovery for selected file links.
 
 #[path = "../../fgit-node/tests/source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_crypto::sha256_digest;
 use fgit_node::{NodeConfig, WorkspaceInputSharing, WorkspaceSymlinkInputs};

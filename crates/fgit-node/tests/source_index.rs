@@ -4,7 +4,7 @@
 #[path = "source_index/omissions.rs"]
 mod omissions;
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{
     IndexError, IndexedLexicalReport, LexicalChannel, LexicalQuery, LexicalQueryLimits,
@@ -365,7 +365,7 @@ fn forge_write_invalidates_old_index_even_when_the_git_commit_has_not_changed() 
     let (node, commit) = fixture(&root, GitHashAlgorithm::Sha1);
     let first = build(&node, None);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let body = b"expected_version=0&title=Indexed+source+changed&body=";
     let written = exchange(

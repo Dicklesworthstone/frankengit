@@ -1,7 +1,7 @@
 //! Native fixture and HTTP client shared with the existing PR/review campaigns.
 #[path = "../review_merge_http/support.rs"]
-mod base;
-pub use base::*;
+pub mod review;
+pub use review::*;
 
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::GitObjectKind;
@@ -18,6 +18,7 @@ use fgit_pack::{
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, PolicyEpoch, RepositoryIncarnationId};
 use std::path::Path;
 
+#[must_use]
 pub fn initialized(
     root: &Scratch,
     format: GitHashAlgorithm,
@@ -181,10 +182,12 @@ fn bundle(node: &OneNode, source: GitOid, target: GitOid) -> Vec<u8> {
     bytes
 }
 
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[must_use]
 pub fn queue_credentials(node: &OneNode, path: &Path, scope: &str) -> String {
     let binding = header(node).replace("credentials-v1", "credentials-v2");
     write_credentials(path, &binding, scope);
@@ -212,6 +215,7 @@ pub fn write_credentials(path: &Path, binding: &str, scope: &str) {
     );
 }
 
+#[must_use]
 pub fn landing_form(candidate: &Candidate, incarnation: RepositoryIncarnationId) -> String {
     format!(
         "expected_incarnation={incarnation}&object_format={}&expected_version=2&expected_policy_epoch={}&pull_request=1&expected_pull_request_version=1&source_ref={}&target_ref={}&expected_source_tip={}&expected_target_tip={}",
@@ -224,6 +228,7 @@ pub fn landing_form(candidate: &Candidate, incarnation: RepositoryIncarnationId)
     )
 }
 
+#[must_use]
 pub fn queue_wire(
     endpoint: &Endpoint,
     action: &str,
@@ -259,6 +264,7 @@ pub fn queue_wire(
     )
 }
 
+#[must_use]
 pub fn queue_post(
     endpoint: &Endpoint,
     action: &str,

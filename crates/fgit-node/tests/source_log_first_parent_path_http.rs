@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Path-bound recent history through the production authenticated listener.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_forge::history::first_parent::path::FirstParentPathCursor;
@@ -15,7 +15,7 @@ fn native_path_cursor_pages_pin_bytes_ref_and_head_and_survive_reopen() {
         let (node, main) = fixture(&root, format);
         let before = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 9, true, false);
         let query = format!(
             "{}&first_parent=true&path_hex={}&limit=1",

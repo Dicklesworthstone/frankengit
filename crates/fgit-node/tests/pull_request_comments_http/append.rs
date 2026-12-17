@@ -30,7 +30,7 @@ fn append_comments_preserve_grants_legacy_preconditions_and_original_retry_after
         let (node, data) = fixture(&root, format);
         native_open(&node, &data);
         let credentials = root.0.join("credentials");
-        grants(&node, &credentials);
+        let _ = grants(&node, &credentials);
         let server = Server::start(node, &credentials, 14, true, true);
         let client = &server.client;
         let body = append_form("Concurrent 🦀 <script>literal</script>\n%2f");

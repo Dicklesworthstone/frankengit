@@ -11,6 +11,7 @@ use fgit_crypto::sha256_digest;
 use fgit_node::OneNode;
 use fgit_types::PrincipalId;
 
+#[must_use]
 pub fn header(node: &OneNode) -> String {
     format!(
         "frankengit-http-credentials-v1 {} {} {}\n",
@@ -20,6 +21,7 @@ pub fn header(node: &OneNode) -> String {
     )
 }
 
+#[must_use]
 pub fn row(token: char, principal: PrincipalId, scopes: &str) -> String {
     let token = token.to_string().repeat(64);
     let digest: String = sha256_digest(token.as_bytes())
@@ -46,6 +48,7 @@ pub struct Endpoint {
     pub route: String,
 }
 
+#[must_use]
 pub fn connection(endpoint: &Endpoint) -> TcpStream {
     let socket = TcpStream::connect(endpoint.address).unwrap();
     socket
@@ -57,6 +60,7 @@ pub fn connection(endpoint: &Endpoint) -> TcpStream {
     socket
 }
 
+#[must_use]
 pub fn request(
     endpoint: &Endpoint,
     method: &str,
@@ -82,6 +86,7 @@ pub struct Reply {
     pub raw: String,
 }
 
+#[must_use]
 pub fn exchange(endpoint: &Endpoint, bytes: &[u8], half_close: bool) -> Reply {
     let mut socket = connection(endpoint);
     socket.write_all(bytes).unwrap();
@@ -112,6 +117,7 @@ pub fn exchange(endpoint: &Endpoint, bytes: &[u8], half_close: bool) -> Reply {
     }
 }
 
+#[must_use]
 pub fn encode(bytes: &[u8]) -> String {
     bytes
         .iter()

@@ -2,7 +2,7 @@
 //! Atomic multi-branch HTTP requests use actual TCP and native publication.
 //! Reuse the source API's imported native-object fixture and HTTP client.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_node::{GitDaemonServerLimits, GitDaemonServerReceipt, OneNode};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName};
 use std::net::TcpListener;
@@ -163,7 +163,7 @@ fn mixed_transaction_and_stale_refusal_are_atomic_and_retries_survive_restart() 
         let (node, tip) = fixture(&root, format);
         let parent = base(&node, tip);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = BranchServer::start(node, &path, 9);
         let creation = format!(
             "object_format={}&create={}:{parent}&create={}:{parent}",
@@ -223,7 +223,7 @@ fn mixed_transaction_and_stale_refusal_are_atomic_and_retries_survive_restart() 
             change(&server.client, "transaction", "stale", &stale, true),
             rejected
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         let generation_before = generation(&node);
         let server = BranchServer::start(node, &path, 3);
@@ -241,7 +241,7 @@ fn mixed_transaction_and_stale_refusal_are_atomic_and_retries_survive_restart() 
             change(&server.client, "transaction", "stale", &stale, false),
             rejected
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), generation_before);
         node.shutdown().unwrap();
@@ -255,7 +255,7 @@ fn racing_transactions_publish_one_whole_set_and_refuse_the_losing_set() {
         let config = root.config(format);
         let (node, tip) = fixture(&root, format);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = BranchServer::start(node, &path, 2);
         let barrier = Arc::new(Barrier::new(3));
         let mut workers = Vec::new();
@@ -278,7 +278,7 @@ fn racing_transactions_publish_one_whole_set_and_refuse_the_losing_set() {
         }
         barrier.wait();
         let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         let state = node
             .runtime()
@@ -383,7 +383,7 @@ fn transaction_authentication_revocation_and_deployment_ceiling_precede_body_int
     let recovered = recover(&server.client, 'c', "authorized");
     status(&recovered, 200);
     assert_eq!(text(&recovered.body, "tx_id"), text(&rotated.body, "tx_id"));
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     let disabled = Server::start(node, &path, 1, true, false);
     status(
@@ -401,7 +401,7 @@ fn transaction_authentication_revocation_and_deployment_ceiling_precede_body_int
         ),
         403,
     );
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     assert_eq!(
         node.runtime()
@@ -423,7 +423,7 @@ fn malformed_or_truncated_transaction_does_not_publish_a_valid_prefix() {
     let (node, tip) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let server = BranchServer::start(node, &path, 5);
     let body = format!(
         "object_format=sha1&create={}:{tip}",
@@ -463,7 +463,7 @@ fn malformed_or_truncated_transaction_does_not_publish_a_valid_prefix() {
         &body,
         false,
     ));
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before + 1);
     node.shutdown().unwrap();

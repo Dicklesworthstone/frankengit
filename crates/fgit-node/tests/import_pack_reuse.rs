@@ -4,7 +4,7 @@
 //! the ordinary deterministic compressed writer; every response is decoded too.
 
 #[path = "import_pack_reuse/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_node::LooseGitImportRefusal;

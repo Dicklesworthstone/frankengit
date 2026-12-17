@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Proposed changes execute before publication, not by importing a temporary ref.
 #[path = "trusted_candidate_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_runner::workflow::{JobOutcome, WorkflowLimits};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm};

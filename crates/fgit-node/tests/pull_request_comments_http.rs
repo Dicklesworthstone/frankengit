@@ -2,7 +2,7 @@
 //! Real persisted PR discussions through the node and bounded HTTP service.
 
 #[path = "pull_request_http/support.rs"]
-mod support;
+pub mod support;
 
 #[path = "pull_request_comments_http/source_anchors.rs"]
 mod source_anchors;
@@ -103,7 +103,7 @@ fn comments_have_independent_versions_exact_retries_pinned_pages_and_restart() {
         let config = root.config(format);
         let (node, data) = fixture(&root, format);
         let credentials = root.0.join("credentials");
-        grants(&node, &credentials);
+        let _ = grants(&node, &credentials);
         let server = Server::start(node, &credentials, 18, true, true);
         let client = &server.client;
         let original_text = "**Review** 🦀 <script>bad()</script>\nLiteral %2f \"quoted\"";
@@ -428,7 +428,7 @@ fn comments_preserve_gateway_ceiling_bearer_only_and_cross_origin_boundaries() {
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha1);
     native_open(&node, &data);
     let credentials = root.0.join("credentials");
-    grants(&node, &credentials);
+    let _ = grants(&node, &credentials);
     let body = comment_form(0, "Explicitly authorized comment");
     let disabled = Server::start(node, &credentials, 2, false, false);
     status(&get(&disabled.client, COMMENTS, 'a'), 403);

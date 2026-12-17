@@ -4,7 +4,7 @@
 
 #[allow(dead_code)]
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_authority::{
     ExpectedOld, IdempotencyKey, ProposedNew, RefCommand, authority_head_identity,

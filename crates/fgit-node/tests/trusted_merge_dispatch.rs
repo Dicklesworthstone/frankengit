@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Actual candidate validation, shared dispatch, fresh processes and custody.
 #[path = "trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::{event::NativeMerge, preparation::MergeCommitStyle};
 use fgit_node::{TrustedWorkflowArtifactConfig, TrustedWorkflowArtifactSelection};

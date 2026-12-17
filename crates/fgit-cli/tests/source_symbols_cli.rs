@@ -2,7 +2,7 @@
 //! Real fg processes over native imports and persisted symbol generations.
 //! The fixture is deliberately not a filesystem checkout or a mock searcher.
 #[path = "../../fgit-node/tests/source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};
@@ -189,7 +189,7 @@ fn with_name(args: &[String], name: &str) -> Vec<String> {
 fn open_issue(root: &Scratch, format: GitHashAlgorithm) {
     let node = reopen(&root.config(format));
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let bytes = b"expected_version=0&title=symbol+CLI+metadata+write&body=";
     let response = exchange(

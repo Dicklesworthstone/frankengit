@@ -4,7 +4,7 @@
 //! (frankengit-root-doctrine-x2mv.4.19 AC3).
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use std::fs;
 use std::path::Path;

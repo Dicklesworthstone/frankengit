@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #[path = "source_rebase_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_types::{GitHashAlgorithm, GitOid};
 use support::*;
 
@@ -52,7 +52,7 @@ fn multi_commit_rebase_is_read_only_until_explicit_atomic_apply_and_recovers_aft
         let (node, history) = fixture(&root, format, 0);
         require_credential_authentication(&node);
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let before = generation(&node);
         let form = prepare_form(&history);
         let server = SourceServer::start(node, &credentials, 3);
@@ -74,7 +74,7 @@ fn multi_commit_rebase_is_read_only_until_explicit_atomic_apply_and_recovers_aft
             &post_form(&server.client, "rebase/prepare", 'b', &form, false),
             403,
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert_eq!(tip(&node, b"refs/heads/topic"), history.source);
@@ -115,7 +115,7 @@ fn multi_commit_rebase_is_read_only_until_explicit_atomic_apply_and_recovers_aft
                 Some("rebase-series")
             )
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(tip(&node, b"refs/heads/topic"), candidate);
         assert_eq!(tip(&node, b"refs/heads/main"), history.onto);
@@ -160,7 +160,7 @@ fn multi_commit_rebase_is_read_only_until_explicit_atomic_apply_and_recovers_aft
         let stale = post_form(&server.client, "rebase/prepare", 'a', &form, false);
         status(&stale, 409);
         assert!(json(&stale).contains("rebase_tip_moved"));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before + 1);
         node.shutdown().unwrap();
@@ -241,7 +241,7 @@ fn stopped_series_resource_and_read_key_refusals_never_publish_or_claim_completi
             stop, again,
             "credential rotation does not change the pinned comparison"
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert_eq!(tip(&node, b"refs/heads/topic"), history.source);
@@ -255,7 +255,7 @@ fn empty_commit_policy_stop_drop_and_keep_has_an_executable_zero_commit_result()
         let root = Scratch::new();
         let (node, history) = fixture(&root, format, 2);
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let before = generation(&node);
         let form = prepare_form(&history);
         let server = SourceServer::start(node, &credentials, 4);
@@ -297,7 +297,7 @@ fn empty_commit_policy_stop_drop_and_keep_has_an_executable_zero_commit_result()
         );
         status(&applied, 200);
         assert!(json(&applied).contains("\"outcome\":\"committed\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before + 1);
         assert_eq!(tip(&node, b"refs/heads/topic"), history.onto);

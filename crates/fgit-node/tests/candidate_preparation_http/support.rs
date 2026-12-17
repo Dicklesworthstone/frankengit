@@ -1,6 +1,6 @@
 //! Test-only TCP client and native Git fixtures. No alternate serving engine.
 #[path = "../review_merge_http/support.rs"]
-mod review_http;
+pub mod review_http;
 pub use review_http::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
@@ -19,6 +19,7 @@ pub struct BinaryReply {
     pub head: String,
     pub body: Vec<u8>,
 }
+#[must_use]
 pub fn binary_exchange(endpoint: &Endpoint, bytes: &[u8], half_close: bool) -> BinaryReply {
     let mut socket = connection(endpoint);
     socket.write_all(bytes).unwrap();
@@ -56,6 +57,7 @@ pub fn binary_exchange(endpoint: &Endpoint, bytes: &[u8], half_close: bool) -> B
     );
     BinaryReply { status, head, body }
 }
+#[must_use]
 pub fn preparation_form(data: &PullRequestData, epoch: PolicyEpoch) -> String {
     format!(
         concat!(
@@ -71,6 +73,7 @@ pub fn preparation_form(data: &PullRequestData, epoch: PolicyEpoch) -> String {
         data.target_tip
     )
 }
+#[must_use]
 pub fn prepare_bytes(
     endpoint: &Endpoint,
     number: u64,
@@ -102,6 +105,7 @@ pub fn prepare_bytes(
         &wire,
     )
 }
+#[must_use]
 pub fn prepare(
     endpoint: &Endpoint,
     number: u64,
@@ -117,6 +121,7 @@ pub fn prepare(
 }
 // These readers inspect only fixed fixture scalar/hex fields, not arbitrary JSON.
 // Production response JSON and the external-client example use proper decoders.
+#[must_use]
 pub fn numeric(text: &str, key: &str) -> u64 {
     let prefix = format!("\"{key}\":");
     text.split_once(&prefix)
@@ -137,6 +142,7 @@ fn text<'a>(value: &'a str, key: &str) -> &'a str {
         .next()
         .unwrap()
 }
+#[must_use]
 pub fn extract(reply: &BinaryReply, data: PullRequestData) -> (Candidate, String) {
     assert_eq!(
         reply.status,
@@ -241,6 +247,7 @@ fn loose(
     fs::write(directory.join(&hex[2..]), encoded).unwrap();
     id
 }
+#[must_use]
 pub fn non_clean_fixture(
     root: &Scratch,
     format: GitHashAlgorithm,

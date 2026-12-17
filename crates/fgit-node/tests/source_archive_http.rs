@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 #[path = "source_archive_http/zip_tests.rs"]
 mod zip_tests;
@@ -276,7 +276,7 @@ fn complete_native_archives_preserve_bytes_and_modes_in_both_domains_and_after_r
         let (node, commit, tree) = safe_fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 3, true, false);
         let form = common(format);
         let first = archive(&server.client, 'a', &form, false);
@@ -368,7 +368,7 @@ fn unsafe_symlink_refuses_the_whole_export_without_hiding_its_safe_subtree() {
         let (node, _) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 2, true, false);
         let refused = archive(&server.client, 'a', &common(format), false);
         refused.error(409, "source_archive_profile_refused");
@@ -400,7 +400,7 @@ fn archive_authentication_precedes_body_intake_and_read_scope_never_grants_mutat
     let (node, _, _) = safe_fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, false, false);
     archive(&server.client, 'a', &common(format), false).error(403, "forbidden");
     assert_eq!(server.finish().accepted_sessions(), 1);
@@ -473,7 +473,7 @@ fn archive_head_preconditions_reject_intervening_forge_writes_and_wrong_commits(
     let format = GitHashAlgorithm::Sha256;
     let (node, commit, _) = safe_fixture(&root, format);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 5, true, true);
     let form = common(format);
     let first = archive(&server.client, 'a', &form, false);

@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Actual CLI subprocesses over real imported nodes and native candidate bundles.
 #[path = "../../fgit-node/tests/trusted_candidate_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::sha256_digest;
 use fgit_types::{GitHashAlgorithm, GitOid};
 use std::fs;

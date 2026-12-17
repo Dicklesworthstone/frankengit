@@ -5,7 +5,7 @@
 #[path = "pull_request_labels_http/addition.rs"]
 mod addition;
 #[path = "pull_request_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_types::GitHashAlgorithm;
 use support::*;
@@ -38,7 +38,7 @@ fn labels_preserve_content_versions_and_original_receipts_across_close_and_resta
         let config = root.config(format);
         let (node, data) = fixture(&root, format);
         let credentials = root.0.join("credentials");
-        grants(&node, &credentials);
+        let _ = grants(&node, &credentials);
         let server = Server::start(node, &credentials, 22, true, true);
         let client = &server.client;
         let original = "expected_version=0&label=triage&label=bug";
@@ -245,7 +245,7 @@ fn label_filters_run_before_page_limits_and_preserve_pinned_numeric_order() {
     let root = Scratch::new();
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha256);
     let credentials = root.0.join("credentials");
-    grants(&node, &credentials);
+    let _ = grants(&node, &credentials);
     let server = Server::start(node, &credentials, 11, true, false);
     let client = &server.client;
     for number in 1..=3 {

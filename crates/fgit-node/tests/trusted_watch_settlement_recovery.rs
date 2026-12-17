@@ -4,7 +4,7 @@
 //! The mutations below model crash prefixes or adversarial local corruption;
 //! they never manufacture successful executions or canonical check receipts.
 #[path = "trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::IdempotencyKey;

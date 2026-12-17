@@ -2,7 +2,7 @@
 //! Real HTTP -> native TreeFS/search -> embedded authority -> reopen. Byte
 //! offsets, snapshot pins and explicit partial results are checked independently.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -19,7 +19,7 @@ fn tree_and_file_pages_preserve_raw_bytes_modes_and_pins_after_reopen() {
         let (node, main) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 14, true, false);
         let query = common(format);
         let first = post(
@@ -201,7 +201,7 @@ fn literal_search_reports_overlap_binary_content_component_prefixes_and_real_tru
         let (node, _) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 10, true, false);
         let query = common(format);
         let needle = format!("{query}&needle_hex={}", hex(b"needle"));
@@ -425,7 +425,7 @@ fn current_head_pins_refuse_intervening_writes_and_read_credentials_rotate_after
         let absent = recover_read_sentinel(&server.client); // 10
         status(&absent, 200);
         assert!(absent.body.contains("\"state\":\"key_not_observed\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         replace(
@@ -486,7 +486,7 @@ fn deployment_credentials_and_complete_envelopes_gate_every_source_read() {
     let (node, _) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let query = common(format);
     let disabled = Server::start(node, &path, 2, false, false);
     status(&post(&disabled.client, "tree", 'a', &query, false), 403);

@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Actual fg subprocesses: merge preparation -> execution -> restart/no replay.
 #[path = "../../fgit-node/tests/trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::event::NativeMerge;
 use fgit_types::GitHashAlgorithm;
 use std::fs;

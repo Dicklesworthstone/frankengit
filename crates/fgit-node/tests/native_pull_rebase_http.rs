@@ -2,7 +2,7 @@
 //! Real TCP requests over imported native histories. In particular a protected
 //! file added and then removed by the series must still require its reviewer.
 #[path = "candidate_preparation_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::IdempotencyKey;

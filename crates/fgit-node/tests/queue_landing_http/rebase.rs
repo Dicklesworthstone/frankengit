@@ -1,7 +1,7 @@
 //! Real complete-series queue rebase over authenticated TCP, including durable
 //! original-outcome recovery and independently enforced network capabilities.
 #[path = "../queue_preparation_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_forge::event::queue::QueueAction;
@@ -259,7 +259,7 @@ fn complete_series_landing_requires_review_and_recovers_the_original_lost_respon
         let absent = lookup(&server.client, 'c', "lost-rebase");
         status(&absent, 200);
         assert!(absent.body.contains("key_not_observed"));
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before);
         unchanged(f.node(), &original, &candidate);
@@ -274,7 +274,7 @@ fn complete_series_landing_requires_review_and_recovers_the_original_lost_respon
             true,
         );
         refused_with(&denied, "EvidenceMissing");
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         unchanged(f.node(), &original, &candidate);
 
@@ -406,7 +406,7 @@ fn rebase_landing_enforces_independent_grants_and_live_target_ref_ceilings() {
         let disabled = withheld_landing(&server.client, 'c');
         status(&disabled, 403);
         assert!(!disabled.raw.contains("100 Continue"));
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before);
         unchanged(f.node(), &original_refs, &candidate);
@@ -518,7 +518,7 @@ fn queue_rebase_keeps_method_and_stale_queue_refusals_immutable_after_restart() 
             true,
         );
         refused_with(&stale, "EvidenceStale");
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before + 2);
         unchanged(f.node(), &original, &candidate);
@@ -575,7 +575,7 @@ fn queue_rebase_keeps_method_and_stale_queue_refusals_immutable_after_restart() 
             ),
             wrong
         );
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before + 3);
         landed(f.node(), &original, &candidate, &rewritten, tree);

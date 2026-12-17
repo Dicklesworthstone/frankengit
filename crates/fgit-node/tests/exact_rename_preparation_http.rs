@@ -2,7 +2,7 @@
 //! Real TCP preparation -> downloaded bundle -> independent review -> merge.
 //! The client never invokes the local preparation API or supplies a canned pack.
 #[path = "candidate_preparation_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -258,7 +258,7 @@ fn http_exact_rename_preserves_cross_directory_edits_modes_review_and_retry_afte
         let (node, data) = rename_fixture(&root, format, false);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 6, true, true);
         let command = open_and_command(&server, &data); // 1, 2
         let legacy = prepare(&server.client, 1, 'd', &command, false); // 3
@@ -377,7 +377,7 @@ fn http_divergent_renames_return_typed_conflict_without_fallback_or_path_disclos
         let (node, data) = rename_fixture(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 5, true, false);
         let command = open_and_command(&server, &data); // 1, 2
         // A permitted PathMergeV1 twin proves an implementation could return
@@ -414,7 +414,7 @@ fn http_profile_selection_cannot_bypass_credentials_subject_or_exact_body_rules(
     let (node, data) = rename_fixture(&root, GitHashAlgorithm::Sha1, false);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    configure(&node, &path);
+    let _ = configure(&node, &path);
     let server = Server::start(node, &path, 13, true, false);
     let command = open_and_command(&server, &data); // 1, 2
     for value in ["", "ort", "exact-renames-v2", "EXACT-RENAMES-V1"] {

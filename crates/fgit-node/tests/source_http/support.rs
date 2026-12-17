@@ -24,6 +24,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 pub struct Scratch(pub PathBuf);
 impl Scratch {
+    #[must_use]
     pub fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "fg-source-http-{}-{}",
@@ -33,6 +34,7 @@ impl Scratch {
         fs::create_dir(&path).unwrap();
         Self(path)
     }
+    #[must_use]
     pub fn config(&self, format: GitHashAlgorithm) -> NodeConfig {
         NodeConfig::new(
             self.0.join("node"),
@@ -46,11 +48,17 @@ impl Scratch {
         )
     }
 }
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+#[must_use]
 pub fn reopen(config: &NodeConfig) -> OneNode {
     let mut node = OneNode::open_existing(config.clone()).unwrap();
     let selected = node
@@ -61,6 +69,7 @@ pub fn reopen(config: &NodeConfig) -> OneNode {
         .unwrap();
     node
 }
+#[must_use]
 pub fn generation(node: &OneNode) -> u64 {
     node.runtime()
         .block_on(node.authenticate_authority_head())
@@ -69,6 +78,7 @@ pub fn generation(node: &OneNode) -> u64 {
         .generation()
         .get()
 }
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -105,9 +115,11 @@ fn loose(
     .unwrap();
     id
 }
+#[must_use]
 pub fn fixture(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, GitOid) {
     fixture_with_config(root, format, root.config(format))
 }
+#[must_use]
 pub fn fixture_with_config(
     root: &Scratch,
     format: GitHashAlgorithm,
@@ -115,6 +127,7 @@ pub fn fixture_with_config(
 ) -> (OneNode, GitOid) {
     fixture_with_text(root, format, config, TEXT)
 }
+#[must_use]
 pub fn fixture_with_text(
     root: &Scratch,
     format: GitHashAlgorithm,
@@ -123,6 +136,7 @@ pub fn fixture_with_text(
 ) -> (OneNode, GitOid) {
     fixture_with_text_and_link(root, format, config, text, LINK)
 }
+#[must_use]
 pub fn fixture_with_text_and_link(
     root: &Scratch,
     format: GitHashAlgorithm,
@@ -216,6 +230,7 @@ pub fn fixture_with_text_and_link(
     );
     (node, main)
 }
+#[must_use]
 pub fn row(token: char, principal: PrincipalId, scopes: &str) -> String {
     format!(
         "{} {principal} {scopes}\n",
@@ -232,6 +247,7 @@ pub fn replace(path: &Path, text: &str) {
     }
     fs::rename(next, path).unwrap();
 }
+#[must_use]
 pub fn credentials(node: &OneNode, path: &Path) -> String {
     let header = format!(
         "frankengit-http-credentials-v1 {} {} {}\n",
@@ -262,6 +278,7 @@ pub struct Server {
     worker: Option<JoinHandle<GitDaemonServerReceipt>>,
 }
 impl Server {
+    #[must_use]
     pub fn start(node: OneNode, path: &Path, count: usize, source: bool, issues: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Endpoint {
@@ -301,6 +318,7 @@ impl Server {
             worker: Some(worker),
         }
     }
+    #[must_use]
     pub fn finish(mut self) -> GitDaemonServerReceipt {
         self.worker.take().unwrap().join().unwrap()
     }
@@ -318,6 +336,7 @@ pub struct Reply {
     pub body: String,
     pub raw: String,
 }
+#[must_use]
 pub fn request(
     client: &Endpoint,
     suffix: &str,
@@ -334,6 +353,7 @@ pub fn request(
     bytes.extend_from_slice(body);
     bytes
 }
+#[must_use]
 pub fn exchange(client: &Endpoint, bytes: &[u8], half_close: bool) -> Reply {
     let mut socket = TcpStream::connect(client.address).unwrap();
     socket
@@ -369,6 +389,7 @@ pub fn exchange(client: &Endpoint, bytes: &[u8], half_close: bool) -> Reply {
         raw,
     }
 }
+#[must_use]
 pub fn post(client: &Endpoint, operation: &str, token: char, form: &str, chunked: bool) -> Reply {
     let (body, framing) = if chunked {
         let mut out = Vec::new();
@@ -397,12 +418,14 @@ pub fn post(client: &Endpoint, operation: &str, token: char, form: &str, chunked
         true,
     )
 }
+#[must_use]
 pub fn common(format: GitHashAlgorithm) -> String {
     format!("object_format={}&ref=refs/heads/main", format.as_str())
 }
 pub fn status(reply: &Reply, expected: u16) {
     assert_eq!(reply.status, expected, "{}", reply.raw);
 }
+#[must_use]
 pub fn text<'a>(json: &'a str, key: &str) -> &'a str {
     json.split_once(&format!("\"{key}\":\""))
         .unwrap()
@@ -411,9 +434,11 @@ pub fn text<'a>(json: &'a str, key: &str) -> &'a str {
         .next()
         .unwrap()
 }
+#[must_use]
 pub fn token(reply: &Reply) -> String {
     text(&reply.body, "snapshot_token").to_owned()
 }
+#[must_use]
 pub fn number(json: &str, key: &str) -> u64 {
     json.split_once(&format!("\"{key}\":"))
         .unwrap()

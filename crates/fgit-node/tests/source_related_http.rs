@@ -3,7 +3,7 @@
 //! Source objects, credential decisions, and authority state are persisted.
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -143,7 +143,7 @@ fn related_http_preserves_exact_witnesses_pins_and_independent_history_grants_af
         );
         let before = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 11, true, false);
         let query = format!("{}&path_hex={}", common(format), hex(b"alpha.txt"));
 

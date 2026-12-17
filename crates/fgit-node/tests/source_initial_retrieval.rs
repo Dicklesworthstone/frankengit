@@ -2,7 +2,7 @@
 //! Compose the real persistent index owners, actual native edits and storage
 //! reopen. These are not substitute searchers or metadata-only fixtures.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_symbols::{SymbolMatchMode, index as symbols};
 use fgit_node::{

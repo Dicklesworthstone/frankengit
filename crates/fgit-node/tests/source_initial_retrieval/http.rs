@@ -24,7 +24,7 @@ fn authenticated_initial_http_returns_one_vector_with_native_channels_and_shared
         let pins = build(&node, true);
         let canonical = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let input = form(format) + "&symbol_policy=required";
         let server = Server::start(node, &credentials_path, 14, true, false);
         let first = post(&server.client, "search-initial", 'a', &input, false);
@@ -186,7 +186,7 @@ fn optional_missing_symbols_are_explicit_and_never_trigger_http_index_maintenanc
     let pins = build(&node, false);
     let canonical = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 3, true, false);
     let input = form(format);
     let partial = post(&server.client, "search-initial", 'a', &input, false);
@@ -261,13 +261,13 @@ fn read_scope_revocation_and_disabled_source_service_apply_to_the_combined_endpo
         &post(&server.client, "search-initial", 'a', &form(format), false),
         401,
     );
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, false, false);
     status(
         &post(&server.client, "search-initial", 'a', &form(format), false),
         403,
     );
-    server.finish();
+    let _ = server.finish();
 }

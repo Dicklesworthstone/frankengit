@@ -2,7 +2,7 @@
 #![cfg(unix)]
 //! Actual canonical queue selection and unpublished native prefix artifacts.
 #[path = "queue_prefix_preparation/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id};

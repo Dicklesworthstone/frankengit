@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real fg subprocesses over persisted native authority, indexes and blobs.
 #[path = "../../fgit-node/tests/source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_cli::agent_context::{

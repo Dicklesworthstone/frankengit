@@ -1,6 +1,6 @@
 //! Real two-commit source histories, native rebase preparation and saved checks.
 #[path = "../trusted_merge_workflow/support.rs"]
-mod native;
+pub mod native;
 pub use native::*;
 
 use fgit_authority::{IdempotencyKey, TerminalOutcome};
@@ -31,6 +31,7 @@ pub const REVIEWER: PrincipalId = PrincipalId::from_bytes([0x74; 16]);
 pub const MERGER: PrincipalId = PrincipalId::from_bytes([0x75; 16]);
 pub type Published = (TxId, TerminalOutcome);
 
+#[must_use]
 pub fn session(principal: PrincipalId, key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(principal, IdempotencyKey::new(key.to_vec()).unwrap())
 }
@@ -50,6 +51,7 @@ pub struct Case {
     pub bundle: Vec<u8>,
 }
 impl Case {
+    #[must_use]
     pub fn new(format: GitHashAlgorithm) -> Self {
         let f = Fixture::new_rebase(format, WORKFLOW);
         let node = f.node();
@@ -124,6 +126,7 @@ impl Case {
             bundle: prepared.preparation.bundle.unwrap(),
         }
     }
+    #[must_use]
     pub const fn node(&self) -> &OneNode {
         self.f.node()
     }
@@ -147,6 +150,7 @@ impl Case {
             artifacts,
         ))
     }
+    #[must_use]
     pub fn record(&self, run: &TrustedWorkflowRun) -> CandidateWorkflowCheckRecord {
         let scope = run.check_journal_scope();
         let mut journal = run.open_check_journal(None, &|| true).unwrap();

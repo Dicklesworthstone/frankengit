@@ -18,6 +18,7 @@ pub struct Fixture {
     credentials: PathBuf,
 }
 impl Fixture {
+    #[must_use]
     pub fn new(format: GitHashAlgorithm, conflict: bool, queues: bool) -> Self {
         let (native, entries) = native::fixture(format, conflict);
         Self::from_native(native, entries, queues)
@@ -27,6 +28,7 @@ impl Fixture {
     /// tip. Two distinct canonical PRs may name one source, but a PR's source
     /// identity can never change (docs/PULL_REQUEST_RETARGET.md), so the alias
     /// is made at open time, never by retargeting PR 2 afterwards.
+    #[must_use]
     pub fn new_alias(format: GitHashAlgorithm, queues: bool) -> Self {
         let native = native::Fixture::new(format, native::WORKFLOW);
         let mut entries = Vec::new();
@@ -121,6 +123,7 @@ impl Fixture {
         )
     }
 
+    #[must_use]
     pub fn form(&self, entries: &[QueuePrefixEntry], version: u64, profile: &str) -> String {
         let first = &entries[0];
         let mut body = format!(
@@ -159,21 +162,26 @@ impl Fixture {
     }
 }
 
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+#[must_use]
 pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.object().unwrap().get(key).unwrap()
 }
+#[must_use]
 pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
+#[must_use]
 pub fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     let Value::Array(values) = field(value, key) else {
         panic!("expected array {key}")
     };
     values
 }
+#[must_use]
 pub fn replace_field(body: &str, name: &str, value: &str) -> String {
     let prefix = format!("{name}=");
     let mut found = false;
@@ -194,6 +202,7 @@ pub fn replace_field(body: &str, name: &str, value: &str) -> String {
     changed
 }
 
+#[must_use]
 pub fn send(client: &http::Endpoint, body: &str, chunked: bool) -> http::BinaryReply {
     let (wire, framing) = if chunked {
         let mut wire = Vec::new();
@@ -224,6 +233,7 @@ pub fn send(client: &http::Endpoint, body: &str, chunked: bool) -> http::BinaryR
     )
 }
 
+#[must_use]
 pub fn withheld(
     client: &http::Endpoint,
     token: char,
@@ -246,6 +256,7 @@ pub fn withheld(
     )
 }
 
+#[must_use]
 pub fn extract(reply: &http::BinaryReply) -> (Value, Vec<u8>) {
     assert_eq!(
         reply.status,
@@ -321,6 +332,7 @@ pub fn read_only(value: &Value) {
     assert!(!value.object().unwrap().contains_key("landing"));
 }
 
+#[must_use]
 pub fn large_message() -> Vec<u8> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut state = 0x2b98_06fe_537a_c421_u64;

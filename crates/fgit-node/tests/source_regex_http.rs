@@ -2,7 +2,7 @@
 //! Native byte-regex source queries through imported SHA-1/SHA-256 objects,
 //! embedded authority, scoped TreeFS reads, authenticated HTTP and reopen.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
 use fgit_crypto::{GitHashAlgorithm as Algorithm, GitObjectKind, Sha1, Sha256, git_object_id};
 use fgit_forge::source_search::regex::{MAX_REGEX_STEPS, RegexQuery, RegexSearchReport};
@@ -232,7 +232,7 @@ fn real_http_supports_both_framings_line_anchors_and_binary_patterns_without_pub
         let q = query(br"\bneedle\b", SearchCase::AsciiInsensitive, &[]);
         let native = local(&node, &q, SearchLimits::default()).unwrap();
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 5, true, false);
         let input = form(format, br"\bneedle\b") + "&case=ascii-insensitive";
         let first = post(&server.client, "search-regex", 'a', &input, false);
@@ -319,7 +319,7 @@ fn authenticated_http_refuses_unsupported_patterns_limits_and_non_read_grants() 
     let (node, _) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 8, true, false);
     status(
         &post(
@@ -432,7 +432,7 @@ fn regex_head_pins_refuse_intervening_forge_writes_even_when_git_commit_is_uncha
     let (node, commit) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 5, true, true);
     let input = form(format, b"needle");
     let first = post(&server.client, "search-regex", 'a', &input, false);
@@ -561,7 +561,7 @@ fn long_source_spans_empty_physical_lines_and_missing_final_lf_survive_native_ht
                 .all(|c| matches!(c.terminal.outcome, DecisionOutcome::Committed { .. }))
         );
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 2, true, false);
         let matched = post(
             &server.client,

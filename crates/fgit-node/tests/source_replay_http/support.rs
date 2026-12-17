@@ -1,7 +1,7 @@
 //! Real imported replay histories and the existing TCP client. The production
 //! source gateway performs all preparation, inspection and durable admission.
 #[path = "../candidate_preparation_http/support.rs"]
-mod common;
+pub mod common;
 pub use common::{
     BinaryReply, Endpoint, OWNER, Scratch, binary_exchange, encode, generation, header,
     non_clean_fixture, numeric, reopen, replace, request, row,
@@ -20,6 +20,7 @@ pub struct SourceServer {
     worker: Option<JoinHandle<GitDaemonServerReceipt>>,
 }
 impl SourceServer {
+    #[must_use]
     pub fn start(node: OneNode, credentials: &Path, count: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Endpoint {
@@ -46,6 +47,7 @@ impl SourceServer {
             worker: Some(worker),
         }
     }
+    #[must_use]
     pub fn finish(mut self) -> GitDaemonServerReceipt {
         self.worker.take().unwrap().join().unwrap()
     }
@@ -57,6 +59,7 @@ impl Drop for SourceServer {
         }
     }
 }
+#[must_use]
 pub fn configure(node: &OneNode, path: &Path) -> String {
     let value = header(node);
     replace(
@@ -67,9 +70,11 @@ pub fn configure(node: &OneNode, path: &Path) -> String {
     );
     value
 }
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+#[must_use]
 pub fn form(
     target: &RefName,
     source: &RefName,
@@ -84,6 +89,7 @@ pub fn form(
         hex(source.as_bytes())
     )
 }
+#[must_use]
 pub fn post_form(
     endpoint: &Endpoint,
     action: &str,
@@ -119,6 +125,7 @@ pub fn post_form(
         true,
     )
 }
+#[must_use]
 pub fn multipart(
     endpoint: &Endpoint,
     action: &str,
@@ -162,9 +169,11 @@ pub fn status(reply: &BinaryReply, expected: u16) {
         String::from_utf8_lossy(&reply.body)
     );
 }
+#[must_use]
 pub fn json(reply: &BinaryReply) -> &str {
     std::str::from_utf8(&reply.body).unwrap()
 }
+#[must_use]
 pub fn field<'a>(text: &'a str, key: &str) -> &'a str {
     text.split_once(&format!("\"{key}\":\""))
         .unwrap()
@@ -173,6 +182,7 @@ pub fn field<'a>(text: &'a str, key: &str) -> &'a str {
         .next()
         .unwrap()
 }
+#[must_use]
 pub fn extract_candidate(reply: &BinaryReply) -> (String, Vec<u8>) {
     status(reply, 200);
     let media = reply

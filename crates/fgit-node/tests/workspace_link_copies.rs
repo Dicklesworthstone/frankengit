@@ -4,7 +4,7 @@
 
 #[allow(dead_code)]
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_git_object::{AcceptanceProfile, ParseLimits, parse_tree};

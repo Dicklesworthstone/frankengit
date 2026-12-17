@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real authenticated HTTP -> native message search -> persisted authority.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::history::LogOptions;
 use fgit_types::{GitHashAlgorithm, RefName};
 use support::*;
@@ -25,7 +25,7 @@ fn literal_message_pages_filter_before_pagination_and_never_publish() {
             .unwrap();
         let base = &all.commits[1];
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 16, true, false);
         let query = common(format);
         let filtered = post(
@@ -217,7 +217,7 @@ fn sparse_first_parent_search_reports_work_and_resumes_from_the_same_literal_and
             .unwrap();
         let (tip, base) = (&all.commits[0], &all.commits[1]);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 9, true, false);
         let query = common(format) + "&first_parent=true&scan_limit=1&limit=1";
         let first = post(

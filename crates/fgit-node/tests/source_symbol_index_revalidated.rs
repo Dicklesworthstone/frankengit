@@ -2,7 +2,7 @@
 //! Native stored indexes, real metadata writes, reopen and TCP. Authored
 //! regressions; executing these requires the full repository Rust toolchain.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
@@ -136,12 +136,12 @@ fn comment(client: &Endpoint) -> Reply {
 }
 fn metadata(node: OneNode, root: &Scratch, format: GitHashAlgorithm) -> OneNode {
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let written = issue(&server.client);
     status(&written, 200);
     assert!(written.body.contains("\"outcome\":\"committed\""));
-    server.finish();
+    let _ = server.finish();
     reopen(&root.config(format))
 }
 
@@ -234,7 +234,7 @@ fn default_indexed_http_refuses_changed_source_until_each_index_is_refreshed() {
         );
         let canonical = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 4, true, false);
         let lexical_form = format!("{}&term_hex={}", common(format), hex(b"Thing"));
         let symbol_form = format!("{}&name_hex={}&match=prefix", common(format), hex(b"Thing"));

@@ -1,7 +1,7 @@
 //! Real prestart custody: a verified read-only node selects and prepares, but
 //! its ordinary receive gate refuses before scripts or a start fence exist.
 #[path = "../trusted_merge_workflow/support.rs"]
-mod base;
+pub mod base;
 pub use base::*;
 
 use fgit_authority::IdempotencyKey;
@@ -38,12 +38,15 @@ impl Mode {
         }
     }
 }
+#[must_use]
 pub fn ci_ref() -> RefName {
     RefName::try_new(b"refs/heads/ci/recovery").unwrap()
 }
+#[must_use]
 pub fn inputs() -> Vec<Vec<u8>> {
     vec![b"ci".to_vec(), b"left".to_vec(), b"right".to_vec()]
 }
+#[must_use]
 pub fn metadata() -> MergeMetadata {
     MergeMetadata {
         author: "CI <ci@example.test>".into(),
@@ -52,6 +55,7 @@ pub fn metadata() -> MergeMetadata {
         message: b"Recover original candidate\n".to_vec(),
     }
 }
+#[must_use]
 pub fn config() -> PullRequestMergeWatchConfig {
     PullRequestMergeWatchConfig::try_new(
         ci_ref(),
@@ -62,18 +66,23 @@ pub fn config() -> PullRequestMergeWatchConfig {
     )
     .unwrap()
 }
+#[must_use]
 pub fn session(key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(OWNER, IdempotencyKey::new(key.to_vec()).unwrap())
 }
+#[must_use]
 pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.object().unwrap().get(key).unwrap()
 }
+#[must_use]
 pub fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
+#[must_use]
 pub fn json(bytes: &[u8]) -> Value {
     json::parse(bytes).unwrap()
 }
+#[must_use]
 pub fn unhex(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2));
     text.as_bytes()
@@ -315,6 +324,7 @@ pub struct Publication {
     pub(super) lines: Vec<String>,
     pub(super) json: String,
 }
+#[must_use]
 pub fn publish(f: &Fixture, mode: Mode) -> Publication {
     let node = f.node();
     let request = node.request_context();

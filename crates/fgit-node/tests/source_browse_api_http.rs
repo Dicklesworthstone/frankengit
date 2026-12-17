@@ -9,7 +9,7 @@
 //! SHA-1 and SHA-256 native formats.
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_types::GitHashAlgorithm;
@@ -57,7 +57,7 @@ fn commit_diff_whole_tree_last_changes_and_commit_range_work_end_to_end() {
         let (node, main) = fixture(&root, format);
         let before_gen = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
 
         // 26 HTTP sessions across all 4 endpoints + negative twins.
         let server = Server::start(node, &credentials_path, 26, true, false);
@@ -488,7 +488,7 @@ fn last_changes_budget_boundary_paginates_over_http_across_windows() {
         assert_eq!(imported.commands.len(), 1);
 
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         // Budget 120 tree entries:
         //   window 1: commits 9, 8, 7 (60 + 30 + 30 = 120)
         //   window 2: commits 6, 5, 4 (60 + 30 + 30 = 120)
@@ -560,7 +560,7 @@ fn hidden_ref_and_unreachable_commits_are_never_disclosed_by_source_browse_apis(
         let config = root.config(format);
         let (node, main) = fixture(&root, format);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         node.shutdown().unwrap();
 
         // Publish a canonical stored HiddenRefPolicyBody hiding refs/heads/main.
@@ -699,7 +699,7 @@ fn batch_blobs_and_commit_diffs_paginate_and_enforce_bounds_in_sha1_and_sha256()
         let root = Scratch::new();
         let (node, main) = fixture(&root, format);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
 
         // 13 HTTP sessions across blobs + commit-diffs positive, pagination, and negative checks.
         let server = Server::start(node, &credentials_path, 13, true, false);

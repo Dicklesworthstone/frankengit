@@ -2,7 +2,7 @@
 //! End-to-end source editing through real HTTP/native objects/authority.
 //! Preparation never invokes a local planner in place of the remote endpoint.
 #[path = "source_change_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -61,7 +61,7 @@ fn remote_multi_file_patch_inspects_and_publishes_exactly_once_after_restart() {
         require_credential_authentication(&node);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 4, true, true);
         let original_file = blob(&server.client, format, b"alpha.txt"); // 1
         status(&original_file, 200);
@@ -161,7 +161,7 @@ fn competing_remote_edits_keep_expected_old_and_stable_terminal_retries() {
         let (node, base) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 2, true, true);
         let left = extract(
             &prepare(&server.client, base, &patch(), "Left+editor", false),
@@ -181,7 +181,7 @@ fn competing_remote_edits_keep_expected_old_and_stable_terminal_retries() {
             format,
         );
         assert_ne!(left.commit, right.commit);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         let server = Server::start(node, &path, 8, true, true);
@@ -276,7 +276,7 @@ fn source_reads_and_writes_keep_independent_gates_and_refuse_partial_inputs() {
     let (node, base) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    configure(&node, &path);
+    let _ = configure(&node, &path);
     let disabled = Server::start(node, &path, 2, false, true);
     status(&withheld(&disabled.client, "prepare", 'a', "", 100), 403);
     status(
@@ -289,7 +289,7 @@ fn source_reads_and_writes_keep_independent_gates_and_refuse_partial_inputs() {
         ),
         403,
     );
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     let read_only = Server::start(node, &path, 3, true, false);
     let response = prepare(&read_only.client, base, &patch(), "Bounded+edit", false);
@@ -305,7 +305,7 @@ fn source_reads_and_writes_keep_independent_gates_and_refuse_partial_inputs() {
         403,
     );
     status(&withheld(&read_only.client, "inspect", 'b', "", 100), 403);
-    read_only.finish();
+    let _ = read_only.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     let server = Server::start(node, &path, 13, true, true);
@@ -426,7 +426,7 @@ fn lost_source_receipt_recovers_after_restart_with_write_permission_revoked() {
             &prepare(&server.client, base, &patch(), "Lost+reply", false),
             format,
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         let server = Server::start(node, &path, 1, true, true);
@@ -465,7 +465,7 @@ fn lost_source_receipt_recovers_after_restart_with_write_permission_revoked() {
         let missing = recover(&server.client, '9', "unobserved-edit"); // 5
         status(&missing, 200);
         assert_eq!(text(&missing.body, "state"), "key_not_observed");
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         let selected = node

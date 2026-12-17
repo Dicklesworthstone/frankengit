@@ -2,11 +2,11 @@
 #![cfg(unix)]
 //! Exact multi-PR preparation through the actual TCP HTTP server.
 #[path = "candidate_preparation_http/support.rs"]
-mod http;
+pub mod http;
 #[path = "queue_prefix_preparation/support.rs"]
-mod native;
+pub mod native;
 #[path = "queue_prefix_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -186,7 +186,7 @@ fn http_prefix_exports_large_exact_native_artifacts_without_staging_or_landing()
 
         let server = f.start(1, true);
         assert_eq!(send(&server.client, &body, false), first);
-        server.finish();
+        let _ = server.finish();
         f.native.reopen();
         assert_eq!(native::state(f.native.node()), before);
     }
@@ -216,7 +216,7 @@ fn exact_read_grants_and_body_limits_are_enforced_before_continue() {
     assert_eq!(oversized.status, 413);
     assert!(!oversized.head.contains("100 Continue"));
     // This credential has exactly the three read scopes and no ref/write grant.
-    extract(&send(&server.client, &body, false));
+    let _ = extract(&send(&server.client, &body, false));
     assert_eq!(
         send(&server.client, &"x".repeat(256 * 1024 + 1), true).status,
         413
@@ -248,7 +248,7 @@ fn prefix_preparation_requires_both_queue_and_pull_deployment_switches() {
         let denied = withheld(&server.client, 'a', "", 4096);
         assert_eq!(denied.status, 403);
         assert!(!denied.head.contains("100 Continue"));
-        server.finish();
+        let _ = server.finish();
         f.native.reopen();
         assert_eq!(native::state(f.native.node()), before);
     }
@@ -284,7 +284,7 @@ fn indexed_guards_and_actual_reordering_cannot_silently_select_another_prefix() 
         }
         let accepted = send(&server.client, &original, false);
         let (old_document, _) = extract(&accepted);
-        server.finish();
+        let _ = server.finish();
         f.native.reopen();
         assert_eq!(native::state(f.native.node()), before);
 
@@ -319,7 +319,7 @@ fn indexed_guards_and_actual_reordering_cannot_silently_select_another_prefix() 
             text(&new_document, "source_head"),
             after_reorder.head.to_string()
         );
-        server.finish();
+        let _ = server.finish();
         f.native.reopen();
         assert_eq!(native::state(f.native.node()), after_reorder);
     }
@@ -376,7 +376,7 @@ fn later_conflict_or_already_integrated_pr_never_returns_a_shortened_artifact() 
             assert_eq!(array(&stopped, "original_subjects").len(), 2);
             assert_eq!(array(stop, "conflicts").len(), usize::from(conflict));
             let candidate = GitOid::from_hex(format, text(stop, "projected_target_tip")).unwrap();
-            server.finish();
+            let _ = server.finish();
             f.native.reopen();
             assert!(f.native.node().read_git_object(candidate).is_err());
             assert_eq!(native::state(f.native.node()), before);

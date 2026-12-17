@@ -23,6 +23,7 @@ pub struct Fixture {
     pub workflow: GitOid,
 }
 impl Fixture {
+    #[must_use]
     pub fn new(format: GitHashAlgorithm, workflow: &str) -> Self {
         let root = loop {
             let path = std::env::temp_dir().join(format!(
@@ -92,9 +93,11 @@ impl Fixture {
             workflow,
         }
     }
+    #[must_use]
     pub const fn node(&self) -> &OneNode {
         self.node.as_ref().unwrap()
     }
+    #[must_use]
     pub fn parent(&self) -> PathBuf {
         self.root.join("runs")
     }
@@ -107,6 +110,7 @@ impl Fixture {
         self.node = Some(node);
     }
     /// Generate actual transport using the production patch and bundle engines.
+    #[must_use]
     pub fn replace_file(&self, path: &str, before: &str, after: &str) -> WorkspacePatchCandidate {
         assert!(before.ends_with('\n') && after.ends_with('\n'));
         let mut patch = format!(
@@ -160,6 +164,7 @@ fn serve(node: &mut OneNode) {
     node.bring_into_service(head.receipt().generation())
         .unwrap();
 }
+#[must_use]
 pub fn generation(node: &OneNode) -> u64 {
     node.runtime()
         .block_on(node.authenticate_authority_head())
@@ -168,9 +173,11 @@ pub fn generation(node: &OneNode) -> u64 {
         .generation()
         .get()
 }
+#[must_use]
 pub fn reference() -> RefName {
     RefName::try_new(b"refs/heads/main").unwrap()
 }
+#[must_use]
 pub fn inputs() -> Vec<Vec<u8>> {
     vec![b"workflow.yml".to_vec(), b"input.txt".to_vec()]
 }

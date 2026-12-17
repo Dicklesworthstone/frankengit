@@ -75,7 +75,7 @@ fn only_granted_canonical_admin_can_dismiss_and_retry_cannot_erase_a_new_vote() 
             ),
             403,
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),
@@ -96,7 +96,7 @@ fn only_granted_canonical_admin_can_dismiss_and_retry_cannot_erase_a_new_vote() 
             ),
             403,
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 2);
         let server = Server::start(node, &path, 6, true, true);
@@ -170,7 +170,7 @@ fn only_granted_canonical_admin_can_dismiss_and_retry_cannot_erase_a_new_vote() 
             ),
             dismissed
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert!(node.read_git_object(candidate.binding.commit).is_err());
         let server = Server::start(node, &path, 4, true, true);
@@ -211,6 +211,6 @@ fn only_granted_canonical_admin_can_dismiss_and_retry_cannot_erase_a_new_vote() 
         status(&page, 200);
         assert!(page.body.contains("\"decision\":\"approve\""));
         assert!(page.body.contains("\"freshness\":\"current\""));
-        server.finish();
+        let _ = server.finish();
     }
 }

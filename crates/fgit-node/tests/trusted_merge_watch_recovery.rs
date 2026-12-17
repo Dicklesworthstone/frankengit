@@ -3,7 +3,7 @@
 //! Prestart recovery from real native preparation and ordinary CI admission.
 //! No executed attempt is rewound or given another execution identity.
 #[path = "trusted_merge_watch_recovery/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::key_recovery::RequestRecovery;

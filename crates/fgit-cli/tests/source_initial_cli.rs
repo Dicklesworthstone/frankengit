@@ -3,7 +3,7 @@
 //! opt-ins are operator attestations, not credential authentication. Initial
 //! transport coverage does not implement the remaining progressive protocol.
 #[path = "../../fgit-node/tests/source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_forge::preparation::MergeMetadata;
 use fgit_node::OneNode;

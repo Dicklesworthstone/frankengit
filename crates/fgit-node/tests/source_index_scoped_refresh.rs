@@ -2,7 +2,7 @@
 //! Scoped incremental refresh through native TreeFS, real source publication,
 //! persistent authority and index codecs. No supplied document inventory.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
@@ -530,7 +530,7 @@ fn forge_only_publication_refreshes_scoped_source_stamps_without_rebuilding_blob
     let first = build(&node, &scope, None);
     let original = search(&node, &scope, b"needle");
     let credentials_path = root.0.join("credentials");
-    credentials(&node, &credentials_path);
+    let _ = credentials(&node, &credentials_path);
     let server = Server::start(node, &credentials_path, 1, true, true);
     let body = b"expected_version=0&title=Scoped+refresh&body=";
     let response = exchange(

@@ -2,7 +2,7 @@
 //! Real TCP requests, native imported trees and persisted index generations.
 //! Default current-source revalidation cannot bypass the source gateway.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_graph::GenerationActivation;
 use fgit_node::OneNode;
 use fgit_node::source_retrieval::current_index::{
@@ -90,7 +90,7 @@ fn default_http_reuses_index_after_metadata_writes_without_rewriting_provenance(
         let generation_before = generation(&node);
         let activation = build(&node, None);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 7, true, true);
         let strict = form(format) + "&source_mode=exact";
         let before = post(&server.client, "search-index", 'a', &strict, false);
@@ -171,7 +171,7 @@ fn pagination_pins_current_head_and_original_generation_without_implicit_rebase(
     let first = build(&node, None);
     let second = build(&node, Some(&first));
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 7, true, true);
     let request_form = format!(
         "{}&limit=2&index_token={}&index_number={}&minimum_index_token={}&minimum_index_number={}",
@@ -240,7 +240,7 @@ fn revalidated_mode_does_not_supply_read_permission_or_accept_mutation_keys() {
     build(&node, None);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 6, true, true);
     let form = form(format);
     for (credential, expected) in [('b', 403), ('c', 403), ('d', 401)] {
@@ -293,7 +293,7 @@ fn missing_index_and_disabled_source_api_never_fall_back_to_a_scan_or_build() {
     let (node, _) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 2, true, false);
     for chunked in [false, true] {
         let missing = post(&server.client, "search-index", 'a', &form(format), chunked);
@@ -305,7 +305,7 @@ fn missing_index_and_disabled_source_api_never_fall_back_to_a_scan_or_build() {
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     build(&node, None);
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, false, false);
     status(
         &post(&server.client, "search-index", 'a', &form(format), false),

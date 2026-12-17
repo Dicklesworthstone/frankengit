@@ -25,7 +25,7 @@ fn authenticated_context_returns_exact_native_bytes_once_per_file_and_keeps_inde
         let canonical = generation(&node);
         let original = initial(&node, b"Thing", true, &[]);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 7, true, false);
         let input = form(format);
         let first = post(&server.client, "context-initial", 'a', &input, false);
@@ -137,7 +137,7 @@ fn authorization_limits_and_checkpoint_failures_never_disclose_a_partial_context
     let canonical = generation(&node);
     let report = initial(&node, b"Thing", true, &[]);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 11, true, false);
     let input = form(format);
     let pin = &report.generations().lexical;
@@ -240,7 +240,7 @@ fn optional_symbols_and_credential_revocation_keep_their_original_meaning() {
     );
     assert_eq!(server.finish().accepted_sessions(), 3);
     let node = reopen(&config);
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, false, false);
     status(
         &post(&server.client, "context-initial", 'a', &input, false),

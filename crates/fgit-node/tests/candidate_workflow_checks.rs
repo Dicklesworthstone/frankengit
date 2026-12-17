@@ -3,7 +3,7 @@
 //! Actual unpublished merge execution -> canonical evidence -> protected queue landing.
 //! Both native hash domains exercise real disk authority, runner custody and imports.
 #[path = "candidate_workflow_checks/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_crypto::sha256_digest;

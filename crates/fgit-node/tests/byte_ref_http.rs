@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real HTTP pages over byte-named branches and strict current-head pins.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_node::{LoopbackReceiveSession, OneNode};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, RefName};
@@ -118,7 +118,7 @@ fn byte_pages_cover_every_name_exactly_once_and_refuse_stale_head_continuation()
             false,
         );
         status(&malformed, 400);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         seed(&node, tip, &[b"refs/heads/new"], "move-head");
@@ -155,7 +155,7 @@ fn byte_pages_cover_every_name_exactly_once_and_refuse_stale_head_continuation()
         );
         status(&valid, 200);
         assert_eq!(valid.body.matches("\"object_id\"").count(), 5);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         node.shutdown().unwrap();
@@ -201,7 +201,7 @@ fn default_text_responses_remain_byte_identical_and_encoding_never_grants_write_
         false,
     );
     status(&duplicate, 400);
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();

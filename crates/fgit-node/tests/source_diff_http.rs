@@ -2,7 +2,7 @@
 //! Production TCP listener -> native source review -> embedded authority.
 //! Tests do not invoke Git, a worktree, or a replacement comparison engine.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{
@@ -80,7 +80,7 @@ fn both_formats_return_exact_changed_entries_context_and_pins_after_restart() {
         let (node, base, main) = comparison_fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 8, true, false);
         let query = query(format);
         let first = post(&server.client, "diff", 'a', &query, false); // 1
@@ -184,7 +184,7 @@ fn both_formats_return_exact_changed_entries_context_and_pins_after_restart() {
         assert_no_read_transaction(&node);
         let server = Server::start(node, &path, 1, true, false);
         assert_eq!(post(&server.client, "diff", 'a', &pinned, true), first);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         node.shutdown().unwrap();
@@ -249,12 +249,12 @@ fn credentials_and_budgets_refuse_without_a_successful_partial_diff() {
     let server = Server::start(node, &path, 2, true, false);
     status(&post(&server.client, "diff", 'a', &query, false), 401);
     status(&post(&server.client, "diff", '9', &query, false), 200);
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     let server = Server::start(node, &path, 1, false, false);
     status(&post(&server.client, "diff", '9', &query, false), 403);
-    server.finish();
+    let _ = server.finish();
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn an_intervening_metadata_write_invalidates_the_exact_comparison_snapshot() {
     let (node, _, _) = comparison_fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 4, true, true);
     let query = query(format);
     let original = post(&server.client, "diff", 'a', &query, false);
@@ -303,7 +303,7 @@ fn an_intervening_metadata_write_invalidates_the_exact_comparison_snapshot() {
         number(&fresh.body, "entry_count"),
         number(&original.body, "entry_count")
     );
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before + 1);
     assert_no_read_transaction(&node);

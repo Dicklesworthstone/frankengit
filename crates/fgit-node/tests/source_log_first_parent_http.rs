@@ -3,7 +3,7 @@
 //! listener. The ordinary DAG mode and the source grant remain independent.
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -35,7 +35,7 @@ fn first_parent_pages_recheck_the_cursor_and_survive_reopen_without_a_transactio
             .unwrap();
         assert_eq!(oracle.total_commits, 2);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 8, true, false);
         let query = recent(format);
         let first_query = format!("{query}&limit=1&max_commits=1");
@@ -235,7 +235,7 @@ fn authority_movement_invalidates_the_first_parent_cursor_even_when_the_tip_is_u
     let (node, main) = fixture(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 5, true, true);
     let query = recent(format);
     let first = post(
@@ -424,7 +424,7 @@ fn a_long_repository_returns_recent_merge_history_without_walking_side_parent_bo
         .unwrap();
     assert_eq!(native.commits, history[..2]);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 3, true, false);
     let query = recent(format);
     let first = post(

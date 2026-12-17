@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real imported nodes and real native packs; inspection never stages them.
 #[path = "source_rebase_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebasePreparation, RebaseRequest,

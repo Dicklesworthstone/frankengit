@@ -2,7 +2,7 @@
 //! Native TreeFS enumeration and the existing Fsqlite-backed node, including
 //! reopen and actual authenticated TCP metadata publication. No fake index.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::scoped::{LexicalScope, ScopedLexicalReport};
 use fgit_graph::lexical::{
@@ -498,7 +498,7 @@ fn metadata_changes_keep_scoped_reads_strict_until_an_explicit_rebuild() {
     let coverage = scope(&[b"dir"]);
     let (_, first) = build(&node, &coverage, None, Default::default()).unwrap();
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let body = b"expected_version=0&title=Scoped+index+staleness&body=";
     let reply = exchange(
@@ -517,7 +517,7 @@ fn metadata_changes_keep_scoped_reads_strict_until_an_explicit_rebuild() {
     );
     status(&reply, 200);
     assert!(reply.body.contains("\"outcome\":\"committed\""));
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert!(matches!(
         search(&node, &coverage),

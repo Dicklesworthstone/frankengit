@@ -2,7 +2,7 @@
 //! Production TCP reads over native PR history and real workflow observations.
 
 #[path = "pull_request_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_forge::event::workflow_check::WorkflowCheckId;
 use fgit_types::GitHashAlgorithm;

@@ -3,7 +3,7 @@
 //! reuse, including a new process-equivalent configuration after shutdown.
 
 #[path = "import_pack_reuse/support.rs"]
-mod support;
+pub mod support;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;

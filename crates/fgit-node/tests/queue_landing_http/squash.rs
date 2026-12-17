@@ -1,7 +1,7 @@
 //! Supplemental remote queue squash regressions: lost responses, immutable
 //! refusals, reverse parent-shape confusion and live authorization changes.
 #[path = "../queue_preparation_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_forge::event::protection::{
@@ -131,7 +131,7 @@ fn remote_squash_recovers_a_lost_response_and_preserves_the_pre_review_refusal()
         let first = queue_prepare(&server.client, &form, false);
         let (candidate, metadata) = extract(&first, f.data.clone());
         let (path, command) = landing_for_method(&metadata, "squash");
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before);
         unchanged(f.node(), &refs, &candidate);
@@ -146,7 +146,7 @@ fn remote_squash_recovers_a_lost_response_and_preserves_the_pre_review_refusal()
             false,
         );
         terminal_refusal(&denied, "EvidenceMissing");
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         unchanged(f.node(), &refs, &candidate);
 
@@ -266,7 +266,7 @@ fn two_parent_artifact_cannot_change_a_squash_key_after_restart() {
             false,
         );
         terminal_refusal(&denied, "EvidenceInvalid");
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before + 1);
         unchanged(f.node(), &refs, &candidate);
@@ -301,7 +301,7 @@ fn two_parent_artifact_cannot_change_a_squash_key_after_restart() {
             Some(&candidate.bundle),
             true,
         ));
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before + 2);
         landed_state(f.node(), &refs, &candidate, tree, 2);
@@ -345,7 +345,7 @@ fn squash_landing_preserves_independent_grants_and_target_ref_ceilings_before_se
         let disabled = withheld_landing(&server.client, 'c');
         status(&disabled, 403);
         assert!(!disabled.raw.contains("100 Continue"));
-        server.finish();
+        let _ = server.finish();
         f.reopen();
         assert_eq!(generation(f.node()), before);
         unchanged(f.node(), &refs, &candidate);
@@ -505,7 +505,7 @@ fn squash_required_candidate_checks_refuse_and_a_new_policy_cannot_rewrite_the_o
         true,
     );
     terminal_refusal(&denied, "ProtectedRefTransitionDenied");
-    server.finish();
+    let _ = server.finish();
     f.reopen();
     unchanged(f.node(), &refs, &candidate);
     required_check(&mut f, false);
@@ -543,7 +543,7 @@ fn squash_required_candidate_checks_refuse_and_a_new_policy_cannot_rewrite_the_o
         Some(&reprepared.bundle),
         false,
     ));
-    server.finish();
+    let _ = server.finish();
     f.reopen();
     landed_state(f.node(), &refs, &candidate, tree, 1);
 }

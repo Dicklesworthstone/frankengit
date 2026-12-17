@@ -3,7 +3,7 @@
 //! These tests do not replace the node, projection, or Git object validator.
 
 #[path = "pull_request_http/support.rs"]
-mod support;
+pub mod support;
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Barrier};
@@ -33,7 +33,7 @@ fn native_pr_lifecycle_keeps_retained_pages_retry_outcomes_and_git_refs_after_re
             )
         };
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = Server::start(node, &path, 18, true, false);
         let client = &server.client;
         let original = post(client, 7, "open", 'b', "open-seven", &form(&data, 0), false); // 1
@@ -233,7 +233,7 @@ fn unrelated_scopes_forged_identity_and_incomplete_bodies_cannot_publish_pr_stat
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha1);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let server = Server::start(node, &path, 17, true, true);
     let client = &server.client;
     status(&withheld(client, 'a', true, 64), 403); // 1: a PR reader cannot mutate.
@@ -386,7 +386,7 @@ fn a_lost_pr_reply_is_recovered_after_restart_and_write_revocation_without_reexe
         socket.read_exact(&mut first).unwrap();
         assert_eq!(first, [b'H']); // Client has no JSON receipt and no transaction ID.
         drop(socket);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         let session = LoopbackReceiveSession::authenticated(
             OWNER,
@@ -428,7 +428,7 @@ fn a_lost_pr_reply_is_recovered_after_restart_and_write_revocation_without_reexe
         status(&foreign, 200);
         assert!(foreign.body.contains("\"state\":\"key_not_observed\""));
         assert!(!foreign.body.contains(&known.tx_id().to_string()));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),
@@ -459,7 +459,7 @@ fn competing_http_editors_keep_one_winner_and_each_exact_retry_after_reopen() {
         let (node, data) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         let server = Server::start(node, &path, 6, true, false);
         committed(&post(
             &server.client,
@@ -549,7 +549,7 @@ fn a_well_formed_but_stale_source_tip_is_a_canonical_refusal_not_a_silent_refres
         let (node, mut data) = fixture(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        grants(&node, &path);
+        let _ = grants(&node, &path);
         // This is a real admitted commit, but not the current source branch tip.
         data.source_tip = data.target_tip;
         let server = Server::start(node, &path, 3, true, false);
@@ -578,7 +578,7 @@ fn a_well_formed_but_stale_source_tip_is_a_canonical_refusal_not_a_silent_refres
             refused
         );
         status(&get(&server.client, "/api/v1/pulls/1", 'a'), 404);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         node.shutdown().unwrap();
@@ -592,7 +592,7 @@ fn valid_pr_credentials_cannot_enable_a_disabled_deployment() {
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha256);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let disabled = Server::start(node, &path, 2, false, false);
     // These are valid PR-scoped credentials. Only the deployment gate denies
     // them, not another service's unrelated token or missing authentication.
@@ -631,7 +631,7 @@ fn a_cross_origin_pr_post_is_refused_and_its_same_origin_twin_commits() {
     let (node, data) = fixture(&root, GitHashAlgorithm::Sha1);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    grants(&node, &path);
+    let _ = grants(&node, &path);
     let server = Server::start(node, &path, 3, true, false);
     let client = &server.client;
     let body = form(&data, 0);

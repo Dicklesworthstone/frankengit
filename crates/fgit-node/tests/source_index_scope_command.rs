@@ -2,7 +2,7 @@
 //! Launch the actual native operator binary against existing persisted nodes.
 //! No substitute index, subprocess Git, or fake storage. Authored, not run here.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_graph::lexical::{IndexError, LexicalChannel, LexicalQuery};
 use fgit_node::NodeWorkspaceRefusal;
 use fgit_types::{GitHashAlgorithm, RefName};

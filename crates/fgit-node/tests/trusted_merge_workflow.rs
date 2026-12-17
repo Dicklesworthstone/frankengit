@@ -4,7 +4,7 @@
 #[path = "trusted_merge_workflow/custom.rs"]
 mod custom;
 #[path = "trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_runner::workflow::WorkflowLimits;
 use fgit_types::{GitHashAlgorithm, RefName};

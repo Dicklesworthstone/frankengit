@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! The actual node, native imported objects and file-backed index generations.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{IndexError, LexicalChannel, LexicalQuery, LexicalSource};
@@ -251,7 +251,7 @@ fn forge_only_write_is_reconciled_without_weakening_search_freshness() {
     let (node, commit) = fixture(&root, GitHashAlgorithm::Sha1);
     let first = reconcile(&node, None);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let body = b"expected_version=0&title=Maintenance&body=";
     let reply = exchange(

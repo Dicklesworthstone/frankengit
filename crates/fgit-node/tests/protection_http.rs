@@ -2,7 +2,7 @@
 //! Native TCP policy administration against the real persisted authority store.
 
 #[path = "pull_request_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_authority::IdempotencyKey;
 use fgit_forge::ExpectedVersion;

@@ -7,7 +7,7 @@
     reason = "reuse the production TCP fixture without copying it"
 )]
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
 use fgit_node::{GitDaemonServerLimits, GitDaemonServerReceipt, OneNode};

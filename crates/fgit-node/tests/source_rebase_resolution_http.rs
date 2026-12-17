@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 #[path = "source_rebase_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::{GitHashAlgorithm, GitOid};
 use support::*;
@@ -64,7 +64,7 @@ fn two_conflicts_reconstruct_after_restart_and_exact_binary_empty_files_publish_
         let root = Scratch::new();
         let (node, h) = fixture(&root, format, 1);
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let before = generation(&node);
         let form = prepare_form(&h);
         let server = SourceServer::start(node, &credentials, 2);
@@ -87,7 +87,7 @@ fn two_conflicts_reconstruct_after_restart_and_exact_binary_empty_files_publish_
                 && json(&partial).contains("\"bundle\":null")
         );
         let provisional = GitOid::from_hex(format, field(json(&partial), "rewritten")).unwrap();
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert_eq!(tip(&node, b"refs/heads/topic"), h.source);
@@ -143,7 +143,7 @@ fn two_conflicts_reconstruct_after_restart_and_exact_binary_empty_files_publish_
         );
         status(&applied, 200);
         assert!(json(&applied).contains("\"outcome\":\"committed\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before + 1);
         assert_eq!(tip(&node, b"refs/heads/topic"), candidate);
@@ -173,7 +173,7 @@ fn two_conflicts_reconstruct_after_restart_and_exact_binary_empty_files_publish_
         let stale = post_form(&server.client, "rebase/resolve", 'a', &partial_form, false);
         status(&stale, 409);
         assert!(json(&stale).contains("source_snapshot_moved"));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before + 1);
         node.shutdown().unwrap();
@@ -187,7 +187,7 @@ fn resolution_refuses_bad_subjects_parts_and_grants_and_preserves_explicit_side_
         let root = Scratch::new();
         let (node, h) = fixture(&root, format, 1);
         let credentials = root.0.join("credentials");
-        configure(&node, &credentials);
+        let _ = configure(&node, &credentials);
         let before = generation(&node);
         let form = prepare_form(&h);
         let server = SourceServer::start(node, &credentials, 15);
@@ -322,7 +322,7 @@ fn resolution_refuses_bad_subjects_parts_and_grants_and_preserves_explicit_side_
             assert!(metadata.contains(&format!("\"choice\":\"{choice}\"")));
             assert_eq!(numeric(&metadata, "resolution_consumed_commits"), 2);
         }
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&root.config(format));
         assert_eq!(generation(&node), before);
         assert_eq!(tip(&node, b"refs/heads/topic"), h.source);

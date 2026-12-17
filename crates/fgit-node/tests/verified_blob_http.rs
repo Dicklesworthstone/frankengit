@@ -2,7 +2,7 @@
 //! Real persisted native objects and the authenticated TCP source endpoint.
 
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -87,7 +87,7 @@ fn actual_http_blob_proofs_bind_independent_head_ref_path_bytes_and_source_grant
         let trusted = pin(&node);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 11, true, false);
         let reference = RefName::try_new(b"refs/heads/main").unwrap();
         for (path, expected, kind) in [
@@ -146,7 +146,7 @@ fn actual_http_blob_proofs_bind_independent_head_ref_path_bytes_and_source_grant
             404
         );
         assert_eq!(get(&server.client, &target, 'a', "", "POST").0, 405);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),
@@ -165,7 +165,7 @@ fn legacy_layout_and_disabled_source_api_refuse_without_silent_migration() {
         let (node, _) = fixture(&root, GitHashAlgorithm::Sha1);
         let trusted = pin(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 1, enabled, false);
         let (status, _, body) = get(
             &server.client,
@@ -176,6 +176,6 @@ fn legacy_layout_and_disabled_source_api_refuse_without_silent_migration() {
         );
         assert_eq!(status, if enabled { 409 } else { 403 });
         assert!(decode_verified_blob_envelope(&body).is_err());
-        server.finish();
+        let _ = server.finish();
     }
 }

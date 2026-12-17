@@ -1,7 +1,7 @@
 //! Real native imports and candidates; the server and inspector are never
 //! replaced by test doubles. Binary framing helpers are external test clients.
 #[path = "../candidate_preparation_http/support.rs"]
-mod base;
+pub mod base;
 pub use base::*;
 
 use fgit_forge::event::review::{CandidateBinding, ReviewSubject};
@@ -15,6 +15,7 @@ use std::path::Path;
 
 pub const PATH: &[u8] = b"file\xff.txt";
 pub const TEXT: &[u8] = b"actual\r\n\xffcandidate without final LF";
+#[must_use]
 pub fn resolved(root: &Scratch, format: GitHashAlgorithm, content: &[u8]) -> (OneNode, Candidate) {
     let (node, data) = non_clean_fixture(root, format, true);
     let context = node.request_context();
@@ -83,6 +84,7 @@ pub fn resolved(root: &Scratch, format: GitHashAlgorithm, content: &[u8]) -> (On
     assert!(node.read_git_object(candidate.binding.commit).is_err());
     (node, candidate)
 }
+#[must_use]
 pub fn subject(candidate: &Candidate) -> ReviewSubject {
     ReviewSubject {
         pull_request: PullRequestNumber::FIRST,
@@ -94,6 +96,7 @@ pub fn subject(candidate: &Candidate) -> ReviewSubject {
         policy_epoch: candidate.epoch,
     }
 }
+#[must_use]
 pub fn credentials(node: &OneNode, path: &Path) -> String {
     let header = header(node);
     replace(
@@ -108,6 +111,7 @@ pub fn credentials(node: &OneNode, path: &Path) -> String {
     );
     header
 }
+#[must_use]
 pub fn multipart(command: &str, bundle: Option<&[u8]>, reverse: bool) -> Vec<u8> {
     let mut text = b"--inspect-boundary\r\nContent-Disposition: form-data; name=\"command\"\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n".to_vec();
     text.extend_from_slice(command.as_bytes());
@@ -126,6 +130,7 @@ pub fn multipart(command: &str, bundle: Option<&[u8]>, reverse: bool) -> Vec<u8>
     body.extend_from_slice(b"--inspect-boundary--\r\n");
     body
 }
+#[must_use]
 pub fn inspect_bytes(
     endpoint: &Endpoint,
     number: u64,
@@ -157,6 +162,7 @@ pub fn inspect_bytes(
         &wire,
     )
 }
+#[must_use]
 pub fn inspect(endpoint: &Endpoint, candidate: &Candidate, token: char, chunked: bool) -> Reply {
     exchange(
         endpoint,
@@ -171,9 +177,11 @@ pub fn inspect(endpoint: &Endpoint, candidate: &Candidate, token: char, chunked:
         true,
     )
 }
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+#[must_use]
 pub fn json_text<'a>(json: &'a str, field: &str) -> &'a str {
     json.split_once(&format!("\"{field}\":\""))
         .unwrap()
@@ -182,6 +190,7 @@ pub fn json_text<'a>(json: &'a str, field: &str) -> &'a str {
         .next()
         .unwrap()
 }
+#[must_use]
 pub fn withheld(endpoint: &Endpoint, token: char, extra: &str, length: usize) -> Reply {
     let wire = request(
         endpoint,

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real native TreeFS, storage reopen, and authenticated TCP query routing.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_search::SearchLimits;
 use fgit_forge::source_symbols::index::{self as data, AccessError};
@@ -291,7 +291,7 @@ fn authenticated_http_exposes_selective_work_without_weakening_scopes_or_limits(
     let root = Scratch::new();
     let (node, _, _) = corpus(&root, format);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 8, true, false);
     let form =
         |name: &[u8], suffix: &str| format!("{}&name_hex={}&{suffix}", common(format), hex(name));

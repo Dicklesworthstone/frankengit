@@ -93,7 +93,7 @@ fn exact_raw_ref_subjects_cross_native_http_without_staging_or_authority_change(
         let target = candidate.data.target_ref.clone();
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 4, true, false);
         let command = format!(
             "object_format={}&pull_request_version=1&policy_epoch={}&source_ref_hex={}&target_ref_hex={}&source_tip={}&target_tip={}&merge_base={}&candidate_commit={}",

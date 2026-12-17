@@ -3,7 +3,7 @@
 //! Real TCP serving and native persisted source writes while the listener's
 //! runtime owns incremental maintenance. No subprocess or replacement index.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::patch::PatchLimits;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_node::index_maintenance::{IndexKind, MaintenanceConfig, MaintenanceGroup};
@@ -109,7 +109,7 @@ impl MaintainedServer {
                 .unwrap(),
         };
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let stop = Arc::new(AtomicBool::new(false));
         let child_stop = Arc::clone(&stop);
         let (sender, ready) = mpsc::sync_channel(1);
@@ -361,7 +361,7 @@ fn dual_profile_http_maintenance_keeps_required_initial_current_and_resumes_both
         let resumed = MaintainedServer::start(node, &root, group(format, &directories, false));
         let again = wait_for_initial(&resumed.client, format, b"ServiceAfter", commit);
         assert_eq!(generation_vector(&updated), generation_vector(&again));
-        resumed.finish();
+        let _ = resumed.finish();
         for (directory, checkpoint) in directories.iter().zip(checkpoints) {
             assert!(!directory.join("run.lock").exists());
             assert_eq!(fs::read(directory.join("checkpoint")).unwrap(), checkpoint);
@@ -445,12 +445,12 @@ fn second_live_progress_owner_refuses_group_readiness_and_drains_first_owner() {
         text(&original_symbols.body, "index_token"),
         text(&still_owned.body, "index_token")
     );
-    owner.finish();
+    let _ = owner.finish();
     assert!(!directories[1].join("run.lock").exists());
 
     let resumed = MaintainedServer::start(node, &root, group(format, &directories, false));
     wait_for_initial(&resumed.client, format, b"AlreadyOwned", commit);
-    resumed.finish();
+    let _ = resumed.finish();
     for directory in &directories {
         assert!(!directory.join("run.lock").exists());
     }
@@ -472,7 +472,7 @@ fn readiness_output_failure_drains_both_owners_before_any_native_index_attempt()
         named_progress(&root, "symbol-maintenance"),
     ];
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let both_owned_at_readiness = AtomicBool::new(false);
     let error = node
@@ -514,11 +514,11 @@ fn readiness_output_failure_drains_both_owners_before_any_native_index_attempt()
         status(&reply, 409);
         assert!(reply.body.contains(code), "{}", reply.raw);
     }
-    reader.finish();
+    let _ = reader.finish();
     let resumed =
         MaintainedServer::start(reopen(&config), &root, group(format, &directories, false));
     wait_for_initial(&resumed.client, format, b"ReadyFailure", commit);
-    resumed.finish();
+    let _ = resumed.finish();
     for directory in &directories {
         assert!(!directory.join("run.lock").exists());
     }
@@ -584,7 +584,7 @@ fn live_http_maintenance_builds_and_refreshes_lexical_and_symbols_in_both_format
                 text(&updated.body, "index_token"),
                 text(&again.body, "index_token")
             );
-            resumed.finish();
+            let _ = resumed.finish();
             assert!(!directory.join("run.lock").exists());
         }
     }
@@ -597,7 +597,7 @@ fn invalid_maintenance_progress_refuses_http_readiness_and_preserves_checkpoint(
     let before = generation(&node);
     let directory = progress(&root);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ready = AtomicBool::new(false);
     let error = node
@@ -627,7 +627,7 @@ fn http_stop_control_failure_still_drains_and_releases_maintenance() {
     let (node, _) = fixture(&root, format);
     let directory = progress(&root);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ready = AtomicBool::new(false);
     let error = node
@@ -664,7 +664,7 @@ fn http_stop_control_failure_before_maintenance_start_leaves_progress_unclaimed(
     let (node, _) = fixture(&root, format);
     let directory = progress(&root);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ready = AtomicBool::new(false);
     let error = node

@@ -2,7 +2,7 @@
 //! Real remote preparation -> candidate download -> review -> coupled merge.
 //! Native preparation is NOT called locally in the main TCP workflow.
 #[path = "candidate_preparation_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -34,7 +34,7 @@ fn remote_candidate_is_deterministic_unstaged_and_reviewable_after_restart() {
             .outbox
             .len();
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 5, true, true);
         committed(&post(
             &server.client,
@@ -173,7 +173,7 @@ fn remote_candidate_is_deterministic_unstaged_and_reviewable_after_restart() {
                 .unwrap()
                 .contains("preparation_subject_moved")
         );
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),
@@ -292,7 +292,7 @@ fn both_read_grants_and_complete_envelopes_are_required_before_preparation() {
     assert_eq!(generation(&node), before + 1);
     let disabled = Server::start(node, &path, 1, false, false);
     assert_eq!(withheld(&disabled.client, 'd', "", 1024).status, 403);
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before + 1);
     node.shutdown().unwrap();
@@ -307,7 +307,7 @@ fn native_conflicts_and_already_integrated_sources_return_no_candidate_or_decisi
             let (node, data) = non_clean_fixture(&root, format, conflict);
             let before = generation(&node);
             let path = root.0.join("credentials");
-            configure(&node, &path);
+            let _ = configure(&node, &path);
             let server = Server::start(node, &path, 4, true, false);
             committed(&post(
                 &server.client,
@@ -339,7 +339,7 @@ fn native_conflicts_and_already_integrated_sources_return_no_candidate_or_decisi
                 assert!(metadata.contains("\"state\":\"already_up_to_date\""));
             }
             assert_eq!(prepare(&server.client, 1, 'd', &command, false), first);
-            server.finish();
+            let _ = server.finish();
             let node = reopen(&config);
             assert_eq!(generation(&node), before + 1);
             let selected = node

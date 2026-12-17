@@ -2,7 +2,7 @@
 //! Native publication barriers against imported objects and the file-backed
 //! node. These tests do not substitute a matcher, index, or authority backend.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::source_search::SearchLimits;
 use fgit_graph::lexical::{IndexError, LexicalChannel, LexicalQuery};
 use fgit_graph::{GenerationActivation, GenerationRecovery, GraphGenerationId};
@@ -280,7 +280,7 @@ fn reconciliation_carries_the_barrier_through_genesis_and_stale_refresh() {
         .1;
     assert_eq!(Some(first.generation_id), saved);
     let credentials_path = root.0.join("credentials");
-    credentials(&node, &credentials_path);
+    let _ = credentials(&node, &credentials_path);
     let server = Server::start(node, &credentials_path, 1, true, true);
     let body = b"expected_version=0&title=Guarded+refresh&body=";
     status(
@@ -300,7 +300,7 @@ fn reconciliation_carries_the_barrier_through_genesis_and_stale_refresh() {
         ),
         200,
     );
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     saved = None;
     let result = node

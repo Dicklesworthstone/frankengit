@@ -3,7 +3,7 @@
 
 #[allow(dead_code)]
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -97,7 +97,7 @@ fn tcp_object_membership_absence_and_reopen_preserve_query_domain_and_trusted_he
         let expected = pin(&node);
         let before = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 12, true, false);
         let mut retained = None;
         for (oid, present) in [
@@ -200,7 +200,7 @@ fn tcp_object_membership_absence_and_reopen_preserve_query_domain_and_trusted_he
         assert_eq!(get(&server.client, &noncanonical, 'a', "", "GET").0, 400);
         let missing = target.split("&expected_head=").next().unwrap();
         assert_eq!(get(&server.client, missing, 'a', "", "GET").0, 400);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),
@@ -216,7 +216,7 @@ fn tcp_object_membership_absence_and_reopen_preserve_query_domain_and_trusted_he
             retained.unwrap(),
             "reopen preserves canonical proof bytes"
         );
-        reopened.finish();
+        let _ = reopened.finish();
     }
 }
 
@@ -237,12 +237,12 @@ fn disabled_source_and_unsupported_layouts_never_return_a_proof_or_migrate() {
         let expected = pin(&node);
         let before = generation(&node);
         let credentials_path = root.0.join("credentials");
-        credentials(&node, &credentials_path);
+        let _ = credentials(&node, &credentials_path);
         let server = Server::start(node, &credentials_path, 1, enabled, false);
         let (status, _, bytes) = get(&server.client, &query(expected, commit), 'a', "", "GET");
         assert_eq!(status, if enabled { 409 } else { 403 });
         assert!(decode_verified_read_envelope_v2(&bytes, Default::default()).is_err());
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         assert_eq!(pin(&node), expected);

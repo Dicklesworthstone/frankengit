@@ -2,7 +2,7 @@
 //! Exact file moves through real HTTP replay/rebase, native bundles and durable
 //! admission. Every read must leave canonical authority and object storage alone.
 #[path = "source_rebase_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_types::{GitHashAlgorithm, GitOid};
 use support::*;
@@ -54,7 +54,7 @@ fn exact_moves_are_opt_in_for_cherry_pick_and_revert_and_use_ordinary_publicatio
             let (node, history) = fixture(&root, format, mode);
             let before = generation(&node);
             let credentials = root.0.join("credentials");
-            configure(&node, &credentials);
+            let _ = configure(&node, &credentials);
             let action = format!("{direction}/prepare");
             let base = replay_form(&history);
             let explicit = format!("{base}&merge_profile=exact-renames-v1");
@@ -212,7 +212,7 @@ fn whole_series_and_original_bound_resolution_keep_the_explicit_rename_profile()
             let (node, history) = fixture(&root, format, mode);
             let before = generation(&node);
             let credentials = root.0.join("credentials");
-            configure(&node, &credentials);
+            let _ = configure(&node, &credentials);
             let base = prepare_form(&history);
             let explicit = format!("{base}&merge_profile=exact-renames-v1");
             let count = if mode == 4 { 8 } else { 5 };

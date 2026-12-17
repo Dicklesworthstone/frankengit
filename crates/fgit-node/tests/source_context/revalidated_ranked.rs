@@ -152,7 +152,7 @@ fn authenticated_current_ranked_and_progressive_keep_original_index_provenance_a
         let (node, commit) = corpus(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        credentials(&node, &path);
+        let _ = credentials(&node, &path);
         let server = Server::start(node, &path, 8, true, true);
         let strict = form(format, &[]).replace("&index_source=current-native-v1", "");
         let old = post(&server.client, "search-initial", 'a', &strict, false);

@@ -7,7 +7,7 @@
     reason = "reuse sibling TCP clients without copying protocol fixtures"
 )]
 #[path = "source_change_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_node::OneNode;
 use fgit_pack::full_bundle::{FullBundleInput, FullBundleLimits};
@@ -148,7 +148,7 @@ fn empty_repository_bootstrap_is_unstaged_then_enters_the_ordinary_edit_workflow
             .block_on(node.materialize_admission())
             .unwrap();
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let readonly = Server::start(node, &path, 4, true, false);
         let first = prepare_initial(&readonly.client, format, "refs/heads/main", "first", false); // 1
         let repeated = prepare_initial(&readonly.client, format, "refs/heads/main", "first", true); // 2
@@ -168,7 +168,7 @@ fn empty_repository_bootstrap_is_unstaged_then_enters_the_ordinary_edit_workflow
         let absent = recover(&readonly.client, 'c', "initial"); // 4
         status(&absent, 200);
         assert!(absent.body.contains("\"state\":\"key_not_observed\""));
-        readonly.finish();
+        let _ = readonly.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before);
         assert!(node.read_git_object(first.commit).is_err());
@@ -227,7 +227,7 @@ fn empty_repository_bootstrap_is_unstaged_then_enters_the_ordinary_edit_workflow
         let recovered = recover(&server.client, 'c', "initial"); // 8
         status(&recovered, 200);
         assert_eq!(text(&recovered.body, "tx_id"), text(&receipt.body, "tx_id"));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 2);
         let selected = node
@@ -260,7 +260,7 @@ fn competing_first_commits_and_equal_tip_fresh_keys_never_overwrite_a_branch() {
         let node = empty(&root, format);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 9, true, true);
         let one = prepare_initial(&server.client, format, "refs/heads/main", "one", false); // 1
         let two = prepare_initial(&server.client, format, "refs/heads/main", "two", true); // 2
@@ -340,7 +340,7 @@ fn competing_first_commits_and_equal_tip_fresh_keys_never_overwrite_a_branch() {
         let recovered = recover(&server.client, 'c', winner_key); // 9
         status(&recovered, 200);
         assert!(recovered.body.contains("\"state\":\"committed\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 3);
         let selected = node
@@ -384,7 +384,7 @@ fn orphan_history_preserves_existing_refs_and_lost_receipts_recover_without_writ
             ))
             .unwrap();
         socket.shutdown(Shutdown::Write).unwrap();
-        server.finish();
+        let _ = server.finish();
         drop(socket); // Client never reads/stores its receipt.
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
@@ -494,7 +494,7 @@ fn deployment_scopes_and_complete_creation_only_input_gate_bootstrap() {
     let node = empty(&root, format);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    configure(&node, &path);
+    let _ = configure(&node, &path);
     let disabled = Server::start(node, &path, 2, false, true);
     status(&withheld(&disabled.client, "prepare", 'a', "", 100), 403);
     status(
@@ -507,7 +507,7 @@ fn deployment_scopes_and_complete_creation_only_input_gate_bootstrap() {
         ),
         403,
     );
-    disabled.finish();
+    let _ = disabled.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     let server = Server::start(node, &path, 11, true, true);

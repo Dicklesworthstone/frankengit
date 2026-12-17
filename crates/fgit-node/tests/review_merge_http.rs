@@ -4,7 +4,7 @@
 #[path = "review_merge_http/dismissal.rs"]
 mod dismissal;
 #[path = "review_merge_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, OutcomeLookup};
@@ -30,7 +30,7 @@ fn withdrawal_blocks_merge_despite_retained_approval_then_renewal_publishes_once
             .outbox
             .len();
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 4, true, false);
         open(&server.client, &candidate); // 1
         let original = send(
@@ -215,7 +215,7 @@ fn deployment_scope_and_complete_binary_envelopes_precede_review_admission() {
     let (node, candidate) = prepared(&root, GitHashAlgorithm::Sha256);
     let before = generation(&node);
     let path = root.0.join("credentials");
-    configure(&node, &path);
+    let _ = configure(&node, &path);
     let disabled = Server::start(node, &path, 3, false, false);
     status(&get(&disabled.client, "/api/v1/pulls/1/reviews", 'f'), 403);
     status(&withheld(&disabled.client, "reviews/approve", 'b'), 403);
@@ -340,7 +340,7 @@ fn a_lost_merge_reply_is_recovered_after_restart_and_write_revocation_without_a_
         socket.read_exact(&mut first).unwrap();
         assert_eq!(first, [b'H']); // No JSON outcome or transaction ID was learned.
         drop(socket);
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         let session = LoopbackReceiveSession::authenticated(
             MERGER,
@@ -464,7 +464,7 @@ fn a_merge_grant_and_weaker_requested_reviewer_list_cannot_bypass_mandatory_prot
             .policy_epoch;
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 6, true, false);
         accepted(&send(
             &server.client,
@@ -519,7 +519,7 @@ fn a_merge_grant_and_weaker_requested_reviewer_list_cannot_bypass_mandatory_prot
         let pr = get(&server.client, "/api/v1/pulls/1", 'a'); // 6
         status(&pr, 200);
         assert!(pr.body.contains("\"state\":\"merged\""));
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(
             generation(&node),

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Real TCP credentials -> queue admission -> persisted canonical state.
 #[path = "pull_request_http/support.rs"]
-mod support;
+pub mod support;
 
 use std::io::Write;
 use std::net::Shutdown;
@@ -416,7 +416,7 @@ fn queue_http_persists_exact_order_snapshots_actor_retries_and_outcomes_in_both_
         let reopened = get(&server.client, "/api/v1/queues/1", 'a');
         status(&reopened, 200);
         assert!(reopened.body.contains("\"version\":5"));
-        server.finish();
+        let _ = server.finish();
     }
 }
 
@@ -429,7 +429,7 @@ fn queue_http_ceiling_revocation_incarnation_and_early_authentication_fail_close
     let binding = queue_grants(&node, &credentials);
     let server = Server::start(node, &credentials, 1, false, false);
     status(&get(&server.client, "/api/v1/queues", 'a'), 403);
-    server.finish();
+    let _ = server.finish();
 
     let node = reopen(&config.with_http_queue_management());
     let before = generation(&node);

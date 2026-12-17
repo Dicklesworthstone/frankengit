@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 //! Real native PR selection, CI ref admission, host execution and recovery.
 #[path = "trusted_merge_workflow/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::IdempotencyKey;

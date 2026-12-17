@@ -5,7 +5,7 @@
 #[path = "../src/bin/index_maintenance/state.rs"]
 mod progress;
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_forge::preparation::MergeMetadata;
 use fgit_forge::source_symbols::index::{self as data, AccessError};
 use fgit_forge::source_symbols::{MAX_SYMBOL_WORK, SymbolMatchMode, SymbolQuery};

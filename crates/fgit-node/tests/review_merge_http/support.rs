@@ -1,9 +1,9 @@
 //! Shared real-node/TCP fixture; candidate construction remains the production
 //! read-only planner, not a canned pack, fake approval, or alternative engine.
 #[path = "../pull_request_http/support.rs"]
-mod base;
+pub mod base;
 #[path = "wire.rs"]
-mod wire;
+pub mod wire;
 pub use base::*;
 pub use wire::{accepted, mutation_bytes, send};
 
@@ -24,6 +24,7 @@ pub struct Candidate {
     pub epoch: PolicyEpoch,
     pub bundle: Vec<u8>,
 }
+#[must_use]
 pub fn prepared(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, Candidate) {
     let (node, data) = fixture(root, format);
     let metadata = MergeMetadata {
@@ -69,6 +70,7 @@ pub fn prepared(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, Candidate
     );
     (node, candidate)
 }
+#[must_use]
 pub fn configure(node: &OneNode, path: &Path) -> String {
     let head = grants(node, path);
     replace(
@@ -98,12 +100,15 @@ pub fn open(endpoint: &Endpoint, candidate: &Candidate) {
         false,
     ));
 }
+#[must_use]
 pub fn common(candidate: &Candidate) -> String {
     wire::common_parts(&candidate.data, candidate.binding, candidate.epoch)
 }
+#[must_use]
 pub fn review_form(candidate: &Candidate, version: u64) -> String {
     wire::review_form_parts(&candidate.data, candidate.binding, candidate.epoch, version)
 }
+#[must_use]
 pub fn merge_form(candidate: &Candidate, reviewers: &[PrincipalId]) -> String {
     let mut body = common(candidate);
     for reviewer in reviewers {
@@ -116,6 +121,7 @@ pub fn refused(reply: &Reply) {
     status(reply, 409);
     assert!(reply.body.contains("\"outcome\":\"refused\""));
 }
+#[must_use]
 pub fn lookup(endpoint: &Endpoint, token: char, key: &str) -> Reply {
     exchange(
         endpoint,

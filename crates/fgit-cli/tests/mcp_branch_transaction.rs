@@ -2,7 +2,7 @@
 #![cfg(unix)]
 //! Real native seed and fresh stdio MCP clients; no substitute branch store.
 #[path = "../../fgit-node/tests/trusted_candidate_workflow/support.rs"]
-mod support;
+pub mod support;
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, RefName};
 use std::process::Command;
 use support::*;

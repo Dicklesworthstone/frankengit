@@ -2,7 +2,7 @@
 //! Actual OneNode, native Git objects, persisted FrankenSQLite generations and
 //! authenticated HTTP issue writes. No substitute authority or lexical engine.
 #[path = "source_http/support.rs"]
-mod support;
+pub mod support;
 use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{GitObjectKind, git_object_id, sha1_digest, sha256_digest};
@@ -52,7 +52,7 @@ fn issue_write(node: OneNode, root: &Scratch) -> OneNode {
         .object_format;
     let config = root.config(format);
     let path = root.0.join("credentials");
-    credentials(&node, &path);
+    let _ = credentials(&node, &path);
     let server = Server::start(node, &path, 1, true, true);
     let body = b"expected_version=0&title=Metadata+only&body=";
     let response = exchange(

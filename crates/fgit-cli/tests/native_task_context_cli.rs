@@ -4,7 +4,7 @@
 //! Source acquisition, authority recovery and task custody use production paths.
 
 #[path = "../../fgit-node/tests/source_http/support.rs"]
-mod support;
+pub mod support;
 
 use fgit_authority::{ExpectedOld, IdempotencyKey, ProposedNew, RefCommand};
 use fgit_crypto::sha256_digest;

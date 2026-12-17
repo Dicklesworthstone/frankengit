@@ -2,9 +2,9 @@
 #![cfg(target_os = "linux")]
 //! Actual fg candidate execution, artifact export and saved-result recovery.
 #[path = "../../fgit-node/tests/trusted_candidate_workflow/support.rs"]
-mod candidate;
+pub mod candidate;
 #[path = "../../fgit-node/tests/trusted_merge_workflow/support.rs"]
-mod merge;
+pub mod merge;
 use fgit_crypto::sha256_digest;
 use fgit_node::TRUSTED_WORKFLOW_ARTIFACT_TRUST;
 use fgit_types::GitHashAlgorithm;

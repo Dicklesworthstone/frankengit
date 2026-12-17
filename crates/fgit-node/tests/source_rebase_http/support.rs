@@ -1,7 +1,7 @@
 //! Real two-commit suffixes and imported native objects; the TCP client and
 //! source server are the existing production-profile integration fixtures.
 #[path = "../source_replay_http/support.rs"]
-mod wire;
+pub mod wire;
 pub use wire::{
     BinaryReply, Endpoint, OWNER, Scratch, SourceServer, binary_exchange, configure, encode,
     extract_candidate, field, generation, hex, json, multipart, numeric, post_form, reopen,
@@ -49,6 +49,7 @@ fn loose(
 /// 2 already contains both changes so empty-commit policy is observable.
 /// 3 moves the unchanged first file, 4 also conflicts at the second step, and
 /// 5 moves the already-selected first file for inverse replay coverage.
+#[must_use]
 pub fn fixture(root: &Scratch, format: GitHashAlgorithm, mode: u8) -> (OneNode, History) {
     let source = root.0.join("rebase-source");
     fs::create_dir_all(source.join("refs/heads")).unwrap();
@@ -165,6 +166,7 @@ pub fn fixture(root: &Scratch, format: GitHashAlgorithm, mode: u8) -> (OneNode, 
         },
     )
 }
+#[must_use]
 pub fn prepare_form(f: &History) -> String {
     format!(
         "profile=linear-v1&object_format={}&source_ref=refs%2Fheads%2Ftopic&onto_ref=refs%2Fheads%2Fmain&expected_source={}&upstream={}&expected_onto={}&empty=stop&committer=Rebaser+%3Crebaser%40example.invalid%3E&timestamp=9",
@@ -174,6 +176,7 @@ pub fn prepare_form(f: &History) -> String {
         f.onto
     )
 }
+#[must_use]
 pub fn apply_form(f: &History, candidate: GitOid) -> String {
     format!(
         "profile=linear-v1&object_format={}&ref=refs%2Fheads%2Ftopic&expected_source={}&onto={}&candidate_commit={candidate}",
@@ -182,6 +185,7 @@ pub fn apply_form(f: &History, candidate: GitOid) -> String {
         f.onto
     )
 }
+#[must_use]
 pub fn tip(node: &OneNode, name: &[u8]) -> GitOid {
     let state = node
         .runtime()

@@ -1,6 +1,6 @@
 //! Canonical queue/PR observations over the shared imported native fixture.
 #[path = "../trusted_merge_workflow/support.rs"]
-mod imported;
+pub mod imported;
 pub(super) use imported::{
     Fixture, OWNER, REPOSITORY, TENANT, WORKFLOW, commit_bytes, generation, source_ref, target_ref,
 };
@@ -28,21 +28,26 @@ use fgit_types::{
 use fgit_wire::visibility::RefVisibility;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[must_use]
 pub fn second_ref() -> RefName {
     RefName::try_new(b"refs/heads/second").unwrap()
 }
+#[must_use]
 pub const fn version(value: u64) -> AggregateVersion {
     AggregateVersion::try_new(value).unwrap()
 }
+#[must_use]
 pub const fn pr(value: u64) -> PullRequestNumber {
     PullRequestNumber::try_new(value).unwrap()
 }
+#[must_use]
 pub fn session(key: &str) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(
         OWNER,
         IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
     )
 }
+#[must_use]
 pub fn metadata(index: u64) -> MergeMetadata {
     MergeMetadata {
         author: "Queue Author <author@example.invalid>".into(),
@@ -171,6 +176,7 @@ fn second_source(f: &Fixture, conflict: bool) -> GitOid {
     commit
 }
 
+#[must_use]
 pub fn data(entry: &QueuePrefixEntry) -> PullRequestData {
     PullRequestData {
         source_ref: entry.subject.source_ref.clone(),
@@ -238,6 +244,7 @@ pub fn change_queue(node: &OneNode, previous: u64, action: QueueCommandAction, k
     assert!(matches!(receipt.outcome, DecisionOutcome::Committed { .. }));
 }
 
+#[must_use]
 pub fn fixture(format: GitHashAlgorithm, conflict: bool) -> (Fixture, Vec<QueuePrefixEntry>) {
     let f = Fixture::new(format, WORKFLOW);
     let second = second_source(&f, conflict);
@@ -363,6 +370,7 @@ pub struct State {
     objects: BTreeSet<GitOid>,
     outbox: usize,
 }
+#[must_use]
 pub fn state(node: &OneNode) -> State {
     let current = node
         .runtime()

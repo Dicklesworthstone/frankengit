@@ -27,6 +27,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
+    #[must_use]
     pub fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
             "fg-import-pack-reuse-{}-{}",
@@ -38,12 +39,18 @@ impl Scratch {
     }
 }
 
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[must_use]
 pub fn config(root: &Path, format: GitHashAlgorithm, cache: usize) -> NodeConfig {
     NodeConfig::new(
         root.to_path_buf(),
@@ -55,12 +62,14 @@ pub fn config(root: &Path, format: GitHashAlgorithm, cache: usize) -> NodeConfig
     .with_received_pack_cache_bytes(cache)
 }
 
+#[must_use]
 pub fn node(root: &Path, format: GitHashAlgorithm, cache: usize) -> OneNode {
     let (mut node, _) = OneNode::init(config(root, format, cache)).unwrap();
     node.bring_into_service(HeadGeneration::FIRST).unwrap();
     node
 }
 
+#[must_use]
 pub fn reopen(root: &Path, format: GitHashAlgorithm, cache: usize) -> OneNode {
     // A newly built config must not inherit the previous process's Arc cache.
     let mut node = OneNode::open_existing(config(root, format, cache)).unwrap();
@@ -73,6 +82,7 @@ pub fn reopen(root: &Path, format: GitHashAlgorithm, cache: usize) -> OneNode {
     node
 }
 
+#[must_use]
 pub fn import(node: &OneNode, source: &Path, key: &[u8]) -> AdmissionResult {
     let request = node.request_context();
     node.runtime()
@@ -96,6 +106,7 @@ pub fn assert_committed(result: &AdmissionResult) {
     );
 }
 
+#[must_use]
 pub fn slots(root: &Path) -> Vec<PathBuf> {
     let mut slots = Vec::new();
     let Ok(scopes) = fs::read_dir(root.join("received-pack-cache/v1")) else {
@@ -116,6 +127,7 @@ pub fn slots(root: &Path) -> Vec<PathBuf> {
     slots
 }
 
+#[must_use]
 pub fn file_count(root: &Path) -> usize {
     let Ok(entries) = fs::read_dir(root) else {
         return 0;
@@ -148,6 +160,7 @@ pub struct Fixture {
     pub unselected: Option<GitOid>,
 }
 
+#[must_use]
 pub fn fixture(root: &Path, format: GitHashAlgorithm, layout: Layout, unselected: bool) -> Fixture {
     fs::create_dir_all(root.join("objects/pack")).unwrap();
     fs::create_dir_all(root.join("refs/heads")).unwrap();
@@ -365,6 +378,7 @@ pub fn append_hash(format: GitHashAlgorithm, bytes: &mut Vec<u8>) {
     }
 }
 
+#[must_use]
 pub fn fetch(node: OneNode, tip: GitOid, format: GitHashAlgorithm) -> (OneNode, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -447,6 +461,7 @@ const fn offset(object: &PackObject) -> u64 {
     }
 }
 
+#[must_use]
 pub fn decode(bytes: &[u8], format: GitHashAlgorithm) -> Objects {
     let limits = PackLimits::default();
     let pack = read_verified_pack(

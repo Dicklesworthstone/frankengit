@@ -1,7 +1,7 @@
 //! Integration-only server ownership and convenience requests over the shared
 //! real native repository fixture and TCP client.
 #[path = "shared.rs"]
-mod shared;
+pub mod shared;
 pub use shared::*;
 
 use fgit_node::{GitDaemonServerLimits, GitDaemonServerReceipt, OneNode};
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub const FOREIGN: PrincipalId = PrincipalId::from_bytes([0x43; 16]);
 
+#[must_use]
 pub fn grants(node: &OneNode, path: &Path) -> String {
     let head = header(node);
     replace(
@@ -36,6 +37,7 @@ pub struct Server {
     worker: Option<JoinHandle<GitDaemonServerReceipt>>,
 }
 impl Server {
+    #[must_use]
     pub fn start(node: OneNode, path: &Path, requests: usize, pulls: bool, outcomes: bool) -> Self {
         let route =
             String::from_utf8(node.git_daemon_repository_path().as_bytes().to_vec()).unwrap();
@@ -73,6 +75,7 @@ impl Server {
             worker: Some(worker),
         }
     }
+    #[must_use]
     pub fn finish(mut self) -> GitDaemonServerReceipt {
         self.worker.take().unwrap().join().unwrap()
     }
@@ -85,6 +88,7 @@ impl Drop for Server {
     }
 }
 
+#[must_use]
 pub fn get(endpoint: &Endpoint, suffix: &str, token: char) -> Reply {
     exchange(
         endpoint,
@@ -92,6 +96,7 @@ pub fn get(endpoint: &Endpoint, suffix: &str, token: char) -> Reply {
         true,
     )
 }
+#[must_use]
 pub fn post(
     endpoint: &Endpoint,
     number: u64,
@@ -139,6 +144,7 @@ pub fn committed(reply: &Reply) {
     assert!(reply.body.contains("\"outcome\":\"committed\""));
     assert!(reply.body.contains("\"delivery_acknowledged\":null"));
 }
+#[must_use]
 pub fn token(reply: &Reply) -> String {
     reply
         .body

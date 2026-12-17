@@ -1,10 +1,10 @@
 //! Existing native histories and HTTP clients; candidate preparation is always
 //! requested from the real server in this campaign.
 #[path = "../candidate_preparation_http/support.rs"]
-mod http;
+pub mod http;
 pub use http::*;
 #[path = "../trusted_merge_workflow/support.rs"]
-mod native;
+pub mod native;
 
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::GitObjectKind;
@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 pub const ADMIN: PrincipalId = native::OWNER;
 pub const MESSAGE: &[u8] = b"Prepare the exact remote queue head\n";
 
+#[must_use]
 pub fn session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(
         principal,
@@ -219,6 +220,7 @@ impl QueueFixture {
     }
 }
 
+#[must_use]
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -243,6 +245,7 @@ pub fn grants(path: &Path, binding: &str, target: &RefName) {
             + &scoped('0', FOREIGN, "queues-read,queues-write,queues-land", "all")),
     );
 }
+#[must_use]
 pub fn preparation(
     node: &OneNode,
     data: &PullRequestData,
@@ -266,6 +269,7 @@ pub fn preparation(
         hex(message),
     )
 }
+#[must_use]
 pub fn replace_field(body: &str, name: &str, value: &str) -> String {
     let prefix = format!("{name}=");
     let mut found = false;
@@ -285,6 +289,7 @@ pub fn replace_field(body: &str, name: &str, value: &str) -> String {
     assert!(found, "missing fixture field {name}");
     changed
 }
+#[must_use]
 pub fn chunked_body(body: &[u8], size: usize) -> Vec<u8> {
     let mut wire = Vec::new();
     for part in body.chunks(size) {
@@ -295,6 +300,7 @@ pub fn chunked_body(body: &[u8], size: usize) -> Vec<u8> {
     wire.extend_from_slice(b"0\r\n\r\n");
     wire
 }
+#[must_use]
 pub fn queue_prepare_wire(client: &Endpoint, body: &str, chunked: bool) -> Vec<u8> {
     let (wire, framing) = if chunked {
         (
@@ -316,9 +322,11 @@ pub fn queue_prepare_wire(client: &Endpoint, body: &str, chunked: bool) -> Vec<u
         &wire,
     )
 }
+#[must_use]
 pub fn queue_prepare(client: &Endpoint, body: &str, chunked: bool) -> BinaryReply {
     binary_exchange(client, &queue_prepare_wire(client, body, chunked), true)
 }
+#[must_use]
 pub fn withheld(client: &Endpoint, token: char, headers: &str, length: usize) -> BinaryReply {
     binary_exchange(
         client,
@@ -335,18 +343,23 @@ pub fn withheld(client: &Endpoint, token: char, headers: &str, length: usize) ->
         false,
     )
 }
+#[must_use]
 pub fn document(bytes: &[u8]) -> Value {
     json::parse(bytes).unwrap()
 }
+#[must_use]
 pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.object().unwrap().get(key).unwrap()
 }
+#[must_use]
 pub fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
+#[must_use]
 pub fn landing(metadata: &str) -> (String, String) {
     landing_for_method(metadata, "merge-commit")
 }
+#[must_use]
 pub fn landing_for_method(metadata: &str, method: &str) -> (String, String) {
     let value = document(metadata.as_bytes());
     assert_eq!(text_field(&value, "type"), "queue_merge_preparation");
@@ -370,6 +383,7 @@ pub fn landing_for_method(metadata: &str, method: &str) -> (String, String) {
     assert!(!command.contains("method="));
     (path, command)
 }
+#[must_use]
 pub fn land_wire(
     client: &Endpoint,
     path: &str,
@@ -407,6 +421,7 @@ pub fn land_wire(
         &wire,
     )
 }
+#[must_use]
 pub fn land(
     client: &Endpoint,
     path: &str,
@@ -494,6 +509,7 @@ pub fn advance(
     ));
 }
 
+#[must_use]
 pub fn large_message() -> Vec<u8> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut state = 0x2b98_06fe_537a_c421_u64;

@@ -2,7 +2,7 @@
 //! Real TCP conflict discovery -> resolution -> downloaded bundle -> independent
 //! review -> coupled merge. No replacement planner, repository or authority.
 #[path = "candidate_inspection_http/support.rs"]
-mod support;
+pub mod support;
 use support::*;
 
 use fgit_authority::{IdempotencyKey, key_recovery::RequestRecovery};
@@ -149,7 +149,7 @@ fn binary_resolution_survives_restart_and_only_the_reviewed_candidate_can_publis
                 .outbox
                 .len();
             let path = root.0.join("credentials");
-            configure(&node, &path);
+            let _ = configure(&node, &path);
             let server = Server::start(node, &path, 9, true, true);
             let (base_command, base) = discovery(&server.client, &data);
             let base_command = base_command + &format!("&method={method}");
@@ -283,7 +283,7 @@ fn binary_resolution_survives_restart_and_only_the_reviewed_candidate_can_publis
                 409,
                 "preparation_subject_moved",
             );
-            server.finish();
+            let _ = server.finish();
             let node = reopen(&config);
             assert_eq!(
                 generation(&node),
@@ -332,7 +332,7 @@ fn all_side_choices_and_explicit_delete_are_read_only_native_candidates() {
         let (node, data) = non_clean_fixture(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 7, true, false);
         let (base, _) = discovery(&server.client, &data);
         let mut candidates = BTreeSet::new();
@@ -349,7 +349,7 @@ fn all_side_choices_and_explicit_delete_are_read_only_native_candidates() {
             candidates.insert(candidate.binding.commit);
         }
         assert_eq!(candidates.len(), 4, "different final trees must not alias");
-        server.finish();
+        let _ = server.finish();
         let node = reopen(&config);
         assert_eq!(generation(&node), before + 1);
         for commit in candidates {
@@ -414,7 +414,7 @@ fn grants_keys_framing_and_unused_binary_data_refuse_before_construction() {
         400,
         "invalid_resolution_set",
     );
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     replace(
@@ -430,7 +430,7 @@ fn grants_keys_framing_and_unused_binary_data_refuse_before_construction() {
         );
         assert_eq!(reply.status, 403);
     }
-    server.finish();
+    let _ = server.finish();
     let node = reopen(&config);
     assert_eq!(generation(&node), before);
     node.shutdown().unwrap();
@@ -594,7 +594,7 @@ fn edited_and_closed_prs_cannot_silently_refresh_an_old_resolution_subject() {
         let (node, mut data) = non_clean_fixture(&root, format, true);
         let before = generation(&node);
         let path = root.0.join("credentials");
-        configure(&node, &path);
+        let _ = configure(&node, &path);
         let server = Server::start(node, &path, 8, true, false);
         let (base, _) = discovery(&server.client, &data);
         let original = base + &format!("&resolution={PATH_HEX}:ours");
