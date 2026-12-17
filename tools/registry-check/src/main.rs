@@ -7333,6 +7333,12 @@ fn collect_files(root: &Path, output: &mut Vec<PathBuf>) {
             // into per-pass artifacts and broke this lane twice on
             // 2026-08-23. Scratch trees are not review surface.
             || name == OsStr::new("beads_compliance_audit")
+            // RCH rewrites TMPDIR to `<remote-checkout>/.rch-tmp` on workers.
+            // Skip ONLY the active worker TMPDIR matching `.rch-tmp` so
+            // parallel tests creating/removing temp workspaces do not race
+            // live repository scans, while any unrelated committed `.rch-tmp`
+            // directory is still audited.
+            || is_active_rch_tmpdir(&path)
             || is_registry_checker_fixture_dir(&path)
         {
             continue;
@@ -7356,6 +7362,25 @@ fn collect_files(root: &Path, output: &mut Vec<PathBuf>) {
 /// and Rust snippets. They are executable test data, never production source,
 /// so the live self-check must not interpret their planted violations as a
 /// violation in the `FrankenGit` tree.
+fn is_active_rch_tmpdir(path: &Path) -> bool {
+    is_matching_rch_tmpdir(path, &std::env::temp_dir())
+}
+
+fn is_matching_rch_tmpdir(path: &Path, active_tmpdir: &Path) -> bool {
+    if path.file_name() != Some(OsStr::new(".rch-tmp"))
+        || active_tmpdir.file_name() != Some(OsStr::new(".rch-tmp"))
+    {
+        return false;
+    }
+    if path == active_tmpdir {
+        return true;
+    }
+    matches!(
+        (fs::canonicalize(path), fs::canonicalize(active_tmpdir)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
 fn is_registry_checker_fixture_dir(path: &Path) -> bool {
     path.file_name() == Some(OsStr::new("fixtures"))
         && path.parent().and_then(Path::file_name) == Some(OsStr::new("tests"))
@@ -10505,6 +10530,34 @@ impl CanonicalBody for EvidenceRecordBody {
         assert_error(
             &defective,
             "must bind a writer_throughput row to owner_bead `frankengit-root-doctrine-x2mv.4.9`",
+        );
+    }
+
+    #[test]
+    fn rch_worker_tmpdir_filter_skips_only_active_tmpdir_and_audits_committed_trees() {
+        let workspace = fixture_workspace("rch-tmpdir");
+        let root_rch_tmp = workspace.root.join(".rch-tmp");
+        let nested_rch_tmp = workspace.root.join("crates").join(".rch-tmp");
+        fs::create_dir_all(&root_rch_tmp).expect("create root .rch-tmp");
+        fs::create_dir_all(&nested_rch_tmp).expect("create nested .rch-tmp");
+
+        assert!(is_matching_rch_tmpdir(&root_rch_tmp, &root_rch_tmp));
+        assert!(!is_matching_rch_tmpdir(&nested_rch_tmp, &root_rch_tmp));
+        assert!(!is_matching_rch_tmpdir(
+            &root_rch_tmp,
+            Path::new("/tmp/not-rch-tmp")
+        ));
+
+        // A planted `.rch-tmp/Cargo.toml` that is NOT the active worker TMPDIR
+        // must still be collected and audited (no blind `.rch-tmp` carve-out).
+        let planted_manifest = root_rch_tmp.join("Cargo.toml");
+        fs::write(&planted_manifest, "[package]\nname = \"sneaky\"\n")
+            .expect("write planted manifest");
+        let mut collected = Vec::new();
+        collect_files(&workspace.root, &mut collected);
+        assert!(
+            collected.contains(&planted_manifest),
+            "non-active .rch-tmp manifest must remain visible to collect_files"
         );
     }
 }
