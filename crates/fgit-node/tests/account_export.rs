@@ -1880,3 +1880,536 @@ fn rust_archives_match_node_oracle_export_and_accepted_by_node_migrate_scripts()
         ],
     );
 }
+
+#[test]
+fn organisation_export_and_zero_repo_or_deleted_account_refusals() {
+    use fgit_forge::OrganisationNumber;
+    use fgit_forge::event::organisation::{
+        OrganisationAction, OrganisationCommand, OrganisationRole,
+    };
+    use fgit_node::DeprovisionPrincipalRequest;
+
+    const ORG_ACME: PrincipalId = PrincipalId::from_bytes([0x60; 16]);
+    const CAROL: PrincipalId = PrincipalId::from_bytes([0xC3; 16]);
+    const DAVE: PrincipalId = PrincipalId::from_bytes([0xD4; 16]);
+    const EMPTY_USER: PrincipalId = PrincipalId::from_bytes([0xE5; 16]);
+    const REPO_ORG: RepositoryId = RepositoryId::from_bytes([0x4C; 16]);
+
+    let work = TempDir::new("org-and-lifecycle");
+    let id_storage = work.path().join("identity");
+    let org_repo_storage = work.path().join("org-repo");
+    let now = now_secs();
+
+    let (mut id_node, _) = OneNode::init(
+        NodeConfig::new(id_storage.clone(), TENANT, IDENTITY_REPO)
+            .with_object_format(GitHashAlgorithm::Sha1),
+    )
+    .unwrap();
+    id_node.bring_into_service_at_current_head().unwrap();
+
+    let (mut org_repo_node, _) = OneNode::init(
+        NodeConfig::new(org_repo_storage.clone(), TENANT, REPO_ORG)
+            .with_object_format(GitHashAlgorithm::Sha1),
+    )
+    .unwrap();
+    org_repo_node.bring_into_service_at_current_head().unwrap();
+    let org_repo_req = org_repo_node.request_context();
+    let (_, iss_out) = org_repo_node
+        .runtime()
+        .block_on(org_repo_node.admit_issue_durable_in(
+            &org_repo_req,
+            &op_session(ALICE, "org-export-seed-issue"),
+            &IssueCommand {
+                number: IssueNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Org secret issue".into(),
+                    body: "ORG_EXPORT_CANARY_9911".into(),
+                    labels: Vec::new(),
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(iss_out.outcome, DecisionOutcome::Committed { .. }));
+    drop(org_repo_req);
+    org_repo_node.shutdown().unwrap();
+
+    let id_req = id_node.request_context();
+    let create_account = |num: u64, principal: PrincipalId, kind: AccountKind, handle: &str| {
+        let acc = AccountNumber::try_new(num).unwrap();
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.admit_account_durable_in(
+                &id_req,
+                &op_session(ADMIN, &format!("exp-acct-{num}")),
+                &AccountCommand {
+                    number: acc,
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.into(),
+                        },
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        acc
+    };
+    let mint_creds = |acc: AccountNumber, tag: &str| -> (String, String) {
+        let pat = id_node
+            .runtime()
+            .block_on(id_node.create_account_token_in(
+                &id_req,
+                &op_session(ADMIN, &format!("exp-pat-{tag}")),
+                CreateAccountTokenRequest {
+                    account_number: acc,
+                    explicit_number: None,
+                    scopes: vec!["read".into(), "source-read".into()],
+                    ref_scope_spec: String::new(),
+                    expires_at: None,
+                    label: format!("{tag}-pat"),
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            pat.outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        let sess_tok = generate_account_session_token();
+        let snap = id_node
+            .runtime()
+            .block_on(id_node.read_account_in(&id_req, acc))
+            .unwrap()
+            .unwrap();
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.admit_account_durable_in(
+                &id_req,
+                &op_session(ADMIN, &format!("exp-sess-{tag}")),
+                &AccountCommand {
+                    number: acc,
+                    expected_version: ExpectedVersion::Exactly(snap.version),
+                    action: AccountAction::StartSession {
+                        session_id: 1,
+                        token_sha256: sha256_digest(sess_tok.as_bytes()),
+                        strength_tag: AuthenticationStrength::MultiFactor.tag(),
+                        issued_at: now.saturating_sub(60),
+                        expires_at: now.saturating_add(86_400),
+                        label: format!("{tag}-sess"),
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        (pat.raw_token, sess_tok)
+    };
+
+    let org_acc = create_account(1, ORG_ACME, AccountKind::Organisation, "acme");
+    let alice_acc = create_account(2, ALICE, AccountKind::Human, "alice");
+    let bob_acc = create_account(3, BOB, AccountKind::Human, "bob");
+    let carol_acc = create_account(4, CAROL, AccountKind::Human, "carol");
+    let dave_acc = create_account(5, DAVE, AccountKind::Human, "dave");
+    let empty_acc = create_account(6, EMPTY_USER, AccountKind::Human, "empty");
+
+    let (alice_pat, alice_sess) = mint_creds(alice_acc, "alice");
+    let (bob_pat, bob_sess) = mint_creds(bob_acc, "bob");
+    let (carol_pat, carol_sess) = mint_creds(carol_acc, "carol");
+    let (dave_pat, dave_sess) = mint_creds(dave_acc, "dave");
+    let (empty_pat, empty_sess) = mint_creds(empty_acc, "empty");
+
+    let org_num = OrganisationNumber::try_new(1).unwrap();
+    for (actor, cmd, key) in [
+        (
+            ADMIN,
+            OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::NewStream,
+                action: OrganisationAction::Create {
+                    slug: "acme".into(),
+                    display_name: "Acme Corp".into(),
+                    initial_owners: vec![ADMIN, ALICE],
+                },
+            },
+            "exp-org-create",
+        ),
+        (
+            ALICE,
+            OrganisationCommand {
+                number: org_num,
+                expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+                action: OrganisationAction::AddMember {
+                    principal: CAROL,
+                    role: OrganisationRole::Member,
+                },
+            },
+            "exp-org-add-carol",
+        ),
+    ] {
+        let (_, term) = id_node
+            .runtime()
+            .block_on(id_node.admit_organisation_durable_in(
+                &id_req,
+                &op_session(actor, key),
+                &cmd,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+    }
+
+    // Assign REPO_ORG to ORG_ACME (defaults fail-closed Private) and grant BOB
+    // direct Read collaborator on REPO_ORG to test deleted-owner AccountSession.
+    let (_, term) = id_node
+        .runtime()
+        .block_on(id_node.assign_repository_owner_in(
+            &id_req,
+            &op_session(ADMIN, "exp-own-org-repo"),
+            REPO_ORG,
+            org_acc,
+            "/acme/org-secret.git".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+    let (_, term) = id_node
+        .runtime()
+        .block_on(id_node.grant_repository_collaborator_in(
+            &id_req,
+            &op_session(ORG_ACME, "exp-grant-bob-org"),
+            REPO_ORG,
+            bob_acc,
+            CollaboratorPermission::Read,
+            None,
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+    id_node.shutdown().unwrap();
+
+    let out = TempDir::new("org-and-lifecycle-out");
+    let missing_repo_root = work.path().join("does-not-exist-repo");
+
+    // 1. Outsider Dave (PAT + AccountSession) MUST fail with ReadAccessDenied
+    //    BEFORE opening repository storage on disk (even with missing_repo_root).
+    for (label, cred) in [
+        (
+            "dave-pat",
+            AccountExportCredential::PersonalAccessToken(dave_pat.clone()),
+        ),
+        (
+            "dave-sess",
+            AccountExportCredential::AccountSession(dave_sess.clone()),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let err = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &missing_repo_root,
+            &BTreeMap::new(),
+            org_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .expect_err("outsider must be refused before opening repo storage");
+        assert!(
+            matches!(err, AccountExportRefusal::ReadAccessDenied { .. }),
+            "{label} expected ReadAccessDenied, got {err:?}"
+        );
+        assert!(!dir.exists());
+    }
+
+    // 2. Org Owner Alice and Org Member Carol MUST BOTH succeed via PAT and
+    //    AccountSession on ORG_ACME's private repository!
+    for (label, cred) in [
+        (
+            "alice-org-pat",
+            AccountExportCredential::PersonalAccessToken(alice_pat.clone()),
+        ),
+        (
+            "alice-org-sess",
+            AccountExportCredential::AccountSession(alice_sess.clone()),
+        ),
+        (
+            "carol-org-pat",
+            AccountExportCredential::PersonalAccessToken(carol_pat.clone()),
+        ),
+        (
+            "carol-org-sess",
+            AccountExportCredential::AccountSession(carol_sess.clone()),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let receipt = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &org_repo_storage,
+            &BTreeMap::new(),
+            org_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .unwrap_or_else(|e| panic!("{label} must succeed: {e}"));
+        verify_manifest_files_offline(&dir, Some(receipt.manifest_sha256)).unwrap();
+    }
+
+    // 3. Zero-repository account IDOR refusal: stranger Dave (PAT + Session)
+    //    must be refused when exporting empty_acc; empty_acc's own credentials
+    //    (PAT + Session) succeed!
+    for (label, cred) in [
+        (
+            "dave-empty-pat",
+            AccountExportCredential::PersonalAccessToken(dave_pat),
+        ),
+        (
+            "dave-empty-sess",
+            AccountExportCredential::AccountSession(dave_sess),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let err = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &org_repo_storage,
+            &BTreeMap::new(),
+            empty_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .expect_err("stranger must be refused exporting zero-repo account");
+        assert!(
+            matches!(err, AccountExportRefusal::ReadAccessDenied { .. }),
+            "{label} expected ReadAccessDenied, got {err:?}"
+        );
+        assert!(!dir.exists());
+    }
+    for (label, cred) in [
+        (
+            "empty-own-pat",
+            AccountExportCredential::PersonalAccessToken(empty_pat.clone()),
+        ),
+        (
+            "empty-own-sess",
+            AccountExportCredential::AccountSession(empty_sess.clone()),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let receipt = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &org_repo_storage,
+            &BTreeMap::new(),
+            empty_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .unwrap_or_else(|e| panic!("{label} must succeed: {e}"));
+        verify_manifest_files_offline(&dir, Some(receipt.manifest_sha256)).unwrap();
+    }
+
+    // 4. Remove Carol from org + deprovision empty_user + delete org_acc ->
+    //    verify immediate revocations across PAT and AccountSession!
+    {
+        let mut id_open =
+            OneNode::open_existing(NodeConfig::new(id_storage.clone(), TENANT, IDENTITY_REPO))
+                .unwrap();
+        id_open.bring_into_service_at_current_head().unwrap();
+        let req = id_open.request_context();
+        let (_, term) = id_open
+            .runtime()
+            .block_on(id_open.admit_organisation_durable_in(
+                &req,
+                &op_session(ALICE, "exp-org-remove-carol"),
+                &OrganisationCommand {
+                    number: org_num,
+                    expected_version: ExpectedVersion::Exactly(
+                        AggregateVersion::try_new(2).unwrap(),
+                    ),
+                    action: OrganisationAction::RemoveMember { principal: CAROL },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        let deprov = id_open
+            .runtime()
+            .block_on(id_open.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, "exp-deprov-empty"),
+                &DeprovisionPrincipalRequest {
+                    target_principal: EMPTY_USER,
+                    reason: "deprovision empty owner".into(),
+                    http_credentials_files: Vec::new(),
+                    ssh_deploy_keys_files: Vec::new(),
+                    target_repositories: Vec::new(),
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(deprov.receipt.is_complete());
+        drop(req);
+        id_open.shutdown().unwrap();
+    }
+
+    // Removed org member Carol immediately refused (PAT + Session); Alice twin succeeds!
+    for (label, cred) in [
+        (
+            "carol-removed-pat",
+            AccountExportCredential::PersonalAccessToken(carol_pat),
+        ),
+        (
+            "carol-removed-sess",
+            AccountExportCredential::AccountSession(carol_sess),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let err = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &org_repo_storage,
+            &BTreeMap::new(),
+            org_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .expect_err("removed org member must be refused");
+        assert!(matches!(err, AccountExportRefusal::ReadAccessDenied { .. }));
+        assert!(!dir.exists());
+    }
+    let alice_twin_dir = out.path().join("alice-twin-after-carol");
+    let alice_twin = export_account_from_storage(
+        &id_storage,
+        TENANT,
+        IDENTITY_REPO,
+        &org_repo_storage,
+        &BTreeMap::new(),
+        org_acc,
+        &AccountExportCredential::PersonalAccessToken(alice_pat.clone()),
+        &alice_twin_dir,
+        &AccountExportOptions::new(now),
+    )
+    .expect("remaining org owner Alice must still export");
+    verify_manifest_files_offline(&alice_twin_dir, Some(alice_twin.manifest_sha256)).unwrap();
+
+    // Deprovisioned zero-repo owner refused on both PAT and AccountSession!
+    for (label, cred) in [
+        (
+            "empty-deprov-pat",
+            AccountExportCredential::PersonalAccessToken(empty_pat),
+        ),
+        (
+            "empty-deprov-sess",
+            AccountExportCredential::AccountSession(empty_sess),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let err = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &org_repo_storage,
+            &BTreeMap::new(),
+            empty_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .expect_err("deprovisioned principal must be refused even on zero-repo account");
+        assert!(matches!(err, AccountExportRefusal::Unauthenticated { .. }));
+        assert!(!dir.exists());
+    }
+
+    // 5. Delete org_acc -> active direct collaborator Bob's AccountSession AND
+    //    PAT (and Alice's PAT/Session) MUST ALL be refused with Unauthenticated!
+    {
+        let mut id_open =
+            OneNode::open_existing(NodeConfig::new(id_storage.clone(), TENANT, IDENTITY_REPO))
+                .unwrap();
+        id_open.bring_into_service_at_current_head().unwrap();
+        let req = id_open.request_context();
+        let (_, term) = id_open
+            .runtime()
+            .block_on(id_open.request_account_close_in(
+                &req,
+                &op_session(ORG_ACME, "exp-org-close"),
+                org_acc,
+                now,
+                now + 3_600,
+                3_600,
+                "delete org test".into(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        let (_, term) = id_open
+            .runtime()
+            .block_on(id_open.commit_account_deletion_in(
+                &req,
+                &op_session(ADMIN, "exp-org-delete"),
+                org_acc,
+                now + 3_600,
+                sha256_digest(b"exp-org-delete-retention"),
+                "delete org test".into(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(term.outcome, DecisionOutcome::Committed { .. }));
+        drop(req);
+        id_open.shutdown().unwrap();
+    }
+    for (label, cred) in [
+        (
+            "bob-deleted-org-sess",
+            AccountExportCredential::AccountSession(bob_sess),
+        ),
+        (
+            "bob-deleted-org-pat",
+            AccountExportCredential::PersonalAccessToken(bob_pat),
+        ),
+        (
+            "alice-deleted-org-sess",
+            AccountExportCredential::AccountSession(alice_sess),
+        ),
+        (
+            "alice-deleted-org-pat",
+            AccountExportCredential::PersonalAccessToken(alice_pat),
+        ),
+    ] {
+        let dir = out.path().join(label);
+        let err = export_account_from_storage(
+            &id_storage,
+            TENANT,
+            IDENTITY_REPO,
+            &org_repo_storage,
+            &BTreeMap::new(),
+            org_acc,
+            &cred,
+            &dir,
+            &AccountExportOptions::new(now),
+        )
+        .expect_err("deleted target account must refuse collaborator and org owner sessions/PATs");
+        assert!(
+            matches!(err, AccountExportRefusal::Unauthenticated { .. }),
+            "{label} expected Unauthenticated, got {err:?}"
+        );
+        assert!(!dir.exists());
+    }
+}

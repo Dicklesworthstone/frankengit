@@ -31,7 +31,9 @@ use std::time::Instant;
 
 use fgit_crypto::{sha256_digest, verify_mac};
 use fgit_forge::aggregate::AccountNumber;
-use fgit_forge::event::repository_access::{AccessRequirement, evaluate_repository_access};
+use fgit_forge::event::account::{AccountIdentityKey, AccountKind, AccountSnapshot};
+use fgit_forge::event::organisation::OrganisationRole;
+use fgit_forge::event::repository_access::AccessRequirement;
 use fgit_types::cell::{CellRefusal, CellState, CellTransitionCause};
 use fgit_types::{
     GitHashAlgorithm, HeadGeneration, PrincipalId, RepositoryId, RepositoryIncarnationId, TenantId,
@@ -562,16 +564,61 @@ impl OneNode {
     }
 }
 
+/// Verify whether `caller` is permitted to read an account that currently owns
+/// zero repositories (either the account principal itself, or a member of the
+/// uniquely resolved canonical organisation when `target_account.kind ==
+/// AccountKind::Organisation`). Ambiguous bindings fail closed.
+async fn caller_can_read_empty_account(
+    identity_node: &OneNode,
+    request: &NodeRequestContext,
+    target_account: &AccountSnapshot,
+    caller: PrincipalId,
+) -> Result<bool, AccountExportRefusal> {
+    if caller == target_account.principal {
+        return Ok(true);
+    }
+    if target_account.kind != AccountKind::Organisation {
+        return Ok(false);
+    }
+    let all_orgs = identity_node
+        .read_organisations_in(request)
+        .await
+        .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
+    if let AccountIdentityKey::OperatorHandle { handle } = &target_account.identity {
+        let slug_matches: Vec<_> = all_orgs.iter().filter(|org| org.slug == *handle).collect();
+        match slug_matches.as_slice() {
+            [org] => return Ok(org.members.contains_key(&caller)),
+            [] => {}
+            _ => return Ok(false),
+        }
+    }
+    let principal_matches: Vec<_> = all_orgs
+        .iter()
+        .filter(|org| org.members.get(&target_account.principal) == Some(&OrganisationRole::Owner))
+        .collect();
+    match principal_matches.as_slice() {
+        [org] => Ok(org.members.contains_key(&caller)),
+        _ => Ok(false),
+    }
+}
+
 /// Authenticate `credential` against `identity_node` and verify it holds live
-/// read access to EVERY repository in `target_repos` BEFORE any export directory
-/// is created or any data byte is written.
+/// read access to `target_account` and EVERY repository in `target_repos`
+/// BEFORE any repository store is opened, any export directory is created, or
+/// any data byte is written.
 async fn authorize_credential_for_repositories(
     identity_node: &OneNode,
     request: &NodeRequestContext,
+    target_account: &AccountSnapshot,
     credential: &AccountExportCredential,
     now_secs: u64,
     target_repos: &[RepositoryId],
 ) -> Result<PrincipalId, AccountExportRefusal> {
+    if target_account.lifecycle.is_deleted() {
+        return Err(AccountExportRefusal::Unauthenticated {
+            reason: "target account is deleted",
+        });
+    }
     match credential {
         AccountExportCredential::PersonalAccessToken(raw) => {
             let raw_bytes = raw.as_bytes();
@@ -611,6 +658,25 @@ async fn authorize_credential_for_repositories(
                     reason: "personal access token is expired",
                 });
             }
+            if identity_node
+                .read_account_by_principal_in(request, token.principal)
+                .await
+                .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?
+                .is_some_and(|acc| acc.lifecycle.is_deleted())
+            {
+                return Err(AccountExportRefusal::Unauthenticated {
+                    reason: "caller account is deleted",
+                });
+            }
+            if identity_node
+                .is_any_principal_deprovisioned_in(request, &[token.principal])
+                .await
+                .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?
+            {
+                return Err(AccountExportRefusal::Unauthenticated {
+                    reason: "token principal is deprovisioned",
+                });
+            }
             let has_read_scope = token
                 .scopes
                 .iter()
@@ -624,14 +690,41 @@ async fn authorize_credential_for_repositories(
                     reason: "personal access token lacks required read scope",
                 });
             }
+            if target_repos.is_empty() {
+                if !caller_can_read_empty_account(
+                    identity_node,
+                    request,
+                    target_account,
+                    token.principal,
+                )
+                .await?
+                {
+                    return Err(AccountExportRefusal::ReadAccessDenied {
+                        repository_id: identity_node.repository_id,
+                        reason: "token principal lacks read access to target account",
+                    });
+                }
+                return Ok(token.principal);
+            }
             for &repo_id in target_repos {
-                let (ownership, access) = identity_node
-                    .read_repository_access_context_in(request, repo_id)
+                let ctx = identity_node
+                    .read_repository_access_org_context_in(request, repo_id)
                     .await
                     .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
-                let decision = evaluate_repository_access(
-                    ownership.as_ref(),
-                    access.as_ref(),
+                if ctx.deleted_principals.contains(&token.principal)
+                    || ctx
+                        .owner_account
+                        .as_ref()
+                        .is_some_and(|owner| owner.lifecycle.is_deleted())
+                {
+                    return Err(AccountExportRefusal::Unauthenticated {
+                        reason: "account lifecycle is deleted",
+                    });
+                }
+                let decision = crate::account_records::evaluate_repository_access_with_org(
+                    ctx.ownership.as_ref(),
+                    ctx.access.as_ref(),
+                    ctx.owner_organisation.as_ref(),
                     Some(token.principal),
                     AccessRequirement::Read,
                 );
@@ -670,14 +763,41 @@ async fn authorize_credential_for_repositories(
                 .map_err(|_| AccountExportRefusal::Unauthenticated {
                     reason: "invalid, ended, or expired account session token",
                 })?;
+            if target_repos.is_empty() {
+                if !caller_can_read_empty_account(
+                    identity_node,
+                    request,
+                    target_account,
+                    session.principal,
+                )
+                .await?
+                {
+                    return Err(AccountExportRefusal::ReadAccessDenied {
+                        repository_id: identity_node.repository_id,
+                        reason: "session principal lacks read access to target account",
+                    });
+                }
+                return Ok(session.principal);
+            }
             for &repo_id in target_repos {
-                let (ownership, access) = identity_node
-                    .read_repository_access_context_in(request, repo_id)
+                let ctx = identity_node
+                    .read_repository_access_org_context_in(request, repo_id)
                     .await
                     .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
-                let decision = evaluate_repository_access(
-                    ownership.as_ref(),
-                    access.as_ref(),
+                if ctx.deleted_principals.contains(&session.principal)
+                    || ctx
+                        .owner_account
+                        .as_ref()
+                        .is_some_and(|owner| owner.lifecycle.is_deleted())
+                {
+                    return Err(AccountExportRefusal::Unauthenticated {
+                        reason: "account lifecycle is deleted",
+                    });
+                }
+                let decision = crate::account_records::evaluate_repository_access_with_org(
+                    ctx.ownership.as_ref(),
+                    ctx.access.as_ref(),
+                    ctx.owner_organisation.as_ref(),
                     Some(session.principal),
                     AccessRequirement::Read,
                 );
@@ -760,6 +880,7 @@ pub async fn export_account_with_nodes_in(
     let _caller_principal = authorize_credential_for_repositories(
         identity_node,
         identity_request,
+        &account,
         credential,
         options.now_secs,
         &target_ids,
@@ -974,6 +1095,20 @@ pub fn export_account_from_storage(
         .map_err(|err| AccountExportRefusal::IdentityAuthority(err.to_string()))?;
 
     let identity_req = identity_node.request_context();
+    let target_account = match identity_node
+        .runtime()
+        .block_on(identity_node.read_account_in(&identity_req, account_number))
+    {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            let _ = identity_node.shutdown();
+            return Err(AccountExportRefusal::UnknownAccount(account_number));
+        }
+        Err(err) => {
+            let _ = identity_node.shutdown();
+            return Err(AccountExportRefusal::IdentityAuthority(err.to_string()));
+        }
+    };
     let owned = identity_node
         .runtime()
         .block_on(identity_node.list_account_repositories_in(&identity_req, account_number));
@@ -1002,6 +1137,22 @@ pub fn export_account_from_storage(
             }
         }
         target_repos.retain(|id| filter.contains(id));
+    }
+
+    // Authorize BEFORE opening any owned repository SQLite handles on disk.
+    if let Err(err) = identity_node
+        .runtime()
+        .block_on(authorize_credential_for_repositories(
+            &identity_node,
+            &identity_req,
+            &target_account,
+            credential,
+            options.now_secs,
+            &target_repos,
+        ))
+    {
+        let _ = identity_node.shutdown();
+        return Err(err);
     }
 
     // Open each distinct owned repository in `CellState::VerifiedReadOnly`.
