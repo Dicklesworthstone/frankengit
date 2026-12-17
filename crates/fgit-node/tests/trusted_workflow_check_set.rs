@@ -17,7 +17,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 fn branch() -> RefName {
     RefName::try_new(b"refs/heads/main").unwrap()
 }
-fn publisher() -> PrincipalId {
+const fn publisher() -> PrincipalId {
     PrincipalId::from_bytes([0xc3; 16])
 }
 fn loose(root: &Path, fmt: GitHashAlgorithm, kind: GitObjectKind, body: &[u8]) -> GitOid {
@@ -142,7 +142,7 @@ impl Fixture {
             tree,
         }
     }
-    fn n(&self) -> &OneNode {
+    const fn n(&self) -> &OneNode {
         self.node.as_ref().unwrap()
     }
     fn reopen(&mut self) {

@@ -161,12 +161,15 @@ fn write_commit(
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!(
-        "author Fixture <fixture@example.invalid> {ts} +0000\n\
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author Fixture <fixture@example.invalid> {ts} +0000\n\
          committer Fixture <fixture@example.invalid> {ts} +0000\n\n{message}\n"
-    ));
+        ),
+    );
     write_loose_object(
         git_dir,
         format,

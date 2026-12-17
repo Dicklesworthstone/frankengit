@@ -32,7 +32,7 @@ impl Fixture {
             ));
             match fs::create_dir(&path) {
                 Ok(()) => break path,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => panic!("fixture directory: {e}"),
             }
         };

@@ -181,11 +181,14 @@ fn write_commit(
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
     if let Some(p) = parent {
-        body.push_str(&format!("parent {p}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {p}\n"));
     }
-    body.push_str(&format!(
-        "author {author_line} 1734000000 +0000\ncommitter {author_line} 1734000000 +0000\n\n{msg}\n"
-    ));
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author {author_line} 1734000000 +0000\ncommitter {author_line} 1734000000 +0000\n\n{msg}\n"
+        ),
+    );
     write_loose_object(
         git_dir,
         format,
@@ -805,7 +808,7 @@ fn phase7_generation_mismatch_authorization_planted_leak_and_authority_safety() 
         .expect("bind private repo");
     require_committed(&term, "bind private repo");
 
-    let id_cfg = IdentityAuthorityConfig::new(id_root.clone(), TENANT_P7, ID_REPO, format);
+    let id_cfg = IdentityAuthorityConfig::new(id_root, TENANT_P7, ID_REPO, format);
     let node = init_node(&code_root, TENANT_P7, CODE_REPO, format, Some(id_cfg));
     let req = node.request_context();
     node.runtime()

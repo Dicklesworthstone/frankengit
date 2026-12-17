@@ -170,10 +170,10 @@ fn receive_request(
         if index == 0 {
             // Deliberately omit `atomic`: quarantine validation must finish
             // before even the first otherwise-valid sibling can publish.
-            command.push_str(&format!(
-                "\0report-status object-format={}",
-                format.as_str()
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut command,
+                format_args!("\0report-status object-format={}", format.as_str()),
+            );
         }
         packets.push(Packet::Data(command.into_bytes()));
     }

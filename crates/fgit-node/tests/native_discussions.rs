@@ -61,7 +61,7 @@ fn session(key: &str) -> LoopbackReceiveSession {
         IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
     )
 }
-fn command(number: u64, version: u64, action: DiscussionAction) -> DiscussionCommand {
+const fn command(number: u64, version: u64, action: DiscussionAction) -> DiscussionCommand {
     DiscussionCommand {
         number: DiscussionNumber::try_new(number).unwrap(),
         expected_version: if version == 0 {

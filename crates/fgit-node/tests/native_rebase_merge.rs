@@ -122,7 +122,7 @@ fn tree(entries: &[(&[u8], u32, GitOid)]) -> Vec<u8> {
 fn commit(tree: GitOid, parents: &[GitOid], message: &str) -> Vec<u8> {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
     body.push_str("author Original <original@example.invalid> 5 -0330\ncommitter Original <original@example.invalid> 6 +0000\n\n");
     body.push_str(message);
@@ -189,7 +189,7 @@ fn fixture(root: &Path, format: GitHashAlgorithm, mode: u8) -> Fixture {
                 (b"keep", 0o100644, keep),
                 (b"selected", 0o100755, target_only),
             ]),
-            2 => expected_tree.clone(),
+            2 => expected_tree,
             4 => tree(&[
                 (b"keep", 0o100644, keep),
                 (b"later", 0o100644, target_only),

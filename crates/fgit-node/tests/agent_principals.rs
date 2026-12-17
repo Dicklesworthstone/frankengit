@@ -75,11 +75,11 @@ const fn actor(n: u8) -> PrincipalId {
     PrincipalId::from_bytes([n; 16])
 }
 
-fn tenant() -> TenantId {
+const fn tenant() -> TenantId {
     TenantId::from_bytes([0xd1; 16])
 }
 
-fn repo(n: u8) -> RepositoryId {
+const fn repo(n: u8) -> RepositoryId {
     RepositoryId::from_bytes([n; 16])
 }
 

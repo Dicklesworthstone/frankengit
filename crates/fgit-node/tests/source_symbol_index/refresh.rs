@@ -65,12 +65,9 @@ fn assert_live_equivalent(node: &OneNode, source: &data::Source) -> data::Report
 
 /// Explicit delete/add edits also test rename reuse without relying on any
 /// heuristic rename detector. The native commit/tree identities are decisive.
-fn edit_files(
-    node: &OneNode,
-    base: GitOid,
-    changes: &[(&[u8], Option<&[u8]>, Option<&[u8]>)],
-    key: &[u8],
-) -> GitOid {
+type FileChange<'a> = (&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>);
+
+fn edit_files(node: &OneNode, base: GitOid, changes: &[FileChange<'_>], key: &[u8]) -> GitOid {
     let mut patch = Vec::new();
     for (path, old, new) in changes {
         let a = quoted('a', path);
@@ -90,7 +87,12 @@ fn edit_files(
         for bytes in [old_bytes, new_bytes] {
             assert!(bytes.is_empty() || bytes.ends_with(b"\n"));
         }
-        let count = |bytes: &[u8]| bytes.iter().filter(|b| **b == b'\n').count();
+        let count = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .map(|&b| usize::from(b == b'\n'))
+                .sum::<usize>()
+        };
         let old_count = count(old_bytes);
         let new_count = count(new_bytes);
         let old_start = usize::from(old_count != 0);

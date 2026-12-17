@@ -128,7 +128,8 @@ fn wire(
 ) -> Vec<u8> {
     let mut headers = String::from("Content-Type: application/x-www-form-urlencoded\r\n");
     if let Some(key) = key {
-        headers.push_str(&format!("Idempotency-Key: {key}\r\n"));
+        let _ =
+            std::fmt::Write::write_fmt(&mut headers, format_args!("Idempotency-Key: {key}\r\n"));
     }
     let body = if chunked {
         headers.push_str("Transfer-Encoding: chunked\r\n");
@@ -141,7 +142,10 @@ fn wire(
         body.extend_from_slice(b"0\r\n\r\n");
         body
     } else {
-        headers.push_str(&format!("Content-Length: {}\r\n", form.len()));
+        let _ = std::fmt::Write::write_fmt(
+            &mut headers,
+            format_args!("Content-Length: {}\r\n", form.len()),
+        );
         form.as_bytes().to_vec()
     };
     request(
@@ -573,7 +577,8 @@ fn withheld(
         "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {length}\r\nExpect: 100-continue\r\n"
     );
     if let Some(key) = key {
-        headers.push_str(&format!("Idempotency-Key: {key}\r\n"));
+        let _ =
+            std::fmt::Write::write_fmt(&mut headers, format_args!("Idempotency-Key: {key}\r\n"));
     }
     let reply = exchange(
         client,

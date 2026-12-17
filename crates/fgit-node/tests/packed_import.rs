@@ -190,7 +190,7 @@ fn write_packed_repository_with_format(
             entries.push(FixtureEntry::Base {
                 type_code: 3,
                 oid: base_blob,
-                body: base_blob_body.clone(),
+                body: base_blob_body,
             });
         }
     }

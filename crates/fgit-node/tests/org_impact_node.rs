@@ -187,12 +187,15 @@ fn write_commit(
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!(
-        "author OrgTest <org@frankengit.invalid> {ts} +0000\n\
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author OrgTest <org@frankengit.invalid> {ts} +0000\n\
          committer OrgTest <org@frankengit.invalid> {ts} +0000\n\n{message}\n"
-    ));
+        ),
+    );
     write_loose_object(
         git_dir,
         format,
@@ -244,7 +247,7 @@ fn seed_node_from_git_dir(node: &OneNode, git_dir: &Path, key: &[u8]) {
 }
 
 struct LiveOrgFixture {
-    _scratch: Scratch,
+    scratch: Scratch,
     identity_storage: PathBuf,
     producer_storage: PathBuf,
     consumer_old_storage: PathBuf,
@@ -579,7 +582,7 @@ impl LiveOrgFixture {
         );
 
         Self {
-            _scratch: scratch,
+            scratch,
             identity_storage,
             producer_storage,
             consumer_old_storage,
@@ -698,7 +701,7 @@ fn live_onenode_org_impact_binds_real_heads_generations_fg060_releases_and_revoc
         oid: org.producer_v1_commit,
     };
     let query = NodeOrgImpactQuery {
-        seed: seed.clone(),
+        seed: seed,
         budget: OrgImpactWorkBudget::default(),
         max_edges_per_step: None,
     };
@@ -953,7 +956,7 @@ fn live_onenode_checkpoint_resume_and_real_invalidations() {
             GitHashAlgorithm::Sha1,
         );
         let preq = prod_node.request_context();
-        let rw_git = org._scratch.0.join("src-producer-rewind.git");
+        let rw_git = org.scratch.0.join("src-producer-rewind.git");
         init_bare_git_dir(&rw_git, GitHashAlgorithm::Sha1);
         let b_alt = write_blob(&rw_git, GitHashAlgorithm::Sha1, b"rewritten history\n");
         let t_alt = write_tree(
@@ -1055,11 +1058,8 @@ fn live_onenode_checkpoint_resume_and_real_invalidations() {
     // Real invalidation 4: collaborator revocation -> PolicySnapshotChanged
     // (checked before MembershipChanged!).
     {
-        let id_node = open_serving_node(
-            org.identity_storage.clone(),
-            IDENTITY_REPO,
-            GitHashAlgorithm::Sha1,
-        );
+        let id_node =
+            open_serving_node(org.identity_storage, IDENTITY_REPO, GitHashAlgorithm::Sha1);
         let ireq = id_node.request_context();
         let (_, term) = id_node
             .runtime()
@@ -1097,9 +1097,9 @@ fn live_onenode_respects_canonical_head_target_and_blocks_closing_principal() {
     // without `.frankengit/dependencies.json`. `org_impact` MUST resolve
     // `head_target` (`refs/heads/trunk`) rather than hardcoding `main`.
     let trunk_repo = RepositoryId::from_bytes([0x98; 16]);
-    let trunk_storage = org._scratch.0.join("fg-trunk-consumer");
+    let trunk_storage = org.scratch.0.join("fg-trunk-consumer");
     let trunk_ref = RefName::try_new(b"refs/heads/trunk").unwrap();
-    let trunk_src = org._scratch.0.join("src-trunk.git");
+    let trunk_src = org.scratch.0.join("src-trunk.git");
     init_bare_git_dir(&trunk_src, GitHashAlgorithm::Sha1);
 
     let main_blob = write_blob(&trunk_src, GitHashAlgorithm::Sha1, b"decoy main\n");

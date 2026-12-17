@@ -375,7 +375,7 @@ fn source_grants_revocation_identity_injection_and_resource_refusals_never_relea
         no_context(&refused);
     }
     // Atomic file replacement affects the next request, including source reads.
-    replace(&path, &(header.clone() + &row('d', OWNER, "read")));
+    replace(&path, &(header + &row('d', OWNER, "read")));
     let revoked = post(&server.client, "agent-context", 'a', &input, false);
     status(&revoked, 401);
     no_context(&revoked);

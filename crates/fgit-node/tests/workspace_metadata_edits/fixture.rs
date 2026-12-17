@@ -21,18 +21,18 @@ use fgit_types::{
 use fgit_wire::visibility::RefVisibility;
 
 const REPOSITORY: RepositoryId = RepositoryId::from_bytes([0xc2; 16]);
-pub(super) const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([0xc3; 16]);
+pub const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([0xc3; 16]);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn path(value: &str) -> TreePath {
+pub fn path(value: &str) -> TreePath {
     TreePath::parse_default(value.as_bytes()).unwrap()
 }
 
-pub(super) fn reference() -> RefName {
+pub fn reference() -> RefName {
     RefName::try_new(b"refs/heads/main").unwrap()
 }
 
-pub(super) fn capability(reads: &[&str], writes: &[&str]) -> TreeCapability {
+pub fn capability(reads: &[&str], writes: &[&str]) -> TreeCapability {
     TreeCapability::new(
         WorkspaceId::from_bytes([0xc4; 16]),
         REPOSITORY,
@@ -41,19 +41,19 @@ pub(super) fn capability(reads: &[&str], writes: &[&str]) -> TreeCapability {
     )
 }
 
-pub(super) fn complete_capability() -> TreeCapability {
+pub fn complete_capability() -> TreeCapability {
     let scope = ["dst", "link", "module", "new", "src", "untouched.txt"];
     capability(&scope, &scope)
 }
 
-pub(super) fn basis(oid: GitOid, mode: FileMode) -> BasisEntry {
+pub fn basis(oid: GitOid, mode: FileMode) -> BasisEntry {
     BasisEntry {
         oid: oid.as_bytes().to_vec(),
         mode,
     }
 }
 
-pub(super) fn rename(from: &str, to: &str, basis_entry: Option<BasisEntry>) -> TreeEditIntent {
+pub fn rename(from: &str, to: &str, basis_entry: Option<BasisEntry>) -> TreeEditIntent {
     TreeEditIntent::Rename {
         from: path(from),
         to: path(to),
@@ -61,11 +61,7 @@ pub(super) fn rename(from: &str, to: &str, basis_entry: Option<BasisEntry>) -> T
     }
 }
 
-pub(super) fn chmod(
-    target: &str,
-    basis_entry: Option<BasisEntry>,
-    after: FileMode,
-) -> TreeEditIntent {
+pub fn chmod(target: &str, basis_entry: Option<BasisEntry>, after: FileMode) -> TreeEditIntent {
     TreeEditIntent::Chmod {
         path: path(target),
         basis_entry,
@@ -73,7 +69,7 @@ pub(super) fn chmod(
     }
 }
 
-pub(super) fn write(target: &str, content: &[u8], mode: FileMode) -> TreeEditIntent {
+pub fn write(target: &str, content: &[u8], mode: FileMode) -> TreeEditIntent {
     TreeEditIntent::Write {
         path: path(target),
         content: content.to_vec(),
@@ -82,7 +78,7 @@ pub(super) fn write(target: &str, content: &[u8], mode: FileMode) -> TreeEditInt
     }
 }
 
-pub(super) fn intents(entries: impl IntoIterator<Item = TreeEditIntent>) -> IntentLog {
+pub fn intents(entries: impl IntoIterator<Item = TreeEditIntent>) -> IntentLog {
     let mut log = IntentLog::new();
     for entry in entries {
         log.push(entry);
@@ -126,7 +122,7 @@ fn loose(root: &Path, format: GitHashAlgorithm, kind: GitObjectKind, body: &[u8]
     oid
 }
 
-pub(super) struct Fixture {
+pub struct Fixture {
     root: PathBuf,
     node: Option<OneNode>,
     pub(super) format: GitHashAlgorithm,
@@ -238,7 +234,7 @@ impl Fixture {
         }
     }
 
-    pub(super) fn node(&self) -> &OneNode {
+    pub(super) const fn node(&self) -> &OneNode {
         self.node.as_ref().unwrap()
     }
 
@@ -297,7 +293,7 @@ impl Drop for Fixture {
     }
 }
 
-fn mode_label(mode: FileMode) -> &'static str {
+const fn mode_label(mode: FileMode) -> &'static str {
     match mode {
         FileMode::Regular => "100644",
         FileMode::Executable => "100755",
@@ -305,14 +301,14 @@ fn mode_label(mode: FileMode) -> &'static str {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct ExportObservation {
+pub struct ExportObservation {
     pub(super) tree: GitOid,
     pub(super) paths: Vec<TreePath>,
     pub(super) objects: BTreeMap<GitOid, (GitObjectKind, Vec<u8>)>,
     pub(super) reused: usize,
 }
 
-pub(super) fn export(
+pub fn export(
     fixture: &Fixture,
     request: &NodeRequestContext,
     expected_commit: GitOid,
@@ -370,7 +366,7 @@ fn export_as<A: HashAlgorithm>(
     })
 }
 
-pub(super) fn export_default(
+pub fn export_default(
     fixture: &Fixture,
     log: &IntentLog,
 ) -> Result<ExportObservation, NodeWorkspaceRefusal> {

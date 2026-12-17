@@ -424,11 +424,11 @@ fn mixed_push_outcomes_are_read_by_original_key_and_index_without_another_pack()
                 + &row('b', stranger, "outcomes-read")),
         );
         let server = Server::start(node, &path, 7, [false, false, true]);
-        for index in 0..2 {
+        for (index, command) in known.commands.iter().enumerate().take(2) {
             terminal(
                 &lookup(&server, 'a', "mixed-lost", Some(index)),
-                known.commands[index].tx_id,
-                known.commands[index].terminal,
+                command.tx_id,
+                command.terminal,
             );
         }
         // The original non-atomic key binds the session but is not a child seal.

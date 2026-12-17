@@ -235,12 +235,12 @@ fn delegated_workspace_fetches_cannot_reuse_the_commit_allowance() {
 
 #[test]
 fn authority_selected_ref_reaches_a_real_host_workspace_and_survives_process_reopen() {
-    let s = Scratch::new();
-    let (mut node, _) = OneNode::init(config(&s.0)).unwrap();
+    let scratch = Scratch::new();
+    let (mut node, _) = OneNode::init(config(&scratch.0)).unwrap();
     node.bring_into_service(HeadGeneration::FIRST).unwrap();
-    import(&node, &s.0);
+    import(&node, &scratch.0);
     let request = node.request_context();
-    let m = node
+    let manifest = node
         .runtime()
         .block_on(node.sparse_workspace_manifest_in::<Sha1>(
             &request,
@@ -251,9 +251,9 @@ fn authority_selected_ref_reaches_a_real_host_workspace_and_survives_process_reo
             SparseLimits::default(),
         ))
         .unwrap();
-    assert_eq!(m.entries().len(), 1);
+    assert_eq!(manifest.entries().len(), 1);
     assert_eq!(
-        m.entries()[0].kind().body().unwrap(),
+        manifest.entries()[0].kind().body().unwrap(),
         b"authority-selected bytes\n"
     );
     let selected = node
@@ -261,30 +261,30 @@ fn authority_selected_ref_reaches_a_real_host_workspace_and_survives_process_reo
         .block_on(node.materialize_admission_in(&request))
         .unwrap();
     assert_eq!(
-        m.receipt().source_commit_oid().as_bytes(),
+        manifest.receipt().source_commit_oid().as_bytes(),
         selected.snapshot().refs[&reference()].as_bytes()
     );
-    let p = SparseWorkspacePlan::new(
-        Arc::new(m),
+    let plan = SparseWorkspacePlan::new(
+        Arc::new(manifest),
         vec![TreePath::parse_default(b"file.txt").unwrap()],
         &cap(),
         0,
         SparseLimits::default(),
     )
     .unwrap();
-    let l = ObligationLedger::root(
+    let ledger = ObligationLedger::root(
         RegionId::new(91),
         LeakDisposition::RecordAndContinue,
-        p.budget(),
+        plan.budget(),
     );
-    let r = l
-        .reserve(p.reservation(), l.grant(p.budget()).unwrap())
+    let reservation = ledger
+        .reserve(plan.reservation(), ledger.grant(plan.budget()).unwrap())
         .unwrap();
     let mut workspace = SparseWorkspace::materialize(
-        p,
-        File::open(&s.0).unwrap(),
+        plan,
+        File::open(&scratch.0).unwrap(),
         TreePath::parse_default(b"workspace").unwrap(),
-        r,
+        reservation,
         &cap(),
         0,
         &|_| false,
@@ -300,7 +300,7 @@ fn authority_selected_ref_reaches_a_real_host_workspace_and_survives_process_reo
         matches!(&log.intents()[0],TreeEditIntent::Write{content,..} if content==b"ordinary tool output\n")
     );
     let _settled = workspace.close().unwrap();
-    assert!(matches!(l.close(), RegionCloseOutcome::Quiescent(_)));
+    assert!(matches!(ledger.close(), RegionCloseOutcome::Quiescent(_)));
     // Workspace output is still an intent, not a ref publication.
     let unchanged = node
         .runtime()
@@ -326,7 +326,7 @@ fn authority_selected_ref_reaches_a_real_host_workspace_and_survives_process_reo
             "--nocapture",
         ])
         .env_clear()
-        .env("FGIT_NODE_TREEFS_REOPEN", &s.0)
+        .env("FGIT_NODE_TREEFS_REOPEN", &scratch.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())

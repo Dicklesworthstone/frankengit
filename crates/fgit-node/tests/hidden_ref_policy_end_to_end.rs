@@ -148,7 +148,7 @@ fn config(root: PathBuf) -> NodeConfig {
     config_for(root, GitHashAlgorithm::Sha1)
 }
 
-fn object_format(algorithm: GitHashAlgorithm) -> GitObjectFormat {
+const fn object_format(algorithm: GitHashAlgorithm) -> GitObjectFormat {
     match algorithm {
         GitHashAlgorithm::Sha1 => GitObjectFormat::Sha1,
         GitHashAlgorithm::Sha256 => GitObjectFormat::Sha256,
@@ -209,7 +209,7 @@ fn receive_context_for(algorithm: GitHashAlgorithm) -> ReceiveContext {
     .expect("fixed receive context is coherent")
 }
 
-fn receive_command_caps(algorithm: GitHashAlgorithm) -> &'static str {
+const fn receive_command_caps(algorithm: GitHashAlgorithm) -> &'static str {
     match algorithm {
         GitHashAlgorithm::Sha1 => "report-status",
         GitHashAlgorithm::Sha256 => "report-status object-format=sha256",

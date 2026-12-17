@@ -266,14 +266,18 @@ fn http_raw(
     let payload = body.unwrap_or("");
     let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     if let Some(tok) = bearer {
-        raw.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        let _ =
+            std::fmt::Write::write_fmt(&mut raw, format_args!("Authorization: Bearer {tok}\r\n"));
     }
     if let Some(ct) = content_type {
-        raw.push_str(&format!("Content-Type: {ct}\r\n"));
+        let _ = std::fmt::Write::write_fmt(&mut raw, format_args!("Content-Type: {ct}\r\n"));
     }
     raw.push_str(extra_headers);
     if !payload.is_empty() || matches!(method, "POST" | "PUT") {
-        raw.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        let _ = std::fmt::Write::write_fmt(
+            &mut raw,
+            format_args!("Content-Length: {}\r\n", payload.len()),
+        );
     }
     raw.push_str("\r\n");
     raw.push_str(payload);
@@ -1800,17 +1804,17 @@ fn deletion_and_paginated_gc_purge_every_planted_marker_across_all_surfaces() {
 
     let receipt_path = work.path().join("deletion-receipt.json");
     let mut opts = AccountDeletionOptions::new(del_date);
-    opts.external_index_dirs.push(ext_idx.clone());
-    opts.external_cache_dirs.push(ext_cache.clone());
+    opts.external_index_dirs.push(ext_idx);
+    opts.external_cache_dirs.push(ext_cache);
     opts.http_credential_targets
         .push(HttpCredentialRegenTarget {
-            path: http_creds_file.clone(),
+            path: http_creds_file,
             target_tenant: TENANT,
             target_repository: REPO_A,
             target_incarnation: fx.repo_incarnation,
         });
     opts.ssh_deploy_key_targets.push(SshKeyRegenTarget {
-        path: ssh_keys_file.clone(),
+        path: ssh_keys_file,
         target_repository: REPO_A,
     });
     opts.receipt_out = Some(receipt_path.clone());

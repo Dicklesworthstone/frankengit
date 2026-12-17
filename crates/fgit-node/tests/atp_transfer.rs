@@ -141,12 +141,15 @@ fn write_commit(
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!(
-        "author Fixture <fixture@example.invalid> {timestamp} +0000\n\
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author Fixture <fixture@example.invalid> {timestamp} +0000\n\
          committer Fixture <fixture@example.invalid> {timestamp} +0000\n\n{message}\n"
-    ));
+        ),
+    );
     write_loose_object(
         git_dir,
         format,
@@ -837,7 +840,7 @@ fn atp_vs_standard_transfer_measures_wire_bytes_wall_time_and_cpu_with_aa_contro
             &atp_inc_rx.request_context(),
             &session("bench-atp-inc"),
             &atp_inc_pkg.package_bytes,
-            &[(main_ref.clone(), Some(c_base))],
+            &[(main_ref, Some(c_base))],
             AtpImportQuery::default(),
             AdmissionLimits::default(),
         ))
@@ -1231,7 +1234,7 @@ fn atp_refusals_and_permitted_twins_enforce_cache_integrity_graph_and_authority_
             &receiver_clean.request_context(),
             &session("stale-lease"),
             &exported.package_bytes,
-            &[(main_ref.clone(), Some(wrong_old))],
+            &[(main_ref, Some(wrong_old))],
             AtpImportQuery::default(),
             AdmissionLimits::default(),
         ))

@@ -81,10 +81,13 @@ fn operation() -> ArtifactOperation<'static> {
 fn source(node: &OneNode, name: &[u8], files: &[(&str, String)]) -> GitOid {
     let mut patch = String::new();
     for (path, body) in files {
-        patch.push_str(&format!(
-            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
-            body.lines().count()
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut patch,
+            format_args!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+                body.lines().count()
+            ),
+        );
         for line in body.lines() {
             patch.push('+');
             patch.push_str(line);
@@ -431,7 +434,7 @@ fn checksum_payload_destination_and_coverage_refusals_precede_every_immutable_pu
         &checksum(&damaged),
     );
     assert!(refused_without_put(invoke(&damaged_command)).contains("PayloadMismatch"));
-    let mut limited = valid.clone();
+    let mut limited = valid;
     limited.extend(["--max-payload-bytes".into(), "1".into()]);
     refused_without_put(invoke(&limited));
     assert!(

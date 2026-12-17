@@ -41,10 +41,10 @@ fn ci_ref() -> RefName {
 fn second_ref() -> RefName {
     branch(b"refs/heads/topic-two")
 }
-fn pull_number(number: u64) -> PullRequestNumber {
+const fn pull_number(number: u64) -> PullRequestNumber {
     PullRequestNumber::try_new(number).unwrap()
 }
-fn version(number: u64) -> AggregateVersion {
+const fn version(number: u64) -> AggregateVersion {
     AggregateVersion::try_new(number).unwrap()
 }
 fn session(key: &[u8]) -> LoopbackReceiveSession {

@@ -132,7 +132,7 @@ fn protect(node: &OneNode) -> PolicyEpoch {
 fn protected_fast_forward_accepts_exact_source_review_and_preserves_withdrawal_restart_and_retry() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture_with_history(&scratch.0, format, false, true);
+        let f = fixture_with_history(&scratch.0, format, false, true);
         let epoch = protect(&f.node);
         let offered = intent(&f);
         let original_refs = refs(&f.node);
@@ -190,7 +190,7 @@ fn protected_fast_forward_accepts_exact_source_review_and_preserves_withdrawal_r
         // permanently fabricated refusal. The exact key succeeds when supplied.
         assert!(vote(&f.node, &approval, None, b"exact-review").is_err());
         let first_vote = vote(&f.node, &approval, Some(&bytes), b"exact-review").unwrap();
-        committed(first_vote.1.clone());
+        committed(first_vote.1);
         assert_eq!(refs(&f.node), original_refs, "voting never moves a branch");
         let request = f.node.request_context();
         let page = f
@@ -278,7 +278,7 @@ fn source_tip_review_requires_native_ancestry_and_selected_complete_live_inspect
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         for divergent in [true, false] {
             let scratch = Scratch::new();
-            let mut f = fixture_with_history(&scratch.0, format, divergent, true);
+            let f = fixture_with_history(&scratch.0, format, divergent, true);
             let approval = command(&f, PolicyEpoch::FIRST);
             let bytes = bundle(&f);
             let original_refs = refs(&f.node);

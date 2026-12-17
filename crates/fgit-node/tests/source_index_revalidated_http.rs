@@ -138,7 +138,7 @@ fn default_http_reuses_index_after_metadata_writes_without_rewriting_provenance(
             &server.client,
             "search-index",
             'a',
-            &format!("{}&channel=path&term_hex=646174", common(format),),
+            &format!("{}&channel=path&term_hex=646174", common(format)),
             false,
         );
         status(&path, 200);
@@ -186,7 +186,7 @@ fn pagination_pins_current_head_and_original_generation_without_implicit_rebase(
     assert_eq!(text(&before.body, "next_after"), "2");
     status(&issue(&server.client, 1), 200);
     let next = |snapshot: &str| {
-        format!("{request_form}&expected_head={snapshot}&expected_commit={commit}&after=2",)
+        format!("{request_form}&expected_head={snapshot}&expected_commit={commit}&after=2")
     };
     let stale = post(
         &server.client,

@@ -23,7 +23,7 @@ fn rule(path: &[u8], scope: PathReviewScope, reviewer: u8) -> PathReviewRule {
         required_approvals: 1,
     }
 }
-fn methods() -> [NativeMergeMethod; 3] {
+const fn methods() -> [NativeMergeMethod; 3] {
     [
         NativeMergeMethod::MergeCommit,
         NativeMergeMethod::Squash,

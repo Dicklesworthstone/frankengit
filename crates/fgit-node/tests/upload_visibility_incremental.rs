@@ -56,7 +56,7 @@ fn zero_oid(format: GitHashAlgorithm) -> GitOid {
     GitOid::from_hex(format, &"0".repeat(format.digest_len() * 2)).unwrap()
 }
 
-fn crypto_kind(kind: ObjectType) -> GitObjectKind {
+const fn crypto_kind(kind: ObjectType) -> GitObjectKind {
     match kind {
         ObjectType::Commit => GitObjectKind::Commit,
         ObjectType::Tree => GitObjectKind::Tree,

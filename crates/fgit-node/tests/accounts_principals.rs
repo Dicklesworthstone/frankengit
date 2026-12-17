@@ -876,19 +876,19 @@ fn two_repository_account_revocation_across_every_route_and_transport() {
     assert_eq!(st_k2, 201, "{body_k2}");
 
     let ssh_auth_a = CanonicalDeployKeyAuthorizer::new(
-        NodeConfig::new(repo_a_dir.clone(), TENANT, REPO_A),
+        NodeConfig::new(repo_a_dir, TENANT, REPO_A),
         REPO_A,
         REPO_A,
         None,
     )
     .with_identity_authority(id_cfg.clone());
     let ssh_auth_b = CanonicalDeployKeyAuthorizer::new(
-        NodeConfig::new(repo_b_dir.clone(), TENANT, REPO_B),
+        NodeConfig::new(repo_b_dir, TENANT, REPO_B),
         REPO_B,
         REPO_B,
         None,
     )
-    .with_identity_authority(id_cfg.clone());
+    .with_identity_authority(id_cfg);
 
     // Both SSH keys authorized on BOTH repositories; Bob's key refused on both!
     for (auth, repo) in [(&ssh_auth_a, REPO_A), (&ssh_auth_b, REPO_B)] {

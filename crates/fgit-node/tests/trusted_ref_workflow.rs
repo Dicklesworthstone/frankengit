@@ -110,7 +110,7 @@ impl Fixture {
         fixture.import(b"initial");
         fixture
     }
-    fn node(&self) -> &OneNode {
+    const fn node(&self) -> &OneNode {
         self.node.as_ref().unwrap()
     }
     fn parent(&self) -> PathBuf {

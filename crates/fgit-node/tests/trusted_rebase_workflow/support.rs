@@ -34,12 +34,11 @@ pub type Published = (TxId, TerminalOutcome);
 pub fn session(principal: PrincipalId, key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(principal, IdempotencyKey::new(key.to_vec()).unwrap())
 }
-pub fn committed(result: Published) -> Published {
+pub fn committed(result: &Published) {
     assert!(
         matches!(result.1.outcome, DecisionOutcome::Committed { .. }),
         "{result:?}"
     );
-    result
 }
 
 pub struct Case {
@@ -55,7 +54,8 @@ impl Case {
         let f = Fixture::new_rebase(format, WORKFLOW);
         let node = f.node();
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_pull_request_durable_in(
                     &node.request_context(),
                     &session(OWNER, b"rebase-check-open"),
@@ -124,7 +124,7 @@ impl Case {
             bundle: prepared.preparation.bundle.unwrap(),
         }
     }
-    pub fn node(&self) -> &OneNode {
+    pub const fn node(&self) -> &OneNode {
         self.f.node()
     }
     pub fn execute(
@@ -166,7 +166,7 @@ impl Case {
                         batch,
                         index,
                         self.subject.clone(),
-                        self.binding.clone(),
+                        self.binding,
                         sha256_digest(&self.bundle),
                         &|| true,
                     )
@@ -210,7 +210,8 @@ impl Case {
             },
         };
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_review_protection_durable_in(
                     &node.request_context(),
                     &session(OWNER, b"protect-rebase-candidate-check"),
@@ -224,7 +225,8 @@ impl Case {
     pub fn approve(&self) {
         let node = self.node();
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_rebase_candidate_review_durable_in(
                     &node.request_context(),
                     &session(REVIEWER, b"approve-rebase-check-series"),
@@ -235,7 +237,7 @@ impl Case {
                             decision: ReviewDecision::Approve,
                             reason: "Reviewed every original and rewritten commit".into(),
                         },
-                        candidate: self.binding.clone(),
+                        candidate: self.binding,
                     },
                     Some(&self.bundle),
                     Default::default(),

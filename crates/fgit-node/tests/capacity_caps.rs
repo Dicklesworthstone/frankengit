@@ -193,10 +193,13 @@ fn http_raw(
         .unwrap();
     let mut req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
     for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+        let _ = std::fmt::Write::write_fmt(&mut req, format_args!("{k}: {v}\r\n"));
     }
     if !body.is_empty() {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        let _ = std::fmt::Write::write_fmt(
+            &mut req,
+            format_args!("Content-Length: {}\r\n", body.len()),
+        );
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).unwrap();
@@ -389,7 +392,7 @@ fn stored_bytes_and_repo_size_caps_admit_exact_refuse_over_without_publishing_an
 
     let node_a = init_serving_repo(repo_a_dir, REPO_A, &cap_dir, Some(ALICE), None, None);
     let node_b = init_serving_repo(repo_b_dir, REPO_B, &cap_dir, Some(ALICE), None, None);
-    let store = CapacityQuotaStore::open(cap_dir.clone()).unwrap();
+    let store = CapacityQuotaStore::open(cap_dir).unwrap();
 
     // First push measures exact physical FGOB envelope size of one blob push.
     let blob1 = b"alpha-payload-0001-frankengit-capacity-quota-check";
@@ -613,9 +616,7 @@ fn write_ceiling_shared_across_account_and_sponsored_agent_and_agent_credential_
     srv_node.bring_into_service_at_current_head().unwrap();
     let route = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_node, services)
         .unwrap()
-        .with_capacity_quota(
-            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
-        );
+        .with_capacity_quota(CapacityQuotaConfig::new(cap_dir).with_fallback_account(ALICE));
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
@@ -897,9 +898,7 @@ fn mixed_workload_usage_views_warning_hysteresis_daily_log_and_metrics_privacy()
     let route = HttpRepositoryRoute::try_new_canonical(ROUTE_A.to_owned(), &srv_node, services)
         .unwrap()
         .with_identity_authority(id_cfg)
-        .with_capacity_quota(
-            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
-        );
+        .with_capacity_quota(CapacityQuotaConfig::new(cap_dir).with_fallback_account(ALICE));
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
@@ -912,7 +911,8 @@ fn mixed_workload_usage_views_warning_hysteresis_daily_log_and_metrics_privacy()
     // Wait briefly for listener + metrics socket.
     let mut metrics_addr = None;
     for _ in 0..50 {
-        if let Some(a) = *bound_metrics.lock().unwrap() {
+        let bound = *bound_metrics.lock().unwrap();
+        if let Some(a) = bound {
             metrics_addr = Some(a);
             break;
         }
@@ -1125,9 +1125,7 @@ fn two_live_http_listeners_concurrent_pushes_never_overshoot_account_cap() {
     let route_b = HttpRepositoryRoute::try_new_canonical(ROUTE_B.to_owned(), &srv_b, services)
         .unwrap()
         .with_identity_authority(id_cfg)
-        .with_capacity_quota(
-            CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
-        );
+        .with_capacity_quota(CapacityQuotaConfig::new(cap_dir).with_fallback_account(ALICE));
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop1 = Arc::clone(&stop);
@@ -3024,7 +3022,7 @@ fn branch_default_branch_and_bundle_imports_enforce_capacity_caps_with_zero_drif
 
     let branch_ref = RefName::try_new(b"refs/heads/feature-cap").unwrap();
     let branch_cmd = RefCommand {
-        name: branch_ref.clone(),
+        name: branch_ref,
         expected_old: ExpectedOld::Absent,
         proposed_new: ProposedNew::Update(commit_oid),
         force: false,

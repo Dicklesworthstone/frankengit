@@ -149,8 +149,8 @@ fn changed_replay_inputs_and_damaged_native_metadata_cannot_adopt_original_custo
         let mut changed = String::from_utf8(event).unwrap();
         let offset = changed.find("\"body_sha256\":\"").unwrap() + "\"body_sha256\":\"".len();
         changed.replace_range(
-            offset..offset + 1,
-            if &changed[offset..offset + 1] == "0" {
+            offset..=offset,
+            if &changed[offset..=offset] == "0" {
                 "1"
             } else {
                 "0"

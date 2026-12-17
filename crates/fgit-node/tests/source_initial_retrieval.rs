@@ -28,7 +28,13 @@ fn edit(node: &OneNode, base: GitOid, files: &[(&str, &str)], key: &[u8]) -> Git
     let mut patch = String::new();
     for (path, body) in files {
         assert!(body.ends_with('\n'));
-        patch.push_str(&format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n", body.lines().count()));
+        let _ = std::fmt::Write::write_fmt(
+            &mut patch,
+            format_args!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+                body.lines().count()
+            ),
+        );
         for line in body.lines() {
             patch.push('+');
             patch.push_str(line);
@@ -128,7 +134,7 @@ fn initial(
 ) -> Result<InitialReport, RetrievalError> {
     node.runtime().block_on(node.search_source_initial_local_in(
         &node.outbox_delivery_context(),
-        &fgit_node::source_retrieval::authorization::SourceReadContext::trusted_local_native(&node),
+        &fgit_node::source_retrieval::authorization::SourceReadContext::trusted_local_native(node),
         &reference(),
         None,
         None,
@@ -608,8 +614,8 @@ fn source_read_context_is_checked_before_initial_index_reads() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = Scratch::new();
         let other_root = Scratch::new();
-        let (mut node, _) = fixture(&root, format);
-        let (mut other, _) = fixture(&other_root, format);
+        let (node, _) = fixture(&root, format);
+        let (other, _) = fixture(&other_root, format);
         let read = SourceReadContext::trusted_local_native(&node);
         let substituted = SourceReadContext::trusted_local_native(&other);
         let q = query(SymbolPolicy::Optional, &[]);

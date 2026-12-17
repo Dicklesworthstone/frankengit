@@ -20,7 +20,7 @@ use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 use std::time::{Duration, Instant};
 use support::*;
 
-fn writable() -> HttpRepositoryServices {
+const fn writable() -> HttpRepositoryServices {
     HttpRepositoryServices::ALL
 }
 

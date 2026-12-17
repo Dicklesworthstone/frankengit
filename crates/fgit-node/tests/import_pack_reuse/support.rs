@@ -106,7 +106,7 @@ pub fn slots(root: &Path) -> Vec<PathBuf> {
             let entry = entry.unwrap();
             let name = entry.file_name();
             let name = name.to_str().unwrap();
-            if name.starts_with("slot-") && name.ends_with(".rpack") {
+            if name.starts_with("slot-") && name.as_bytes().ends_with(b".rpack") {
                 assert!(entry.file_type().unwrap().is_file());
                 slots.push(entry.path());
             }
@@ -440,7 +440,7 @@ impl ExternalBaseLookup for NoExternal {
     }
 }
 
-fn offset(object: &PackObject) -> u64 {
+const fn offset(object: &PackObject) -> u64 {
     match object {
         PackObject::Base { offset, .. } | PackObject::TypedBase { offset, .. } => *offset,
         PackObject::Delta(delta) => delta.offset,
@@ -469,7 +469,7 @@ pub fn decode(bytes: &[u8], format: GitHashAlgorithm) -> Objects {
             }
             match resolver.resolve_offset_typed(at, &mut || true) {
                 Ok((kind, body)) => {
-                    learned.push((at, git_object_id(format, kind, &body), kind, body))
+                    learned.push((at, git_object_id(format, kind, &body), kind, body));
                 }
                 Err(PackError::MissingDeltaBase) => {}
                 Err(error) => panic!("actual served pack refuses: {error:?}"),
@@ -486,7 +486,7 @@ pub fn decode(bytes: &[u8], format: GitHashAlgorithm) -> Objects {
                 .unwrap()
             {
                 PackObject::Base { id: slot, .. } | PackObject::TypedBase { id: slot, .. } => {
-                    *slot = Some(id)
+                    *slot = Some(id);
                 }
                 PackObject::Delta(delta) => delta.id = Some(id),
             }

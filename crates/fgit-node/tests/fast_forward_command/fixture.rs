@@ -32,7 +32,7 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-pub fn actor(byte: u8) -> PrincipalId {
+pub const fn actor(byte: u8) -> PrincipalId {
     PrincipalId::from_bytes([byte; 16])
 }
 pub fn main_ref() -> RefName {
@@ -82,7 +82,7 @@ fn loose(
 fn body(tree: GitOid, parents: &[GitOid], message: &str) -> Vec<u8> {
     let mut out = format!("tree {tree}\n");
     for parent in parents {
-        out.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("parent {parent}\n"));
     }
     out.push_str("author Fixture <test@example.invalid> 1 +0000\ncommitter Fixture <test@example.invalid> 1 +0000\n\n");
     out.push_str(message);

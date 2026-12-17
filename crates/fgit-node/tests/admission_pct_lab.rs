@@ -84,7 +84,7 @@ fn any_oid(tag: u8) -> AnyGitOid {
     sha1_oid(tag)
 }
 
-fn zero_oid() -> AnyGitOid {
+const fn zero_oid() -> AnyGitOid {
     GitOid::Sha1(GitOidSha1::from_bytes([0_u8; GitOidSha1::LEN]))
 }
 
@@ -216,7 +216,7 @@ struct WriterContext {
 }
 
 impl WriterContext {
-    fn new(writer: usize) -> Self {
+    const fn new(writer: usize) -> Self {
         Self {
             writer,
             cancelled: AtomicBool::new(false),
@@ -255,7 +255,7 @@ enum AdmissionErrorKind {
     Other,
 }
 
-fn classify_authority_failure(failure: AuthorityFailure) -> AdmissionErrorKind {
+const fn classify_authority_failure(failure: AuthorityFailure) -> AdmissionErrorKind {
     match failure {
         AuthorityFailure::Ambiguous(_) => AdmissionErrorKind::Ambiguous,
         AuthorityFailure::Refused(AuthorityRefusal::Throttled) => AdmissionErrorKind::Throttled,
@@ -310,7 +310,7 @@ impl<F, T> YieldOnceThen<F, T>
 where
     F: FnOnce() -> T,
 {
-    fn new(action: F) -> Self {
+    const fn new(action: F) -> Self {
         Self {
             yielded: false,
             action: Some(action),
@@ -995,12 +995,12 @@ fn run_pct_admission_simulation(
     let mut seen_tx_decisions: BTreeMap<TxId, DecisionOutcome> = BTreeMap::new();
     let mut committed_writers: BTreeMap<usize, TxId> = BTreeMap::new();
 
-    for i in 0..n {
+    for (i, outcome) in outcomes.iter().enumerate().take(n) {
         let had_ambiguous_fault = ctrl_guard.ambiguous_writers.contains(&i);
         let had_crash_fault = ctrl_guard.crashed_writers.contains(&i);
         let had_busy_fault = ctrl_guard.busy_writers.contains(&i);
 
-        let Some(ref outcome) = outcomes[i] else {
+        let Some(outcome) = outcome else {
             check(
                 false,
                 format!("writer {i} did not terminate within max_steps={max_steps}"),
@@ -1089,7 +1089,7 @@ fn run_pct_admission_simulation(
 
     // Check same-branch mutual exclusion & disjoint-branch liveness when fault-free.
     let mut commits_by_ref: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (&w, _) in &committed_writers {
+    for &w in committed_writers.keys() {
         commits_by_ref
             .entry(writers[w].ref_name.clone())
             .or_default()
@@ -1635,10 +1635,10 @@ fn run_pct_basis_bound_receive_simulation(
             })
         }),
         Some({
-            let store = lab_store.clone();
+            let store = lab_store;
             let wcx = Arc::clone(&contexts[2]);
             let ctx = actx(b"pct-basis-unrelated-b");
-            let proj = projection.clone();
+            let proj = projection;
             Box::pin(async move {
                 admit_validated_source_import_async(
                     &store,
@@ -1851,7 +1851,7 @@ fn pct_basis_bound_receive_revalidates_across_unrelated_head_advances() {
     {
         let head_key = HeadKey::new(format!("pct-basis-twin-a:{TENANT}:{REPO}")).expect("key");
         let canonical_store = LabCanonicalStore::default();
-        let projection = LabReceiveProjection::new(canonical_store.clone());
+        let projection = LabReceiveProjection::new(canonical_store);
         let memory = Arc::new(MemoryAuthorityStore::new(StoreInstanceId::from_raw(701)));
         let mut initial_refs = BTreeMap::new();
         initial_refs.insert(ref_name("refs/heads/ephemeral"), any_oid(7));
@@ -1968,7 +1968,7 @@ fn pct_basis_bound_receive_revalidates_across_unrelated_head_advances() {
         .expect("valid basis-bound source import");
         let import_cx = WriterContext::new(1);
         let import_actx = AdmissionContext {
-            head_key: head_key.clone(),
+            head_key: head_key,
             tenant_id: TENANT,
             repository_id: REPO,
             principal_id: OWNER,
@@ -2008,7 +2008,7 @@ fn pct_basis_bound_receive_revalidates_across_unrelated_head_advances() {
     {
         let head_key = HeadKey::new(format!("pct-basis-twin-b:{TENANT}:{REPO}")).expect("key");
         let canonical_store = LabCanonicalStore::default();
-        let projection = LabReceiveProjection::new(canonical_store.clone());
+        let projection = LabReceiveProjection::new(canonical_store);
         let memory = Arc::new(MemoryAuthorityStore::new(StoreInstanceId::from_raw(702)));
         let mut initial_refs = BTreeMap::new();
         initial_refs.insert(ref_name("refs/heads/ephemeral"), any_oid(7));
@@ -2103,7 +2103,7 @@ fn pct_basis_bound_receive_revalidates_across_unrelated_head_advances() {
 
         let delete_cx = WriterContext::new(1);
         let delete_actx = AdmissionContext {
-            head_key: head_key.clone(),
+            head_key: head_key,
             tenant_id: TENANT,
             repository_id: REPO,
             principal_id: OWNER,

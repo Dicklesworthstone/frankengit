@@ -11,7 +11,7 @@ fn credentials(node: &OneNode, path: &Path) -> String {
         RepositoryId::from_bytes([0x92; 16]),
         node.repository_incarnation_id()
     );
-    let complete = header.clone()
+    let complete = header
         + &row('a', 0xa1, "discussions-read")
         + &row('b', 0xb1, "discussions-write")
         + &row('c', 0xc1, "discussions-read,discussions-write")

@@ -355,7 +355,7 @@ fn transaction_authentication_revocation_and_deployment_ceiling_precede_body_int
     ));
     replace(
         &path,
-        &(header.clone()
+        &(header
             + &row('a', OWNER, "read")
             + &row('c', OWNER, "outcomes-read")
             + &row('9', OWNER, "receive")),

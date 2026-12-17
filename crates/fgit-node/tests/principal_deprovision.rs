@@ -870,7 +870,7 @@ fn run_full_deprovision_scenario(fmt: GitHashAlgorithm) {
     let deprov_params = DeprovisionPrincipalRequest {
         target_principal: ALICE,
         reason: "employee departed".to_owned(),
-        http_credentials_files: vec![http_creds_path.clone()],
+        http_credentials_files: vec![http_creds_path],
         ssh_deploy_keys_files: vec![ssh_keys_path.clone()],
         target_repositories: Vec::new(),
     };
@@ -1293,7 +1293,7 @@ fn deprovision_incomplete_revocation_returns_typed_containment_failure() {
         let params_a = DeprovisionPrincipalRequest {
             target_principal: ALICE,
             reason: "containment test".to_owned(),
-            http_credentials_files: vec![http_creds_path.clone()],
+            http_credentials_files: vec![http_creds_path],
             ssh_deploy_keys_files: Vec::new(),
             target_repositories: Vec::new(),
         };
@@ -1402,7 +1402,7 @@ fn deprovision_revokes_multi_repo_collaborators_syncs_capacity_quota_and_validat
     fs::create_dir_all(&repo_root).unwrap();
     fs::create_dir_all(&extra_root).unwrap();
     let cap_dir = dir.path().join("capacity-state");
-    let cfg = NodeConfig::new(repo_root.clone(), TENANT, REPO_ID)
+    let cfg = NodeConfig::new(repo_root, TENANT, REPO_ID)
         .with_object_format(GitHashAlgorithm::Sha1)
         .with_capacity_quota(
             fgit_node::CapacityQuotaConfig::new(cap_dir.clone()).with_fallback_account(ALICE),
@@ -1416,7 +1416,7 @@ fn deprovision_revokes_multi_repo_collaborators_syncs_capacity_quota_and_validat
     let extra_repo_id = RepositoryId::from_bytes([0x62; 16]);
     let extra_cfg = NodeConfig::new(extra_root.clone(), TENANT, extra_repo_id)
         .with_object_format(GitHashAlgorithm::Sha1);
-    let (mut extra_node, _) = OneNode::init(extra_cfg.clone()).unwrap();
+    let (mut extra_node, _) = OneNode::init(extra_cfg).unwrap();
     extra_node.bring_into_service_at_current_head().unwrap();
     let extra_req = extra_node.request_context();
 
@@ -1571,7 +1571,7 @@ fn deprovision_revokes_multi_repo_collaborators_syncs_capacity_quota_and_validat
                 http_credentials_files: Vec::new(),
                 ssh_deploy_keys_files: Vec::new(),
                 target_repositories: vec![fgit_node::DeprovisionTargetRepository {
-                    storage_root: extra_root.clone(),
+                    storage_root: extra_root,
                     tenant_id: TENANT,
                     repository_id: extra_repo_id,
                     object_format: GitHashAlgorithm::Sha1,
@@ -1681,8 +1681,7 @@ fn deprovisioned_principal_lifecycle_fails_closed_across_all_live_auth_and_issua
     let now = now_secs();
 
     let id_node = init_serving_node(&id_dir, REPO_ID, GitHashAlgorithm::Sha1);
-    let id_cfg =
-        IdentityAuthorityConfig::new(id_dir.clone(), TENANT, REPO_ID, GitHashAlgorithm::Sha1);
+    let id_cfg = IdentityAuthorityConfig::new(id_dir, TENANT, REPO_ID, GitHashAlgorithm::Sha1);
     let (mut repo_b, _) = OneNode::init(
         NodeConfig::new(repo_b_dir, TENANT, repo_b_id)
             .with_object_format(GitHashAlgorithm::Sha1)
@@ -2429,7 +2428,7 @@ fn deprovisioned_principal_cannot_be_resurrected_via_stale_fallback_files_split_
     let unc_creds = write_http_creds("unc.creds", &unc_node);
 
     let id_cfg = IdentityAuthorityConfig {
-        storage_root: id_root.clone(),
+        storage_root: id_root,
         tenant_id: TENANT,
         repository_id: ID_REPO,
         object_format: fmt,

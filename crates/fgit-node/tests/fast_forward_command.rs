@@ -46,7 +46,7 @@ fn head(node: &OneNode) -> fgit_types::HeadGeneration {
 fn receipt_retries_share_the_native_seal_and_survive_reopen_before_service() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture(&scratch.0, format, false);
+        let f = fixture(&scratch.0, format, false);
         let (tx, outcome) = call(
             &f.node,
             f.source,
@@ -98,7 +98,7 @@ fn receipt_retries_share_the_native_seal_and_survive_reopen_before_service() {
         assert_eq!(page.pull_requests[0].event, *original.event());
         let after = head(&f.node);
         f.node.shutdown().unwrap();
-        let mut reopened = OneNode::open_existing(config(&scratch.0, format)).unwrap();
+        let reopened = OneNode::open_existing(config(&scratch.0, format)).unwrap();
         // Deliberately do not bring the cell into service. This is a historical
         // outcome read; no fresh policy, budget or intake gate may erase it.
         assert_eq!(
@@ -122,7 +122,7 @@ fn receipt_retries_share_the_native_seal_and_survive_reopen_before_service() {
 fn divergent_and_stale_requests_are_terminal_without_ref_only_fallback() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture(&scratch.0, format, true);
+        let f = fixture(&scratch.0, format, true);
         let first = call(
             &f.node,
             f.source,
@@ -193,7 +193,7 @@ fn divergent_and_stale_requests_are_terminal_without_ref_only_fallback() {
 #[test]
 fn construction_errors_do_not_publish_and_object_budgets_keep_the_seal_retryable() {
     let scratch = Scratch::new();
-    let mut f = fixture(&scratch.0, GitHashAlgorithm::Sha256, false);
+    let f = fixture(&scratch.0, GitHashAlgorithm::Sha256, false);
     let before = head(&f.node);
     assert!(
         call(
@@ -248,7 +248,7 @@ fn construction_errors_do_not_publish_and_object_budgets_keep_the_seal_retryable
 #[test]
 fn a_returned_receipt_does_not_allow_changing_method_or_expected_coordinates() {
     let scratch = Scratch::new();
-    let mut f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
+    let f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
     committed(
         call(
             &f.node,
@@ -308,7 +308,7 @@ fn a_returned_receipt_does_not_allow_changing_method_or_expected_coordinates() {
 #[test]
 fn receipt_api_keeps_mandatory_review_protection_on_the_real_publication_path() {
     let scratch = Scratch::new();
-    let mut f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
+    let f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
     let command = ProtectionCommand {
         expected_version: ExpectedVersion::NewStream,
         expected_epoch: PolicyEpoch::FIRST,

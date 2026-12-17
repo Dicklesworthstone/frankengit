@@ -450,7 +450,7 @@ impl ExternalBaseLookup for Held<'_> {
     }
 }
 
-fn offset(entry: &PackObject) -> u64 {
+const fn offset(entry: &PackObject) -> u64 {
     match entry {
         PackObject::Base { offset, .. } | PackObject::TypedBase { offset, .. } => *offset,
         PackObject::Delta(delta) => delta.offset,
@@ -480,7 +480,7 @@ fn decode_with_held(bytes: &[u8], format: GitHashAlgorithm, held: &Objects) -> O
             }
             match resolver.resolve_offset_typed(at, &mut || true) {
                 Ok((kind, body)) => {
-                    learned.push((at, git_object_id(format, kind, &body), kind, body))
+                    learned.push((at, git_object_id(format, kind, &body), kind, body));
                 }
                 Err(PackError::MissingDeltaBase) => {}
                 Err(error) => panic!("bundle refused native reconstruction: {error:?}"),
@@ -494,7 +494,7 @@ fn decode_with_held(bytes: &[u8], format: GitHashAlgorithm, held: &Objects) -> O
                 .unwrap()
             {
                 PackObject::Base { id: slot, .. } | PackObject::TypedBase { id: slot, .. } => {
-                    *slot = Some(id)
+                    *slot = Some(id);
                 }
                 PackObject::Delta(delta) => delta.id = Some(id),
             }

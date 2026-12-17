@@ -10,7 +10,7 @@ use fgit_object_fabric::artifact::{
 };
 use fgit_types::{Digest, DigestBytes};
 
-const PIPELINE: &str = r#"name: retained pipeline
+const PIPELINE: &str = r"name: retained pipeline
 on: push
 jobs:
   a:
@@ -27,7 +27,7 @@ jobs:
     needs: a
     steps:
       - run: if test -f .fgit-artifacts/fresh; then printf 'payload\000bytes\377' > expected; cmp expected .fgit-artifacts/fresh; printf consumed-c; fi
-"#;
+";
 
 fn retained(
     producer: &TrustedWorkflowRun,

@@ -136,7 +136,7 @@ impl Source {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("{}\n", self.tip)).unwrap();
         fs::write(self.root.join("HEAD"), format!("ref: {reference}\n")).unwrap();
-        self.reference = reference.to_owned();
+        reference.clone_into(&mut self.reference);
     }
 
     fn bytes(&self) -> u64 {

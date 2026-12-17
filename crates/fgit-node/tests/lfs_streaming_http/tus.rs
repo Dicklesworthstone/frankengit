@@ -3,7 +3,7 @@ use super::*;
 use std::net::Shutdown;
 
 fn write_payload(stream: &mut TcpStream, mut size: u64) {
-    let chunk = [0xd3; CHUNK];
+    let chunk = vec![0xd3; CHUNK];
     while size != 0 {
         let count = size.min(CHUNK as u64) as usize;
         stream.write_all(&chunk[..count]).unwrap();
@@ -166,7 +166,7 @@ fn interrupted_tus_upload_reopens_at_durable_prefix_and_finishes_without_authori
     let response = head(&mut download, 200);
     assert_eq!(content_length(&response), object.size);
     assert!(response.contains("Content-Type: application/octet-stream\r\n"));
-    let mut buffer = [0; CHUNK];
+    let mut buffer = vec![0; CHUNK];
     let mut hash = Sha256Hasher::new();
     let mut received = 0_u64;
     loop {

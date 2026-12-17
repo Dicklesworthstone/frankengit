@@ -77,11 +77,14 @@ fn perform(
     for (index, name) in names.iter().enumerate() {
         let mut command = format!("{zero} {oid} {name}");
         if index == 0 {
-            command.push_str(&format!(
-                "\0report-status object-format={}{}",
-                format.as_str(),
-                if atomic { " atomic" } else { "" }
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut command,
+                format_args!(
+                    "\0report-status object-format={}{}",
+                    format.as_str(),
+                    if atomic { " atomic" } else { "" }
+                ),
+            );
         }
         packets.push(Packet::Data(command.into_bytes()));
     }

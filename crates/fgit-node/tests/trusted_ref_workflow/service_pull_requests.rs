@@ -434,10 +434,7 @@ fn fixed_pr_service_and_collection_share_the_same_member_owner() {
     let running = Running::start(&f, fixed);
     wait_for(&f, || reported(&f) == 1);
     let error = refused_before_ready(&f, config(&f, 3));
-    assert!(
-        error.to_string().contains("another workflow watcher"),
-        "{error}"
-    );
+    assert!(error.contains("another workflow watcher"), "{error}");
     running.stop();
     assert_eq!(f.count(), "x");
     let running = Running::start(&f, config(&f, 3));

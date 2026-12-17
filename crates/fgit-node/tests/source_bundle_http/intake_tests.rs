@@ -529,10 +529,13 @@ fn mapped_fetch_above_sixty_four_refs_is_atomic_and_replays_after_restart() {
         credentials(&node, &path);
         let mut command = form(&bundle, format);
         for i in 0..65 {
-            command += &format!(
-                "&mapping={}:{}:absent",
-                hex(b"refs/heads/main"),
-                hex(format!("refs/remotes/batch/r{i:04}").as_bytes())
+            let _ = std::fmt::Write::write_fmt(
+                &mut command,
+                format_args!(
+                    "&mapping={}:{}:absent",
+                    hex(b"refs/heads/main"),
+                    hex(format!("refs/remotes/batch/r{i:04}").as_bytes())
+                ),
             );
         }
         let server = WriteServer::start(node, &path, 2, true);

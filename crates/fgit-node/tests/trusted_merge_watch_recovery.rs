@@ -610,7 +610,7 @@ fn missing_changed_or_already_started_custody_never_grants_first_execution() {
                     fs::write(intent, bytes).unwrap();
                 }
                 Damage::Permissions => {
-                    fs::set_permissions(intent, fs::Permissions::from_mode(0o640)).unwrap()
+                    fs::set_permissions(intent, fs::Permissions::from_mode(0o640)).unwrap();
                 }
                 Damage::Candidate => {
                     let mut bytes = pending.bundle.clone();

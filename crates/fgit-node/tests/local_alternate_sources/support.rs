@@ -24,7 +24,7 @@ pub enum ControlFault {
     Quoted,
 }
 
-pub fn actor() -> PrincipalId {
+pub const fn actor() -> PrincipalId {
     PrincipalId::from_bytes([0xc9; 16])
 }
 

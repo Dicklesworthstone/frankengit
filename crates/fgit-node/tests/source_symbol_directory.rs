@@ -48,7 +48,12 @@ fn corpus(root: &Scratch, format: GitHashAlgorithm) -> (OneNode, GitOid, Generat
     let mut patch = String::new();
     for (path, body) in &files {
         let lines = body.lines().count();
-        patch.push_str(&format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut patch,
+            format_args!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n"
+            ),
+        );
         for line in body.lines() {
             patch.push('+');
             patch.push_str(line);

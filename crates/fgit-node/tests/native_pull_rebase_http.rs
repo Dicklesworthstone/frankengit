@@ -464,11 +464,14 @@ fn exact_rename_pr_rebase_http_carries_both_source_steps_and_resolves_at_the_ori
                 assert_eq!(numeric(stop, "step_count"), 1);
                 assert!(stop.contains("\"path_hex\":\"66696e616c\""));
                 assert!(stop.contains("\"bundle\":null"));
-                selected.push_str(&format!(
-                    "&expected_head={}&resolution={}:66696e616c:theirs",
-                    field(stop, "snapshot_token"),
-                    f.data.source_tip
-                ));
+                let _ = std::fmt::Write::write_fmt(
+                    &mut selected,
+                    format_args!(
+                        "&expected_head={}&resolution={}:66696e616c:theirs",
+                        field(stop, "snapshot_token"),
+                        f.data.source_tip
+                    ),
+                );
                 action = "resolve-rebase";
                 let downgraded = read_request(
                     &server.client,

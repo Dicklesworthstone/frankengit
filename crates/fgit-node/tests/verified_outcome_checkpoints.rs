@@ -118,7 +118,7 @@ fn checkpoint(node: &OneNode, expected_decisions: usize) -> AuthenticatedHead {
 fn assert_proof(
     served: &ServedVerifiedRead,
     pinned: &AuthenticatedHead,
-    expected: (TxId, TerminalOutcome),
+    expected: &(TxId, TerminalOutcome),
 ) {
     let body = pinned.body().unwrap();
     assert_eq!(served.authority_head(), &body);
@@ -191,7 +191,7 @@ fn native_outcome_proofs_cover_retained_refusals_tail_and_exact_snapshot_after_c
                     VerifiedReadQuery::Outcome(expected.0),
                 ))
                 .unwrap();
-            assert_proof(&served, &final_head, expected);
+            assert_proof(&served, &final_head, &expected);
         }
         for expected in [first, refused] {
             let served = node
@@ -205,7 +205,7 @@ fn native_outcome_proofs_cover_retained_refusals_tail_and_exact_snapshot_after_c
                     VerifiedReadQuery::Outcome(expected.0),
                 ))
                 .unwrap();
-            assert_proof(&served, &prefix, expected);
+            assert_proof(&served, &prefix, &expected);
         }
         let future_at_prefix = node
             .runtime()

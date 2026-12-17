@@ -814,7 +814,7 @@ fn pinned_superseded_scoped_lexical_generation_survives_gc_until_unpinned() {
         "pinned superseded scoped generation (lx- view) must not be reclaimed: {with_pin:?}"
     );
 
-    let cold_cfg = config.clone().with_lexical_read_cache_bytes(0);
+    let cold_cfg = config.with_lexical_read_cache_bytes(0);
     let cold = reopen(&cold_cfg);
     let pinned_err = cold
         .runtime()
@@ -1020,7 +1020,7 @@ fn durable_apply_races_gc_apply_with_real_orphan_candidates_and_no_orphan_twin()
         let gc_stale_basis_retries = Arc::new(AtomicUsize::new(0));
         let gc_errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
-        let gc_cfg = config.clone();
+        let gc_cfg = config;
         let gc_done = Arc::clone(&done);
         let gc_deleted_ref = Arc::clone(&deleted_objects);
         let gc_attempts_ref = Arc::clone(&gc_attempts);
@@ -1050,12 +1050,10 @@ fn durable_apply_races_gc_apply_with_real_orphan_candidates_and_no_orphan_twin()
                         // authority head past GC's internal basis-refresh retry cap.
                         gc_stale_ref.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(StorageMaintenanceRefusal::Gc(GcRefusal::RootRevalidation(
-                        StoreRefusal::RetentionRevalidationFailed,
-                    )))
-                    | Err(StorageMaintenanceRefusal::Gc(GcRefusal::PhysicalDeletion(
-                        StoreRefusal::DeletionRetained,
-                    ))) => {}
+                    Err(StorageMaintenanceRefusal::Gc(
+                        GcRefusal::RootRevalidation(StoreRefusal::RetentionRevalidationFailed)
+                        | GcRefusal::PhysicalDeletion(StoreRefusal::DeletionRetained),
+                    )) => {}
                     Err(StorageMaintenanceRefusal::Fabric(err))
                         if matches!(
                             *err,

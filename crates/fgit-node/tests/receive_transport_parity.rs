@@ -123,11 +123,14 @@ fn body(
     for (index, (old, new, name)) in commands.iter().enumerate() {
         let mut row = format!("{old} {new} {name}");
         if index == 0 {
-            row.push_str(&format!(
-                "\0report-status delete-refs object-format={}{}",
-                format.as_str(),
-                if atomic { " atomic" } else { "" }
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut row,
+                format_args!(
+                    "\0report-status delete-refs object-format={}{}",
+                    format.as_str(),
+                    if atomic { " atomic" } else { "" }
+                ),
+            );
         }
         packets.push(Packet::Data(row.into_bytes()));
     }

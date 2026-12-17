@@ -4,7 +4,7 @@ use super::*;
 use fgit_wire::receive::{ReceiveError, ReceiveLimits};
 use fgit_wire::smart_http::rpc::RpcError;
 
-pub(super) fn assert_limit_report(output: &[u8], limit: usize) {
+pub fn assert_limit_report(output: &[u8], limit: usize) {
     let boundary = output
         .windows(4)
         .position(|bytes| bytes == b"\r\n\r\n")

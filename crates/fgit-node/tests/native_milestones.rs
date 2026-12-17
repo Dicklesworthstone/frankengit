@@ -60,7 +60,7 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn actor() -> PrincipalId {
+const fn actor() -> PrincipalId {
     PrincipalId::from_bytes([0xd3; 16])
 }
 fn session(key: &str) -> LoopbackReceiveSession {
@@ -69,7 +69,7 @@ fn session(key: &str) -> LoopbackReceiveSession {
         IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
     )
 }
-fn expected(version: u64) -> ExpectedVersion {
+const fn expected(version: u64) -> ExpectedVersion {
     if version == 0 {
         ExpectedVersion::NewStream
     } else {

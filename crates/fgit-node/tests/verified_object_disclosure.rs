@@ -101,7 +101,7 @@ fn descendants(format: GitHashAlgorithm, tip: GitOid) -> [GitOid; 6] {
     [tip, base, empty_tree, nested_tree, text, nested_blob]
 }
 
-fn absent(format: GitHashAlgorithm, seed: u8) -> GitOid {
+const fn absent(format: GitHashAlgorithm, seed: u8) -> GitOid {
     match format {
         GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::from_bytes([seed; 20])),
         GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::from_bytes([seed; 32])),

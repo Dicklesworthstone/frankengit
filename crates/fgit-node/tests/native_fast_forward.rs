@@ -38,7 +38,7 @@ impl Drop for Scratch {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn actor(n: u8) -> PrincipalId {
+const fn actor(n: u8) -> PrincipalId {
     PrincipalId::from_bytes([n; 16])
 }
 fn session(who: u8, key: &[u8]) -> LoopbackReceiveSession {
@@ -86,7 +86,7 @@ fn loose(
 fn commit(tree: GitOid, parents: &[GitOid], message: &str) -> Vec<u8> {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
     body.push_str("author Fixture <test@example.invalid> 1 +0000\ncommitter Fixture <test@example.invalid> 1 +0000\n\n");
     body.push_str(message);
@@ -275,7 +275,7 @@ fn page(node: &OneNode) -> PullRequestPage {
 fn ff_publishes_existing_tip_pr_and_outbox_atomically_then_recovers_after_reopen() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture(&scratch.0, format, false);
+        let f = fixture(&scratch.0, format, false);
         let offered = intent(&f);
         let request = f.node.request_context();
         let before = f
@@ -355,7 +355,7 @@ fn ff_publishes_existing_tip_pr_and_outbox_atomically_then_recovers_after_reopen
 fn divergent_history_is_a_recoverable_terminal_refusal_not_a_synthesized_merge() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture(&scratch.0, format, true);
+        let f = fixture(&scratch.0, format, true);
         let offered = intent(&f);
         let before = refs(&f.node);
         let terminal = denied(
@@ -378,7 +378,7 @@ fn divergent_history_is_a_recoverable_terminal_refusal_not_a_synthesized_merge()
 #[test]
 fn versions_source_selection_and_legacy_method_are_not_bypassed() {
     let scratch = Scratch::new();
-    let mut f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
+    let f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
     let offered = intent(&f);
     let before = refs(&f.node);
     let stale_version = NativeMergeIntent::fast_forward_only(
@@ -443,7 +443,7 @@ fn versions_source_selection_and_legacy_method_are_not_bypassed() {
 #[test]
 fn budget_exhaustion_keeps_the_same_seal_retryable() {
     let scratch = Scratch::new();
-    let mut f = fixture(&scratch.0, GitHashAlgorithm::Sha256, false);
+    let f = fixture(&scratch.0, GitHashAlgorithm::Sha256, false);
     let offered = intent(&f);
     let before = refs(&f.node);
     assert!(
@@ -466,7 +466,7 @@ fn budget_exhaustion_keeps_the_same_seal_retryable() {
 #[test]
 fn fast_forward_does_not_bypass_mandatory_reviews() {
     let scratch = Scratch::new();
-    let mut f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
+    let f = fixture(&scratch.0, GitHashAlgorithm::Sha1, false);
     let command = ProtectionCommand {
         expected_version: ExpectedVersion::NewStream,
         expected_epoch: PolicyEpoch::FIRST,

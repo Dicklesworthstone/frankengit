@@ -131,11 +131,14 @@ fn prefix(format: GitHashAlgorithm, commands: &[(GitOid, GitOid, &str)], atomic:
     for (index, (old, new, name)) in commands.iter().enumerate() {
         let mut line = format!("{old} {new} {name}");
         if index == 0 {
-            line.push_str(&format!(
-                "\0report-status delete-refs object-format={}{}",
-                format.as_str(),
-                if atomic { " atomic" } else { "" }
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut line,
+                format_args!(
+                    "\0report-status delete-refs object-format={}{}",
+                    format.as_str(),
+                    if atomic { " atomic" } else { "" }
+                ),
+            );
         }
         packets.push(Packet::Data(line.into_bytes()));
     }
@@ -201,16 +204,16 @@ fn records(socket: &mut TcpStream) -> Vec<Vec<u8>> {
         );
     }
 }
-fn launch(
-    node: OneNode,
-) -> (
+type DaemonLaunch = (
     SocketAddr,
     String,
     JoinHandle<(
         OneNode,
         Result<Option<AdmissionResult>, NodeSmartHttpRefusal>,
     )>,
-) {
+);
+
+fn launch(node: OneNode) -> DaemonLaunch {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let path = route(&node);

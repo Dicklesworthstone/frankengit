@@ -47,21 +47,19 @@ pub fn session(actor: PrincipalId, key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(actor, IdempotencyKey::new(key.to_vec()).unwrap())
 }
 
-pub fn committed(result: Published) -> Published {
+pub fn committed(result: &Published) {
     assert!(
         matches!(result.1.outcome, DecisionOutcome::Committed { .. }),
         "{result:?}"
     );
-    result
 }
 
 pub fn refused<E: Debug>(result: Result<Published, E>) {
-    match result {
-        Ok((_, outcome)) => assert!(
+    if let Ok((_, outcome)) = result {
+        assert!(
             matches!(outcome.outcome, DecisionOutcome::Refused { .. }),
             "{outcome:?}"
-        ),
-        Err(_) => {}
+        );
     }
 }
 
@@ -132,7 +130,7 @@ impl Saved {
                         .read_evidence(fact.receipt_commitment.unwrap())
                         .unwrap();
                     return Self {
-                        directory: run.run_directory.clone(),
+                        directory: run.run_directory,
                         journal: scope.journal_id.digest(),
                         pin,
                         batch: batch.clone(),
@@ -148,7 +146,7 @@ impl Saved {
     pub fn record(&self, case: &Case) -> CandidateWorkflowCheckRecord {
         self.record_for(
             case.subject.clone(),
-            case.binding.clone(),
+            case.binding,
             sha256_digest(&case.bundle),
         )
     }
@@ -214,7 +212,8 @@ impl Case {
             },
         };
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_pull_request_durable_in(
                     &node.request_context(),
                     &session(OWNER, b"candidate-check-open"),
@@ -224,7 +223,8 @@ impl Case {
                 .unwrap(),
         );
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_queue_durable_in(
                     &node.request_context(),
                     &session(OWNER, b"candidate-check-enqueue"),
@@ -296,7 +296,7 @@ impl Case {
         }
     }
 
-    pub fn node(&self) -> &OneNode {
+    pub const fn node(&self) -> &OneNode {
         self.f.node()
     }
 
@@ -394,7 +394,8 @@ impl Case {
             },
         };
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_review_protection_durable_in(
                     &node.request_context(),
                     &session(OWNER, key),
@@ -415,10 +416,11 @@ impl Case {
                 decision: ReviewDecision::Approve,
                 reason: "Inspected both parents and the exact candidate bundle".into(),
             },
-            candidate: self.binding.clone(),
+            candidate: self.binding,
         };
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_candidate_review_durable_in(
                     &node.request_context(),
                     &session(REVIEWER, key),
@@ -527,7 +529,8 @@ impl Case {
         update.data.title.push_str(" (review context updated)");
         let node = self.node();
         committed(
-            node.runtime()
+            &node
+                .runtime()
                 .block_on(node.admit_pull_request_durable_in(
                     &node.request_context(),
                     &session(OWNER, b"candidate-check-update-pr"),

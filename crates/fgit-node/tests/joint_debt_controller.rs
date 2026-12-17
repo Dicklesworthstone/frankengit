@@ -130,19 +130,19 @@ fn node_config(
     root: &Path,
     name: &str,
     format: GitHashAlgorithm,
-    profile: JointBudgetProfile,
+    profile: &JointBudgetProfile,
 ) -> NodeConfig {
     NodeConfig::new(root.join(name), TENANT, REPO)
         .with_object_format(format)
         .with_worker_threads(2)
-        .with_joint_budget_profile(profile)
+        .with_joint_budget_profile(*profile)
 }
 
 fn open_fresh_node(
     root: &Path,
     name: &str,
     format: GitHashAlgorithm,
-    profile: JointBudgetProfile,
+    profile: &JointBudgetProfile,
 ) -> (OneNode, NodeConfig) {
     let config = node_config(root, name, format, profile);
     let (mut node, _) = OneNode::init(config.clone()).expect("init OneNode");
@@ -229,12 +229,15 @@ fn encode_tree(mut entries: Vec<(&'static str, String, GitOid)>) -> Vec<u8> {
 fn encode_commit(tree: GitOid, parents: &[GitOid], message: &str, ts: u64) -> Vec<u8> {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!(
-        "author Joint Test <joint@example.invalid> {ts} +0000\n\
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author Joint Test <joint@example.invalid> {ts} +0000\n\
          committer Joint Test <joint@example.invalid> {ts} +0000\n\n{message}\n"
-    ));
+        ),
+    );
     body.into_bytes()
 }
 
@@ -436,7 +439,7 @@ struct DiskDestination {
 }
 
 impl DiskDestination {
-    fn new(root: PathBuf) -> Self {
+    const fn new(root: PathBuf) -> Self {
         Self {
             root,
             probes: 0,
@@ -513,32 +516,43 @@ impl OutboxDestination<Cx> for DiskDestination {
         DownstreamIdempotency::Strong
     }
 
-    async fn probe<'a>(
+    fn probe<'a>(
         &'a mut self,
         _cx: &'a Cx,
         request: &'a DeliveryRequest<'_>,
-    ) -> Result<(ProbeVerdict, Vec<u8>), RefusalCode> {
-        self.probes += 1;
-        let bytes = self.request_bytes(request)?;
-        let verdict = self.probe_receipt(request.key, &bytes)?;
-        let evidence = if verdict == ProbeVerdict::Delivered {
-            b"joint-debt-disk-destination: committed".to_vec()
-        } else {
-            Vec::new()
-        };
-        Ok((verdict, evidence))
+    ) -> impl std::future::Future<Output = Result<(ProbeVerdict, Vec<u8>), RefusalCode>> + 'a {
+        std::future::poll_fn(move |_| {
+            self.probes += 1;
+            let result = (|| {
+                let bytes = self.request_bytes(request)?;
+                let verdict = self.probe_receipt(request.key, &bytes)?;
+                let evidence = if verdict == ProbeVerdict::Delivered {
+                    b"joint-debt-disk-destination: committed".to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok((verdict, evidence))
+            })();
+            std::task::Poll::Ready(result)
+        })
     }
 
-    async fn deliver<'a>(
+    fn deliver<'a>(
         &'a mut self,
         _cx: &'a Cx,
         request: &'a DeliveryRequest<'_>,
         _attempt: u32,
-    ) -> Result<(DeliveryVerdict, Vec<u8>), RefusalCode> {
-        self.sends += 1;
-        let bytes = self.request_bytes(request)?;
-        let verdict = self.publish_receipt(request.key, &bytes)?;
-        Ok((verdict, b"joint-debt-disk-destination: committed".to_vec()))
+    ) -> impl std::future::Future<Output = Result<(DeliveryVerdict, Vec<u8>), RefusalCode>> + 'a
+    {
+        std::future::poll_fn(move |_| {
+            self.sends += 1;
+            let result = (|| {
+                let bytes = self.request_bytes(request)?;
+                let verdict = self.publish_receipt(request.key, &bytes)?;
+                Ok((verdict, b"joint-debt-disk-destination: committed".to_vec()))
+            })();
+            std::task::Poll::Ready(result)
+        })
     }
 }
 
@@ -591,17 +605,15 @@ fn admit_fg_branch(node: &OneNode, name: &str, commit: GitOid, key: &str) -> u32
             .expect("foreground branch update must not be refused by joint budget");
         match &res.commands[0].terminal.outcome {
             DecisionOutcome::Committed { .. } => return attempt,
-            DecisionOutcome::Refused { code, .. }
-                if matches!(
-                    code,
+            DecisionOutcome::Refused {
+                code:
                     RefusalCode::BasisCapsuleNotReusable
-                        | RefusalCode::AuthorityReceiptStale
-                        | RefusalCode::EvidenceStale
-                        | RefusalCode::WitnessRefinementInsufficient
-                ) =>
-            {
+                    | RefusalCode::AuthorityReceiptStale
+                    | RefusalCode::EvidenceStale
+                    | RefusalCode::WitnessRefinementInsufficient,
+                ..
+            } => {
                 std::thread::sleep(Duration::from_millis(2));
-                continue;
             }
             other => {
                 panic!("foreground branch {name} received unexpected terminal outcome: {other:?}");
@@ -622,7 +634,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
 
         // --- Single-controller controls (baseline measurements per class) ---
         // Control 1: Foreground-only
-        let (fg_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-fg", format, profile);
+        let (fg_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-fg", format, &profile);
         let fg_seed = seed_full_repository(&fg_ctrl_node, &scratch.0, "ctrl-fg", format);
         let mut ctrl_fg_latencies = Vec::with_capacity(fg_ops);
         for i in 0..fg_ops {
@@ -646,7 +658,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             .expect("fg control node shutdown quiescent");
 
         // Control 2: Repair-only
-        let (rep_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-repair", format, profile);
+        let (rep_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-repair", format, &profile);
         let rep_seed = seed_full_repository(&rep_ctrl_node, &scratch.0, "ctrl-repair", format);
         let t0 = Instant::now();
         let ctrl_rep = rep_ctrl_node
@@ -673,7 +685,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             .expect("repair control shutdown quiescent");
 
         // Control 3: Checkpoint-only
-        let (ckpt_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-ckpt", format, profile);
+        let (ckpt_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-ckpt", format, &profile);
         let _ckpt_seed = seed_full_repository(&ckpt_ctrl_node, &scratch.0, "ctrl-ckpt", format);
         let t0 = Instant::now();
         let ctrl_ckpt = ckpt_ctrl_node
@@ -690,7 +702,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
             .expect("checkpoint control shutdown quiescent");
 
         // Control 4: Outbox-only
-        let (out_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-outbox", format, profile);
+        let (out_ctrl_node, _) = open_fresh_node(&scratch.0, "ctrl-outbox", format, &profile);
         let out_seed = seed_full_repository(&out_ctrl_node, &scratch.0, "ctrl-outbox", format);
         let mut ctrl_dest = DiskDestination::new(scratch.0.join("dest-ctrl"));
         let t0 = Instant::now();
@@ -714,7 +726,7 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
 
         // --- Joint concurrent mixed load across ALL 4 controllers (5 concurrent workers
         // competing for 4 conserved slots so queueing genuinely occurs!) ---
-        let (joint_node, joint_cfg) = open_fresh_node(&scratch.0, "joint-mixed", format, profile);
+        let (joint_node, joint_cfg) = open_fresh_node(&scratch.0, "joint-mixed", format, &profile);
         let seed = seed_full_repository(&joint_node, &scratch.0, "joint-mixed", format);
         let dest_root = scratch.0.join("dest-joint");
         let start_barrier = std::sync::Barrier::new(5);
@@ -794,7 +806,6 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                                 // retry cleanly until the repair pass settles without fence contention.
                                 retries = retries.saturating_add(1);
                                 std::thread::sleep(Duration::from_millis(2));
-                                continue;
                             }
                             Ok(report) => {
                                 latencies.push(
@@ -805,14 +816,12 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                             Err(StorageMaintenanceRefusal::StaleAuthorityBasis { .. }) => {
                                 retries = retries.saturating_add(1);
                                 std::thread::sleep(Duration::from_millis(2));
-                                continue;
                             }
                             Err(StorageMaintenanceRefusal::Node(err))
                                 if err.to_string().contains("would block") =>
                             {
                                 retries = retries.saturating_add(1);
                                 std::thread::sleep(Duration::from_millis(2));
-                                continue;
                             }
                             Err(other) => {
                                 panic!("feasible joint load must not refuse repair: {other}")
@@ -851,7 +860,6 @@ fn joint_budget_feasible_load_vs_single_controller_control_sha1_and_sha256() {
                             ) => {
                                 retries = retries.saturating_add(1);
                                 std::thread::sleep(Duration::from_millis(2));
-                                continue;
                             }
                             Err(other) => {
                                 panic!("feasible joint load must not refuse checkpoint: {other}")
@@ -1069,7 +1077,7 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let domain = format.as_str();
         let scratch = Scratch::new(&format!("overload-{domain}"));
-        let (node, cfg) = open_fresh_node(&scratch.0, "overload-node", format, profile);
+        let (node, cfg) = open_fresh_node(&scratch.0, "overload-node", format, &profile);
         let seed = seed_full_repository(&node, &scratch.0, "overload", format);
         let mut dest = DiskDestination::new(scratch.0.join("dest-overload"));
 
@@ -1428,8 +1436,12 @@ fn joint_budget_overload_recovery_interrupt_and_cold_restart() {
 fn cross_process_shared_ledger_enforces_conservation_across_nodes_and_reclaims_dead_pid() {
     let profile = tight_overload_profile();
     let scratch = Scratch::new("cross-node-ledger");
-    let (node_a, cfg) =
-        open_fresh_node(&scratch.0, "shared-repo", GitHashAlgorithm::Sha256, profile);
+    let (node_a, cfg) = open_fresh_node(
+        &scratch.0,
+        "shared-repo",
+        GitHashAlgorithm::Sha256,
+        &profile,
+    );
     node_a
         .persist_joint_budget_profile()
         .expect("persist shared tight profile");
@@ -1439,7 +1451,7 @@ fn cross_process_shared_ledger_enforces_conservation_across_nodes_and_reclaims_d
     let default_cfg = NodeConfig::new(scratch.0.join("shared-repo"), TENANT, REPO)
         .with_object_format(GitHashAlgorithm::Sha256)
         .with_worker_threads(2);
-    let node_b = OneNode::open_existing(default_cfg.clone()).expect("open peer node B");
+    let node_b = OneNode::open_existing(default_cfg).expect("open peer node B");
     assert_eq!(
         node_b
             .joint_budget_profile()
@@ -1818,7 +1830,7 @@ fn joint_budget_async_futures_stay_bounded_for_default_2mib_stack() {
         &scratch.0,
         "future-sizes",
         GitHashAlgorithm::Sha1,
-        feasible_joint_profile(),
+        &feasible_joint_profile(),
     );
     let req = node.request_context();
     let outbox_req = node.outbox_delivery_context();

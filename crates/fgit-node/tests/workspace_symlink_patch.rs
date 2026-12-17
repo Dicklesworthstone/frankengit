@@ -334,9 +334,10 @@ fn symlink_patches_retain_scope_policy_byte_and_stale_base_guards() {
                     &metadata(),
                     PatchLimits::default(),
                 )),
-            Err(NodeWorkspaceRefusal::WorkspacePatch(
-                fgit_forge::patch::PatchError::Cancelled
-            )) | Err(NodeWorkspaceRefusal::Cancelled { .. })
+            Err(
+                NodeWorkspaceRefusal::WorkspacePatch(fgit_forge::patch::PatchError::Cancelled)
+                    | NodeWorkspaceRefusal::Cancelled { .. }
+            )
         ));
         assert_eq!(fixture.head(), before);
     }

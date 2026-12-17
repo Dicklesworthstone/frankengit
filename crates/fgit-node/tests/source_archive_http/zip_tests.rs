@@ -43,7 +43,7 @@ fn zip_members(bytes: &[u8]) -> BTreeMap<Vec<u8>, ZipMember> {
     let mut result = BTreeMap::new();
     for _ in 0..count {
         assert_eq!(u32_at(bytes, central), 0x0201_4b50);
-        assert_eq!(u16_at(bytes, central + 4), (3 << 8) | 20, "Unix creator");
+        assert_eq!(u16_at(bytes, central + 4), (3 << 8) | 0x14, "Unix creator");
         assert_eq!(u16_at(bytes, central + 6), 20);
         assert_eq!(u16_at(bytes, central + 8), 1 << 11, "exact UTF-8 flag only");
         assert_eq!(u16_at(bytes, central + 10), 0, "stored, not compressed");

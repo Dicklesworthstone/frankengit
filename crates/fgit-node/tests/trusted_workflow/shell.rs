@@ -225,7 +225,7 @@ fn native_shell_selection_survives_journal_recovery_and_canonical_check_publicat
 
 #[test]
 fn native_bash_pipeline_failure_skips_dependents_while_explicit_sh_twin_succeeds() {
-    const SOURCE: &str = r#"name: pipeline-shells
+    const SOURCE: &str = r"name: pipeline-shells
 on: push
 jobs:
   bash:
@@ -244,7 +244,7 @@ jobs:
     steps:
       - shell: sh
         run: printf entered; false | true; printf permitted
-"#;
+";
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format, SOURCE);
         let before = generation(fixture.node());

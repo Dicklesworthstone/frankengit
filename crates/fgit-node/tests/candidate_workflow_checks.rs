@@ -16,7 +16,7 @@ use fgit_types::{DecisionOutcome, GitHashAlgorithm, RefusalCode};
 use fgit_wire::visibility::RefVisibility;
 use std::fs;
 
-fn formats() -> [GitHashAlgorithm; 2] {
+const fn formats() -> [GitHashAlgorithm; 2] {
     [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256]
 }
 
@@ -56,10 +56,10 @@ fn unpublished_candidate_checks_gate_real_queue_landing_and_latest_failure_wins(
             }
         ));
         let before_publication = generation(case.node());
-        let published = committed(
-            case.publish(&green, OWNER, b"original-candidate-green", &case.bundle)
-                .unwrap(),
-        );
+        let published = case
+            .publish(&green, OWNER, b"original-candidate-green", &case.bundle)
+            .unwrap();
+        committed(&published);
         assert_eq!(generation(case.node()), before_publication + 1);
         assert_eq!(
             refs(case.node()),
@@ -110,7 +110,8 @@ fn unpublished_candidate_checks_gate_real_queue_landing_and_latest_failure_wins(
         assert_eq!(failed.check.graph_root, green.check.graph_root);
         assert_eq!(failed.check.job, green.check.job);
         committed(
-            case.publish(&failed, OWNER, b"newer-candidate-failure", &case.bundle)
+            &case
+                .publish(&failed, OWNER, b"newer-candidate-failure", &case.bundle)
                 .unwrap(),
         );
         let denied = case.land(b"newest-candidate-failed", &case.bundle).unwrap();
@@ -137,18 +138,20 @@ fn unpublished_candidate_checks_gate_real_queue_landing_and_latest_failure_wins(
         assert_ne!(latest.check.run_id, green.check.run_id);
         assert_ne!(latest.check.attempt_id, green.check.attempt_id);
         committed(
-            case.publish(&latest, OWNER, b"fresh-candidate-success", &case.bundle)
+            &case
+                .publish(&latest, OWNER, b"fresh-candidate-success", &case.bundle)
                 .unwrap(),
         );
         // An unconfigured actor's later failure cannot override the named publisher.
         committed(
-            case.publish(
-                &failed,
-                OTHER_PUBLISHER,
-                b"other-publisher-failure",
-                &case.bundle,
-            )
-            .unwrap(),
+            &case
+                .publish(
+                    &failed,
+                    OTHER_PUBLISHER,
+                    b"other-publisher-failure",
+                    &case.bundle,
+                )
+                .unwrap(),
         );
         assert_eq!(
             case.land(b"missing-canonical-candidate-check", b"")
@@ -159,10 +162,10 @@ fn unpublished_candidate_checks_gate_real_queue_landing_and_latest_failure_wins(
         assert_eq!(case.land(b"newest-candidate-failed", b"").unwrap(), denied);
 
         let before_landing = generation(case.node());
-        let landed = committed(
-            case.land(b"land-checked-unpublished-candidate", &case.bundle)
-                .unwrap(),
-        );
+        let landed = case
+            .land(b"land-checked-unpublished-candidate", &case.bundle)
+            .unwrap();
+        committed(&landed);
         assert_eq!(generation(case.node()), before_landing + 1);
         let final_refs = refs(case.node());
         assert_eq!(
@@ -256,7 +259,8 @@ fn ordinary_and_candidate_checks_are_independent_requirements_and_share_executio
 
             let (published_candidate, published_ordinary) = if candidate_first {
                 committed(
-                    case.publish(&candidate, OWNER, b"candidate-profile-first", &case.bundle)
+                    &case
+                        .publish(&candidate, OWNER, b"candidate-profile-first", &case.bundle)
                         .unwrap(),
                 );
                 refused(case.land(b"ordinary-profile-still-missing", &case.bundle));
@@ -264,13 +268,15 @@ fn ordinary_and_candidate_checks_are_independent_requirements_and_share_executio
                 let independent = case.execute_ref(&ci_ref(), case.binding.commit, 12);
                 let fresh_ordinary = independent.ordinary(ci_ref());
                 committed(
-                    case.publish_ordinary(&fresh_ordinary, b"independent-ordinary-success")
+                    &case
+                        .publish_ordinary(&fresh_ordinary, b"independent-ordinary-success")
                         .unwrap(),
                 );
                 (candidate, fresh_ordinary)
             } else {
                 committed(
-                    case.publish_ordinary(&ordinary, b"ordinary-profile-first")
+                    &case
+                        .publish_ordinary(&ordinary, b"ordinary-profile-first")
                         .unwrap(),
                 );
                 refused(case.land(b"candidate-profile-still-missing", &case.bundle));
@@ -283,13 +289,14 @@ fn ordinary_and_candidate_checks_are_independent_requirements_and_share_executio
                 let independent = case.execute(12, 8192);
                 let fresh_candidate = independent.record(&case);
                 committed(
-                    case.publish(
-                        &fresh_candidate,
-                        OWNER,
-                        b"independent-candidate-success",
-                        &case.bundle,
-                    )
-                    .unwrap(),
+                    &case
+                        .publish(
+                            &fresh_candidate,
+                            OWNER,
+                            b"independent-candidate-success",
+                            &case.bundle,
+                        )
+                        .unwrap(),
                 );
                 (fresh_candidate, ordinary)
             };
@@ -329,7 +336,8 @@ fn ordinary_and_candidate_checks_are_independent_requirements_and_share_executio
             let source_check = source_execution.ordinary(source_ref());
             assert_eq!(source_check.conclusion, WorkflowCheckConclusion::Failure);
             committed(
-                case.publish_ordinary(&source_check, b"ordinary-source-failure")
+                &case
+                    .publish_ordinary(&source_check, b"ordinary-source-failure")
                     .unwrap(),
             );
             let page = case
@@ -351,7 +359,8 @@ fn ordinary_and_candidate_checks_are_independent_requirements_and_share_executio
             assert_eq!(page.checks[0].id, ordinary_id(&source_check, OWNER));
             assert_eq!(page.checks[0].conclusion, WorkflowCheckConclusion::Failure);
             committed(
-                case.land(b"both-independent-check-profiles-satisfied", &case.bundle)
+                &case
+                    .land(b"both-independent-check-profiles-satisfied", &case.bundle)
                     .unwrap(),
             );
         }
@@ -366,15 +375,15 @@ fn original_check_receipts_recover_after_real_pr_ref_and_policy_changes_but_fres
             let mut case = Case::new(format);
             let saved = case.execute(21, 8192);
             let original = saved.record(&case);
-            let receipt = committed(
-                case.publish(
+            let receipt = case
+                .publish(
                     &original,
                     OWNER,
                     b"original-before-state-change",
                     &case.bundle,
                 )
-                .unwrap(),
-            );
+                .unwrap();
+            committed(&receipt);
             match changed {
                 "pull-request" => case.update_pull(),
                 "source" => case.import_candidate(source_ref(), b"advance-original-source"),
@@ -433,7 +442,7 @@ fn altered_candidate_bundle_subject_and_execution_evidence_cannot_be_published()
 
         let from_batch = OneNode::candidate_workflow_check_record_from_batch(
             case.subject.clone(),
-            case.binding.clone(),
+            case.binding,
             sha256_digest(&case.bundle),
             &saved.batch,
             saved.index,
@@ -532,7 +541,7 @@ fn altered_candidate_bundle_subject_and_execution_evidence_cannot_be_published()
         assert!(
             OneNode::candidate_workflow_check_record_from_batch(
                 case.subject.clone(),
-                case.binding.clone(),
+                case.binding,
                 sha256_digest(&case.bundle),
                 &parent.batch,
                 parent.index,
@@ -542,15 +551,15 @@ fn altered_candidate_bundle_subject_and_execution_evidence_cannot_be_published()
             .is_err(),
             "executing the PR source cannot establish execution of its merge candidate"
         );
-        let accepted = committed(
-            case.publish(
+        let accepted = case
+            .publish(
                 &original,
                 OWNER,
                 b"unaltered-permitted-candidate",
                 &case.bundle,
             )
-            .unwrap(),
-        );
+            .unwrap();
+        committed(&accepted);
         assert_eq!(refs(case.node()), original_refs);
         let before = generation(case.node());
         assert_eq!(
@@ -577,7 +586,7 @@ fn saved_candidate_check_selection_honors_journal_pins_and_canonical_evidence_su
                 saved.batch.id().digest(),
                 fact_index,
                 case.subject.clone(),
-                case.binding.clone(),
+                case.binding,
                 sha256_digest(&case.bundle),
                 live,
             )
@@ -589,10 +598,10 @@ fn saved_candidate_check_selection_honors_journal_pins_and_canonical_evidence_su
             load(Some(saved.pin), saved.index, &|| true).unwrap(),
             record
         );
-        let receipt = committed(
-            case.publish(&record, OWNER, b"retained-canonical-job", &case.bundle)
-                .unwrap(),
-        );
+        let receipt = case
+            .publish(&record, OWNER, b"retained-canonical-job", &case.bundle)
+            .unwrap();
+        committed(&receipt);
 
         // Damage only this test's retained journal; canonical publication already
         // retained the verified evidence and must not consult mutable local custody.
@@ -638,13 +647,14 @@ fn a_candidate_check_requires_the_guarded_merge_path_even_without_review_or_queu
         );
         let record = saved.record(&case);
         committed(
-            case.publish(
-                &record,
-                OWNER,
-                b"checked-before-direct-bypass",
-                &case.bundle,
-            )
-            .unwrap(),
+            &case
+                .publish(
+                    &record,
+                    OWNER,
+                    b"checked-before-direct-bypass",
+                    &case.bundle,
+                )
+                .unwrap(),
         );
         let original_refs = refs(case.node());
         let node = case.node();
@@ -668,7 +678,8 @@ fn a_candidate_check_requires_the_guarded_merge_path_even_without_review_or_queu
         ));
         assert_eq!(refs(case.node()), original_refs);
         committed(
-            case.land(b"permitted-exact-subject-landing", &case.bundle)
+            &case
+                .land(b"permitted-exact-subject-landing", &case.bundle)
                 .unwrap(),
         );
         assert_eq!(refs(case.node())[&target_ref()], case.binding.commit);
@@ -712,7 +723,8 @@ fn candidate_check_publication_does_not_inherit_the_human_diff_rendering_budget(
         );
         let record = saved.record(&case);
         committed(
-            case.publish(&record, OWNER, b"large-candidate-check", &case.bundle)
+            &case
+                .publish(&record, OWNER, b"large-candidate-check", &case.bundle)
                 .unwrap(),
         );
         assert_eq!(refs(case.node()), original_refs);
@@ -733,7 +745,8 @@ fn candidate_check_publication_does_not_inherit_the_human_diff_rendering_budget(
                 .is_err()
         );
         committed(
-            case.land(b"land-valid-large-candidate", &case.bundle)
+            &case
+                .land(b"land-valid-large-candidate", &case.bundle)
                 .unwrap(),
         );
         assert_eq!(refs(case.node())[&target_ref()], case.binding.commit);

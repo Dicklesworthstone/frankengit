@@ -222,8 +222,7 @@ fn org_owner_maintainer_member_and_outsider_ssh_authorization_with_live_revocati
     let repo_root = scratch.path().join("repo-core");
 
     let id_node = init_serving_node(&id_root, TENANT_A, ID_REPO_A, None);
-    let id_cfg =
-        IdentityAuthorityConfig::new(id_root.clone(), TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
+    let id_cfg = IdentityAuthorityConfig::new(id_root, TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
     let repo_node = init_serving_node(&repo_root, TENANT_A, REPO_SHARED, Some(id_cfg));
 
     let k_org = pubkey(0x10);
@@ -593,8 +592,7 @@ fn external_numeric_id_org_resolves_by_owner_principal_never_mutable_login() {
     let repo_root = scratch.path().join("repo-ext");
 
     let id_node = init_serving_node(&id_root, TENANT_A, ID_REPO_A, None);
-    let id_cfg =
-        IdentityAuthorityConfig::new(id_root.clone(), TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
+    let id_cfg = IdentityAuthorityConfig::new(id_root, TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
     let repo_node = init_serving_node(&repo_root, TENANT_A, REPO_SHARED, Some(id_cfg));
 
     let k_org = pubkey(0x20);
@@ -759,18 +757,10 @@ fn cross_tenant_identity_authority_refused_in_authorizer_and_route() {
     );
     assign_owner(&id_b, REPO_SHARED, 1, EVE, "/beta/shared.git", "own-b");
 
-    let id_cfg_a = IdentityAuthorityConfig::new(
-        id_a_root.clone(),
-        TENANT_A,
-        ID_REPO_A,
-        GitHashAlgorithm::Sha1,
-    );
-    let id_cfg_b = IdentityAuthorityConfig::new(
-        id_b_root.clone(),
-        TENANT_B,
-        ID_REPO_B,
-        GitHashAlgorithm::Sha1,
-    );
+    let id_cfg_a =
+        IdentityAuthorityConfig::new(id_a_root, TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
+    let id_cfg_b =
+        IdentityAuthorityConfig::new(id_b_root, TENANT_B, ID_REPO_B, GitHashAlgorithm::Sha1);
 
     // 1. Misconfigured Tenant B repository attached to Tenant A identity authority
     //    MUST fail closed at both SshRepositoryRoute::try_new AND CanonicalDeployKeyAuthorizer!
@@ -803,10 +793,10 @@ fn cross_tenant_identity_authority_refused_in_authorizer_and_route() {
 
     // 2. Also verify `with_identity_authority` fails closed on cross-tenant attachment.
     let repo_b_good = OneNode::open_existing(
-        NodeConfig::new(repo_b_root.clone(), TENANT_B, REPO_SHARED)
+        NodeConfig::new(repo_b_root, TENANT_B, REPO_SHARED)
             .with_object_format(GitHashAlgorithm::Sha1)
             .with_worker_threads(2)
-            .with_identity_authority(id_cfg_b.clone()),
+            .with_identity_authority(id_cfg_b),
     )
     .expect("reopen repo b with matching identity");
     let mut repo_b_good = repo_b_good;

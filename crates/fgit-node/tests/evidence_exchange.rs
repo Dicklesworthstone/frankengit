@@ -1034,7 +1034,7 @@ fn ac2b_downgraded_claim_class_and_missing_or_corrupt_artifact_refused_with_perm
 
     // 1c. Tampering the signed exchange bundle's declared claim-rank label (re-signed
     // by a compromised origin trying to upgrade Benchmark -> Proof on the wire) -> REFUSED!
-    let mut forged_label_frame = weak_export.pack.bundle_frame.clone();
+    let mut forged_label_frame = weak_export.pack.bundle_frame;
     // ExchangeEntry ends with [claim_rank: u8, evidence_rank: u8, replay: u8].
     // Upgrade the declared claim_rank byte from 0 (Benchmark) to 4 (Proof) and re-sign.
     let len = forged_label_frame.len();

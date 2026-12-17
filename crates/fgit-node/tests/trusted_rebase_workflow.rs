@@ -218,7 +218,8 @@ fn actual_rebase_checks_unlock_protected_merge_and_recover_without_reexecuting_o
                 ..
             }
         ));
-        let green = committed(case.publish(&check, b"rebase-green", &case.bundle).unwrap());
+        let green = case.publish(&check, b"rebase-green", &case.bundle).unwrap();
+        committed(&green);
         assert_eq!(refs(&case), original_refs);
         unplaced(&case);
 
@@ -237,7 +238,8 @@ fn actual_rebase_checks_unlock_protected_merge_and_recover_without_reexecuting_o
         let failed = case.record(&failed_run);
         assert_eq!(failed.check.conclusion, WorkflowCheckConclusion::Failure);
         committed(
-            case.publish(&failed, b"newer-failed-rebase-check", &case.bundle)
+            &case
+                .publish(&failed, b"newer-failed-rebase-check", &case.bundle)
                 .unwrap(),
         );
         let blocked = case
@@ -255,14 +257,15 @@ fn actual_rebase_checks_unlock_protected_merge_and_recover_without_reexecuting_o
         assert!(rerun.succeeded(), "{}", rerun.to_json());
         let latest = case.record(&rerun);
         committed(
-            case.publish(&latest, b"latest-green-rebase-check", &case.bundle)
+            &case
+                .publish(&latest, b"latest-green-rebase-check", &case.bundle)
                 .unwrap(),
         );
         let before = generation(case.node());
-        let landed = committed(
-            case.merge(b"land-exact-checked-rebase", &case.bundle)
-                .unwrap(),
-        );
+        let landed = case
+            .merge(b"land-exact-checked-rebase", &case.bundle)
+            .unwrap();
+        committed(&landed);
         assert_eq!(generation(case.node()), before + 1);
         let final_refs = refs(&case);
         assert_eq!(final_refs.len(), 2);

@@ -13,31 +13,30 @@ use fgit_wire::visibility::RefVisibility;
 
 use super::fixture::{ExportObservation, Fixture, path, reference};
 
-pub(super) const FORMATS: [GitHashAlgorithm; 2] =
-    [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256];
+pub const FORMATS: [GitHashAlgorithm; 2] = [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256];
 
-pub(super) fn pointer(format: GitHashAlgorithm, label: &[u8]) -> GitOid {
+pub fn pointer(format: GitHashAlgorithm, label: &[u8]) -> GitOid {
     // Deliberately absent from the parent node. A successful operation cannot
     // depend on fetching, parsing or inheriting access to this foreign object.
     git_object_id(format, GitObjectKind::Commit, label)
 }
 
-pub(super) fn original_pointer(fixture: &Fixture) -> GitOid {
+pub fn original_pointer(fixture: &Fixture) -> GitOid {
     pointer(fixture.format, b"external repository")
 }
 
-pub(super) fn update(target: &str, oid: GitOid) -> TreeEditIntent {
+pub fn update(target: &str, oid: GitOid) -> TreeEditIntent {
     TreeEditIntent::UpdateSubmodule {
         path: path(target),
         after_oid: oid.as_bytes().to_vec(),
     }
 }
 
-pub(super) fn delete(target: &str) -> TreeEditIntent {
+pub fn delete(target: &str) -> TreeEditIntent {
     TreeEditIntent::Delete { path: path(target) }
 }
 
-pub(super) fn export_gitlinks(
+pub fn export_gitlinks(
     fixture: &Fixture,
     request: &NodeRequestContext,
     expected_commit: GitOid,
@@ -114,7 +113,7 @@ fn tree(format: GitHashAlgorithm, mut entries: Vec<(String, &'static str, GitOid
 
 /// Construct Git tree bytes independently of the production parser/exporter.
 /// Every untouched sibling and original entry mode participates in the result.
-pub(super) fn expected_tree(
+pub fn expected_tree(
     fixture: &Fixture,
     edits: &[(&str, Option<(&'static str, GitOid)>)],
 ) -> GitOid {

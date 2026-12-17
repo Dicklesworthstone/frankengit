@@ -1,7 +1,7 @@
 //! Test-only TCP client and native Git fixtures. No alternate serving engine.
 #[path = "../review_merge_http/support.rs"]
-mod common;
-pub use common::*;
+mod review_http;
+pub use review_http::*;
 
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::event::pull_request::PullRequestData;
@@ -273,7 +273,7 @@ pub fn non_clean_fixture(
     let commit = |tree: GitOid, parent: Option<GitOid>, message: &str| {
         let mut body = format!("tree {tree}\n");
         if let Some(parent) = parent {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
         }
         body.push_str("author Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\n");
         body.push_str(message);

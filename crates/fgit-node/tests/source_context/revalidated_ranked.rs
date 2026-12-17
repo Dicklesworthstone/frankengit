@@ -260,7 +260,7 @@ struct AtInitial<F> {
     flushes: usize,
 }
 impl<F: FnOnce()> AtInitial<F> {
-    fn new(action: F) -> Self {
+    const fn new(action: F) -> Self {
         Self {
             bytes: Vec::new(),
             action: Some(action),

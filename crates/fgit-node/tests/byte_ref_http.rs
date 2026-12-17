@@ -80,7 +80,10 @@ fn byte_pages_cover_every_name_exactly_once_and_refuse_stale_head_continuation()
                 format.as_str()
             );
             if let Some(cursor) = &after {
-                form.push_str(&format!("&after={cursor}&expected_head={token}"));
+                let _ = std::fmt::Write::write_fmt(
+                    &mut form,
+                    format_args!("&after={cursor}&expected_head={token}"),
+                );
             }
             let reply = post(&server.client, "refs", 'a', &form, index % 2 == 1);
             status(&reply, 200);

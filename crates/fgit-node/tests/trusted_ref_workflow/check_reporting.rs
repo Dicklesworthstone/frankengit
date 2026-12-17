@@ -1,5 +1,5 @@
 use super::*;
-fn publisher() -> PrincipalId {
+const fn publisher() -> PrincipalId {
     PrincipalId::from_bytes([0xb3; 16])
 }
 fn head(f: &Fixture) -> fgit_types::RepositoryAuthorityHeadId {

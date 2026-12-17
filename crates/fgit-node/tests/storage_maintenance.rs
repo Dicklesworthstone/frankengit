@@ -148,12 +148,15 @@ fn write_commit(
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!(
-        "author Fixture <fixture@example.invalid> {ts} +0000\n\
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author Fixture <fixture@example.invalid> {ts} +0000\n\
          committer Fixture <fixture@example.invalid> {ts} +0000\n\n{message}\n"
-    ));
+        ),
+    );
     write_loose_object(
         git_dir,
         format,
@@ -1586,13 +1589,7 @@ fn compaction_root_last_publish_loose_reclamation_and_cold_reopen_parity_sha1_an
 
         // Mixed-size corpus covering Tier 1 (<=64 KiB), Tier 2 (>64 KiB..=4 MiB),
         // and one explicitly documented oversized blob (>4 MiB) that stays loose.
-        let b_100 = write_loose_object(
-            &git_dir,
-            format,
-            GitObjectKind::Blob,
-            "blob",
-            &vec![b'a'; 100],
-        );
+        let b_100 = write_loose_object(&git_dir, format, GitObjectKind::Blob, "blob", &[b'a'; 100]);
         let b_4k = write_loose_object(
             &git_dir,
             format,
@@ -2107,8 +2104,7 @@ fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
     node.shutdown().expect("shutdown");
 
     let reopen_rollback_err = OneNode::open_existing(config.clone())
-        .err()
-        .expect("cold reopen must fail closed on rollback");
+        .expect_err("cold reopen must fail closed on rollback");
     assert!(matches!(
         reopen_rollback_err,
         NodeRefusal::Fabric(ref refusal)
@@ -2124,8 +2120,7 @@ fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
     // 2. Missing active.ptr while hwm.seq exists must fail closed (never silently downgrade).
     fs::remove_file(&ptr_path).expect("remove active.ptr");
     let reopen_missing_ptr_err = OneNode::open_existing(config.clone())
-        .err()
-        .expect("missing active.ptr with hwm must fail closed");
+        .expect_err("missing active.ptr with hwm must fail closed");
     assert!(matches!(
         reopen_missing_ptr_err,
         NodeRefusal::Fabric(ref refusal) if **refusal == StoreRefusal::CompactionStateCorrupt
@@ -2135,9 +2130,8 @@ fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
     let mut corrupt_ptr = ptr_gen2_bytes.clone();
     corrupt_ptr[0] ^= 0x01;
     fs::write(&ptr_path, &corrupt_ptr).expect("plant corrupt active.ptr");
-    let reopen_corrupt_ptr_err = OneNode::open_existing(config.clone())
-        .err()
-        .expect("corrupt active.ptr must fail closed");
+    let reopen_corrupt_ptr_err =
+        OneNode::open_existing(config.clone()).expect_err("corrupt active.ptr must fail closed");
     assert!(matches!(
         reopen_corrupt_ptr_err,
         NodeRefusal::Fabric(ref refusal) if **refusal == StoreRefusal::CompactionStateCorrupt
@@ -2160,9 +2154,8 @@ fn compaction_anti_rollback_fails_closed_on_corrupt_or_rolled_back_pointer() {
     let mut corrupt_desc = gen2_desc_bytes.clone();
     corrupt_desc[0] ^= 0x01;
     fs::write(&gen2_desc, &corrupt_desc).expect("plant corrupt descriptor");
-    let reopen_corrupt_desc_err = OneNode::open_existing(config.clone())
-        .err()
-        .expect("corrupt descriptor must fail closed");
+    let reopen_corrupt_desc_err =
+        OneNode::open_existing(config.clone()).expect_err("corrupt descriptor must fail closed");
     assert!(matches!(
         reopen_corrupt_desc_err,
         NodeRefusal::Fabric(ref refusal) if **refusal == StoreRefusal::CompactionStateCorrupt
@@ -3469,9 +3462,9 @@ fn raptorq_multi_tier_mixed_corpus_achieves_under_1500_per_mille_and_determinist
         .block_on(node.protect_raptorq_microsegments_in(
             &node.request_context(),
             RaptorProtectOptions {
-                repair_store: Some(external_store.clone()),
+                repair_store: Some(external_store),
                 require_distinct_failure_domain: true,
-                key_file: Some(key_path.clone()),
+                key_file: Some(key_path),
                 segment_profile_mode: RaptorSegmentProfileMode::MultiTier,
                 ..RaptorProtectOptions::default()
             },

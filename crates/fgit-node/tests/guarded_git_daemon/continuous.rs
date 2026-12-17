@@ -129,9 +129,7 @@ fn stop_control_failure_and_panic_close_acceptance_then_settle_the_active_child(
         let server = thread::spawn(move || {
             let result = node.serve_guarded_git_daemon_until_stopped(listener, 1, &|| {
                 if child_fail.load(Ordering::Acquire) {
-                    if panic_control {
-                        panic!("planted stop callback failure");
-                    }
+                    assert!(!panic_control, "planted stop callback failure");
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "control lost",

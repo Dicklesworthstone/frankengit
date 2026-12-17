@@ -162,7 +162,7 @@ fn closed_cancellation_recovers_original_cancelled_checks_once_in_every_watch_mo
     }
 }
 
-fn checksum(bytes: &mut Vec<u8>) {
+fn checksum(bytes: &mut [u8]) {
     let end = bytes.len() - 32;
     let digest = sha256_digest(&bytes[..end]);
     bytes[end..].copy_from_slice(&digest);

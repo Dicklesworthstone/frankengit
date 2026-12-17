@@ -234,7 +234,7 @@ fn binary_relocation_shares_decode_budget_with_other_changes() {
         .is_err()
     );
     let second = patch(f.format, "second.bin", None, Some(b"data\0"));
-    let mut both = bytes.clone();
+    let mut both = bytes;
     both.extend(second);
     assert!(
         prepare(

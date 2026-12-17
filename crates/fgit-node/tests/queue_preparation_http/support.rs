@@ -2,7 +2,7 @@
 //! requested from the real server in this campaign.
 #[path = "../candidate_preparation_http/support.rs"]
 mod http;
-pub(super) use http::*;
+pub use http::*;
 #[path = "../trusted_merge_workflow/support.rs"]
 mod native;
 
@@ -21,17 +21,17 @@ use fgit_schema::json::{self, Value};
 use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, PolicyEpoch, PrincipalId, RefName};
 use std::path::{Path, PathBuf};
 
-pub(super) const ADMIN: PrincipalId = native::OWNER;
-pub(super) const MESSAGE: &[u8] = b"Prepare the exact remote queue head\n";
+pub const ADMIN: PrincipalId = native::OWNER;
+pub const MESSAGE: &[u8] = b"Prepare the exact remote queue head\n";
 
-pub(super) fn session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
+pub fn session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(
         principal,
         IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
     )
 }
 
-pub(super) fn seed_queue(node: &OneNode, data: &PullRequestData, principal: PrincipalId) {
+pub fn seed_queue(node: &OneNode, data: &PullRequestData, principal: PrincipalId) {
     for number in [1, 2] {
         let pull = PullRequestCommand {
             number: PullRequestNumber::try_new(number).unwrap(),
@@ -79,7 +79,7 @@ pub(super) fn seed_queue(node: &OneNode, data: &PullRequestData, principal: Prin
     }
 }
 
-pub(super) fn protect(node: &OneNode, data: &PullRequestData, principal: PrincipalId) {
+pub fn protect(node: &OneNode, data: &PullRequestData, principal: PrincipalId) {
     let command = ProtectionCommand {
         expected_version: ExpectedVersion::NewStream,
         expected_epoch: PolicyEpoch::FIRST,
@@ -112,7 +112,7 @@ pub(super) fn protect(node: &OneNode, data: &PullRequestData, principal: Princip
     assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
 }
 
-pub(super) struct QueueFixture {
+pub struct QueueFixture {
     pub(super) native: native::Fixture,
     pub(super) data: PullRequestData,
     pub(super) epoch: PolicyEpoch,
@@ -189,7 +189,7 @@ impl QueueFixture {
             credentials,
         }
     }
-    pub(super) fn node(&self) -> &OneNode {
+    pub(super) const fn node(&self) -> &OneNode {
         self.native.node()
     }
     pub(super) fn start(&mut self, requests: usize, pulls: bool) -> Server {
@@ -219,10 +219,10 @@ impl QueueFixture {
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-pub(super) fn grants(path: &Path, binding: &str, target: &RefName) {
+pub fn grants(path: &Path, binding: &str, target: &RefName) {
     let scoped = |token, principal, permissions: &str, refs: &str| {
         format!("{} {refs}\n", row(token, principal, permissions).trim_end())
     };
@@ -243,7 +243,7 @@ pub(super) fn grants(path: &Path, binding: &str, target: &RefName) {
             + &scoped('0', FOREIGN, "queues-read,queues-write,queues-land", "all")),
     );
 }
-pub(super) fn preparation(
+pub fn preparation(
     node: &OneNode,
     data: &PullRequestData,
     epoch: PolicyEpoch,
@@ -266,7 +266,7 @@ pub(super) fn preparation(
         hex(message),
     )
 }
-pub(super) fn replace_field(body: &str, name: &str, value: &str) -> String {
+pub fn replace_field(body: &str, name: &str, value: &str) -> String {
     let prefix = format!("{name}=");
     let mut found = false;
     let changed = body
@@ -285,7 +285,7 @@ pub(super) fn replace_field(body: &str, name: &str, value: &str) -> String {
     assert!(found, "missing fixture field {name}");
     changed
 }
-pub(super) fn chunked_body(body: &[u8], size: usize) -> Vec<u8> {
+pub fn chunked_body(body: &[u8], size: usize) -> Vec<u8> {
     let mut wire = Vec::new();
     for part in body.chunks(size) {
         wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
@@ -295,7 +295,7 @@ pub(super) fn chunked_body(body: &[u8], size: usize) -> Vec<u8> {
     wire.extend_from_slice(b"0\r\n\r\n");
     wire
 }
-pub(super) fn queue_prepare_wire(client: &Endpoint, body: &str, chunked: bool) -> Vec<u8> {
+pub fn queue_prepare_wire(client: &Endpoint, body: &str, chunked: bool) -> Vec<u8> {
     let (wire, framing) = if chunked {
         (
             chunked_body(body.as_bytes(), 127),
@@ -316,15 +316,10 @@ pub(super) fn queue_prepare_wire(client: &Endpoint, body: &str, chunked: bool) -
         &wire,
     )
 }
-pub(super) fn queue_prepare(client: &Endpoint, body: &str, chunked: bool) -> BinaryReply {
+pub fn queue_prepare(client: &Endpoint, body: &str, chunked: bool) -> BinaryReply {
     binary_exchange(client, &queue_prepare_wire(client, body, chunked), true)
 }
-pub(super) fn withheld(
-    client: &Endpoint,
-    token: char,
-    headers: &str,
-    length: usize,
-) -> BinaryReply {
+pub fn withheld(client: &Endpoint, token: char, headers: &str, length: usize) -> BinaryReply {
     binary_exchange(
         client,
         &request(
@@ -340,19 +335,19 @@ pub(super) fn withheld(
         false,
     )
 }
-pub(super) fn document(bytes: &[u8]) -> Value {
+pub fn document(bytes: &[u8]) -> Value {
     json::parse(bytes).unwrap()
 }
-pub(super) fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.object().unwrap().get(key).unwrap()
 }
-pub(super) fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
+pub fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
-pub(super) fn landing(metadata: &str) -> (String, String) {
+pub fn landing(metadata: &str) -> (String, String) {
     landing_for_method(metadata, "merge-commit")
 }
-pub(super) fn landing_for_method(metadata: &str, method: &str) -> (String, String) {
+pub fn landing_for_method(metadata: &str, method: &str) -> (String, String) {
     let value = document(metadata.as_bytes());
     assert_eq!(text_field(&value, "type"), "queue_merge_preparation");
     assert_eq!(text_field(&value, "method"), method);
@@ -375,7 +370,7 @@ pub(super) fn landing_for_method(metadata: &str, method: &str) -> (String, Strin
     assert!(!command.contains("method="));
     (path, command)
 }
-pub(super) fn land_wire(
+pub fn land_wire(
     client: &Endpoint,
     path: &str,
     key: &str,
@@ -412,7 +407,7 @@ pub(super) fn land_wire(
         &wire,
     )
 }
-pub(super) fn land(
+pub fn land(
     client: &Endpoint,
     path: &str,
     key: &str,
@@ -438,7 +433,7 @@ impl CanonicalObjectSource for CommitSource {
     }
 }
 /// Real fast-forward movement used after capturing the old preparation request.
-pub(super) fn advance(
+pub fn advance(
     node: &OneNode,
     reference: &RefName,
     old: GitOid,
@@ -499,7 +494,7 @@ pub(super) fn advance(
     ));
 }
 
-pub(super) fn large_message() -> Vec<u8> {
+pub fn large_message() -> Vec<u8> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut state = 0x2b98_06fe_537a_c421_u64;
     (0..48 * 1024)

@@ -77,14 +77,14 @@ fn session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
     )
 }
 
-fn commit_oid_for(format: GitHashAlgorithm, byte: u8) -> GitOid {
+const fn commit_oid_for(format: GitHashAlgorithm, byte: u8) -> GitOid {
     match format {
         GitHashAlgorithm::Sha1 => GitOid::Sha1(GitOidSha1::from_bytes([byte; 20])),
         GitHashAlgorithm::Sha256 => GitOid::Sha256(GitOidSha256::from_bytes([byte; 32])),
     }
 }
 
-fn other_format(format: GitHashAlgorithm) -> GitHashAlgorithm {
+const fn other_format(format: GitHashAlgorithm) -> GitHashAlgorithm {
     match format {
         GitHashAlgorithm::Sha1 => GitHashAlgorithm::Sha256,
         GitHashAlgorithm::Sha256 => GitHashAlgorithm::Sha1,

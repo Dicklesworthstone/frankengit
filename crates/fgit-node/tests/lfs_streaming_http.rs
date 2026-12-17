@@ -82,11 +82,14 @@ fn credentials(path: &Path, incarnation: RepositoryIncarnationId, reader_active:
         if token == 'b' && !reader_active {
             continue;
         }
-        table.push_str(&format!(
-            "{} {} {scopes}\n",
-            hex(&sha256_digest(token.to_string().repeat(64).as_bytes())),
-            PrincipalId::from_bytes([token as u8; 16]),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut table,
+            format_args!(
+                "{} {} {scopes}\n",
+                hex(&sha256_digest(token.to_string().repeat(64).as_bytes())),
+                PrincipalId::from_bytes([token as u8; 16]),
+            ),
+        );
     }
     let replacement = path.with_extension("next");
     fs::write(&replacement, table).unwrap();
@@ -177,7 +180,7 @@ fn small_response(stream: &mut TcpStream, status: u16) -> String {
     String::from_utf8(body).unwrap()
 }
 fn generated_object(size: u64) -> LfsObject {
-    let chunk = [0xd3; CHUNK];
+    let chunk = vec![0xd3; CHUNK];
     let mut hash = Sha256Hasher::new();
     let mut remaining = size;
     while remaining != 0 {
@@ -214,7 +217,7 @@ fn real_listener_streams_large_lfs_independently_of_git_limits_and_survives_cold
         object.size,
     ));
     assert_eq!(head(&mut upload, 100), "HTTP/1.1 100 Continue\r\n\r\n");
-    let chunk = [0xd3; CHUNK];
+    let chunk = vec![0xd3; CHUNK];
     let mut remaining = object.size;
     while remaining != 0 {
         let count = chunk.len().min(remaining as usize);
@@ -269,7 +272,7 @@ fn real_listener_streams_large_lfs_independently_of_git_limits_and_survives_cold
     let response = head(&mut download, 200);
     assert_eq!(content_length(&response), object.size);
     assert!(response.contains("Content-Type: application/octet-stream\r\n"));
-    let mut chunk = [0; CHUNK];
+    let mut chunk = vec![0; CHUNK];
     let mut hash = Sha256Hasher::new();
     let mut bytes = 0_u64;
     loop {

@@ -458,13 +458,16 @@ fn last_changes_budget_boundary_paginates_over_http_across_windows() {
             let tree_id = loose_obj(GitObjectKind::Tree, "tree", &tree_body);
             let mut commit_body = format!("tree {tree_id}\n");
             if let Some(p) = parent {
-                commit_body.push_str(&format!("parent {p}\n"));
+                let _ = std::fmt::Write::write_fmt(&mut commit_body, format_args!("parent {p}\n"));
             }
-            commit_body.push_str(&format!(
-                "author Scale <scale@example.invalid> {} +0000\ncommitter Scale <scale@example.invalid> {} +0000\n\nstep {step}\n",
-                1_700_000_000 + step,
-                1_700_000_000 + step
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut commit_body,
+                format_args!(
+                    "author Scale <scale@example.invalid> {} +0000\ncommitter Scale <scale@example.invalid> {} +0000\n\nstep {step}\n",
+                    1_700_000_000 + step,
+                    1_700_000_000 + step
+                ),
+            );
             parent = Some(loose_obj(
                 GitObjectKind::Commit,
                 "commit",
@@ -524,7 +527,7 @@ fn last_changes_budget_boundary_paginates_over_http_across_windows() {
                 "{base_form}&expected_head={head}&expected_ref_tip={tip}&max_commits=2048&max_tree_entries=120"
             );
             if let Some(c) = &cursor {
-                form.push_str(&format!("&cursor={c}"));
+                let _ = std::fmt::Write::write_fmt(&mut form, format_args!("&cursor={c}"));
             }
             let resp = post(&server.client, "last-changes", 'a', &form, false);
             status(&resp, 200);
@@ -672,7 +675,7 @@ fn decode_base64(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     assert_eq!(bytes.len() % 4, 0, "base64 length must be multiple of 4");
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0]);
         let b = val(chunk[1]);
         out.push((a << 2) | (b >> 4));

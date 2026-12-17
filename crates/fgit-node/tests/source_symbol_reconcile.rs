@@ -48,7 +48,7 @@ fn search(node: &OneNode) -> Result<data::Report, Failure> {
 }
 fn add_file(node: &OneNode, base: GitOid, path: &str, body: &[u8], key: &[u8]) -> GitOid {
     assert!(body.ends_with(b"\n"));
-    let lines = body.iter().filter(|b| **b == b'\n').count();
+    let lines = body.iter().map(|&b| usize::from(b == b'\n')).sum::<usize>();
     let mut patch = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n").into_bytes();
     for line in body.split_inclusive(|b| *b == b'\n') {
         patch.push(b'+');

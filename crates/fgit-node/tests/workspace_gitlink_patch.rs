@@ -37,15 +37,30 @@ fn patch(
     let new_hex = new.map_or_else(|| zero.clone(), |id| id.to_string());
     let mut bytes = format!("diff --git a/{target} b/{target}\n");
     match (old, new) {
-        (None, Some(_)) => bytes.push_str(&format!(
-            "new file mode 160000\nindex {old_hex}..{new_hex}\n--- /dev/null\n+++ b/{target}\n@@ -0,0 +1 @@\n+Subproject commit {new_hex}\n"
-        )),
-        (Some(_), None) => bytes.push_str(&format!(
-            "deleted file mode 160000\nindex {old_hex}..{new_hex}\n--- a/{target}\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit {old_hex}\n"
-        )),
-        (Some(_), Some(_)) => bytes.push_str(&format!(
-            "index {old_hex}..{new_hex} 160000\n--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-Subproject commit {old_hex}\n+Subproject commit {new_hex}\n"
-        )),
+        (None, Some(_)) => {
+            let _ = std::fmt::Write::write_fmt(
+                &mut bytes,
+                format_args!(
+                    "new file mode 160000\nindex {old_hex}..{new_hex}\n--- /dev/null\n+++ b/{target}\n@@ -0,0 +1 @@\n+Subproject commit {new_hex}\n"
+                ),
+            );
+        }
+        (Some(_), None) => {
+            let _ = std::fmt::Write::write_fmt(
+                &mut bytes,
+                format_args!(
+                    "deleted file mode 160000\nindex {old_hex}..{new_hex}\n--- a/{target}\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit {old_hex}\n"
+                ),
+            );
+        }
+        (Some(_), Some(_)) => {
+            let _ = std::fmt::Write::write_fmt(
+                &mut bytes,
+                format_args!(
+                    "index {old_hex}..{new_hex} 160000\n--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-Subproject commit {old_hex}\n+Subproject commit {new_hex}\n"
+                ),
+            );
+        }
         (None, None) => panic!("fixture edit must have a present side"),
     }
     bytes.into_bytes()

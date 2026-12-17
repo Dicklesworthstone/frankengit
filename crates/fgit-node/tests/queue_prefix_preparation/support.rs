@@ -28,22 +28,22 @@ use fgit_types::{
 use fgit_wire::visibility::RefVisibility;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn second_ref() -> RefName {
+pub fn second_ref() -> RefName {
     RefName::try_new(b"refs/heads/second").unwrap()
 }
-pub(super) fn version(value: u64) -> AggregateVersion {
+pub const fn version(value: u64) -> AggregateVersion {
     AggregateVersion::try_new(value).unwrap()
 }
-pub(super) fn pr(value: u64) -> PullRequestNumber {
+pub const fn pr(value: u64) -> PullRequestNumber {
     PullRequestNumber::try_new(value).unwrap()
 }
-pub(super) fn session(key: &str) -> LoopbackReceiveSession {
+pub fn session(key: &str) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(
         OWNER,
         IdempotencyKey::new(key.as_bytes().to_vec()).unwrap(),
     )
 }
-pub(super) fn metadata(index: u64) -> MergeMetadata {
+pub fn metadata(index: u64) -> MergeMetadata {
     MergeMetadata {
         author: "Queue Author <author@example.invalid>".into(),
         committer: "Queue Committer <committer@example.invalid>".into(),
@@ -53,7 +53,7 @@ pub(super) fn metadata(index: u64) -> MergeMetadata {
 }
 
 #[derive(Default)]
-pub(super) struct Objects(pub BTreeMap<GitOid, (GitObjectKind, Vec<u8>)>);
+pub struct Objects(pub BTreeMap<GitOid, (GitObjectKind, Vec<u8>)>);
 impl Objects {
     pub fn put(&mut self, format: GitHashAlgorithm, kind: GitObjectKind, bytes: Vec<u8>) -> GitOid {
         let oid = git_object_id(format, kind, &bytes);
@@ -78,7 +78,7 @@ impl CanonicalObjectSource for Objects {
     }
 }
 
-pub(super) fn publish(
+pub fn publish(
     node: &OneNode,
     reference: RefName,
     old: Option<GitOid>,
@@ -171,7 +171,7 @@ fn second_source(f: &Fixture, conflict: bool) -> GitOid {
     commit
 }
 
-pub(super) fn data(entry: &QueuePrefixEntry) -> PullRequestData {
+pub fn data(entry: &QueuePrefixEntry) -> PullRequestData {
     PullRequestData {
         source_ref: entry.subject.source_ref.clone(),
         target_ref: entry.subject.target_ref.clone(),
@@ -182,7 +182,7 @@ pub(super) fn data(entry: &QueuePrefixEntry) -> PullRequestData {
     }
 }
 
-pub(super) fn change_pull(
+pub fn change_pull(
     node: &OneNode,
     entry: &QueuePrefixEntry,
     action: PullRequestAction,
@@ -215,7 +215,7 @@ pub(super) fn change_pull(
     assert!(matches!(receipt.outcome, DecisionOutcome::Committed { .. }));
 }
 
-pub(super) fn change_queue(node: &OneNode, previous: u64, action: QueueCommandAction, key: &str) {
+pub fn change_queue(node: &OneNode, previous: u64, action: QueueCommandAction, key: &str) {
     let command = QueueCommand {
         number: QueueNumber::FIRST,
         target_ref: target_ref(),
@@ -238,10 +238,7 @@ pub(super) fn change_queue(node: &OneNode, previous: u64, action: QueueCommandAc
     assert!(matches!(receipt.outcome, DecisionOutcome::Committed { .. }));
 }
 
-pub(super) fn fixture(
-    format: GitHashAlgorithm,
-    conflict: bool,
-) -> (Fixture, Vec<QueuePrefixEntry>) {
+pub fn fixture(format: GitHashAlgorithm, conflict: bool) -> (Fixture, Vec<QueuePrefixEntry>) {
     let f = Fixture::new(format, WORKFLOW);
     let second = second_source(&f, conflict);
     let mut entries = Vec::new();
@@ -283,7 +280,7 @@ pub(super) fn fixture(
     (f, entries)
 }
 
-pub(super) fn prepare(
+pub fn prepare(
     f: &Fixture,
     expected_version: u64,
     entries: &[QueuePrefixEntry],
@@ -303,7 +300,7 @@ pub(super) fn prepare(
         ))
 }
 
-pub(super) fn advance(node: &OneNode, reference: RefName, old: GitOid, key: &str) {
+pub fn advance(node: &OneNode, reference: RefName, old: GitOid, key: &str) {
     let object = node.read_git_object(old).unwrap();
     let tree = GitOid::from_hex(
         old.algorithm(),
@@ -325,7 +322,7 @@ pub(super) fn advance(node: &OneNode, reference: RefName, old: GitOid, key: &str
     publish(node, reference, Some(old), commit, old, &objects, key);
 }
 
-pub(super) fn change_policy(node: &OneNode) {
+pub fn change_policy(node: &OneNode) {
     let command = ProtectionCommand {
         expected_version: ExpectedVersion::NewStream,
         expected_epoch: PolicyEpoch::FIRST,
@@ -359,14 +356,14 @@ pub(super) fn change_policy(node: &OneNode) {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct State {
+pub struct State {
     pub head: RepositoryAuthorityHeadId,
     generation: u64,
     refs: BTreeMap<RefName, GitOid>,
     objects: BTreeSet<GitOid>,
     outbox: usize,
 }
-pub(super) fn state(node: &OneNode) -> State {
+pub fn state(node: &OneNode) -> State {
     let current = node
         .runtime()
         .block_on(node.materialize_admission())

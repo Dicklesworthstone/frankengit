@@ -77,7 +77,7 @@ fn loose(root: &Path, format: GitHashAlgorithm, kind: GitObjectKind, body: &[u8]
 fn name(index: usize) -> RefName {
     if index == 0 {
         RefName::try_new(b"refs/heads/main").unwrap()
-    } else if index % 2 == 0 {
+    } else if index.is_multiple_of(2) {
         RefName::try_new(format!("refs/tags/import-{index:04}").as_bytes()).unwrap()
     } else {
         RefName::try_new(format!("refs/heads/import-{index:04}").as_bytes()).unwrap()

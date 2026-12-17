@@ -10,9 +10,9 @@ use fgit_schema::json::{self, Value};
 use fgit_types::{GitHashAlgorithm, PolicyEpoch};
 use std::path::PathBuf;
 
-pub(super) const ROUTE: &str = "/api/v1/queues/1/prepare-prefix";
+pub const ROUTE: &str = "/api/v1/queues/1/prepare-prefix";
 
-pub(super) struct Fixture {
+pub struct Fixture {
     pub native: native::Fixture,
     pub entries: Vec<QueuePrefixEntry>,
     credentials: PathBuf,
@@ -95,10 +95,13 @@ impl Fixture {
             ('e', "reviews-write", "none"),
             ('f', "queues-read,queues-write,queues-land", "all"),
         ] {
-            contents.push_str(&format!(
-                "{} {refs}\n",
-                http::row(token, http::FOREIGN, scopes).trim_end()
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut contents,
+                format_args!(
+                    "{} {refs}\n",
+                    http::row(token, http::FOREIGN, scopes).trim_end()
+                ),
+            );
         }
         http::replace(&credentials, &contents);
         Self {
@@ -141,34 +144,37 @@ impl Fixture {
         );
         for (index, entry) in entries.iter().enumerate() {
             assert_eq!(entry.metadata, first.metadata);
-            body.push_str(&format!(
-                "&pull_request_{index}={}&expected_pull_request_version_{index}={}&source_ref_hex_{index}={}&expected_source_tip_{index}={}",
-                entry.subject.pull_request.get(),
-                entry.subject.pull_request_version.get(),
-                hex(entry.subject.source_ref.as_bytes()),
-                entry.subject.source_tip,
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut body,
+                format_args!(
+                    "&pull_request_{index}={}&expected_pull_request_version_{index}={}&source_ref_hex_{index}={}&expected_source_tip_{index}={}",
+                    entry.subject.pull_request.get(),
+                    entry.subject.pull_request_version.get(),
+                    hex(entry.subject.source_ref.as_bytes()),
+                    entry.subject.source_tip,
+                ),
+            );
         }
         body
     }
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-pub(super) fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.object().unwrap().get(key).unwrap()
 }
-pub(super) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
-pub(super) fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+pub fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     let Value::Array(values) = field(value, key) else {
         panic!("expected array {key}")
     };
     values
 }
-pub(super) fn replace_field(body: &str, name: &str, value: &str) -> String {
+pub fn replace_field(body: &str, name: &str, value: &str) -> String {
     let prefix = format!("{name}=");
     let mut found = false;
     let changed = body
@@ -188,7 +194,7 @@ pub(super) fn replace_field(body: &str, name: &str, value: &str) -> String {
     changed
 }
 
-pub(super) fn send(client: &http::Endpoint, body: &str, chunked: bool) -> http::BinaryReply {
+pub fn send(client: &http::Endpoint, body: &str, chunked: bool) -> http::BinaryReply {
     let (wire, framing) = if chunked {
         let mut wire = Vec::new();
         for chunk in body.as_bytes().chunks(127) {
@@ -218,7 +224,7 @@ pub(super) fn send(client: &http::Endpoint, body: &str, chunked: bool) -> http::
     )
 }
 
-pub(super) fn withheld(
+pub fn withheld(
     client: &http::Endpoint,
     token: char,
     extra: &str,
@@ -240,7 +246,7 @@ pub(super) fn withheld(
     )
 }
 
-pub(super) fn extract(reply: &http::BinaryReply) -> (Value, Vec<u8>) {
+pub fn extract(reply: &http::BinaryReply) -> (Value, Vec<u8>) {
     assert_eq!(
         reply.status,
         200,
@@ -301,7 +307,7 @@ pub(super) fn extract(reply: &http::BinaryReply) -> (Value, Vec<u8>) {
     (metadata, bundle)
 }
 
-pub(super) fn read_only(value: &Value) {
+pub fn read_only(value: &Value) {
     assert_eq!(text(value, "type"), "queue_prefix_preparation");
     for name in [
         "objects_staged",
@@ -315,7 +321,7 @@ pub(super) fn read_only(value: &Value) {
     assert!(!value.object().unwrap().contains_key("landing"));
 }
 
-pub(super) fn large_message() -> Vec<u8> {
+pub fn large_message() -> Vec<u8> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let mut state = 0x2b98_06fe_537a_c421_u64;
     (0..48 * 1024)

@@ -157,7 +157,7 @@ fn write_commit(
 ) -> GitOid {
     let mut body = format!("tree {tree}\n");
     if let Some(p) = parent {
-        body.push_str(&format!("parent {p}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {p}\n"));
     }
     body.push_str(
         "author NB10 <nb10@frankengit.invalid> 1700000000 +0000\ncommitter NB10 <nb10@frankengit.invalid> 1700000000 +0000\n\n",

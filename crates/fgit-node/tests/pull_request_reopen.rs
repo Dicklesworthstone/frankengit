@@ -46,7 +46,7 @@ impl Drop for Scratch {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn actor() -> PrincipalId {
+const fn actor() -> PrincipalId {
     PrincipalId::from_bytes([3; 16])
 }
 fn loose(
@@ -159,12 +159,11 @@ fn apply(
         ))
         .unwrap()
 }
-fn accepted(value: (TxId, TerminalOutcome)) -> (TxId, TerminalOutcome) {
+fn accepted(value: &(TxId, TerminalOutcome)) {
     assert!(
         matches!(value.1.outcome, DecisionOutcome::Committed { .. }),
         "{value:?}"
     );
-    value
 }
 fn page(node: &OneNode) -> PullRequestPage {
     let request = node.request_context();
@@ -215,15 +214,17 @@ fn reopening_publishes_metadata_and_outbox_together_and_retries_survive_later_cl
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
         let (node, open) = initialize(&scratch, format);
-        let opening = accepted(apply(&node, &open, actor(), "open"));
+        let opening = apply(&node, &open, actor(), "open");
+        accepted(&opening);
         let close = next(&open, PullRequestAction::Close, 1);
-        accepted(apply(&node, &close, actor(), "close"));
+        accepted(&apply(&node, &close, actor(), "close"));
         let before = roots(&node);
         let resumer = PrincipalId::from_bytes([4; 16]);
         let mut reopen = next(&open, PullRequestAction::Reopen, 2);
         reopen.data.title = "Resumed by another authorized operator".into();
         reopen.data.body = "Revised full metadata\né".into();
-        let resumed = accepted(apply(&node, &reopen, resumer, "reopen"));
+        let resumed = apply(&node, &reopen, resumer, "reopen");
+        accepted(&resumed);
         let after = roots(&node);
         assert_eq!((before.1, before.2), (after.1, after.2));
         assert_ne!(before.3, after.3);
@@ -242,7 +243,7 @@ fn reopening_publishes_metadata_and_outbox_together_and_retries_survive_later_cl
         assert_eq!(apply(&node, &reopen, resumer, "reopen"), resumed);
         assert_eq!(roots(&node), after);
         let close_again = next(&reopen, PullRequestAction::Close, 3);
-        accepted(apply(&node, &close_again, resumer, "close-again"));
+        accepted(&apply(&node, &close_again, resumer, "close-again"));
         let closed = roots(&node);
         node.shutdown().unwrap();
         let mut reopened_node = OneNode::open_existing(scratch.config(format)).unwrap();
@@ -270,7 +271,7 @@ fn reopening_publishes_metadata_and_outbox_together_and_retries_survive_later_cl
 fn reopening_refuses_active_stale_retargeted_and_moved_tip_requests_without_new_forge_effects() {
     let scratch = Scratch::new();
     let (node, open) = initialize(&scratch, GitHashAlgorithm::Sha1);
-    accepted(apply(&node, &open, actor(), "open"));
+    accepted(&apply(&node, &open, actor(), "open"));
     let active_reopen = next(&open, PullRequestAction::Reopen, 1);
     let denied = apply(&node, &active_reopen, actor(), "active");
     assert!(matches!(
@@ -280,7 +281,7 @@ fn reopening_refuses_active_stale_retargeted_and_moved_tip_requests_without_new_
             ..
         }
     ));
-    accepted(apply(
+    accepted(&apply(
         &node,
         &next(&open, PullRequestAction::Close, 1),
         actor(),
@@ -312,7 +313,7 @@ fn reopening_refuses_active_stale_retargeted_and_moved_tip_requests_without_new_
         assert_eq!(apply(&node, &command, actor(), key), refused);
         assert_eq!(roots(&node), after);
     }
-    accepted(apply(&node, &reopen, actor(), "winner"));
+    accepted(&apply(&node, &reopen, actor(), "winner"));
     let before = roots(&node);
     let mut competitor = reopen.clone();
     competitor.data.body.push_str(" different request");

@@ -521,14 +521,14 @@ fn reporter_and_service_recover_before_readiness_without_any_new_poll() {
                         .with_pull_request(1)
                         .unwrap()
                         .with_merge_candidate(merge_config())
-                        .unwrap()
+                        .unwrap();
                 }
                 Mode::Queue => {
                     watch = watch
                         .with_merge_queue(1)
                         .unwrap()
                         .with_merge_candidate(merge_config())
-                        .unwrap()
+                        .unwrap();
                 }
             }
             let control = WorkflowWatchControl::default();

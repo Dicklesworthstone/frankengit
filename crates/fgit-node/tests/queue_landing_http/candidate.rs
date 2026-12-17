@@ -85,7 +85,7 @@ fn protect(
                 path_reviews: Vec::new(),
                 name: data.target_ref.clone(),
                 reviewers: if reviewed { vec![REVIEWER] } else { Vec::new() },
-                required_approvals: if reviewed { 1 } else { 0 },
+                required_approvals: u16::from(reviewed),
                 required_checks: Vec::new(),
                 required_candidate_checks: Vec::new(),
                 require_merge_queue: true,

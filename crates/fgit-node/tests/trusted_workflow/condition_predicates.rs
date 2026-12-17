@@ -212,7 +212,7 @@ fn native_predicates_select_work_and_reopen_exact_check_evidence_in_both_formats
 
 #[test]
 fn native_status_predicates_preserve_raw_failure_and_tolerated_conclusion() {
-    const SOURCE: &str = r#"name: conditional-failure-work
+    const SOURCE: &str = r"name: conditional-failure-work
 on: push
 jobs:
   optional:
@@ -246,7 +246,7 @@ jobs:
     if: needs.failed.result == 'failure'
     steps:
       - run: printf forbidden-without-failure-gate
-"#;
+";
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let fixture = Fixture::new(format, SOURCE);
         let before = generation(fixture.node());
@@ -342,7 +342,7 @@ jobs:
 
 #[test]
 fn native_always_comparisons_cannot_resume_work_after_timeout_containment() {
-    const SOURCE: &str = r#"name: conditional-timeout
+    const SOURCE: &str = r"name: conditional-timeout
 on: push
 jobs:
   build:
@@ -358,7 +358,7 @@ jobs:
     if: always() && needs.build.result == 'failure'
     steps:
       - run: printf forbidden-dependent-cleanup
-"#;
+";
     let fixture = Fixture::new(GitHashAlgorithm::Sha1, SOURCE);
     let run = execute(
         &fixture,

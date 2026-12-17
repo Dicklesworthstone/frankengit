@@ -71,7 +71,7 @@ fn quoted(prefix: char, path: &[u8]) -> String {
         if b.is_ascii_alphanumeric() || b"/._-".contains(b) {
             out.push(char::from(*b));
         } else {
-            out.push_str(&format!("\\{b:03o}"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\{b:03o}"));
         }
     }
     out.push('"');
@@ -87,7 +87,7 @@ fn add_files(node: &OneNode, base: GitOid, files: &[(&[u8], &[u8])], key: &[u8])
         );
         if !body.is_empty() {
             assert!(body.ends_with(b"\n"));
-            let n = body.iter().filter(|b| **b == b'\n').count();
+            let n = body.iter().map(|&b| usize::from(b == b'\n')).sum::<usize>();
             patch.extend_from_slice(
                 format!("--- /dev/null\n+++ {new}\n@@ -0,0 +1,{n} @@\n").as_bytes(),
             );

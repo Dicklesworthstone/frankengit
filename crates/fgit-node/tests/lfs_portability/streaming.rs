@@ -14,7 +14,7 @@ impl Read for Generated {
 }
 fn generated_object(size: u64) -> LfsObject {
     let mut hash = Sha256Hasher::new();
-    let chunk = [0xb6; 64 * 1024];
+    let chunk = vec![0xb6; 64 * 1024];
     let mut remaining = size;
     while remaining != 0 {
         let count = chunk.len().min(remaining as usize);
@@ -81,7 +81,7 @@ fn generated_large_payload_roundtrips_through_pinned_native_companion_and_cold_c
     // trusting its receipt or allocating the complete transport in memory.
     let mut archive_reader = fs::File::open(&archive).unwrap();
     let mut archive_hash = Sha256Hasher::new();
-    let mut chunk = [0_u8; 64 * 1024];
+    let mut chunk = vec![0_u8; 64 * 1024];
     loop {
         let count = archive_reader.read(&mut chunk).unwrap();
         if count == 0 {

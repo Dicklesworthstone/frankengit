@@ -194,9 +194,9 @@ fn cells_sharing_one_backend_authenticate_byte_identical_heads() {
         "three cells, three distinct identities -- pairwise, not against a single pivot"
     );
 
-    for node in [first, second, third] {
-        node.shutdown().expect("a cell closes to quiescence");
-    }
+    first.shutdown().expect("a cell closes to quiescence");
+    second.shutdown().expect("a cell closes to quiescence");
+    third.shutdown().expect("a cell closes to quiescence");
 }
 
 #[test]
@@ -245,9 +245,9 @@ fn which_cell_routing_prefers_never_changes_the_answer() {
         "routing chose one cell for every key, so this proves nothing about routing"
     );
 
-    for node in [first, second, third] {
-        node.shutdown().expect("a cell closes to quiescence");
-    }
+    first.shutdown().expect("a cell closes to quiescence");
+    second.shutdown().expect("a cell closes to quiescence");
+    third.shutdown().expect("a cell closes to quiescence");
 }
 
 #[test]
@@ -361,9 +361,9 @@ fn every_cell_reads_the_same_bytes_from_the_shared_fabric() {
         }
     }
 
-    for node in [writer, reader_one, reader_two] {
-        node.shutdown().expect("a cell closes to quiescence");
-    }
+    writer.shutdown().expect("a cell closes to quiescence");
+    reader_one.shutdown().expect("a cell closes to quiescence");
+    reader_two.shutdown().expect("a cell closes to quiescence");
 }
 
 #[test]
@@ -466,7 +466,7 @@ fn routing_and_gossip_do_not_change_which_bytes_come_back() {
         "and all three arms must return what was actually placed"
     );
 
-    for node in [writer, second, third] {
-        node.shutdown().expect("a cell closes to quiescence");
-    }
+    writer.shutdown().expect("a cell closes to quiescence");
+    second.shutdown().expect("a cell closes to quiescence");
+    third.shutdown().expect("a cell closes to quiescence");
 }

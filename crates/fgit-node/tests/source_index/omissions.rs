@@ -2,7 +2,7 @@
 use super::*;
 use fgit_graph::lexical::LexicalOmissionReason;
 
-fn corpus_bytes() -> usize {
+const fn corpus_bytes() -> usize {
     TEXT.len() + BINARY.len() + b"needle in nested\n".len() + b"#!/bin/sh\nneedle\n".len()
 }
 fn narrow() -> SearchLimits {

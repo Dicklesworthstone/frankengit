@@ -153,7 +153,7 @@ fn path_only_rules_are_authorized_preserved_on_retry_and_retained_after_restart(
         let retry = post_policy(&server.client, 'a', Some("http-path-policy"), &body);
         assert_eq!(retry.body, installed.body);
         assert_eq!(server.finish().accepted_sessions(), 4);
-        let mut reopened = reopen(&root.config(format).with_http_protection_admin());
+        let reopened = reopen(&root.config(format).with_http_protection_admin());
         let selected = reopened
             .runtime()
             .block_on(reopened.read_review_protection_in(&reopened.request_context()))
@@ -209,7 +209,7 @@ fn activated_ref_policy_is_admin_authorized_over_http_and_retained_after_restart
         let retry = post_policy(&server.client, 'a', Some("http-dsl"), &body);
         assert_eq!(retry.body, installed.body);
         assert_eq!(server.finish().accepted_sessions(), 4);
-        let mut reopened = reopen(&root.config(format).with_http_protection_admin());
+        let reopened = reopen(&root.config(format).with_http_protection_admin());
         let selected = reopened
             .runtime()
             .block_on(reopened.read_review_protection_in(&reopened.request_context()))

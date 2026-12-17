@@ -97,7 +97,7 @@ fn campaign<A: Hash>(format: GitHashAlgorithm) {
     let mut missing = bytes.clone();
     missing.drain(at..at + len);
     assert!(select::<A>(&f, &merge, &missing, Style::Squash, &RefVisibility::new()).is_err());
-    let mut corrupt = bytes.clone();
+    let mut corrupt = bytes;
     *corrupt.last_mut().unwrap() ^= 1;
     assert!(select::<A>(&f, &merge, &corrupt, Style::Squash, &RefVisibility::new()).is_err());
     assert_eq!(generation(f.node()), before);

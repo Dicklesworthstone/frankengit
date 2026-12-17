@@ -397,7 +397,7 @@ fn excluded_artifact_contract_refuses_and_manual_dispatch_never_borrows_pr_filte
     );
     let root = f.parent();
     let config = TrustedWorkflowArtifactConfig::new(
-        root.clone(),
+        root,
         vec![TrustedWorkflowArtifactSelection::new(b"ci/a.yml", "check", b"output").unwrap()],
         1024,
         1024,

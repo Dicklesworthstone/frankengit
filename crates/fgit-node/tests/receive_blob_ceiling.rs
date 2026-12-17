@@ -127,7 +127,10 @@ fn push_body(format: GitHashAlgorithm, creates: &[(&str, GitOid)], pack: &[u8]) 
     for (index, (tag, oid)) in creates.iter().enumerate() {
         let mut line = format!("{zero} {oid} refs/tags/{tag}");
         if index == 0 {
-            line.push_str(&format!("\0report-status object-format={name}"));
+            let _ = std::fmt::Write::write_fmt(
+                &mut line,
+                format_args!("\0report-status object-format={name}"),
+            );
         }
         packets.push(Packet::Data(line.into_bytes()));
     }

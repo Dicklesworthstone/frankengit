@@ -195,10 +195,10 @@ fn wait_for_index(
             assert_eq!(text(&reply.body, "source_commit"), commit.to_string());
             match kind {
                 IndexKind::Lexical => {
-                    assert!(number(&reply.body, "returned_hits") > 0, "{}", reply.raw)
+                    assert!(number(&reply.body, "returned_hits") > 0, "{}", reply.raw);
                 }
                 IndexKind::Symbols => {
-                    assert!(number(&reply.body, "returned_matches") > 0, "{}", reply.raw)
+                    assert!(number(&reply.body, "returned_matches") > 0, "{}", reply.raw);
                 }
             }
             return reply;

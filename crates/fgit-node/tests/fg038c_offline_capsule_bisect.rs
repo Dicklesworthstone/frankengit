@@ -650,7 +650,7 @@ fn run_offline_capsule_and_bisection_roundtrip(format: GitHashAlgorithm) {
     // 9. Open restored offline node and prove byte-identical snapshots, PRs across checkpoint,
     //    bisection receipts, and current-policy authorization!
     let mut restored = OneNode::open_existing(
-        NodeConfig::new(restored_root.clone(), tenant, repo)
+        NodeConfig::new(restored_root, tenant, repo)
             .with_object_format(format)
             .with_worker_threads(2),
     )

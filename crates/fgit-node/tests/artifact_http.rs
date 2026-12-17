@@ -51,10 +51,10 @@ impl Drop for Scratch {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn tenant() -> TenantId {
+const fn tenant() -> TenantId {
     TenantId::from_bytes([0xe1; 16])
 }
-fn repository() -> RepositoryId {
+const fn repository() -> RepositoryId {
     RepositoryId::from_bytes([0xe2; 16])
 }
 fn hex(digest: &Digest) -> String {
@@ -113,10 +113,13 @@ fn credentials(path: &Path, incarnation: RepositoryIncarnationId, artifact_scope
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
-            body.push_str(&format!(
-                "{hash} {} {scopes}\n",
-                PrincipalId::from_bytes([token as u8; 16])
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut body,
+                format_args!(
+                    "{hash} {} {scopes}\n",
+                    PrincipalId::from_bytes([token as u8; 16])
+                ),
+            );
         }
     }
     let temp = path.with_extension("next");

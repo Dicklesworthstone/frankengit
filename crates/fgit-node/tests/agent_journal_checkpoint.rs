@@ -145,7 +145,7 @@ fn original_run_and_nonempty_journal_recover_after_head_advance_and_node_reopen(
                 },
             )
             .unwrap();
-        broker.abort_low_risk(grant).unwrap();
+        let _release = broker.abort_low_risk(grant).unwrap();
         let tail = broker.durable_position().unwrap().unwrap();
         assert_eq!(tail.entries, 2);
         assert!(broker.close().is_quiescent());

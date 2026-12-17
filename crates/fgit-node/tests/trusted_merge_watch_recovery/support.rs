@@ -2,7 +2,7 @@
 //! its ordinary receive gate refuses before scripts or a start fence exist.
 #[path = "../trusted_merge_workflow/support.rs"]
 mod base;
-pub(super) use base::*;
+pub use base::*;
 
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -25,7 +25,7 @@ use fgit_types::{DecisionOutcome, GitHashAlgorithm, GitOid, RefName};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Mode {
+pub enum Mode {
     PullRequest,
     Queue,
 }
@@ -38,13 +38,13 @@ impl Mode {
         }
     }
 }
-pub(super) fn ci_ref() -> RefName {
+pub fn ci_ref() -> RefName {
     RefName::try_new(b"refs/heads/ci/recovery").unwrap()
 }
-pub(super) fn inputs() -> Vec<Vec<u8>> {
+pub fn inputs() -> Vec<Vec<u8>> {
     vec![b"ci".to_vec(), b"left".to_vec(), b"right".to_vec()]
 }
-pub(super) fn metadata() -> MergeMetadata {
+pub fn metadata() -> MergeMetadata {
     MergeMetadata {
         author: "CI <ci@example.test>".into(),
         committer: "CI <ci@example.test>".into(),
@@ -52,7 +52,7 @@ pub(super) fn metadata() -> MergeMetadata {
         message: b"Recover original candidate\n".to_vec(),
     }
 }
-pub(super) fn config() -> PullRequestMergeWatchConfig {
+pub fn config() -> PullRequestMergeWatchConfig {
     PullRequestMergeWatchConfig::try_new(
         ci_ref(),
         OWNER,
@@ -62,22 +62,23 @@ pub(super) fn config() -> PullRequestMergeWatchConfig {
     )
     .unwrap()
 }
-pub(super) fn session(key: &[u8]) -> LoopbackReceiveSession {
+pub fn session(key: &[u8]) -> LoopbackReceiveSession {
     LoopbackReceiveSession::authenticated(OWNER, IdempotencyKey::new(key.to_vec()).unwrap())
 }
-pub(super) fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+pub fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
     value.object().unwrap().get(key).unwrap()
 }
-pub(super) fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
+pub fn text_field<'a>(value: &'a Value, key: &str) -> &'a str {
     field(value, key).text().unwrap()
 }
-pub(super) fn json(bytes: &[u8]) -> Value {
+pub fn json(bytes: &[u8]) -> Value {
     json::parse(bytes).unwrap()
 }
-pub(super) fn unhex(text: &str) -> Vec<u8> {
+pub fn unhex(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2));
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }
@@ -189,13 +190,7 @@ fn install_workflow(f: &mut Fixture) {
     );
     f.source = commit;
 }
-pub(super) fn branch(
-    f: &Fixture,
-    reference: RefName,
-    old: Option<GitOid>,
-    new: GitOid,
-    key: &[u8],
-) {
+pub fn branch(f: &Fixture, reference: RefName, old: Option<GitOid>, new: GitOid, key: &[u8]) {
     let mut bundle = header(new.algorithm());
     bundle.extend_from_slice(format!("-{new} visible history\n{new} ").as_bytes());
     bundle.extend_from_slice(reference.as_bytes());
@@ -219,7 +214,7 @@ pub(super) fn branch(
             .all(|row| matches!(row.terminal.outcome, DecisionOutcome::Committed { .. }))
     );
 }
-pub(super) fn pull(f: &Fixture, version: ExpectedVersion, key: &[u8]) {
+pub fn pull(f: &Fixture, version: ExpectedVersion, key: &[u8]) {
     let command = PullRequestCommand {
         number: PullRequestNumber::FIRST,
         expected_version: version,
@@ -249,7 +244,7 @@ pub(super) fn pull(f: &Fixture, version: ExpectedVersion, key: &[u8]) {
         .unwrap();
     assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
 }
-pub(super) fn queue(f: &Fixture, version: ExpectedVersion, action: QueueCommandAction, key: &[u8]) {
+pub fn queue(f: &Fixture, version: ExpectedVersion, action: QueueCommandAction, key: &[u8]) {
     let (_, outcome) = f
         .node()
         .runtime()
@@ -268,13 +263,13 @@ pub(super) fn queue(f: &Fixture, version: ExpectedVersion, action: QueueCommandA
     assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
 }
 
-pub(super) struct Poll {
+pub struct Poll {
     pub(super) state: &'static str,
     pub(super) json: String,
     pub(super) dispatched: bool,
     pub(super) settled: bool,
 }
-pub(super) fn poll(
+pub fn poll(
     f: &Fixture,
     mode: Mode,
     merge: &PullRequestMergeWatchConfig,
@@ -312,7 +307,7 @@ pub(super) fn poll(
         settled: observed.execution_settled(),
     })
 }
-pub(super) struct Publication {
+pub struct Publication {
     pub(super) pending: usize,
     pub(super) committed: usize,
     pub(super) previous: usize,
@@ -320,7 +315,7 @@ pub(super) struct Publication {
     pub(super) lines: Vec<String>,
     pub(super) json: String,
 }
-pub(super) fn publish(f: &Fixture, mode: Mode) -> Publication {
+pub fn publish(f: &Fixture, mode: Mode) -> Publication {
     let node = f.node();
     let request = node.request_context();
     let reference = mode.reference();
@@ -358,7 +353,7 @@ pub(super) fn publish(f: &Fixture, mode: Mode) -> Publication {
     }
 }
 
-pub(super) struct Pending {
+pub struct Pending {
     pub(super) f: Fixture,
     pub(super) mode: Mode,
     pub(super) directory: PathBuf,

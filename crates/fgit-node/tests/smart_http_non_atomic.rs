@@ -141,11 +141,14 @@ fn perform_with_limits(
     for (index, (old, new, name)) in commands.iter().enumerate() {
         let mut command = format!("{old} {new} {name}");
         if index == 0 {
-            command.push_str(&format!(
-                "\0report-status delete-refs object-format={}{}",
-                new.algorithm().as_str(),
-                if atomic { " atomic" } else { "" }
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut command,
+                format_args!(
+                    "\0report-status delete-refs object-format={}{}",
+                    new.algorithm().as_str(),
+                    if atomic { " atomic" } else { "" }
+                ),
+            );
         }
         packets.push(Packet::Data(command.into_bytes()));
     }

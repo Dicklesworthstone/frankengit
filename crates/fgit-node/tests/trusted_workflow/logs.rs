@@ -110,7 +110,7 @@ fn verify_logs(contract: &Config, run: &TrustedWorkflowRun) {
             .unwrap();
         assert_eq!(captured.observed_outcome, job.outcome);
         assert_eq!(captured.logs.len(), 2 * job.steps.len());
-        for (step, pair) in job.steps.iter().zip(captured.logs.chunks_exact(2)) {
+        for (step, pair) in job.steps.iter().zip(captured.logs.as_chunks::<2>().0) {
             for (log, stream, bytes) in [
                 (
                     &pair[0],

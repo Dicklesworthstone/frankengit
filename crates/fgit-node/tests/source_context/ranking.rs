@@ -13,7 +13,7 @@ fn ranked(
         .block_on(node.hydrate_source_initial_ranked_local_in(
             &node.outbox_delivery_context(),
             &fgit_node::source_retrieval::authorization::SourceReadContext::trusted_local_native(
-                &node,
+                node,
             ),
             report,
             limits,

@@ -146,7 +146,7 @@ fn write_loose_object(
 fn commit_body(tree: GitOid, parents: &[GitOid], msg: &str) -> Vec<u8> {
     let mut out = format!("tree {tree}\n");
     for p in parents {
-        out.push_str(&format!("parent {p}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("parent {p}\n"));
     }
     out.push_str("author Alice <alice@example.invalid> 1700000000 +0000\n");
     out.push_str("committer Alice <alice@example.invalid> 1700000000 +0000\n\n");
@@ -1230,7 +1230,7 @@ fn export_succeeds_against_verified_read_only_node_where_writes_refuse() {
             &id_node,
             &id_req,
             AccountNumber::try_new(1).unwrap(),
-            &AccountExportCredential::PersonalAccessToken(fixture.alice_read_pat.clone()),
+            &AccountExportCredential::PersonalAccessToken(fixture.alice_read_pat),
             &nodes,
             &export_dir,
             &AccountExportOptions::new(now_secs()),

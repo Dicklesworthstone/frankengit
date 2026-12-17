@@ -112,7 +112,7 @@ fn tree(entries: &[(&str, GitOid)]) -> Vec<u8> {
 fn commit(tree: GitOid, parents: &[GitOid], message: &str) -> Vec<u8> {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
     body.push_str("author Merge Test <merge@example.invalid> 1 +0000\ncommitter Merge Test <merge@example.invalid> 1 +0000\n\n");
     body.push_str(message);
@@ -1233,7 +1233,7 @@ impl DiskDestination {
                     staging = Some((path, file));
                     break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(RefusalCode::EvidenceMissing),
             }
         }
@@ -1281,42 +1281,53 @@ impl OutboxDestination<Cx> for DiskDestination {
             DownstreamIdempotency::Weak
         }
     }
-    async fn probe<'a>(
+    fn probe<'a>(
         &'a mut self,
         _cx: &'a Cx,
         request: &'a DeliveryRequest<'_>,
-    ) -> Result<(ProbeVerdict, Vec<u8>), RefusalCode> {
-        self.probes += 1;
-        let bytes = self.request_bytes(request)?;
-        let verdict = self.probe_receipt(request.key, &bytes)?;
-        let evidence = if verdict == ProbeVerdict::Delivered {
-            b"filesystem destination: committed receipt".to_vec()
-        } else {
-            Vec::new()
-        };
-        Ok((verdict, evidence))
+    ) -> impl std::future::Future<Output = Result<(ProbeVerdict, Vec<u8>), RefusalCode>> + 'a {
+        std::future::poll_fn(move |_| {
+            self.probes += 1;
+            let result = (|| {
+                let bytes = self.request_bytes(request)?;
+                let verdict = self.probe_receipt(request.key, &bytes)?;
+                let evidence = if verdict == ProbeVerdict::Delivered {
+                    b"filesystem destination: committed receipt".to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok((verdict, evidence))
+            })();
+            std::task::Poll::Ready(result)
+        })
     }
-    async fn deliver<'a>(
+    fn deliver<'a>(
         &'a mut self,
         _cx: &'a Cx,
         request: &'a DeliveryRequest<'_>,
         _attempt: u32,
-    ) -> Result<(DeliveryVerdict, Vec<u8>), RefusalCode> {
-        if self.kill_before_delivery {
-            // The real worker has published its dispatch marker. Exit before
-            // this receiver performs any filesystem effect or observes data.
-            std::process::exit(80);
-        }
-        self.sends += 1;
-        let bytes = self.request_bytes(request)?;
-        let verdict = self.publish_receipt(request.key, &bytes)?;
-        if self.kill_after_delivery {
-            std::process::exit(81);
-        }
-        Ok((
-            verdict,
-            b"filesystem destination: committed receipt".to_vec(),
-        ))
+    ) -> impl std::future::Future<Output = Result<(DeliveryVerdict, Vec<u8>), RefusalCode>> + 'a
+    {
+        std::future::poll_fn(move |_| {
+            if self.kill_before_delivery {
+                // The real worker has published its dispatch marker. Exit before
+                // this receiver performs any filesystem effect or observes data.
+                std::process::exit(80);
+            }
+            self.sends += 1;
+            let result = (|| {
+                let bytes = self.request_bytes(request)?;
+                let verdict = self.publish_receipt(request.key, &bytes)?;
+                if self.kill_after_delivery {
+                    std::process::exit(81);
+                }
+                Ok((
+                    verdict,
+                    b"filesystem destination: committed receipt".to_vec(),
+                ))
+            })();
+            std::task::Poll::Ready(result)
+        })
     }
 }
 

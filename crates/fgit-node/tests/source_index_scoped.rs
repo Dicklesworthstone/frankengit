@@ -122,7 +122,7 @@ fn out_of_scope_files_do_not_consume_blob_limits_or_initialize_the_full_index() 
             Default::default(),
         )) {
             Err(NodeWorkspaceRefusal::SourceIndex(error)) => {
-                assert!(matches!(*error, IndexError::Uninitialized))
+                assert!(matches!(*error, IndexError::Uninitialized));
             }
             other => panic!("scoped build must not initialize full coverage: {other:?}"),
         }

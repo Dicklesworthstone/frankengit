@@ -43,7 +43,7 @@ impl Fixture {
             ));
             match fs::create_dir(&path) {
                 Ok(()) => break path,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => panic!("fixture: {e}"),
             }
         };
@@ -250,9 +250,14 @@ pub fn tree_bytes(left: GitOid, right: GitOid, workflow: GitOid) -> Vec<u8> {
 pub fn commit_bytes(tree: GitOid, parents: &[GitOid], message: &str) -> Vec<u8> {
     let mut body = format!("tree {tree}\n");
     for parent in parents {
-        body.push_str(&format!("parent {parent}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
     }
-    body.push_str(&format!("author Test <t@example.invalid> 1 +0000\ncommitter Test <t@example.invalid> 2 +0000\n\n{message}\n"));
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "author Test <t@example.invalid> 1 +0000\ncommitter Test <t@example.invalid> 2 +0000\n\n{message}\n"
+        ),
+    );
     body.into_bytes()
 }
 fn loose(root: &Path, format: GitHashAlgorithm, kind: GitObjectKind, body: &[u8]) -> GitOid {

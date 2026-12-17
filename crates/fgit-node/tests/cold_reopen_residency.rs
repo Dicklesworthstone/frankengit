@@ -93,7 +93,7 @@ mod unix_cold_reopen {
         issue_key: Option<String>,
     }
 
-    fn full_services() -> HttpRepositoryServices {
+    const fn full_services() -> HttpRepositoryServices {
         HttpRepositoryServices::NONE
             .with_receive(true)
             .with_issues(true)
@@ -113,7 +113,7 @@ mod unix_cold_reopen {
         let cfg = NodeConfig::new(root.clone(), tenant, repo)
             .with_object_format(format)
             .with_worker_threads(2);
-        let (mut node, _) = OneNode::init(cfg.clone()).expect("init repo");
+        let (mut node, _) = OneNode::init(cfg).expect("init repo");
         let generation = node
             .runtime()
             .block_on(node.authenticate_authority_head())
@@ -420,16 +420,18 @@ mod unix_cold_reopen {
         sorted[rank.min(n - 1)]
     }
 
-    fn start_shared_listener(
-        fixtures: &[RepoFixture],
-        policy: CatalogResidencyPolicy,
-        pack_cache_bytes: usize,
-    ) -> (
+    type SharedListenerHandle = (
         SocketAddr,
         Arc<AtomicBool>,
         Arc<Mutex<Option<CatalogResidencySnapshot>>>,
         std::thread::JoinHandle<()>,
-    ) {
+    );
+
+    fn start_shared_listener(
+        fixtures: &[RepoFixture],
+        policy: CatalogResidencyPolicy,
+        pack_cache_bytes: usize,
+    ) -> SharedListenerHandle {
         let mut routes = Vec::with_capacity(fixtures.len());
         for f in fixtures {
             let (node, route) = build_route(f, pack_cache_bytes);

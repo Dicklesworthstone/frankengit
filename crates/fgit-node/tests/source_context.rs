@@ -34,7 +34,7 @@ fn quoted(prefix: char, path: &[u8]) -> String {
         if byte.is_ascii_alphanumeric() || b"/._-".contains(byte) {
             value.push(char::from(*byte));
         } else {
-            value.push_str(&format!("\\{byte:03o}"));
+            let _ = std::fmt::Write::write_fmt(&mut value, format_args!("\\{byte:03o}"));
         }
     }
     value.push('"');
@@ -47,7 +47,7 @@ fn add(node: &OneNode, base: GitOid, files: &[(&[u8], &[u8])], key: &[u8]) -> Gi
         let b = quoted('b', path);
         patch.extend_from_slice(format!("diff --git {a} {b}\nnew file mode 100644\n").as_bytes());
         if !body.is_empty() {
-            let count = body.iter().filter(|b| **b == b'\n').count();
+            let count = body.iter().map(|&b| usize::from(b == b'\n')).sum::<usize>();
             patch.extend_from_slice(
                 format!("--- /dev/null\n+++ {b}\n@@ -0,0 +1,{count} @@\n").as_bytes(),
             );
@@ -139,7 +139,7 @@ fn initial(node: &OneNode, term: &[u8], symbols: bool, prefixes: &[Vec<u8>]) -> 
         .block_on(node.search_source_initial_local_in(
             &node.outbox_delivery_context(),
             &fgit_node::source_retrieval::authorization::SourceReadContext::trusted_local_native(
-                &node,
+                node,
             ),
             &reference(),
             None,
@@ -159,7 +159,7 @@ fn hydrate(
         .block_on(node.hydrate_source_initial_local_in(
             &node.outbox_delivery_context(),
             &fgit_node::source_retrieval::authorization::SourceReadContext::trusted_local_native(
-                &node,
+                node,
             ),
             report,
             limits,
@@ -304,7 +304,7 @@ fn file_selection_is_explicit_and_exact_source_and_excerpt_limits_fail_closed() 
     assert!(matches!(
         hydrate(
             &node,
-            report.clone(),
+            report,
             ContextLimits {
                 max_excerpt_bytes: context.excerpt_bytes() - 1,
                 ..limits
