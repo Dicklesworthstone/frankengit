@@ -23,6 +23,7 @@ mod tests;
 use core::fmt::{self, Write as _};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::time::Duration;
 
 use fgit_crypto::{DigestHasher, Sha256Hasher, hmac_sha256, lowercase_hex};
 use fgit_types::{
@@ -553,14 +554,30 @@ impl NotificationRouteRegistration {
                 "max_attempts must be in 1..=16",
             ));
         }
-        let initial_ms = self.retry_schedule.initial_delay.as_millis();
-        let max_ms = self.retry_schedule.max_delay.as_millis();
-        if initial_ms > max_ms || max_ms > u128::from(MAX_NOTIFICATION_DELAY_MILLIS) {
+        let schedule = self.retry_schedule;
+        if schedule.initial_delay > schedule.max_delay
+            || schedule.max_delay > Duration::from_millis(MAX_NOTIFICATION_DELAY_MILLIS)
+        {
             return Err(NotificationDeliveryRefusal::InvalidRetrySchedule(
                 "retry delays must satisfy initial_delay <= max_delay <= 86400s",
             ));
         }
         Ok(())
+    }
+
+    /// Initial and maximum delays for persistence, identity and dispatch.
+    /// Validate the exact durations first. A fractional millisecond must
+    /// never shorten a retry delay, including after a store reopen.
+    #[must_use]
+    pub fn retry_delays_millis(&self) -> (u64, u64) {
+        // Saturation is reachable only for invalid, unvalidated inputs.
+        let ceil_ms = |delay: Duration| {
+            u64::try_from(delay.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        };
+        (
+            ceil_ms(self.retry_schedule.initial_delay),
+            ceil_ms(self.retry_schedule.max_delay),
+        )
     }
 
     /// Computes a deterministic non-secret commitment binding this route's
@@ -578,8 +595,7 @@ impl NotificationRouteRegistration {
         h.update(b"\0");
         h.update(self.mode.as_str().as_bytes());
         h.update(&self.retry_schedule.max_attempts.to_be_bytes());
-        let initial_ms = self.retry_schedule.initial_delay.as_millis() as u64;
-        let max_ms = self.retry_schedule.max_delay.as_millis() as u64;
+        let (initial_ms, max_ms) = self.retry_delays_millis();
         h.update(&initial_ms.to_be_bytes());
         h.update(&max_ms.to_be_bytes());
         h.finish()

@@ -626,7 +626,11 @@ fn notification_selection_preflights_then_defers_every_unscheduled_member() {
         ),
         mode: NotificationDeliveryMode::PushDigest,
         active: true,
-        retry_schedule: WebhookRetrySchedule::default(),
+        retry_schedule: WebhookRetrySchedule {
+            initial_delay: Duration::from_nanos(1),
+            max_delay: Duration::from_nanos(1_000_001),
+            ..Default::default()
+        },
     };
     let dispatch = |context: &fgit_node::NodeRequestContext, routes, selected| {
         node.runtime()
@@ -672,6 +676,8 @@ fn notification_selection_preflights_then_defers_every_unscheduled_member() {
     assert_eq!(plan.len(), 2);
     assert_eq!((plan[0].route.id, plan[1].route.id), (1, 2));
     for member in plan {
+        assert_eq!(member.route.initial_delay_millis, 1);
+        assert_eq!(member.route.max_delay_millis, 2);
         let scope =
             route(member.route.id).non_secret_binding(node.repository_incarnation_id().as_bytes());
         let mut expected = b"frankengit/canonical-http-route/v1\0".to_vec();
@@ -687,10 +693,27 @@ fn notification_selection_preflights_then_defers_every_unscheduled_member() {
         plan[0].state,
         fgit_node::webhook::ReconcileState::Pending { .. }
     ));
-    let repeated = dispatch(&request, vec![route(1), route(2)], 2).unwrap();
+    // A direct plan must still match after the operator persists its routes.
+    let store = node.notification_route_store().unwrap();
+    store.register(route(2)).unwrap();
+    store.register(route(1)).unwrap();
+    let persisted = node.notification_route_store().unwrap().list().unwrap();
+    assert_eq!(persisted.len(), 2);
+    for reg in &persisted {
+        assert_eq!(reg.retry_schedule.initial_delay, Duration::from_millis(1));
+        assert_eq!(reg.retry_schedule.max_delay, Duration::from_millis(2));
+    }
+    let mut invalid = route(1);
+    invalid.retry_schedule.initial_delay = Duration::from_nanos(1_000_002);
+    assert!(store.register(invalid.clone()).is_err());
+    invalid.retry_schedule.max_delay = Duration::from_secs(86_400) + Duration::from_nanos(1);
+    assert!(store.register(invalid).is_err());
+    let reopened = node.notification_route_store().unwrap().list().unwrap();
+    assert_eq!(reopened, persisted);
+    let repeated = dispatch(&request, reopened, 2).unwrap();
     assert_eq!(repeated.dispatch.sends, 0);
     assert_eq!(repeated.dispatch.progress, first.dispatch.progress);
-    let last = dispatch(&request, vec![route(2), route(1)], 1).unwrap();
+    let last = dispatch(&request, persisted, 1).unwrap();
     assert_eq!(last.dispatch.sends, 1);
     assert_eq!(last.observations[0].route_id, NotificationRouteId(1));
     assert_eq!(
@@ -804,11 +827,23 @@ fn loopback_authenticated_smtp_retry_idempotency_and_canonical_settlement_sha1_a
             active: true,
             retry_schedule: WebhookRetrySchedule {
                 max_attempts: 3,
-                initial_delay: Duration::from_millis(5),
+                initial_delay: Duration::from_nanos(4_999_999),
                 max_delay: Duration::from_millis(5),
             },
         };
 
+        node.notification_route_store()
+            .unwrap()
+            .register(route.clone())
+            .unwrap();
+        let saved = node
+            .notification_route_store()
+            .unwrap()
+            .get(route.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.retry_schedule.initial_delay, Duration::from_millis(5));
+        assert_eq!(saved.retry_schedule.max_delay, Duration::from_millis(5));
         let outbox_req = node.outbox_delivery_context();
         let dispatch_session = session(OPERATOR, "dispatch-smtp-retry-1");
         let cfg = NotificationDispatchConfig {
@@ -913,7 +948,7 @@ fn loopback_authenticated_smtp_retry_idempotency_and_canonical_settlement_sha1_a
                 &dispatch_session,
                 comment_entry.delivery_key(),
                 comment_entry.destination(),
-                vec![route],
+                vec![saved],
                 cfg,
                 Default::default(),
                 &|| Ok(t2),

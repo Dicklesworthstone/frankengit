@@ -523,6 +523,13 @@ Keep unresolved entries for reconciliation. Editing local registrations cannot
 repair missing canonical evidence. Stored registrations and retired receipts
 remain readable, and events already retired by an older dispatcher stay retired.
 
+Rust callers can supply fractional milliseconds. The initial delay must be
+at most the maximum delay, and neither may exceed 24 hours. Registration and
+dispatch check those bounds before rounding each delay up to the next whole
+millisecond. Existing whole-millisecond settings are unchanged. Earlier
+stores discarded fractions, so re-register affected routes from their
+original settings after draining any outstanding plans.
+
 ## Validation scope and remaining work
 
 Checked-in tests cover native event identity and source reconstruction,

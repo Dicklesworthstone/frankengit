@@ -270,8 +270,7 @@ fn atomic_write_private(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), S
 }
 
 fn encode_route_line(reg: &NotificationRouteRegistration) -> String {
-    let initial_ms = reg.retry_schedule.initial_delay.as_millis() as u64;
-    let max_ms = reg.retry_schedule.max_delay.as_millis() as u64;
+    let (initial_ms, max_ms) = reg.retry_delays_millis();
     let active = if reg.active { "1" } else { "0" };
     match &reg.channel {
         NotificationChannel::SmtpEmail(cfg) => {

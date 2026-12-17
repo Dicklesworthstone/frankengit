@@ -440,20 +440,13 @@ impl OneNode {
                     ),
                 ))
             })?;
+            let (initial_delay_millis, max_delay_millis) = route.retry_delays_millis();
             definitions.push(DispatchRoute {
                 id: route.id.0,
                 binding: Digest::new(DigestAlgorithm::Sha256.id(), binding_bytes),
                 max_attempts: route.retry_schedule.max_attempts,
-                initial_delay_millis: route
-                    .retry_schedule
-                    .initial_delay
-                    .as_nanos()
-                    .div_ceil(1_000_000) as u64,
-                max_delay_millis: route
-                    .retry_schedule
-                    .max_delay
-                    .as_nanos()
-                    .div_ceil(1_000_000) as u64,
+                initial_delay_millis,
+                max_delay_millis,
             });
         }
         let dead_letters = self

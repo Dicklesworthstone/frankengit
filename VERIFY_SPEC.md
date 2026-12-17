@@ -281,6 +281,9 @@ progress, receiver counts and dead letters. Check the SMTP retry after a
 transient reply, a signed push with the original policy, a strict loopback
 refusal and an older route commitment lacking the policy. A filtered sweep
 must leave a waiting sibling pending until every member has a terminal result.
+For both transports, start with fractional retry delays and resume from the
+saved route. Require the same digest and schedule. Reject inverted or
+over-limit durations before rounding and leave the saved route unchanged.
 
 ## 9. Intent/effect and transaction semantics
 

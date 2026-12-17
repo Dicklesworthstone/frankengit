@@ -52,6 +52,61 @@ fn smtp_relay(
 }
 
 #[test]
+fn notification_retry_bounds_and_route_commitment_use_canonical_milliseconds() {
+    let mut route = NotificationRouteRegistration {
+        id: NotificationRouteId(17),
+        recipient: principal(0xa1),
+        channel: NotificationChannel::SmtpEmail(
+            smtp_relay("smtp://mail.example.org:587", SsrfPolicy::STRICT).unwrap(),
+        ),
+        mode: NotificationDeliveryMode::Immediate,
+        active: true,
+        retry_schedule: WebhookRetrySchedule {
+            max_attempts: 3,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(2),
+        },
+    };
+    let incarnation = [0x44; 16];
+    // v1 scope with big-endian (attempts, initial ms, max ms) = (3, 1, 2).
+    let integral = route.non_secret_binding(&incarnation);
+    assert_eq!(
+        lowercase_hex(&integral),
+        "ab3596418aeccfd320a3a8cbd1857d091bd33473b76f8166f577d1b18f2b6bab"
+    );
+    let ns = Duration::from_nanos(1);
+    let day = Duration::from_secs(86_400);
+    for (initial, max, expected) in [
+        (Duration::ZERO, Duration::ZERO, (0, 0)),
+        (ns, ns, (1, 1)),
+        (ns, Duration::from_millis(1) + ns, (1, 2)),
+        (day - ns, day, (86_400_000, 86_400_000)),
+    ] {
+        route.retry_schedule.initial_delay = initial;
+        route.retry_schedule.max_delay = max;
+        route.validate().unwrap();
+        assert_eq!(route.retry_delays_millis(), expected);
+        if expected == (1, 2) {
+            assert_eq!(route.non_secret_binding(&incarnation), integral);
+        } else {
+            assert_ne!(route.non_secret_binding(&incarnation), integral);
+        }
+    }
+    for (initial, max) in [
+        (ns + ns, ns),
+        (Duration::ZERO, day + ns),
+        (Duration::MAX, Duration::MAX),
+    ] {
+        route.retry_schedule.initial_delay = initial;
+        route.retry_schedule.max_delay = max;
+        assert!(matches!(
+            route.validate(),
+            Err(NotificationDeliveryRefusal::InvalidRetrySchedule(_))
+        ));
+    }
+}
+
+#[test]
 fn smtp_rejects_control_bytes_before_trimming_the_relay_url() {
     let url = "smtp://mail.example.org:587";
     for policy in [SsrfPolicy::STRICT, SsrfPolicy::PERMISSIVE_FOR_TESTS] {
