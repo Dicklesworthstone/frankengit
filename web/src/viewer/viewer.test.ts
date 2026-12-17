@@ -298,6 +298,134 @@ describe("reference snapshot", () => {
     }
   });
 
+  test("byte-only refs stay distinct across inventory cursors, peeled tags and display", async () => {
+    const snap = "alg:1:" + "c".repeat(64);
+    const id = pullScope.repository_id;
+    const { branch, page } = refReplies(snap, A, id);
+    const literal = refRow("refs/heads/review-�", A);
+    const raw = { ref: null, ref_hex: strToHex("refs/heads/review-") + "ff", object_id: B };
+    const body = `object ${C}\ntype commit\ntag imported\n\nNotes\n`;
+    const tag = { ref: null, ref_hex: strToHex("refs/tags/v") + "80", object_id: fixtureOid("tag", bytes(body)) };
+    const rows = [...Array.from({ length: 97 }, (_, i) => refRow("refs/heads/b" + String(i).padStart(2, "0"), A)),
+      page.refs[0]!, literal, raw, tag];
+    const pkt = (line: Buffer) => Buffer.concat([Buffer.from((4 + line.length).toString(16).padStart(4, "0")), line]);
+    const packet = (oid: string, hex: string, suffix = "") =>
+      pkt(Buffer.concat([Buffer.from(oid + " "), Buffer.from(hex, "hex"), Buffer.from(suffix + "\n")]));
+    const prefix = Buffer.from("001e# service=git-upload-pack\n0000");
+    const head = pkt(Buffer.from(A + " HEAD\0symref=HEAD:refs/heads/main\n"));
+    const direct = rows.map(row => packet(row.object_id, row.ref_hex));
+    const peel = packet(C, tag.ref_hex, "^{}");
+    const adBytes = (...lines: Buffer[]) => Buffer.concat([prefix, ...lines, Buffer.from("0000")]);
+    let packets = adBytes(head, ...direct, peel);
+    let fault = "";
+    const server = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/info/refs") return new Response(packets, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
+        if (path === "/api/v1/default-branch") return Response.json(branch);
+        const form = new URLSearchParams(await req.text());
+        if (form.get("expected_head") !== snap) return new Response(null, { status: 400 });
+        if (path === "/api/v1/source/refs") {
+          const after = form.get("after");
+          if (after === raw.ref_hex) return Response.json({ ...page, after, refs: [tag] });
+          if (after !== null) return new Response(null, { status: 400 });
+          const refs = rows.slice(0, 100);
+          if (fault === "lossy") refs[99] = { ...raw, ref: literal.ref };
+          if (fault === "hex") refs[99] = { ...raw, ref_hex: raw.ref_hex.slice(0, -2) + "fe" };
+          if (fault === "oid") refs[99] = { ...raw, object_id: A };
+          if (fault === "null") refs[98] = { ...literal, ref: null };
+          if (fault === "encoding") {
+            // Lossy JSON decoding would silently turn this byte into the literal U+FFFD ref.
+            const json = JSON.stringify({ ...page, refs, next_after: raw.ref_hex });
+            return new Response(Buffer.from(json.replace("�", "\xff"), "latin1"));
+          }
+          return Response.json({ ...page, refs, next_after: fault === "cursor" ? literal.ref_hex : raw.ref_hex });
+        }
+        if (path !== "/api/v1/source/tags/inspect" || form.get("ref_hex") !== tag.ref_hex ||
+            form.get("expected_object") !== tag.object_id) return new Response(null, { status: 400 });
+        return Response.json({ ...page, type: "source_tag", ...tag, ref_hex: fault === "tag" ? raw.ref_hex : tag.ref_hex,
+          peeled_kind: "commit", peeled_object: C, annotation_count: 1, annotations: [{ object_id: tag.object_id,
+            target: C, target_kind: "commit", body_bytes: Buffer.byteLength(body), body_hex: strToHex(body) }] });
+      },
+    });
+    const forge = { url: server.url.origin, token: "" };
+    try {
+      const ad = await advertisedRefs(forge);
+      const selection = { ...pullScope, snapshot_token: snap };
+      const read = () => resolveForgeRefs(forge, ad, selection, id);
+      const { refs } = await read();
+      expect(refs).toHaveLength(rows.length);
+      const r = repo([A, B, C]);
+      const branches = refList(r, refs, "branches").html;
+      expect(branches).toContain("review-�");
+      expect(branches).toContain(raw.ref_hex);
+      expect(branches).toContain("/commit/" + B);
+      const tags = refList(r, refs, "tags").html;
+      expect(tags).toContain(tag.ref_hex);
+      expect(tags).toContain("/commit/" + C);
+      for (fault of ["lossy", "hex", "oid", "null", "cursor", "tag", "encoding"]) {
+        await expect(read()).rejects.toThrow("Invalid forge page");
+      }
+      fault = "";
+      packets = adBytes(head, ...direct, packet(B, tag.ref_hex, "^{}"));
+      await expect(resolveForgeRefs(forge, await advertisedRefs(forge), selection, id)).rejects.toThrow("mismatched advertised tag");
+      for (packets of [adBytes(head, ...direct, direct[99]!), adBytes(head, ...direct, peel, peel), adBytes(head, peel),
+        adBytes(head, packet(B, raw.ref_hex + strToHex(".lock"))), adBytes(head, packet(B, raw.ref_hex + "aa".repeat(1024))),
+        adBytes(packet(A, strToHex("HEAD\0symref=HEAD:") + raw.ref_hex), ...direct)]) {
+        await expect(advertisedRefs(forge)).rejects.toThrow("Invalid forge page");
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("byte-only history and diff reads bind the exact branch or lightweight tag, even at the same commit", async () => {
+    const head = "alg:1:" + "c".repeat(64);
+    const body = `tree ${C}\n\nCommit from a byte-only ref\n`;
+    const tip = fixtureOid("commit", bytes(body));
+    const branch = strToHex("refs/heads/test-") + "ff";
+    const tag = strToHex("refs/tags/test-") + "ff";
+    let fault = "";
+    const server = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      async fetch(req) {
+        const form = new URLSearchParams(await req.text());
+        const hex = form.get("ref_hex");
+        if ((hex !== branch && hex !== tag) || form.get("expected_head") !== head || form.get("expected_ref_tip") !== tip) {
+          return new Response(null, { status: 400 });
+        }
+        const diff = new URL(req.url).pathname.endsWith("/commit-diffs");
+        const fields = { ...browseHeaders(diff ? "source_commit_diffs" : "source_commit_range"),
+          ref: fault === "lossy" ? Buffer.from(hex, "hex").toString() : fault === "missing" ? undefined : null,
+          ref_hex: fault === "crossed" ? (hex === branch ? tag : branch) : hex, snapshot_token: head, source_ref_tip: tip };
+        return Response.json(diff ? { ...fields, next_index: null, commits: [{ commit: tip, first_parent: null,
+          before_tree: null, after_tree: C, paths_only: false, listed_only: false, too_many_paths: false, entries: [] }] }
+          : { ...fields, start_commit: tip, stop_commit: null, next_commit: null, next_cursor: null,
+            root_reached: true, stop_reached: false, commits: [{ object_id: tip, tree_id: C, parents: [], body_hex: strToHex(body) }] });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      for (const hex of [branch, tag]) {
+        fault = "";
+        const params = { ref: { hex }, format: "sha1", expectedHead: head, expectedRefTip: tip } as const;
+        const range = () => commitRange(forge, params);
+        const { commits } = await range();
+        expect(commits.map(c => c.oid)).toEqual([tip]);
+        const history = new Map(commits.map(c => [c.oid, c]));
+        const diffs = () => commitDiffs(forge, { ...params, commits: [tip], history });
+        expect((await diffs()).map(c => c.oid)).toEqual([tip]);
+        for (fault of ["crossed", "lossy", "missing"]) {
+          await expect(range()).rejects.toThrow("mismatched source ref");
+          await expect(diffs()).rejects.toThrow("mismatched source ref");
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("pins every byte-ordered page, retries the same cursor on resource limits and checks tag bodies", async () => {
     const snap = "alg:2:" + "4".repeat(64);
     const tip = "1".repeat(64);

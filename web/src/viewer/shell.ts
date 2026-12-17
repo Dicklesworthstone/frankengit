@@ -303,7 +303,7 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .imported a{color:var(--faint)}.imported a:hover{color:var(--sky)}
 @media (max-width:720px){.timeline::before{left:15px}.post{grid-template-columns:32px minmax(0,1fr);gap:10px}.post .avatar{width:32px;height:32px;font-size:12px}}
 /* branches & tags */
-.refrow .title{font:600 13.5px var(--mono);font-variant-ligatures:none}
+.refrow .title{font:600 13.5px var(--mono);font-variant-ligatures:none;white-space:normal;overflow-wrap:anywhere}
 .default{font-size:11px;font-weight:700;color:var(--accent);border:1px solid rgb(255 138 61/.4);border-radius:999px;padding:0 7px}
 /* finder */
 dialog.finder{width:min(680px,94vw);max-height:min(70vh,640px);margin:12vh auto auto;padding:0;border:1px solid var(--line-3);border-radius:14px;background:var(--panel-2);color:var(--text);box-shadow:0 30px 90px rgb(0 0 0/.7);overflow:hidden}

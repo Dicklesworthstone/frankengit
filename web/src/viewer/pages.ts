@@ -2,10 +2,10 @@
 // commit list, every commit with its diff, branches, tags, issues and pull requests. Each returns
 // the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
 import { createHash } from "node:crypto";
-import type { Commit, Person, Ref, TreeEntry } from "./git";
+import type { Commit, Person, TreeEntry } from "./git";
 import {
   githubLink, hexToStr, type Imported, imported, type IssueHistory, type Observation, observations,
-  type PullComment, type PullDiff, type PullHistory, strToHex,
+  type ForgeRef, type PullComment, type PullDiff, type PullHistory, refStartsWith, strToHex,
 } from "./forge";
 import {
   bytes,
@@ -548,22 +548,24 @@ export function commitPage(r: Repo, c: Commit, files: FileDiff[] | null): Fragme
 
 /* ---------------------------------------------------------------- refs */
 
-export function refList(r: Repo, refs: Ref[], kind: "branches" | "tags"): Fragment {
+export function refList(r: Repo, refs: ForgeRef[], kind: "branches" | "tags"): Fragment {
   const isBranch = kind === "branches";
   const prefix = isBranch ? "refs/heads/" : "refs/tags/";
   const rows = refs
-    .filter((x) => x.name.startsWith(prefix))
+    .filter((x) => refStartsWith(x.name, prefix))
     .map((x) => ({ ref: x, c: r.commits.get(x.commit) }))
     .sort((a, b) => {
       if (isBranch && a.ref.name === `refs/heads/${r.branch}`) return -1;
       if (isBranch && b.ref.name === `refs/heads/${r.branch}`) return 1;
-      return (b.c?.committer.time ?? 0) - (a.c?.committer.time ?? 0) || a.ref.name.localeCompare(b.ref.name);
+      // Stable ties preserve the inventory's Git byte order across locales.
+      return (b.c?.committer.time ?? 0) - (a.c?.committer.time ?? 0);
     })
     .map(({ ref, c }) => {
-      const name = ref.name.slice(prefix.length);
-      const dflt = isBranch && name === r.branch ? ` <span class="default">default</span>` : "";
+      const name = typeof ref.name === "string" ? escape(ref.name.slice(prefix.length))
+        : `<span class="badge">ref hex</span> ${escape(ref.name.hex)}`;
+      const dflt = isBranch && ref.name === `refs/heads/${r.branch}` ? ` <span class="default">default</span>` : "";
       const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)} · ${personLine(c.committer, "")}</div>` : "";
-      const label = `${isBranch ? ICON.branch : ICON.tag} ${escape(name)}`;
+      const label = `${isBranch ? ICON.branch : ICON.tag} ${name}`;
       const title = c ? `<a class="title" href="${r.base}/commit/${ref.commit}">${label}</a>` : `<span class="title">${label}</span>`;
       return `<li class="refrow"><div class="main">${title}${dflt}${sub}</div><div class="side">${commitReference(r, ref.commit)}</div></li>`;
     });

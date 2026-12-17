@@ -31,7 +31,9 @@ import {
   pullDiff,
   pulls as forgePulls,
   readBlobs,
+  refStartsWith,
   resolveForgeRefs,
+  type SourceRef,
   type TreeEntry,
   verifyTree,
   wholeTree,
@@ -182,7 +184,7 @@ let chrome: Chrome;
   if (!!treeData !== !!tipRef) throw new ForgePageError("mismatched default ref");
   step(`${refs.length} refs (${format}); ${branch} ${tipRef ? "at " + tipRef.commit : "has no commits"}`);
   const commits = new Map<string, Commit>();
-  const commitAnchor = new Map<string, { ref: string; tip: string }>();
+  const commitAnchor = new Map<string, { ref: SourceRef; tip: string }>();
   const order: string[] = [];
   let last = new Map<string, string>();
 
@@ -203,7 +205,7 @@ let chrome: Chrome;
   if (treeData && tipRef) {
     step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
     const defaultRange = await commitRange(forge, {
-      ref: tipRef.name,
+      ref: defaultRef,
       selection,
       format,
       expectedHead: snapshotHead,
@@ -214,11 +216,11 @@ let chrome: Chrome;
     verifyTree(format, root, byPath, children);
     for (const c of defaultRange.commits) {
       commits.set(c.oid, c);
-      commitAnchor.set(c.oid, { ref: tipRef.name, tip: tipRef.commit });
+      commitAnchor.set(c.oid, { ref: defaultRef, tip: tipRef.commit });
       order.push(c.oid);
     }
     last = await forgeLastChanges(forge, {
-      ref: tipRef.name,
+      ref: defaultRef,
       format,
       expectedHead: snapshotHead,
       expectedRefTip: tipRef.commit,
@@ -274,8 +276,8 @@ let chrome: Chrome;
   }
 
   const raw = new Set(entries.filter((e) => e.type === "blob" && e.size >= 0 && e.size <= RAW_MAX).map((e) => e.oid));
-  const branches = refs.filter((r) => r.name.startsWith("refs/heads/")).length;
-  const tags = refs.filter((r) => r.name.startsWith("refs/tags/")).length;
+  const branches = refs.filter((r) => refStartsWith(r.name, "refs/heads/")).length;
+  const tags = refs.filter((r) => refStartsWith(r.name, "refs/tags/")).length;
 
   const repo: Repo = {
     slug: cfg.slug,
@@ -359,7 +361,7 @@ let chrome: Chrome;
 
     if (tipRef && uniqueReadmeEntries.size > 0) {
       const fetched = await readBlobs(forge, {
-        ref: tipRef.name,
+        ref: defaultRef,
         selection,
         paths: [...uniqueReadmeEntries.keys()],
         expectedEntries: byPath,
@@ -449,7 +451,7 @@ let chrome: Chrome;
         const fetched =
           toFetch.length > 0
             ? await readBlobs(forge, {
-                ref: tipRef.name,
+                ref: defaultRef,
                 selection,
                 paths: toFetch,
                 expectedEntries: byPath,

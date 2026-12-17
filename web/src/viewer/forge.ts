@@ -148,13 +148,7 @@ async function numberedPages<T>(
     query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
     const r = await get(forge, `${path}?${query}`);
-    const bytes = await boundedBytes(r, MAX_DISCUSSION_REPLY);
-    let body: string;
-    try {
-      body = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    } catch {
-      throw new ForgePageError("invalid UTF-8 in discussion page");
-    }
+    const body = await boundedJsonText(r, MAX_DISCUSSION_REPLY);
     if (!r.ok) {
       const error = new ForgeHttpError(path, r.status, body);
       // Retry a bounded JSON reply at the same head and cursor with fewer rows.
@@ -199,11 +193,23 @@ function checkHistory(rows: readonly { version: number }[], high: number, { afte
   }
 }
 
+/** Only names without a lossless UTF-8 spelling use the exact Git bytes in hex. */
+export type SourceRef = string | { readonly hex: string };
+export type ForgeRef = Omit<Ref, "name"> & { name: SourceRef };
+function refHexOf(name: SourceRef) {
+  return typeof name === "string" ? strToHex(name) : name.hex;
+}
+export function refStartsWith(name: SourceRef, prefix: "refs/heads/" | "refs/tags/") {
+  return typeof name === "string" ? name.startsWith(prefix) : name.hex.startsWith(strToHex(prefix));
+}
+
 export interface Advertisement {
   /** Even an empty native advertisement has a format-specific capabilities row. */
   format: ObjectFormat;
   refs: Map<string, string>;
   peeled?: Map<string, string>;
+  /** Keyed by full lowercase ref_hex, separate from all text names. */
+  byteRefs?: Map<string, { oid: string; peeled?: string }>;
   /** The branch HEAD names, from the symref capability. */
   head?: string;
 }
@@ -233,6 +239,17 @@ async function boundedBytes(response: Response, limit: number) {
   }
 }
 
+// Only the Git wire format can carry arbitrary name bytes. Replacement decoding
+// in a JSON response could turn an invalid name into a different, valid ref.
+async function boundedJsonText(response: Response, limit: number) {
+  const bytes = await boundedBytes(response, limit);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new ForgePageError("invalid UTF-8 in JSON response");
+  }
+}
+
 /** The refs the forge advertises to a reader, from its protocol v0 ref advertisement. */
 export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
   const r = await get(forge, "/info/refs?service=git-upload-pack", "application/x-git-upload-pack-advertisement");
@@ -245,6 +262,8 @@ export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
   const bytes = await boundedBytes(r, prefix.length + 64 * 1024 * 1024);
   const refs = new Map<string, string>();
   const peeled = new Map<string, string>();
+  const byteRefs = new Map<string, { oid: string; peeled?: string }>();
+  let records = 0;
   let head: string | undefined;
   let format: ObjectFormat | undefined;
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -266,15 +285,22 @@ export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
     }
     const n = parseInt(header, 16);
     if (n < 5 || n > 65_520 || n > bytes.length - at) throw new ForgePageError("invalid ref packet bounds");
-    const line = decode(bytes.subarray(at + 4, at + n)).replace(/\n$/, "");
+    const payload = bytes.subarray(at + 4, at + n);
+    const line = payload.at(-1) === 10 ? payload.subarray(0, -1) : payload;
     const first = at === prefix.length;
     at += n;
-    const [row, caps, extra] = line.split("\0");
-    if (extra !== undefined || (!first && caps !== undefined) || /[\r\n]/.test(line)) {
+    const nul = line.indexOf(0);
+    if ((nul >= 0 && (!first || line.includes(0, nul + 1))) || line.includes(13) || line.includes(10)) {
       throw new ForgePageError("invalid ref capabilities");
     }
-    const [oid, name, trailing] = row!.split(" ");
-    if (!oid || !name || trailing !== undefined) throw new ForgePageError("invalid ref row");
+    const caps = nul < 0 ? undefined : decode(line.subarray(nul + 1));
+    const row = nul < 0 ? line : line.subarray(0, nul);
+    const space = row.indexOf(32);
+    if (space < 1 || space === row.length - 1) throw new ForgePageError("invalid ref row");
+    const oid = decode(row.subarray(0, space));
+    const raw = row.subarray(space + 1);
+    if (raw.length > 1024 + 3) throw new ForgePageError("oversized advertised ref");
+    const name = utf8Text.decode(raw);
     format ??= detectObjectFormat(oid);
     for (const cap of caps?.split(" ") ?? []) {
       if (cap.startsWith("object-format=") && cap !== "object-format=" + format) throw new ForgePageError("ref format mismatch");
@@ -286,18 +312,33 @@ export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
     if (first && name === "capabilities^{}" && /^(?:0{40}|0{64})$/.test(oid) && at + 4 === bytes.length) continue;
     const isPeel = name.endsWith("^{}");
     const ref = isPeel ? name.slice(0, -3) : name;
-    const map = isPeel ? peeled : refs;
-    if (!validOid(format, oid) || (ref !== "HEAD" && !ref.startsWith("refs/")) || map.has(ref) ||
-        (isPeel && !refs.has(ref)) || refs.size + peeled.size >= 1_000_000) {
-      throw new ForgePageError("invalid or duplicate advertised ref");
+    const key = isPeel ? raw.subarray(0, -3) : raw;
+    records++;
+    if (!validOid(format, oid) || key.length > 1024 || (ref !== "HEAD" && !validRefName(ref)) || records > 1_000_000) {
+      throw new ForgePageError("invalid advertised ref");
     }
-    map.set(ref, oid);
+    // A literal U+FFFD and ill-formed bytes can have the same decoded name.
+    if (ref.includes("\ufffd") && !Buffer.from(ref).equals(key)) {
+      const hex = key.toString("hex");
+      const direct = byteRefs.get(hex);
+      if (isPeel) {
+        if (!direct || direct.peeled) throw new ForgePageError("invalid or duplicate advertised peel");
+        direct.peeled = oid;
+      } else {
+        if (direct) throw new ForgePageError("duplicate advertised ref");
+        byteRefs.set(hex, { oid });
+      }
+    } else {
+      const map = isPeel ? peeled : refs;
+      if (map.has(ref) || (isPeel && !refs.has(ref))) throw new ForgePageError("invalid or duplicate advertised ref");
+      map.set(ref, oid);
+    }
   }
   if (refs.has("HEAD") && refs.get(head ?? "refs/heads/main") !== refs.get("HEAD")) {
     throw new ForgePageError("conflicting ref HEAD");
   }
   if (!format) throw new ForgePageError("missing ref advertisement");
-  return { format, refs, head, peeled };
+  return { format, refs, head, peeled, byteRefs };
 }
 
 export interface IssueRecord {
@@ -899,7 +940,7 @@ export class ForgeHttpError extends Error {
 
 async function postFormJson<T>(forge: Forge, path: string, fields: Record<string, string | undefined>, byteLimit?: number): Promise<T> {
   const r = await postForm(forge, path, fields);
-  const body = byteLimit === undefined ? await r.text() : (await boundedBytes(r, byteLimit)).toString("utf8");
+  const body = await boundedJsonText(r, byteLimit ?? MAX_BROWSE_REPLY);
   if (!r.ok) throw new ForgeHttpError(path, r.status, body);
   return snapshotJson(body, fields.expected_head, fields.expected_ref_tip);
 }
@@ -942,7 +983,7 @@ async function browseBatch<T>(
     const form = new URLSearchParams(fields);
     for (let i = 0; i < n; i++) form.append(key, values[i]!);
     const response = await postFormBody(forge, path, form.toString());
-    const body = (await boundedBytes(response, MAX_BROWSE_REPLY)).toString("utf8");
+    const body = await boundedJsonText(response, MAX_BROWSE_REPLY);
     if (!response.ok) throw new ForgeHttpError(path, response.status, body);
     const tip = params.get("expected_ref_tip") ?? params.get("expected_commit");
     return snapshotJson<T>(body, params.get("expected_head") ?? undefined, tip ?? undefined);
@@ -1013,7 +1054,7 @@ function refSelection(page: RefRead, type: string, expected?: SourceSelection) {
 }
 
 interface BrowseRead extends RefRead {
-  ref: string;
+  ref: string | null;
   ref_hex: string;
   source_ref_tip: string;
 }
@@ -1021,10 +1062,11 @@ interface BrowseRead extends RefRead {
 // The repository selection spans all readers. The branch and its tip belong
 // to this walk only, since other branches can share a commit at the same head.
 function browseSelection(
-  page: BrowseRead, type: string, params: { ref: string; format: ObjectFormat }, expected?: SourceSelection,
+  page: BrowseRead, type: string, params: { ref: SourceRef; format: ObjectFormat }, expected?: SourceSelection,
 ) {
   const selection = refSelection(page, type, expected);
-  if (page.object_format !== params.format || page.ref !== params.ref || page.ref_hex !== strToHex(params.ref) ||
+  const text = typeof params.ref === "string" ? params.ref : null;
+  if (page.object_format !== params.format || page.ref !== text || page.ref_hex !== refHexOf(params.ref) ||
       !validOid(params.format, page.source_ref_tip)) {
     throw new ForgePageError("mismatched source ref or tip");
   }
@@ -1044,9 +1086,9 @@ interface RefPage extends RefRead {
 // An unchanged default tip proves nothing about other names, even those pointing at a known commit.
 // Strict native byte order plus matching every row and the final count proves set equality.
 async function checkInventory(forge: Forge, ad: Advertisement, selection: SourceSelection) {
-  const total = ad.refs.size - Number(ad.refs.has("HEAD"));
+  const total = ad.refs.size - Number(ad.refs.has("HEAD")) + (ad.byteRefs?.size ?? 0);
+  const verified: { name: SourceRef; oid: string; peeled?: string }[] = [];
   let after: string | undefined;
-  let count = 0;
   let limit = 100;
   for (;;) {
     let page: RefPage;
@@ -1065,20 +1107,27 @@ async function checkInventory(forge: Forge, ad: Advertisement, selection: Source
     refSelection(page, "source_refs", selection);
     if (page.namespace !== "all" || page.direct_refs_only !== true || page.cursor_encoding !== "hex" ||
         page.after !== (after ?? null) || page.limit !== limit || !Array.isArray(page.refs) ||
-        page.refs.length !== Math.min(limit, total - count)) {
+        page.refs.length !== Math.min(limit, total - verified.length)) {
       throw new ForgePageError("mismatched ref inventory");
     }
     for (const row of page.refs) {
-      if (typeof row?.ref !== "string" || !row.ref.startsWith("refs/") || typeof row.ref_hex !== "string" ||
-          row.ref_hex.length > 8192 || row.ref_hex <= (after ?? "") || strToHex(row.ref) !== row.ref_hex ||
-          !validOid(selection.object_format, row.object_id) || ad.refs.get(row.ref) !== row.object_id) {
+      if (typeof row?.ref_hex !== "string" || row.ref_hex.length > 2048 || row.ref_hex <= (after ?? "") ||
+          !validOid(selection.object_format, row.object_id)) {
         throw new ForgePageError("mismatched advertised ref");
       }
+      if (row.ref === null) {
+        const direct = ad.byteRefs?.get(row.ref_hex);
+        if (direct?.oid !== row.object_id) throw new ForgePageError("mismatched advertised ref");
+        verified.push({ name: { hex: row.ref_hex }, oid: direct.oid, peeled: direct.peeled });
+      } else {
+        if (typeof row.ref !== "string" || !row.ref.startsWith("refs/") || strToHex(row.ref) !== row.ref_hex ||
+            ad.refs.get(row.ref) !== row.object_id) throw new ForgePageError("mismatched advertised ref");
+        verified.push({ name: row.ref, oid: row.object_id, peeled: ad.peeled?.get(row.ref) });
+      }
       after = row.ref_hex;
-      count++;
     }
-    if (page.next_after !== (count === total ? null : after)) throw new ForgePageError("invalid ref continuation");
-    if (page.next_after === null) return;
+    if (page.next_after !== (verified.length === total ? null : after)) throw new ForgePageError("invalid ref continuation");
+    if (page.next_after === null) return verified;
   }
 }
 
@@ -1132,12 +1181,15 @@ function checkTag(tag: TagRead, refHex: string, oid: string, peeled?: string) {
   if (expected !== tag.peeled_object) throw new ForgePageError("mismatched tag target");
 }
 
-// An unborn target is absent from the inventory. Check the native RefName
-// constraints here before using its name in the build log or page frame.
-function validBranchRef(name: string) {
-  return name.startsWith("refs/heads/") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(name) &&
+// Native RefName syntax is defined in ASCII. Callers bound the original bytes.
+function validRefName(name: string) {
+  return name.startsWith("refs/") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(name) &&
     !name.includes("..") && !name.includes("@{") && !name.endsWith(".") &&
     name.split("/").every(part => part !== "" && !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+function validBranchRef(name: string) {
+  return name.startsWith("refs/heads/") && validRefName(name);
 }
 
 /** Bind the clone advertisement and direct refs to one authenticated symbolic HEAD.
@@ -1152,7 +1204,7 @@ export async function resolveForgeRefs(
   const expectedHead = expected?.snapshot_token;
   const path = "/api/v1/default-branch";
   const response = await get(forge, expectedHead === undefined ? path : `${path}?${new URLSearchParams({ expected_head: expectedHead })}`);
-  const body = (await boundedBytes(response, 32 * 1024)).toString("utf8");
+  const body = await boundedJsonText(response, 32 * 1024);
   if (!response.ok) throw new ForgeHttpError(path, response.status, body);
   const branch = snapshotJson<RefRead & { default_reference_hex: string | null; tip: string | null; unborn: boolean }>(body, expectedHead);
   const selection = refSelection(branch, "default_branch", expected);
@@ -1172,18 +1224,15 @@ export async function resolveForgeRefs(
       !ad.refs.has(defaultRef) || branch.tip !== ad.refs.get(defaultRef)) {
     throw new ForgePageError("mismatched default ref");
   }
-  await checkInventory(forge, ad, selection);
-  const refs: Ref[] = [];
-  for (const name of [...ad.refs.keys()].sort()) {
-    if (name === "HEAD") continue;
-    const oid = ad.refs.get(name)!;
-    if (name.startsWith("refs/tags/")) {
-      const refHex = strToHex(name);
+  const refs: ForgeRef[] = [];
+  for (const { name, oid, peeled } of await checkInventory(forge, ad, selection)) {
+    if (refStartsWith(name, "refs/tags/")) {
+      const refHex = refHexOf(name);
       const tag = await postFormJson<TagRead>(forge, "/api/v1/source/tags/inspect", {
         object_format: format, ref_hex: refHex, expected_head: selection.snapshot_token, expected_object: oid,
       }, 12 * 1024 * 1024);
       refSelection(tag, "source_tag", selection);
-      checkTag(tag, refHex, oid, ad.peeled?.get(name));
+      checkTag(tag, refHex, oid, peeled);
       if (tag.peeled_kind !== "commit") continue;
       refs.push({ name, oid, commit: tag.peeled_object, annotated: tag.annotation_count > 0 });
     } else {
@@ -1485,7 +1534,7 @@ export async function forgeLastChanges(
 export async function commitRange(
   forge: Forge,
   params: {
-    ref: string;
+    ref: SourceRef;
     format: ObjectFormat;
     selection?: SourceSelection;
     expectedHead?: string;
@@ -1517,7 +1566,7 @@ export async function commitRange(
       stop_reached: boolean;
     }>(forge, "/api/v1/source/commit-range", {
       object_format: params.format,
-      ref_hex: strToHex(params.ref),
+      ref_hex: refHexOf(params.ref),
       expected_head: snapshotToken,
       expected_ref_tip: sourceRefTip,
       cursor,
@@ -2010,7 +2059,7 @@ const MAX_BATCH_COMMIT_DIFFS = 128;
 export async function commitDiffs(
   forge: Forge,
   params: {
-    ref: string;
+    ref: SourceRef;
     selection?: SourceSelection;
     commits: readonly string[];
     history: ReadonlyMap<string, Commit>;
@@ -2026,7 +2075,7 @@ export async function commitDiffs(
   const out: (CommitDiff & { oid: string })[] = [];
   if (params.commits.length === 0) return out;
   let selection = params.selection;
-  const refHex = strToHex(params.ref);
+  const refHex = refHexOf(params.ref);
   const why = "This commit diff exceeded the bounded line or byte limit, so its lines are not drawn.";
 
   for (let sliceStart = 0; sliceStart < params.commits.length; sliceStart += MAX_BATCH_COMMIT_DIFFS) {
@@ -2215,7 +2264,7 @@ export async function pullDiff(
     expected_before: data.target_tip,
     expected_after: data.source_tip,
   }, { retry503: false });
-  const text = (await boundedBytes(r, 8 * 1024 * 1024)).toString("utf8");
+  const text = await boundedJsonText(r, 8 * 1024 * 1024);
   if (!r.ok) {
     // A missing fork history, ambiguous base or bounded refusal has no file count.
     const error = new ForgeHttpError(path, r.status, text);
