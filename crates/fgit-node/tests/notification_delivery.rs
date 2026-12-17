@@ -141,17 +141,17 @@ fn blocked_legacy_relays_require_explicit_replacement_before_routes_can_load() {
     let mut invalid = first.clone();
     invalid.retry_schedule.max_attempts = 0;
     assert!(open().register(invalid).is_err());
-    assert!(fs::read_to_string(&path).unwrap() == both_blocked);
+    assert_eq!(fs::read_to_string(&path).unwrap(), both_blocked);
 
     // Replacing either route first must preserve the other blocked record.
     open().register(second.clone()).unwrap();
-    assert!(fs::read_to_string(&path).unwrap() == one_blocked);
+    assert_eq!(fs::read_to_string(&path).unwrap(), one_blocked);
     assert!(open().list().is_err());
     open().register(first.clone()).unwrap();
-    assert!(fs::read_to_string(&path).unwrap() == canonical);
-    assert!(open().list().unwrap() == [first.clone(), second, other]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), canonical);
+    assert_eq!(open().list().unwrap(), [first.clone(), second, other]);
     open().register(first.clone()).unwrap();
-    assert!(fs::read_to_string(&path).unwrap() == canonical);
+    assert_eq!(fs::read_to_string(&path).unwrap(), canonical);
 
     // A genuinely corrupt sibling or ambiguous ID still forbids any rewrite.
     for suffix in ["malformed", canonical.lines().next().unwrap()] {
@@ -159,7 +159,7 @@ fn blocked_legacy_relays_require_explicit_replacement_before_routes_can_load() {
         fs::write(&path, &corrupt).unwrap();
         assert!(open().register(first.clone()).is_err());
         assert!(open().list().is_err());
-        assert!(fs::read_to_string(&path).unwrap() == corrupt);
+        assert_eq!(fs::read_to_string(&path).unwrap(), corrupt);
     }
     let invalid_url = replace_url(
         &canonical,
@@ -168,7 +168,7 @@ fn blocked_legacy_relays_require_explicit_replacement_before_routes_can_load() {
     );
     fs::write(&path, &invalid_url).unwrap();
     assert!(open().register(first).is_err());
-    assert!(fs::read_to_string(&path).unwrap() == invalid_url);
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid_url);
 }
 
 fn session(principal: PrincipalId, key: &str) -> LoopbackReceiveSession {
@@ -293,7 +293,7 @@ fn handle_smtp_conn(
             let _ = writer
                 .write_all(b"250-loopback.frankengit\r\n250-SIZE 10485760\r\n250 AUTH PLAIN\r\n");
         } else if upper.starts_with("AUTH PLAIN ") {
-            auth_line = trimmed.to_owned();
+            trimmed.clone_into(&mut auth_line);
             match behavior {
                 SmtpBehavior::RejectAuth535 => {
                     let _ = writer.write_all(b"535 5.7.8 Authentication credentials invalid\r\n");
@@ -309,14 +309,14 @@ fn handle_smtp_conn(
                 }
             }
         } else if upper.starts_with("MAIL FROM:") {
-            if !authed {
-                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n");
-            } else {
-                mail_from = trimmed.to_owned();
+            if authed {
+                trimmed.clone_into(&mut mail_from);
                 let _ = writer.write_all(b"250 2.1.0 OK\r\n");
+            } else {
+                let _ = writer.write_all(b"530 5.7.0 Authentication required\r\n");
             }
         } else if upper.starts_with("RCPT TO:") {
-            rcpt_to = trimmed.to_owned();
+            trimmed.clone_into(&mut rcpt_to);
             let _ = writer.write_all(b"250 2.1.5 OK\r\n");
         } else if upper == "DATA" {
             let _ = writer.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n");
@@ -398,31 +398,28 @@ impl LoopbackPushServer {
                         let mut buf = [0u8; 4096];
                         let mut header_end = None;
                         let mut content_len = 0usize;
-                        loop {
-                            let Ok(n) = stream.read(&mut buf) else {
-                                break;
-                            };
+                        while let Ok(n) = stream.read(&mut buf) {
                             if n == 0 {
                                 break;
                             }
                             raw.extend_from_slice(&buf[..n]);
-                            if header_end.is_none() {
-                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    header_end = Some(pos + 4);
-                                    let head = String::from_utf8_lossy(&raw[..pos]);
-                                    for line in head.lines() {
-                                        if let Some((k, v)) = line.split_once(':') {
-                                            if k.trim().eq_ignore_ascii_case("Content-Length") {
-                                                content_len = v.trim().parse().unwrap_or(0);
-                                            }
-                                        }
+                            if header_end.is_none()
+                                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&raw[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("Content-Length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
                                     }
                                 }
                             }
-                            if let Some(end) = header_end {
-                                if raw.len() >= end + content_len {
-                                    break;
-                                }
+                            if let Some(end) = header_end
+                                && raw.len() >= end + content_len
+                            {
+                                break;
                             }
                         }
                         if let Some(end) = header_end {

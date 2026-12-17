@@ -157,7 +157,7 @@ const fn preparation_error(error: &PreparationError) -> ToolError {
         _ => ToolError::failed("rebase_preparation_failed"),
     }
 }
-fn rebase_error(error: &RebaseError) -> ToolError {
+const fn rebase_error(error: &RebaseError) -> ToolError {
     match error {
         RebaseError::Preparation(error) => preparation_error(error),
         RebaseError::UpstreamOutsideLinearHistory => {
