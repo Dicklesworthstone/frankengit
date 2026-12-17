@@ -10535,7 +10535,7 @@ impl CanonicalBody for EvidenceRecordBody {
 
     #[test]
     fn rch_worker_tmpdir_filter_skips_only_active_tmpdir_and_audits_committed_trees() {
-        let workspace = fixture_workspace("rch-tmpdir");
+        let workspace = fixture_workspace("admitted");
         let root_rch_tmp = workspace.root.join(".rch-tmp");
         let nested_rch_tmp = workspace.root.join("crates").join(".rch-tmp");
         fs::create_dir_all(&root_rch_tmp).expect("create root .rch-tmp");
