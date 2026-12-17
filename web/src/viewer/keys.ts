@@ -5,8 +5,12 @@
 // frame is the one stable root. Rebinding a slug or upgrading old unscoped pages must never
 // expose another repository's leftover payload through a newly published frame.
 //
-//   p:<scope>:<page>     a page fragment, gzip-compressed, with { t: title, b: tab, d?: description }
 //   c:<slug>             the repository's frame data (shell.ts Chrome), JSON
+//   v:<scope>:<id>:<h>   one immutable value and its metadata
+//   i:<scope>:<h>        one immutable shard of the frame's directory
+//
+// Logical names (also the physical keys for frames predating the directory):
+//   p:<scope>:<page>     a page fragment, gzip-compressed, with { t: title, b: tab, d?: description }
 //   j:<scope>:files      every file path at the default branch, gzip-compressed JSON, for "Go to file"
 //   r:<scope>:<blob id>  a blob's raw bytes
 //   x:<scope>:<2 hex>    the sorted ids of every commit starting with those digits, JSON, to resolve
@@ -20,6 +24,25 @@ const encoder = new TextEncoder();
 /** KV keys may be 512 bytes; a longer page name is replaced by its SHA-256. */
 const MAX_KEY_BYTES = 480;
 
+/** A frame selects only this run's logical keys, including pages reused without rendering. */
+export type PageIndex = { version: 1; entries: Record<string, string> } | { version: 1; shards: Record<string, string> };
+export const INLINE_ENTRIES = 128;
+export const SHARD_BYTES = 4 * 1024 * 1024;
+export const payloadKey = (scope: string, id: string, hash: string) => `v:${scope}:${id}:${hash}`;
+export const shardKey = (scope: string, hash: string) => `i:${scope}:${hash}`;
+
+// The generated metadata is flat. KV can return its properties in a different order.
+export function payloadIdentity(bytesHash: string, metadata: unknown): string {
+  if (metadata == null) return JSON.stringify([bytesHash, null]);
+  if (typeof metadata !== "object" || Array.isArray(metadata)) throw new SyntaxError("Invalid page metadata");
+  return JSON.stringify([bytesHash, metadata], Object.keys(metadata).sort());
+}
+
+export async function sha256(value: string | ArrayBuffer): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", typeof value === "string" ? encoder.encode(value) : value));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function repositoryScope(slug: string, repositoryId: string): string {
   if (!SLUG.test(slug) || !/^[0-9a-f]{32}$/.test(repositoryId)) throw new Error("Invalid generated repository identity");
   return `${slug}:${repositoryId}`;
@@ -28,8 +51,7 @@ export function repositoryScope(slug: string, repositoryId: string): string {
 export async function pageKey(slug: string, page: string): Promise<string> {
   const key = `p:${slug}:${page}`;
   if (encoder.encode(key).length <= MAX_KEY_BYTES) return key;
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(page)));
-  return `p:${slug}:#${Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  return `p:${slug}:#${await sha256(page)}`;
 }
 
 export const chromeKey = (slug: string) => `c:${slug}`;

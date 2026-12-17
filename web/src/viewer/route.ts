@@ -2,7 +2,10 @@
 // one page fragment, puts it in the shared frame (shell.ts) with the repository's frame data,
 // and answers. worker.js calls this before the static assets; anything it does not recognise
 // falls through to them.
-import { chromeKey, filesKey, idsKey, type PageMeta, pageKey, rawKey, repositoryScope, SLUG } from "./keys";
+import {
+  chromeKey, filesKey, idsKey, type PageIndex, type PageMeta, pageKey, payloadIdentity, payloadKey,
+  rawKey, repositoryScope, sha256, SHARD_BYTES, shardKey, SLUG,
+} from "./keys";
 import { type Chrome, CSS_PATH, esc, JS_PATH, page, RULES_PATH, SPECULATION_RULES, type Tab, VIEWER_CSS, VIEWER_JS } from "./shell";
 import { configuredRepository, readPublicRepositoryVisibility, repositoryBinding, repositoryUnavailable, type RepositoryEnvironment } from "../visibility";
 
@@ -194,6 +197,42 @@ export async function viewer(request: Request, env: ViewerEnv, url: URL): Promis
   }
 }
 
+// Absence from this frame is an ordinary miss. A missing or corrupt *referenced* value is a
+// publication failure. Neither case may consult another generation or a mutable legacy key.
+function lookup(table: Record<string, string>, id: string) {
+  if (!table || typeof table !== "object" || Array.isArray(table)) throw new Error("Invalid generated page directory");
+  if (!Object.hasOwn(table, id)) return undefined;
+  const h = table[id];
+  if (typeof h !== "string" || !/^[0-9a-f]{64}$/.test(h)) throw new Error("Invalid generated page hash");
+  return h;
+}
+
+async function readPayload(pages: KV, scope: string, index: PageIndex | undefined, key: string, cacheTtl = KV_TTL_MUTABLE) {
+  if (index === undefined) return pages.getWithMetadata(key, { type: "arrayBuffer", cacheTtl });
+  // A new frame may reach this edge before its referenced keys. Keep negative lookups short.
+  const options = { type: "arrayBuffer" as const, cacheTtl: KV_TTL_MUTABLE };
+  if (index?.version !== 1 || ("entries" in index) === ("shards" in index)) throw new Error("Invalid generated page index");
+  const id = await sha256(key);
+  const absent = { value: null, metadata: null };
+  let entries: Record<string, string>;
+  if ("entries" in index) {
+    entries = index.entries;
+  } else {
+    const shard = lookup(index.shards, id.slice(0, 2));
+    if (!shard) return absent;
+    const { value } = await pages.getWithMetadata(shardKey(scope, shard), options);
+    if (!value || value.byteLength > SHARD_BYTES || await sha256(value) !== shard) throw new Error("Unavailable page directory shard");
+    entries = JSON.parse(new TextDecoder().decode(value));
+  }
+  const h = lookup(entries, id);
+  if (!h) return absent;
+  const payload = await pages.getWithMetadata(payloadKey(scope, id, h), options);
+  if (!payload.value) throw new Error("Unavailable generated page");
+  const identity = payloadIdentity(await sha256(payload.value), payload.metadata);
+  if (await sha256(identity) !== h) throw new Error("Mismatched generated page");
+  return payload;
+}
+
 async function generatedResponse(request: Request, pages: KV, url: URL, suffix: string | undefined, slug: string, chrome: Chrome, scope: string): Promise<Response> {
   const base = `/forge/${slug}`;
   if (suffix === undefined) return redirect(new URL(`${base}/${url.search}`, url).href, 308);
@@ -206,13 +245,20 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
     case "missing":
       return missing(request, chrome, route.why);
     case "files": {
-      const { value } = await pages.getWithMetadata(filesKey(scope), { type: "arrayBuffer", cacheTtl: KV_TTL_MUTABLE });
+      const { value } = await readPayload(pages, scope, chrome.pageIndex, filesKey(scope));
       if (!value) return missing(request, chrome, "The file list is not available.");
       return respond(request, await gunzip(value), 200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
     }
     case "abbreviated": {
       // The redirect is temporary: a prefix that names one commit today may name two tomorrow.
-      const ids = (await pages.get(idsKey(scope, route.prefix.slice(0, 2)), { type: "json", cacheTtl: KV_TTL_MUTABLE })) as string[] | null;
+      const key = idsKey(scope, route.prefix.slice(0, 2));
+      let ids: unknown;
+      if (chrome.pageIndex === undefined) {
+        ids = await pages.get(key, { type: "json", cacheTtl: KV_TTL_MUTABLE });
+      } else {
+        const { value } = await readPayload(pages, scope, chrome.pageIndex, key);
+        if (value) ids = JSON.parse(new TextDecoder().decode(value));
+      }
       const hits = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id.startsWith(route.prefix) && OID.test(id)) : [];
       if (hits.length === 1) return redirect(new URL(`${base}/commit/${hits[0]}`, url).href, 302);
       return missing(
@@ -224,7 +270,7 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
       );
     }
     case "raw": {
-      const { value, metadata } = await pages.getWithMetadata(rawKey(scope, route.oid), { type: "arrayBuffer", cacheTtl: KV_TTL_IMMUTABLE });
+      const { value, metadata } = await readPayload(pages, scope, chrome.pageIndex, rawKey(scope, route.oid), KV_TTL_IMMUTABLE);
       if (!value) return missing(request, chrome, "No raw copy of that blob is published: blobs over 10 MiB and blobs not at the default branch are not.");
       const ext = route.name.includes(".") ? route.name.slice(route.name.lastIndexOf(".") + 1).toLowerCase() : "";
       const binary = (metadata as { b?: number } | null)?.b === 1;
@@ -239,7 +285,7 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
     }
     case "page": {
       const key = await pageKey(scope, route.page);
-      const { value, metadata } = await pages.getWithMetadata(key, { type: "arrayBuffer", cacheTtl: route.immutable ? KV_TTL_IMMUTABLE : KV_TTL_MUTABLE });
+      const { value, metadata } = await readPayload(pages, scope, chrome.pageIndex, key, route.immutable ? KV_TTL_IMMUTABLE : KV_TTL_MUTABLE);
       if (!value) {
         const why = route.page.startsWith("commit/")
           ? "No commit with that id is reachable from this repository's branches and tags."

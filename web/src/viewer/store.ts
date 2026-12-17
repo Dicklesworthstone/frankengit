@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { VisibilityPermitStage } from "../visibility";
+import { INLINE_ENTRIES, type PageIndex, payloadIdentity, payloadKey, SHARD_BYTES, shardKey } from "./keys";
 
 export interface Entry {
   key: string;
@@ -17,27 +18,34 @@ export interface Entry {
 interface Manifest {
   /** Bumped when the renderer changes what an unchanged input renders to. */
   version: number;
-  entries: Record<string, { h: string; s?: string }>;
+  entries: Record<string, { h: string; s?: string; physical?: string }>;
 }
 
-const digest = (e: Entry) => {
-  const h = createHash("sha256");
-  h.update(e.value);
-  h.update("\0");
-  h.update(JSON.stringify(e.metadata ?? null));
-  return h.digest("hex").slice(0, 32);
-};
+const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+const digest = (e: Entry) => hash(payloadIdentity(hash(e.value), e.metadata));
 
 /** Upload batches stay well under the API's 10,000 keys and 100 MB per request. */
 const BATCH_KEYS = 5000;
 const BATCH_BYTES = 60 * 1024 * 1024;
 const localFile = (dir: string, key: string) => join(dir, createHash("sha256").update(key).digest("hex"));
 
+function replaceFile(path: string, value: string | Uint8Array) {
+  const tmp = path + ".next";
+  try {
+    writeFileSync(tmp, value);
+    renameSync(tmp, path);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
 export type StoreTarget = { kind: "kv"; namespaceId: string; cwd: string } | { kind: "dir"; dir: string };
 
 export class Store {
   private manifest: Manifest;
-  private pending: (Entry & { h: string })[] = [];
+  private pending: (Entry & { h: string; logical: string })[] = [];
+  private pages?: { scope: string; entries: Map<string, string> };
   private pendingBytes = 0;
   private readonly manifestPath: string;
   private readonly target: StoreTarget;
@@ -83,12 +91,58 @@ export class Store {
     }
   }
 
+  /** Start empty. The persistent manifest includes old runs and is never a membership list. */
+  beginPages(scope: string) {
+    if (this.pages) throw new Error("Page generation already started");
+    this.pages = { scope, entries: new Map() };
+  }
+
+  private select(id: string, h: string) {
+    const entries = this.pages!.entries;
+    const prior = entries.get(id);
+    if (prior && prior !== h) throw new Error("Conflicting values for one generated key");
+    entries.set(id, h);
+    return prior === undefined;
+  }
+
+  /** Split large directories by one hash byte so each request needs at most one extra read. */
+  async sealPages(): Promise<PageIndex> {
+    if (!this.pages) throw new Error("No page generation in progress");
+    const { scope, entries } = this.pages;
+    this.pages = undefined;
+    const ordered = (pairs: [string, string][]) =>
+      Object.fromEntries(pairs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+    if (entries.size <= INLINE_ENTRIES) return { version: 1, entries: ordered([...entries]) };
+
+    const buckets = new Map<string, [string, string][]>();
+    for (const [id, h] of entries) {
+      const prefix = id.slice(0, 2);
+      const bucket = buckets.get(prefix) ?? [];
+      // Two 64-digit hex strings, four quotes, a colon and a comma per entry.
+      if ((bucket.length + 1) * 134 + 1 > SHARD_BYTES) throw new Error("Generated page directory shard too large");
+      bucket.push([id, h]);
+      buckets.set(prefix, bucket);
+    }
+    const shards: Record<string, string> = {};
+    for (const prefix of [...buckets.keys()].sort()) {
+      const value = new TextEncoder().encode(JSON.stringify(ordered(buckets.get(prefix)!)));
+      const h = hash(value);
+      await this.queue({ key: `i:${scope}:${prefix}`, value }, shardKey(scope, h), hash(payloadIdentity(h, null)));
+      shards[prefix] = h;
+    }
+    return { version: 1, shards };
+  }
+
   /** True when `key` was last written from exactly `source`, so rendering it again can be skipped. */
   current(key: string, source: string) {
     const known = this.manifest.entries[key];
-    const hit = known?.s === source && this.matches(key, known.h);
-    if (hit) this.skipped++;
-    return hit;
+    if (known?.s !== source || !/^[0-9a-f]{64}$/.test(known.h)) return false;
+    const id = hash(key);
+    const physical = this.pages ? payloadKey(this.pages.scope, id, known.h) : key;
+    if ((known.physical ?? key) !== physical || !this.matches(physical, known.h)) return false;
+    if (this.pages) this.select(id, known.h);
+    this.skipped++;
+    return true;
   }
 
   /** Every key the manifest holds. */
@@ -98,13 +152,20 @@ export class Store {
 
   async put(e: Entry) {
     const h = digest(e);
+    if (!this.pages) return this.queue(e, e.key, h);
+    const id = hash(e.key);
+    if (!this.select(id, h)) return; // Multiple paths can refer to the same raw blob.
+    await this.queue(e, payloadKey(this.pages.scope, id, h), h);
+  }
+
+  private async queue(e: Entry, physical: string, h: string) {
     const known = this.manifest.entries[e.key];
-    if (known?.h === h && this.matches(e.key, h)) {
+    if (known?.h === h && (known.physical ?? e.key) === physical && this.matches(physical, h)) {
       known.s = e.source;
       this.unchanged++;
       return;
     }
-    this.pending.push({ ...e, h });
+    this.pending.push({ ...e, key: physical, logical: e.key, h });
     this.pendingBytes += e.value.length;
     if (this.pending.length >= BATCH_KEYS || this.pendingBytes >= BATCH_BYTES * 0.7) await this.flush();
   }
@@ -127,8 +188,8 @@ export class Store {
       await this.beforeWrite?.("post_batch_commit");
       this.pending.splice(0, batch.length);
       for (const e of batch) {
-        this.manifest.entries[e.key] = { h: e.h, s: e.source };
-        this.written.push(e.key);
+        this.manifest.entries[e.logical] = { h: e.h, s: e.source, physical: e.key === e.logical ? undefined : e.key };
+        this.written.push(e.logical);
       }
       this.pendingBytes = this.pending.reduce((n, e) => n + e.value.length, 0);
       this.save();
@@ -142,8 +203,11 @@ export class Store {
       await this.beforeWrite?.("batch_write");
       for (const e of batch) {
         const file = localFile(this.target.dir, e.key);
-        writeFileSync(file, e.value);
+        // The frame is the only mutable publication pointer. A concurrent preview must read
+        // either the complete old JSON or the complete new JSON, even on a short write.
         writeFileSync(file + ".json", JSON.stringify({ key: e.key, metadata: e.metadata ?? null }));
+        if (e.key.startsWith("c:")) replaceFile(file, e.value);
+        else writeFileSync(file, e.value);
       }
       return;
     }
@@ -154,7 +218,8 @@ export class Store {
       // Recheck on retries too: a failed upload must not retain an old visibility permit.
       await this.beforeWrite?.(attempt === 1 ? "batch_write" : "batch_retry");
       // A bulk upload can partially succeed even when its acknowledgement or the final permit
-      // is lost. Forget old digests first, so a restart can never skip a required restoration.
+      // is lost. Forget overwritten keys first. An immutable upload at a different address
+      // cannot overwrite the prior bytes, and only gets recorded after acknowledgement.
       if (attempt === 1) this.invalidateUpload(batch);
       const p = Bun.spawn([wrangler, "kv", "bulk", "put", "/dev/stdin", "--namespace-id", this.target.namespaceId, "--remote"], {
         cwd: this.target.cwd,
@@ -189,14 +254,7 @@ export class Store {
   }
 
   private save() {
-    const tmp = `${this.manifestPath}.next`;
-    try {
-      writeFileSync(tmp, JSON.stringify(this.manifest));
-      renameSync(tmp, this.manifestPath);
-    } catch (error) {
-      rmSync(tmp, { force: true });
-      throw error;
-    }
+    replaceFile(this.manifestPath, JSON.stringify(this.manifest));
   }
 
   async close() {

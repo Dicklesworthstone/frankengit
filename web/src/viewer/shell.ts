@@ -2,10 +2,13 @@
 // generated page fragment inside this frame on each request, so a design change ships with the
 // Worker and never requires the pages to be generated again.
 import type { RepositoryBinding } from "../visibility";
+import type { PageIndex } from "./keys";
 
 export interface Chrome {
   /** Provenance only: serving still requires fg's current public-visibility answer. */
   repository?: RepositoryBinding;
+  /** Missing only on legacy frames. The directory is never rendered into HTML. */
+  pageIndex?: PageIndex;
   slug: string;
   owner: string;
   name: string;

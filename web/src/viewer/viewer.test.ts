@@ -30,7 +30,7 @@ import {
   wholeTree,
 } from "./forge";
 import { type Commit, splitOn } from "./git";
-import { chromeKey, pageKey, repositoryScope } from "./keys";
+import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
 import { commitPage, diffSection, pageSources, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { Store } from "./store";
@@ -48,6 +48,25 @@ import {
 import worker from "../../worker.js";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+function dirKv(dir: string) {
+  const keyFile = (key: string) => join(dir, hash(key));
+  return {
+    async get(key: string) {
+      const f = keyFile(key);
+      return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : null;
+    },
+    async getWithMetadata(key: string) {
+      const f = keyFile(key);
+      if (!existsSync(f)) return { value: null, metadata: null };
+      const buf = readFileSync(f);
+      return {
+        value: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+        metadata: JSON.parse(readFileSync(`${f}.json`, "utf8")).metadata,
+      };
+    },
+  };
+}
 async function* chunks(parts: string[]) {
   for (const p of parts) yield bytes(p);
 }
@@ -960,6 +979,8 @@ describe("native Forge Source API viewer client", () => {
       await restore();
       writeFileSync(file + ".json", "{");
       await restore();
+      writeFileSync(file + ".json", JSON.stringify({ key, metadata: [] }));
+      await restore();
       writeFileSync(file + ".json", JSON.stringify({ key: "different", metadata: entry.metadata }));
       await restore();
       const same = new Store(state, target, 1);
@@ -1269,16 +1290,28 @@ describe("native Forge Source API viewer client", () => {
       const secondOut = join(dir, "second-output");
       const rerun = await runGen(["--config", nativeCfg, "--local", secondOut]);
       expect(rerun.exitCode).toBe(0);
-      expect(readdirSync(secondOut).sort()).toEqual(readdirSync(nativeOut).sort());
       const secondFrame = JSON.parse(readFileSync(join(secondOut, chromeName), "utf8"));
-      expect(secondFrame).toEqual({ ...frame, generatedAt: secondFrame.generatedAt });
-      const homeName = createHash("sha256").update(await pageKey(repositoryScope("demo", repositoryId), "")).digest("hex");
+      const scope = repositoryScope("demo", repositoryId);
+      const homeId = hash(await pageKey(scope, ""));
+      const address = (current: typeof frame, id: string) => `v:${scope}:${id}:${current.pageIndex.entries[id]}`;
+      const homeName = hash(address(frame, homeId));
+      const secondHome = hash(address(secondFrame, homeId));
+      expect(secondFrame).toEqual({
+        ...frame,
+        generatedAt: secondFrame.generatedAt,
+        pageIndex: { version: 1, entries: { ...frame.pageIndex.entries, [homeId]: secondFrame.pageIndex.entries[homeId] } },
+      });
+      expect(readdirSync(secondOut).sort()).toEqual(readdirSync(nativeOut).map(name => name.replace(homeName, secondHome)).sort());
+      const sidecar = (out: string, file: string) => JSON.parse(readFileSync(join(out, file + ".json"), "utf8"));
+      expect(sidecar(secondOut, secondHome)).toEqual({ ...sidecar(nativeOut, homeName), key: address(secondFrame, homeId) });
       const html = (out: string, file: string) => new TextDecoder().decode(Bun.gunzipSync(readFileSync(join(out, file))));
       const time = (iso: string) => date(Date.parse(iso) / 1000, false);
       expect(html(nativeOut, homeName)).toContain(time(frame.generatedAt));
-      expect(html(secondOut, homeName)).toEqual(html(nativeOut, homeName).replace(time(frame.generatedAt), time(secondFrame.generatedAt)));
+      expect(html(secondOut, secondHome)).toEqual(html(nativeOut, homeName).replace(time(frame.generatedAt), time(secondFrame.generatedAt)));
       for (const name of readdirSync(nativeOut)) {
-        if (name !== chromeName && name !== homeName) expect(readFileSync(join(secondOut, name))).toEqual(readFileSync(join(nativeOut, name)));
+        if (name !== chromeName && name !== homeName && name !== homeName + ".json") {
+          expect(readFileSync(join(secondOut, name))).toEqual(readFileSync(join(nativeOut, name)));
+        }
       }
       expect(listingHeads).toEqual([snap, snap, snap, snap]);
       const original = readFileSync(join(nativeOut, chromeName));
@@ -1295,8 +1328,8 @@ describe("native Forge Source API viewer client", () => {
 
       // A new issue changes rendered links even if every Git object stayed identical.
       const links = async (page: string) => {
-        const key = await pageKey(repositoryScope("demo", repositoryId), page);
-        const file = createHash("sha256").update(key).digest("hex");
+        const current = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+        const file = hash(address(current, hash(await pageKey(scope, page))));
         return html(nativeOut, file).split('href="/forge/demo/issues/7"').length - 1;
       };
       expect(await links("blob/README.md")).toBe(0);
@@ -1307,6 +1340,38 @@ describe("native Forge Source API viewer client", () => {
       expect(linked.exitCode).toBe(0);
       expect(await links("blob/README.md")).toBe(2);
       expect(await links("commit/" + tipOid)).toBe(1);
+
+      // Simulate an edge that still holds the first frame while all the later writes are visible.
+      const read = async (held: typeof frame, path: string) => {
+        const url = new URL("https://example.invalid/forge/demo/" + path);
+        const env = {
+          FORGE_TOKEN: "test-read-token",
+          FORGE_ORIGIN: frame.repository.origin,
+          FORGE_REPOSITORIES: { demo: { route: "/repo.git", repositoryId } },
+          PAGES: { ...dirKv(nativeOut), async get(key: string) {
+            return key === chromeKey("demo") ? held : dirKv(nativeOut).get(key);
+          } },
+        };
+        const response = await viewer(new Request(url), env, url);
+        return { status: response!.status, text: await response!.text() };
+      };
+      const later = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      const fresh = await read(later, "issues/7");
+      expect(fresh.status).toBe(200);
+      expect(fresh.text).toContain("Newly opened");
+      expect((await read(frame, "issues/7")).status).toBe(404);
+      const earlierList = await read(frame, "issues/");
+      expect(earlierList.status).toBe(200);
+      expect(earlierList.text).not.toContain("Newly opened");
+      expect((await read(later, "issues/")).text).toContain("Newly opened");
+      expect((await read(frame, "commit/" + tipOid)).text).not.toContain('href="/forge/demo/issues/7"');
+
+      issueVisible = false;
+      snap = "alg:1:" + "2".repeat(64);
+      expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
+      const removed = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      expect((await read(removed, "issues/7")).status).toBe(404);
+      expect(await read(later, "issues/7")).toEqual(fresh);
 
       // 2. A missing native endpoint refuses, including with the compatibility CLI flag.
       mode = "legacy404";
@@ -1675,25 +1740,6 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
     }
   }
 
-  function dirKv(dir: string) {
-    const keyFile = (key: string) => join(dir, createHash("sha256").update(key).digest("hex"));
-    return {
-      async get(key: string) {
-        const f = keyFile(key);
-        return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : null;
-      },
-      async getWithMetadata(key: string) {
-        const f = keyFile(key);
-        if (!existsSync(f)) return { value: null, metadata: null };
-        const buf = readFileSync(f);
-        return {
-          value: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
-          metadata: JSON.parse(readFileSync(`${f}.json`, "utf8")).metadata,
-        };
-      },
-    };
-  }
-
   test("permits valid public active and read_only owners and strips extra fields", async () => {
     for (const account_state of ["active", "read_only"] as const) {
       const payload = validPayload({ account_state, extra_private_field: USER_CANARY });
@@ -2033,6 +2079,150 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
 
     const rotatedOk = await requirePublicRepository(BINDING, TOKEN_NEW, { fetch: rotatingFetch, stage: "preflight" });
     expect(rotatedOk.visibility).toBe("public");
+  });
+
+  test("sharded frames isolate staged changes, authenticate every route and omit retired keys", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fg-frame-"));
+    const out = join(root, "pages");
+    const target = { kind: "dir", dir: out } as const;
+    const scope = repositoryScope("demo", REPO_ID);
+    const oid = "a".repeat(64);
+    const raw = { key: rawKey(scope, oid), value: bytes("original"), metadata: { b: 0 }, source: "raw" };
+    const home = { key: await pageKey(scope, ""), value: Bun.gzipSync("<b>First home</b>"), metadata: { t: "Home", b: "code" } };
+    const frame = {
+      repository: BINDING, slug: "demo", owner: "o", name: "demo", description: "desc", branch: "main",
+      tip: oid, generatedAt: "2026-12-14T00:00:00Z",
+      counts: { commits: 1, branches: 1, tags: 0, files: 1, issuesOpen: 0, issuesClosed: 0, pullsOpen: 0, pullsClosed: 0 },
+    };
+    const writeFrame = async (store: Store, pageIndex: unknown) => {
+      await store.flush();
+      await store.put({ key: chromeKey("demo"), value: bytes(JSON.stringify({ ...frame, pageIndex })) });
+      await store.close();
+    };
+    const kv = dirKv(out);
+    const read = async (path: string) => {
+      const url = new URL("https://example.invalid/forge/demo/" + path);
+      const response = await viewer(new Request(url), {
+        PAGES: kv, FORGE_ORIGIN: ORIGIN, FORGE_TOKEN: TOKEN_OLD,
+        FORGE_REPOSITORIES: { demo: { route: ROUTE, repositoryId: REPO_ID } },
+      }, url);
+      expect(response!.headers.get("cache-control")).toBe("no-store");
+      return { status: response!.status, body: await response!.text(), location: response!.headers.get("location") };
+    };
+    const rawUrl = "raw/" + oid + "/a.txt";
+    const denied = { status: 404, body: "Not found\n", location: null };
+    const origFetch = globalThis.fetch;
+    let probes = 0;
+    let denyAt = 0;
+    globalThis.fetch = (async () => Response.json(validPayload({ visibility: ++probes === denyAt ? "private" : "public" }))) as unknown as typeof fetch;
+    try {
+      const legacy = new Store(root, target, 1);
+      await legacy.put({ ...raw, value: bytes("legacy") });
+      await writeFrame(legacy, undefined);
+      expect((await read(rawUrl)).body).toBe("legacy");
+
+      const populate = async (store: Store, reverse: boolean) => {
+        store.beginPages(scope);
+        if (!store.current(raw.key, raw.source)) await store.put(raw);
+        await store.put(raw); // Two paths to the same blob must resolve identically.
+        await store.put(reverse ? { ...home, metadata: { b: "code", t: "Home" } } : home);
+        await store.put({ key: filesKey(scope), value: Bun.gzipSync('["a.txt"]') });
+        await store.put({ key: idsKey(scope, "aa"), value: bytes(JSON.stringify([oid])) });
+        for (let i = 1; i <= 150; i++) {
+          await store.put({ ...home, key: await pageKey(scope, "issues/" + (reverse ? 151 - i : i)) });
+        }
+        return store.sealPages();
+      };
+      const first = new Store(root, target, 1);
+      const index = await populate(first, false);
+      if (!("shards" in index)) throw new Error("Expected a sharded directory");
+      expect(Object.keys(index.shards).length).toBeGreaterThan(1);
+      await first.flush();
+      expect((await read(rawUrl)).body).toBe("legacy");
+      await writeFrame(first, index);
+      const initialHome = await read("");
+      expect(initialHome.body).toContain("First home");
+      expect(initialHome.body).not.toContain(index.shards[hash(home.key).slice(0, 2)]!);
+      expect((await read("issues/150")).body).toContain("First home");
+      expect((await read("_files.json")).body).toBe('["a.txt"]');
+      expect((await read("commit/aaaa")).location).toBe("https://example.invalid/forge/demo/commit/" + oid);
+      const original = await read(rawUrl);
+      expect(original.body).toBe("original");
+      denyAt = probes + 2;
+      expect(await read(rawUrl)).toEqual(denied);
+      expect(await read(rawUrl)).toEqual(original);
+
+      const same = new Store(root, target, 1);
+      expect(await populate(same, true)).toEqual(index);
+      await writeFrame(same, index);
+      expect(same.skipped).toBe(1);
+      expect(same.written).toEqual([]);
+
+      // A missing or altered shard, value or metadata cannot fall through to the legacy copy.
+      const id = hash(raw.key);
+      const shard = index.shards[id.slice(0, 2)]!;
+      const shardFile = join(out, hash(`i:${scope}:${shard}`));
+      const valid = readFileSync(shardFile, "utf8");
+      const file = join(out, hash(`v:${scope}:${id}:${JSON.parse(valid)[id]}`));
+      writeFileSync(shardFile, valid + " ");
+      expect(await read(rawUrl)).toEqual(denied);
+      writeFileSync(shardFile, valid);
+      writeFileSync(file, "modified");
+      expect(await read(rawUrl)).toEqual(denied);
+      writeFileSync(file, raw.value);
+      const sidecar = JSON.parse(readFileSync(file + ".json", "utf8"));
+      writeFileSync(file + ".json", JSON.stringify({ ...sidecar, metadata: { b: 1 } }));
+      expect(await read(rawUrl)).toEqual(denied);
+      rmSync(file);
+      expect(await read(rawUrl)).toEqual(denied);
+      writeFileSync(file, raw.value);
+      rmSync(shardFile);
+      expect(await read(rawUrl)).toEqual(denied);
+      const repair = new Store(root, target, 1);
+      expect(await populate(repair, false)).toEqual(index);
+      await writeFrame(repair, index);
+      expect(repair.written.sort()).toEqual([`i:${scope}:${id.slice(0, 2)}`, raw.key]);
+      expect(await read(rawUrl)).toEqual(original);
+      const conflicting = new Store(root, target, 1);
+      conflicting.beginPages(scope);
+      expect(conflicting.current(raw.key, raw.source)).toBe(true);
+      await expect(conflicting.put({ ...raw, value: bytes("different") })).rejects.toThrow("Conflicting values");
+
+      const stage = async (store: Store) => {
+        store.beginPages(scope);
+        await store.put({ ...home, value: Bun.gzipSync("<b>Replacement</b>") });
+        return store.sealPages();
+      };
+      const interrupted = new Store(root, target, 1, async stage => {
+        if (stage === "post_batch_commit") throw new Error("permit lost");
+      });
+      await stage(interrupted);
+      await expect(interrupted.flush()).rejects.toThrow("permit lost");
+      expect((await read("")).body).toContain("First home");
+      expect(await read(rawUrl)).toEqual(original);
+      const blockedFrame = join(out, hash(chromeKey("demo")) + ".next");
+      mkdirSync(blockedFrame);
+      const blocked = new Store(root, target, 1);
+      await expect(writeFrame(blocked, await stage(blocked))).rejects.toThrow(/directory|EISDIR/i);
+      expect((await read("")).body).toContain("First home");
+      expect(await read(rawUrl)).toEqual(original);
+      rmSync(blockedFrame, { recursive: true });
+      const retry = new Store(root, target, 1);
+      await writeFrame(retry, await stage(retry));
+      expect((await read("")).body).toContain("Replacement");
+      for (const path of [rawUrl, "commit/aaaa", "_files.json", "issues/150"]) {
+        const result = await read(path);
+        expect(result.status).toBe(404);
+        expect(result.body).toContain("<h1 class=\"h2\">Not found</h1>");
+      }
+      for (const bad of [null, { version: 2, entries: {} }, { version: 1, shards: {}, entries: {} }, { version: 1, entries: { [id]: "x" } }]) {
+        await writeFrame(new Store(root, target, 1), bad);
+        expect(await read(rawUrl)).toEqual(denied);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("anonymous HTTP observations stay byte-identical across missing, private, and all denied classes (no HTTP diagnostics)", async () => {

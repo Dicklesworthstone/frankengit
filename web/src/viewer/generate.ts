@@ -150,6 +150,7 @@ const store = await publicPageStore(
   local ? { kind: "dir", dir: resolve(local) } : { kind: "kv", namespaceId: cfg.namespaceId, cwd: resolve(import.meta.dir, "../..") },
   RENDER_VERSION,
 );
+store.beginPages(scope);
 const generatedAt = new Date().toISOString();
 const base = `/forge/${cfg.slug}`;
 
@@ -614,6 +615,7 @@ let chrome: Chrome;
 }
 
 // Publish the frame/provenance last, after every content batch and a fresh visibility decision.
+chrome.pageIndex = await store.sealPages();
 await store.flush();
 await requirePublicRepository(repository, readVisibilityToken(cfg.tokenFile), { stage: "final_frame" });
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
