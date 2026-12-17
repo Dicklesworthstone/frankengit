@@ -3,7 +3,7 @@
 // bounded diff section. Run: bun test src/viewer
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -27,6 +27,7 @@ import {
   readBlobs,
   reviewEntriesToFileDiffs,
   strToHex,
+  verifyTree,
   wholeTree,
 } from "./forge";
 import { type Commit, splitOn } from "./git";
@@ -49,6 +50,13 @@ import worker from "../../worker.js";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+function fixtureOid(kind: "commit" | "tree" | "blob", body: Uint8Array, format = "sha1") {
+  return createHash(format).update(Buffer.concat([bytes(`${kind} ${body.length}\0`), body])).digest("hex");
+}
+const fixtureBlob = (path_hex: string, text: string) => ({
+  path_hex, status: "ok", mode: "100644", size: Buffer.byteLength(text),
+  object_id: fixtureOid("blob", bytes(text)), content_base64: Buffer.from(text).toString("base64"),
+});
 function dirKv(dir: string) {
   const keyFile = (key: string) => join(dir, hash(key));
   return {
@@ -438,6 +446,9 @@ describe("native Forge Source API viewer client", () => {
       strToHex(
         `tree ${"a".repeat(40)}\n${parent ? `parent ${parent}\n` : ""}author Ada <a@b> 1700000000 +0000\ncommitter Ada <a@b> 1700000000 +0000\n\n${msg}\n`,
       );
+    const B = fixtureOid("commit", Buffer.from(commitRaw("first"), "hex"));
+    const C = fixtureOid("commit", Buffer.from(commitRaw("second", B), "hex"));
+    let historyFault = "";
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const path = url.slice(forge.url.length);
@@ -502,10 +513,10 @@ describe("native Forge Source API viewer client", () => {
             JSON.stringify({
               snapshot_token: "alg:1:" + "0".repeat(64),
               source_ref_tip: C,
-              commits: [{ object_id: C, body_hex: commitRaw("second", B) }],
-              next_cursor: "v1:cur2",
-              root_reached: false,
-              stop_reached: false,
+              commits: [{ object_id: C, body_hex: commitRaw("second", B) + (historyFault === "hex" ? "a" : "") }],
+              next_cursor: historyFault === "truncated" || body.get("stop_commit") === B ? null : "v1:cur2",
+              root_reached: historyFault === "truncated",
+              stop_reached: body.get("stop_commit") === B,
             }),
             { status: 200 },
           );
@@ -514,7 +525,9 @@ describe("native Forge Source API viewer client", () => {
           JSON.stringify({
             snapshot_token: "alg:1:" + "0".repeat(64),
             source_ref_tip: C,
-            commits: [{ object_id: B, body_hex: commitRaw("first") }],
+            commits: historyFault === "splice"
+              ? [{ object_id: C, body_hex: commitRaw("second", B) }]
+              : [{ object_id: B, body_hex: commitRaw("first") }],
             next_cursor: null,
             root_reached: true,
             stop_reached: false,
@@ -578,6 +591,13 @@ describe("native Forge Source API viewer client", () => {
       expect(diff.files[0]!.notDrawn).toContain("bounded line or byte limit");
       expect(detectObjectFormat(new Map([["refs/heads/main", "a".repeat(64)]]))).toBe("sha256");
       expect(seenCalls.length).toBe(8);
+      const history = { ref: "refs/heads/main", format: "sha1", expectedHead: wt.snapshotToken, expectedRefTip: C } as const;
+      for (const boundary of [{ stopCommit: B }, { maxTotal: 1 }, { stopWhenKnown: new Set([B]) }]) {
+        expect((await commitRange(forge, { ...history, ...boundary })).commits.map(c => c.oid)).toEqual([C]);
+      }
+      for (historyFault of ["splice", "hex", "truncated"]) {
+        await expect(commitRange(forge, history)).rejects.toThrow(/first-parent|hex|continuation/);
+      }
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -889,6 +909,17 @@ describe("native Forge Source API viewer client", () => {
         await expect(read(forge, params)).rejects.toThrow(/continuation|progress/);
         expect(calls).toBeLessThanOrEqual(4);
       }
+      const entry = { path_hex: strToHex("\uFEFFcafé"), mode: "100644", kind: "file", object_id: B, size: 7 };
+      const tree = { ...page, commit: A, root_tree: C, entries: [entry], next_after_path_hex: null };
+      calls = 0;
+      response = tree;
+      expect((await wholeTree(forge, params)).entries[0]!.path).toBe("\uFEFFcafé");
+      response = { ...tree, commit: B };
+      await expect(wholeTree(forge, params)).rejects.toThrow(/tree commit/);
+      response = { ...tree, entries: [{ ...entry, path_hex: "ff" }] };
+      await expect(wholeTree(forge, params)).rejects.toThrow(/tree path/);
+      response = { ...tree, entries: [{ ...entry, kind: "directory" }] };
+      await expect(wholeTree(forge, params)).rejects.toThrow(/tree entry/);
       calls = 0;
       const diff = () => pullDiff(forge, { number: 1, format: "sha1", expectedHead: head });
       status = 409;
@@ -925,7 +956,7 @@ describe("native Forge Source API viewer client", () => {
           source_ref_tip: A,
           next_index: fault === "skipped" ? 1 : null,
           ...(paths.length
-            ? { blobs: items.map(path_hex => ({ path_hex, status: "ok", content_base64: "eA==" })) }
+            ? { commit: A, total_bytes: items.length, blobs: items.map(path => fixtureBlob(path, "x")) }
             : { commits: items.map(commit => ({ commit, listed_only: false, too_many_paths: false, entries: [] })) }),
         });
       },
@@ -940,6 +971,76 @@ describe("native Forge Source API viewer client", () => {
         await expect(blobs()).rejects.toThrow(/snapshot|batch/);
         await expect(diffs()).rejects.toThrow(/snapshot|batch/);
       }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("tree verification checks nested entries in Git order for both object formats", () => {
+    for (const format of ["sha1", "sha256"] as const) {
+      const blob = fixtureOid("blob", bytes("value"), format);
+      const child = fixtureOid("tree", Buffer.concat([bytes("100755 run\0"), Buffer.from(blob, "hex")]), format);
+      // Directory a sorts after a.txt and before a0, irrespective of the display order.
+      const root = fixtureOid("tree", Buffer.concat([
+        bytes("100644 a.txt\0"), Buffer.from(blob, "hex"),
+        bytes("40000 a\0"), Buffer.from(child, "hex"),
+        bytes("120000 a0\0"), Buffer.from(blob, "hex"),
+      ]), format);
+      const dir = { path: "a", type: "tree" as const, mode: "040000", size: -1, oid: child };
+      const run = { path: "a/run", type: "blob" as const, mode: "100755", size: 5, oid: blob };
+      const file = { ...run, path: "a.txt", mode: "100644" };
+      const link = { ...run, path: "a0", mode: "120000" };
+      const index = new Map([dir, run, file, link].map(e => [e.path, e]));
+      const children = new Map([["", [dir, link, file]], ["a", [run]]]);
+      expect(() => verifyTree(format, root, index, children)).not.toThrow();
+      expect(children.get("")!.map(e => e.path)).toEqual(["a", "a0", "a.txt"]);
+      run.mode = "100644";
+      expect(() => verifyTree(format, root, index, children)).toThrow(/tree identity/);
+      run.mode = "100755";
+      children.set("", [dir, link]);
+      expect(() => verifyTree(format, root, index, children)).toThrow(/tree identity/);
+    }
+  });
+
+  test("batch bytes, encoding, counts, coordinates and size omissions must agree", async () => {
+    const head = "alg:2:" + "f".repeat(64);
+    const tip = "a".repeat(64);
+    const first = { ...fixtureBlob("61", "x"), object_id: fixtureOid("blob", bytes("x"), "sha256") };
+    const second = { ...first, path_hex: "62" };
+    const entry = { type: "blob" as const, mode: first.mode, size: first.size, oid: first.object_id, path: "a" };
+    const expectedEntries = new Map([["a", entry], ["b", { ...entry, path: "b" }]]);
+    const page = { snapshot_token: head, source_ref_tip: tip, commit: tip, next_index: null, total_bytes: 2, blobs: [first, second] };
+    let response: object = page;
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json(response) });
+    try {
+      const request = (maxTotalBytes = 2) => readBlobs({ url: server.url.origin, token: "" }, {
+        format: "sha256", ref: "refs/heads/main", paths: ["a", "b"], expectedHead: head,
+        expectedCommit: tip, expectedEntries, maxTotalBytes, maxBlobBytes: 2,
+      });
+      expect((await request()).size).toBe(2);
+      await expect(request(1)).rejects.toThrow(/budget/);
+      for (const patch of [
+        { content_base64: "eQ==" }, { content_base64: "eB==" }, { content_base64: "eA" },
+        { object_id: A }, { mode: "100755" }, { size: 2 }, { status: "too_large" },
+      ]) {
+        response = { ...page, blobs: [first, { ...second, ...patch }] };
+        await expect(request()).rejects.toThrow(/blob/);
+      }
+      for (const patch of [{ total_bytes: 1 }, { commit: "b".repeat(64) }]) {
+        response = { ...page, ...patch };
+        await expect(request()).rejects.toThrow(/blob/);
+      }
+      // The first item may exceed the aggregate budget and an oversized second item costs no payload bytes.
+      const oid = fixtureOid("blob", bytes("xx"), "sha256");
+      expectedEntries.set("a", { ...entry, oid, size: 2 });
+      expectedEntries.set("b", { ...entry, path: "b", oid: fixtureOid("blob", bytes("xxx"), "sha256"), size: 3 });
+      response = { ...page, blobs: [
+        { ...first, object_id: oid, size: 2, content_base64: "eHg=" },
+        { path_hex: "62", mode: "100644", object_id: expectedEntries.get("b")!.oid, size: 3, status: "too_large" },
+      ] };
+      const result = await request(1);
+      expect(new TextDecoder().decode(result.get("a")!)).toBe("xx");
+      expect(result.get("b")).toBeNull();
     } finally {
       server.stop(true);
     }
@@ -1049,6 +1150,7 @@ describe("native Forge Source API viewer client", () => {
     };
     let issueVisible = false;
     const readme = "See #7\n";
+    let fault = "";
 
     // A valid mirror is a trap: a missing native source API must refuse even when Git could read it.
     const workRepo = join(dir, "work");
@@ -1069,10 +1171,14 @@ describe("native Forge Source API viewer client", () => {
     };
     runGit(dir, ["init", "-b", "main", workRepo]);
     writeFileSync(join(workRepo, "README.md"), readme);
-    runGit(workRepo, ["add", "README.md"]);
+    // Put the oversized file in the actual Git tree so its commitment is independently checked.
+    writeFileSync(join(workRepo, "huge.jsonl"), "");
+    truncateSync(join(workRepo, "huge.jsonl"), 48_666_137);
+    runGit(workRepo, ["add", "README.md", "huge.jsonl"]);
     runGit(workRepo, ["commit", "-m", "Initial commit #7"]);
     const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
     const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
+    const hugeOid = runGit(workRepo, ["rev-parse", "HEAD:huge.jsonl"]);
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
     runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
 
@@ -1129,9 +1235,9 @@ describe("native Forge Source API viewer client", () => {
             snapshot_token: snap,
             source_ref_tip: tipOid,
             entries: [
-              { path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: blobOid, size: 7 },
+              { path_hex: strToHex("README.md"), mode: "100644", kind: "file", object_id: fault === "tree" ? hugeOid : blobOid, size: 7 },
               // Simulate asupersync's 48.6 MiB .beads/issues.jsonl (> RAW_MAX & > 16 MiB source/blob cap).
-              { path_hex: strToHex("huge.jsonl"), mode: "100644", kind: "file", object_id: "f".repeat(40), size: 48_666_137 },
+              { path_hex: strToHex("huge.jsonl"), mode: "100644", kind: "file", object_id: hugeOid, size: 48_666_137 },
             ],
             next_after_path_hex: null,
           });
@@ -1140,7 +1246,7 @@ describe("native Forge Source API viewer client", () => {
           return Response.json({
             snapshot_token: snap,
             source_ref_tip: tipOid,
-            commits: [{ object_id: tipOid, body_hex: strToHex(commitRaw) }],
+            commits: [{ object_id: tipOid, body_hex: strToHex(fault === "commit" ? commitRaw.replace("#7", "#8") : commitRaw) }],
             next_cursor: null,
             root_reached: true,
             stop_reached: false,
@@ -1179,13 +1285,11 @@ describe("native Forge Source API viewer client", () => {
             snapshot_token: snap,
             source_ref_tip: tipOid,
             next_index: null,
+            commit: tipOid,
+            total_bytes: 7,
             blobs: reqPaths.map((path_hex) => ({
-              path_hex,
-              status: "ok",
-              object_id: blobOid,
-              mode: "100644",
-              size: 7,
-              content_base64: Buffer.from(readme).toString("base64"),
+              ...fixtureBlob(path_hex, fault === "replacement" ? "See #8\n" : readme),
+              ...(fault === "bytes" ? { content_base64: Buffer.from("See #8\n").toString("base64") } : {}),
             })),
           });
         }
@@ -1315,6 +1419,13 @@ describe("native Forge Source API viewer client", () => {
       }
       expect(listingHeads).toEqual([snap, snap, snap, snap]);
       const original = readFileSync(join(nativeOut, chromeName));
+      for (fault of ["bytes", "replacement", "commit", "tree"]) {
+        const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
+        expect(refused.exitCode, fault).not.toBe(0);
+        expect(refused.stderr).toContain("Invalid forge page");
+        expect(readFileSync(join(nativeOut, chromeName))).toEqual(original);
+      }
+      fault = "";
       for (moved of ["/api/v1/issues", "/api/v1/pulls"]) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode).not.toBe(0);
@@ -1372,6 +1483,18 @@ describe("native Forge Source API viewer client", () => {
       const removed = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
       expect((await read(removed, "issues/7")).status).toBe(404);
       expect(await read(later, "issues/7")).toEqual(fresh);
+
+      // A version-5 preview could have internally consistent storage hashes over the wrong Git bytes.
+      const prior = new Store(join(dir, "state-native"), { kind: "dir", dir: nativeOut }, 5);
+      prior.beginPages(scope);
+      await prior.put({ key: rawKey(scope, blobOid), value: bytes("See #8\n"), metadata: { b: 0 }, source: "raw" });
+      const priorFrame = { ...removed, pageIndex: await prior.sealPages() };
+      await prior.close();
+      const rawPath = "raw/" + blobOid + "/README.md";
+      expect(await read(priorFrame, rawPath)).toEqual({ status: 200, text: "See #8\n" });
+      expect((await runGen(["--config", nativeCfg, "--local", nativeOut])).exitCode).toBe(0);
+      const repaired = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      expect(await read(repaired, rawPath)).toEqual({ status: 200, text: readme });
 
       // 2. A missing native endpoint refuses, including with the compatibility CLI flag.
       mode = "legacy404";
@@ -1444,13 +1567,9 @@ describe("native Forge Source API viewer client", () => {
       snapshot_token: "alg:2:00",
       source_ref_tip: tipOid,
       next_index: null,
-      blobs: [
-        {
-          path_hex: strToHex("a.txt"),
-          status: "ok",
-          content_base64: Buffer.from("hello-after-reset").toString("base64"),
-        },
-      ],
+      commit: tipOid,
+      total_bytes: 17,
+      blobs: [fixtureBlob(strToHex("a.txt"), "hello-after-reset")],
     });
 
     const listener = Bun.listen({
@@ -1553,19 +1672,18 @@ describe("native Forge Source API viewer client", () => {
           // Simulate a server byte-budget split after 100 blobs when >100 requested.
           const take = paths.length > 100 ? 100 : paths.length;
           const next_index = take < paths.length ? take : null;
+          const blobs = paths.slice(0, take).map((path_hex, idx) =>
+            path_hex === strToHex("oversized.bin")
+              ? { path_hex, status: "too_large", mode: "100644", object_id: A, size: 20_000_000 }
+              : fixtureBlob(path_hex, `content-${idx}-${path_hex}`),
+          );
           return Response.json({
             snapshot_token: "alg:2:00",
             source_ref_tip: "1".repeat(40),
             next_index,
-            blobs: paths.slice(0, take).map((path_hex, idx) =>
-              path_hex === strToHex("oversized.bin")
-                ? { path_hex, status: "too_large", size: 20_000_000 }
-                : {
-                    path_hex,
-                    status: "ok",
-                    content_base64: Buffer.from(`content-${idx}-${path_hex}`).toString("base64"),
-                  },
-            ),
+            commit: "1".repeat(40),
+            total_bytes: blobs.reduce((n, b) => n + (b.status === "ok" ? b.size : 0), 0),
+            blobs,
           });
         }
         if (p === "/api/v1/source/commit-diffs") {
@@ -2474,10 +2592,11 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
   test("generate.ts subprocess emits bounded redacted diagnostics across preflight, final_frame revocation, and fresh-permit recovery", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fg-t4u1-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
-    const tipOid = "a".repeat(40);
-    const blobOid = "b".repeat(40);
     const snap = "alg:1:" + "0".repeat(64);
-    const commitRaw = `tree ${"c".repeat(40)}\nauthor Ada <ada@example.test> 1700000000 +0000\ncommitter Ada <ada@example.test> 1700000000 +0000\n\nInitial\n`;
+    const blobOid = fixtureOid("blob", bytes("# Hello\n"));
+    const tree = fixtureOid("tree", Buffer.concat([bytes("100644 README.md\0"), Buffer.from(blobOid, "hex")]));
+    const commitRaw = `tree ${tree}\nauthor Ada <ada@example.test> 1700000000 +0000\ncommitter Ada <ada@example.test> 1700000000 +0000\n\nInitial\n`;
+    const tipOid = fixtureOid("commit", bytes(commitRaw));
 
     let visMode: "public" | "private" | "404" | "503" | "v2" = "public";
     let expectedToken = TOKEN_OLD;
@@ -2550,6 +2669,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
             snapshot_token: snap,
             source_ref_tip: tipOid,
             next_index: null,
+            commit: tipOid,
+            total_bytes: 8,
             blobs: form.getAll("path_hex").map((path_hex) => ({
               path_hex,
               status: "ok",

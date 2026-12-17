@@ -101,7 +101,7 @@ async function get(forge: Forge, path: string, accept = "application/json"): Pro
   }
 }
 
-class ForgePageError extends Error {
+export class ForgePageError extends Error {
   constructor(reason: string) {
     super(`Invalid forge page: ${reason}`);
     this.name = "ForgePageError";
@@ -407,8 +407,23 @@ export function observations(comments: readonly { actor: string; body: string }[
 
 export type ObjectFormat = "sha1" | "sha256";
 
-const utf8Text = new TextDecoder("utf-8", { fatal: false });
+// A UTF-8 BOM can be part of a Git filename. Preserve it across the byte-to-string round trip.
+const utf8Text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 const utf8Enc = new TextEncoder();
+
+function validOid(format: ObjectFormat, oid: string) {
+  return typeof oid === "string" && oid.length === (format === "sha1" ? 40 : 64) && /^[0-9a-f]+$/.test(oid) && !/^0+$/.test(oid);
+}
+
+function objectHash(format: ObjectFormat, kind: "tree" | "blob" | "commit", length: number) {
+  return createHash(format).update(`${kind} ${length}\0`);
+}
+
+function verifyObject(format: ObjectFormat, kind: "blob" | "commit", oid: string, body: Uint8Array) {
+  if (objectHash(format, kind, body.length).update(body).digest("hex") !== oid) {
+    throw new ForgePageError(`mismatched Git ${kind} identity`);
+  }
+}
 
 export function detectObjectFormat(refs: Map<string, string>): ObjectFormat {
   for (const oid of refs.values()) {
@@ -425,9 +440,8 @@ export function bytesToHex(bytes: Uint8Array): string {
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  return out;
+  if (typeof hex !== "string" || hex.length % 2 || /[^0-9a-f]/i.test(hex)) throw new ForgePageError("invalid hex bytes");
+  return Buffer.from(hex, "hex");
 }
 
 export function strToHex(text: string): string {
@@ -612,6 +626,34 @@ export async function resolveForgeRefs(
   return out;
 }
 
+const sourceKinds = new Map([
+  ["100644", "file"], ["100755", "executable"], ["120000", "symlink"], ["040000", "directory"], ["160000", "gitlink"],
+]);
+
+/** Check the complete listing against the tip commit, independently of display and pagination order. */
+export function verifyTree(
+  format: ObjectFormat,
+  root: string,
+  byPath: ReadonlyMap<string, TreeEntry>,
+  children: ReadonlyMap<string, readonly TreeEntry[]>,
+) {
+  const oidBytes = format === "sha1" ? 20 : 32;
+  for (const [dir, entries] of children) {
+    // Git compares raw basenames with a virtual slash for trees. The stored mode has no leading zero.
+    let length = 0;
+    const rows = entries.map(entry => {
+      const name = entry.path.slice(dir ? dir.length + 1 : 0);
+      const prefix = Buffer.from(`${entry.type === "tree" ? "40000" : entry.mode} ${name}\0`);
+      length += prefix.length + oidBytes;
+      return { prefix, order: Buffer.from(entry.type === "tree" ? name + "/" : name), oid: entry.oid };
+    });
+    rows.sort((a, b) => Buffer.compare(a.order, b.order));
+    const hash = objectHash(format, "tree", length);
+    for (const row of rows) hash.update(row.prefix).update(row.oid, "hex");
+    if (hash.digest("hex") !== (dir ? byPath.get(dir)?.oid : root)) throw new ForgePageError("mismatched Git tree identity");
+  }
+}
+
 /** Paginates `POST /api/v1/source/whole-tree` into the full `TreeEntry[]` list for a ref/commit. */
 export async function wholeTree(
   forge: Forge,
@@ -623,8 +665,9 @@ export async function wholeTree(
     atCommit?: string;
     limit?: number;
   },
-): Promise<{ snapshotToken: string; sourceRefTip: string; entries: TreeEntry[] }> {
+): Promise<{ snapshotToken: string; sourceRefTip: string; rootTree?: string; entries: TreeEntry[] }> {
   const entries: TreeEntry[] = [];
+  let rootTree: string | undefined;
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let afterPathHex: string | undefined;
@@ -634,6 +677,8 @@ export async function wholeTree(
     const page = await postFormJson<{
       snapshot_token: string;
       source_ref_tip: string;
+      commit?: string;
+      root_tree?: string;
       entries: { path_hex: string; mode: string; kind: string; object_id: string; size: number | null }[];
       next_after_path_hex: string | null;
     }>(forge, "/api/v1/source/whole-tree", {
@@ -648,21 +693,36 @@ export async function wholeTree(
     });
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
-    if (typeof sourceRefTip !== "string" || !sourceRefTip) throw new ForgePageError("missing source ref tip");
+    if (!validOid(params.format, sourceRefTip)) throw new ForgePageError("invalid source ref tip");
+    if (page.commit !== undefined && page.commit !== (params.atCommit ?? sourceRefTip)) throw new ForgePageError("mismatched tree commit");
+    if (page.root_tree !== undefined) {
+      rootTree ??= page.root_tree;
+      if (page.root_tree !== rootTree || !validOid(params.format, rootTree)) throw new ForgePageError("mismatched root tree");
+    }
+    if (page.entries.length > Number(limit)) throw new ForgePageError("tree page exceeded requested count");
     for (const e of page.entries) {
       const type: TreeEntry["type"] = e.kind === "directory" ? "tree" : e.kind === "gitlink" ? "commit" : "blob";
+      if (typeof e.path_hex !== "string" || e.path_hex.length > 2 * 4096) throw new ForgePageError("invalid tree path length");
+      const path = hexToStr(e.path_hex);
+      if (strToHex(path) !== e.path_hex || path.includes("\0") || path.split("/").some(p => !p || p === "." || p === "..")) {
+        throw new ForgePageError("invalid or unsupported non-UTF-8 tree path");
+      }
+      if (!validOid(params.format, e.object_id) || !sourceKinds.has(e.mode) || sourceKinds.get(e.mode) !== e.kind ||
+          (type === "blob" ? e.size === null || !Number.isSafeInteger(e.size) || e.size < 0 : e.size !== null)) {
+        throw new ForgePageError("invalid source tree entry");
+      }
       entries.push({
         mode: e.mode,
         type,
         oid: e.object_id,
         size: e.size === null ? -1 : e.size,
-        path: hexToStr(e.path_hex),
+        path,
       });
     }
     if (page.next_after_path_hex === null) break;
     afterPathHex = continuation(page.next_after_path_hex, paths);
   }
-  return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, entries };
+  return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, rootTree, entries };
 }
 
 const SERVER_MAX_LAST_CHANGES_TREE_ENTRIES = 500_000;
@@ -830,6 +890,7 @@ export async function commitRange(
   },
 ): Promise<{ snapshotToken: string; sourceRefTip: string; commits: Commit[] }> {
   const commits: Commit[] = [];
+  let expected: string | undefined;
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let cursor: string | undefined;
@@ -841,7 +902,9 @@ export async function commitRange(
     const page = await postFormJson<{
       snapshot_token: string;
       source_ref_tip: string;
+      start_commit?: string;
       commits: { object_id: string; body_hex: string }[];
+      next_commit?: string | null;
       next_cursor: string | null;
       root_reached: boolean;
       stop_reached: boolean;
@@ -856,16 +919,34 @@ export async function commitRange(
     });
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
-    if (typeof sourceRefTip !== "string" || !sourceRefTip) throw new ForgePageError("missing source ref tip");
-    let hitKnown = false;
+    if (!validOid(params.format, sourceRefTip)) throw new ForgePageError("invalid source ref tip");
+    if (!cursor) expected = sourceRefTip;
+    if (page.start_commit !== undefined && page.start_commit !== expected) throw new ForgePageError("mismatched history start");
+    if (page.commits.length > remaining) throw new ForgePageError("commit range exceeded requested count");
     for (const row of page.commits) {
-      if (params.stopWhenKnown?.has(row.object_id)) {
-        hitKnown = true;
-        break;
+      if (!expected || row.object_id !== expected || row.object_id === params.stopCommit) {
+        throw new ForgePageError("mismatched first-parent history");
       }
-      commits.push(parseCommitBody(row.object_id, hexToBytes(row.body_hex)));
+      if (params.stopWhenKnown?.has(row.object_id)) return { snapshotToken, sourceRefTip, commits };
+      const body = hexToBytes(row.body_hex);
+      verifyObject(params.format, "commit", expected, body);
+      const commit = parseCommitBody(expected, body);
+      if (!validOid(params.format, commit.tree) || commit.parents.some(p => !validOid(params.format, p))) {
+        throw new ForgePageError("invalid commit tree or parent");
+      }
+      commits.push(commit);
+      expected = commit.parents[0];
     }
-    if (hitKnown || page.root_reached || page.stop_reached) break;
+    const stopped = expected !== undefined && expected === params.stopCommit;
+    if (page.root_reached !== (expected === undefined) || page.stop_reached !== stopped ||
+        (page.next_commit !== undefined && page.next_commit !== (stopped ? null : expected ?? null))) {
+      throw new ForgePageError("inconsistent commit continuation");
+    }
+    if (page.root_reached || stopped) {
+      if (page.next_cursor !== null) throw new ForgePageError("unexpected terminal continuation");
+      break;
+    }
+    if (!page.commits.length) throw new ForgePageError("commit continuation made no progress");
     cursor = continuation(page.next_cursor, cursors);
   }
   return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, commits };
@@ -937,6 +1018,8 @@ export async function readBlobs(
   params: {
     ref: string;
     paths: readonly string[];
+    /** During generation the whole-tree listing is independently bound to the selected tip. */
+    expectedEntries?: ReadonlyMap<string, TreeEntry>;
     format: ObjectFormat;
     expectedHead: string;
     expectedCommit: string;
@@ -946,6 +1029,8 @@ export async function readBlobs(
 ): Promise<Map<string, Uint8Array | null>> {
   const out = new Map<string, Uint8Array | null>();
   if (params.paths.length === 0) return out;
+  const blobLimit = params.maxBlobBytes ?? 10 * 1024 * 1024;
+  const batchLimit = params.maxTotalBytes ?? 4 * 1024 * 1024;
   const refHex = strToHex(params.ref);
   for (let sliceStart = 0; sliceStart < params.paths.length; sliceStart += MAX_BATCH_BLOBS) {
     const slice = params.paths.slice(sliceStart, sliceStart + MAX_BATCH_BLOBS);
@@ -964,25 +1049,48 @@ export async function readBlobs(
       for (const path of paths) pairs.push(["path_hex", path]);
 
       const page = await postFormPairsJson<{
+        commit: string;
+        total_bytes: number;
         next_index: number | null;
         blobs: (
-          | { path_hex: string; status: "ok"; content_base64: string }
-          | { path_hex: string; status: "too_large"; size: number }
+          | { path_hex: string; status: "ok"; object_id: string; mode: string; size: number; content_base64: string }
+          | { path_hex: string; status: "too_large"; object_id: string; mode: string; size: number }
           | { path_hex: string; status: "not_found" | "not_a_blob" }
         )[];
       }>(forge, "/api/v1/source/blobs", pairs);
 
       checkBatch(paths, page.blobs.map(item => item.path_hex), page.next_index);
-      for (const item of page.blobs) {
+      if (page.commit !== params.expectedCommit) throw new ForgePageError("mismatched blob batch commit");
+      let total = 0;
+      for (const [index, item] of page.blobs.entries()) {
         const path = hexToStr(item.path_hex);
+        if (item.status !== "ok" && item.status !== "too_large") throw new ForgePageError("missing pinned blob");
+        if (!validOid(params.format, item.object_id) || !["100644", "100755", "120000"].includes(item.mode) ||
+            !Number.isSafeInteger(item.size) || item.size < 0 || (item.status === "too_large") !== (item.size > blobLimit)) {
+          throw new ForgePageError("invalid blob metadata");
+        }
+        if (params.expectedEntries) {
+          const expected = params.expectedEntries.get(path);
+          if (expected?.type !== "blob" || expected.oid !== item.object_id || expected.size !== item.size || expected.mode !== item.mode) {
+            throw new ForgePageError("mismatched blob coordinates");
+          }
+        }
         if (item.status === "ok") {
-          out.set(path, new Uint8Array(Buffer.from(item.content_base64, "base64")));
-        } else if (item.status === "too_large") {
-          out.set(path, null);
+          // The server permits one initial blob larger than the aggregate budget.
+          total += item.size;
+          if ((index > 0 && total > batchLimit) ||
+              typeof item.content_base64 !== "string" || item.content_base64.length !== 4 * Math.ceil(item.size / 3)) {
+            throw new ForgePageError("invalid blob length or batch budget");
+          }
+          const data = Buffer.from(item.content_base64, "base64");
+          if (data.length !== item.size || data.toString("base64") !== item.content_base64) throw new ForgePageError("invalid blob encoding");
+          verifyObject(params.format, "blob", item.object_id, data);
+          out.set(path, data);
         } else {
-          throw new Error(`forge /api/v1/source/blobs returned ${item.status} for pinned tip path ${path}`);
+          out.set(path, null);
         }
       }
+      if (page.total_bytes !== total) throw new ForgePageError("mismatched blob batch total");
       offset += page.blobs.length;
     }
   }

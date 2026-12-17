@@ -27,6 +27,7 @@ import {
   detectObjectFormat,
   type Forge,
   forgeLastChanges,
+  ForgePageError,
   issues as forgeIssues,
   pullDiff,
   pulls as forgePulls,
@@ -34,6 +35,7 @@ import {
   type Ref,
   resolveForgeRefs,
   type TreeEntry,
+  verifyTree,
   wholeTree,
 } from "./forge";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
@@ -64,8 +66,8 @@ import type { Chrome } from "./shell";
 import { generationRepository, publicPageStore } from "./publication";
 import { PublicRepositoryPermitError, requirePublicRepository } from "../visibility";
 
-/** Bump when a renderer change should re-render pages whose inputs did not change. */
-const RENDER_VERSION = 5;
+/** Re-read entries from before native object checks, including raw copies skipped by source. */
+const RENDER_VERSION = 6;
 /** Blobs up to this size get a raw copy (KV values may be 25 MiB). */
 const RAW_MAX = 10 * 1024 * 1024;
 
@@ -191,11 +193,14 @@ let chrome: Chrome;
   }
 
   const byPath = new Map(entries.map((e) => [e.path, e]));
+  if (byPath.size !== entries.length) throw new ForgePageError("duplicate tree path");
   const children = new Map<string, TreeEntry[]>([["", []]]);
   for (const e of entries) if (e.type === "tree") children.set(e.path, []);
   for (const e of entries) {
     const slash = e.path.lastIndexOf("/");
-    children.get(slash < 0 ? "" : e.path.slice(0, slash))!.push(e);
+    const siblings = children.get(slash < 0 ? "" : e.path.slice(0, slash));
+    if (!siblings) throw new ForgePageError("missing tree parent");
+    siblings.push(e);
   }
   const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
   for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -209,6 +214,9 @@ let chrome: Chrome;
       expectedHead: snapshotHead,
       expectedRefTip: tipRef.commit,
     });
+    const root = defaultRange.commits[0]?.tree;
+    if (!root || (treeData.rootTree !== undefined && treeData.rootTree !== root)) throw new ForgePageError("mismatched tip tree");
+    verifyTree(format, root, byPath, children);
     order = [];
     for (const c of defaultRange.commits) {
       commits.set(c.oid, c);
@@ -348,6 +356,7 @@ let chrome: Chrome;
       const fetched = await readBlobs(forge, {
         ref: tipRef.name,
         paths: [...uniqueReadmeEntries.keys()],
+        expectedEntries: byPath,
         format,
         expectedHead: snapshotHead,
         expectedCommit: tipRef.commit,
@@ -436,6 +445,7 @@ let chrome: Chrome;
             ? await readBlobs(forge, {
                 ref: tipRef.name,
                 paths: toFetch,
+                expectedEntries: byPath,
                 format,
                 expectedHead: snapshotHead,
                 expectedCommit: tipRef.commit,
