@@ -54,10 +54,14 @@ If an older store contains blocked SMTP relays, re-register each reported ID
 for its original recipient with a verified canonical host. Until all are fixed,
 route listing and dispatch remain unavailable.
 
+Dispatch starts each event with all active routes (maximum 32). --route-id
+limits fresh sends in this sweep. Other members remain pending until served.
+To resume an older single-route plan, use its original --route-id.
+
 Outbound notifications evaluate CURRENT canonical hidden-ref policy and recipient
 preferences before rendering. TLS transports (smtps://, https://) refuse with
 TlsTransportNotAdmitted until a pure-Rust TLS client is admitted; no plaintext fallback.
-Exit 0: all selected routes settled or no pending work; 1: pending retry/backoff; 2: refusal.";
+Exit 0: settled or no work. 1: pending routes or backoff. 2: refusal. 3: indeterminate delivery.";
 
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] {
@@ -465,12 +469,9 @@ fn run_dispatch(args: &[String]) -> Result<u8, String> {
 
     with_notification_node(&base, format, |node| {
         let store = node.notification_route_store()?;
-        let routes: Vec<_> = store
-            .list()?
-            .into_iter()
-            .filter(|r| r.active && route_filter.is_none_or(|id| r.id == id))
-            .collect();
-        if routes.is_empty() {
+        let routes: Vec<_> = store.list()?.into_iter().filter(|r| r.active).collect();
+        let selected = route_filter.and_then(|id| routes.iter().find(|r| r.id == id));
+        if routes.is_empty() || (route_filter.is_some() && selected.is_none()) {
             return Err("no active notification routes matched".into());
         }
 
@@ -500,6 +501,25 @@ fn run_dispatch(args: &[String]) -> Result<u8, String> {
                 break;
             }
             let key = entry.delivery_key();
+            // Older filtered sweeps could already have deferred a singleton.
+            // Only an authenticated plan can select that exact prior membership.
+            // The dispatcher rechecks the owner and every binding before I/O.
+            let members = if let Some(route) = selected
+                && routes.len() > 1
+                && entry.predecessor_effect_state_root().is_some()
+                && let Some(plan) = node
+                    .runtime()
+                    .block_on(node.read_forge_dispatch_in(&request, key, None))
+                    .map_err(|e| format!("cannot read canonical notification plan: {e}"))?
+                && matches!(plan.routes(), [only] if only.route.id == route.id.0)
+            {
+                std::slice::from_ref(route)
+            } else {
+                routes.as_slice()
+            };
+            if members.len() > fgit_admission::merge::native::dispatch::MAX_ROUTES {
+                return Err("too many active notification routes for canonical dispatch".into());
+            }
             let session = LoopbackReceiveSession::authenticated(
                 principal,
                 IdempotencyKey::new(
@@ -514,12 +534,13 @@ fn run_dispatch(args: &[String]) -> Result<u8, String> {
             };
             let report = node
                 .runtime()
-                .block_on(node.dispatch_notification_outbox_in(
+                .block_on(node.dispatch_notification_outbox_filtered_in(
                     &request,
                     &session,
                     key,
                     entry.destination(),
-                    routes.clone(),
+                    members.to_vec(),
+                    route_filter,
                     cfg,
                     Default::default(),
                     &current_unix_millis,

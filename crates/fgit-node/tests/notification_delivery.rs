@@ -584,6 +584,113 @@ fn publish_hidden_ref_policy(node_dir: &Path, rules: &[&[u8]]) {
 }
 
 #[test]
+fn notification_selection_preflights_then_defers_every_unscheduled_member() {
+    let root = TempRoot::new("selected");
+    let (mut node, _) = OneNode::init(root.node_config(GitHashAlgorithm::Sha256)).unwrap();
+    node.bring_into_service(HeadGeneration::FIRST).unwrap();
+    let request = node.outbox_delivery_context();
+    let (_, outcome) = node
+        .runtime()
+        .block_on(node.admit_issue_durable_in(
+            &request,
+            &session(ALICE, "selected-open"),
+            &IssueCommand {
+                number: IssueNumber::try_new(1).unwrap(),
+                expected_version: ExpectedVersion::NewStream,
+                action: IssueAction::Open {
+                    title: "Skip my own event".into(),
+                    body: "body".into(),
+                    labels: vec![],
+                },
+            },
+            Default::default(),
+        ))
+        .unwrap();
+    assert!(matches!(outcome.outcome, DecisionOutcome::Committed { .. }));
+    let page = node
+        .runtime()
+        .block_on(node.read_forge_outbox_snapshot_in(&request, 1, None))
+        .unwrap();
+    let entry = page.entries[0];
+    let server = LoopbackPushServer::start(vec![200]);
+    let route = |id| NotificationRouteRegistration {
+        id: NotificationRouteId(id),
+        recipient: ALICE,
+        channel: NotificationChannel::PushDigestHttp(
+            PushDigestConfig::new(
+                &server.url(),
+                SsrfPolicy::PERMISSIVE_FOR_TESTS,
+                WebhookSecret::new(vec![0x42; 32]).unwrap(),
+            )
+            .unwrap(),
+        ),
+        mode: NotificationDeliveryMode::PushDigest,
+        active: true,
+        retry_schedule: WebhookRetrySchedule::default(),
+    };
+    let dispatch = |context: &fgit_node::NodeRequestContext, routes, selected| {
+        node.runtime()
+            .block_on(node.dispatch_notification_outbox_filtered_in(
+                context,
+                &session(OPERATOR, "select-route"),
+                entry.delivery_key(),
+                entry.destination(),
+                routes,
+                Some(NotificationRouteId(selected)),
+                NotificationDispatchConfig {
+                    ssrf_policy: SsrfPolicy::PERMISSIVE_FOR_TESTS,
+                    ..Default::default()
+                },
+                Default::default(),
+                &|| Ok(1_700_000_000_000),
+            ))
+    };
+    let cancelled = node.outbox_delivery_context();
+    cancelled.cancel();
+    assert!(dispatch(&cancelled, vec![route(2), route(1)], 2).is_err());
+    assert!(dispatch(&request, vec![route(1), route(2)], 3).is_err());
+    assert!(dispatch(&request, vec![route(2), route(2)], 2).is_err());
+    assert!(dispatch(&request, (1..=33).map(route).collect(), 2).is_err());
+    let mut inactive = route(1);
+    inactive.active = false;
+    assert!(dispatch(&request, vec![inactive, route(2)], 2).is_err());
+    assert!(
+        node.runtime()
+            .block_on(node.read_forge_dispatch_in(
+                &request,
+                entry.delivery_key(),
+                Some(page.source_head),
+            ))
+            .unwrap()
+            .is_none()
+    );
+    let first = dispatch(&request, vec![route(2), route(1)], 2).unwrap();
+    assert_eq!(first.dispatch.sends, 1);
+    assert_eq!(first.observations[0].route_id, NotificationRouteId(2));
+    assert!(first.dispatch.effect.is_none());
+    let plan = first.dispatch.progress.routes();
+    assert_eq!(plan.len(), 2);
+    assert_eq!((plan[0].route.id, plan[1].route.id), (1, 2));
+    assert!(!plan[0].in_flight);
+    assert!(matches!(
+        plan[0].state,
+        fgit_node::webhook::ReconcileState::Pending { .. }
+    ));
+    let repeated = dispatch(&request, vec![route(1), route(2)], 2).unwrap();
+    assert_eq!(repeated.dispatch.sends, 0);
+    assert_eq!(repeated.dispatch.progress, first.dispatch.progress);
+    let last = dispatch(&request, vec![route(2), route(1)], 1).unwrap();
+    assert_eq!(last.dispatch.sends, 1);
+    assert_eq!(last.observations[0].route_id, NotificationRouteId(1));
+    assert_eq!(
+        last.dispatch.effect.unwrap().state(),
+        ObligationState::Acknowledged
+    );
+    assert_eq!(server.connection_count(), 0);
+    node.shutdown().unwrap();
+}
+
+#[test]
 fn loopback_authenticated_smtp_retry_idempotency_and_canonical_settlement_sha1_and_sha256() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let root = TempRoot::new("smtp-retry");

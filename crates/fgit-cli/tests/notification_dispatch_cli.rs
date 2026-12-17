@@ -38,7 +38,7 @@ struct CliFixture {
 }
 
 impl CliFixture {
-    fn new() -> Self {
+    fn new(format: GitHashAlgorithm) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fg-notif-cli-{}-{}",
             std::process::id(),
@@ -51,7 +51,7 @@ impl CliFixture {
             TenantId::from_hex(TENANT).unwrap(),
             RepositoryId::from_hex(REPO).unwrap(),
         )
-        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_object_format(format)
         .with_worker_threads(2);
         let (mut node, _) = OneNode::init(cfg).unwrap();
         node.bring_into_service(HeadGeneration::FIRST).unwrap();
@@ -140,6 +140,75 @@ impl CliFixture {
             .args(args)
             .output()
             .unwrap()
+    }
+
+    fn notification(&self, verb: &str, flags: &[&str], exit: i32) -> String {
+        let mut args = vec![
+            "notification",
+            verb,
+            self.node_dir.to_str().unwrap(),
+            TENANT,
+            REPO,
+            "--trusted-local",
+        ];
+        args.extend_from_slice(flags);
+        let output = self.fg(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{verb}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if exit == 2 {
+            assert!(output.stdout.is_empty());
+            return String::from_utf8(output.stderr).unwrap();
+        }
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn register_push(&self, id: &str, addr: SocketAddr) {
+        self.notification(
+            "register-push",
+            &[
+                "--id",
+                id,
+                "--recipient",
+                ALICE,
+                "--url",
+                &format!("http://{addr}/digest"),
+                "--secret",
+                &"42".repeat(32),
+                "--permissive-for-tests",
+            ],
+            0,
+        );
+    }
+
+    fn sweep(&self, format: &str, owner: &str, options: &[&str], exit: i32) -> String {
+        let mut flags = vec![
+            "--canonical-principal",
+            owner,
+            "--object-format",
+            format,
+            "--permissive-for-tests",
+        ];
+        flags.extend_from_slice(options);
+        self.notification("dispatch", &flags, exit)
+    }
+
+    fn receipt(&self, format: &str, exit: i32) -> String {
+        self.notification(
+            "receipt",
+            &[
+                "--delivery-id",
+                self.comment_key.as_str(),
+                "--destination",
+                self.destination.as_str(),
+                "--object-format",
+                format,
+            ],
+            exit,
+        )
     }
 }
 
@@ -256,9 +325,28 @@ impl MiniHttp {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = [0u8; 8192];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        // TCP can split a signed request between the headers and body.
+                        // Ignore the empty connection used to wake the listener on shutdown.
+                        let mut reader = BufReader::new((&stream).take(8192));
+                        let mut text = String::new();
+                        while let Ok(n) = reader.read_line(&mut text) {
+                            if n == 0 || text.ends_with("\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let Some(size) = text
+                            .lines()
+                            .find_map(|line| line.strip_prefix("Content-Length: "))
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .filter(|&n| n <= 8192 && text.ends_with("\r\n\r\n"))
+                        else {
+                            continue;
+                        };
+                        let mut body = vec![0; size];
+                        if reader.read_exact(&mut body).is_err() {
+                            continue;
+                        }
+                        text.push_str(std::str::from_utf8(&body).unwrap());
                         bodies_bg.lock().unwrap().push(text);
                         let _ = stream.write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -292,7 +380,7 @@ impl Drop for MiniHttp {
 
 #[test]
 fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallback() {
-    let fixture = CliFixture::new();
+    let fixture = CliFixture::new(GitHashAlgorithm::Sha1);
     let smtp = MiniSmtp::start();
     let http = MiniHttp::start();
     let storage = fixture.node_dir.to_str().unwrap();
@@ -506,4 +594,185 @@ fn notification_cli_registers_dispatches_settles_and_refuses_tls_without_fallbac
     );
     let rec_stdout = String::from_utf8_lossy(&rec.stdout);
     assert!(rec_stdout.contains("\"state\":\"Acknowledged\""));
+}
+
+#[test]
+fn filtered_notification_sweeps_resume_the_same_plan_across_processes() {
+    const FIRST: &[&str] = &["--route-id", "1"];
+    const SECOND: &[&str] = &["--route-id", "2"];
+    for (algorithm, format) in [
+        (GitHashAlgorithm::Sha1, "sha1"),
+        (GitHashAlgorithm::Sha256, "sha256"),
+    ] {
+        for limited_first in [false, true] {
+            let fixture = CliFixture::new(algorithm);
+            let smtp = MiniSmtp::start();
+            let http = MiniHttp::start();
+            fixture.register_push("2", http.addr);
+            fixture.notification(
+                "register-smtp",
+                &[
+                    "--id",
+                    "1",
+                    "--recipient",
+                    ALICE,
+                    "--relay",
+                    &format!("smtp://{}", smtp.addr),
+                    "--from",
+                    "notify@example.org",
+                    "--to",
+                    "alice@example.org",
+                    "--auth-user",
+                    "fg",
+                    "--auth-secret",
+                    "local-test-only",
+                    "--permissive-for-tests",
+                ],
+                0,
+            );
+            let missing = fixture.sweep(format, OPERATOR, &["--route-id", "3"], 2);
+            assert!(missing.contains("no active notification routes matched"));
+
+            // Two outbox entries. Alice's own open is suppressed and Bob's
+            // comment is sent. Never assume which delivery key sorts first.
+            if limited_first {
+                let first = fixture.sweep(format, OPERATOR, &["--max-deliveries", "1"], 1);
+                assert!(first.contains("\"attempts\":1"));
+                assert!(first.contains("\"canonical_settled\":false"));
+                assert!(http.bodies.lock().unwrap().is_empty());
+            }
+            let selected = fixture.sweep(format, OPERATOR, SECOND, 1);
+            assert_eq!(
+                selected.matches("\"canonical_settled\":false").count(),
+                if limited_first { 1 } else { 2 }
+            );
+            assert!(selected.contains("\"attempts\":2"));
+            assert_eq!(http.bodies.lock().unwrap().len(), 1);
+            if !limited_first {
+                assert!(smtp.bodies.lock().unwrap().is_empty());
+                assert!(
+                    fixture
+                        .receipt(format, 2)
+                        .contains("cannot read canonical notification receipt")
+                );
+                // Changing even the already delivered sibling cannot grant
+                // permission to finish the original plan with different inputs.
+                let other = MiniHttp::start();
+                fixture.register_push("2", other.addr);
+                assert!(
+                    fixture
+                        .sweep(format, OPERATOR, FIRST, 2)
+                        .contains("PublicationPolicyRefused")
+                );
+                assert!(other.bodies.lock().unwrap().is_empty());
+                fixture.register_push("2", http.addr);
+                assert!(
+                    fixture
+                        .sweep(format, BOB, FIRST, 2)
+                        .contains("PublicationPolicyRefused")
+                );
+                assert!(smtp.bodies.lock().unwrap().is_empty());
+            }
+            let repeat = fixture.sweep(format, OPERATOR, SECOND, 1);
+            assert!(repeat.contains("\"attempts\":0"));
+            assert!(!repeat.contains("\"canonical_settled\":true"));
+            let finish =
+                fixture.sweep(format, OPERATOR, if limited_first { &[] } else { FIRST }, 0);
+            assert!(finish.contains("\"canonical_settled\":true"));
+            assert!(finish.contains("\"pending_routes\":0"));
+            let receipt = fixture.receipt(format, 0);
+            assert!(receipt.contains("\"state\":\"Acknowledged\""));
+            assert!(
+                fixture
+                    .sweep(format, OPERATOR, &[], 0)
+                    .contains("\"attempts\":0")
+            );
+            assert_eq!(fixture.receipt(format, 0), receipt);
+            for bodies in [&http.bodies, &smtp.bodies] {
+                let captured = bodies.lock().unwrap();
+                assert_eq!(captured.len(), 1);
+                assert!(captured[0].contains("Live CLI comment delivered"));
+            }
+        }
+    }
+}
+
+#[test]
+fn filtered_notification_recovery_preserves_an_existing_single_route_claim() {
+    let fixture = CliFixture::new(GitHashAlgorithm::Sha1);
+    let original = MiniHttp::start();
+    let later = MiniHttp::start();
+    fixture.register_push("2", original.addr);
+    // Persist the same singleton plan a filtered worker could have started
+    // before upgrade. A zero send allowance only records the deferral.
+    let mut node = OneNode::open_existing(
+        NodeConfig::new(
+            fixture.node_dir.clone(),
+            TenantId::from_hex(TENANT).unwrap(),
+            RepositoryId::from_hex(REPO).unwrap(),
+        )
+        .with_object_format(GitHashAlgorithm::Sha1)
+        .with_worker_threads(2),
+    )
+    .unwrap();
+    node.bring_into_service_at_current_head().unwrap();
+    let request = node.outbox_delivery_context();
+    let entries = node
+        .runtime()
+        .block_on(node.read_forge_outbox_snapshot_in(&request, 100, None))
+        .unwrap()
+        .entries;
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        let report = node
+            .runtime()
+            .block_on(
+                node.dispatch_notification_outbox_in(
+                    &request,
+                    &LoopbackReceiveSession::authenticated(
+                        PrincipalId::from_hex(OPERATOR).unwrap(),
+                        IdempotencyKey::new(
+                            format!("canonical-notification/{}", entry.delivery_key().as_str())
+                                .into_bytes(),
+                        )
+                        .unwrap(),
+                    ),
+                    entry.delivery_key(),
+                    entry.destination(),
+                    node.notification_route_store().unwrap().list().unwrap(),
+                    fgit_node::notification_delivery::NotificationDispatchConfig {
+                        ssrf_policy: fgit_forge::webhook::SsrfPolicy::PERMISSIVE_FOR_TESTS,
+                        send_allowance: 0,
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    &|| Ok(1_700_000_000_000),
+                ),
+            )
+            .unwrap();
+        assert_eq!(report.dispatch.sends, 0);
+        assert!(report.dispatch.effect.is_none());
+    }
+    node.shutdown().unwrap();
+    fixture.register_push("1", later.addr);
+    for selection in [&[][..], &["--route-id", "1"][..]] {
+        assert!(
+            fixture
+                .sweep("sha1", OPERATOR, selection, 2)
+                .contains("PublicationPolicyRefused")
+        );
+    }
+    assert!(original.bodies.lock().unwrap().is_empty());
+    assert!(
+        fixture
+            .sweep("sha1", OPERATOR, &["--route-id", "2"], 0)
+            .contains("\"pending_routes\":0")
+    );
+    assert!(
+        fixture
+            .receipt("sha1", 0)
+            .contains("\"state\":\"Acknowledged\"")
+    );
+    assert_eq!(original.bodies.lock().unwrap().len(), 1);
+    assert!(later.bodies.lock().unwrap().is_empty());
 }

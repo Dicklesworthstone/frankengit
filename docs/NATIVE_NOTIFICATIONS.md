@@ -492,6 +492,28 @@ and exact `kind:23` selectors. They do not remove private entries while claiming
 to deliver the original immutable batch root. Existing public issue and PR
 event delivery remains governed by its own subscription and disclosure rules.
 
+## Trusted-local delivery sweeps
+
+The separate `fg notification dispatch` command starts a canonical delivery
+plan with every active notification route, up to 32 per event. Check
+`fg notification list` before dispatch. The first sweep fixes the plan even
+when you set a low `--max-deliveries` or select a single `--route-id`.
+Use `--destination` to restrict which outbox entries the sweep considers.
+
+For example, with active routes 1 and 2, `--route-id 2` schedules fresh sends
+only for route 2. A successful send leaves route 1 pending. Exit 1 and
+`canonical_settled: false` indicate unfinished work. Repeating the selection
+cannot resend a completed member. Run the next sweep with `--route-id 1` or
+omit the selector. Use the same canonical principal and route configuration.
+The dispatcher still reconciles uncertain sends across the plan. Exit 3
+reports an indeterminate result. Inspect terminal evidence with
+`fg notification receipt` after retirement.
+
+An older filtered dispatcher may have recorded a one-member plan. Resume it
+using that exact route ID and the original configuration. A later registration
+cannot add a recipient to an existing plan. This change cannot redeliver
+events retired by earlier versions.
+
 ## Validation scope and remaining work
 
 Checked-in tests cover native event identity and source reconstruction,

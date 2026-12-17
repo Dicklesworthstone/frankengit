@@ -83,6 +83,7 @@ struct NotificationDispatchTransport<'a, C> {
     destination: AsciiSlug,
     definitions: Vec<DispatchRoute>,
     routes: Vec<NotificationRouteRegistration>,
+    only_route: Option<NotificationRouteId>,
     dead_letters: NotificationDeadLetterQueue,
     ssrf_policy: SsrfPolicy,
     timeout: Duration,
@@ -106,6 +107,10 @@ where
 
     fn routes(&self) -> &[DispatchRoute] {
         &self.definitions
+    }
+
+    fn can_deliver(&self, route: u64) -> bool {
+        self.only_route.is_none_or(|selected| selected.0 == route)
     }
 
     async fn deliver<'a>(
@@ -357,6 +362,38 @@ impl OneNode {
     where
         N: Fn() -> Result<u64, RefusalCode> + Sync,
     {
+        self.dispatch_notification_outbox_filtered_in(
+            request,
+            session,
+            key,
+            destination,
+            routes,
+            None,
+            config,
+            limits,
+            now_millis,
+        )
+        .await
+    }
+
+    /// Submit the complete active route set, optionally scheduling fresh sends
+    /// for just one member. Unscheduled members keep their canonical state.
+    /// Recovery of uncertain sends and final settlement still cover the plan.
+    pub async fn dispatch_notification_outbox_filtered_in<N>(
+        &self,
+        request: &NodeRequestContext,
+        session: &LoopbackReceiveSession,
+        key: AsciiSlug,
+        destination: AsciiSlug,
+        routes: Vec<NotificationRouteRegistration>,
+        only_route: Option<NotificationRouteId>,
+        config: NotificationDispatchConfig,
+        limits: AdmissionLimits,
+        now_millis: &N,
+    ) -> Result<NotificationDispatchReport, NodeReceiveTransportRefusal>
+    where
+        N: Fn() -> Result<u64, RefusalCode> + Sync,
+    {
         if routes.is_empty() || routes.len() > fgit_admission::merge::native::dispatch::MAX_ROUTES {
             return Err(NodeReceiveTransportRefusal::Admission(Box::new(
                 fgit_admission::AdmissionError::AsyncProjectionUnavailable(
@@ -366,7 +403,9 @@ impl OneNode {
         }
         let mut ordered = routes;
         ordered.sort_by_key(|r| r.id);
-        if ordered.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        if ordered.windows(2).any(|pair| pair[0].id == pair[1].id)
+            || only_route.is_some_and(|id| !ordered.iter().any(|route| route.id == id))
+        {
             return Err(NodeReceiveTransportRefusal::Admission(Box::new(
                 fgit_admission::AdmissionError::AsyncProjectionUnavailable(
                     RefusalCode::PublicationPolicyRefused,
@@ -424,6 +463,7 @@ impl OneNode {
             destination,
             definitions,
             routes: ordered,
+            only_route,
             dead_letters,
             ssrf_policy: config.ssrf_policy,
             timeout: config.attempt_timeout,
