@@ -165,9 +165,12 @@ where
         };
         let cancelled = || projection.merge_checkpoint(cx).is_err();
 
-        // Repository ownership must exist at the exact same publication basis,
-        // and ONLY the canonical repository owner may change visibility or
-        // grant/revoke collaborators.
+        // Repository ownership must exist at the exact same publication basis.
+        // Only the canonical repository owner may change visibility or grant
+        // collaborators. For `RevokeCollaborator`, either the repository owner
+        // or a trusted-local operator (`OperatorAssertion`, bounded by
+        // canonical protection administrators when installed, used by
+        // `deprovision_principal_in`) may revoke a collaborator grant.
         let Some(ownership) = super::repository_ownership::read_snapshot_at(
             store,
             cx,
@@ -180,9 +183,22 @@ where
             return Err(ProjectionFailure::Refuse(RefusalCode::EvidenceInvalid).into());
         };
         if ev.actor != ownership.owner_principal {
-            return Err(
-                ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied).into(),
-            );
+            let operator_revoke_permitted =
+                matches!(
+                    (&ev.action, projection.admission_authentication()),
+                    (
+                        RepositoryAccessAction::RevokeCollaborator { .. },
+                        Some(crate::evidence::AdmissionAuthentication::OperatorAssertion),
+                    )
+                ) && super::protection::read_at(store, cx, basis, &cancelled)
+                    .await?
+                    .protection()
+                    .is_none_or(|policy| policy.administrators.contains(&ev.actor));
+            if !operator_revoke_permitted {
+                return Err(
+                    ProjectionFailure::Refuse(RefusalCode::ProtectedRefTransitionDenied).into(),
+                );
+            }
         }
 
         let previous = read_snapshot_from_roots(

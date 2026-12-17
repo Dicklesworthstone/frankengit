@@ -3135,7 +3135,46 @@ fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
     // =========================================================================
     // 5. Principal deprovisioning during wait_ms across BOTH canonical PAT AND
     //    file-based Read-collaborator credential (`AttenuatedGrant`) -> 401!
+    //    Also verifies operator ADMIN (!= owner ALICE) can revoke CAROL's
+    //    collaborator grants during deprovisioning while non-owner SetVisibility
+    //    remains strictly refused (`ProtectedRefTransitionDenied`).
     // =========================================================================
+    let id_req = id_node.request_context();
+    let (_, non_owner_vis) = id_node
+        .runtime()
+        .block_on(id_node.admit_repository_access_durable_in(
+            &id_req,
+            &op_session(ADMIN, "non-owner-admin-vis-must-refuse"),
+            &fgit_forge::event::repository_access::RepositoryAccessCommand {
+                repository_id: PRIVATE_REPO,
+                expected_version: ExpectedVersion::Exactly(
+                    id_node
+                        .runtime()
+                        .block_on(id_node.read_repository_access_in(&id_req, PRIVATE_REPO))
+                        .unwrap()
+                        .unwrap()
+                        .version,
+                ),
+                action: fgit_forge::event::repository_access::RepositoryAccessAction::SetVisibility {
+                    visibility: RepositoryVisibility::Public,
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(
+        matches!(
+            non_owner_vis.outcome,
+            DecisionOutcome::Refused {
+                code: fgit_types::RefusalCode::ProtectedRefTransitionDenied,
+                ..
+            }
+        ),
+        "non-owner operator SetVisibility must remain refused: {:?}",
+        non_owner_vis.outcome
+    );
+    drop(id_req);
+
     let (rx_pat, wait_pat) = spawn_wait_get(
         addr,
         format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
@@ -3166,6 +3205,20 @@ fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
         ))
         .unwrap();
     assert!(deprov.receipt.is_complete());
+    let revoked_collabs = deprov
+        .receipt
+        .revoked_credentials
+        .iter()
+        .filter(|e| {
+            e.kind
+                == fgit_forge::event::principal_lifecycle::DeprovisionedCredentialKind::RepositoryCollaborator
+        })
+        .count();
+    assert_eq!(
+        revoked_collabs, 2,
+        "operator deprovisioning must revoke Carol's collaborator grants on Alice's repos: {:?}",
+        deprov.receipt.revoked_credentials
+    );
     drop(id_req);
     open_issue(PRIVATE_ROUTE, 5, "wait-priv-5", "WAIT_DEPROV_PAT_SECRET");
     open_issue(FILE_WAIT_ROUTE, 2, "wait-file-2", "WAIT_DEPROV_FILE_SECRET");
