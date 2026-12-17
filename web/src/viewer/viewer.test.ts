@@ -866,6 +866,72 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("browse pages retry only the refused window and keep the selected tree and first-parent cursor", async () => {
+    const head = "alg:1:" + "a".repeat(64);
+    const body = (parent?: string) => `tree ${A}\n${parent ? `parent ${parent}\n` : ""}\nexample\n`;
+    const parent = fixtureOid("commit", bytes(body()));
+    const tip = fixtureOid("commit", bytes(body(parent)));
+    const params = { ref: "refs/heads/main", expectedHead: head, expectedRefTip: tip, format: "sha1", limit: 4 } as const;
+    const seen: [string | null, number][] = [];
+    let fault = "";
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const form = new URLSearchParams(await req.text());
+      const tree = new URL(req.url).pathname.endsWith("/whole-tree");
+      const cursor = form.get(tree ? "after_path_hex" : "cursor");
+      const limit = Number(form.get("limit"));
+      seen.push([cursor, limit]);
+      if (seen.length > 5 || form.get("expected_head") !== head || form.get("expected_ref_tip") !== tip ||
+          form.get("ref_hex") !== strToHex(params.ref) || req.headers.has("authorization")) return new Response(null, { status: 400 });
+      if (fault === "deny") return Response.json({ code: "unauthorized" }, { status: 401 });
+      if (fault === "unrelated") return Response.json({ code: "tree_depth_limit_exceeded" }, { status: 413 });
+      if (fault === "oversized") return new Response(" ".repeat(16 * 1024 * 1024 + 1));
+      if (cursor && (limit > 1 || fault === "single")) {
+        const code = !tree && limit === 4 ? "commit_metadata_bytes_limit_exceeded" : "resource_limit";
+        return Response.json({ code }, { status: 413 });
+      }
+      const base = { snapshot_token: cursor && fault === "head" ? "other" : head, source_ref_tip: tip };
+      if (tree) return Response.json({
+        ...base, root_tree: A, commit: tip, next_after_path_hex: cursor ? null : fault === "skip" ? "62" : "61",
+        entries: [{ path_hex: cursor && fault !== "repeat" ? "62" : "61", mode: "100644", kind: "file", object_id: B, size: 8 }],
+      });
+      const oid = cursor ? parent : tip;
+      const row = { object_id: oid, body_hex: strToHex(body(cursor ? undefined : parent)) };
+      return Response.json({
+        ...base, start_commit: oid, stop_reached: false, root_reached: !!cursor,
+        next_commit: cursor ? null : parent, next_cursor: cursor ? null : "older",
+        commits: cursor && fault === "over" ? [row, row] : [row],
+      });
+    } });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      expect((await wholeTree(forge, params)).entries.map(e => e.path)).toEqual(["a", "b"]);
+      expect(seen).toEqual([[null, 4], ["61", 4], ["61", 2], ["61", 1]]);
+      seen.length = 0;
+      expect((await commitRange(forge, params)).commits.map(c => c.oid)).toEqual([tip, parent]);
+      expect(seen).toEqual([[null, 4], ["older", 4], ["older", 2], ["older", 1]]);
+      for (const read of [wholeTree, commitRange]) {
+        for (fault of ["head", "deny", "single", "unrelated"]) {
+          seen.length = 0;
+          await expect(read(forge, params)).rejects.toThrow(fault === "head" ? /snapshot/ : fault === "deny" ? /401/ : /413/);
+          expect(seen.length).toBe(fault === "deny" || fault === "unrelated" ? 1 : 4);
+        }
+      }
+      for (fault of ["skip", "repeat"]) {
+        seen.length = 0;
+        await expect(wholeTree(forge, params)).rejects.toThrow(/continuation|order/);
+      }
+      seen.length = 0;
+      fault = "over";
+      await expect(commitRange(forge, params)).rejects.toThrow(/exceeded/);
+      seen.length = 0;
+      fault = "oversized";
+      await expect(wholeTree(forge, params)).rejects.toThrow(/oversized response/);
+      expect(seen).toHaveLength(1);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("forgeLastChanges keeps distinct history bytes separate even across the early stop boundary", async () => {
     const live = "same-\ufffd.txt";
     const snap = "alg:1:" + "8".repeat(64);
@@ -1525,10 +1591,42 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("nested blob names fit the encoded form and resume exactly after a native byte-budget stop", async () => {
+    const head = "alg:1:" + "c".repeat(64);
+    const params = { ref: "refs/heads/main", expectedHead: head, expectedCommit: A, format: "sha1" } as const;
+    const prefix = ("ü".repeat(96) + "/").repeat(20);
+    const paths = Array.from({ length: 41 }, (_, i) => prefix + i);
+    const received: string[] = [];
+    const sizes: number[] = [];
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const raw = await req.text();
+      const form = new URLSearchParams(raw);
+      const names = form.getAll("path_hex");
+      sizes.push(Buffer.byteLength(raw));
+      if (sizes.length > 3 || sizes.at(-1)! > 256 * 1024 || form.get("expected_head") !== head ||
+          form.get("expected_commit") !== A || !names.length) return new Response(null, { status: 401 });
+      const take = sizes.length === 1 ? 5 : names.length;
+      const blobs = names.slice(0, take).map(name => fixtureBlob(name, "x"));
+      received.push(...names.slice(0, take));
+      return Response.json({ snapshot_token: head, source_ref_tip: A, commit: A, total_bytes: take,
+        next_index: take < names.length ? take : null, blobs });
+    } });
+    try {
+      const result = await readBlobs({ url: server.url.origin, token: "" }, { ...params, paths });
+      expect(sizes).toHaveLength(3);
+      expect(received).toEqual(paths.map(strToHex));
+      expect([...result.keys()]).toEqual(paths);
+      expect([...result.values()].every(v => v?.length === 1 && v[0] === 120)).toBe(true);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("blob and diff batches must cover the requested prefix in order on the selected head", async () => {
     const head = "alg:1:" + "c".repeat(64);
     const params = { ref: "refs/heads/main", format: "sha1", expectedHead: head } as const;
     let fault = "";
+    const requests: string[][] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -1537,6 +1635,10 @@ describe("native Forge Source API viewer client", () => {
         const paths = form.getAll("path_hex");
         const commits = form.getAll("commit");
         const items = paths.length ? paths : commits;
+        requests.push([...items]);
+        if (fault.startsWith("size") && items.length > 1) return Response.json({ code: "resource_limit" }, { status: 413 });
+        if (fault === "size-over") items.push(paths.length ? "62" : B);
+        if (fault === "deny") return Response.json({ code: "unauthorized" }, { status: 401 });
         if (fault === "short") items.pop();
         if (fault === "order") items.reverse();
         return Response.json({
@@ -1564,6 +1666,22 @@ describe("native Forge Source API viewer client", () => {
       }
       fault = "splice";
       await expect(diffs()).rejects.toThrow(/commit comparison trees/);
+      requests.length = 0;
+      fault = "size";
+      expect([...(await blobs()).keys()]).toEqual(["a", "b"]);
+      expect((await diffs()).map(diff => diff.oid)).toEqual([A, B]);
+      expect(requests).toEqual([["61", "62"], ["61"], ["62"], [A, B], [A], [B]]);
+      requests.length = 0;
+      expect((await readBlobs(forge, { ...params, expectedCommit: A, paths: ["a", "b", "c", "d"] })).size).toBe(4);
+      expect(requests.map(items => items.length)).toEqual([4, 2, 1, 1, 1, 1]);
+      fault = "size-over";
+      await expect(blobs()).rejects.toThrow(/batch/);
+      await expect(diffs()).rejects.toThrow(/batch/);
+      requests.length = 0;
+      fault = "deny";
+      await expect(blobs()).rejects.toMatchObject({ status: 401 });
+      await expect(diffs()).rejects.toMatchObject({ status: 401 });
+      expect(requests).toEqual([["61", "62"], [A, B]]);
     } finally {
       server.stop(true);
     }
