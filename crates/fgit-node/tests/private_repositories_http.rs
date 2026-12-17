@@ -3517,7 +3517,7 @@ fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforc
     let file_bob_token = "b".repeat(64);
     let file_creds_path = dir.path().join("org_file.creds");
     let file_creds_body = format!(
-        "frankengit-http-credentials-v1 {} {} {}\n{} {} read issues-read issues-write\n{} {} read issues-read issues-write\n",
+        "frankengit-http-credentials-v1 {} {} {}\n{} {} read,issues-read,issues-write\n{} {} read,issues-read,issues-write\n",
         hex_bytes(TENANT.as_bytes()),
         hex_bytes(ORG_FILE_REPO.as_bytes()),
         hex_bytes(org_file_node.repository_incarnation_id().as_bytes()),

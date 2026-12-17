@@ -896,6 +896,8 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
     let k_alice = pubkey(0x52);
     let k_carol = pubkey(0x53);
     let k_dave = pubkey(0x54);
+    let k_eve = pubkey(0x55);
+    let eve = PrincipalId::from_bytes([0xE5; 16]);
 
     create_account_with_key(
         &id_node,
@@ -1044,26 +1046,69 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
         assert!(matches!(del_out.outcome, DecisionOutcome::Committed { .. }));
     }
 
+    // 1b. Also create outsider Eve whose principal is deprovisioned while still
+    //     holding an active SSH key on her Active account (exercising the exact
+    //     live-key private-access-before-deprovisioning order in account_records.rs).
+    let deprov_eve = id_node
+        .runtime()
+        .block_on(id_node.deprovision_principal_in(
+            &id_req,
+            &op_session(ADMIN, "deprov-eve-before-key"),
+            &DeprovisionPrincipalRequest {
+                target_principal: eve,
+                reason: "pre-deprovisioned outsider".to_owned(),
+                http_credentials_files: Vec::new(),
+                ssh_deploy_keys_files: Vec::new(),
+                target_repositories: Vec::new(),
+            },
+            limits,
+        ))
+        .expect("deprovision eve");
+    assert!(deprov_eve.receipt.containment_failures.is_empty());
+    create_account_with_key(
+        &id_node,
+        5,
+        eve,
+        AccountKind::Human,
+        AccountIdentityKey::OperatorHandle {
+            handle: "eve".to_owned(),
+        },
+        k_eve,
+        "eve",
+    );
+
     let priv_auth = CanonicalDeployKeyAuthorizer::for_node(&priv_node, None);
     let pub_auth = CanonicalDeployKeyAuthorizer::for_node(&pub_node, None);
 
-    // 1. Deleted outsider Dave on PRIVATE repo MUST return NoBindingForKey (matching ABSENT_REPO),
+    // 1. Deleted outsider Dave AND deprovisioned live-key outsider Eve on
+    //    PRIVATE repo MUST return NoBindingForKey (matching ABSENT_REPO),
     //    never Revoked (which would leak private repo existence!).
     for service in [SshGitService::UploadPack, SshGitService::ReceivePack] {
-        assert_eq!(
-            priv_auth.authorize_command_grant(&k_dave, REPO_SHARED, service),
-            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
-            "deleted outsider on private repo must match absent repo for {service:?}"
-        );
-        assert_eq!(
-            priv_auth.authorize_command_grant(&k_dave, ABSENT_REPO, service),
-            Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
-        );
+        for (label, key) in [("deleted Dave", &k_dave), ("deprovisioned Eve", &k_eve)] {
+            assert_eq!(
+                priv_auth.authorize_command_grant(key, REPO_SHARED, service),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey)),
+                "{label} on private repo must match absent repo for {service:?}"
+            );
+            assert_eq!(
+                priv_auth.authorize_command_grant(key, ABSENT_REPO, service),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
+            );
+        }
     }
 
-    // 2. Deleted outsider Dave on PUBLIC repo still fails closed with Revoked.
+    // 2. On PUBLIC repo:
+    //    - Deleted outsider Dave's SSH key was atomically revoked by
+    //      CommitDeletion, and unrelated accounts' revoked keys must return
+    //      NoBindingForKey so they never shadow a repo deploy key.
+    //    - Deprovisioned live-key outsider Eve (not DenyPrivate on Public repo)
+    //      still fails closed with Revoked!
     assert_eq!(
         pub_auth.authorize_command_grant(&k_dave, public_repo, SshGitService::UploadPack),
+        Err(AuthRefusal::DeployKey(DeployKeyRefusal::NoBindingForKey))
+    );
+    assert_eq!(
+        pub_auth.authorize_command_grant(&k_eve, public_repo, SshGitService::UploadPack),
         Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
     );
 
