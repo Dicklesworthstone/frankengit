@@ -321,48 +321,77 @@ impl Repository {
 
     /// Stages a worktree file into `.git/objects` and `.git/index` (`git add`).
     pub fn add_path(&self, rel: &RepoPath) -> Result<GitOid, PorcelainError> {
-        let wt = self.require_worktree()?;
-        rel.verify_no_symlink_prefix(wt)?;
-        let full = rel.join_under(wt);
-        let meta = fs::symlink_metadata(&full)
-            .map_err(|err| PorcelainError::io("stat worktree file for add", &err))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(PorcelainError::InvalidPath {
-                path: rel.as_str().to_owned(),
-                reason: "only regular files can be staged via add_path",
-            });
-        }
-        let body = crate::read_regular_file_bounded(
-            &full,
-            MAX_WORKTREE_FILE_BYTES,
-            "worktree_file_bytes",
-            "read worktree file",
-        )?;
-        let oid = self.objects().write_object(ObjectType::Blob, &body)?;
-        let mode = host_file_mode(&meta);
-        let entry = IndexEntry::new_statless(
-            rel.clone(),
-            oid,
-            mode,
-            u32::try_from(body.len()).unwrap_or(u32::MAX),
-        );
-        #[cfg(unix)]
-        let entry = entry.with_host_metadata(&meta);
+        let mut oids = self.add_paths(std::slice::from_ref(rel))?;
+        oids.pop().ok_or_else(|| PorcelainError::InvalidPath {
+            path: rel.as_str().to_owned(),
+            reason: "failed to stage worktree file",
+        })
+    }
 
+    /// Stages one or more worktree files into `.git/objects` and `.git/index`
+    /// atomically (`git add <paths...>`).
+    ///
+    /// Pre-validates every path (symlink prefixes, regular file type, size
+    /// bound) before mutating `.git/index`, and persists `.git/index` once so
+    /// a bad trailing path never leaves earlier paths half-staged.
+    pub fn add_paths(&self, rels: &[RepoPath]) -> Result<Vec<GitOid>, PorcelainError> {
+        let wt = self.require_worktree()?;
+        if rels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut validated = Vec::with_capacity(rels.len());
+        for rel in rels {
+            rel.verify_no_symlink_prefix(wt)?;
+            let full = rel.join_under(wt);
+            let meta = fs::symlink_metadata(&full)
+                .map_err(|err| PorcelainError::io("stat worktree file for add", &err))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(PorcelainError::InvalidPath {
+                    path: rel.as_str().to_owned(),
+                    reason: "only regular files can be staged via add_path",
+                });
+            }
+            let stat_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            if stat_len > MAX_WORKTREE_FILE_BYTES {
+                return Err(PorcelainError::ResourceLimit {
+                    resource: "worktree_file_bytes",
+                    limit: MAX_WORKTREE_FILE_BYTES,
+                    observed: stat_len,
+                });
+            }
+            validated.push((rel, full, meta));
+        }
+
+        let store = self.objects();
         let mut index = self.load_index()?;
-        index.upsert(entry)?;
+        let mut oids = Vec::with_capacity(validated.len());
+        for (rel, full, meta) in validated {
+            let body = crate::read_regular_file_bounded(
+                &full,
+                MAX_WORKTREE_FILE_BYTES,
+                "worktree_file_bytes",
+                "read worktree file",
+            )?;
+            let oid = store.write_object(ObjectType::Blob, &body)?;
+            let mode = host_file_mode(&meta);
+            let entry = IndexEntry::new_statless(
+                rel.clone(),
+                oid,
+                mode,
+                u32::try_from(body.len()).unwrap_or(u32::MAX),
+            );
+            #[cfg(unix)]
+            let entry = entry.with_host_metadata(&meta);
+            index.upsert(entry)?;
+            oids.push(oid);
+        }
         index.save_atomic(&self.git_dir)?;
-        Ok(oid)
+        Ok(oids)
     }
 
     /// Removes a path from `.git/index` without deleting the worktree file (`git rm --cached`).
     pub fn remove_cached(&self, rel: &RepoPath) -> Result<bool, PorcelainError> {
-        let mut index = self.load_index()?;
-        let removed = index.remove(rel);
-        if removed {
-            index.save_atomic(&self.git_dir)?;
-        }
-        Ok(removed)
+        Ok(self.remove_paths(std::slice::from_ref(rel), true)? > 0)
     }
 
     /// Removes a path from `.git/index` AND deletes it from the worktree (`git rm`).
@@ -371,33 +400,64 @@ impl Repository {
     /// symlink or non-regular entry, and NEVER deletes untracked files that are
     /// absent from `.git/index`.
     pub fn remove_path(&self, rel: &RepoPath) -> Result<bool, PorcelainError> {
-        let wt = self.require_worktree()?;
-        let mut index = self.load_index()?;
-        if index.get(rel).is_none() {
-            return Ok(false);
-        }
-        rel.verify_no_symlink_prefix(wt)?;
-        let full = rel.join_under(wt);
-        let should_unlink = match fs::symlink_metadata(&full) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(PorcelainError::InvalidPath {
-                        path: rel.as_str().to_owned(),
-                        reason: "refusing to remove symlink or non-regular worktree entry",
-                    });
-                }
-                true
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(PorcelainError::io("stat worktree file for rm", &err)),
+        Ok(self.remove_paths(std::slice::from_ref(rel), false)? > 0)
+    }
+
+    /// Removes one or more tracked paths from `.git/index` (and, when `cached`
+    /// is `false`, deletes their worktree files) atomically.
+    ///
+    /// Pre-validates every tracked path before mutating `.git/index` or
+    /// unlinking any worktree file so a symlink/non-regular trailing path never
+    /// deletes earlier paths. Deduplicates repeated path arguments and never
+    /// touches untracked files absent from `.git/index`.
+    pub fn remove_paths(&self, rels: &[RepoPath], cached: bool) -> Result<usize, PorcelainError> {
+        let wt = if cached {
+            None
+        } else {
+            Some(self.require_worktree()?)
         };
-        let removed = index.remove(rel);
-        if removed {
+        let mut index = self.load_index()?;
+        let mut seen = BTreeSet::new();
+        let mut tracked_rels = Vec::new();
+        let mut to_unlink = Vec::new();
+        for rel in rels {
+            if !seen.insert(rel) || !index.entries().iter().any(|e| e.path == *rel) {
+                continue;
+            }
+            if let Some(worktree) = wt {
+                rel.verify_no_symlink_prefix(worktree)?;
+                let full = rel.join_under(worktree);
+                match fs::symlink_metadata(&full) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(PorcelainError::InvalidPath {
+                                path: rel.as_str().to_owned(),
+                                reason: "refusing to remove symlink or non-regular worktree entry",
+                            });
+                        }
+                        to_unlink.push(full);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(PorcelainError::io("stat worktree file for rm", &err)),
+                }
+            }
+            tracked_rels.push(rel);
+        }
+
+        let mut removed = 0;
+        for rel in tracked_rels {
+            if index.remove(rel) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
             index.save_atomic(&self.git_dir)?;
-            if should_unlink {
-                fs::remove_file(&full)
-                    .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
-                prune_empty_parents(&full, wt);
+            if let Some(worktree) = wt {
+                for full in to_unlink {
+                    fs::remove_file(&full)
+                        .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+                    prune_empty_parents(&full, worktree);
+                }
             }
         }
         Ok(removed)

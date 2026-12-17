@@ -1388,3 +1388,137 @@ fn remove_path_and_checkout_protect_untracked_and_dirty_worktree_and_clone_branc
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_atomic_multi_path_add_rm_and_relative_remote_fetch_push() {
+    let root = scratch_dir("atomic-add-rm-and-rel-remote");
+    let bare = root.join("upstream.git");
+    let client = root.join("client");
+    let peer = root.join("peer");
+    let client_s = client.display().to_string();
+    let peer_s = peer.display().to_string();
+
+    let _ = Repository::init_bare(&bare, GitHashAlgorithm::Sha1, "main").unwrap();
+    let repo = Repository::init(&client, GitHashAlgorithm::Sha1, "main").unwrap();
+
+    // 1. Multi-path `git add good.txt missing.txt` must fail closed WITHOUT
+    //    staging `good.txt` into `.git/index`.
+    fs::write(client.join("good.txt"), b"good\n").unwrap();
+    assert!(
+        run_git_command(
+            &["-C", &client_s, "add", "good.txt", "missing.txt"],
+            HookPolicy::Disabled,
+        )
+        .is_err()
+    );
+    assert!(
+        repo.load_index().unwrap().entries().is_empty(),
+        "failed multi-path git add must leave index untouched"
+    );
+
+    // Valid multi-path `git add` stages all files in one atomic index write.
+    fs::write(client.join("other.txt"), b"other\n").unwrap();
+    fs::write(client.join("dup.txt"), b"dup\n").unwrap();
+    run_git_command(
+        &["-C", &client_s, "add", "good.txt", "other.txt", "dup.txt"],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(repo.load_index().unwrap().entries().len(), 3);
+
+    // 2. Multi-path `git rm good.txt other.txt` fails closed BEFORE mutating
+    //    `.git/index` or deleting `good.txt` when `other.txt` was replaced by
+    //    a directory on disk.
+    fs::remove_file(client.join("other.txt")).unwrap();
+    fs::create_dir_all(client.join("other.txt")).unwrap();
+    assert!(matches!(
+        run_git_command(
+            &["-C", &client_s, "rm", "good.txt", "other.txt"],
+            HookPolicy::Disabled,
+        ),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert!(
+        client.join("good.txt").exists(),
+        "failed multi-path git rm must not unlink earlier path"
+    );
+    assert!(
+        repo.load_index()
+            .unwrap()
+            .get(&RepoPath::try_new("good.txt").unwrap())
+            .is_some(),
+        "failed multi-path git rm must not mutate .git/index"
+    );
+    fs::remove_dir(client.join("other.txt")).unwrap();
+    fs::write(client.join("other.txt"), b"other\n").unwrap();
+
+    // Duplicate path arguments in `git rm dup.txt dup.txt` succeed cleanly.
+    run_git_command(
+        &["-C", &client_s, "rm", "dup.txt", "dup.txt"],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert!(!client.join("dup.txt").exists());
+    assert!(
+        repo.load_index()
+            .unwrap()
+            .get(&RepoPath::try_new("dup.txt").unwrap())
+            .is_none()
+    );
+
+    // 3. Relative local `remote.origin.url = ../upstream.git` works for BOTH
+    //    `git -C <repo> push` and `git -C <repo> fetch` regardless of process CWD.
+    run_git_command(
+        &[
+            "-C",
+            &client_s,
+            "-c",
+            "user.name=Rel Author",
+            "-c",
+            "user.email=rel@example.invalid",
+            "commit",
+            "-m",
+            "initial relative push",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    run_git_command(
+        &[
+            "-C",
+            &client_s,
+            "config",
+            "remote.origin.url",
+            "../upstream.git",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    let pushed = run_git_command(
+        &["-C", &client_s, "push", "origin", "main"],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(pushed.exit_code, 0);
+    let head_oid = repo.rev_parse("HEAD").unwrap();
+    assert!(pushed.stdout.contains(&head_oid.to_string()));
+
+    let peer_repo = Repository::init(&peer, GitHashAlgorithm::Sha1, "main").unwrap();
+    run_git_command(
+        &[
+            "-C",
+            &peer_s,
+            "config",
+            "remote.origin.url",
+            "../upstream.git",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    let fetched =
+        run_git_command(&["-C", &peer_s, "fetch", "origin"], HookPolicy::Disabled).unwrap();
+    assert_eq!(fetched.exit_code, 0);
+    assert_eq!(peer_repo.rev_parse("origin/main").unwrap(), head_oid);
+
+    let _ = fs::remove_dir_all(&root);
+}

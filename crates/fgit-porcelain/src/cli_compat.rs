@@ -269,10 +269,11 @@ fn execute_repo_command(
             })
         }
         GitCommand::Add { paths } => {
+            let mut rels = Vec::with_capacity(paths.len());
             for p in &paths {
-                let rel = RepoPath::try_new(p)?;
-                let _ = repo.add_path(&rel)?;
+                rels.push(RepoPath::try_new(p)?);
             }
+            let _ = repo.add_paths(&rels)?;
             Ok(GitCommandOutput {
                 exit_code: 0,
                 stdout: String::new(),
@@ -284,7 +285,7 @@ fn execute_repo_command(
             let mut rels = Vec::with_capacity(paths.len());
             for p in &paths {
                 let rel = RepoPath::try_new(p)?;
-                if index.get(&rel).is_none() {
+                if !index.entries().iter().any(|e| e.path == rel) {
                     return Err(PorcelainError::InvalidPath {
                         path: p.clone(),
                         reason: "pathspec did not match any tracked files",
@@ -292,13 +293,7 @@ fn execute_repo_command(
                 }
                 rels.push(rel);
             }
-            for rel in &rels {
-                if cached {
-                    let _ = repo.remove_cached(rel)?;
-                } else {
-                    let _ = repo.remove_path(rel)?;
-                }
-            }
+            let _ = repo.remove_paths(&rels, cached)?;
             Ok(GitCommandOutput {
                 exit_code: 0,
                 stdout: String::new(),
@@ -311,8 +306,8 @@ fn execute_repo_command(
             allow_empty,
         } => {
             let cfg = repo.load_config()?;
-            let author_sig = resolve_signature(author.as_deref(), &cfg, overrides)?;
-            let committer_sig = resolve_signature(None, &cfg, overrides)?;
+            let author_sig = resolve_signature(author.as_deref(), &cfg, overrides, true)?;
+            let committer_sig = resolve_signature(None, &cfg, overrides, false)?;
             let oid = repo.commit(&message, &author_sig, &committer_sig, allow_empty)?;
             Ok(GitCommandOutput {
                 exit_code: 0,
@@ -327,7 +322,7 @@ fn execute_repo_command(
                 .ok_or_else(|| PorcelainError::InvalidConfig {
                     detail: format!("remote '{remote}' has no configured url"),
                 })?;
-            let transport = LocalTransport::from_url(url)?;
+            let transport = open_local_remote(repo, url)?;
             let report = fetch_remote(repo, &transport, &remote)?;
             Ok(GitCommandOutput {
                 exit_code: 0,
@@ -352,7 +347,7 @@ fn execute_repo_command(
                 .ok_or_else(|| PorcelainError::InvalidConfig {
                     detail: format!("remote '{remote}' has no configured url"),
                 })?;
-            let transport = LocalTransport::from_url(url)?;
+            let transport = open_local_remote(repo, url)?;
             let updates = build_push_updates(repo, &remote, &refspecs, force, force_with_lease)?;
             let report = push_remote(repo, &transport, &remote, &updates)?;
             let mut stdout = String::new();
@@ -485,6 +480,15 @@ fn execute_repo_command(
     }
 }
 
+fn open_local_remote(repo: &Repository, url: &str) -> Result<LocalTransport, PorcelainError> {
+    if url.contains("://") || Path::new(url).is_absolute() {
+        LocalTransport::from_url(url)
+    } else {
+        let base = repo.worktree().unwrap_or_else(|| repo.git_dir());
+        LocalTransport::open(&base.join(url))
+    }
+}
+
 fn open_repo(global: &GitGlobalOptions, base_dir: &Path) -> Result<Repository, PorcelainError> {
     if let Some(git_dir) = &global.git_dir {
         let resolved_git = if git_dir.is_absolute() {
@@ -599,6 +603,7 @@ fn resolve_signature(
     explicit_author: Option<&str>,
     cfg: &crate::config::GitConfig,
     overrides: &[(String, String)],
+    is_author: bool,
 ) -> Result<Signature, PorcelainError> {
     let find_override = |key: &str| -> Option<&str> {
         overrides
@@ -607,7 +612,8 @@ fn resolve_signature(
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str())
     };
-    let (timestamp_secs, tz_offset) = resolve_commit_timestamp()?;
+    let (timestamp_secs, tz_offset) =
+        resolve_commit_timestamp_with(is_author, |var| std::env::var(var).ok())?;
     if let Some(raw) = explicit_author {
         let Some((name, rest)) = raw.split_once('<') else {
             return Err(PorcelainError::InvalidArguments {
@@ -635,9 +641,20 @@ fn resolve_signature(
     Ok(Signature::new(name, email, timestamp_secs, tz_offset))
 }
 
-fn resolve_commit_timestamp() -> Result<(i64, String), PorcelainError> {
-    for var in ["GIT_COMMITTER_DATE", "GIT_AUTHOR_DATE"] {
-        if let Ok(raw) = std::env::var(var) {
+fn resolve_commit_timestamp_with<F>(
+    is_author: bool,
+    lookup: F,
+) -> Result<(i64, String), PorcelainError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let vars = if is_author {
+        ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"]
+    } else {
+        ["GIT_COMMITTER_DATE", "GIT_AUTHOR_DATE"]
+    };
+    for var in vars {
+        if let Some(raw) = lookup(var) {
             let trimmed = raw.trim();
             let normalized = trimmed.strip_prefix('@').unwrap_or(trimmed);
             let mut parts = normalized.split_whitespace();
@@ -1072,5 +1089,46 @@ fn parse_checkout(args: &[&str]) -> Result<GitCommand, PorcelainError> {
         _ => Err(PorcelainError::UnsupportedCommand {
             detail: format!("unsupported checkout arguments: {args:?}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_timestamp_prefers_author_date_for_author_and_committer_date_for_committer() {
+        let lookup_both = |var: &str| match var {
+            "GIT_AUTHOR_DATE" => Some("@1700000111 -0500".to_owned()),
+            "GIT_COMMITTER_DATE" => Some("1700000222 +0200".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_commit_timestamp_with(true, lookup_both).expect("author timestamp"),
+            (1_700_000_111, "-0500".to_owned())
+        );
+        assert_eq!(
+            resolve_commit_timestamp_with(false, lookup_both).expect("committer timestamp"),
+            (1_700_000_222, "+0200".to_owned())
+        );
+
+        let lookup_only_author = |var: &str| match var {
+            "GIT_AUTHOR_DATE" => Some("1700000333".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_commit_timestamp_with(false, lookup_only_author)
+                .expect("committer falls back to author date"),
+            (1_700_000_333, "+0000".to_owned())
+        );
+
+        let lookup_bad = |var: &str| match var {
+            "GIT_AUTHOR_DATE" => Some("not-a-timestamp".to_owned()),
+            _ => None,
+        };
+        assert!(matches!(
+            resolve_commit_timestamp_with(true, lookup_bad),
+            Err(PorcelainError::InvalidArguments { .. })
+        ));
     }
 }
