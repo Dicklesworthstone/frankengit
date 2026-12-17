@@ -3,7 +3,10 @@
 //! retain their verified principal, sponsor and original request deadline.
 use super::issues::rendered;
 use super::mutations as common;
-use super::*;
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, decimal, decimal_schema, head, json, limit, object,
+    require_fields, schema, string, text,
+};
 use fgit_admission::merge::native::milestones::MilestoneSummary;
 use fgit_forge::event::milestone::{
     MilestoneAction, MilestoneCommand, MilestoneEdit, MilestoneState,
@@ -69,10 +72,15 @@ fn write_schema(name: &str) -> Value {
     }
     common::input_schema(fields, &required)
 }
-fn due(args: &Object) -> Result<Option<Option<u64>>, ToolError> {
+enum DueAtPatch {
+    Unchanged,
+    Clear,
+    Set(u64),
+}
+fn due(args: &Object) -> Result<DueAtPatch, ToolError> {
     match args.get("due_at") {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
+        None => Ok(DueAtPatch::Unchanged),
+        Some(Value::Null) => Ok(DueAtPatch::Clear),
         Some(value) => {
             let value = value
                 .text()
@@ -81,7 +89,7 @@ fn due(args: &Object) -> Result<Option<Option<u64>>, ToolError> {
             if value > 253402300799 {
                 return Err(ToolError::invalid("invalid_due_at"));
             }
-            Ok(Some(Some(value)))
+            Ok(DueAtPatch::Set(value))
         }
     }
 }
@@ -114,12 +122,19 @@ fn parse(name: &str, args: &Object) -> Result<MilestoneCommand, ToolError> {
         "frankengit_milestone_open" => MilestoneAction::Open {
             title: common::required(args, "title")?.to_owned(),
             body: common::body(args, "body")?.ok_or(ToolError::invalid("body_required"))?,
-            due_at: due(args)?.flatten(),
+            due_at: match due(args)? {
+                DueAtPatch::Set(value) => Some(value),
+                DueAtPatch::Unchanged | DueAtPatch::Clear => None,
+            },
         },
         "frankengit_milestone_edit" => MilestoneAction::Edit(MilestoneEdit {
             title: string(args, "title")?.map(str::to_owned),
             body: common::body(args, "body")?,
-            due_at: due(args)?,
+            due_at: match due(args)? {
+                DueAtPatch::Unchanged => None,
+                DueAtPatch::Clear => Some(None),
+                DueAtPatch::Set(value) => Some(Some(value)),
+            },
         }),
         "frankengit_milestone_close" => MilestoneAction::Close,
         "frankengit_milestone_reopen" => MilestoneAction::Reopen,

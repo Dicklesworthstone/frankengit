@@ -1,7 +1,14 @@
 //! Read-only construction for the exact canonical queue head. The native
 //! preparation API selects the queue and PR at one authenticated predecessor;
 //! this adapter never combines separate latest-state observations.
-use super::*;
+use super::{
+    AggregateVersion, CandidateBinding, GitHashAlgorithm, MergeCommitStyle, NodeTools, Object,
+    QUEUE_PREPARE, ReviewSubject, SUBJECT_FIELDS, ToolError, Value, binding, check_selection,
+    common, encoded_chunks, head_token, hex, invalid_report, json, merge_method_name, object,
+    permitted, prepare, raw_oid, require_fields, required, reviews, subject_fields, text,
+};
+#[cfg(test)]
+use super::{GitOid, MAX_BUNDLE_BYTES, PREPARE, chunks};
 use fgit_admission::merge::native::queue::{
     QueueCandidateLandingCommand, QueueSquashLandingCommand,
 };

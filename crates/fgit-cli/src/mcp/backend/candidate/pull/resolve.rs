@@ -4,7 +4,16 @@ mod input;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+#[cfg(test)]
+use super::NAME;
+use super::{
+    CHUNK_BYTES, CandidateBinding, GitHashAlgorithm, GitOid, INSPECT, MAX_BUNDLE_BYTES, MAX_CHUNKS,
+    MAX_TOOL_RESULT, MergeCommitStyle, NodeTools, Object, RESOLVE, SUBJECT_FIELDS, Selection,
+    ToolError, Value, candidate_arguments, check_oid, check_selection, chunks, head_token, hex,
+    hex_schema, inspect, invalid_report, json, merge_method_name, object, oid, oid_schema,
+    permitted, preparation_work_refusal, raw_oid, require_fields, required, reviews, selection,
+    string, subject_properties, text, text_schema, unhex,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::preparation::resolution::{
     ConflictResolution, ResolutionChoice, ResolutionError, ResolutionKind, ResolvedPath,
@@ -208,7 +217,7 @@ fn source_error(error: Option<&NodeWorkspaceRefusal>) -> ToolError {
     }
 }
 
-fn resolution_error(error: &ResolutionError) -> ToolError {
+const fn resolution_error(error: &ResolutionError) -> ToolError {
     match error {
         ResolutionError::Unresolved(_) => ToolError::failed("unresolved_conflicts"),
         ResolutionError::NonConflictPath(_) => {

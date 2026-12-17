@@ -7,7 +7,15 @@ mod output;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+#[cfg(test)]
+use super::{
+    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, OneNode, Options, agent, outcomes,
+    parse_head, tools_for_options,
+};
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, hex, json,
+    mutations, object, require_fields, string, text, unhex,
+};
 use fgit_forge::tags::{TagReadLimits, TagRefusal};
 use fgit_node::NodeWorkspaceRefusal;
 

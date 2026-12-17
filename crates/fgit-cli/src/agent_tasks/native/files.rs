@@ -211,7 +211,7 @@ pub(super) fn private_directory(metadata: &Metadata) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.is_dir() && metadata.mode() & 0o077 == 0 {
+        if metadata.is_dir() && metadata.mode().trailing_zeros() >= 6 {
             return Ok(());
         }
     }

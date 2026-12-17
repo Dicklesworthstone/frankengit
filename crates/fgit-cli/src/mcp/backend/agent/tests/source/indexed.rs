@@ -322,7 +322,7 @@ fn direct_index_handlers_require_an_active_live_source_request_before_parsing_or
         );
     }
     let mut request = backend.agent.as_mut().unwrap().response.take().unwrap();
-    request.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    request.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     request.constrain_deadline(Instant::now() + Duration::from_secs(300));
     backend.agent.as_mut().unwrap().request = Some(request);
     for (name, args) in queries() {
@@ -366,7 +366,7 @@ fn direct_index_handlers_require_an_active_live_source_request_before_parsing_or
 #[test]
 fn sponsored_persisted_read_modes_never_build_missing_indexes() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha256, false);
-    let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut backend = NodeTools::open(fixture.options).unwrap();
     let before = head_bytes(&backend);
     for _ in 0..2 {
         for (name, args) in queries() {

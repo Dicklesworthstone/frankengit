@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    ANNOTATE, CREATE, DELETE, MAX_RESULT_BYTES, Object, ToolError, Value, hex, input, json,
+    mutations, object, text,
+};
 use fgit_admission::AdmissionResult;
 use fgit_authority::{ExpectedOld, ProposedNew, RefCommand, TerminalOutcome};
 use fgit_crypto::{GitObjectKind, git_object_id};
@@ -13,7 +16,7 @@ fn checkpoint(live: &mut impl FnMut() -> bool) -> Result<(), ToolError> {
         Err(ToolError::failed("tag_read_cancelled"))
     }
 }
-fn invalid() -> ToolError {
+const fn invalid() -> ToolError {
     ToolError::failed("invalid_tag_report")
 }
 pub(super) fn bounded_inspection(fields: Object) -> Result<Value, ToolError> {

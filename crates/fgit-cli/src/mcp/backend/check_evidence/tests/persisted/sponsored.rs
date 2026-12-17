@@ -355,7 +355,7 @@ fn sponsored_check_evidence_preserves_original_response_reservation_and_active_o
         "agent_request_required"
     );
     let mut original = backend.agent.as_mut().unwrap().response.take().unwrap();
-    original.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    original.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     original.constrain_deadline(Instant::now() + Duration::from_secs(300));
     backend.agent.as_mut().unwrap().response = Some(original);
     assert!(backend.response_checkpoint(0).is_err());

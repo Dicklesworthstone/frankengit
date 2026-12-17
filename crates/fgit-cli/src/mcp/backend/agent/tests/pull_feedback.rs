@@ -314,7 +314,7 @@ fn feedback_requires_the_new_grant_and_retains_expiry_revocation_and_active_oper
         backend.agent.as_mut().unwrap().request = None;
         backend.call(checks::NAME, &query()).unwrap();
         let mut request = backend.agent.as_mut().unwrap().response.take().unwrap();
-        request.constrain_deadline(Instant::now() - Duration::from_secs(1));
+        request.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         backend.agent.as_mut().unwrap().request = Some(request);
         for handler in [pull_reviews::call, checks::call] {
             assert!(handler(&backend, &query()).is_err());

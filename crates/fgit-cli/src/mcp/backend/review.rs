@@ -8,7 +8,12 @@ pub(super) use pull_candidate::render as render_pull_candidate;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+#[cfg(test)]
+use super::{NodeConfig, OneNode, Options, head_token, parse_head};
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, decimal, head, hex, json,
+    object, require_fields, string, text, unhex,
+};
 use fgit_forge::review::{ComparisonMode, ReviewOptions, ReviewSelection, SourceReview};
 use fgit_forge::{AggregateVersion, PullRequestNumber};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName, RepositoryId};

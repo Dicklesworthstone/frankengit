@@ -60,7 +60,7 @@ fn initial_parser_requires_explicit_creation_without_synthetic_base_or_authority
     bad = args.clone();
     bad.insert("timestamp".into(), text("0"));
     assert!(parse(&bad).is_err());
-    bad = args.clone();
+    bad = args;
     bad.insert("expected_head".into(), text("not-a-head"));
     assert!(parse(&bad).is_err());
 }
@@ -69,7 +69,7 @@ fn initial_parser_requires_explicit_creation_without_synthetic_base_or_authority
 fn initial_byte_input_uses_the_existing_closed_chunk_and_metadata_bounds() {
     let mut args = arguments();
     args.remove("patch");
-    let bytes = [b'\xff', b'\r', b'\n'];
+    let bytes = *b"\xff\r\n";
     args.insert("patch_hex_chunks".into(), encoded_chunks(&bytes).unwrap());
     assert_eq!(parse(&args).unwrap().patch, bytes);
     args.insert("patch".into(), text(PATCH));

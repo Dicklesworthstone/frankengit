@@ -179,7 +179,7 @@ fn tag_arguments_cannot_smuggle_authority_names_domains_or_implicit_values() {
                 assert!(input::mutation(name, &bad, format).is_err());
             }
             for key in [
-                "".to_owned(),
+                String::new(),
                 "new key".into(),
                 "secret\n".into(),
                 "é".into(),
@@ -476,8 +476,7 @@ fn native_byte_budget_does_not_override_the_complete_hex_result_limit() {
             .iter()
             .map(|row| row.body.len())
             .sum::<usize>()
-            + 1
-            <= MAX_TOTAL_BYTES
+            < MAX_TOTAL_BYTES
     );
     let fields = output::inspection(format, &query, &report, &mut || true).unwrap();
     assert_eq!(

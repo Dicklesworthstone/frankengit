@@ -1,5 +1,13 @@
 //! One native batch scan, not repeated single-query calls with drifting roots.
-use super::*;
+use super::{
+    BATCH_NAME, GitHashAlgorithm, MAX_MATCHES, NodeTools, Object, RepositoryAuthorityHeadId,
+    RepositoryId, SearchCompletion, Selection, Tool, ToolError, Value, bounded_result,
+    completion_fields, hex, hex_schema, invalid_report, json, object, read_error, render_matches,
+    require_fields, scope, search_header, selection, text, unhex, validate_coordinates,
+    validate_work, work_fields,
+};
+#[cfg(test)]
+use super::{CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, GitOid, SourceMatch};
 use fgit_forge::source_search::batch::{
     MAX_BATCH_QUERIES, SourceQueryBatch, SourceSearchBatchReport,
 };

@@ -1,6 +1,12 @@
 //! Explicit publication of an independently inspected native linear series.
 //! The source-tip lease and the bundle's onto prerequisite have distinct roles.
-use super::*;
+use super::{
+    CHUNK_BYTES, ExpectedOld, GitHashAlgorithm, MAX_CHUNKS, NodeTools, Object, ProposedNew,
+    RefCommand, ToolError, Value, branch, bundle, common, json, object, oid, publication_receipt,
+    require_fields, text,
+};
+#[cfg(test)]
+use super::{MAX_BUNDLE_BYTES, hex};
 use fgit_types::{GitOid, MAX_REF_NAME_LEN, RefName};
 
 pub(super) const NAME: &str = "frankengit_source_publish_rebase";

@@ -124,7 +124,7 @@ impl Spec {
         }
     }
 
-    pub fn dispatch_before(&self) -> u64 {
+    pub const fn dispatch_before(&self) -> u64 {
         self.dispatch_before
     }
 
@@ -204,7 +204,7 @@ fn root(value: &str) -> Result<[u8; 32], String> {
 fn exact_hex(value: &str, minimum: usize, maximum: usize) -> Result<Vec<u8>, String> {
     if value.len() < minimum * 2
         || value.len() > maximum * 2
-        || value.len() % 2 != 0
+        || !value.len().is_multiple_of(2)
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -215,7 +215,9 @@ fn exact_hex(value: &str, minimum: usize, maximum: usize) -> Result<Vec<u8>, Str
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |byte| {
                 if byte <= b'9' {

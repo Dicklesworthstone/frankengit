@@ -1,6 +1,11 @@
 //! Advisory first-parent co-change evidence behind the existing history grant.
 //! Current-source/path-scoped credentials cannot widen into historical reads.
-use super::*;
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, hex, json, object,
+    require_fields, string, text, unhex,
+};
+#[cfg(test)]
+use super::{head_token, parse_head};
 use fgit_forge::history::HistoryError;
 use fgit_forge::history::related::{PROFILE, RelatedOptions, RelatedReport};
 use fgit_types::{GitHashAlgorithm, GitOid, RefName};

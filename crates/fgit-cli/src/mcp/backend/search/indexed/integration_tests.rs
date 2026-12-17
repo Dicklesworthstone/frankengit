@@ -73,9 +73,12 @@ fn seeded_with_profile(
         (profile == LexicalTokenProfile::UnicodeWordV1)
             .then_some(("src/İstanbul.rs", "İSTANBUL 東京 naïve")),
     ) {
-        patch.push_str(&format!(
-            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{bytes}\n"
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut patch,
+            format_args!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+{bytes}\n"
+            ),
+        );
     }
     let metadata = MergeMetadata {
         author: "Index <index@example.invalid>".into(),

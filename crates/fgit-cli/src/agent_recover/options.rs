@@ -7,7 +7,7 @@ use fgit_types::{GitHashAlgorithm, PrincipalId, RepositoryId, TenantId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub(crate) struct Options {
+pub struct Options {
     pub storage: PathBuf,
     pub tenant: TenantId,
     pub repository: RepositoryId,
@@ -25,7 +25,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     parse_with_usage(args, USAGE)
 }
 
-pub(crate) fn parse_with_usage(args: &[String], usage: &str) -> Result<Options, String> {
+pub fn parse_with_usage(args: &[String], usage: &str) -> Result<Options, String> {
     if args.len() < 4
         || args.len() > 23
         || args.iter().any(|arg| arg.len() > 4096)

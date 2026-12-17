@@ -1,7 +1,16 @@
 //! Inspect the actual uploaded candidate before any review or merge.
 //! Native selection, closure checking and comparison own the evidence; this
 //! adapter supplies no new object store, admission path or approval authority.
-use super::*;
+#[cfg(test)]
+use super::{CHUNK_BYTES, MAX_CHUNKS, NAME, PREPARE};
+use super::{
+    CandidateBinding, GitHashAlgorithm, GitOid, INSPECT, MAX_COMMIT_BYTES, MAX_TOOL_RESULT,
+    MergeCommitStyle, NodeTools, Object, ReviewSubject, SUBJECT_FIELDS, Selection, ToolError,
+    Value, binding, candidate_arguments, check_oid, check_selection, chunk_schema, chunks,
+    commit_fields, head_token, hex, invalid_report, json, object, oid_schema, permitted,
+    publication_arguments, raw_oid, require_fields, required, reviews, selection, string,
+    subject_fields, subject_properties, text, unhex,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::review::{ComparisonMode, ReviewOptions};
 use fgit_node::NativeMergeMethod;

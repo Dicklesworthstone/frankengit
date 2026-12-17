@@ -476,7 +476,7 @@ fn source_publication_direct_handler_retains_operation_key_and_original_deadline
     );
     backend.agent.as_mut().unwrap().request = None;
     let mut expired = reservation(&backend, SOURCE_PUBLISH, RETRY);
-    expired.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    expired.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     expired.constrain_deadline(Instant::now() + Duration::from_secs(300));
     backend.agent.as_mut().unwrap().request = Some(expired);
     assert!(!backend.command_context().is_live());

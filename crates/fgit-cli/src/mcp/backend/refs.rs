@@ -4,7 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::*;
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, hex, json, object,
+    parse_head, require_fields, string, text, unhex,
+};
 use fgit_node::NodeWorkspaceRefusal;
 use fgit_types::RefName;
 

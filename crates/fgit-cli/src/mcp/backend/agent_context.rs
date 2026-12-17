@@ -1,7 +1,9 @@
 //! Authenticated read-only ContextPackets through the same native endpoint as HTTP.
 //! Sponsorship comes from the launch profile or its verified agent credential;
 //! client text supplies only selectors and finite bounds.
-use super::*;
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, hex, json, object, retrieval, string, text,
+};
 use fgit_node::source_retrieval::agent_context::document::{MCP_AGENT_PROFILE, PROFILE};
 use fgit_node::source_retrieval::authorization::SourceReadContext;
 use fgit_node::source_retrieval::context::ranked;

@@ -1,6 +1,12 @@
 //! Canonical issue discovery under the same launch/credential grant as reads.
 //! The forge engine owns snapshot pinning, candidate cursors and bounded work.
-use super::*;
+#[cfg(test)]
+use super::{IssueAction, IssueNumber, NodeConfig, OneNode, Options, head_token};
+use super::{
+    IssueReadRefusal, IssueState, NodeTools, Object, Tool, ToolError, Value, decimal, head,
+    issue_error, json, labels, limit, object, optional, rendered, require_fields, schema, snapshot,
+    string, text,
+};
 use fgit_forge::MilestoneNumber;
 use fgit_forge::event::issue::{
     AssigneeFilter, CompiledIssueQuery, IssueQuery, MAX_LABEL_BYTES, MAX_LABELS, MilestoneFilter,

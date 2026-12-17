@@ -1,7 +1,10 @@
 //! Standalone object-closure proofs under an independently supplied head and
 //! exact native Git object identity. Content and current reachability are not
 //! implied by membership in the selected cumulative admitted closure.
-use super::*;
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, head_token, hex,
+    json, object, require_fields, string, text,
+};
 use fgit_types::{GitHashAlgorithm, GitOid};
 use fgit_verified_read::{
     VerifiedReadConfiguration, VerifiedReadEnvelopeV2, encode_verified_read_envelope_v2,

@@ -250,7 +250,7 @@ fn every_page_and_byte_ceiling_has_an_accepted_boundary_twin() {
     assert!(parse(&args).is_err());
     args.insert(
         "terms_hex".into(),
-        Value::Array(vec![text(hex(&vec![b'x'; 129]))]),
+        Value::Array(vec![text(hex(&[b'x'; 129]))]),
     );
     assert!(parse(&args).is_err());
     let reference = format!("refs/heads/{}", "x".repeat(1024 - "refs/heads/".len()));
@@ -267,7 +267,7 @@ fn every_page_and_byte_ceiling_has_an_accepted_boundary_twin() {
     );
     assert!(parse(&args).is_ok());
     let prefixes = array_mut(args.get_mut("path_prefixes_hex").unwrap());
-    prefixes[0] = text(hex(&vec![b'x'; 65]));
+    prefixes[0] = text(hex(&[b'x'; 65]));
     assert_eq!(parse(&args).unwrap_err().code, "invalid_search_scope");
 }
 

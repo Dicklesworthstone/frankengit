@@ -21,7 +21,7 @@ fn sponsored_symlink_candidates_preserve_inert_targets_and_inspectable_handoff()
         let fixture = CandidateFixture::new(format);
         let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
         let before = authority(&backend);
-        let mut server = Server::new(&mut backend).unwrap();
+        let mut server = Server::new(&backend).unwrap();
         server.receive(&mut backend, br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"symlink-candidate-agent","version":"1"}}}"#).unwrap();
         server.receive(
             &mut backend,

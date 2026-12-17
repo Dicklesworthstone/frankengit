@@ -287,16 +287,16 @@ pub(in crate::agent_tasks::native::patch) struct RetainedCheck<'a> {
 }
 
 impl<'a> RetainedCheck<'a> {
-    pub(in crate::agent_tasks::native::patch) fn candidate(&self) -> &RetainedCandidate<'a> {
+    pub(in crate::agent_tasks::native::patch) const fn candidate(&self) -> &RetainedCandidate<'a> {
         &self.candidate
     }
-    pub(in crate::agent_tasks::native::patch) fn receipt_sha256(&self) -> [u8; 32] {
+    pub(in crate::agent_tasks::native::patch) const fn receipt_sha256(&self) -> [u8; 32] {
         self.receipt_sha256
     }
-    pub(in crate::agent_tasks::native::patch) fn succeeded(&self) -> bool {
+    pub(in crate::agent_tasks::native::patch) const fn succeeded(&self) -> bool {
         self.succeeded
     }
-    pub(in crate::agent_tasks::native::patch) fn requires_containment(&self) -> bool {
+    pub(in crate::agent_tasks::native::patch) const fn requires_containment(&self) -> bool {
         self.requires_containment
     }
 }
@@ -784,13 +784,7 @@ fn finish(
         } else {
             "check_failed"
         },
-        if containment {
-            4
-        } else if green {
-            0
-        } else {
-            1
-        },
+        if containment { 4 } else { u8::from(!green) },
     );
 }
 

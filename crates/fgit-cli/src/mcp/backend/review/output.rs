@@ -1,5 +1,8 @@
 //! Validate the complete native result before encoding any source bytes.
-use super::*;
+use super::{
+    ComparisonMode, GitHashAlgorithm, Object, Query, RepositoryId, ReviewSelection, SourceReview,
+    ToolError, Value, hex, json, object, text,
+};
 use fgit_forge::review::{ChangeKind, EntryIdentity, ReviewContent, ReviewHunk, ReviewSpan};
 
 const fn invalid() -> ToolError {
@@ -96,7 +99,10 @@ fn check_span(span: ReviewSpan, bytes: &[u8], total: usize) -> Result<(), ToolEr
         .byte_end
         .checked_sub(span.byte_start)
         .ok_or_else(invalid)?;
-    let lines = bytes.iter().filter(|byte| **byte == b'\n').count()
+    let lines = bytes
+        .iter()
+        .map(|&b| usize::from(b == b'\n'))
+        .sum::<usize>()
         + usize::from(!bytes.is_empty() && bytes.last() != Some(&b'\n'));
     if span.byte_end > total
         || length != bytes.len()
@@ -381,7 +387,10 @@ mod tests {
     #[test]
     fn exact_spans_preserve_crlf_and_missing_final_newline() {
         for bytes in [b"a\r\nb".as_slice(), b"\r\n", b"", b"\xff\n"] {
-            let count = bytes.iter().filter(|b| **b == b'\n').count()
+            let count = bytes
+                .iter()
+                .map(|&b| usize::from(b == b'\n'))
+                .sum::<usize>()
                 + usize::from(!bytes.is_empty() && bytes.last() != Some(&b'\n'));
             let span = ReviewSpan {
                 byte_start: 8,

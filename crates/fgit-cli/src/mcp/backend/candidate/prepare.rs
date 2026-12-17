@@ -1,6 +1,11 @@
 //! Complete patch application stays in the native TreeFS planner. No local
 //! object or workspace is stored, and no seal, retry key or CAS is created.
-use super::*;
+use super::{
+    GitHashAlgorithm, GitOid, NodeTools, Object, RefName, ToolError, Value, agent_request, binding,
+    branch, chunk_schema, chunks, common_properties, exactly_one, hex, hex_schema, input_schema,
+    json, object, oid, preparation_work_refusal, publication_arguments, raw_oid, require_fields,
+    required, string, text, text_schema, unhex,
+};
 use fgit_crypto::sha256_digest;
 use fgit_forge::patch::PatchError;
 use fgit_forge::preparation::MergeMetadata;

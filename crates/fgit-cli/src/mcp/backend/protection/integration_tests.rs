@@ -151,10 +151,13 @@ fn activated_ref_policy_roundtrips_mcp_restart_and_historical_retry() {
     ] {
         let mut source = String::from("policy retained { ");
         for index in 0..40 {
-            source.push_str(&format!(
-            "rule r{index:02} {{ when ref.name == \"{}\"{actor_clause} then deny \"retained\" }} ",
-            "a".repeat(900)
-        ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut source,
+                format_args!(
+                    "rule r{index:02} {{ when ref.name == \"{}\"{actor_clause} then deny \"retained\" }} ",
+                    "a".repeat(900)
+                ),
+            );
         }
         source.push_str("default allow }");
         assert!(source.len() > json::REQUEST_LIMITS.string);

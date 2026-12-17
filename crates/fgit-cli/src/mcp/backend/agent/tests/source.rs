@@ -643,7 +643,7 @@ fn source_read_and_metadata_scopes_never_authorize_each_other() {
 #[test]
 fn sponsored_missing_indexes_refuse_without_implicit_build_or_publication() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha1, false);
-    let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut backend = NodeTools::open(fixture.options).unwrap();
     let before = backend
         .node
         .runtime()
@@ -724,7 +724,7 @@ fn sponsored_source_revocation_and_rotation_take_effect_per_call_and_after_reope
         "agent_credential_unavailable"
     );
     old.close().unwrap();
-    let mut replacement = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut replacement = NodeTools::open(fixture.options).unwrap();
     assert_eq!(
         field(
             &replacement
@@ -783,7 +783,7 @@ fn completed_source_requests_and_expired_credentials_cannot_renew_authority() {
     let original = backend.call(CONTEXT, &query(CONTEXT)).unwrap();
     let mut reservation = backend.agent.as_mut().unwrap().response.take().unwrap();
     assert!(reservation.mcp_source_read_context(&backend.node).is_ok());
-    reservation.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    reservation.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     reservation.constrain_deadline(Instant::now() + Duration::from_secs(300));
     assert!(reservation.mcp_source_read_context(&backend.node).is_err());
     backend.agent.as_mut().unwrap().response = Some(reservation);

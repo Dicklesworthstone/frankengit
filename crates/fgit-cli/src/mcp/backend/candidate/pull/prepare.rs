@@ -1,6 +1,15 @@
 //! Native merge-commit or squash construction over one exact open-PR subject. Conflicts and
 //! an already-integrated source never acquire a bundle or publishable candidate.
-use super::*;
+use super::{
+    CandidateBinding, GitHashAlgorithm, GitOid, INSPECT, MergeCommitStyle, NodeTools, Object,
+    PREPARE, RepositoryAuthorityHeadId, SUBJECT_FIELDS, Selection, ToolError, Value, binding,
+    candidate_arguments, check_oid, check_selection, commit_fields, head_token, hex, hex_schema,
+    invalid_report, json, merge_method_name, object, permitted, preparation_work_refusal,
+    publication_arguments, raw_oid, require_fields, required, reviews, selection, string,
+    subject_fields, subject_properties, text, text_schema,
+};
+#[cfg(test)]
+use super::{MAX_BUNDLE_BYTES, RefName, common, oid};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::preparation::{
     ConflictKind, MergeEntry, MergeMetadata, MergePreparation, MergeProfile, PreparationError,

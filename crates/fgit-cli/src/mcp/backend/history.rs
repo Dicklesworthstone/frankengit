@@ -10,7 +10,12 @@ mod output;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+#[cfg(test)]
+use super::{NodeConfig, OneNode, Options, head_token, parse_head};
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, decimal, decimal_schema,
+    head, hex, json, object, require_fields, string, text, unhex,
+};
 use fgit_forge::history::first_parent::message::{
     DEFAULT_MESSAGE_SCAN_LIMIT, FirstParentMessageCursor, FirstParentMessageOptions,
 };

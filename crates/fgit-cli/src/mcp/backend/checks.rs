@@ -1,5 +1,9 @@
 //! Read-only canonical workflow observations, bound to the PR's recorded commit.
-use super::*;
+use super::{
+    BTreeMapForSchema, NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, agent,
+    decimal, decimal_schema, head, head_token, hex, json, limit, object, require_fields, string,
+    text,
+};
 use fgit_forge::PullRequestNumber;
 use fgit_forge::event::workflow_check::{WorkflowCheckConclusion, WorkflowCheckId};
 use fgit_node::{PullRequestChecksPage, WorkflowCheckSummary};
@@ -217,7 +221,7 @@ mod tests {
     #[test]
     fn check_queries_require_exact_numbers_pinned_cursors_and_read_only_arguments() {
         for input in [
-            r#"{}"#,
+            "{}",
             r#"{"number":1}"#,
             r#"{"number":"01"}"#,
             r#"{"number":"0"}"#,

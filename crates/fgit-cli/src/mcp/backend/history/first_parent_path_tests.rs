@@ -222,11 +222,14 @@ fn chain(format: GitHashAlgorithm) -> Vec<HistoryCommit> {
         let parents: Vec<_> = rows.last().map(|row| vec![row.id]).unwrap_or_default();
         let mut body = format!("tree {tree}\n");
         for parent in &parents {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
         }
-        body.push_str(&format!(
-            "author A <a@invalid> 1 +0000\ncommitter C <c@invalid> 1 +0000\n\ncommit {n}\n"
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "author A <a@invalid> 1 +0000\ncommitter C <c@invalid> 1 +0000\n\ncommit {n}\n"
+            ),
+        );
         let body = body.into_bytes();
         rows.push(HistoryCommit {
             id: git_object_id(format, GitObjectKind::Commit, &body),

@@ -143,7 +143,12 @@ impl Fixture {
                     "diff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1 @@\n-base\n+topic\n".to_owned()
                 };
                 if conflict {
-                    patch.push_str(&format!("diff --git a/sibling b/sibling\n--- a/sibling\n+++ b/sibling\n@@ -1 +1 @@\n-unchanged\n+{name}\n"));
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut patch,
+                        format_args!(
+                            "diff --git a/sibling b/sibling\n--- a/sibling\n+++ b/sibling\n@@ -1 +1 @@\n-unchanged\n+{name}\n"
+                        ),
+                    );
                 }
                 patch
             } else if conflict {

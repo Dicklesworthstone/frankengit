@@ -1,6 +1,12 @@
 //! Whole-series PR inspection shares the ordinary source diff renderer and one
 //! cumulative budget. A net-tree comparison cannot hide intermediate changes.
-use super::*;
+use super::{
+    BTreeSet, CandidateBinding, GitHashAlgorithm, GitObjectKind, GitOid, MAX_COMMITS, NodeTools,
+    Object, REBASE_INSPECT, RepositoryAuthorityHeadId, ReviewSubject, SUBJECT_FIELDS, Selection,
+    ToolError, Value, arguments, binding, bounded, checkpoint, chunk_schema, chunks, git_object_id,
+    hex, invalid_report, json, object, oid_schema, permitted, raw_oid, require_fields, required,
+    reviews, selection, sha256_digest, string, subject_fields, subject_properties, text, unhex,
+};
 use fgit_forge::review::{
     ComparisonMode, ReviewContent, ReviewOptions, SourceComparison, SourceReview,
 };

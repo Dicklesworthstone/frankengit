@@ -553,7 +553,10 @@ impl Write for LoseToolReply {
                 "lost committed reply",
             ));
         }
-        self.frames += bytes.iter().filter(|byte| **byte == b'\n').count();
+        self.frames += bytes
+            .iter()
+            .map(|&b| usize::from(b == b'\n'))
+            .sum::<usize>();
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {

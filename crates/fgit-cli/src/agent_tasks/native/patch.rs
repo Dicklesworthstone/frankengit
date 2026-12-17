@@ -199,7 +199,7 @@ pub(super) fn prepare(
     directory.check()?;
     task.verify_directory_binding(&options.directory)
         .map_err(|error| error.to_string())?;
-    let mut attempted = attempt(
+    let attempted = attempt(
         node,
         request,
         clock,
@@ -214,11 +214,13 @@ pub(super) fn prepare(
         &mut broker,
         report,
     );
-    if let Err(error) = task.verify_directory_binding(&options.directory) {
+    let attempted = if let Err(error) = task.verify_directory_binding(&options.directory) {
         report.put("task_custody_changed", Value::Bool(true));
         report.finish("task_custody_requires_reconciliation", 4);
-        attempted = Err(error.to_string());
-    }
+        Err(error.to_string())
+    } else {
+        attempted
+    };
     let tail = broker.durable_position();
     match tail {
         Ok(Some(position)) => report.put("effect_position", effect_position(position)),

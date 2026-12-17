@@ -1,5 +1,8 @@
 //! Standalone ref proofs; the caller owns the exact head and raw-ref pins.
-use super::*;
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, head_token, hex,
+    json, object, require_fields, string, text, unhex,
+};
 use fgit_types::RefName;
 use fgit_verified_read::{
     PinnedAuthorityHead, VerifiedReadAnswer, VerifiedReadConfiguration, VerifiedReadEnvelope,

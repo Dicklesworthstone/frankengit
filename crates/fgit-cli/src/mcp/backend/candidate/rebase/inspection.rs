@@ -2,7 +2,12 @@
 //! Native validation owns the onto-only prerequisite; shared MCP review owns
 //! every path, hunk and span. Series counters never renew at the next step;
 //! native blob/diff-work bounds retain their per-blob/per-text contract.
-use super::*;
+use super::{
+    GitHashAlgorithm, GitOid, INSPECT, MAX_COMMITS, NodeTools, Object, PUBLICATION_TOOL,
+    RepositoryAuthorityHeadId, ToolError, Value, binding, bounded, checkpoint, chunk_schema,
+    chunks, hex, input, invalid_report, json, object, oid, oid_schema, publication, raw_oid,
+    require_fields, required, source_error, string, text, unhex,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::review::{
     ComparisonMode, ReviewContent, ReviewError, ReviewOptions, SourceComparison, SourceReview,

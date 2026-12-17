@@ -569,7 +569,7 @@ mod mutation_grant_tests {
                     args.push((*flag).into());
                 }
             }
-            let scoped = mask & 1016 != 0;
+            let scoped = mask & 0x3f8 != 0;
             if scoped {
                 assert!(parse_options(&args).is_err());
                 args.extend([
@@ -595,7 +595,7 @@ mod mutation_grant_tests {
             assert_eq!(options.writes.reviews, mask & 128 != 0);
             assert_eq!(options.writes.merges, mask & 256 != 0);
             assert_eq!(options.writes.default_branch, mask & 512 != 0);
-            assert_eq!(options.writes.any(), mask & 952 != 0);
+            assert_eq!(options.writes.any(), mask & 0x3b8 != 0);
         }
     }
 }

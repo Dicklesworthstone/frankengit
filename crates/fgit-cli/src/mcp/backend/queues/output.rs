@@ -13,7 +13,7 @@ use fgit_types::{
 
 use super::super::super::json::{self, text};
 use super::super::hex;
-use super::*;
+use super::{Command, MAX_RESPONSE, NodeTools, Object, QueueNumber, ToolError, Value, common};
 
 fn reference(fields: &mut Object, name: &str, value: &RefName) {
     fields.insert(
@@ -200,7 +200,7 @@ pub(super) fn list(
     bounded(Value::Object(fields))
 }
 
-fn reason(value: DequeueReason) -> &'static str {
+const fn reason(value: DequeueReason) -> &'static str {
     match value {
         DequeueReason::Withdrawn => "withdrawn",
         DequeueReason::Conflict => "conflict",

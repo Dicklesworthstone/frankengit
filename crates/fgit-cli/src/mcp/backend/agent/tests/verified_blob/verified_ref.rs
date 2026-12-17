@@ -122,7 +122,7 @@ fn source_history_legacy_and_expired_credentials_cannot_gain_ref_proof_scope() {
         "agent_credential_unavailable"
     );
     backend.close().unwrap();
-    let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut backend = NodeTools::open(fixture.options).unwrap();
     let before = authority(&backend.node);
     backend.options.source = false;
     assert!(!backend.tools().iter().any(|tool| tool.name == REF_TOOL));
@@ -154,7 +154,11 @@ fn completed_ref_response_cannot_become_a_new_request_or_ignore_current_revocati
         "agent_request_required"
     );
     let mut original = backend.agent.as_mut().unwrap().response.take().unwrap();
-    original.constrain_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    original.constrain_deadline(
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap(),
+    );
     backend.agent.as_mut().unwrap().request = Some(original);
     assert!(ref_tool::call(&backend, &args).is_err());
     backend.agent.as_mut().unwrap().request = None;

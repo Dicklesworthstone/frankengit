@@ -3,7 +3,12 @@
 mod historical;
 pub(super) use historical::{BLOB as HISTORICAL_BLOB, TREE as HISTORICAL_TREE};
 
-use super::*;
+#[cfg(test)]
+use super::{CANONICAL_CODEC_VERSION, RepositoryAuthorityHeadId, head_token};
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, decimal, decimal_schema, head, hex, json, object,
+    require_fields, string, text, unhex,
+};
 use fgit_forge::source_browse::{
     SourceBrowseAction, SourceBrowseContent, SourceBrowseError, SourceBrowseQuery,
     SourceBrowseReport,

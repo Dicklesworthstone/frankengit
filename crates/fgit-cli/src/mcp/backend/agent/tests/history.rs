@@ -291,7 +291,7 @@ fn sponsored_history_scope_is_independent_of_prior_scopes_and_launch_flags() {
         }
         backend.close().unwrap();
     }
-    let mut options = fixture.options.clone();
+    let mut options = fixture.options;
     options.agent_context = true;
     options.issues = true;
     options.pulls = true;
@@ -312,13 +312,19 @@ fn sponsored_history_scope_is_independent_of_prior_scopes_and_launch_flags() {
             "agent_operation_not_granted"
         );
     }
-    for name in ["frankengit_source_publish"] {
-        assert!(!backend.tools().iter().any(|tool| tool.name == name));
-        assert_eq!(
-            backend.call(name, &Object::new()).unwrap_err().code,
-            "tool_not_granted"
-        );
-    }
+    assert!(
+        !backend
+            .tools()
+            .iter()
+            .any(|tool| tool.name == "frankengit_source_publish")
+    );
+    assert_eq!(
+        backend
+            .call("frankengit_source_publish", &Object::new())
+            .unwrap_err()
+            .code,
+        "tool_not_granted"
+    );
     assert_eq!(
         backend
             .call(
@@ -349,7 +355,7 @@ fn sponsored_history_preserves_deadlines_and_reauthenticates_revoke_and_snapshot
         .call(TOOLS[0], &fixture.query(TOOLS[0], before))
         .unwrap();
     let mut reservation = backend.agent.as_mut().unwrap().response.take().unwrap();
-    reservation.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    reservation.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     backend.agent.as_mut().unwrap().request = Some(reservation);
     assert!(!backend.command_context().is_live());
     for name in TOOLS {

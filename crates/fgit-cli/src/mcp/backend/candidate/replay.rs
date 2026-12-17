@@ -8,7 +8,12 @@ pub(super) mod output;
 mod tests;
 
 use super::super::{head, head_token};
-use super::*;
+use super::{
+    CHUNK_BYTES, GitHashAlgorithm, GitOid, MAX_BUNDLE_BYTES, MAX_CHUNKS, NAME, NodeTools, Object,
+    RefName, ToolError, Value, binding, branch, chunks, common_properties, exactly_one, hex,
+    hex_schema, input_schema, json, object, oid, oid_schema, publication_arguments, raw_oid,
+    require_fields, required, text, text_schema, unhex,
+};
 use fgit_forge::preparation::replay::{
     ReplayCoordinates, ReplayDirection, ReplayError, ReplayPreparation, ReplayProfile,
     ReplayRequest,
@@ -125,7 +130,7 @@ fn checkpoint(live: &mut impl FnMut() -> bool) -> Result<(), ToolError> {
 const fn invalid_report() -> ToolError {
     ToolError::failed("invalid_replay_report")
 }
-fn source_error(error: &MergeSourceError) -> ToolError {
+const fn source_error(error: &MergeSourceError) -> ToolError {
     match error {
         MergeSourceError::Cancelled => ToolError::failed("replay_cancelled"),
         MergeSourceError::BudgetExceeded => ToolError::failed("resource_limit"),

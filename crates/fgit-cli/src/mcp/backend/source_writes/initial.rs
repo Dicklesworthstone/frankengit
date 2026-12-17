@@ -1,6 +1,13 @@
 //! Explicit absent-branch publication. Do not infer creation from a missing or
 //! zero base, and do not pre-read branch freshness before historical recovery.
-use super::*;
+#[cfg(test)]
+use super::{
+    CHUNK_BYTES, CREATE, DELETE, MAX_BUNDLE_BYTES, MAX_CHUNKS, PUBLISH, RENAME, UPDATE, hex, tools,
+};
+use super::{
+    ExpectedOld, GitHashAlgorithm, NodeTools, Object, ProposedNew, RefCommand, ToolError, Value,
+    branch, bundle, common, object, oid, publication_receipt, require_fields, text,
+};
 use fgit_types::{GitOid, RefName};
 
 // Keep the established top-level discovery fields and add a disjoint

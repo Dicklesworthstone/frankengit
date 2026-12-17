@@ -3904,7 +3904,10 @@ mod command_time_policy_tests {
                     continue;
                 }
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                if !name.as_bytes().ends_with(b".rs")
+                    || name == "tests.rs"
+                    || name.as_bytes().ends_with(b"_tests.rs")
+                {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).unwrap();

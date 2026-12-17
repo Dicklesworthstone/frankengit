@@ -7,7 +7,12 @@ mod output;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+#[cfg(test)]
+use super::Options;
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, head, hex, json, mutations, object, require_fields,
+    string, text, unhex,
+};
 
 pub(in super::super) const NAME: &str = "frankengit_source_search_index";
 const MAX_RESULT_BYTES: usize = 1024 * 1024;

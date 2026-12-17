@@ -75,7 +75,7 @@ fn exact_spec_pins_and_closed_schema_cannot_widen_publication() {
         assert!(parse(&missing, format).is_err());
         let duplicate = String::from_utf8(bytes)
             .unwrap()
-            .replacen("{", "{\"schema\":\"native-task-publication-v1\",", 1)
+            .replacen('{', "{\"schema\":\"native-task-publication-v1\",", 1)
             .into_bytes();
         assert!(Spec::parse(&duplicate, &sha256_digest(&duplicate), format).is_err());
     }

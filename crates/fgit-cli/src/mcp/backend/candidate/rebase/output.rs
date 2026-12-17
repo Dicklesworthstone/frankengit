@@ -1,6 +1,12 @@
 //! Complete rebase outcomes and exact handoffs. A stopped series exposes only
 //! diagnostic mappings, never a partial bundle or publication candidate.
-use super::*;
+use super::{
+    EmptyCommitPolicy, GitHashAlgorithm, GitOid, INSPECT, NAME, NodeTools, PUBLICATION_TOOL,
+    PreparationLimits, RebaseCommitResolution, RebasePreparation, RebaseResolvedStep, RebaseStep,
+    RebaseStepKind, RebaseStop, RepositoryAuthorityHeadId, ToolError, Value, binding, bounded,
+    checkpoint, encoded_chunks, handoff, head_token, hex, input, invalid_report, json, object,
+    publication, raw_oid, text,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::preparation::rebase::PreparedRebase;
 use std::collections::{BTreeMap, BTreeSet};

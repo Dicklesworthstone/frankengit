@@ -1,7 +1,15 @@
 //! Rust declaration-head search over a verified snapshot or an explicitly
 //! selected persisted index. Native owners retain source and index authority.
 mod indexed;
-use super::*;
+use super::{
+    GitHashAlgorithm, MAX_RETAINED_BYTES, NodeTools, NodeWorkspaceRefusal, Object,
+    RepositoryAuthorityHeadId, RepositoryId, SearchCompletion, Selection, Tool, ToolError, Value,
+    bounded_result, completion_fields, head_token, hex, invalid_report, json, object, read_error,
+    require_fields, scope, search_header, selection, string, text, unhex, validate_coordinates,
+    validate_work, work_fields,
+};
+#[cfg(test)]
+use super::{GitOid, NodeConfig, OneNode, Options, RefName, SourceMatch};
 use fgit_forge::source_symbols::{
     MAX_SYMBOL_WORK, PROFILE, SymbolKind, SymbolMatch, SymbolMatchMode, SymbolQuery,
     SymbolReadError, SymbolSearchReport,

@@ -384,7 +384,7 @@ fn completed_request_guards_disclosure_but_never_becomes_another_calls_authority
         .response
         .as_mut()
         .unwrap()
-        .constrain_deadline(Instant::now() - Duration::from_secs(1));
+        .constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     assert!(backend.response_checkpoint(0).is_err());
     backend.begin_message();
     assert!(backend.response_checkpoint(0).is_ok());

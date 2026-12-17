@@ -166,7 +166,7 @@ fn sponsored_verified_blob_requires_explicit_scope_and_launch_ceiling_without_re
         "agent_credential_unavailable"
     );
     backend.close().unwrap();
-    let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut backend = NodeTools::open(fixture.options).unwrap();
     let head = authority(&backend.node);
     for name in [
         "frankengit_source_blob",
@@ -228,7 +228,11 @@ fn sponsored_verified_blob_preserves_original_expiry_completed_custody_and_curre
         "agent_request_required"
     );
     let mut original = backend.agent.as_mut().unwrap().response.take().unwrap();
-    original.constrain_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    original.constrain_deadline(
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap(),
+    );
     backend.agent.as_mut().unwrap().request = Some(original);
     assert!(verified_blob::call(&backend, &args).is_err());
     backend.agent.as_mut().unwrap().request = None;

@@ -264,7 +264,7 @@ fn wrong_or_stale_page_coordinates_never_become_empty_success() {
     let mut changed = original.clone();
     changed.page.checks[0].id = WorkflowCheckId::from_bytes([9; 32]);
     cases.push(changed);
-    let mut changed = original.clone();
+    let mut changed = original;
     changed.page.target_ref = changed.page.source_ref.clone();
     cases.push(changed);
     for invalid in cases {

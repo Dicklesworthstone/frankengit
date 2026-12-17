@@ -9,7 +9,14 @@ mod resolve;
 mod tests;
 
 use super::super::{head, head_token, mutations as common, review_writes as reviews};
-use super::*;
+#[cfg(test)]
+use super::RefName;
+use super::{
+    CHUNK_BYTES, GitHashAlgorithm, GitOid, MAX_BUNDLE_BYTES, MAX_CHUNKS, MAX_TOOL_RESULT, NAME,
+    NodeTools, Object, ToolError, Value, binding, branch, chunk_schema, chunks, encoded_chunks,
+    hex, hex_schema, json, object, oid, oid_schema, preparation_work_refusal, raw_oid,
+    require_fields, required, string, text, text_schema, unhex,
+};
 use fgit_forge::event::review::{CandidateBinding, ReviewSubject};
 use fgit_forge::preparation::MergeCommitStyle;
 use fgit_forge::{AggregateVersion, PullRequestNumber};
@@ -44,7 +51,7 @@ struct Selection {
     expected_head: Option<RepositoryAuthorityHeadId>,
 }
 
-fn permitted(backend: &NodeTools) -> Result<(), ToolError> {
+const fn permitted(backend: &NodeTools) -> Result<(), ToolError> {
     if backend.options.source && backend.options.pulls {
         Ok(())
     } else {

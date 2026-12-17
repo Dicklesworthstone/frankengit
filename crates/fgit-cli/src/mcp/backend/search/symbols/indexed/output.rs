@@ -1,6 +1,10 @@
 //! Keep current authorization, original index provenance, corpus coverage and
 //! query completeness distinct. Rendering does not authenticate invented data.
-use super::*;
+use super::{
+    GitHashAlgorithm, Input, MAX_RETAINED_BYTES, Mode, Object, PROFILE, RepositoryId,
+    SymbolMatchMode, ToolError, Value, data, head_token, hex, json, live, object, render_rows,
+    text, token, valid_generation,
+};
 use fgit_types::{RepositoryIncarnationId, TenantId};
 
 pub(super) struct Scope {
@@ -10,7 +14,7 @@ pub(super) struct Scope {
     pub format: GitHashAlgorithm,
 }
 
-fn invalid() -> ToolError {
+const fn invalid() -> ToolError {
     ToolError::failed("invalid_symbol_index_report")
 }
 

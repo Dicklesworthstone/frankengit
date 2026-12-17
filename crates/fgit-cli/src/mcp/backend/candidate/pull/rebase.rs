@@ -5,7 +5,15 @@ mod inspection;
 mod tests;
 
 use super::super::super::queues;
-use super::*;
+use super::{
+    AggregateVersion, CandidateBinding, GitHashAlgorithm, GitOid, NAME, NodeTools, Object,
+    QUEUE_REBASE_PREPARE, REBASE_INSPECT, REBASE_PREPARE, REBASE_RESOLVE,
+    RepositoryAuthorityHeadId, ReviewSubject, SUBJECT_FIELDS, Selection, ToolError, Value, binding,
+    candidate_arguments, check_oid, check_selection, chunk_schema, chunks, head_token, hex,
+    invalid_report, json, object, oid, oid_schema, permitted, preparation_work_refusal, prepare,
+    queue, raw_oid, require_fields, required, reviews, selection, string, subject_fields,
+    subject_properties, text, text_schema, unhex,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::QueueNumber;
 use fgit_forge::preparation::rebase::resolutions::{
@@ -40,7 +48,7 @@ struct Input {
     resolutions: Option<Vec<RebaseCommitResolution>>,
 }
 impl Input {
-    fn operation(&self) -> &'static str {
+    const fn operation(&self) -> &'static str {
         if self.queue.is_some() {
             QUEUE_REBASE_PREPARE
         } else if self.resolutions.is_some() {
@@ -369,10 +377,10 @@ fn preparation_error(error: NodeWorkspaceRefusal, live: bool) -> ToolError {
     if let Some(error) = preparation_work_refusal(&error, "rebase_cancelled") {
         return error;
     }
-    if let NodeWorkspaceRefusal::RebasePreparation(error) = &error {
-        if error.is_tip_moved() || error.is_snapshot_moved() {
-            return ToolError::failed("pull_subject_moved");
-        }
+    if let NodeWorkspaceRefusal::RebasePreparation(error) = &error
+        && (error.is_tip_moved() || error.is_snapshot_moved())
+    {
+        return ToolError::failed("pull_subject_moved");
     }
     prepare::preparation_error(error)
 }

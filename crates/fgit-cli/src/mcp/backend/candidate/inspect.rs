@@ -1,6 +1,11 @@
 //! Inspect uploaded candidate bytes through the same native validator used by
 //! HTTP. Every path is compared; filters cannot disguise an incomplete review.
-use super::*;
+use super::{
+    GitHashAlgorithm, GitOid, NodeTools, Object, RefName, ToolError, Value, agent_request, binding,
+    branch, chunk_schema, chunks, common_properties, hex, input_schema, json, object, oid,
+    oid_schema, publication_arguments, raw_oid, require_fields, required, string, text,
+    text_schema, unhex,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::review::{ComparisonMode, ReviewOptions};
 use fgit_types::RepositoryAuthorityHeadId;
@@ -73,10 +78,10 @@ fn parse(args: &Object, format: GitHashAlgorithm) -> Result<Input, ToolError> {
     }
     let bundle = chunks(args, "bundle_hex_chunks")?;
     let digest = sha256_digest(&bundle);
-    if let Some(expected) = string(args, "expected_bundle_sha256")? {
-        if expected.len() != 64 || unhex(expected, 32)?.as_slice() != digest.as_slice() {
-            return Err(ToolError::invalid("bundle_digest_mismatch"));
-        }
+    if let Some(expected) = string(args, "expected_bundle_sha256")?
+        && (expected.len() != 64 || unhex(expected, 32)?.as_slice() != digest.as_slice())
+    {
+        return Err(ToolError::invalid("bundle_digest_mismatch"));
     }
     let mut options = ReviewOptions {
         mode: ComparisonMode::Direct,

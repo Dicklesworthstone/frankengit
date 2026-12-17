@@ -32,7 +32,7 @@ fn selector_bytes_are_exact_and_head_never_defaults_to_server_state() {
         head_token(query.expected_head),
         original["expected_head"].text().unwrap()
     );
-    let mut raw = original.clone();
+    let mut raw = original;
     raw.remove("reference");
     raw.insert("reference_hex".into(), text(hex(b"refs/heads/raw-\xff")));
     raw.insert("path_hex".into(), text(hex(b"dir/file-\xff")));

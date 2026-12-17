@@ -49,7 +49,7 @@ impl EffectJournalSink for Sink {
 }
 
 struct Fixture {
-    _scratch: Scratch,
+    scratch: Scratch,
     directory: custody::Directory,
     original: NativeTaskClaimRequest,
     run: IntentRun,
@@ -132,7 +132,7 @@ fn fixture(failed: bool) -> Fixture {
     assert!(broker.close().is_quiescent());
     let prefix = RecoveredEffectJournal::decode(&run, &sink.0.borrow().1, Some(before)).unwrap();
     Fixture {
-        _scratch: scratch,
+        scratch,
         directory,
         original,
         run,
@@ -236,7 +236,7 @@ fn recovery_refuses_conflicting_or_missing_artifacts_without_starting_another_at
         )
         .is_err()
     );
-    assert!(custody::Directory::open(&fixture._scratch.0, fixture.run.run_id(), true).is_err());
+    assert!(custody::Directory::open(&fixture.scratch.0, fixture.run.run_id(), true).is_err());
 }
 
 #[test]

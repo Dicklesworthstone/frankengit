@@ -1,6 +1,12 @@
 //! Creation-only native candidates, including the first commit in an empty
 //! repository. No synthetic base, selected actor, object staging or publication.
-use super::*;
+#[cfg(test)]
+use super::{CHUNK_BYTES, GitHashAlgorithm, GitOid, NAME};
+use super::{
+    MAX_BUNDLE_BYTES, MAX_TOOL_RESULT, NodeTools, Object, RefName, ToolError, Value, binding,
+    branch, common_properties, encoded_chunks, exactly_one, hex, input_schema, json, object,
+    prepare, raw_oid, require_fields, required, text, text_schema,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::initial_commit::{InitialCommitError, InitialCommitPlan};
 use fgit_forge::{patch::PatchLimits, preparation::MergeMetadata};

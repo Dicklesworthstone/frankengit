@@ -2,7 +2,10 @@
 //! Authorship comes only from the launch principal; repository text is untrusted.
 use super::issues::rendered;
 use super::mutations as common;
-use super::*;
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, decimal, head, json, limit, object, require_fields,
+    schema, string, text,
+};
 use fgit_forge::event::discussion::{
     DiscussionAction, DiscussionCommand, DiscussionCommentIntent, DiscussionEdit,
     DiscussionSnapshot, DiscussionState,
@@ -56,11 +59,12 @@ pub(super) fn write_tools() -> Vec<Tool> {
 }
 fn write_schema(name: &str) -> Value {
     let mut fields = common::base_properties();
-    let mut required = vec!["number", "expected_version", "idempotency_key"];
-    if name == "frankengit_discussion_append_comment" {
+    let mut required = if name == "frankengit_discussion_append_comment" {
         fields.remove("expected_version");
-        required = vec!["number", "idempotency_key"];
-    }
+        vec!["number", "idempotency_key"]
+    } else {
+        vec!["number", "expected_version", "idempotency_key"]
+    };
     if matches!(
         name,
         "frankengit_discussion_open" | "frankengit_discussion_edit"
@@ -524,7 +528,7 @@ mod tests {
             assert!(parse_append(&changed).is_err(), "{field}");
         }
         for body in [
-            "".to_owned(),
+            String::new(),
             " \r\n".into(),
             "x".repeat(common::MAX_TEXT_BYTES + 1),
         ] {

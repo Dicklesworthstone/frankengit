@@ -130,13 +130,20 @@ impl OperationalDoctorCheck {
             out.push_str(&json_quote(ver));
         }
         if let Some(age) = self.backup_age_secs {
-            out.push_str(&format!(",\"backup_age_secs\":{age}"));
+            let _ =
+                std::fmt::Write::write_fmt(&mut out, format_args!(",\"backup_age_secs\":{age}"));
         }
         if let Some(avail) = self.available_free_bytes {
-            out.push_str(&format!(",\"available_free_bytes\":{avail}"));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(",\"available_free_bytes\":{avail}"),
+            );
         }
         if let Some(total) = self.total_volume_bytes {
-            out.push_str(&format!(",\"total_volume_bytes\":{total}"));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(",\"total_volume_bytes\":{total}"),
+            );
         }
         out.push('}');
         out

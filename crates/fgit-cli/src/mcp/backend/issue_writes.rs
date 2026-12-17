@@ -642,7 +642,7 @@ mod append_tests {
         assert_eq!(intent.body, args["body"].text().unwrap());
         assert!(parse("frankengit_issue_comment", &args).is_err());
         assert!(parse("frankengit_issue_append_comment", &args).is_err());
-        let mut exact = args.clone();
+        let mut exact = args;
         exact.insert("expected_version".into(), text("1"));
         assert!(parse("frankengit_issue_comment", &exact).is_ok());
         assert!(parse_append_comment(&exact).is_err());

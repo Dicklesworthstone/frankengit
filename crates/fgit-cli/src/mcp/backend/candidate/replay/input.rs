@@ -1,6 +1,13 @@
 //! Closed replay inputs. Exact refs and commit IDs are independent selectors;
 //! metadata and supplied resolution bytes are never capabilities.
-use super::*;
+use super::{
+    CHUNK_BYTES, ConflictResolution, GitHashAlgorithm, MAX_BUNDLE_BYTES, MAX_CHUNKS,
+    MAX_RESOLUTIONS, MergeMetadata, Object, PREPARE, PreparationLimits, RESOLVE, RefName,
+    ReplayDirection, ReplayProfile, ReplayRequest, RepositoryAuthorityHeadId, ResolutionChoice,
+    ToolError, Value, branch, chunks, common_properties, exactly_one, head, hex_schema,
+    input_schema, json, object, oid, oid_schema, require_fields, required, text, text_schema,
+    unhex,
+};
 use fgit_forge::preparation::resolution::validate_resolutions;
 
 const LIMITS: &[(&str, usize, usize)] = &[
@@ -44,7 +51,7 @@ pub(super) struct Input {
     pub resolutions: Option<Vec<ConflictResolution>>,
 }
 impl Input {
-    pub fn operation(&self) -> &'static str {
+    pub const fn operation(&self) -> &'static str {
         if self.resolutions.is_some() {
             RESOLVE
         } else {
@@ -304,7 +311,7 @@ pub(super) fn schema(resolving: bool) -> Value {
     properties.insert("mainline".into(), object([
         ("type", text("integer")),
         ("minimum", json::number(1)),
-        ("maximum", json::number(u16::MAX as u64)),
+        ("maximum", json::number(u64::from(u16::MAX))),
         ("description", text("One-based stored parent position. Required for a merge commit; omitted for a root; an ordinary commit defaults to one.")),
     ]));
     properties.insert("expected_head".into(), text_schema(140));

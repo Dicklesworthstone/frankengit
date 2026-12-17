@@ -181,7 +181,7 @@ fn sponsored_progressive_preserves_source_labels_and_reuses_original_generations
 
         // Keeping useful Initial data cannot extend the completed reservation.
         let mut response = backend.agent.as_mut().unwrap().response.take().unwrap();
-        response.constrain_deadline(Instant::now() - Duration::from_secs(1));
+        response.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         response.constrain_deadline(Instant::now() + Duration::from_secs(300));
         assert!(response.mcp_source_read_context(&backend.node).is_err());
         backend.agent.as_mut().unwrap().response = Some(response);
@@ -253,7 +253,7 @@ fn progressive_requires_both_launch_grant_and_current_canonical_read_credential(
 #[test]
 fn sponsored_missing_index_refuses_before_initial_and_retains_no_response_custody() {
     let fixture = SourceFixture::new(GitHashAlgorithm::Sha1, false);
-    let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut backend = NodeTools::open(fixture.options).unwrap();
     let before = backend
         .node
         .runtime()

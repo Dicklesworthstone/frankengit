@@ -6,10 +6,7 @@ fn args<const N: usize>(fields: [(&str, Value); N]) -> Object {
     object_fields(fields)
 }
 fn refused(args: &Object) -> &'static str {
-    query(args)
-        .err()
-        .expect("the arguments must be refused")
-        .code
+    query(args).expect_err("the arguments must be refused").code
 }
 
 #[test]

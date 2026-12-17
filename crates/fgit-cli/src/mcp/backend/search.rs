@@ -5,7 +5,15 @@ mod indexed;
 mod regex;
 mod symbols;
 
-use super::*;
+#[cfg(test)]
+use super::{
+    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, NodeConfig, OneNode, Options,
+    parse_head,
+};
+use super::{
+    NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, head_token, hex,
+    json, mutations, object, require_fields, string, text, unhex,
+};
 use fgit_forge::source_browse::SourceBrowseError;
 use fgit_forge::source_search::{
     SearchCase, SearchCompletion, SearchError, SearchLimits, SourceMatch, SourceQuery,
@@ -205,7 +213,7 @@ fn scope(args: &Object) -> Result<(SearchCase, Vec<Vec<u8>>), ToolError> {
     Ok((case, prefixes))
 }
 
-fn invalid_report() -> ToolError {
+const fn invalid_report() -> ToolError {
     ToolError::failed("invalid_search_report")
 }
 

@@ -471,7 +471,7 @@ fn current_index_mode_neither_builds_indexes_nor_widens_scope_or_deadlines() {
         .call(SOURCE_TOOLS[1], &query(SOURCE_TOOLS[1]))
         .unwrap();
     let mut reservation = backend.agent.as_mut().unwrap().response.take().unwrap();
-    reservation.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    reservation.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     reservation.constrain_deadline(Instant::now() + Duration::from_secs(300));
     backend.agent.as_mut().unwrap().request = Some(reservation);
     for name in INDEXED {

@@ -1,6 +1,11 @@
 //! Self inbox reads and preferences, with independent notification write grants.
 use super::mutations as common;
-use super::*;
+#[cfg(test)]
+use super::tools_for_options;
+use super::{
+    NodeTools, Object, Options, RepositoryAuthorityHeadId, Tool, ToolError, Value, decimal,
+    decimal_schema, head, json, object, require_fields, string, text,
+};
 use fgit_authority::IdempotencyKey;
 use fgit_forge::event::notification::{
     NotificationAction, NotificationCommand, NotificationMode, NotificationTarget,
@@ -13,7 +18,7 @@ use fgit_node::{
     NotificationInboxPage, NotificationReadRefusal, NotificationThreadState, NotificationThreadView,
 };
 
-pub(super) fn read_permitted(options: &Options) -> bool {
+pub(super) const fn read_permitted(options: &Options) -> bool {
     (options.issues || options.discussions || options.pulls)
         && options.principal.is_some()
         && options.incarnation.is_some()
@@ -187,7 +192,7 @@ fn parse_command(name: &str, args: &Object) -> Result<NotificationCommand, ToolE
         action,
     })
 }
-fn action_name(action: NotificationAction) -> &'static str {
+const fn action_name(action: NotificationAction) -> &'static str {
     match action {
         NotificationAction::SetMode(NotificationMode::Subscribed) => "subscribe",
         NotificationAction::SetMode(NotificationMode::Muted) => "mute",

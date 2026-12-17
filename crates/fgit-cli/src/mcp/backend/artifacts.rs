@@ -1,7 +1,15 @@
 //! Explicit reads of fully verified trusted-workflow artifacts. The launch
 //! grant covers the whole selected custody namespace, including hidden-ref
 //! outputs; Git/source grants do not filter or imply this capability.
-use super::*;
+#[cfg(test)]
+use super::{
+    DigestAlgorithmId, DigestBytes, NodeConfig, OneNode, Options, PrincipalId,
+    RepositoryAuthorityHeadId, all_registered_tool_names,
+};
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, decimal, decimal_schema, hex, json, object,
+    require_fields, string, text,
+};
 
 pub(super) const INSPECT: &str = "frankengit_artifact_inspect";
 pub(super) const READ: &str = "frankengit_artifact_read";

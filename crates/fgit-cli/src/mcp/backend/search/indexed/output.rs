@@ -1,6 +1,6 @@
 //! Validate the native document boundary and preserve exact decimal counters.
 //! Native readers/renderers own object, source, generation and span validation.
-use super::*;
+use super::{MAX_PAGE, MAX_RESULT_BYTES, Object, ToolError, Value, hex, input, json, text, unhex};
 use fgit_node::source_retrieval::current_index::{LexicalChannel, LexicalTokenProfile};
 use fgit_types::GitHashAlgorithm;
 
@@ -10,7 +10,7 @@ pub(super) struct Scope {
     pub incarnation: String,
     pub format: GitHashAlgorithm,
 }
-fn invalid() -> ToolError {
+const fn invalid() -> ToolError {
     ToolError::failed("invalid_index_report")
 }
 fn required_text<'a>(fields: &'a Object, name: &str) -> Result<&'a str, ToolError> {

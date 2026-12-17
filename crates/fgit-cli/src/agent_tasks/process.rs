@@ -77,6 +77,7 @@ impl<'a> BeadsProcess<'a> {
 
     /// Canonical directory actually selected by the host, for disclosure and
     /// provenance. It is never derived from a task's text or routing prefix.
+    #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -300,7 +300,7 @@ fn sponsored_pull_diff_retains_request_deadline_output_budget_and_current_revoca
     assert!(backend.response_checkpoint(OUTPUT_BYTES).is_ok());
     assert!(backend.response_checkpoint(OUTPUT_BYTES + 1).is_err());
     let mut reservation = backend.agent.as_mut().unwrap().response.take().unwrap();
-    reservation.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    reservation.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     backend.agent.as_mut().unwrap().request = Some(reservation);
     assert!(review::call(&backend, review::PULL_DIFF, &fixture.query(head)).is_err());
     assert_eq!(authority(&backend.node), head);

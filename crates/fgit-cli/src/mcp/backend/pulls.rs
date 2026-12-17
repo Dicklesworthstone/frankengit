@@ -1,6 +1,9 @@
 //! PR metadata and merge receipts from canonical, current-disclosure-filtered reads.
 use super::issues::rendered;
-use super::*;
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, decimal, head, hex, json, limit, object,
+    require_fields, schema, string, text, unhex,
+};
 use fgit_forge::event::{
     NativeMerge,
     pull_request::{PullRequestAction, PullRequestData},

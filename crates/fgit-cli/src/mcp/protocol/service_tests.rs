@@ -92,7 +92,11 @@ fn launch_happens_once_only_after_a_successfully_flushed_initialize_response() {
     assert_eq!(backend.ready, 1);
     assert_eq!(backend.calls, 0);
     assert_eq!(
-        output.bytes.iter().filter(|byte| **byte == b'\n').count(),
+        output
+            .bytes
+            .iter()
+            .map(|&b| usize::from(b == b'\n'))
+            .sum::<usize>(),
         2
     );
 }

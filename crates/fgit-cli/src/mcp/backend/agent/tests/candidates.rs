@@ -116,7 +116,7 @@ fn sponsored_candidates_prepare_and_inspect_over_mcp_without_publication() {
         let fixture = CandidateFixture::new(format);
         let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
         let before = authority(&backend);
-        let mut server = Server::new(&mut backend).unwrap();
+        let mut server = Server::new(&backend).unwrap();
         server.receive(&mut backend, br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"candidate-agent","version":"1"}}}"#).unwrap();
         server.receive(
             &mut backend,
@@ -489,7 +489,7 @@ fn candidate_handlers_require_original_live_request_and_reauthenticate_after_reo
     let mut reservation = backend.agent.as_mut().unwrap().response.take().unwrap();
     assert!(reservation.source_candidates(&backend.node).is_ok());
     assert!(reservation.mcp_source_read_context(&backend.node).is_err());
-    reservation.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    reservation.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     reservation.constrain_deadline(Instant::now() + Duration::from_secs(300));
     assert!(reservation.source_candidates(&backend.node).is_err());
     backend.agent.as_mut().unwrap().request = Some(reservation);

@@ -170,7 +170,7 @@ pub(super) fn operation(options: &Options, name: &str) -> Option<u32> {
     }
 }
 
-pub(super) fn is_write(operation: u32) -> bool {
+pub(super) const fn is_write(operation: u32) -> bool {
     operation
         & (ISSUES_WRITE
             | PULLS_WRITE

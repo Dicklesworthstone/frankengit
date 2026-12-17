@@ -55,7 +55,7 @@ fn charge(total: &mut usize, amount: usize, limit: usize) -> Result<(), CliRefus
     Ok(())
 }
 
-pub(super) async fn ensure_current(
+pub async fn ensure_current(
     node: &OneNode,
     request: &NodeRequestContext,
     initial: &AuthenticatedHead,
@@ -493,7 +493,7 @@ fn pr_rows(
         .collect()
 }
 
-pub(super) async fn read_in(
+pub async fn read_in(
     node: &OneNode,
     request: &NodeRequestContext,
     initial: &AuthenticatedHead,
@@ -558,7 +558,7 @@ pub(super) async fn read_in(
         .filter_snapshot(project(target, head_id, head, &history, &live_refs)?)
         .map_err(CliRefusal::Snapshot)?;
     let allowed = actor.is_some().then_some(&visible_live_refs);
-    let native = if matches!(subcommand, None | Some("prs") | Some("diff")) {
+    let native = if matches!(subcommand, None | Some("prs" | "diff")) {
         native_prs(node, request, snapshot.effective_head_id, allowed).await?
     } else {
         BTreeMap::new()

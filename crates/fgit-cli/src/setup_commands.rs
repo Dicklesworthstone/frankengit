@@ -545,19 +545,22 @@ pub fn setup_init(options: &SetupInitOptions) -> Result<SetupInitResult, String>
         setup_token_file.display(),
     );
     if let Some(manifest) = &options.artifact_manifest_file {
-        conf_body.push_str(&format!(
-            "artifact_manifest_file = {}\n",
-            manifest.display()
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut conf_body,
+            format_args!("artifact_manifest_file = {}\n", manifest.display()),
+        );
     }
     if let Some(pubkey) = &options.artifact_manifest_pubkey {
-        conf_body.push_str(&format!(
-            "artifact_manifest_pubkey = {}\n",
-            pubkey.display()
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut conf_body,
+            format_args!("artifact_manifest_pubkey = {}\n", pubkey.display()),
+        );
     }
     if let Some(bin) = &options.binary_path {
-        conf_body.push_str(&format!("binary_path = {}\n", bin.display()));
+        let _ = std::fmt::Write::write_fmt(
+            &mut conf_body,
+            format_args!("binary_path = {}\n", bin.display()),
+        );
     }
     write_atomic(&installation_conf, conf_body.as_bytes(), 0o600)?;
 

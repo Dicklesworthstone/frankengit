@@ -7,7 +7,17 @@ mod output;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+use super::{
+    GitHashAlgorithm, MAX_RETAINED_BYTES, NodeTools, NodeWorkspaceRefusal, Object, PROFILE,
+    RepositoryId, Selection, SymbolMatchMode, SymbolQuery, ToolError, Value, bounded_result,
+    head_token, hex, json, object, object_schema, parse_query, read_error, render_rows,
+    require_fields, string, text, unhex,
+};
+#[cfg(test)]
+use super::{
+    GitOid, NAME, NodeConfig, OneNode, Options, RefName, RepositoryAuthorityHeadId, SourceMatch,
+    SymbolKind, SymbolMatch,
+};
 use fgit_forge::source_symbols::index as data;
 use fgit_node::source_retrieval::current_index::GenerationActivation;
 use fgit_types::{CANONICAL_CODEC_VERSION, GenerationId, HeadGeneration, InternalObjectId};

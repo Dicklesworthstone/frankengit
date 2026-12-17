@@ -1,6 +1,9 @@
 //! Share replay's exact conflict-choice grammar; bind each set to an original
 //! native commit and charge bytes and paths across the complete rebase series.
-use super::*;
+use super::{
+    CHUNK_BYTES, GitHashAlgorithm, MAX_BUNDLE_BYTES, MAX_CHUNKS, MAX_RESOLUTIONS, Object,
+    RebaseCommitResolution, ToolError, Value, json, object, oid, oid_schema, require_fields, text,
+};
 
 fn charge(
     total: &mut usize,

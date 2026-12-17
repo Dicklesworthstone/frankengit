@@ -8,7 +8,7 @@ new file mode 100644
 --- /dev/null
 +++ b/src/İSTANBUL.rs
 @@ -0,0 +1,2 @@
-+// İSTANBUL K café
++// İSTANBUL \u{212a} café
 +pub fn item() {}
 ";
 
@@ -234,7 +234,7 @@ fn unicode_initial_context_progressive_and_agent_packets_read_real_cold_indexes(
                 .any(|source| {
                     field(source, &["untrusted_utf8"])
                         .text()
-                        .is_some_and(|text| text.contains("İSTANBUL K café"))
+                        .is_some_and(|text| text.contains("İSTANBUL \u{212a} café"))
                 })
         );
         assert_eq!(

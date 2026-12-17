@@ -10,7 +10,12 @@ pub(super) mod resolutions;
 mod tests;
 
 use super::super::{head, head_token};
-use super::*;
+use super::{
+    CHUNK_BYTES, GitHashAlgorithm, GitOid, MAX_BUNDLE_BYTES, MAX_CHUNKS, NAME, NodeTools, Object,
+    RefName, ToolError, Value, binding, branch, chunk_schema, chunks, common_properties,
+    encoded_chunks, exactly_one, hex, hex_schema, input_schema, json, object, oid, oid_schema,
+    raw_oid, require_fields, required, string, text, text_schema, unhex,
+};
 use fgit_forge::preparation::rebase::resolutions::{RebaseCommitResolution, RebaseResolvedStep};
 use fgit_forge::preparation::rebase::{
     EmptyCommitPolicy, RebaseCommitter, RebaseError, RebasePreparation, RebaseRequest, RebaseStep,
@@ -134,7 +139,7 @@ fn bounded(value: Value, live: &mut impl FnMut() -> bool) -> Result<Value, ToolE
     checkpoint(live)?;
     Ok(value)
 }
-fn source_error(error: &MergeSourceError) -> ToolError {
+const fn source_error(error: &MergeSourceError) -> ToolError {
     match error {
         MergeSourceError::Cancelled => ToolError::failed("rebase_cancelled"),
         MergeSourceError::BudgetExceeded => ToolError::failed("resource_limit"),

@@ -1,6 +1,12 @@
 //! Inspect an actual uploaded root bundle; preparation metadata is not evidence
 //! of its contents. This uses the native reader, never a producer-supplied plan.
-use super::*;
+#[cfg(test)]
+use super::{CHUNK_BYTES, MAX_BUNDLE_BYTES, MAX_TOOL_RESULT, NAME};
+use super::{
+    GitHashAlgorithm, GitOid, NodeTools, Object, RefName, ToolError, Value, binding, branch,
+    chunk_schema, chunks, common_properties, encoded_chunks, hex, input_schema, json, object, oid,
+    oid_schema, raw_oid, require_fields, required, string, text, text_schema, unhex,
+};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::initial_commit::inspection::{InitialCommitInspection, InitialInspectionLimits};
 use fgit_types::RepositoryAuthorityHeadId;

@@ -306,7 +306,7 @@ fn milestone_adapters_cannot_refresh_absent_or_expired_sponsored_requests() {
     );
 
     let mut reservation = backend.agent.as_mut().unwrap().response.take().unwrap();
-    reservation.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    reservation.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     reservation.constrain_deadline(Instant::now() + Duration::from_secs(300));
     backend.agent.as_mut().unwrap().request = Some(reservation);
     assert!(!backend.command_context().is_live());

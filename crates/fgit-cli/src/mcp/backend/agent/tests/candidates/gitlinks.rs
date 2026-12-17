@@ -102,7 +102,7 @@ fn sponsored_mcp_gitlinks_prepare_inspect_publish_and_recover_exact_native_chang
         let target = pointer(format, "41");
         let modules_blob = git_object_id(format, GitObjectKind::Blob, MODULES);
         let args = command(&fixture, target);
-        let mut server = Server::new(&mut backend).unwrap();
+        let mut server = Server::new(&backend).unwrap();
         server.receive(&mut backend, br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"gitlink-candidate-agent","version":"1"}}}"#).unwrap();
         server.receive(
             &mut backend,
@@ -407,7 +407,7 @@ fn sponsored_mcp_gitlink_native_preparation_keeps_original_reservation_and_expir
             .is_err()
     );
     assert!(backend.node.read_git_object(target).is_err());
-    exact.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    exact.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     exact.constrain_deadline(Instant::now() + Duration::from_secs(300));
     assert!(
         exact.source_candidates(&backend.node).is_err(),

@@ -95,7 +95,7 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], String> {
         ));
     }
     let mut hasher = Sha256Hasher::new();
-    let mut buf = [0_u8; HASH_CHUNK_BYTES];
+    let mut buf = vec![0_u8; HASH_CHUNK_BYTES];
     loop {
         let read = file
             .read(&mut buf)
@@ -453,7 +453,7 @@ fn run_verify(args: &[String]) -> Result<u8, String> {
         match flag {
             "--manifest" => set_once(&mut manifest_path, PathBuf::from(value), flag)?,
             "--pubkey-file" => set_once(&mut pubkey_file, PathBuf::from(value), flag)?,
-            "--target" => target = value.clone(),
+            "--target" => target.clone_from(value),
             "--asset" => {
                 let (logical, local) = value.split_once('=').ok_or_else(|| {
                     format!("--asset requires <manifest-path>=<local-file>, got {value:?}")
@@ -684,7 +684,7 @@ pub(crate) fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
         return Err("expected 64 lowercase hex characters".to_owned());
     }
     let mut out = [0_u8; 32];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| "invalid hex character".to_owned())?;
         let lo = hex_nibble(chunk[1]).ok_or_else(|| "invalid hex character".to_owned())?;
         out[idx] = (hi << 4) | lo;

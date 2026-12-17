@@ -1,6 +1,10 @@
 //! Complete-only canonical proof and byte rendering. No content is returned
 //! until the native verifier, all byte limits and cancellation checks succeed.
-use super::*;
+use super::{
+    CHUNK_BYTES, MAX_PROOF_BYTES, MAX_RESULT_BYTES, NodeTools, PROFILE, PROOF_FORMAT, Query,
+    ToolError, Value, VerifiedBlobEnvelope, checkpoint, encode_verified_blob_envelope, head_token,
+    hex, json, proof_refusal, text, verify_blob_against_head_while,
+};
 use fgit_crypto::{DigestHasher, Sha256Hasher};
 
 pub(super) fn render(
@@ -115,7 +119,7 @@ mod tests {
 
     #[test]
     fn complete_chunks_preserve_binary_and_empty_content() {
-        let bytes: Vec<u8> = (0..(CHUNK_BYTES * 2 + 1)).map(|n| n as u8).collect();
+        let bytes: Vec<u8> = (0..=(CHUNK_BYTES * 2)).map(|n| n as u8).collect();
         let Value::Array(rows) = chunks(&bytes, &|| true).unwrap() else {
             unreachable!()
         };

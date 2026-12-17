@@ -232,11 +232,7 @@ pub fn run_installation_doctor(args: &[String]) -> Result<u8, String> {
     } else {
         println!("{}", report.to_human_text());
     }
-    Ok(if report.has_operational_failures() {
-        1
-    } else {
-        0
-    })
+    Ok(u8::from(report.has_operational_failures()))
 }
 
 /// Inspects a single entitlement file path under strict private-file (`0600`)

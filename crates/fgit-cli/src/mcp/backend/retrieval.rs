@@ -6,7 +6,11 @@ mod progressive;
 #[cfg(test)]
 mod tests;
 
-use super::*;
+#[cfg(test)]
+use super::{GitHashAlgorithm, NodeConfig, OneNode, Options, PrincipalId, agent_context, hex};
+use super::{
+    NodeTools, Object, Tool, ToolError, Value, json, object, require_fields, string, text,
+};
 use fgit_node::source_retrieval::current_index::LexicalTokenProfile;
 
 pub(super) const INITIAL: &str = "frankengit_source_initial";

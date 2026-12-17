@@ -200,7 +200,7 @@ mod tests {
         let last = (u64::MAX - 1).to_string();
         assert!(version(&args("expected_version", text(last)), false).is_ok());
         for bad in [
-            "".to_owned(),
+            String::new(),
             "a b".into(),
             "a\nb".into(),
             "é".into(),

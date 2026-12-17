@@ -1,6 +1,9 @@
 //! The actual target-before -> uploaded PR result is not the source-side diff.
 //! Retain the native PR association while sharing the ordinary span validator.
-use super::*;
+use super::{
+    ComparisonMode, NodeTools, Object, Query, RepositoryAuthorityHeadId, ReviewOptions,
+    ReviewSelection, SourceReview, ToolError, output, text,
+};
 use fgit_forge::event::review::{CandidateBinding, ReviewSubject};
 
 pub(in super::super) fn render(

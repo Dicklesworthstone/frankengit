@@ -1,7 +1,10 @@
 //! Closed discovery schemas mirror the typed queue input parser.
 use super::super::super::json::{self, object, text};
 use super::super::decimal_schema;
-use super::*;
+use super::{
+    DEQUEUE, ENQUEUE, LAND, LAND_CANDIDATE, LAND_REBASE, LAND_SQUASH, LIST, MAX_BRANCH, MAX_ORDER,
+    Object, REFRESH, SHOW, Value, common,
+};
 
 pub(super) fn for_tool(name: &str) -> Value {
     let mut properties = Object::new();

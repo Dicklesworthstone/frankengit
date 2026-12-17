@@ -206,7 +206,7 @@ fn budget(value: ResourceVector) -> Value {
     )
 }
 
-fn journal_state(state: ObligationState) -> (&'static str, bool) {
+const fn journal_state(state: ObligationState) -> (&'static str, bool) {
     match state {
         ObligationState::Reserved => ("reserved", true),
         ObligationState::Committed => ("committed", true),

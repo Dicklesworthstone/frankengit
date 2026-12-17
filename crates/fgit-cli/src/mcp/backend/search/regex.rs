@@ -1,5 +1,13 @@
 //! Explicit native byte-regex reads. No index access, maintenance or fallback.
-use super::*;
+use super::{
+    GitHashAlgorithm, MAX_RETAINED_BYTES, NodeTools, Object, RepositoryAuthorityHeadId,
+    RepositoryId, SearchCompletion, Selection, ToolError, Value, bounded_number, bounded_result,
+    completion_fields, hex, hex_schema, json, object, read_error, require_fields, scope,
+    search_header, selection, string, text, unhex, validate_coordinates, validate_work,
+    work_fields,
+};
+#[cfg(test)]
+use super::{GitOid, NAME, RefName, SearchCase, SourceMatch, SourceSearchReport};
 use fgit_forge::source_search::regex::{MAX_REGEX_STEPS, RegexQuery, RegexSearchReport};
 
 const MAX_PATTERN_BYTES: usize = 256;

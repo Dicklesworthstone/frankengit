@@ -1,5 +1,8 @@
 //! Native, authorized PR search at one retained snapshot. No local index.
-use super::*;
+use super::{
+    NodeTools, Object, PrincipalId, Tool, ToolError, Value, decimal, head, hex, json, limit,
+    object, render, rendered, require_fields, schema, string, text, unhex,
+};
 use fgit_forge::pull_request_search::{
     CompiledPullRequestQuery, MAX_SCAN, PullRequestQuery, PullRequestState, SearchError,
     SearchRequest,

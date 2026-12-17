@@ -41,7 +41,7 @@ fn pins_exact_private_file_bytes_and_refuses_duplicate_or_unknown_fields() {
     assert!(parse(unknown).is_err());
     let duplicate = String::from_utf8(bytes)
         .unwrap()
-        .replacen("{", "{\"schema\":\"native-task-check-v1\",", 1)
+        .replacen('{', "{\"schema\":\"native-task-check-v1\",", 1)
         .into_bytes();
     assert!(Spec::parse(&duplicate, &sha256_digest(&duplicate)).is_err());
 }

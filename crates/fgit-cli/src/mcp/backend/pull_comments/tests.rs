@@ -35,7 +35,7 @@ fn comment_command_uses_exact_independent_versions_and_literal_bodies() {
         assert!(command(&input(version, body)).is_err());
     }
     for body in [
-        "".into(),
+        String::new(),
         " \r\n\t".into(),
         "a\0b".into(),
         "é".repeat(common::MAX_TEXT_BYTES / 2 + 1),
@@ -75,7 +75,7 @@ fn remote_text_cannot_choose_identity_change_metadata_or_invent_anchors() {
 #[test]
 fn comment_read_continuations_are_exact_and_read_only() {
     for input in [
-        r#"{}"#,
+        "{}",
         r#"{"number":7}"#,
         r#"{"number":"0"}"#,
         r#"{"number":"7","after":"1"}"#,
@@ -301,7 +301,7 @@ fn append_comment_has_no_discussion_predecessor_and_never_accepts_an_identity_ov
             .is_ok()
         );
         for body in [
-            "".into(),
+            String::new(),
             " \r\n\t".into(),
             "a\0b".into(),
             "é".repeat(common::MAX_TEXT_BYTES / 2 + 1),

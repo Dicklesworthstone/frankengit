@@ -1,5 +1,10 @@
 //! Closed resolution shape, all aggregate byte bounds checked before decoding.
-use super::*;
+use super::{
+    CHUNK_BYTES, ConflictResolution, GitHashAlgorithm, GitOid, MAX_BUNDLE_BYTES, MAX_CHUNKS,
+    MergeCommitStyle, Object, RESOLVE, ResolutionChoice, SUBJECT_FIELDS, Selection, ToolError,
+    Value, chunks, hex_schema, json, object, oid, oid_schema, require_fields, required, reviews,
+    selection, string, subject_properties, text, text_schema, unhex,
+};
 use fgit_forge::preparation::resolution::validate_resolutions;
 use fgit_forge::preparation::{MergeMetadata, PreparationLimits};
 

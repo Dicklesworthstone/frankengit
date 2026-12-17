@@ -82,7 +82,7 @@ fn artifact_arguments_cannot_select_paths_scope_identity_or_unbounded_ranges() {
             "invalid_artifact_read_limit"
         );
     }
-    let mut boundary = valid.clone();
+    let mut boundary = valid;
     boundary.insert("offset".into(), text(u64::MAX.to_string()));
     boundary.insert("limit".into(), json::number(1));
     assert!(parse(&boundary, true).is_ok());

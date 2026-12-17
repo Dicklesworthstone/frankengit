@@ -1,5 +1,11 @@
 //! Exact source/onto selection and one whole-series preparation allowance.
-use super::*;
+use super::{
+    EmptyCommitPolicy, GitHashAlgorithm, GitOid, MAX_COMMITS, MAX_RESOLUTIONS, Object, PREPARE,
+    PreparationLimits, RESOLVE, RebaseCommitResolution, RebaseCommitter, RebaseRequest, RefName,
+    ReplayProfile, RepositoryAuthorityHeadId, ToolError, Value, branch, common_properties,
+    exactly_one, head, hex_schema, input_schema, json, object, oid, oid_schema, rebase_error,
+    require_fields, required, resolutions, text, text_schema,
+};
 use fgit_forge::preparation::rebase::resolutions::validate_rebase_resolutions;
 
 pub(super) const SELECTION_FIELDS: &[&str] = &[
@@ -49,7 +55,7 @@ pub(super) struct Input {
     pub resolutions: Option<Vec<RebaseCommitResolution>>,
 }
 impl Input {
-    pub fn operation(&self) -> &'static str {
+    pub const fn operation(&self) -> &'static str {
         if self.resolutions.is_some() {
             RESOLVE
         } else {

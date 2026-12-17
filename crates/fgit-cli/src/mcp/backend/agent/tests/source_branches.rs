@@ -176,7 +176,7 @@ fn sponsored_mcp_creates_edits_publishes_and_opens_its_own_task_branch() {
         let mut backend = NodeTools::open(fixture.options.clone()).unwrap();
         let reference = RefName::try_new(REFERENCE.as_bytes()).unwrap();
         assert!(!refs(&backend).contains_key(&reference));
-        let mut server = Server::new(&mut backend).unwrap();
+        let mut server = Server::new(&backend).unwrap();
         server.receive(&mut backend, br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"task-branch-agent","version":"1"}}}"#).unwrap();
         server.receive(
             &mut backend,
@@ -394,7 +394,7 @@ fn task_branch_creation_needs_its_independent_grant_and_source_write_ceiling() {
     );
     disabled.close().unwrap();
 
-    let mut creator = NodeTools::open(fixture.options.clone()).unwrap();
+    let mut creator = NodeTools::open(fixture.options).unwrap();
     let tool = source_writes::agent_branch_tool();
     let schema = tool.schema.object().unwrap();
     assert_eq!(schema["additionalProperties"], Value::Bool(false));
@@ -520,7 +520,7 @@ fn task_branch_handler_retains_original_operation_key_and_deadline() {
     );
     backend.agent.as_mut().unwrap().request = None;
     let mut expired = reservation(&backend, SOURCE_BRANCH_CREATE, RETRY);
-    expired.constrain_deadline(Instant::now() - Duration::from_secs(1));
+    expired.constrain_deadline(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
     expired.constrain_deadline(Instant::now() + Duration::from_secs(300));
     backend.agent.as_mut().unwrap().request = Some(expired);
     assert!(!backend.command_context().is_live());

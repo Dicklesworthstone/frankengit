@@ -80,9 +80,14 @@ fn seeded(format: GitHashAlgorithm, indexed: bool, partial: bool) -> (Scratch, N
     }
     for (path, bytes) in files {
         let lines = bytes.lines().count();
-        patch.push_str(&format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n"));
+        let _ = std::fmt::Write::write_fmt(
+            &mut patch,
+            format_args!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n"
+            ),
+        );
         for line in bytes.lines() {
-            patch.push_str(&format!("+{line}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut patch, format_args!("+{line}\n"));
         }
     }
     let request = node.request_context();

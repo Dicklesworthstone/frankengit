@@ -77,7 +77,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
 pub(super) mod tests {
     use super::*;
 
-    pub(crate) fn arguments() -> Vec<String> {
+    pub fn arguments() -> Vec<String> {
         [
             "/node",
             &"11".repeat(16),

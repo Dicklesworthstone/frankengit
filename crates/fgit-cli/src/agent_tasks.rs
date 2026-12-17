@@ -349,6 +349,7 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
+#[must_use]
 pub fn error_json(error: &str) -> String {
     object([
         ("type", text("agent_task_error")),

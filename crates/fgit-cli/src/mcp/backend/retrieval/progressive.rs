@@ -1,7 +1,12 @@
 //! Buffered MCP delivery of the native two-phase source read. The original
 //! Initial answer remains useful when ranked hydration refuses; no phase is
 //! reconstructed from a second read, and this adapter never claims streaming.
-use super::*;
+#[cfg(test)]
+use super::input_schema;
+use super::{
+    DOCUMENT_LIMITS, MAX_RESULT_BYTES, NodeTools, Object, ToolError, Value, fields, json, object,
+    refusal, string, text, validate_report,
+};
 use fgit_node::source_retrieval::authorization::{self, SourceReadContext};
 use fgit_node::source_retrieval::context::ranked;
 use std::io::{self, Write};
@@ -140,7 +145,7 @@ pub(super) fn call_with_maximum(
     Ok(value)
 }
 
-fn invalid_report() -> ToolError {
+const fn invalid_report() -> ToolError {
     ToolError::failed("invalid_progressive_report")
 }
 

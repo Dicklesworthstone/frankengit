@@ -1,6 +1,10 @@
 //! Bounded, byte-preserving metadata and provenance output. Native commit
 //! headers identify objects; their author/signature strings authenticate nobody.
-use super::*;
+use super::{
+    GitHashAlgorithm, GitOid, HistoryLimits, LogOptions, MAX_BLAME_LINES, MAX_CONTENT_BYTES,
+    MessageLogOptions, Object, Query, RefName, RepositoryAuthorityHeadId, ToolError, Value,
+    check_pin, hex, json, object, text,
+};
 use fgit_crypto::{GitObjectKind, git_object_id};
 use fgit_forge::history::first_parent::FirstParentPage;
 use fgit_forge::history::first_parent::path::FirstParentPathPage;
@@ -137,10 +141,10 @@ pub(super) fn log(
         .map(|(n, row)| (row.id, n))
         .collect();
     for (index, commit) in report.commits.iter().enumerate() {
-        if let Some(needle) = &query.message {
-            if !message_contains(&commit.body, needle).map_err(|_| invalid())? {
-                return Err(invalid());
-            }
+        if let Some(needle) = &query.message
+            && !message_contains(&commit.body, needle).map_err(|_| invalid())?
+        {
+            return Err(invalid());
         }
         if commit
             .parents

@@ -83,7 +83,9 @@ impl ReadTools for PolicyBoundary {
             let hex = arguments["ref_policy_frame_hex"].text().unwrap();
             let frame: Vec<u8> = hex
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                 .collect();
             fgit_forge::event::protection::decode_ref_policy(&frame).unwrap()
@@ -100,10 +102,13 @@ impl ReadTools for PolicyBoundary {
 fn large_canonical_policy_source_and_frame_cross_real_stdio_framing() {
     let mut source = String::from("policy transport { ");
     for index in 0..40 {
-        source.push_str(&format!(
-            "rule r{index:02} {{ when ref.name == \"{}\" then deny \"retained\" }} ",
-            "a".repeat(900),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut source,
+            format_args!(
+                "rule r{index:02} {{ when ref.name == \"{}\" then deny \"retained\" }} ",
+                "a".repeat(900),
+            ),
+        );
     }
     source.push_str("default allow }");
     let snapshot = fgit_forge::event::protection::compile_ref_policy(&source).unwrap();

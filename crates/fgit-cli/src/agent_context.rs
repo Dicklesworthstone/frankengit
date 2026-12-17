@@ -220,6 +220,7 @@ fn run_with(arguments: &[String], output: &mut impl Write) -> Result<u8, String>
 }
 
 /// Machine-readable stderr refusal. No source excerpt accompanies an error.
+#[must_use]
 pub fn error_json(error: &str) -> String {
     object([
         ("type", text("agent_context_error")),

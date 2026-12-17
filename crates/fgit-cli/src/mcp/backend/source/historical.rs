@@ -2,7 +2,12 @@
 //! selected commit must be reached through that ref's verified parent edges;
 //! an object ID alone never grants access to repository objects.
 
-use super::*;
+#[cfg(test)]
+use super::{CANONICAL_CODEC_VERSION, RepositoryAuthorityHeadId, head_token};
+use super::{
+    GitHashAlgorithm, GitOid, NodeTools, Object, RefName, SourceBrowseQuery, Tool, ToolError,
+    Value, head, json, object, read_error, render, require_fields, string, text, unhex,
+};
 
 pub(in crate::mcp::backend) const TREE: &str = "frankengit_source_historical_tree";
 pub(in crate::mcp::backend) const BLOB: &str = "frankengit_source_historical_blob";

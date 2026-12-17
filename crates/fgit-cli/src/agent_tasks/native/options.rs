@@ -103,7 +103,7 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub fn name(&self) -> &'static str {
+    pub const fn name(&self) -> &'static str {
         match self {
             Self::Create { .. } => "create",
             Self::Show { .. } => "show",
@@ -655,7 +655,7 @@ pub(super) fn commitment(value: &str) -> Result<[u8; 32], String> {
         return Err("commitments must contain exactly 64 lowercase hexadecimal characters".into());
     }
     let mut result = [0u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let digit = |b| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
         result[index] = digit(pair[0]) * 16 + digit(pair[1]);
     }

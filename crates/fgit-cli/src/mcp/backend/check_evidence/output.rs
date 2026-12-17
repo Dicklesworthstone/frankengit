@@ -1,5 +1,5 @@
 //! Only a completely validated canonical observation may enter this renderer.
-use super::*;
+use super::{NodeTools, Query, ToolError, Value, head_token, hex, json, object, report, text};
 use fgit_forge::event::workflow_check::WorkflowCheckConclusion;
 use fgit_node::{PullRequestCheckEvidence, PullRequestChecksPage, WorkflowCheckSummary};
 use fgit_types::GitHashAlgorithm;

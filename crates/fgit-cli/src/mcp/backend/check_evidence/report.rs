@@ -1,6 +1,6 @@
 //! Optional byte coordinates from the existing canonical workflow decoder.
 //! The result is a locator into evidence, never an independent execution claim.
-use super::*;
+use super::{NodeTools, output};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Span {

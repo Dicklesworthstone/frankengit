@@ -42,7 +42,7 @@ fn sponsored_binary_refactor_retains_authenticated_request_and_inspectable_hando
                 "invalid_source_patch"
             );
         }
-        let mut server = Server::new(&mut backend).unwrap();
+        let mut server = Server::new(&backend).unwrap();
         server.receive(&mut backend, br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"binary-candidate-agent","version":"1"}}}"#).unwrap();
         server.receive(
             &mut backend,
