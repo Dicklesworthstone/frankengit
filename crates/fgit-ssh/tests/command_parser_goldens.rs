@@ -225,3 +225,51 @@ fn test_trailing_arguments_and_malformed_quotes() {
         );
     }
 }
+
+#[test]
+fn test_post_normalization_empty_option_injection_mixed_traversal_and_control_bytes() {
+    for empty in [
+        "git-upload-pack '/'",
+        "git-upload-pack '///'",
+        "git-receive-pack /",
+    ] {
+        assert_eq!(
+            SshGitCommand::parse(empty),
+            Err(CommandParseRefusal::EmptyPath),
+            "slash-only path must fail closed as EmptyPath: `{empty}`"
+        );
+    }
+
+    for opt in [
+        "git-upload-pack '/-v'",
+        "git-upload-pack '/--upload-pack=/bin/sh'",
+        "git-receive-pack '///--receive-pack=evil'",
+    ] {
+        let err = SshGitCommand::parse(opt).unwrap_err();
+        assert!(
+            matches!(err, CommandParseRefusal::OptionInjection { .. }),
+            "leading-slash option injection must fail closed for `{opt}`, got {err:?}"
+        );
+    }
+
+    for mixed in [
+        "git-upload-pack 'a/..\\b.git'",
+        "git-upload-pack 'a\\../b.git'",
+        "git-receive-pack '/owner/..\\../secret.git'",
+    ] {
+        assert_eq!(
+            SshGitCommand::parse(mixed),
+            Err(CommandParseRefusal::PathTraversalForbidden),
+            "mixed-separator traversal must fail closed for `{mixed}`"
+        );
+    }
+
+    assert_eq!(
+        SshGitCommand::parse("git-upload-pack 'repo\x1b[31m.git'"),
+        Err(CommandParseRefusal::ShellMetacharacterForbidden { character: '\x1b' })
+    );
+
+    // Leading repeated slashes normalize cleanly for legitimate repo paths.
+    let norm = SshGitCommand::parse("git-upload-pack '//owner/repo.git'").unwrap();
+    assert_eq!(norm.repository_path(), "owner/repo.git");
+}

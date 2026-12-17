@@ -92,11 +92,12 @@ impl SshGitCommand {
         // 2. Parse path argument
         let path = parse_quoted_path(remainder)?;
 
-        // 3. Strict security validation
+        // 3. Normalize leading slashes and enforce strict security validation
+        //    on both the raw and normalized paths so inputs like `'/'`,
+        //    `'///'`, or `'/-exec'` never bypass empty/option-injection checks.
         validate_repository_path(&path)?;
-
-        // 4. Normalize repository path: strip leading slash for routing consistency
-        let normalized = path.strip_prefix('/').unwrap_or(&path).to_owned();
+        let normalized = path.trim_start_matches('/').to_owned();
+        validate_repository_path(&normalized)?;
 
         Ok(Self {
             service,
@@ -195,8 +196,7 @@ fn parse_single_quoted(input: &str) -> Result<String, CommandParseRefusal> {
     while let Some(c) = chars.next() {
         if c == '\'' {
             // Check for Git's escaped quote: '\''
-            let remainder: String = chars.clone().collect();
-            if remainder.starts_with("\\''") {
+            if chars.as_str().starts_with("\\''") {
                 out.push('\'');
                 chars.next(); // consume '\'
                 chars.next(); // consume literal '\''
@@ -215,8 +215,7 @@ fn parse_single_quoted(input: &str) -> Result<String, CommandParseRefusal> {
     }
 
     // Ensure no trailing tokens
-    let remainder: String = chars.collect();
-    if !remainder.trim().is_empty() {
+    if !chars.as_str().trim().is_empty() {
         return Err(CommandParseRefusal::TrailingArgumentsForbidden);
     }
 
@@ -249,8 +248,7 @@ fn parse_double_quoted(input: &str) -> Result<String, CommandParseRefusal> {
         return Err(CommandParseRefusal::InvalidQuoting);
     }
 
-    let remainder: String = chars.collect();
-    if !remainder.trim().is_empty() {
+    if !chars.as_str().trim().is_empty() {
         return Err(CommandParseRefusal::TrailingArgumentsForbidden);
     }
 
@@ -288,25 +286,20 @@ fn validate_repository_path(path: &str) -> Result<(), CommandParseRefusal> {
         return Err(CommandParseRefusal::NullByteForbidden);
     }
 
-    // Check for forbidden shell metacharacters
+    // Check for forbidden shell metacharacters and ASCII control characters
     const FORBIDDEN_METACHARS: &[char] = &[
         ';', '&', '|', '`', '$', '(', ')', '<', '>', '\n', '\r', '\t', '!', '{', '}', '*', '?',
         '[', ']',
     ];
-    for &ch in FORBIDDEN_METACHARS {
-        if path.contains(ch) {
+    for ch in path.chars() {
+        if FORBIDDEN_METACHARS.contains(&ch) || ch.is_ascii_control() {
             return Err(CommandParseRefusal::ShellMetacharacterForbidden { character: ch });
         }
     }
 
-    // Check for directory traversal
-    for segment in path.split('/') {
-        if segment == ".." {
-            return Err(CommandParseRefusal::PathTraversalForbidden);
-        }
-    }
-    // Also check Windows backslash if present
-    for segment in path.split('\\') {
+    // Check for directory traversal across both POSIX and Windows separators
+    // simultaneously so mixed forms like `a/..\b` or `a\../b` cannot bypass.
+    for segment in path.split(['/', '\\']) {
         if segment == ".." {
             return Err(CommandParseRefusal::PathTraversalForbidden);
         }
