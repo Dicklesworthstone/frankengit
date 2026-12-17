@@ -33,10 +33,10 @@ import {
 } from "./forge";
 import { type Commit, splitOn } from "./git";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
-import { commitPage, diffSection, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
+import { commitPage, diffSection, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { Store } from "./store";
-import { date, type FileDiff, markdown } from "./render";
+import { date, type FileDiff, language, languageName, markdown } from "./render";
 import { viewer } from "./route";
 import {
   checkPublicRepositoryVisibility,
@@ -283,6 +283,18 @@ describe("reference snapshot", () => {
       server.stop(true);
     }
   });
+});
+
+test("ordinary Git names cannot select inherited highlighting or language entries", () => {
+  const names = ["constructor", "src/toString", "__proto__", "file.constructor", "dir/file.__proto__"];
+  for (const path of names) {
+    expect(language(path)).toBeUndefined();
+    expect(languageName(path)).toBeUndefined();
+  }
+  expect(language("Dockerfile")).toBe("dockerfile");
+  expect(language("lib.RS")).toBe("rust");
+  const entries = [...names, "lib.RS"].map(path => ({ path, type: "blob" as const, oid: A, size: 10, mode: "100644" }));
+  expect(languages(entries)).toEqual([{ name: "Rust", color: "#dea584", share: 1 }]);
 });
 
 describe("resolveCommit", () => {
@@ -1588,7 +1600,12 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
-  test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals", async () => {
+  // Give each sequence its own initial frame, manifest and subprocesses under the normal test deadline.
+  test("generate.ts end-to-end: inconsistent source observations preserve the frame through retry",
+    () => exerciseGenerator("snapshot"));
+  test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals",
+    () => exerciseGenerator("publication"));
+  async function exerciseGenerator(scenario: "snapshot" | "publication") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -1921,15 +1938,18 @@ describe("native Forge Source API viewer client", () => {
       expect(receiptHtml).toContain("feat&amp;fix");
       expect(receiptHtml).toContain(`href="/forge/demo/commit/${tipOid}"`);
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
-      for (fault of ["landed", "retired", "changed-tip", "default", "incarnation", "oversize", "bytes", "replacement",
-        "commit", "tree", "receipt", "crossed", "repository"]) {
+      const faults = scenario === "snapshot"
+        ? ["landed", "retired", "changed-tip", "default", "incarnation", "oversize", "receipt", "crossed", "repository"]
+        : ["bytes", "replacement", "commit", "tree"];
+      for (fault of faults) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode, fault).not.toBe(0);
         expect(refused.stderr).toContain("Invalid forge page");
         expect(readFileSync(join(nativeOut, chromeName))).toEqual(original);
       }
       fault = "";
-      for (moved of ["/api/v1/default-branch", "/api/v1/source/refs", "/api/v1/issues", "/api/v1/pulls"]) {
+      const reads = scenario === "snapshot" ? ["/api/v1/default-branch", "/api/v1/source/refs"] : ["/api/v1/issues", "/api/v1/pulls"];
+      for (moved of reads) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode).not.toBe(0);
         expect(refused.stderr).toContain("snapshot");
@@ -1943,6 +1963,10 @@ describe("native Forge Source API viewer client", () => {
       expect(comparisonForm?.get("expected_after")).toBe(B);
       expect(comparisonForm?.get("expected_version")).toBe("2");
       expect(comparisonForm?.get("expected_head")).toBe(snap);
+      if (scenario === "snapshot") {
+        expect(credentialOnDataRequest).toBe(false);
+        return;
+      }
       for (fault of ["parent", "diff-tree"]) {
         const out = join(dir, "bad-" + fault);
         const result = await runGen(["--config", nativeCfg, "--local", out]);
@@ -1982,6 +2006,7 @@ describe("native Forge Source API viewer client", () => {
         return { status: response!.status, text: await response!.text() };
       };
       const later = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      expect((await read(later, "commit/" + tipOid)).status).toBe(200);
       expect((await read(later, "pulls/9")).text).toContain("patch.png");
       expect(comparisonForm?.get("expected_head")).toBe(snap);
       const merged = await read(later, receiptPath);
@@ -2073,7 +2098,7 @@ describe("native Forge Source API viewer client", () => {
       server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }
 
   test("idempotent GET and POST reads retry transient transport resets with bounded backoff and fail closed after ceiling", async () => {
     expect(isRetryableTransportError({ code: "ECONNRESET", message: "read ECONNRESET" })).toBe(true);
@@ -2751,13 +2776,14 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       await store.close();
     };
     const kv = dirKv(out);
-    const read = async (path: string) => {
+    const read = async (path: string, mediaType?: string) => {
       const url = new URL("https://example.invalid/forge/demo/" + path);
       const response = await viewer(new Request(url), {
         PAGES: kv, FORGE_ORIGIN: ORIGIN, FORGE_TOKEN: TOKEN_OLD,
         FORGE_REPOSITORIES: { demo: { route: ROUTE, repositoryId: REPO_ID } },
       }, url);
       expect(response!.headers.get("cache-control")).toBe("no-store");
+      if (mediaType) expect(response!.headers.get("content-type")).toBe(mediaType);
       return { status: response!.status, body: await response!.text(), location: response!.headers.get("location") };
     };
     const rawUrl = "raw/" + oid + "/a.txt";
@@ -2779,6 +2805,7 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         await store.put(reverse ? { ...home, metadata: { b: "code", t: "Home" } } : home);
         await store.put({ key: filesKey(scope), value: Bun.gzipSync('["a.txt"]') });
         await store.put({ key: idsKey(scope, "aa"), value: bytes(JSON.stringify([oid])) });
+        await store.put({ ...home, key: await pageKey(scope, "commit/" + oid), value: Bun.gzipSync("<b>Selected commit</b>") });
         for (let i = 1; i <= 150; i++) {
           await store.put({ ...home, key: await pageKey(scope, "issues/" + (reverse ? 151 - i : i)) });
         }
@@ -2797,6 +2824,19 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       expect((await read("issues/150")).body).toContain("First home");
       expect((await read("_files.json")).body).toBe('["a.txt"]');
       expect((await read("commit/aaaa")).location).toBe("https://example.invalid/forge/demo/commit/" + oid);
+      for (const width of [39, 40, 41, 63]) {
+        const abbreviated = await read("commit/" + oid.slice(0, width));
+        expect(abbreviated.status, String(width)).toBe(302);
+        expect(abbreviated.location).toBe("https://example.invalid/forge/demo/commit/" + oid);
+      }
+      const exact = await read("commit/" + oid);
+      expect(exact.status).toBe(200);
+      expect(exact.body).toContain("Selected commit");
+      expect(exact.location).toBeNull();
+      for (const suffix of ["constructor", "__proto__"]) {
+        expect((await read(`raw/${oid}/test.${suffix}`, "text/plain; charset=utf-8")).body).toBe("original");
+      }
+      expect((await read(`raw/${oid}/photo.PNG`, "image/png")).body).toBe("original");
       const original = await read(rawUrl);
       expect(original.body).toBe("original");
       denyAt = probes + 2;

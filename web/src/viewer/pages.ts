@@ -270,7 +270,7 @@ export function languages(entries: Iterable<TreeEntry>) {
     if (e.type !== "blob" || e.size <= 0) continue;
     const name = e.path.slice(e.path.lastIndexOf("/") + 1);
     const ext = name === "Makefile" ? "mk" : name === "Dockerfile" ? "dockerfile" : name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
-    const lang = LANGS[ext];
+    const lang = Object.hasOwn(LANGS, ext) ? LANGS[ext] : undefined;
     if (!lang) continue;
     const prev = totals.get(lang[0]) ?? [0, lang[1]];
     prev[0] += e.size;

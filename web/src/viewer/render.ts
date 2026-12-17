@@ -67,10 +67,11 @@ const BY_EXT: Record<string, string> = {
 /** The highlight.js language for a path, if one fits. */
 export function language(path: string): string | undefined {
   const name = path.slice(path.lastIndexOf("/") + 1);
-  if (BY_NAME[name]) return BY_NAME[name];
+  if (Object.hasOwn(BY_NAME, name)) return BY_NAME[name];
   const dot = name.lastIndexOf(".");
   if (dot <= 0) return undefined;
-  const lang = BY_EXT[name.slice(dot + 1).toLowerCase()];
+  const ext = name.slice(dot + 1).toLowerCase();
+  const lang = Object.hasOwn(BY_EXT, ext) ? BY_EXT[ext] : undefined;
   return lang && hljs.getLanguage(lang) ? lang : undefined;
 }
 

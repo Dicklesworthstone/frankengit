@@ -38,6 +38,11 @@ type Route =
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+// Forty digits identify a whole SHA-1 object, but only a prefix in a SHA-256 frame.
+function fullOid(chrome: Chrome, id: unknown): boolean {
+  return typeof id === "string" && id.length === chrome.tip.length && OID.test(id);
+}
+
 function decode(segment: string) {
   try {
     return decodeURIComponent(segment);
@@ -66,8 +71,8 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     }
     case "commit": {
       const oid = segs[1] ?? "";
-      if (segs.length === 2 && OID.test(oid)) return { kind: "page", page: `commit/${oid}`, immutable: true };
-      if (segs.length === 2 && /^[0-9a-f]{4,63}$/.test(oid)) return { kind: "abbreviated", prefix: oid };
+      if (segs.length === 2 && fullOid(chrome, oid)) return { kind: "page", page: `commit/${oid}`, immutable: true };
+      if (segs.length === 2 && oid.length < chrome.tip.length && /^[0-9a-f]{4,63}$/.test(oid)) return { kind: "abbreviated", prefix: oid };
       break;
     }
     case "tree":
@@ -93,7 +98,7 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
     case "raw": {
       const oid = segs[1] ?? "";
       const name = decode(segs[2] ?? "");
-      if (segs.length === 3 && OID.test(oid) && name) return { kind: "raw", oid, name };
+      if (segs.length === 3 && fullOid(chrome, oid) && name) return { kind: "raw", oid, name };
       break;
     }
     case "branches":
@@ -262,7 +267,7 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
         const { value } = await readPayload(pages, scope, chrome.pageIndex, key);
         if (value) ids = JSON.parse(new TextDecoder().decode(value));
       }
-      const hits = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id.startsWith(route.prefix) && OID.test(id)) : [];
+      const hits = Array.isArray(ids) ? ids.filter((id) => fullOid(chrome, id) && id.startsWith(route.prefix)) : [];
       if (hits.length === 1) return redirect(new URL(`${base}/commit/${hits[0]}`, url).href, 302);
       return missing(
         request,
@@ -277,7 +282,8 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
       if (!value) return missing(request, chrome, "No raw copy of that blob is published: blobs over 10 MiB and blobs not at the default branch are not.");
       const ext = route.name.includes(".") ? route.name.slice(route.name.lastIndexOf(".") + 1).toLowerCase() : "";
       const binary = (metadata as { b?: number } | null)?.b === 1;
-      const type = IMAGE_TYPES[ext] ?? (binary ? "application/octet-stream" : "text/plain; charset=utf-8");
+      const image = Object.hasOwn(IMAGE_TYPES, ext) ? IMAGE_TYPES[ext] : undefined;
+      const type = image ?? (binary ? "application/octet-stream" : "text/plain; charset=utf-8");
       return respond(request, value, 200, {
         "content-type": type,
         "cache-control": "no-store",
