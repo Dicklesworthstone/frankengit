@@ -1175,6 +1175,60 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("a merge walk pins the visible ref across retries and stops at a known parent", async () => {
+    const head = "alg:1:" + "a".repeat(64);
+    const ref = { hex: strToHex("refs/heads/") + "ff" };
+    const row = (parent?: string) => {
+      const body = `tree ${A}\n${parent ? "parent " + parent + "\n" : ""}\nsubject\n`;
+      return { object_id: fixtureOid("commit", bytes(body)), tree_id: A,
+        parents: parent ? [parent] : [], body_hex: strToHex(body) };
+    };
+    const base = row();
+    const middle = row(base.object_id);
+    const side = row(middle.object_id);
+    const params = { ref, format: "sha1", expectedHead: head, expectedRefTip: C, startCommit: side.object_id, limit: 2 } as const;
+    const seen: [string | null, string | null, number][] = [];
+    let fault = "";
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      const form = new URLSearchParams(await req.text());
+      const start = form.get("start_commit");
+      const cursor = form.get("cursor");
+      const limit = Number(form.get("limit"));
+      seen.push([start, cursor, limit]);
+      if (seen.length > 4 || form.get("ref_hex") !== ref.hex || form.get("expected_head") !== head ||
+          form.get("expected_ref_tip") !== C || req.headers.has("authorization")) return new Response(null, { status: 400 });
+      if (limit > 1 && !fault) return Response.json({ code: "commit_metadata_bytes_limit_exceeded" }, { status: 413 });
+      const current = cursor ? middle : side;
+      const suffix = fault === "suffix" ? { ...base, body_hex: "00" } : base;
+      const terminal = cursor && fault;
+      return Response.json({
+        ...browseHeaders("source_commit_range"), ref: null, ref_hex: ref.hex,
+        source_ref_tip: cursor && fault === "tip" ? B : C, snapshot_token: head,
+        start_commit: current.object_id, commits: terminal ? [middle, suffix] : [current],
+        stop_commit: null, stop_reached: false, root_reached: !!terminal,
+        next_commit: terminal ? null : current.parents[0],
+        next_cursor: terminal ? (fault === "cursor" ? "extra" : null) : cursor ? "root" : "middle",
+      });
+    } });
+    const forge = { url: server.url.origin, token: "" };
+    try {
+      for (const change of [{ startCommit: "0".repeat(40) }, { expectedRefTip: undefined }, { expectedHead: undefined }]) {
+        await expect(commitRange(forge, { ...params, ...change })).rejects.toThrow("history start");
+      }
+      expect(seen).toHaveLength(0);
+      const result = await commitRange(forge, { ...params, stopWhenKnown: new Set([base.object_id]) });
+      expect(result.commits.map(c => c.oid)).toEqual([side.object_id, middle.object_id]);
+      expect(seen).toEqual([[side.object_id, null, 2], [side.object_id, null, 1], [null, "middle", 1]]);
+      for (fault of ["tip", "cursor", "suffix"]) {
+        seen.length = 0;
+        await expect(commitRange(forge, { ...params, stopWhenKnown: new Set([base.object_id]) }))
+          .rejects.toThrow(/source ref tip|terminal continuation|Git commit identity/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("browse pages retry only the refused window and keep the selected tree and first-parent cursor", async () => {
     const head = "alg:1:" + "a".repeat(64);
     const body = (parent?: string) => `tree ${A}\n${parent ? `parent ${parent}\n` : ""}\nexample\n`;
@@ -2509,13 +2563,15 @@ describe("native Forge Source API viewer client", () => {
     () => exerciseGenerator("snapshot"));
   test("generate.ts end-to-end: Git object and history checks preserve the byte-path frame through retry",
     () => exerciseGenerator("objects"));
+  test("generate.ts end-to-end: retained merge ancestry gets pages without changing the first-parent list",
+    () => exerciseGenerator("merges"));
   test("generate.ts end-to-end: public native generation, anonymous data reads, and closed private or missing-source refusals",
     () => exerciseGenerator("publication"));
   test("generate.ts end-to-end: discussions before the first commit survive a racing push and retry",
     () => exerciseGenerator("unborn"));
   test("generate.ts end-to-end: one source selection across every reader, manifest upgrade and retry",
     () => exerciseGenerator("coordinates"));
-  async function exerciseGenerator(scenario: "snapshot" | "objects" | "publication" | "unborn" | "coordinates") {
+  async function exerciseGenerator(scenario: "snapshot" | "objects" | "merges" | "publication" | "unborn" | "coordinates") {
     const dir = mkdtempSync(join(tmpdir(), "fg-viewer-gen-"));
     const pkt = (line: string) => `${(line.length + 4).toString(16).padStart(4, "0")}${line}`;
     let mode: "native" | "legacy404" = "native";
@@ -2565,8 +2621,27 @@ describe("native Forge Source API viewer client", () => {
       ]));
     }
     runGit(workRepo, ["commit", "-m", "Initial commit #7"]);
-    const tipOid = runGit(workRepo, ["rev-parse", "HEAD"]);
+    const rootOid = runGit(workRepo, ["rev-parse", "HEAD"]);
     const treeOid = runGit(workRepo, ["rev-parse", "HEAD^{tree}"]);
+    // No other ref names these commits. The third parent shares history with the second.
+    const parents = new Map<string, string[]>();
+    const starts: string[] = [];
+    function commit(subject: string, ...edges: string[]) {
+      const id = runGit(workRepo, ["commit-tree", treeOid, ...edges.flatMap(id => ["-p", id]), "-m", subject]);
+      parents.set(id, edges);
+      return id;
+    }
+    function mergeFixture() {
+      const inner = commit("Nested feature", rootOid);
+      const shared = commit("Shared work", rootOid);
+      const side = commit("Integrate feature", shared, inner);
+      const other = commit("Other work", shared);
+      const tip = commit("Three parents", rootOid, side, other);
+      runGit(workRepo, ["update-ref", "refs/heads/main", tip, rootOid]);
+      return { tip, inner, shared, side, other };
+    }
+    const merge = scenario === "merges" ? mergeFixture() : undefined;
+    const tipOid = merge?.tip ?? rootOid;
     const blobOid = runGit(workRepo, ["rev-parse", "HEAD:README.md"]);
     const hugeOid = runGit(workRepo, ["rev-parse", "HEAD:huge.jsonl"]);
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
@@ -2693,6 +2768,23 @@ describe("native Forge Source API viewer client", () => {
           });
         }
         if (p === "/api/v1/source/commit-range") {
+          if (scenario === "merges") {
+            const start = form.get("start_commit") ?? tipOid;
+            if (form.get("expected_ref_tip") !== tipOid || form.get("expected_head") !== snap ||
+                form.get("ref_hex") !== strToHex("refs/heads/main") || (start !== rootOid && !parents.has(start))) {
+              return new Response(null, { status: 400 });
+            }
+            starts.push(start);
+            const commits = runGit(workRepo, ["rev-list", "--first-parent", start]).split("\n").map(id => ({
+              object_id: id, tree_id: treeOid, parents: parents.get(id) ?? [],
+              body_hex: strToHex(runGit(workRepo, ["cat-file", "commit", id]) + "\n"),
+            }));
+            return Response.json({
+              ...browseHeaders("source_commit_range"), snapshot_token: snap, source_ref_tip: tipOid,
+              start_commit: fault === "wrong-start" && start !== tipOid ? tipOid : start, commits,
+              stop_commit: null, next_commit: null, next_cursor: null, root_reached: true, stop_reached: false,
+            });
+          }
           return Response.json({
             ...browseHeaders("source_commit_range"), start_commit: tipOid, next_commit: null, stop_commit: null,
             ...(fault === "range-ref" ? { ref_hex: strToHex("refs/heads/topic") } : {}),
@@ -2717,15 +2809,15 @@ describe("native Forge Source API viewer client", () => {
             snapshot_token: snap,
             source_ref_tip: tipOid,
             entries: [
-              { path_hex: strToHex("README.md"), commit_id: fault === "history-commit" ? A : tipOid },
-              ...(fault === "history-missing" ? [] : [{ path_hex: strToHex("huge.jsonl"), commit_id: tipOid }]),
+              { path_hex: strToHex("README.md"), commit_id: fault === "history-commit" ? A : rootOid },
+              ...(fault === "history-missing" ? [] : [{ path_hex: strToHex("huge.jsonl"), commit_id: rootOid }]),
               ...(byteName ? [{ path_hex: byteName, commit_id: tipOid }] : []),
             ],
             next_after_path_hex: null,
             next_commit: null,
             next_cursor: null,
             root_reached: true,
-            commits_scanned: 1,
+            commits_scanned: scenario === "merges" ? 2 : 1,
             tree_entries_visited: 1,
           });
         }
@@ -2791,11 +2883,12 @@ describe("native Forge Source API viewer client", () => {
               next_index: null,
               commits: form.getAll("commit").map((c) => ({
                 commit: c,
-                first_parent: fault === "parent" ? A : null, before_tree: null,
+                first_parent: fault === "parent" ? A : parents.get(c)?.[0] ?? null,
+                before_tree: parents.has(c) ? treeOid : null,
                 after_tree: fault === "diff-tree" ? B : treeOid, paths_only: false,
                 listed_only: false,
                 too_many_paths: false,
-                entries: demoEntries,
+                entries: parents.has(c) ? [] : demoEntries,
               })),
             });
           }
@@ -2844,7 +2937,45 @@ describe("native Forge Source API viewer client", () => {
         }),
       );
       const r1 = await runGen(["--config", nativeCfg, "--local", nativeOut, "--no-mirror-fallback"]);
-      expect(r1.exitCode).toBe(0);
+      expect(r1.exitCode, r1.stderr).toBe(0);
+      if (scenario === "merges") {
+        const { inner, shared, side, other } = merge!;
+        expect(starts).toEqual([tipOid, side, other, inner]);
+        const frame = () => readFileSync(join(nativeOut, hash(chromeKey("demo"))));
+        const before = frame();
+        const initial = JSON.parse(before.toString());
+        expect(initial.counts.commits).toBe(2);
+        const read = async (path: string, status = 200) => {
+          const url = new URL("https://example.invalid/forge/demo/" + path);
+          const response = await viewer(new Request(url), {
+            FORGE_TOKEN: "test-read-token", FORGE_ORIGIN: initial.repository.origin,
+            FORGE_REPOSITORIES: { demo: { route: "/repo.git", repositoryId } }, PAGES: dirKv(nativeOut),
+          }, url);
+          expect(response?.status).toBe(status);
+          return response!;
+        };
+        const history = await (await read("commits/")).text();
+        expect(history).toContain("Three parents");
+        expect(history).not.toContain("Shared work");
+        for (const [id, edges] of parents) {
+          const html = await (await read("commit/" + id)).text();
+          for (const edge of edges) expect(html).toContain(`href="/forge/demo/commit/${edge}"`);
+        }
+        expect((await read("commit/" + shared.slice(0, 12), 302)).headers.get("location")).toBe(
+          "https://example.invalid/forge/demo/commit/" + shared);
+        const run = () => runGen(["--config", nativeCfg, "--local", nativeOut]);
+        fault = "wrong-start";
+        const refused = await run();
+        expect(refused.exitCode).not.toBe(0);
+        expect(refused.stderr).toContain("mismatched history bounds");
+        expect(frame()).toEqual(before);
+        fault = "";
+        const retry = await run();
+        expect(retry.exitCode).toBe(0);
+        expect(retry.stdout).toContain("0 commit pages to render (6 unchanged)");
+        expect(credentialOnDataRequest).toBe(false);
+        return;
+      }
       if (scenario === "coordinates") {
         const manifest = join(dir, "state-native", "manifest-local.json");
         const current = () => readFileSync(join(nativeOut, hash(chromeKey("demo"))));

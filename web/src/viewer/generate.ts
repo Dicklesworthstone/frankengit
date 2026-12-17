@@ -243,21 +243,34 @@ let chrome: Chrome;
     if (!last.has("")) last.set("", tipRef.commit);
     step(`last change found for ${last.size} paths`);
   }
-  for (const r of refs) {
-    if (r.name === defaultRef || r.annotated || commits.has(r.commit)) continue;
-    const branchRange = await commitRange(forge, {
-      ref: r.name,
+  async function extendHistory(ref: SourceRef, tip: string, startCommit?: string) {
+    const range = await commitRange(forge, {
+      ref,
       selection,
       format,
       expectedHead: snapshotHead,
-      expectedRefTip: r.commit,
+      expectedRefTip: tip,
+      startCommit,
       stopWhenKnown: commits,
     });
-    for (const c of branchRange.commits) {
-      if (!commits.has(c.oid)) {
-        commits.set(c.oid, c);
-        commitAnchor.set(c.oid, { ref: r.name, tip: r.commit });
-      }
+    for (const c of range.commits) {
+      commits.set(c.oid, c);
+      commitAnchor.set(c.oid, { ref, tip });
+    }
+  }
+  for (const r of refs) {
+    if (r.annotated || commits.has(r.commit)) continue;
+    await extendHistory(r.name, r.commit);
+  }
+  // Map iteration visits appended commits too, so nested merges need no recursion.
+  // Each first-parent walk already covered parent zero. Follow the other edges in
+  // Git order using the same visible ref and tip that supplied the merge.
+  for (const c of commits.values()) {
+    for (let i = 1; i < c.parents.length; i++) {
+      const parent = c.parents[i]!;
+      if (commits.has(parent)) continue;
+      const anchor = commitAnchor.get(c.oid)!;
+      await extendHistory(anchor.ref, anchor.tip, parent);
     }
   }
   step(`${commits.size} commits fetched from advertised refs; ${order.length} first-parent commits on ${branch}`);

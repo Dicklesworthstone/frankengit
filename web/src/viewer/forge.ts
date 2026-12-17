@@ -1543,6 +1543,8 @@ export async function commitRange(
     selection?: SourceSelection;
     expectedHead?: string;
     expectedRefTip?: string;
+    /** A verified merge parent reached through this ref. The ref tip stays pinned. */
+    startCommit?: string;
     stopCommit?: string;
     stopWhenKnown?: ReadonlyMap<string, unknown> | ReadonlySet<string>;
     limit?: number;
@@ -1550,13 +1552,18 @@ export async function commitRange(
   },
 ): Promise<{ snapshotToken: string; sourceRefTip: string; commits: Commit[] }> {
   const commits: Commit[] = [];
+  if (params.startCommit !== undefined && (!params.expectedHead || !params.expectedRefTip ||
+      !validOid(params.format, params.startCommit))) throw new ForgePageError("invalid or unpinned history start");
   let selection = params.selection;
   let expected: string | undefined;
   let snapshotToken = params.expectedHead;
   let sourceRefTip = params.expectedRefTip;
   let cursor: string | undefined;
   const cursors = new Set<string>();
-  let pageLimit = params.limit ?? 500;
+  // Short merged branches often rejoin already fetched history within a few commits.
+  // Start small there, grow on full pages and respect any reduction after a refusal.
+  let ceiling = params.limit ?? 500;
+  let pageLimit = params.startCommit ? Math.min(16, ceiling) : ceiling;
   for (;;) {
     const remaining = params.maxTotal === undefined ? pageLimit : Math.min(pageLimit, params.maxTotal - commits.length);
     if (remaining <= 0) break;
@@ -1573,19 +1580,21 @@ export async function commitRange(
       ref_hex: refHexOf(params.ref),
       expected_head: snapshotToken,
       expected_ref_tip: sourceRefTip,
+      start_commit: cursor ? undefined : params.startCommit,
       cursor,
       stop_commit: params.stopCommit,
       limit: String(n),
     }, MAX_BROWSE_REPLY));
-    pageLimit = count;
+    if (count < remaining) ceiling = count;
     selection = browseSelection(page, "source_commit_range", params, selection);
     snapshotToken ??= page.snapshot_token;
     sourceRefTip ??= page.source_ref_tip;
-    if (!cursor) expected = sourceRefTip;
+    if (!cursor) expected = params.startCommit ?? sourceRefTip;
     if (page.start_commit !== expected || page.stop_commit !== (params.stopCommit ?? null)) {
       throw new ForgePageError("mismatched history bounds");
     }
     if (!Array.isArray(page.commits) || page.commits.length > count) throw new ForgePageError("commit range exceeded requested count");
+    let joined = false;
     for (const row of page.commits) {
       if (!expected || row.object_id !== expected || row.object_id === params.stopCommit) {
         throw new ForgePageError("mismatched first-parent history");
@@ -1598,8 +1607,9 @@ export async function commitRange(
           commit.parents.some((p, i) => p !== row.parents[i] || !validOid(params.format, p))) {
         throw new ForgePageError("invalid commit tree or parent");
       }
-      if (params.stopWhenKnown?.has(row.object_id)) return { snapshotToken, sourceRefTip, commits };
-      commits.push(commit);
+      // Check the entire returned page, even when some of its suffix is already known.
+      if (params.stopWhenKnown?.has(row.object_id)) joined = true;
+      if (!joined) commits.push(commit);
       expected = commit.parents[0];
     }
     const stopped = expected !== undefined && expected === params.stopCommit;
@@ -1613,6 +1623,8 @@ export async function commitRange(
     }
     if (!page.commits.length) throw new ForgePageError("commit continuation made no progress");
     cursor = continuation(page.next_cursor, cursors);
+    if (joined || (expected && params.stopWhenKnown?.has(expected))) break;
+    pageLimit = page.commits.length === count ? Math.min(count * 2, ceiling) : count;
   }
   return { snapshotToken: snapshotToken!, sourceRefTip: sourceRefTip!, commits };
 }

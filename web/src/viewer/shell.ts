@@ -249,7 +249,9 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .cbody label{margin-top:10px;cursor:pointer}.cbody .less,.cbody input:checked~label .more{display:none}.cbody input:checked~label .less{display:inline}
 .cbody input:focus-visible~label{outline:2px solid var(--sky);outline-offset:2px}
 .commit-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:12px 20px;border-top:1px solid var(--line-2);background:var(--panel-2);color:var(--muted);font-size:13px}
-.commit-meta .right{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+.commit-meta .right{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;max-width:100%}
+.commit-meta code.sha{display:inline-block;vertical-align:middle;max-width:100%;overflow-wrap:anywhere}
+.commit-meta a.sha{display:inline-block}
 .stats{margin:20px 0 12px;color:var(--muted);font-size:13.5px}.stats b{color:var(--text)}
 .plus{color:#56d364;font-weight:650}.minus{color:#ff7b72;font-weight:650}
 .blocks{display:inline-flex;gap:2px;margin-left:4px}.blocks i{width:8px;height:8px;border-radius:2px;background:var(--panel-3)}.blocks i.a{background:#3fb950}.blocks i.d{background:#f85149}
@@ -326,6 +328,9 @@ footer .grow{flex:1}
 .repohead{padding-top:16px}.repotitle h1{font-size:18px}.repoactions{margin-left:0;width:100%}
 .boxhead{padding:10px 12px}.rows>li{padding:11px 12px}.rows .side .sha{display:none}
 .commit-hero{padding:16px}.commit-meta{padding:12px 16px}.md table{font-size:.86em}
+.commit-meta .right{display:grid;width:100%;grid-template-columns:minmax(0,1fr) auto;gap:8px}
+.commit-meta .right>span:first-child{grid-column:1/-1}
+.commit-meta .right>button{align-self:end}
 .ihead h1{font-size:21px}
 }
 .stack{display:grid;grid-template-columns:minmax(0,1fr);gap:18px;min-width:0;align-content:start}
