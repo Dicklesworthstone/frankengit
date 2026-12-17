@@ -82,6 +82,17 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       if (segs.length === 2 && oid.length < oidLength(chrome) && /^[0-9a-f]{4,63}$/.test(oid)) return { kind: "abbreviated", prefix: oid };
       break;
     }
+    case "tree-hex":
+    case "blob-hex": {
+      // Only an indexed frame can publish these keys. Do not reinterpret a
+      // display label or decode an arbitrary byte path into a text route.
+      const hex = segs[2];
+      if (!chrome.pageIndex || decode(segs[1] ?? "") !== chrome.branch ||
+          !hex || hex.length > 8192 || hex.length % 2 || /[^0-9a-f]/.test(hex)) break;
+      if (head === "tree-hex" && segs.length === 3) return slashed(rest + "/");
+      if (head === "tree-hex" ? segs.length !== 4 || segs[3] !== "" : segs.length !== 3) break;
+      return { kind: "page", page: head + "/" + hex, immutable: false };
+    }
     case "tree":
     case "blob": {
       const branch = decode(segs[1] ?? "");
@@ -91,7 +102,7 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
       const trailing = parts.length > 0 && parts[parts.length - 1] === "";
       if (trailing) parts.pop();
       const decoded = parts.map(decode);
-      if (decoded.some((p) => p === undefined || p === "" || p === "." || p === "..")) break;
+      if (decoded.some((p) => p === undefined || p === "" || p === "." || p === ".." || p.includes("\0") || p.includes("/"))) break;
       const path = decoded.join("/");
       if (head === "tree") {
         if (!path) return slashed("");
@@ -308,7 +319,7 @@ async function generatedResponse(request: Request, pages: KV, url: URL, suffix: 
       if (!value) {
         const why = route.page.startsWith("commit/")
           ? "No commit with that id is reachable from this repository's branches and tags."
-          : route.page.startsWith("tree/") || route.page.startsWith("blob/")
+          : /^(tree|blob)(-hex)?\//.test(route.page)
             ? `There is no such path on ${chrome.branch}.`
             : "There is no page at this address.";
         return missing(request, chrome, why);

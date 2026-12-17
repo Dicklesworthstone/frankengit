@@ -33,10 +33,11 @@ import {
 } from "./forge";
 import { type Commit, splitOn } from "./git";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
+import { pathHex, pathKey, pathLabel, pathPage, pathUrl } from "./paths";
 import { commitPage, diffSection, issuePage, languages, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { Store } from "./store";
-import { date, type FileDiff, language, languageName, markdown } from "./render";
+import { date, type FileDiff, language, languageName, markdown, resolveUrl } from "./render";
 import { viewer } from "./route";
 import {
   checkPublicRepositoryVisibility,
@@ -2246,6 +2247,105 @@ describe("native Forge Source API viewer client", () => {
     }
   });
 
+  test("byte paths preserve Git tree identity, history and blob coordinates across pages", async () => {
+    const head = "alg:1:" + "a".repeat(64);
+    const params = { ref: "refs/heads/main", format: "sha1", expectedHead: head, expectedRefTip: A } as const;
+    const text = "name-�";
+    const literal = fixtureBlob(strToHex(text), "literal");
+    const raw = fixtureBlob(strToHex("name-") + "ff", "bytes");
+    const files = [literal, raw];
+    const tree = fixtureOid("tree", Buffer.concat(files.flatMap(file =>
+      [bytes("100644 "), Buffer.from(file.path_hex, "hex"), bytes("\0"), Buffer.from(file.object_id, "hex")])));
+    const requests: string[][] = [];
+    let fault = "";
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        const form = new URLSearchParams(await req.text());
+        const coords = { snapshot_token: head, source_ref_tip: A };
+        if (form.get("expected_head") !== head) return new Response(null, { status: 400 });
+        if (path.endsWith("/whole-tree")) {
+          const after = form.get("after_path_hex");
+          if (after !== null && after !== literal.path_hex) return new Response(null, { status: 400 });
+          const item = after ? raw : literal;
+          return Response.json({ ...browseHeaders("source_whole_tree"), ...coords, commit: A, root_tree: tree,
+            entries: [{ ...item, kind: "file", path_hex: after && fault ? fault : item.path_hex }],
+            next_after_path_hex: after ? null : literal.path_hex });
+        }
+        if (path.endsWith("/last-changes")) {
+          return Response.json({ ...lastHeaders(A), ...coords, entries: [
+            { path_hex: literal.path_hex, commit_id: B }, { path_hex: raw.path_hex, commit_id: A }],
+            next_after_path_hex: null, next_commit: null, next_cursor: null, commits_scanned: 2,
+            tree_entries_visited: 2, root_reached: true });
+        }
+        if (!path.endsWith("/blobs")) return new Response(null, { status: 404 });
+        const keys = form.getAll("path_hex");
+        requests.push(keys);
+        const item = keys[0] === raw.path_hex ? raw : literal;
+        return Response.json({ ...browseHeaders("source_blobs"), ...coords, commit: A,
+          next_index: keys.length === 2 ? 1 : null, blobs: [fault ? literal : item], total_bytes: item.size });
+      },
+    });
+    const forge = { url: server.url.origin, token: "" };
+    try {
+      const read = () => wholeTree(forge, { ...params, pathMode: "lossless", limit: 1 });
+      const { selection, entries } = await read();
+      const keys = entries.map(e => e.path);
+      expect(keys[0]).toBe(text);
+      expect(keys[1]).not.toBe(text);
+      const index = new Map(entries.map(e => [e.path, e]));
+      const children = new Map([["", entries.toReversed()]]);
+      expect(() => verifyTree("sha1", tree, index, children)).not.toThrow();
+      expect(() => verifyTree("sha1", tree, index, new Map([["", [entries[0]!, entries[0]!]]]))).toThrow("tree identity");
+      const last = await forgeLastChanges(forge, { ...params, selection, stopWhenResolved: index, firstParents: [A, B] });
+      expect(keys.map(key => last.get(key))).toEqual([B, A]);
+      const blobs = () => readBlobs(forge, { ...params, selection, paths: keys, expectedCommit: A, expectedEntries: index });
+      await expect(readBlobs(forge, { ...params, selection, paths: keys, expectedCommit: A })).rejects.toThrow("unbound byte path");
+      const data = await blobs();
+      expect(keys.map(key => new TextDecoder().decode(data.get(key)!))).toEqual(["literal", "bytes"]);
+      expect(requests).toEqual([[literal.path_hex, raw.path_hex], [raw.path_hex]]);
+      // A caller reusing its path buffer during the request cannot relabel the reply.
+      const mutable = keys.slice();
+      const pending = readBlobs(forge, { ...params, selection, paths: mutable, expectedCommit: A, expectedEntries: index });
+      mutable.reverse();
+      expect(await pending).toEqual(data);
+      fault = "swap";
+      await expect(blobs()).rejects.toThrow(/batch/);
+      for (fault of [literal.path_hex, raw.path_hex + "00", raw.path_hex + "2f2e2e", raw.path_hex + "2f2f61",
+        raw.path_hex + "2f", raw.path_hex.toUpperCase(), "ff".repeat(4097)]) {
+        await expect(read()).rejects.toThrow(/tree path/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("byte paths keep nested names and Markdown distinct from the literal percent spelling", async () => {
+    const dir = pathKey(Buffer.from("6180", "hex"));
+    const raw = pathKey(Buffer.from("61802f62ff2e6d64", "hex"));
+    const literal = dir + "/b%FF.md";
+    const rawHex = "61802f62ff2e6d64";
+    const textHex = "61802f622546462e6d64";
+    const ctx = { base: "/forge/demo", branch: "docs/v1", dir, lookup: (key: string) =>
+      key === dir ? { type: "tree" as const, oid: A } : key === raw ? { type: "blob" as const, oid: B } : undefined };
+    expect(pathHex(raw)).toBe(rawHex);
+    expect(pathHex(literal)).toBe(textHex);
+    expect(pathLabel(raw)).toBe("a%80/b%FF.md");
+    expect(pathPage("blob", raw)).toBe("blob-hex/" + rawHex);
+    expect(pathPage("blob", rawHex)).toBe("blob/" + rawHex);
+    expect(pathUrl(ctx, "blob", "a%80/b%FF.md")).toBe("/forge/demo/blob/docs%2Fv1/a%2580/b%25FF.md");
+    expect(resolveUrl("b%FF.md#intro", ctx, false)).toBe("/forge/demo/blob-hex/docs%2Fv1/" + rawHex + "#intro");
+    expect(resolveUrl("b%25FF.md", ctx, false)).toBe("/forge/demo/blob-hex/docs%2Fv1/" + textHex);
+    expect(resolveUrl("b%FF.md", ctx, true)).toBe("/forge/demo/raw/" + B + "/b%25FF.md");
+    expect(resolveUrl("../a%80", ctx, false)).toBe("/forge/demo/tree-hex/docs%2Fv1/6180/");
+    for (const bad of ["%0062ff2e6d64", "%00%ff", "%2e%2e/%2e%2e/%ff"]) {
+      expect(resolveUrl(bad, ctx, false)).toBeUndefined();
+    }
+    const long = dir + "/" + "x".repeat(245);
+    expect(await pageKey("demo", pathPage("blob", long))).toBe("p:demo:#" + hash("blob-hex/" + pathHex(long)));
+  });
+
   test("tree verification checks nested entries in Git order for both object formats", () => {
     for (const format of ["sha1", "sha256"] as const) {
       const blob = fixtureOid("blob", bytes("value"), format);
@@ -3760,8 +3860,10 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
     try {
       const legacy = new Store(root, target, 1);
       await legacy.put({ ...raw, value: bytes("legacy") });
+      await legacy.put({ ...home, key: await pageKey(scope, "blob-hex/ff"), value: Bun.gzipSync("unindexed bytes") });
       await writeFrame(legacy, undefined);
       expect((await read(rawUrl)).body).toBe("legacy");
+      expect((await read("blob-hex/main/ff")).status).toBe(404);
 
       const populate = async (store: Store, reverse: boolean) => {
         store.beginPages(scope);
@@ -3771,6 +3873,9 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         await store.put({ key: filesKey(scope), value: Bun.gzipSync('["a.txt"]') });
         await store.put({ key: idsKey(scope, "aa"), value: bytes(JSON.stringify([oid])) });
         await store.put({ ...home, key: await pageKey(scope, "commit/" + oid), value: Bun.gzipSync("<b>Selected commit</b>") });
+        await store.put({ ...home, key: await pageKey(scope, "blob-hex/ff"), value: Bun.gzipSync("<b>Byte filename</b>") });
+        await store.put({ ...home, key: await pageKey(scope, "tree-hex/80"), value: Bun.gzipSync("<b>Byte directory</b>") });
+        await store.put({ ...home, key: await pageKey(scope, "blob/ff"), value: Bun.gzipSync("<b>Literal hex digits</b>") });
         for (let i = 1; i <= 150; i++) {
           await store.put({ ...home, key: await pageKey(scope, "issues/" + (reverse ? 151 - i : i)) });
         }
@@ -3787,6 +3892,16 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       expect(initialHome.body).toContain("First home");
       expect(initialHome.body).not.toContain(index.shards[hash(home.key).slice(0, 2)]!);
       expect((await read("issues/150")).body).toContain("First home");
+      expect((await read("blob-hex/main/ff")).body).toContain("Byte filename");
+      expect((await read("tree-hex/main/80")).location).toBe("https://example.invalid/forge/demo/tree-hex/main/80/");
+      expect((await read("tree-hex/main/80/")).body).toContain("Byte directory");
+      expect((await read("blob/main/ff")).body).toContain("Literal hex digits");
+      for (const invalid of ["blob-hex/main/FF", "blob-hex/main/f", "blob-hex/main/ff/", "blob-hex/main/ff/x",
+        "blob-hex/other/ff", "blob/main/%00ff", "tree-hex/main/80//", "blob-hex/main/" + "ff".repeat(4097)]) {
+        expect((await read(invalid)).status).toBe(404);
+      }
+      denyAt = probes + 2;
+      expect(await read("blob-hex/main/ff")).toEqual(denied);
       expect((await read("_files.json")).body).toBe('["a.txt"]');
       expect((await read("commit/aaaa")).location).toBe("https://example.invalid/forge/demo/commit/" + oid);
       for (const width of [39, 40, 41, 63]) {
@@ -3866,7 +3981,7 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
       const retry = new Store(root, target, 1);
       await writeFrame(retry, await stage(retry));
       expect((await read("")).body).toContain("Replacement");
-      for (const path of [rawUrl, "commit/aaaa", "_files.json", "issues/150"]) {
+      for (const path of [rawUrl, "commit/aaaa", "_files.json", "issues/150", "blob-hex/main/ff", "tree-hex/main/80/"]) {
         const result = await read(path);
         expect(result.status).toBe(404);
         expect(result.body).toContain("<h1 class=\"h2\">Not found</h1>");

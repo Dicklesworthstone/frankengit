@@ -312,6 +312,7 @@ dialog.finder::backdrop{background:rgb(2 4 8/.62);backdrop-filter:blur(3px)}
 .finder input{flex:1;border:0;background:transparent;color:var(--text);font:15px var(--sans);outline:none}
 .finder ol{list-style:none;margin:0;padding:6px;max-height:calc(min(70vh,640px) - 100px);overflow:auto}
 .finder li a{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;color:var(--soft);font:13px var(--mono);font-variant-ligatures:none}
+.finder .filename{min-width:0;overflow-wrap:anywhere}
 .finder li a[aria-selected=true]{background:rgb(255 138 61/.14);color:var(--text);text-decoration:none}
 .finder li a mark{background:none;color:var(--accent);font-weight:700}
 .finder .hint{padding:9px 16px;border-top:1px solid var(--line-2);color:var(--faint);font-size:12px;display:flex;gap:14px}
@@ -372,10 +373,16 @@ if(code){const rows=$$('tr',code);const mark=scroll=>{for(const r of rows)r.clas
 const dlg=$('dialog.finder');
 if(dlg){const input=$('input',dlg),list=$('ol',dlg),base=dlg.dataset.base,branch=dlg.dataset.branch;let files=null,sel=0,shown=[];
 const load=()=>files||(files=fetch(base+'/_files.json').then(r=>r.json()).catch(()=>[]));
-const score=(p,q)=>{let i=0,s=0,last=-2;const lp=p.toLowerCase();for(const ch of q){const j=lp.indexOf(ch,i);if(j<0)return -1;s+=j===last+1?3:1;if(j===0||lp[j-1]==='/'||lp[j-1]==='_'||lp[j-1]==='-'||lp[j-1]==='.')s+=2;last=j;i=j+1}return s*100-p.length};
+const score=(p,q)=>{let i=0,s=0,last=-2;const lp=p.toLowerCase();for(const ch of q){const j=lp.indexOf(ch,i);if(j<0)return -1;s+=j===last+1?3:1;if(j===0||lp[j-1]==='/'||lp[j-1]==='_'||lp[j-1]==='-'||lp[j-1]==='.')s+=2;last=j;i=j+1}return Math.max(0,s*100-p.length)};
 const hl=(p,q)=>{let i=0,out='';const lp=p.toLowerCase();for(let k=0;k<p.length;k++){const c=p[k].replace(/[&<>]/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;'})[x]);if(i<q.length&&lp[k]===q[i]){out+='<mark>'+c+'</mark>';i++}else out+=c}return out};
-const url=p=>base+'/blob/'+encodeURIComponent(branch)+'/'+p.split('/').map(encodeURIComponent).join('/');
-const render=async()=>{const all=await load();const q=input.value.trim().toLowerCase().replace(/\\s+/g,'');shown=q?all.map(p=>[score(p,q),p]).filter(x=>x[0]>=0).sort((a,b)=>b[0]-a[0]).slice(0,60).map(x=>x[1]):all.slice(0,60);sel=Math.min(sel,Math.max(0,shown.length-1));list.innerHTML=shown.map((p,i)=>'<li><a href="'+url(p)+'" aria-selected="'+(i===sel)+'">'+hl(p,q)+'</a></li>').join('')||'<li class="note">No matching files</li>'};
+const label=p=>typeof p==='string'?p:p.label;
+const url=p=>typeof p==='string'?base+'/blob/'+encodeURIComponent(branch)+'/'+p.split('/').map(encodeURIComponent).join('/'):base+'/blob-hex/'+encodeURIComponent(branch)+'/'+encodeURIComponent(p.hex);
+const render=async()=>{
+  const all=await load(),q=input.value.trim().toLowerCase().replace(/\\s+/g,'');
+  shown=q?all.map(p=>[score(label(p),q),p]).filter(x=>x[0]>=0).sort((a,b)=>b[0]-a[0]).slice(0,60).map(x=>x[1]):all.slice(0,60);
+  sel=Math.min(sel,Math.max(0,shown.length-1));
+  list.innerHTML=shown.map((p,i)=>'<li><a href="'+url(p)+'" aria-selected="'+(i===sel)+'">'+(typeof p==='string'?'':'<span class="badge">bytes</span>')+'<span class="filename">'+hl(label(p),q)+'</span></a></li>').join('')||'<li class="note">No matching files</li>'
+};
 const open=()=>{if(!dlg.open){dlg.showModal();input.value='';sel=0;render();input.focus()}};
 for(const b of $$('[data-finder]'))b.addEventListener('click',open);
 addEventListener('keydown',e=>{const t=e.target;if(t.closest&&t.closest('input,textarea,select,[contenteditable]'))return;if(e.metaKey||e.ctrlKey||e.altKey)return;if(e.key==='t'||e.key==='/'){e.preventDefault();open()}});

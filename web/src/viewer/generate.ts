@@ -39,6 +39,7 @@ import {
   wholeTree,
 } from "./forge";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
+import { hasBytePath, pathHex, pathLabel, pathPage } from "./paths";
 import {
   blob,
   COMMITS_PER_PAGE,
@@ -171,7 +172,7 @@ const { format } = ad;
 const advertisedDefault = ad.head ?? (ad.refs.has("HEAD") ? "refs/heads/main" : undefined);
 const advertisedTip = advertisedDefault && ad.refs.get(advertisedDefault);
 const treeData = advertisedDefault && advertisedTip
-  ? await wholeTree(forge, { ref: advertisedDefault, format, expectedRefTip: advertisedTip })
+  ? await wholeTree(forge, { ref: advertisedDefault, format, expectedRefTip: advertisedTip, pathMode: "lossless" })
   : undefined;
 
 let entries: TreeEntry[];
@@ -200,7 +201,8 @@ let chrome: Chrome;
     siblings.push(e);
   }
   const kindRank = (e: TreeEntry) => (e.type === "tree" ? 0 : e.type === "commit" ? 1 : 2);
-  for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Stable grouping preserves native component byte order within each kind.
+  for (const list of children.values()) list.sort((a, b) => kindRank(a) - kindRank(b));
 
   if (treeData && tipRef) {
     step(`${entries.length} tree entries at the tip (snapshot ${snapshotHead.slice(0, 20)}…)`);
@@ -382,7 +384,7 @@ let chrome: Chrome;
 
     await putPage("", home(repo, { readme: readmePayload(rootReadme), issues: issueCounts, pulls: pullCounts, generatedAt }));
     for (const { dir, readme } of dirReadmes) {
-      await putPage(`tree/${dir.path}`, treePage(repo, dir.path, readmePayload(readme)));
+      await putPage(pathPage("tree", dir.path), treePage(repo, dir.path, readmePayload(readme)));
     }
     step(`home and ${dirReadmes.length} directories`);
   }
@@ -400,7 +402,7 @@ let chrome: Chrome;
     for (const e of entries) {
       if (e.type !== "blob") continue;
       const source = sources.blob(e);
-      const key = await pageKey(scope, `blob/${e.path}`);
+      const key = await pageKey(scope, pathPage("blob", e.path));
       const needPage = !store.current(key, source);
       const needRaw = raw.has(e.oid) && !store.current(rawKey(scope, e.oid), "raw");
       if (!needPage && !needRaw) continue;
@@ -409,7 +411,7 @@ let chrome: Chrome;
       const skipBlobFetch = !needRaw && e.size > RAW_MAX && e.size > MAX_INLINE_TEXT;
       if (skipBlobFetch) {
         if (needPage) {
-          await putPage(`blob/${e.path}`, blob(repo, e, null), source);
+          await putPage(pathPage("blob", e.path), blob(repo, e, null), source);
           pages++;
         }
         continue;
@@ -423,7 +425,7 @@ let chrome: Chrome;
         raws++;
       }
       if (item.needPage) {
-        await putPage(`blob/${item.entry.path}`, blob(repo, item.entry, data), item.source);
+        await putPage(pathPage("blob", item.entry.path), blob(repo, item.entry, data), item.source);
         pages++;
         if (pages % 2000 === 0) step(`files: ${pages} pages, ${raws} raw so far`);
       }
@@ -475,7 +477,8 @@ let chrome: Chrome;
 
   await store.put({
     key: filesKey(scope),
-    value: Bun.gzipSync(JSON.stringify(entries.filter((e) => e.type === "blob").map((e) => e.path))),
+    value: Bun.gzipSync(JSON.stringify(entries.filter((e) => e.type === "blob").map(({ path }) =>
+      hasBytePath(path) ? { label: pathLabel(path), hex: pathHex(path) } : path))),
   });
 
   /* ---------------------------------------------------------------- history */
@@ -610,8 +613,9 @@ await requirePublicRepository(repository, readVisibilityToken(cfg.tokenFile), { 
 await store.put({ key: chromeKey(cfg.slug), value: new TextEncoder().encode(JSON.stringify(chrome)) });
 await store.close();
 
-const stale = store.keys().filter((k) => k.startsWith(`p:${scope}:tree/`) || k.startsWith(`p:${scope}:blob/`));
-const live = new Set(await Promise.all(entries.map((e) => pageKey(scope, `${e.type === "tree" ? "tree" : "blob"}/${e.path}`))));
+const pagePrefix = `p:${scope}:`;
+const stale = store.keys().filter(k => k.startsWith(pagePrefix) && /^(tree|blob)(-hex)?\//.test(k.slice(pagePrefix.length)));
+const live = new Set(await Promise.all(entries.map((e) => pageKey(scope, pathPage(e.type === "tree" ? "tree" : "blob", e.path)))));
 const gone = stale.filter((k) => !live.has(k));
 const breakdown = [...requestCounts.entries()]
   .sort((a, b) => b[1] - a[1])

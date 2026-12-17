@@ -4,12 +4,11 @@
 // checked and resolved here.
 import hljs from "highlight.js";
 import { Marked, type Tokens } from "marked";
+import { pathKey, pathLabel, pathUrl } from "./paths";
+export { encodePath } from "./paths";
 
 export const escape = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-
-/** Encodes each path segment for a URL, keeping the slashes. */
-export const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 /** "Dec 8, 2026" in UTC, inside a <time> the page script may restate relative to now. */
@@ -168,11 +167,21 @@ export function resolveUrl(raw: string, ctx: LinkContext | undefined, image: boo
   const query = url.indexOf("?");
   const cut = Math.min(hash < 0 ? url.length : hash, query < 0 ? url.length : query);
   const fragment = hash >= 0 ? url.slice(hash) : "";
+  const encoded = url.slice(0, cut);
   let target: string;
   try {
-    target = decodeURIComponent(url.slice(0, cut));
+    target = decodeURIComponent(encoded);
+    if (target.includes("\0")) return undefined;
   } catch {
-    target = url.slice(0, cut);
+    // Markdown can address a byte-only file with percent-encoded octets.
+    // Decode once, before resolving dot components relative to the document.
+    if (encoded.length > 3 * 4096 || encoded.includes("\0")) return undefined;
+    // Latin-1 gives each UTF-8 octet its own code unit while replacing %HH.
+    const octets = Buffer.from(encoded).toString("latin1").replace(/%([0-9a-f]{2})/gi,
+      (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+    const bytes = Buffer.from(octets, "latin1");
+    if (bytes.includes(0)) return undefined;
+    target = pathKey(bytes);
   }
   const path = normalize(target.startsWith("/") ? target : `${ctx.dir}/${target}`);
   if (path === undefined) return undefined;
@@ -180,12 +189,11 @@ export function resolveUrl(raw: string, ctx: LinkContext | undefined, image: boo
   const found = ctx.lookup(path);
   if (image) {
     if (found?.type === "blob" && (ctx.hasRaw?.(found.oid) ?? true)) {
-      return `${ctx.base}/raw/${found.oid}/${encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))}`;
+      return `${ctx.base}/raw/${found.oid}/${encodeURIComponent(pathLabel(path.slice(path.lastIndexOf("/") + 1)))}`;
     }
     return undefined;
   }
-  if (found?.type === "tree") return `${ctx.base}/tree/${encodeURIComponent(ctx.branch)}/${encodePath(path)}/${fragment}`;
-  return `${ctx.base}/blob/${encodeURIComponent(ctx.branch)}/${encodePath(path)}${fragment}`;
+  return pathUrl(ctx, found?.type === "tree" ? "tree" : "blob", path) + fragment;
 }
 
 const VOID = new Set(["br", "hr", "img", "source", "wbr"]);

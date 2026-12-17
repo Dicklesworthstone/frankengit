@@ -4,6 +4,7 @@
 // pull requests. The first tree page selects the snapshot for every subsequent read.
 import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
+import { componentBytes, hasBytePath, pathHex, pathKey } from "./paths";
 import type { DiffLine, FileDiff, Hunk } from "./render";
 
 export type { Commit, Person, Ref, TreeEntry };
@@ -1259,13 +1260,14 @@ export function verifyTree(
     let length = 0;
     const rows = entries.map(entry => {
       const name = entry.path.slice(dir ? dir.length + 1 : 0);
-      const prefix = Buffer.from(`${entry.type === "tree" ? "40000" : entry.mode} ${name}\0`);
-      length += prefix.length + oidBytes;
-      return { prefix, order: Buffer.from(entry.type === "tree" ? name + "/" : name), oid: entry.oid };
+      const raw = componentBytes(name);
+      const mode = entry.type === "tree" ? "40000 " : entry.mode + " ";
+      length += mode.length + raw.length + 1 + oidBytes;
+      return { mode, raw, order: entry.type === "tree" ? Buffer.concat([raw, Buffer.of(47)]) : raw, oid: entry.oid };
     });
     rows.sort((a, b) => Buffer.compare(a.order, b.order));
     const hash = objectHash(format, "tree", length);
-    for (const row of rows) hash.update(row.prefix).update(row.oid, "hex");
+    for (const row of rows) hash.update(row.mode).update(row.raw).update("\0").update(row.oid, "hex");
     if (hash.digest("hex") !== (dir ? byPath.get(dir)?.oid : root)) throw new ForgePageError("mismatched Git tree identity");
   }
 }
@@ -1279,6 +1281,8 @@ export async function wholeTree(
     expectedHead?: string;
     expectedRefTip?: string;
     atCommit?: string;
+    /** The page generator can consume lossless path keys. Text callers must never get an escaped alias. */
+    pathMode?: "utf8" | "lossless";
     limit?: number;
   },
 ): Promise<{ selection: SourceSelection; snapshotToken: string; sourceRefTip: string; rootTree: string; entries: TreeEntry[] }> {
@@ -1317,7 +1321,7 @@ export async function wholeTree(
     if (afterPathHex && !page.entries.length) throw new ForgePageError("empty tree continuation");
     for (const e of page.entries) {
       const { path, key } = browsePath(e?.path_hex, previous);
-      if (path === undefined) throw new ForgePageError("unsupported non-UTF-8 tree path");
+      if (params.pathMode !== "lossless" && hasBytePath(path)) throw new ForgePageError("unsupported non-UTF-8 tree path");
       previous = key;
       const type: TreeEntry["type"] = e.kind === "directory" ? "tree" : e.kind === "gitlink" ? "commit" : "blob";
       if (!validOid(params.format, e.object_id) || !sourceKinds.has(e.mode) || sourceKinds.get(e.mode) !== e.kind ||
@@ -1360,15 +1364,15 @@ function browsePath(hex: string, previous?: Buffer) {
     throw new ForgePageError("invalid tree path bytes");
   }
   const key = Buffer.from(hex, "hex");
-  const path = utf8Text.decode(key);
-  if (path.includes("\0") || path.split("/").some(part => !part || part === "." || part === "..")) {
+  if (key.includes(0)) throw new ForgePageError("invalid tree path");
+  const path = pathKey(key);
+  if (path.split("/").some(part => !part || part === "." || part === "..")) {
     throw new ForgePageError("invalid tree path");
   }
   // Native cmp_path_components orders a/b before a.ext. NUL sorts before every legal name byte.
   for (let i = 0; i < key.length; i++) if (key[i] === 47) key[i] = 0;
   if (previous && previous.compare(key) >= 0) throw new ForgePageError("invalid tree path order");
-  // A retired non-UTF-8 name cannot match a live UTF-8 path, even one containing a literal U+FFFD.
-  return { key, path: path.includes("\ufffd") && strToHex(path) !== hex ? undefined : path };
+  return { key, path };
 }
 
 /**
@@ -1491,7 +1495,7 @@ export async function forgeLastChanges(
         }
         const { key, path } = browsePath(e.path_hex, previous);
         previous = key;
-        if (path !== undefined && (!tipPaths || tipPaths.has(path)) && !last.has(path)) staged.set(path, e.commit_id);
+        if ((tipPaths ? tipPaths.has(path) : !hasBytePath(path)) && !last.has(path)) staged.set(path, e.commit_id);
       }
       if (page.next_after_path_hex === null) break;
       if (page.entries.length !== limit || page.next_after_path_hex !== page.entries.at(-1)?.path_hex ||
@@ -1696,7 +1700,11 @@ export async function readBlobs(
   const batchLimit = params.maxTotalBytes ?? 4 * 1024 * 1024;
   const refHex = strToHex(params.ref);
   for (let sliceStart = 0; sliceStart < params.paths.length; sliceStart += MAX_BATCH_BLOBS) {
-    const slice = params.paths.slice(sliceStart, sliceStart + MAX_BATCH_BLOBS).map(strToHex);
+    const keys = params.paths.slice(sliceStart, sliceStart + MAX_BATCH_BLOBS);
+    const slice = keys.map(path => {
+      if (hasBytePath(path) && !params.expectedEntries?.has(path)) throw new ForgePageError("unbound byte path");
+      return pathHex(path);
+    });
     let offset = 0;
     let limit = slice.length;
     while (offset < slice.length) {
@@ -1727,7 +1735,8 @@ export async function readBlobs(
       if (page.commit !== params.expectedCommit) throw new ForgePageError("mismatched blob batch commit");
       let total = 0;
       for (const [index, item] of page.blobs.entries()) {
-        const path = hexToStr(item.path_hex);
+        // checkBatch matched the exact request bytes, even after a partial batch.
+        const path = keys[offset + index]!;
         if (item.status !== "ok" && item.status !== "too_large") throw new ForgePageError("missing pinned blob");
         if (!validOid(params.format, item.object_id) || !["100644", "100755", "120000"].includes(item.mode) ||
             !Number.isSafeInteger(item.size) || item.size < 0 || (item.status === "too_large") !== (item.size > blobLimit)) {

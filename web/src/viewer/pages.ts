@@ -3,6 +3,7 @@
 // the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
 import { createHash } from "node:crypto";
 import type { Commit, Person, TreeEntry } from "./git";
+import { hasBytePath, pathHex, pathLabel, pathUrl } from "./paths";
 import {
   githubLink, hexToStr, type Imported, imported, type IssueHistory, type Observation, observations,
   type ForgeRef, type PullComment, type PullDiff, type PullHistory, refStartsWith, strToHex,
@@ -13,7 +14,6 @@ import {
   date,
   dayKey,
   dayLabel,
-  encodePath,
   escape,
   type FileDiff,
   grouped,
@@ -165,7 +165,7 @@ const MARKDOWN = /\.(md|markdown|mdown)$/i;
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
-  const markdownLinks = digest("record-links-v2", r.tip?.oid, [...r.numbers]);
+  const markdownLinks = digest("record-links-v3", r.tip?.oid, [...r.numbers]);
   return {
     blob(entry: TreeEntry) {
       if (!r.tip) throw new Error("Cannot render a file without a default tip");
@@ -173,7 +173,7 @@ export function pageSources(r: Repo) {
       return digest(
         entry.oid, entry.size, r.name, r.branch, r.raw.has(entry.oid), last.oid,
         last.subject.includes("#") ? subjectHtml(r, last.subject, `${r.base}/commit/${last.oid}`) : null,
-        MARKDOWN.test(entry.path) ? markdownLinks : null,
+        MARKDOWN.test(pathLabel(entry.path)) ? markdownLinks : null,
       );
     },
     commit(c: Commit) {
@@ -197,9 +197,15 @@ function linkContext(r: Repo, dir: string): LinkContext {
   };
 }
 
-const treeUrl = (r: Repo, path: string) => (path ? `${r.base}/tree/${encodeURIComponent(r.branch)}/${encodePath(path)}/` : `${r.base}/`);
-const blobUrl = (r: Repo, path: string) => `${r.base}/blob/${encodeURIComponent(r.branch)}/${encodePath(path)}`;
-export const rawUrl = (r: Repo, oid: string, path: string) => `${r.base}/raw/${oid}/${encodeURIComponent(path.slice(path.lastIndexOf("/") + 1))}`;
+const treeUrl = (r: Repo, path: string) => pathUrl(r, "tree", path);
+const blobUrl = (r: Repo, path: string) => pathUrl(r, "blob", path);
+export const rawUrl = (r: Repo, oid: string, path: string) =>
+  `${r.base}/raw/${oid}/${encodeURIComponent(pathLabel(path.slice(path.lastIndexOf("/") + 1)))}`;
+
+function componentHtml(key: string) {
+  const badge = hasBytePath(key) ? '<span class="badge">bytes</span> ' : "";
+  return badge + escape(pathLabel(key));
+}
 
 /** The newest commit touching `path`, as the bar above a file list or file. */
 function lastCommitBar(r: Repo, path: string, extra = "") {
@@ -217,9 +223,11 @@ function crumbs(r: Repo, path: string, isFile: boolean) {
     at = at ? `${at}/${part}` : part;
     const lastPart = i === parts.length - 1;
     out.push(`<span class="sep">/</span>`);
-    out.push(lastPart ? `<b>${escape(part)}</b>` : `<a href="${treeUrl(r, at)}">${escape(part)}</a>`);
+    out.push(lastPart ? `<b>${componentHtml(part)}</b>` : `<a href="${treeUrl(r, at)}">${componentHtml(part)}</a>`);
   });
-  const copy = `<button type="button" class="btn small" data-copy="${escape(path)}" aria-label="Copy path">${ICON.copy}</button>`;
+  const copy = hasBytePath(path)
+    ? `<button type="button" class="btn small" data-copy="${pathHex(path)}" aria-label="Copy path as hex">${ICON.copy} Copy path as hex</button>`
+    : `<button type="button" class="btn small" data-copy="${escape(path)}" aria-label="Copy path">${ICON.copy}</button>`;
   return `<h1 class="path"><span class="branchsel">${ICON.branch}${escape(r.branch)}</span>${out.join("")}${isFile ? copy : ""}</h1>`;
 }
 
@@ -230,17 +238,17 @@ function fileTable(r: Repo, dir: string) {
     rows.push(`<tr class="up"><td class="n" colspan="3"><a href="${treeUrl(r, up)}" aria-label="Parent directory">${ICON.dir}<span>..</span></a></td></tr>`);
   }
   for (const e of r.children.get(dir) ?? []) {
-    const name = e.path.slice(dir ? dir.length + 1 : 0);
+    const name = componentHtml(e.path.slice(dir ? dir.length + 1 : 0));
     const oid = r.last.get(e.path);
     const c = oid ? r.commits.get(oid) : undefined;
     let link: string;
-    if (e.type === "tree") link = `<a href="${treeUrl(r, e.path)}">${ICON.dir.replace("<svg", '<svg class="d"')}<span>${escape(name)}</span></a>`;
-    else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${escape(name)} @ ${short(e.oid)}</span></span>`;
-    else link = `<a href="${blobUrl(r, e.path)}">${ICON.file.replace("<svg", '<svg class="f"')}<span>${escape(name)}</span></a>`;
+    if (e.type === "tree") link = `<a href="${treeUrl(r, e.path)}">${ICON.dir.replace("<svg", '<svg class="d"')}<span>${name}</span></a>`;
+    else if (e.type === "commit") link = `<span class="sub-mod" title="Submodule at ${e.oid}">${ICON.submodule.replace("<svg", '<svg class="d"')}<span>${name} @ ${short(e.oid)}</span></span>`;
+    else link = `<a href="${blobUrl(r, e.path)}">${ICON.file.replace("<svg", '<svg class="f"')}<span>${name}</span></a>`;
     const msg = c ? `<a href="${r.base}/commit/${c.oid}" title="${escape(c.subject)}">${escape(c.subject)}</a>` : "";
     rows.push(`<tr><td class="n">${link}</td><td class="m">${msg}</td><td class="t">${c ? date(c.committer.time) : ""}</td></tr>`);
   }
-  return `<table class="files" aria-label="Files in ${escape(dir || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
+  return `<table class="files" aria-label="Files in ${escape(pathLabel(dir) || r.name)}"><tbody>${rows.join("")}</tbody></table>`;
 }
 
 const README = /^readme(\.(md|markdown|mdown|txt|rst))?$/i;
@@ -274,7 +282,7 @@ export function languages(entries: Iterable<TreeEntry>) {
   let all = 0;
   for (const e of entries) {
     if (e.type !== "blob" || e.size <= 0) continue;
-    const name = e.path.slice(e.path.lastIndexOf("/") + 1);
+    const name = pathLabel(e.path.slice(e.path.lastIndexOf("/") + 1));
     const ext = name === "Makefile" ? "mk" : name === "Dockerfile" ? "dockerfile" : name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
     const lang = Object.hasOwn(LANGS, ext) ? LANGS[ext] : undefined;
     if (!lang) continue;
@@ -339,7 +347,7 @@ ${r.tip ? `<li>${ICON.file}<span><b>${grouped(files)}</b> files at the tip</span
 
 export function tree(r: Repo, dir: string, readme?: { entry: TreeEntry; text: string }): Fragment {
   return {
-    title: `${dir} at ${r.branch}`,
+    title: `${pathLabel(dir)} at ${r.branch}`,
     tab: "code",
     html: `${crumbs(r, dir, false)}<div class="stack"><div class="box">${lastCommitBar(r, dir)}${fileTable(r, dir)}</div>${readme ? documentBox(r, readme.entry, readme.text, readme.entry.path.slice(dir.length + 1)) : ""}</div>`,
   };
@@ -357,7 +365,7 @@ export function isBinary(data: Uint8Array) {
 
 export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragment {
   const path = entry.path;
-  const name = path.slice(path.lastIndexOf("/") + 1);
+  const name = pathLabel(path.slice(path.lastIndexOf("/") + 1));
   const raw = r.raw.has(entry.oid) ? rawUrl(r, entry.oid, path) : undefined;
   const actions = raw ? `<a class="btn small" href="${raw}">Raw</a><a class="btn small" href="${raw}" download="${escape(name)}">Download</a>` : "";
   const size = data ? data.length : Math.max(0, entry.size);
@@ -372,9 +380,9 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
     body = `<p class="note">This file is ${bytes(size)}, too large to show here. ${raw ? `<a href="${raw}">View it raw</a>.` : ""}</p>`;
   } else {
     const text = new TextDecoder("utf-8", { fatal: false }).decode(data);
-    const lines = codeLines(text, path);
+    const lines = codeLines(text, name);
     const count = text === "" ? 0 : lines.length;
-    const lang = languageName(path);
+    const lang = languageName(name);
     meta = `${plural(count, "line")} · ${bytes(data.length)}${lang ? ` · ${escape(lang)}` : ""}`;
     const table = `<div class="codewrap"><table class="code"><tbody>${lines
       .map((l, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}" data-n="${i + 1}">${i + 1}</a></td><td class="lc">${l || " "}</td></tr>`)
@@ -386,7 +394,7 @@ export function blob(r: Repo, entry: TreeEntry, data: Uint8Array | null): Fragme
     } else body = count ? table : `<p class="note">This file is empty.</p>`;
   }
   return {
-    title: `${path} at ${r.branch}`,
+    title: `${pathLabel(path)} at ${r.branch}`,
     tab: "code",
     html: `${crumbs(r, path, true)}<div class="stack"><div class="box">${lastCommitBar(r, path)}</div><div class="box"><div class="boxhead blobhead">${toggle}<span class="fname">${escape(name)}</span><span class="meta">${meta}</span><div class="right">${actions}</div></div>${body}</div></div>`,
   };
