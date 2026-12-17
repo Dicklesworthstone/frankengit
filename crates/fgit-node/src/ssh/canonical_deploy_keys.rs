@@ -247,6 +247,42 @@ impl CanonicalDeployKeyAuthorizer {
         }
         Self::check_principal_not_deprovisioned_in_lanes(&self.lanes, principal)
     }
+
+    fn check_principal_account_lifecycle_in_lanes(
+        lanes: &NodeLanes,
+        principal: PrincipalId,
+        service: SshGitService,
+    ) -> Result<(), AuthRefusal> {
+        let node = lanes
+            .lease()
+            .ok_or(AuthRefusal::AuthorizationSourceUnavailable)?;
+        let request = node.request_context();
+        let outcome = node.runtime().block_on(
+            node.enforce_principal_account_ssh_lifecycle_in(&request, principal, service),
+        );
+        drop(request);
+        let cleanup = if matches!(outcome, Err(AuthRefusal::AuthorizationSourceUnavailable)) {
+            node.shutdown()
+        } else {
+            lanes.restore(node)
+        };
+        if let Err(error) = cleanup {
+            eprintln!("SSH canonical principal-lifecycle cleanup failed: {error}");
+            return Err(AuthRefusal::AuthorizationSourceUnavailable);
+        }
+        outcome
+    }
+
+    fn check_principal_account_lifecycle(
+        &self,
+        principal: PrincipalId,
+        service: SshGitService,
+    ) -> Result<(), AuthRefusal> {
+        if let Some(identity_lanes) = &self.identity_lanes {
+            Self::check_principal_account_lifecycle_in_lanes(identity_lanes, principal, service)?;
+        }
+        Self::check_principal_account_lifecycle_in_lanes(&self.lanes, principal, service)
+    }
 }
 
 impl Drop for CanonicalDeployKeyAuthorizer {
@@ -314,6 +350,11 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
                         identity_lanes,
                         grant.principal(),
                     )?;
+                    Self::check_principal_account_lifecycle_in_lanes(
+                        identity_lanes,
+                        grant.principal(),
+                        service,
+                    )?;
                     self.check_owner_lifecycle(service)?;
                 }
                 Ok(grant)
@@ -327,8 +368,10 @@ impl SshCommandAuthorizer for CanonicalDeployKeyAuthorizer {
                     )?;
                     // Restored/stale file-based or static deploy keys must
                     // never resurrect a canonically deprovisioned principal,
-                    // and must honor the owner's ReadOnly/Closing/Deleted state.
+                    // and must honor both the key principal's and repository
+                    // owner's ReadOnly/Closing/Deleted account lifecycle.
                     self.check_principal_not_deprovisioned(grant.principal())?;
+                    self.check_principal_account_lifecycle(grant.principal(), service)?;
                     self.check_owner_lifecycle(service)?;
                     Ok(grant)
                 } else {

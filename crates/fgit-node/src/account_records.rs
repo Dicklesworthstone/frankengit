@@ -1379,6 +1379,33 @@ impl OneNode {
         enforce_owner_account_ssh_lifecycle(owner_account.as_ref(), service)
     }
 
+    /// Enforces a deploy-key principal's own canonical `AccountLifecycleState`
+    /// (`frankengit-epic-zy8q.40`).
+    ///
+    /// - Principals without a canonical `Account` record (such as standalone
+    ///   bot/CI deploy keys) are permitted unchanged.
+    /// - Principals whose canonical `Account` is `Deleted` fail closed with
+    ///   `DeployKeyRefusal::Revoked` on every SSH service.
+    /// - Principals whose canonical `Account` is `ReadOnly` or `Closing`
+    ///   refuse `SshGitService::ReceivePack` with
+    ///   `DeployKeyRefusal::ScopeNotGranted { requested: DeployKeyScope::Write }`
+    ///   while permitting `SshGitService::UploadPack`.
+    pub(crate) async fn enforce_principal_account_ssh_lifecycle_in(
+        &self,
+        request: &NodeRequestContext,
+        principal: PrincipalId,
+        service: SshGitService,
+    ) -> Result<(), AuthRefusal> {
+        let Some(account) = self
+            .read_account_by_principal_in(request, principal)
+            .await
+            .map_err(|_| AuthRefusal::AuthorizationSourceUnavailable)?
+        else {
+            return Ok(());
+        };
+        enforce_owner_account_ssh_lifecycle(Some(&account), service)
+    }
+
     /// Enforces the owning account's canonical SSH lifecycle against this node's
     /// configured external `IdentityAuthorityConfig` store, if any, in addition
     /// to any local ownership record (`frankengit-epic-zy8q.40`).

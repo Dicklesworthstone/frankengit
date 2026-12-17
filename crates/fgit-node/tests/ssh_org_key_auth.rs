@@ -1046,25 +1046,10 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
         assert!(matches!(del_out.outcome, DecisionOutcome::Committed { .. }));
     }
 
-    // 1b. Also create outsider Eve whose principal is deprovisioned while still
-    //     holding an active SSH key on her Active account (exercising the exact
-    //     live-key private-access-before-deprovisioning order in account_records.rs).
-    let deprov_eve = id_node
-        .runtime()
-        .block_on(id_node.deprovision_principal_in(
-            &id_req,
-            &op_session(ADMIN, "deprov-eve-before-key"),
-            &DeprovisionPrincipalRequest {
-                target_principal: eve,
-                reason: "pre-deprovisioned outsider".to_owned(),
-                http_credentials_files: Vec::new(),
-                ssh_deploy_keys_files: Vec::new(),
-                target_repositories: Vec::new(),
-            },
-            limits,
-        ))
-        .expect("deprovision eve");
-    assert!(deprov_eve.receipt.containment_failures.is_empty());
+    // 1b. Also create outsider Eve with an Active account + active SSH key on
+    //     id_node, and deprovision Eve on both priv_node and pub_node (proving
+    //     split-authority repo-local deprovisioning never leaks private repo
+    //     existence while still refusing public-repo reads with Revoked).
     create_account_with_key(
         &id_node,
         5,
@@ -1076,6 +1061,25 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
         k_eve,
         "eve",
     );
+    for (repo_node, tag) in [(&priv_node, "priv"), (&pub_node, "pub")] {
+        let req = repo_node.request_context();
+        let deprov_eve = repo_node
+            .runtime()
+            .block_on(repo_node.deprovision_principal_in(
+                &req,
+                &op_session(ADMIN, &format!("deprov-eve-{tag}")),
+                &DeprovisionPrincipalRequest {
+                    target_principal: eve,
+                    reason: format!("repo-local deprovision outsider ({tag})"),
+                    http_credentials_files: Vec::new(),
+                    ssh_deploy_keys_files: Vec::new(),
+                    target_repositories: Vec::new(),
+                },
+                limits,
+            ))
+            .expect("deprovision eve on repo node");
+        assert!(deprov_eve.receipt.containment_failures.is_empty());
+    }
 
     let priv_auth = CanonicalDeployKeyAuthorizer::for_node(&priv_node, None);
     let pub_auth = CanonicalDeployKeyAuthorizer::for_node(&pub_node, None);
@@ -1154,5 +1158,236 @@ fn deleted_outsider_ssh_key_never_leaks_private_repo_existence_while_member_and_
     drop(pub_auth);
     priv_node.shutdown().expect("shutdown priv node");
     pub_node.shutdown().expect("shutdown pub node");
+    id_node.shutdown().expect("shutdown id node");
+}
+
+#[test]
+fn canonical_and_fallback_deploy_keys_enforce_principal_account_lifecycle_while_active_owner_and_bot_twins_succeed()
+ {
+    use std::sync::Arc;
+
+    use fgit_crypto::{VerifyingKey, sha256_digest};
+    use fgit_forge::DeployKeyNumber;
+    use fgit_forge::event::deploy_key::{
+        DEPLOY_KEY_SCOPE_READ, DEPLOY_KEY_SCOPE_WRITE, DeployKeyAction, DeployKeyCommand,
+    };
+    use fgit_identity::deploy_key::{DeployKeyBinding, DeployKeyRefusal, DeployKeyScope};
+    use fgit_ssh::StaticDeployKeyAuthorizer;
+
+    const BOT: PrincipalId = PrincipalId::from_bytes([0xB0; 16]);
+
+    let scratch = TempDir::new("dk-principal-lifecycle");
+    let id_root = scratch.path().join("identity");
+    let repo_root = scratch.path().join("repo");
+
+    let id_node = init_serving_node(&id_root, TENANT_A, ID_REPO_A, None);
+    let id_cfg = IdentityAuthorityConfig::new(id_root, TENANT_A, ID_REPO_A, GitHashAlgorithm::Sha1);
+    let repo_node = init_serving_node(&repo_root, TENANT_A, REPO_SHARED, Some(id_cfg));
+
+    let k_org = pubkey(0x61);
+    let k_bob_acct = pubkey(0x62);
+    let k_bob_canonical_dk = pubkey(0x63);
+    let k_bob_fallback_dk = pubkey(0x64);
+    let k_bot_canonical_dk = pubkey(0x65);
+
+    create_account_with_key(
+        &id_node,
+        1,
+        ORG_ACME,
+        AccountKind::Organisation,
+        AccountIdentityKey::OperatorHandle {
+            handle: "acme".to_owned(),
+        },
+        k_org,
+        "acme",
+    );
+    create_account_with_key(
+        &id_node,
+        2,
+        BOB,
+        AccountKind::Human,
+        AccountIdentityKey::OperatorHandle {
+            handle: "bob".to_owned(),
+        },
+        k_bob_acct,
+        "bob",
+    );
+    assign_owner(
+        &id_node,
+        REPO_SHARED,
+        1,
+        ORG_ACME,
+        "acme/deploy-keys.git",
+        "own-dk-repo",
+    );
+
+    // Register two canonical deploy keys on repo_node:
+    // #1 bound to BOB (who has a canonical Account on id_node),
+    // #2 bound to BOT (standalone CI principal with NO canonical Account).
+    let limits = AdmissionLimits::default();
+    let repo_req = repo_node.request_context();
+    for (num, principal, key, tag) in [
+        (1_u64, BOB, k_bob_canonical_dk, "bob-dk"),
+        (2_u64, BOT, k_bot_canonical_dk, "bot-dk"),
+    ] {
+        let (_, out) = repo_node
+            .runtime()
+            .block_on(repo_node.admit_deploy_key_durable_in(
+                &repo_req,
+                &op_session(ADMIN, tag),
+                &DeployKeyCommand {
+                    number: DeployKeyNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: DeployKeyAction::Create {
+                        principal,
+                        public_key: key,
+                        scope_bits: DEPLOY_KEY_SCOPE_READ | DEPLOY_KEY_SCOPE_WRITE,
+                        ref_scope_spec: String::new(),
+                        label: tag.to_owned(),
+                    },
+                },
+                limits,
+            ))
+            .expect("register canonical deploy key");
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    drop(repo_req);
+
+    // Register a static/file-fallback deploy key also bound to BOB.
+    let fallback: Arc<dyn SshCommandAuthorizer> = Arc::new(StaticDeployKeyAuthorizer::new(vec![
+        DeployKeyBinding::register(
+            REPO_SHARED,
+            BOB,
+            VerifyingKey::from_bytes(k_bob_fallback_dk),
+            &[DeployKeyScope::Read, DeployKeyScope::Write],
+        )
+        .unwrap(),
+    ]));
+    let auth = CanonicalDeployKeyAuthorizer::for_node(&repo_node, Some(fallback));
+
+    // 1. Active baseline: BOB canonical DK, BOB fallback DK, and BOT canonical
+    //    DK ALL succeed on UploadPack and ReceivePack.
+    for (key, expected_principal) in [
+        (&k_bob_canonical_dk, BOB),
+        (&k_bob_fallback_dk, BOB),
+        (&k_bot_canonical_dk, BOT),
+    ] {
+        for service in [SshGitService::UploadPack, SshGitService::ReceivePack] {
+            assert_eq!(
+                auth.authorize_command_grant(key, REPO_SHARED, service)
+                    .expect("active deploy key must succeed")
+                    .principal(),
+                expected_principal
+            );
+        }
+    }
+
+    // 2. Transition BOB (account #2) to ReadOnly while ORG_ACME (#1) stays Active:
+    //    BOB's canonical and fallback deploy keys MUST refuse ReceivePack with
+    //    ScopeNotGranted(Write), permit UploadPack, while BOT twin still pushes!
+    let now = 1_700_000_000_u64;
+    let bob_acct = AccountNumber::try_new(2).unwrap();
+    let id_req = id_node.request_context();
+    let (_, ro_out) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &id_req,
+            &op_session(ADMIN, "dk-bob-ro"),
+            bob_acct,
+            now,
+            "bob read-only".to_owned(),
+            limits,
+        ))
+        .expect("set bob read-only");
+    assert!(matches!(ro_out.outcome, DecisionOutcome::Committed { .. }));
+
+    for key in [&k_bob_canonical_dk, &k_bob_fallback_dk] {
+        assert_eq!(
+            auth.authorize_command_grant(key, REPO_SHARED, SshGitService::UploadPack)
+                .expect("read-only principal deploy key upload-pack")
+                .principal(),
+            BOB
+        );
+        assert_eq!(
+            auth.authorize_command_grant(key, REPO_SHARED, SshGitService::ReceivePack),
+            Err(AuthRefusal::DeployKey(DeployKeyRefusal::ScopeNotGranted {
+                requested: DeployKeyScope::Write,
+            }))
+        );
+    }
+    assert_eq!(
+        auth.authorize_command_grant(&k_bot_canonical_dk, REPO_SHARED, SshGitService::ReceivePack)
+            .expect("standalone bot deploy key unaffected by bob read-only")
+            .principal(),
+        BOT
+    );
+
+    // 3. Transition BOB (account #2) to Deleted while ORG_ACME (#1) stays Active:
+    //    BOTH BOB's canonical and fallback deploy keys MUST refuse UploadPack
+    //    AND ReceivePack with Revoked, while BOT twin still succeeds!
+    let (_, restore_out) = id_node
+        .runtime()
+        .block_on(id_node.restore_account_active_in(
+            &id_req,
+            &op_session(ADMIN, "dk-bob-restore"),
+            bob_acct,
+            now + 1,
+            "restore before close".to_owned(),
+            limits,
+        ))
+        .expect("restore bob");
+    assert!(matches!(
+        restore_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, close_out) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &op_session(BOB, "dk-bob-close"),
+            bob_acct,
+            now + 2,
+            now + 62,
+            60,
+            "close bob".to_owned(),
+            limits,
+        ))
+        .expect("close bob");
+    assert!(matches!(
+        close_out.outcome,
+        DecisionOutcome::Committed { .. }
+    ));
+    let (_, del_out) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &op_session(ADMIN, "dk-bob-delete"),
+            bob_acct,
+            now + 63,
+            sha256_digest(b"dk-bob-delete-retention"),
+            "delete bob".to_owned(),
+            limits,
+        ))
+        .expect("delete bob");
+    assert!(matches!(del_out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+
+    for key in [&k_bob_canonical_dk, &k_bob_fallback_dk] {
+        for service in [SshGitService::UploadPack, SshGitService::ReceivePack] {
+            assert_eq!(
+                auth.authorize_command_grant(key, REPO_SHARED, service),
+                Err(AuthRefusal::DeployKey(DeployKeyRefusal::Revoked))
+            );
+        }
+    }
+    assert_eq!(
+        auth.authorize_command_grant(&k_bot_canonical_dk, REPO_SHARED, SshGitService::ReceivePack)
+            .expect("standalone bot deploy key unaffected by bob deletion")
+            .principal(),
+        BOT
+    );
+
+    drop(auth);
+    repo_node.shutdown().expect("shutdown repo node");
     id_node.shutdown().expect("shutdown id node");
 }

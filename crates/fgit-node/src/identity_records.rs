@@ -545,10 +545,13 @@ impl OneNode {
             requested_scope,
             RevocationEvidence::Live,
         )?;
-        // Enforce owning account lifecycle and principal deprovisioning AFTER
-        // key verification so unknown or revoked keys never gain an existence
-        // oracle on private repositories.
+        // Enforce owning account lifecycle, deploy-key principal account
+        // lifecycle, and principal deprovisioning AFTER key verification so
+        // unknown or revoked keys never gain an existence oracle on private
+        // repositories.
         self.enforce_repository_owner_ssh_lifecycle_in(request, self.repository_id, service)
+            .await?;
+        self.enforce_principal_account_ssh_lifecycle_in(request, snap.principal, service)
             .await?;
         let principal_deprovisioned = self
             .is_any_principal_deprovisioned_in(request, &[snap.principal])
