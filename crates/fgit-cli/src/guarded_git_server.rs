@@ -294,6 +294,7 @@ pub const UPLOAD_PACK_FEATURE_FLAGS: [&str; 4] = [
 
 /// Select the same independent upload-pack extensions and warm-up/persistence
 /// policy for every transport.
+#[must_use]
 pub fn apply_upload_pack_features(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,

@@ -361,7 +361,7 @@ fn emit_outcome(
     checkpoint_out: Option<&Path>,
     latency_samples: Option<&[u64]>,
 ) -> Result<u8, String> {
-    match outcome {
+    let line = match outcome {
         NodeOrgImpactOutcome::Completed {
             outcome: exec_outcome,
             bound_repositories,
@@ -370,7 +370,7 @@ fn emit_outcome(
             let fence_str = match exec_outcome.authority_fence() {
                 fgit_node::org_impact::ArchitectureAdvisoryFence::AdvisoryOnly => "advisory_only",
             };
-            let json = match exec_outcome {
+            match exec_outcome {
                 OrgImpactExecutionOutcome::Explained(report) => {
                     render_completed_json(&report, fence_str, latency_samples)
                 }
@@ -392,9 +392,7 @@ fn emit_outcome(
                     let _ = bound_repositories;
                     out
                 }
-            };
-            writeln!(std::io::stdout().lock(), "{json}").map_err(|e| e.to_string())?;
-            Ok(0)
+            }
         }
         NodeOrgImpactOutcome::Paused {
             bundle,
@@ -416,10 +414,11 @@ fn emit_outcome(
             );
             push_bound_repos_json(&mut out, &bound_repositories);
             out.push('}');
-            writeln!(std::io::stdout().lock(), "{out}").map_err(|e| e.to_string())?;
-            Ok(0)
+            out
         }
-    }
+    };
+    writeln!(std::io::stdout().lock(), "{line}").map_err(|e| e.to_string())?;
+    Ok(0)
 }
 
 fn render_completed_json(

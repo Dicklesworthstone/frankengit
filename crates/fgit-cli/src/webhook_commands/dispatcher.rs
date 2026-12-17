@@ -258,7 +258,7 @@ fn with_node<T>(
         .map(|_| ())
         .map_err(|e| e.to_string())
         .and_then(|()| operation(&node));
-    let cleanup = node.shutdown().map(|()| ());
+    let cleanup = node.shutdown();
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (result, cleanup) => Err(format!(

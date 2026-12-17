@@ -773,7 +773,7 @@ fn prepare_reload_catalog_reuses_full_validator_and_classifies_failures_without_
     assert_eq!(valid_routes.len(), 2);
 
     // Duplicate route fails closed with DuplicateRoute.
-    let mut dup_row = row_b.clone();
+    let mut dup_row = row_b;
     dup_row.route.clone_from(&row_a.route);
     fs::write(
         &table_path,

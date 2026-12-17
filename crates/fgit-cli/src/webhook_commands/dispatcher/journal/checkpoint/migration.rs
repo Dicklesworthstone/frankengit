@@ -4,7 +4,7 @@
 //! This command has no node, registration, signing or network dependency.
 
 #[cfg(all(test, unix))]
-use super::{AsciiSlug, MetadataExt, PermissionsExt, Read, chained};
+use super::{AsciiSlug, PermissionsExt, chained};
 use super::{
     BTreeMap, Decoded, File, Journal, MAX_BYTES, MAX_RECORD, NEXT, OpenOptions, OpenOptionsExt,
     Ordering, Path, PathBuf, Seek, SeekFrom, Stage, Temporary, Write, checked_line, decimal,

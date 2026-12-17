@@ -67,9 +67,9 @@ fn write_report(report: &Report, out: &mut impl Write) -> Result<u8, String> {
     writeln!(out, "{text}")
         .and_then(|()| out.flush())
         .map_err(|error| format!("cannot emit complete bisection receipt: {error}"))?;
-    Ok(if !report.complete() {
-        2
-    } else {
+    Ok(if report.complete() {
         u8::from(!report.matched())
+    } else {
+        2
     })
 }
