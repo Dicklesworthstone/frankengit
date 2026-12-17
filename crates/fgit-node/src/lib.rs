@@ -15412,7 +15412,7 @@ fn admission_cache_resources() -> ResourceVector {
 mod tests {
     mod admission_projection;
     mod agent_revocation_genesis;
-    pub(crate) mod authority_read_fault;
+    pub mod authority_read_fault;
     mod canonical_genesis;
     mod capsule_history;
     mod closure_selection;
@@ -15424,7 +15424,7 @@ mod tests {
     mod policy_evidence;
     mod prepared_closure;
     #[path = "../../tests/pull_request_http/shared.rs"]
-    pub(crate) mod pull_request_http_shared;
+    pub mod pull_request_http_shared;
     mod upload_work_budget;
 
     #[test]

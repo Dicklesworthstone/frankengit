@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Fault {
+pub enum Fault {
     Cancel,
     Deadline,
     Capacity,
@@ -23,7 +23,7 @@ pub(crate) enum Fault {
     Corrupt,
 }
 
-pub(crate) struct ReadFault<'a> {
+pub struct ReadFault<'a> {
     node: &'a OneNode,
     key: ImmutableKey,
     fault: Fault,
@@ -31,7 +31,7 @@ pub(crate) struct ReadFault<'a> {
 }
 
 impl<'a> ReadFault<'a> {
-    pub(crate) const fn new(node: &'a OneNode, key: ImmutableKey, fault: Fault) -> Self {
+    pub const fn new(node: &'a OneNode, key: ImmutableKey, fault: Fault) -> Self {
         Self {
             node,
             key,
@@ -40,7 +40,7 @@ impl<'a> ReadFault<'a> {
         }
     }
 
-    pub(crate) fn fired(&self) -> bool {
+    pub fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
     }
 }

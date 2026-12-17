@@ -635,7 +635,7 @@ impl AgentRequest {
     }
 
     #[cfg(test)]
-    pub(crate) fn session(&self, key: IdempotencyKey) -> LoopbackReceiveSession {
+    pub(crate) const fn session(&self, key: IdempotencyKey) -> LoopbackReceiveSession {
         LoopbackReceiveSession::Authenticated(
             crate::AuthenticatedReceiveSession::new(self.authentication.agent(), key)
                 .with_authentication(AdmissionAuthentication::AgentCredential(

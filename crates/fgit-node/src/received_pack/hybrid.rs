@@ -167,7 +167,7 @@ impl PartialReceivedPack<'_> {
     }
 
     #[cfg(test)]
-    pub(crate) fn received(&self) -> &ReceivedPackReceipt {
+    pub(crate) const fn received(&self) -> &ReceivedPackReceipt {
         self.received.receipt()
     }
 

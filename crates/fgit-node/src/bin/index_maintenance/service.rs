@@ -306,7 +306,7 @@ impl Error for MaintenanceError {
     }
 }
 
-pub(super) fn increment(value: &mut u64) -> io::Result<()> {
+pub fn increment(value: &mut u64) -> io::Result<()> {
     *value = value
         .checked_add(1)
         .ok_or_else(|| invalid("Maintenance receipt counter exhausted."))?;
