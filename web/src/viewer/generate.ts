@@ -595,7 +595,7 @@ let chrome: Chrome;
     pullCounts,
   );
   for (const h of pullData.pulls) {
-    const comparison = h.pull.data ? await pullDiff(forge, h.pull, pullData.selection, commits) : undefined;
+    const comparison = h.pull.data ? await pullDiff(forge, h.pull, pullData.selection, commits, h.comments) : undefined;
     await putPage(`pulls/${h.pull.number}`, pullPage(repo, h, comparison));
   }
   step(`${pullData.pulls.length} pull request pages`);

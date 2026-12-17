@@ -3,7 +3,10 @@
 // the HTML that goes inside the shared frame (shell.ts), with the title and tab it belongs to.
 import { createHash } from "node:crypto";
 import type { Commit, Person, Ref, TreeEntry } from "./git";
-import { githubLink, type Imported, imported, type IssueHistory, type Observation, observations, type PullDiff, type PullHistory } from "./forge";
+import {
+  githubLink, hexToStr, type Imported, imported, type IssueHistory, type Observation, observations,
+  type PullComment, type PullDiff, type PullHistory, strToHex,
+} from "./forge";
 import {
   bytes,
   codeLines,
@@ -437,7 +440,15 @@ export function commitList(r: Repo, list: Commit[], page: number, pages: number)
 /** Diffs beyond these are listed but not drawn. */
 const MAX_DRAWN_FILES = 300;
 
-function diffTable(f: FileDiff) {
+// Colons cannot occur in Markdown heading slugs. Both sides of a context
+// line can have a comment, so the target belongs to its line-number cell.
+const reviewId = (file: number, side: string, line: number) => `review:${file}:${side}:${line}`;
+
+function diffTable(f: FileDiff, file: number, targets?: ReadonlySet<string>) {
+  const cell = (side: "before" | "after", n: number) => {
+    const id = targets?.size ? reviewId(file, side, n) : "";
+    return `<td class="${side === "before" ? "o" : "w"}"${id && targets?.has(id) ? ` id="${id}"` : ""}>${n}</td>`;
+  };
   const rows: string[] = [];
   for (const h of f.hunks) {
     rows.push(`<tr class="h"><td class="o"></td><td class="w"></td><td class="c" colspan="2">${escape(h.header)}</td></tr>`);
@@ -445,10 +456,10 @@ function diffTable(f: FileDiff) {
     let w = h.newStart;
     for (const l of h.lines) {
       const text = escape(l.text) || " ";
-      if (l.t === "+") rows.push(`<tr class="a"><td class="o"></td><td class="w">${w++}</td><td class="s">+</td><td class="c">${text}</td></tr>`);
-      else if (l.t === "-") rows.push(`<tr class="d"><td class="o">${o++}</td><td class="w"></td><td class="s">-</td><td class="c">${text}</td></tr>`);
+      if (l.t === "+") rows.push(`<tr class="a"><td class="o"></td>${cell("after", w++)}<td class="s">+</td><td class="c">${text}</td></tr>`);
+      else if (l.t === "-") rows.push(`<tr class="d">${cell("before", o++)}<td class="w"></td><td class="s">-</td><td class="c">${text}</td></tr>`);
       else if (l.t === "\\") rows.push(`<tr class="e"><td class="o"></td><td class="w"></td><td class="s"></td><td class="c">${escape(l.text)}</td></tr>`);
-      else rows.push(`<tr><td class="o">${o++}</td><td class="w">${w++}</td><td class="s"></td><td class="c">${text}</td></tr>`);
+      else rows.push(`<tr>${cell("before", o++)}${cell("after", w++)}<td class="s"></td><td class="c">${text}</td></tr>`);
     }
   }
   if (f.omitted) rows.push(`<tr class="e"><td class="o"></td><td class="w"></td><td class="s"></td><td class="c">${plural(f.omitted, "more changed line")} not shown</td></tr>`);
@@ -467,7 +478,7 @@ const STATUS: Record<FileDiff["status"], string> = { added: "added", deleted: "d
 /** Changed files a page lists by name; past this the list ends with a count. */
 const MAX_LISTED_FILES = 3000;
 
-export function diffSection(files: FileDiff[], note = "") {
+export function diffSection(files: FileDiff[], note = "", targets?: ReadonlySet<string>) {
   const adds = files.reduce((n, f) => n + f.additions, 0);
   const dels = files.reduce((n, f) => n + f.deletions, 0);
   // A patch that was not read (too large) has paths but no counts or hunks: the page lists the
@@ -499,7 +510,7 @@ export function diffSection(files: FileDiff[], note = "") {
       const mode = f.oldMode && f.newMode && f.oldMode !== f.newMode ? `<span class="badge">${f.oldMode} → ${f.newMode}</span>` : "";
       let body: string;
       if (f.binary) body = `<p class="note">Binary, or larger than 1 MiB: the change is not drawn.</p>`;
-      else body = diffTable(f) || `<p class="note">${f.status === "renamed" ? "File renamed without changes." : f.status === "mode" ? "Mode changed." : "Empty file."}</p>`;
+      else body = diffTable(f, i, targets) || `<p class="note">${f.status === "renamed" ? "File renamed without changes." : f.status === "mode" ? "Mode changed." : "Empty file."}</p>`;
       return `<section class="box diff" id="diff-${i}"><div class="diffhead">${badge}<span class="p">${label}</span>${mode}${counts(f)}${diffBlocks(f.additions, f.deletions)}</div>${body}</section>`;
     })
     .join("");
@@ -691,10 +702,10 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
   };
 }
 
-function post(r: Repo, who: { name: string; html: string }, when: number | undefined, body: string, url: string | undefined, tag = "") {
+function post(r: Repo, who: { name: string; html: string }, when: number | undefined, body: string, url: string | undefined, tag = "", location = "") {
   const text = body.trim() ? markdown(body, linkContext(r, "")) : `<p class="meta"><i>No description provided.</i></p>`;
   const source = url ? ` · <a class="imported" href="${escape(url)}" rel="nofollow noopener">imported from GitHub</a>` : "";
-  return `<div class="post">${avatar(who.name)}<div class="box"><div class="boxhead">${who.html}${tag}<span class="meta">${when ? `commented ${date(when)}` : ""}${source}</span></div><div class="md">${text}</div></div></div>`;
+  return `<div class="post">${avatar(who.name)}<div class="box"><div class="boxhead">${who.html}${tag}<span class="meta">${when ? `commented ${date(when)}` : ""}${source}</span></div>${location}<div class="md">${text}</div></div></div>`;
 }
 
 function eventLine(icon: string, cls: string, html: string) {
@@ -774,6 +785,26 @@ function pullCommits(r: Repo, source: string, base: string) {
   return { commits: newest.reverse(), complete: next === base };
 }
 
+function reviewLocation(c: PullComment, comparison: PullDiff | undefined, targets: Set<string>) {
+  const a = c.anchor;
+  if (!a) return "";
+  const file = comparison && "base" in comparison ? comparison.fileByComment?.get(c.version) : undefined;
+  const id = file !== undefined && file < MAX_DRAWN_FILES ? reviewId(file, a.side, a.line_start + 1) : undefined;
+  if (id) targets.add(id);
+  const path = hexToStr(a.path_hex);
+  const name = strToHex(path) === a.path_hex ? escape(path) : "hex " + a.path_hex;
+  const lines = `L${a.line_start + 1}${a.line_count > 1 ? "–L" + (a.line_start + a.line_count) : ""}`;
+  const label = `<code><bdi>${name}</bdi> ${lines}</code>`;
+  return `<div class="review-location"><span class="badge">${c.anchor_status === "exact" ? "Exact" : "Outdated"}</span>
+    ${a.side === "before" ? "Before" : "After"} · ${id ? `<a href="#${id}">${label}</a>` : label}
+    <details><summary>Original source · PR version ${a.pull_request_version}</summary>
+    <div>Blob <code>${a.blob}</code> · mode ${a.mode} · bytes [${a.byte_start}, ${a.byte_end})</div>
+    <div>${a.comparison === "direct" ? "Direct comparison" : "Merge base"} · <code>${a.compared_base}</code></div>
+    <div>Source <code>${a.source_tip}</code> · ref hex <code>${a.source_ref_hex}</code></div>
+    <div>Target <code>${a.target_tip}</code> · ref hex <code>${a.target_ref_hex}</code></div>
+    <div>Path hex <code>${a.path_hex}</code></div></details></div>`;
+}
+
 export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefined): Fragment {
   const p = h.pull;
   const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
@@ -797,6 +828,7 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
   const prov = imp?.prov;
   const who = opener(p.opened_by, prov);
   const title = d?.title ?? `Pull request ${p.number}`;
+  const targets = new Set<string>();
   const entries: { when?: number; html: string; imported: boolean }[] = [];
   for (const [i, c] of h.comments.entries()) {
     const o = seen[i];
@@ -806,8 +838,9 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
       entries.push({ ...importedPost(r, o, prov?.login), imported: true });
       continue;
     }
-    const cp = provenance(r, c.actor, c.body);
-    entries.push({ html: post(r, opener(c.actor, cp), isoSeconds(cp?.createdAt), cp ? cp.body : c.body, cp?.url), imported: false });
+    const cp = c.anchor ? undefined : provenance(r, c.actor, c.body);
+    const location = reviewLocation(c, comparison, targets);
+    entries.push({ html: post(r, opener(c.actor, cp), isoSeconds(cp?.createdAt), cp ? cp.body : c.body, cp?.url, "", location), imported: false });
   }
   // The import wrote discussion comments, reviews and inline comments one kind after another; in
   // their own slots they read in GitHub's order, by time. The forge's own comments stay put.
@@ -839,7 +872,7 @@ export function pullPage(r: Repo, h: PullHistory, comparison: PullDiff | undefin
     const tips = `Recorded target ${oid(d.target_tip)} · Recorded source ${oid(d.source_tip)}`;
     const detail = "omitted" in comparison
       ? `<p class="note">${comparisonOmission[comparison.omitted]}</p>`
-      : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files)}`;
+      : `<p class="meta">Merge base ${oid(comparison.base)} → source ${oid(d.source_tip)}</p>${diffSection(comparison.files, "", targets)}`;
     const note = partial ? `<p class="note">The available first-parent history stops before reaching the merge base. This view includes up to 250 source commits.</p>` : "";
     filesHtml = `${note}<section><h2 class="h2">Files changed</h2><p class="meta">${tips}</p>${detail}</section>`;
   }

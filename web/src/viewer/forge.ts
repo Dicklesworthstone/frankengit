@@ -474,10 +474,31 @@ export interface PullRecord {
   labels: string[];
 }
 
+interface SourceAnchor {
+  profile: "frankengit.source-comment.myers-lines.v1";
+  pull_request_version: number;
+  source_ref_hex: string;
+  target_ref_hex: string;
+  source_tip: string;
+  target_tip: string;
+  compared_base: string;
+  comparison: "direct" | "merge_base";
+  path_hex: string;
+  side: "before" | "after";
+  blob: string;
+  mode: "100644" | "100755" | "120000";
+  byte_start: number;
+  byte_end: number;
+  line_start: number;
+  line_count: number;
+}
+
 export interface PullComment {
   version: number;
   actor: string;
   body: string;
+  anchor?: SourceAnchor;
+  anchor_status?: "exact" | "outdated";
 }
 
 export interface PullHistory {
@@ -485,11 +506,30 @@ export interface PullHistory {
   comments: PullComment[];
 }
 
+function pullRef(hex: string) {
+  if (typeof hex !== "string" || hex.length > 2048 || /[^0-9a-f]/.test(hex) || hex.length % 2) {
+    throw new ForgePageError("invalid pull ref bytes");
+  }
+  const name = hexToStr(hex);
+  if (!validBranchRef(name)) throw new ForgePageError("invalid pull ref");
+  return strToHex(name) === hex ? name : null;
+}
+
+function pullText(value: string, limit: number, singleLine = false) {
+  return typeof value === "string" && value.length <= limit && Buffer.byteLength(value) <= limit &&
+    value.isWellFormed() && !value.includes("\0") && (!singleLine || (/\P{White_Space}/u.test(value) && !/\p{Cc}/u.test(value)));
+}
+
+const pullActor = (id: string | null) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+
 function checkPull(p: PullRecord, format: ObjectFormat) {
   const { data, merge } = p;
   if (!["open", "closed", "merged"].includes(p.state) || p.merge_only !== (data === null) ||
       (p.merge_only && (p.state !== "merged" || p.opened_by !== null || p.last_metadata_actor !== null)) ||
-      (!p.merge_only && (!data || !validOid(format, data.target_tip))) ||
+      (!p.merge_only && (!data || !validOid(format, data.target_tip) || !pullText(data.title, 256, true) ||
+        !pullText(data.body, 65536) || !pullActor(p.opened_by) || !pullActor(p.last_metadata_actor))) ||
+      !Array.isArray(p.labels) || p.labels.length > 32 || p.labels.some((label, i) =>
+        !pullText(label, 64, true) || (i > 0 && Buffer.compare(Buffer.from(p.labels[i - 1]!), Buffer.from(label)) >= 0)) ||
       (p.state === "merged" ? !merge : merge !== null)) {
     throw new ForgePageError("inconsistent pull metadata");
   }
@@ -499,11 +539,7 @@ function checkPull(p: PullRecord, format: ObjectFormat) {
       throw new ForgePageError("invalid pull coordinates");
     }
     for (const key of ["source_ref", "target_ref"] as const) {
-      const hex = row[`${key}_hex`];
-      if (typeof hex !== "string" || hex.length > 2 * 1024 || hex !== hex.toLowerCase()) throw new ForgePageError("invalid pull ref");
-      const name = hexToStr(hex);
-      if (!name.startsWith("refs/heads/") || name === "refs/heads/" || name.includes("\0") ||
-          row[key] !== (strToHex(name) === hex ? name : null)) throw new ForgePageError("mismatched pull ref");
+      if (row[key] !== pullRef(row[`${key}_hex`])) throw new ForgePageError("mismatched pull ref");
     }
   }
   if (merge && (![merge.target_tip_before, merge.base_tip, merge.merge_commit].every(oid => validOid(format, oid)) ||
@@ -511,6 +547,38 @@ function checkPull(p: PullRecord, format: ObjectFormat) {
         data.source_ref_hex !== merge.source_ref_hex || data.target_ref_hex !== merge.target_ref_hex)))) {
     throw new ForgePageError("inconsistent pull merge");
   }
+}
+
+// Mirror the native source-comment profile's structural checks. Only native admission
+// verifies membership and complete lines in the original pair of Git trees.
+function checkPullComment(c: PullComment, pull: PullRecord) {
+  if (!pullActor(c.actor) || !pullText(c.body, 65536) || !/\P{White_Space}/u.test(c.body)) {
+    throw new ForgePageError("invalid pull comment");
+  }
+  const a = c.anchor;
+  if (a === undefined && c.anchor_status === undefined) return;
+  const d = pull.data!;
+  if (!a || a.profile !== "frankengit.source-comment.myers-lines.v1" || Object.keys(a).length !== 16 ||
+      !Number.isSafeInteger(a.pull_request_version) || a.pull_request_version < 1 || a.pull_request_version > pull.version ||
+      a.source_ref_hex === a.target_ref_hex || ![a.source_tip, a.target_tip, a.compared_base, a.blob].every(id => validOid(d.object_format, id)) ||
+      (a.comparison !== "merge_base" && (a.comparison !== "direct" || a.compared_base !== a.target_tip)) ||
+      (a.side !== "before" && a.side !== "after") || !["100644", "100755", "120000"].includes(a.mode) ||
+      typeof a.path_hex !== "string" || !a.path_hex || a.path_hex.length > 8192 || a.path_hex.length % 2 || /[^0-9a-f]/.test(a.path_hex)) {
+    throw new ForgePageError("invalid pull source anchor");
+  }
+  pullRef(a.source_ref_hex);
+  pullRef(a.target_ref_hex);
+  const parts = hexToStr(a.path_hex).split("/");
+  const { byte_start: start, byte_end: end, line_start: line, line_count: count } = a;
+  if (parts.length > 64 || parts.some(part => !part || part.includes("\0") || part === "." || part === "..") ||
+      ![start, end, line, count].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      end > 1048576 || end - start > 65536 || count < 1 || count > 128 || count > end - start ||
+      line > start || (line === 0) !== (start === 0)) {
+    throw new ForgePageError("invalid pull source range");
+  }
+  const exact = a.pull_request_version === pull.version && a.source_ref_hex === d.source_ref_hex &&
+    a.target_ref_hex === d.target_ref_hex && a.source_tip === d.source_tip && a.target_tip === d.target_tip;
+  if (c.anchor_status !== (exact ? "exact" : "outdated")) throw new ForgePageError("inconsistent pull anchor status");
 }
 
 interface SourceSelection {
@@ -539,8 +607,11 @@ function sourceSelection(page: SourceSelection, previous: SourceSelection | unde
 export async function pulls(forge: Forge, snapshot: string, expected?: SourceSelection) {
   const all: PullRecord[] = [];
   let selection: SourceSelection | undefined;
-  await numberedPages<SourceSelection & { pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
+  await numberedPages<SourceSelection & { type: string; labels: string[]; pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
     selection = sourceSelection(page, selection ?? expected, "pull");
+    if (page.type !== "pull_request_page" || !Array.isArray(page.labels) || page.labels.length) {
+      throw new ForgePageError("unexpected or filtered pull list");
+    }
     checkList(page.pull_requests, window);
     for (const pull of page.pull_requests) checkPull(pull, page.object_format);
     all.push(...page.pull_requests);
@@ -554,14 +625,19 @@ export async function pulls(forge: Forge, snapshot: string, expected?: SourceSel
       continue;
     }
     let version: number | undefined;
-    await numberedPages<SourceSelection & { found: boolean; number: number; comments: PullComment[]; discussion_version: number; complete: boolean }>(
+    await numberedPages<SourceSelection & {
+      type: string; found: boolean; number: number; comments: PullComment[]; discussion_version: number;
+      complete: boolean; merge_permission: null; transaction_created: boolean;
+    }>(
       forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, (page, window) => {
         sourceSelection(page, selection, "pull");
         version ??= page.discussion_version;
-        if (page.found !== true || page.number !== pull.number || page.discussion_version !== version || page.complete !== (window.next === null)) {
+        if (page.type !== "pull_request_comments" || page.merge_permission !== null || page.transaction_created !== false ||
+            page.found !== true || page.number !== pull.number || page.discussion_version !== version || page.complete !== (window.next === null)) {
           throw new ForgePageError("missing or mismatched pull detail");
         }
         checkHistory(page.comments, version, window);
+        for (const comment of page.comments) checkPullComment(comment, pull);
         comments.push(...page.comments);
       },
     );
@@ -658,10 +734,13 @@ function observationPart(body: string): Part | undefined {
  * Only comments by the importing principal count, and only a whole record whose JSON matches its
  * SHA-256; a lone, partial or altered part stays an ordinary comment.
  */
-export function observations(comments: readonly { actor: string; body: string }[], importer: string | undefined): (Observation | null | undefined)[] {
+export function observations(comments: readonly Pick<PullComment, "actor" | "body" | "anchor">[], importer: string | undefined): (Observation | null | undefined)[] {
   const out: (Observation | null | undefined)[] = comments.map(() => undefined);
   if (!importer) return out;
-  const partAt = (i: number) => (comments[i]!.actor === importer ? observationPart(comments[i]!.body) : undefined);
+  const partAt = (i: number) => {
+    const c = comments[i]!;
+    return !c.anchor && c.actor === importer ? observationPart(c.body) : undefined;
+  };
   for (let i = 0; i < comments.length; i++) {
     const first = partAt(i);
     if (!first || first.part !== 1 || first.parts > comments.length - i) continue;
@@ -1055,7 +1134,7 @@ function checkTag(tag: TagRead, refHex: string, oid: string, peeled?: string) {
 
 // An unborn target is absent from the inventory. Check the native RefName
 // constraints here before using its name in the build log or page frame.
-function validDefaultRef(name: string) {
+function validBranchRef(name: string) {
   return name.startsWith("refs/heads/") && !/[\x00-\x20\x7f~^:?*\[\\]/.test(name) &&
     !name.includes("..") && !name.includes("@{") && !name.endsWith(".") &&
     name.split("/").every(part => part !== "" && !part.startsWith(".") && !part.endsWith(".lock"));
@@ -1081,7 +1160,7 @@ export async function resolveForgeRefs(
   if (typeof hex !== "string" || hex.length > 2 * 1024) throw new ForgePageError("missing or oversized default ref");
   const defaultRef = hexToStr(hex);
   if (selection.repository_id !== repositoryId || selection.object_format !== format ||
-      !validDefaultRef(defaultRef) ||
+      !validBranchRef(defaultRef) ||
       strToHex(defaultRef) !== hex || (ad.head !== undefined && defaultRef !== ad.head)) {
     throw new ForgePageError("mismatched default ref");
   }
@@ -1783,15 +1862,16 @@ function reviewFiles(entries: NativeReviewEntry[], format: ObjectFormat, listedO
   return reviewEntriesToFileDiffs(entries, listedOnly);
 }
 
+function directoryOnly(e: NativeReviewEntry) {
+  return (e.before === null || e.before.mode === "040000") && (e.after === null || e.after.mode === "040000");
+}
+
 /** Converts native Forge `source_commit_diff` / `source_diff` entries into viewer `FileDiff[]`. */
 export function reviewEntriesToFileDiffs(entries: NativeReviewEntry[], notDrawnReason?: string): FileDiff[] {
   const files: FileDiff[] = [];
   for (const e of entries) {
     // Skip pure directory entries; files, symlinks, and gitlinks stay.
-    const isDirOnly =
-      (e.before === null || e.before.mode === "040000") &&
-      (e.after === null || e.after.mode === "040000");
-    if (isDirOnly) continue;
+    if (directoryOnly(e)) continue;
     const decoded = hexToStr(e.path_hex);
     const path = strToHex(decoded) === e.path_hex ? decoded : "hex " + e.path_hex;
     const status: FileDiff["status"] =
@@ -2020,7 +2100,7 @@ export async function commitDiffs(
 }
 
 export type PullDiff =
-  | { base: string; files: FileDiff[] }
+  | { base: string; files: FileDiff[]; fileByComment?: Map<number, number> }
   | { omitted: "no_common_ancestor" | "multiple_merge_bases" | "resource_limit" | "repository_unavailable" };
 
 interface PullDiffReply extends SourceSelection {
@@ -2047,9 +2127,82 @@ interface PullDiffReply extends SourceSelection {
   entries: NativeReviewEntry[];
 }
 
+// Index original byte offsets once per referenced side, before display escaping or
+// line alignment. Unchanged context outside the hunks is a legitimate selection.
+function reviewOffsets(content: Extract<NativeReviewEntry["content"], { kind: "text" }>, a: SourceAnchor, format: ObjectFormat) {
+  const side = a.side;
+  const size = side === "before" ? content.before_bytes : content.after_bytes;
+  const hash = objectHash(format, "blob", size);
+  let byteEnd = 0;
+  let lineEnd = 0;
+  let block = 0;
+  const lines = new Map<number, { start: number; end: number; block: number }>();
+  for (const h of content.hunks) {
+    const span = side === "before" ? h.old : h.new;
+    const bytes = Buffer.from(side === "before" ? h.before_hex : h.after_hex, "hex");
+    if (!bytes.length) continue;
+    const skipped = span.line_start - lineEnd;
+    const gap = span.byte_start - byteEnd;
+    if (skipped > gap || (skipped === 0) !== (gap === 0)) throw new ForgePageError("mismatched pull hunk origin");
+    if (gap) block++;
+    if (!block) hash.update(bytes);
+    byteEnd = span.byte_end;
+    lineEnd = span.line_start + span.line_count;
+    let line = span.line_start;
+    for (let start = 0; start < bytes.length; ) {
+      const lf = bytes.indexOf(10, start);
+      const end = lf === -1 ? bytes.length : lf + 1;
+      lines.set(line++, { start: span.byte_start + start, end: span.byte_start + end, block });
+      start = end;
+    }
+  }
+  const complete = !block && byteEnd === size;
+  if (complete && hash.digest("hex") !== a.blob) throw new ForgePageError("mismatched pull comment blob");
+  return { lines, complete };
+}
+
+function reviewLocations(page: PullDiffReply, comments: readonly PullComment[]) {
+  const locations = new Map<number, number>();
+  if (!comments.some(c => c.anchor_status === "exact")) return locations;
+  const entries = new Map(page.entries.filter(e => !directoryOnly(e)).map((entry, file) => [entry.path_hex, { entry, file }]));
+  const offsets = new Map<string, ReturnType<typeof reviewOffsets>>();
+  for (const c of comments) {
+    const a = c.anchor;
+    if (!a || c.anchor_status !== "exact") continue;
+    // A direct comparison can legitimately use a different before tree.
+    if (a.compared_base !== page.compared_before) {
+      if (a.comparison === "direct") continue;
+      throw new ForgePageError("mismatched pull comment base");
+    }
+    const match = entries.get(a.path_hex);
+    const side = match?.entry[a.side];
+    if (!match || !side || a.blob !== side.object_id || a.mode !== side.mode) {
+      throw new ForgePageError("mismatched pull comment file");
+    }
+    const { content } = match.entry;
+    if (content.kind !== "text") continue;
+    const key = match.file + a.side;
+    let index = offsets.get(key);
+    if (!index) {
+      index = reviewOffsets(content, a, page.object_format);
+      offsets.set(key, index);
+    }
+    const first = index.lines.get(a.line_start);
+    const last = index.lines.get(a.line_start + a.line_count - 1);
+    if (a.byte_end > (a.side === "before" ? content.before_bytes : content.after_bytes) ||
+        (index.complete && (!first || !last)) ||
+        (first && first.start !== a.byte_start) || (last && last.end !== a.byte_end)) {
+      throw new ForgePageError("mismatched pull comment lines");
+    }
+    if (first && last && first.block === last.block) locations.set(c.version, match.file);
+  }
+  return locations;
+}
+
 /** Compare the PR's recorded tips, even after either live branch moves or disappears. */
 export async function pullDiff(
   forge: Forge, pull: PullRecord, selection: SourceSelection, history?: ReadonlyMap<string, Commit>,
+  comments: readonly PullComment[] = [],
 ): Promise<PullDiff> {
   const data = pull.data;
   if (!data || pull.merge_only) throw new ForgePageError("missing pull comparison coordinates");
@@ -2062,7 +2215,7 @@ export async function pullDiff(
     expected_before: data.target_tip,
     expected_after: data.source_tip,
   }, { retry503: false });
-  const text = await r.text();
+  const text = (await boundedBytes(r, 8 * 1024 * 1024)).toString("utf8");
   if (!r.ok) {
     // A missing fork history, ambiguous base or bounded refusal has no file count.
     const error = new ForgeHttpError(path, r.status, text);
@@ -2094,5 +2247,7 @@ export async function pullDiff(
       ![page.compared_before, page.before_tree, page.after_tree].every(id => validOid(format, id))) {
     throw new ForgePageError("mismatched pull comparison");
   }
-  return { base: page.compared_before, files: reviewFiles(page.entries, format) };
+  const files = reviewFiles(page.entries, format);
+  const fileByComment = reviewLocations(page, comments);
+  return { base: page.compared_before, files, ...(fileByComment.size ? { fileByComment } : {}) };
 }

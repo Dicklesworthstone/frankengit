@@ -273,6 +273,9 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .dtab tr.d td{background:var(--del)}.dtab tr.d .o,.dtab tr.d .w{background:var(--del-2);color:#ffb4ad}.dtab tr.d .s{color:#ff7b72}
 .dtab tr.h td{background:rgb(92 200 255/.07);color:#8ab4d8;padding-top:4px;padding-bottom:4px}
 .dtab tr.e td{color:var(--faint);font-style:italic}
+.dtab td[id]{scroll-margin-top:112px}
+.dtab tr:has(td:target) td{box-shadow:inset 0 1px var(--gold),inset 0 -1px var(--gold)}
+.dtab tr td[id]:target{color:var(--ink);background:var(--gold)}
 /* issues */
 .seg{display:inline-flex;border:1px solid var(--line-2);border-radius:9px;overflow:hidden}
 .seg a{display:flex;align-items:center;gap:7px;padding:7px 13px;color:var(--muted);font-weight:600;font-size:13px}
@@ -289,6 +292,9 @@ aside section{padding:18px 0;border-top:1px solid var(--line)}aside section:firs
 .post .avatar{width:40px;height:40px;font-size:15px;box-shadow:0 0 0 4px var(--ink)}
 .post .box .boxhead{min-height:42px;font-size:13px}
 .post .md{padding:18px 20px 20px;font-size:14.5px}
+.review-location{padding:12px 20px;border-bottom:1px solid var(--line);font-size:13px;overflow-wrap:anywhere}
+.review-location .badge{margin-right:6px}.review-location details{margin-top:6px;color:var(--muted)}
+.review-location summary{cursor:pointer}.review-location code{font:12px var(--mono);white-space:pre-wrap}
 .event{position:relative;display:flex;align-items:center;gap:10px;padding-left:9px;color:var(--muted);font-size:13px}
 .event .dot{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:var(--panel-3);box-shadow:0 0 0 4px var(--ink);flex:none}
 .event .dot.closed{background:var(--agent);color:#140d24}.event .dot.open{background:var(--ok);color:#06110d}

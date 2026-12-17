@@ -144,6 +144,9 @@ const pullScope = {
 } as const;
 // Native issue responses share the source coordinates except for repository_incarnation.
 const { repository_incarnation: _incarnation, ...issueScope } = pullScope;
+const pullList = { ...pullScope, type: "pull_request_page", labels: [] };
+const conversation = { ...pullScope, type: "pull_request_comments", merge_permission: null, transaction_created: false };
+const reviewer = "ab".repeat(16);
 const openedIssue = {
   number: 7, version: 1, title: "Newly opened", body: "linked", labels: [], state: "open" as const,
   opened_by: "Ada", last_actor: "Ada", comments: 0, assignees: [], locked: false, milestone: null,
@@ -178,6 +181,15 @@ function comparison(p: PullHistory["pull"], snapshot_token: string, entries: Nat
     requested_before: d.target_tip, requested_after: d.source_tip, compared_before: C,
     before_tree: "d".repeat(40), after_tree: "f".repeat(40), path_prefixes_hex: [], entry_count: entries.length, entries,
   };
+}
+function reviewAnchor() {
+  const { source_ref_hex, target_ref_hex } = pull([]).pull.data!;
+  return {
+    profile: "frankengit.source-comment.myers-lines.v1", pull_request_version: 2, source_ref_hex, target_ref_hex,
+    source_tip: B, target_tip: A, compared_base: C, comparison: "merge_base",
+    path_hex: strToHex("src/<review>.rs"), side: "after", blob: fixtureOid("blob", bytes("x\r\né\nz")), mode: "100644",
+    byte_start: 3, byte_end: 7, line_start: 1, line_count: 2,
+  } as const;
 }
 const receipt = {
   number: 14, version: 1, state: "merged", data: null, merge_only: true, labels: [],
@@ -1486,12 +1498,12 @@ describe("native Forge Source API viewer client", () => {
         if (list) {
           const limit = Number(url.searchParams.get("limit"));
           if (limit > 50) return Response.json({ code: "resource_limit" }, { status: 413 });
-          const native = { ...pull([]).pull, number: 3, merge_only: false };
+          const native = { ...pull([], reviewer).pull, number: 3, merge_only: false };
           return Response.json({
             snapshot_token: fault === "missing" ? undefined : head,
             after: cursor, limit, next_after: null,
             ...(url.pathname.endsWith("issues") ? { ...issueScope, type: "issue_page", issues: [record] }
-              : { ...pullScope, pull_requests: [native] }),
+              : { ...pullList, pull_requests: [native] }),
           });
         }
         const next = (cursor && fault !== "stalled") || fault === "truncated" ? null : 100;
@@ -1503,7 +1515,7 @@ describe("native Forge Source API viewer client", () => {
         const after = fault === "cursor" ? 2 : cursor;
         if (fault === "drift" && cursor) items.push({ version: 102, actor: "reader", body: "another head" });
         if (url.pathname.endsWith("comments")) {
-          return Response.json({ ...common, ...pullScope, number, comments: items, next_after: next, after,
+          return Response.json({ ...common, ...conversation, number, comments: items.map(c => ({ ...c, actor: reviewer })), next_after: next, after,
             complete: fault === "complete" || next === null, discussion_version: fault === "drift" && cursor ? 102 : 101 });
         }
         const events = items.map(({ version, actor, body }) => version === 1
@@ -1643,7 +1655,7 @@ describe("native Forge Source API viewer client", () => {
         const isIssue = url.pathname.endsWith("issues");
         const rows = Array.from({ length: limit }, (_, i) => ({ ...(isIssue ? openedIssue : receipt), number: after + i + 1 }));
         return Response.json({
-          ...(isIssue ? { ...issueScope, type: "issue_page" } : pullScope), snapshot_token: after && fault === "missing" ? undefined : snapshot_token,
+          ...(isIssue ? { ...issueScope, type: "issue_page" } : pullList), snapshot_token: after && fault === "missing" ? undefined : snapshot_token,
           after, limit, next_after: after ? null : 100, issues: rows, pull_requests: rows,
         });
       },
@@ -1678,7 +1690,7 @@ describe("native Forge Source API viewer client", () => {
         if (paths.length > 6 || url.searchParams.get("expected_head") !== snapshot_token) return new Response(null, { status: 400 });
         const after = Number(url.searchParams.get("after"));
         const limit = Number(url.searchParams.get("limit"));
-        const page = { ...pullScope, snapshot_token, after, limit, next_after: null };
+        const page = { ...(url.pathname.endsWith("comments") ? conversation : pullList), snapshot_token, after, limit, next_after: null };
         if (url.pathname === "/api/v1/pulls") {
           if (!after) {
             const rows = Array.from({ length: 100 }, (_, n) => ({ ...receipt, number: 2 * (n + 1) }));
@@ -1688,8 +1700,8 @@ describe("native Forge Source API viewer client", () => {
           if (after !== 200) return new Response(null, { status: 400 });
           const { source_ref, source_ref_hex, target_ref, target_ref_hex } = receipt.merge;
           const data = { ...pull([]).pull.data!, source_ref, source_ref_hex, target_ref, target_ref_hex, source_tip: A, target_tip: B };
-          const merged = { ...receipt, number: 201, opened_by: "Ada", version: 2, data, merge_only: false };
-          const closed = { ...pull([]).pull, number: 202, merge_only: false };
+          const merged = { ...receipt, number: 201, opened_by: reviewer, last_metadata_actor: reviewer, version: 2, data, merge_only: false };
+          const closed = { ...pull([], reviewer).pull, number: 202, merge_only: false };
           const bytes = { ...receipt.merge, source_ref: null, source_ref_hex: strToHex("refs/heads/") + "ff" };
           const last = { ...receipt, number: 203, merge: bytes };
           if (fault === "splice") merged.data.target_tip = A;
@@ -1704,7 +1716,7 @@ describe("native Forge Source API viewer client", () => {
         }
         const number = Number(url.pathname.split("/")[4]);
         if (fault === "hidden" || (number !== 201 && number !== 202)) return new Response(null, { status: 404 });
-        const comments = number === 201 ? [{ version: 1, actor: "reader", body: "After merge" }] : [];
+        const comments = number === 201 ? [{ version: 1, actor: reviewer, body: "After merge" }] : [];
         return Response.json({ ...page, found: true, number, discussion_version: comments.length, complete: true, comments,
           ...(fault === "incarnation" ? { repository_incarnation: "9".repeat(32) } : {}) });
       },
@@ -1733,6 +1745,134 @@ describe("native Forge Source API viewer client", () => {
       paths.length = 0;
       fault = "hidden";
       await expect(pulls(forge, snapshot_token)).rejects.toThrow(/201\/comments: 404/);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("source comments preserve original bytes and link only to matching lines in the recorded comparison", async () => {
+    const snapshot_token = "alg:2:" + "a".repeat(64);
+    const anchor = reviewAnchor();
+    const row = pull([], reviewer).pull;
+    const exact = { version: 1, actor: reviewer, body: "Check this range", anchor, anchor_status: "exact" };
+    const original = { ...anchor, pull_request_version: 1, path_hex: "61ff", source_ref_hex: strToHex("refs/heads/") + "ff" };
+    const old = { ...exact, version: 2, anchor: original, anchor_status: "outdated", body: "Original path" };
+    const plain = { version: 3, actor: "aa".repeat(16), body: "Ordinary reply" };
+    const before = { ...anchor, side: "before", blob: fixtureOid("blob", bytes("old\n")), byte_start: 0, byte_end: 4,
+      line_start: 0, line_count: 1 };
+    const first = { ...exact, anchor: before, version: 4, body: "Check the removed side" };
+    const window = { snapshot_token, after: 0, limit: 100, next_after: null };
+    const entry = {
+      path_hex: anchor.path_hex, kind: "modified", before: { object_id: before.blob, mode: "100644" },
+      after: { object_id: anchor.blob, mode: "100644" }, content: {
+        kind: "text", before_bytes: 4, after_bytes: 7, additions: 3, deletions: 1,
+        hunks: [{ old: { byte_start: 0, byte_end: 4, line_start: 0, line_count: 1 },
+          new: { byte_start: 0, byte_end: 7, line_start: 0, line_count: 3 },
+          before_hex: strToHex("old\n"), after_hex: strToHex("x\r\né\nz") }],
+      },
+    } satisfies NativeReviewEntry;
+    const tree: NativeReviewEntry = { path_hex: strToHex("src"), kind: "added", before: null,
+      after: { object_id: C, mode: "040000" }, content: { kind: "object_only" } };
+    const diff = comparison(row, snapshot_token, [tree, entry]);
+    let list = {}, detail = {}, comment = {}, change = {};
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.endsWith("/diff")) return Response.json({ ...diff, ...change });
+        if (path.endsWith("/pulls")) return Response.json({ ...pullList, ...window, pull_requests: [row], ...list });
+        return Response.json({ ...conversation, ...window, number: row.number, found: true, complete: true,
+          discussion_version: 4, comments: [{ ...exact, ...comment }, old, plain, first], ...detail });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const read = () => pulls(forge, snapshot_token);
+      const render = async () => {
+        const result = await read();
+        const h = result.pulls[0]!;
+        const comparison = await pullDiff(forge, h.pull, result.selection, undefined, h.comments);
+        const r = repo([A, B, C]);
+        r.importer = reviewer;
+        return pullPage(r, h, comparison).html;
+      };
+      const html = await render();
+      expect(html).toContain("src/&lt;review&gt;.rs");
+      expect(html).not.toContain("<review>");
+      for (const value of ["L2–L3", "Outdated", "Exact", "hex 61ff", original.source_ref_hex, "Ordinary reply", anchor.blob, before.blob]) {
+        expect(html).toContain(value);
+      }
+      for (const name of ["review:0:before:1", "review:0:after:2"]) {
+        expect(html).toContain(`href="#${name}"`);
+        expect(html.split(`id="${name}"`).length).toBe(2);
+      }
+      expect(html.match(/href="#review:/g)?.length).toBe(2);
+      expect(await render()).toBe(html);
+      const result = await read();
+      const omitted = pullPage(repo([]), result.pulls[0]!, { omitted: "resource_limit" }).html;
+      expect(omitted).toContain(anchor.blob);
+      expect(omitted).not.toContain('href="#review:');
+      // A real import header in the body must not absorb a native source comment.
+      comment = { body: recordComments("pull-metadata", META)[0]!.body };
+      expect(await render()).toContain('href="#review:0:after:2"');
+      comment = {};
+      for (list of [{ type: "pull_request_search" }, { labels: ["filtered"] }, { pull_requests: [{ ...row, labels: ["x", "x"] }] },
+        { pull_requests: [{ ...row, last_metadata_actor: null }] }, { pull_requests: [{ ...row, opened_by: "actor" }] }]) {
+        await expect(read()).rejects.toThrow(/pull/);
+      }
+      list = {};
+      for (detail of [{ type: "issue_history" }, { transaction_created: true }, { merge_permission: true }]) {
+        await expect(read()).rejects.toThrow(/pull/);
+      }
+      detail = {};
+      for (comment of [{ anchor: undefined }, { anchor: null }, { anchor_status: undefined }, { anchor_status: "outdated" },
+        { actor: null }, { actor: "wrong" }, { body: "  " }, { body: "x".repeat(65537) }, { body: "x\0" }]) {
+        await expect(read()).rejects.toThrow(/pull/);
+      }
+      for (const edit of [
+        { profile: "other" }, { pull_request_version: 1 }, { pull_request_version: 2 ** 53 }, { extra: true },
+        { source_ref_hex: anchor.target_ref_hex }, { target_ref_hex: strToHex("refs/heads/.bad") },
+        { source_tip: C }, { target_tip: "a".repeat(64) }, { compared_base: "0".repeat(40) }, { comparison: "direct" },
+        { path_hex: "ff00" }, { path_hex: "FF" }, { path_hex: strToHex("../x") }, { path_hex: "612f".repeat(64) + "61" },
+        { side: "both" }, { mode: "040000" }, { blob: "bad" }, { line_count: 0 }, { line_count: 129, byte_end: 256 },
+        { byte_start: 0 }, { byte_end: 4 }, { line_start: 0 }, { line_start: 1.5 }, { byte_end: 65540 },
+      ]) {
+        comment = { anchor: { ...anchor, ...edit } };
+        await expect(read()).rejects.toThrow(/pull/);
+      }
+      for (const edit of [{ blob: C }, { mode: "100755" }, { path_hex: "61" }, { compared_base: A },
+        { byte_start: 2 }, { byte_end: 6 }, { line_start: 2 }, { line_count: 1 }]) {
+        comment = { anchor: { ...anchor, ...edit } };
+        await expect(render()).rejects.toThrow(/pull/);
+      }
+      comment = {};
+      change = { entries: [tree], entry_count: 1 };
+      await expect(render()).rejects.toThrow(/pull/);
+      const hunk = entry.content.hunks[0]!;
+      const withHunk = (after_hex: string, span = hunk.new) => ({
+        entries: [tree, { ...entry, content: { ...entry.content, hunks: [{ ...hunk, new: span, after_hex }] } }],
+      });
+      change = withHunk(strToHex("x\r\né\ny"));
+      await expect(render()).rejects.toThrow(/blob/);
+      // Unchanged context can be outside a bounded hunk. Keep the original
+      // location and never point it at the nearest drawn row.
+      change = withHunk(strToHex("x\r\n"), { ...hunk.new, byte_end: 3, line_count: 1 });
+      const partial = await render();
+      expect(partial).toContain("L2–L3");
+      expect(partial).not.toContain('href="#review:0:after:');
+      expect(partial).toContain('href="#review:0:before:1"');
+      comment = { anchor: { ...anchor, byte_start: 0, line_start: 0, line_count: 3 } };
+      const tail = { before_hex: "", after_hex: "7a",
+        old: { byte_start: 4, byte_end: 4, line_start: 1, line_count: 0 },
+        new: { byte_start: 6, byte_end: 7, line_start: 2, line_count: 1 } };
+      const head = { ...hunk, after_hex: "780d0a", new: { ...hunk.new, byte_end: 3, line_count: 1 } };
+      change = { entries: [tree, { ...entry, content: { ...entry.content, hunks: [head, tail] } }] };
+      const split = await render();
+      expect(split).toContain("L1–L3");
+      expect(split).not.toContain('href="#review:0:after:');
+      comment = {};
+      change = { extra: "x".repeat(8 * 1024 * 1024) };
+      await expect(render()).rejects.toThrow(/oversized/);
     } finally {
       server.stop(true);
     }
@@ -2194,7 +2334,7 @@ describe("native Forge Source API viewer client", () => {
     const commitRaw = runGit(workRepo, ["cat-file", "commit", tipOid]) + "\n";
     runGit(dir, ["clone", "--bare", workRepo, bareMirror]);
 
-    const ordinary = { ...pull([]).pull, state: "open" as const };
+    const ordinary = { ...pull([], reviewer).pull, state: "open" as const };
     let comparisonForm: URLSearchParams | undefined;
     let snap = "alg:1:" + "0".repeat(64);
     const server = Bun.serve({
@@ -2246,11 +2386,11 @@ describe("native Forge Source API viewer client", () => {
         if (p === "/api/v1/issues" || p === "/api/v1/pulls") {
           listingHeads.push(u.searchParams.get("expected_head"));
           if (unborn && p.endsWith("pulls")) {
-            return Response.json({ ...pullScope, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
+            return Response.json({ ...pullList, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
           }
           const merge = { ...receipt.merge, merge_commit: tipOid };
           const rows = p.endsWith("issues") ? { type: "issue_page", ...issueScope, issues: issueVisible ? [issue] : [] }
-            : { pull_requests: [
+            : { ...pullList, pull_requests: [
               ...(fault === "shared-number" ? [{ ...receipt, number: 7, merge }] : []),
               ordinary, { ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" },
             ] };
@@ -2259,8 +2399,11 @@ describe("native Forge Source API viewer client", () => {
             ...(fault === "issue-source" && p.endsWith("issues") ? { tenant_id: "f".repeat(32) } : {}) });
         }
         if (p === "/api/v1/pulls/9/comments") {
-          return Response.json({ ...pullScope, snapshot_token: snap, found: true, number: 9, discussion_version: 0,
-            complete: true, comments: [], after: 0, limit: 100, next_after: null });
+          const anchor = { ...reviewAnchor(), comparison: "direct", compared_base: A, side: "before", path_hex: strToHex("prior.txt") };
+          const comments = [{ version: 1, actor: reviewer, body: "Original line", anchor,
+            anchor_status: fault === "anchor-status" ? "outdated" : "exact" }];
+          return Response.json({ ...conversation, snapshot_token: snap, found: true, number: 9, discussion_version: 1,
+            complete: true, comments, after: 0, limit: 100, next_after: null });
         }
         if (p === "/api/v1/pulls/9/diff") {
           comparisonForm = new URLSearchParams(await req.text());
@@ -2589,6 +2732,9 @@ describe("native Forge Source API viewer client", () => {
       const original = readFileSync(join(nativeOut, chromeName));
       const selectedPull = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "pulls/9")))));
       expect(selectedPull).toContain("patch.png");
+      expect(selectedPull).toContain("prior.txt");
+      expect(selectedPull).toContain("Original line");
+      expect(selectedPull).not.toContain('href="#review:');
       const receiptPath = `pulls/${Number.MAX_SAFE_INTEGER}`;
       const receiptHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, receiptPath)))));
       const closedHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "pulls/closed/1")))));
@@ -2601,7 +2747,7 @@ describe("native Forge Source API viewer client", () => {
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
       const faults = scenario === "snapshot"
         ? ["history-missing", "history-start", "history-commit", "landed", "retired", "changed-tip", "default",
-          "incarnation", "oversize", "receipt", "crossed", "repository", "issue-source"]
+          "incarnation", "oversize", "receipt", "crossed", "repository", "issue-source", "anchor-status"]
         : ["bytes", "replacement", "commit", "tree"];
       for (fault of faults) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
@@ -3899,7 +4045,7 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         }
         if (p === "/api/v1/issues") return Response.json({ ...issueScope, type: "issue_page", repository_id: REPO_ID,
           snapshot_token: snap, after: 0, limit: 100, next_after: null, issues: [] });
-        if (p === "/api/v1/pulls") return Response.json({ ...pullScope, repository_id: REPO_ID, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
+        if (p === "/api/v1/pulls") return Response.json({ ...pullList, repository_id: REPO_ID, snapshot_token: snap, after: 0, limit: 100, next_after: null, pull_requests: [] });
         const form = new URLSearchParams(await req.text());
         if (p === "/api/v1/source/whole-tree") {
           return Response.json({
