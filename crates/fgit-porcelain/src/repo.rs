@@ -369,9 +369,8 @@ impl Repository {
     pub fn remove_path(&self, rel: &RepoPath) -> Result<bool, PorcelainError> {
         let wt = self.require_worktree()?;
         rel.verify_no_symlink_prefix(wt)?;
-        let removed = self.remove_cached(rel)?;
         let full = rel.join_under(wt);
-        match fs::symlink_metadata(&full) {
+        let should_unlink = match fs::symlink_metadata(&full) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     return Err(PorcelainError::InvalidPath {
@@ -379,11 +378,15 @@ impl Repository {
                         reason: "refusing to remove symlink or non-regular worktree entry",
                     });
                 }
-                fs::remove_file(&full)
-                    .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+                true
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(PorcelainError::io("stat worktree file for rm", &err)),
+        };
+        let removed = self.remove_cached(rel)?;
+        if should_unlink {
+            fs::remove_file(&full)
+                .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
         }
         Ok(removed)
     }
@@ -617,9 +620,22 @@ impl Repository {
         let old_index = self.load_index()?;
         let target_index = GitIndex::from_tree(&store, tree_oid)?;
 
-        // Pre-validate every target entry BEFORE removing any old tracked files
-        // so unsupported entries (e.g. symlinks) or hostile worktree symlink
-        // prefixes fail closed without leaving the worktree half-deleted.
+        let new_paths: BTreeSet<&RepoPath> =
+            target_index.entries().iter().map(|e| &e.path).collect();
+        let old_to_remove: BTreeSet<&RepoPath> = old_index
+            .entries()
+            .iter()
+            .map(|e| &e.path)
+            .filter(|p| !new_paths.contains(p))
+            .collect();
+
+        // Pre-validate every removed old entry and every target entry BEFORE
+        // deleting or writing any worktree file so unsupported entries (e.g.
+        // symlinks), hostile symlink prefixes, or untracked file/directory
+        // collisions fail closed without leaving the worktree half-deleted.
+        for old_path in &old_to_remove {
+            old_path.verify_no_symlink_prefix(wt)?;
+        }
         for entry in target_index.entries() {
             if entry.mode == IndexMode::Symlink {
                 return Err(PorcelainError::InvalidPath {
@@ -627,13 +643,11 @@ impl Repository {
                     reason: "symlink checkout is unsupported",
                 });
             }
-            entry.path.verify_no_symlink_prefix(wt)?;
+            verify_checkout_target_path(wt, &entry.path, entry.mode, &old_to_remove)?;
         }
 
-        let new_paths: BTreeSet<&RepoPath> =
-            target_index.entries().iter().map(|e| &e.path).collect();
         for old_entry in old_index.entries() {
-            if !new_paths.contains(&old_entry.path) {
+            if old_to_remove.contains(&old_entry.path) {
                 old_entry.path.verify_no_symlink_prefix(wt)?;
                 let old_path = old_entry.path.join_under(wt);
                 match fs::symlink_metadata(&old_path) {
@@ -676,6 +690,11 @@ impl Repository {
                     path: entry.path.as_str().to_owned(),
                     reason: "symlink checkout is unsupported",
                 });
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.file_type().is_dir()
+            {
+                remove_empty_dir_tree(&dest, 0)?;
             }
             let (kind, body) = store.read_object(&entry.oid)?;
             if kind != ObjectType::Blob {
@@ -1040,6 +1059,134 @@ fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
         }
         cur = dir.parent();
     }
+}
+
+fn verify_checkout_target_path(
+    wt: &Path,
+    target: &RepoPath,
+    mode: IndexMode,
+    old_to_remove: &BTreeSet<&RepoPath>,
+) -> Result<(), PorcelainError> {
+    let mut cur = wt.to_path_buf();
+    let mut prefix = String::new();
+    let parts: Vec<&str> = target.components().collect();
+    for (idx, comp) in parts.iter().enumerate() {
+        cur.push(comp);
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: target.as_str().to_owned(),
+                        reason: "symlink encountered along worktree path",
+                    });
+                }
+                if idx + 1 < parts.len() {
+                    if meta.file_type().is_dir() {
+                        continue;
+                    }
+                    if meta.file_type().is_file() {
+                        let prefix_path = RepoPath::try_new(&prefix)?;
+                        if old_to_remove.contains(&prefix_path) {
+                            return Ok(());
+                        }
+                    }
+                    return Err(PorcelainError::InvalidPath {
+                        path: target.as_str().to_owned(),
+                        reason: "non-directory parent component in worktree",
+                    });
+                }
+                if mode != IndexMode::Gitlink && meta.file_type().is_dir() {
+                    ensure_dir_contains_only_removable_tracked(wt, &cur, 0, old_to_remove)?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(PorcelainError::io("symlink_metadata", &err)),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir_contains_only_removable_tracked(
+    wt: &Path,
+    dir: &Path,
+    depth: usize,
+    old_to_remove: &BTreeSet<&RepoPath>,
+) -> Result<(), PorcelainError> {
+    if depth > MAX_WORKTREE_DEPTH {
+        return Err(PorcelainError::ResourceLimit {
+            resource: "worktree_depth",
+            limit: MAX_WORKTREE_DEPTH,
+            observed: depth,
+        });
+    }
+    for entry in fs::read_dir(dir).map_err(|err| PorcelainError::io("read worktree dir", &err))? {
+        let entry = entry.map_err(|err| PorcelainError::io("iter worktree dir", &err))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| PorcelainError::io("stat worktree entry", &err))?;
+        if meta.file_type().is_symlink() {
+            return Err(PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "symlink inside directory blocking checkout target",
+            });
+        }
+        if meta.file_type().is_dir() {
+            ensure_dir_contains_only_removable_tracked(wt, &path, depth + 1, old_to_remove)?;
+        } else if meta.file_type().is_file() {
+            let rel = path
+                .strip_prefix(wt)
+                .map_err(|_| PorcelainError::InvalidPath {
+                    path: path.display().to_string(),
+                    reason: "worktree file outside root",
+                })?;
+            let rel_str = rel.to_str().ok_or_else(|| PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "non-UTF8 worktree path",
+            })?;
+            let repo_path = RepoPath::try_new(rel_str)?;
+            if !old_to_remove.contains(&repo_path) {
+                return Err(PorcelainError::InvalidPath {
+                    path: repo_path.as_str().to_owned(),
+                    reason: "untracked file inside directory blocks checkout target",
+                });
+            }
+        } else {
+            return Err(PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "non-regular entry inside directory blocks checkout target",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty_dir_tree(dir: &Path, depth: usize) -> Result<(), PorcelainError> {
+    if depth > MAX_WORKTREE_DEPTH {
+        return Err(PorcelainError::ResourceLimit {
+            resource: "worktree_depth",
+            limit: MAX_WORKTREE_DEPTH,
+            observed: depth,
+        });
+    }
+    for entry in fs::read_dir(dir).map_err(|err| PorcelainError::io("read empty dir", &err))? {
+        let entry = entry.map_err(|err| PorcelainError::io("iter empty dir", &err))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| PorcelainError::io("stat empty dir", &err))?;
+        if meta.file_type().is_dir() {
+            remove_empty_dir_tree(&path, depth + 1)?;
+        } else {
+            return Err(PorcelainError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "unexpected entry remained in directory blocking checkout target",
+            });
+        }
+    }
+    fs::remove_dir(dir).map_err(|err| PorcelainError::io("remove replaced empty dir", &err))
 }
 
 fn zero_hex(format: GitHashAlgorithm) -> String {

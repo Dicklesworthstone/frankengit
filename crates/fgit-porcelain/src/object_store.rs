@@ -194,7 +194,7 @@ impl ObjectStore {
         }
         while let Some(oid) = have_queue.pop_front() {
             for child in self.outgoing_references(&oid)? {
-                if excluded.insert(child) {
+                if excluded.insert(child) && self.has_object(&child)? {
                     have_queue.push_back(child);
                 }
             }

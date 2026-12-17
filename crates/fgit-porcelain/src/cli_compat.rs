@@ -229,7 +229,11 @@ pub fn run_git_command(
                 Some(dir) => base_dir.join(dir),
                 None => base_dir.join(derive_clone_dir(&url)?),
             };
-            let transport = LocalTransport::from_url(&url)?;
+            let transport = if url.contains("://") || Path::new(&url).is_absolute() {
+                LocalTransport::from_url(&url)?
+            } else {
+                LocalTransport::open(&base_dir.join(&url))?
+            };
             let opts = CloneOptions {
                 remote_name,
                 branch,

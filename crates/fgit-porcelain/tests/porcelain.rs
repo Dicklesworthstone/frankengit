@@ -1095,3 +1095,119 @@ fn cli_compat_hardening_chained_cwd_double_dash_author_and_config_flags() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn checkout_file_directory_replacements_remove_path_atomicity_and_relative_cwd_clone() {
+    let root = scratch_dir("file-dir-and-cwd-clone");
+    let wt = root.join("wt");
+    let repo = Repository::init(&wt, GitHashAlgorithm::Sha1, "main").unwrap();
+
+    // 1. Branch `as-file` tracks regular file `slot`; branch `as-dir` replaces
+    //    `slot` with directory `slot/nested.txt`.
+    fs::write(wt.join("slot"), b"file-version\n").unwrap();
+    let _ = repo.add_path(&RepoPath::try_new("slot").unwrap()).unwrap();
+    let c_file = repo
+        .commit("slot is a file", &sig("A", 10), &sig("A", 10), false)
+        .unwrap();
+    let _ = repo.create_branch("as-file").unwrap();
+
+    let _ = repo
+        .remove_path(&RepoPath::try_new("slot").unwrap())
+        .unwrap();
+    fs::create_dir_all(wt.join("slot")).unwrap();
+    fs::write(wt.join("slot").join("nested.txt"), b"dir-version\n").unwrap();
+    let _ = repo
+        .add_path(&RepoPath::try_new("slot/nested.txt").unwrap())
+        .unwrap();
+    let c_dir = repo
+        .commit("slot is a dir", &sig("A", 20), &sig("A", 20), false)
+        .unwrap();
+    let _ = repo.create_branch("as-dir").unwrap();
+
+    // 2. Switching dir -> file fails closed BEFORE deleting `slot/nested.txt`
+    //    when an untracked file exists inside `slot/`.
+    fs::write(wt.join("slot").join("untracked.txt"), b"keep me\n").unwrap();
+    assert!(matches!(
+        repo.checkout("as-file"),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(wt.join("slot").join("nested.txt")).unwrap(),
+        "dir-version\n"
+    );
+    assert_eq!(repo.rev_parse("HEAD").unwrap(), c_dir);
+
+    // Removing the blocking untracked file lets dir -> file AND file -> dir
+    // checkouts succeed cleanly in both directions!
+    fs::remove_file(wt.join("slot").join("untracked.txt")).unwrap();
+    assert_eq!(repo.checkout("as-file").unwrap(), c_file);
+    assert_eq!(
+        fs::read_to_string(wt.join("slot")).unwrap(),
+        "file-version\n"
+    );
+    assert!(repo.status().unwrap().is_empty());
+
+    assert_eq!(repo.checkout("as-dir").unwrap(), c_dir);
+    assert_eq!(
+        fs::read_to_string(wt.join("slot").join("nested.txt")).unwrap(),
+        "dir-version\n"
+    );
+    assert!(repo.status().unwrap().is_empty());
+
+    // 3. `remove_path` fails closed on a directory WITHOUT mutating `.git/index`!
+    assert_eq!(repo.checkout("as-file").unwrap(), c_file);
+    fs::remove_file(wt.join("slot")).unwrap();
+    fs::create_dir_all(wt.join("slot")).unwrap();
+    assert!(matches!(
+        repo.remove_path(&RepoPath::try_new("slot").unwrap()),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert!(
+        repo.load_index()
+            .unwrap()
+            .get(&RepoPath::try_new("slot").unwrap())
+            .is_some(),
+        "failed remove_path must leave index entry intact"
+    );
+    fs::remove_dir(wt.join("slot")).unwrap();
+    fs::write(wt.join("slot"), b"file-version\n").unwrap();
+
+    // 4. `git -C <root> clone <relative-local-repo> <dest>` resolves relative
+    //    local source paths against `-C <root>` (not the host process CWD).
+    let root_s = root.display().to_string();
+    let clone_out = run_git_command(
+        &["-C", &root_s, "clone", "wt", "cloned-relative"],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(clone_out.exit_code, 0);
+    assert_eq!(
+        fs::read_to_string(root.join("cloned-relative").join("slot")).unwrap(),
+        "file-version\n"
+    );
+    let clone_dir_out = run_git_command(
+        &[
+            "-C",
+            &root_s,
+            "clone",
+            "-b",
+            "as-dir",
+            "wt",
+            "cloned-relative-dir",
+        ],
+        HookPolicy::Disabled,
+    )
+    .unwrap();
+    assert_eq!(clone_dir_out.exit_code, 0);
+    assert_eq!(
+        fs::read_to_string(
+            root.join("cloned-relative-dir")
+                .join("slot")
+                .join("nested.txt")
+        )
+        .unwrap(),
+        "dir-version\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
