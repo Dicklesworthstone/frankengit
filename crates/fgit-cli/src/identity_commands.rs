@@ -171,7 +171,7 @@ fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], String> {
         return Err(format!("{label} must be 64 lowercase hex characters"));
     }
     let mut out = [0_u8; 32];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let text = std::str::from_utf8(chunk).map_err(|_| format!("invalid hex in {label}"))?;
         out[idx] = u8::from_str_radix(text, 16).map_err(|_| format!("invalid hex in {label}"))?;
     }

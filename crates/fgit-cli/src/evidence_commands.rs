@@ -66,7 +66,7 @@ usage: fg evidence list <storage-root> <tenant-id> <repository-id> --trusted-loc
 Imported foreign evidence is verified via fgit-exchange and can ONLY tighten local policy.\n\
 It can never satisfy or bypass any local required workflow check (--satisfy-local-check always refuses).";
 
-pub(crate) fn run(args: &[String]) -> Result<u8, String> {
+pub fn run(args: &[String]) -> Result<u8, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(USAGE.into());
     };
@@ -771,19 +771,22 @@ fn run_list(args: &[String]) -> Result<u8, String> {
         if idx > 0 {
             items.push(',');
         }
-        items.push_str(&format!(
-            "{{\"aggregate_id\":{},\"evidence_id\":{},\"trust_domain\":{},\"origin_signer\":{},\"claim_id\":{},\"claim_scope\":{},\"claim_rank\":{},\"evidence_rank\":{},\"recomputed_replay_completeness\":{},\"verified_bytes\":{}}}",
-            quote(&rec.aggregate_id().to_string()),
-            quote(&rec.evidence_id.to_string()),
-            quote(rec.trust_domain.as_str()),
-            quote(rec.origin_signer.as_str()),
-            quote(&rec.claim_id),
-            quote(&rec.claim_scope),
-            quote(claim_rank_name(rec.claim_rank)),
-            quote(claim_rank_name(rec.evidence_rank)),
-            quote(replay_completeness_name(rec.recomputed_replay_completeness)),
-            rec.verified_bytes,
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut items,
+            format_args!(
+                "{{\"aggregate_id\":{},\"evidence_id\":{},\"trust_domain\":{},\"origin_signer\":{},\"claim_id\":{},\"claim_scope\":{},\"claim_rank\":{},\"evidence_rank\":{},\"recomputed_replay_completeness\":{},\"verified_bytes\":{}}}",
+                quote(&rec.aggregate_id().to_string()),
+                quote(&rec.evidence_id.to_string()),
+                quote(rec.trust_domain.as_str()),
+                quote(rec.origin_signer.as_str()),
+                quote(&rec.claim_id),
+                quote(&rec.claim_scope),
+                quote(claim_rank_name(rec.claim_rank)),
+                quote(claim_rank_name(rec.evidence_rank)),
+                quote(replay_completeness_name(rec.recomputed_replay_completeness)),
+                rec.verified_bytes,
+            ),
+        );
     }
     items.push(']');
     println!(
@@ -959,7 +962,7 @@ fn parse_hex_32(s: &str, label: &str) -> Result<[u8; 32], String> {
         return Err(format!("{label} must be 64 hex characters"));
     }
     let mut out = [0_u8; 32];
-    for (idx, chunk) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| format!("invalid hex in {label}"))?;
         let lo = hex_nibble(chunk[1]).ok_or_else(|| format!("invalid hex in {label}"))?;
         out[idx] = (hi << 4) | lo;

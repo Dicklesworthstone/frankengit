@@ -52,7 +52,7 @@ fn input(action: &str) -> Vec<String> {
             "3".into(),
         ]),
         "dequeue" => {
-            args.extend(["--pull-request", "42", "--reason", "withdrawn"].map(str::to_owned))
+            args.extend(["--pull-request", "42", "--reason", "withdrawn"].map(str::to_owned));
         }
         "reorder" => args.extend(["--entry", "42", "--entry", "11"].map(str::to_owned)),
         _ => {}

@@ -42,11 +42,11 @@ fn refresh_service_grant_is_separate_from_landing_checks_and_http_endpoints() {
             .is_none()
     );
     let options = parse_server(&refresh_arguments()).unwrap();
-    assert!(!options.allow_queue_landings);
-    assert!(!options.allow_queues);
-    assert!(!options.allow_pulls);
-    assert!(!options.allow_receive);
-    assert!(!options.allow_source);
+    assert!(!options.services.queue_landings());
+    assert!(!options.services.queues());
+    assert!(!options.services.pulls());
+    assert!(!options.services.receive());
+    assert!(!options.services.source());
     let config = options.workflow_service.unwrap();
     assert_eq!(config.merge_queue(), Some(7));
     assert_eq!(

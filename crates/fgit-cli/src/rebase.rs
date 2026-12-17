@@ -1,5 +1,5 @@
 //! Native branch rebase preparation, with a separate publication boundary.
-pub(crate) mod resolutions;
+pub mod resolutions;
 use crate::commit_replay::{
     decimal, hex, parse_head, parse_merge_profile, token, unhex, write_receipt,
 };

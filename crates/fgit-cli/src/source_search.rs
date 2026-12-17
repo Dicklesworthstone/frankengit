@@ -285,9 +285,20 @@ fn render(
         if i != 0 {
             out.push(',');
         }
-        out.push_str(&format!("{{\"path_hex\":{},\"blob\":{},\"byte_offset\":{},\"line\":{},\"byte_column\":{},\"excerpt_hex\":{},\"excerpt_offset\":{},\"match_length\":{}}}",
-            quote(&hex(&hit.path)),quote(&hit.blob.to_string()),hit.byte_offset,hit.line,hit.byte_column,
-            quote(&hex(&hit.excerpt)),hit.excerpt_offset,hit.match_length));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"path_hex\":{},\"blob\":{},\"byte_offset\":{},\"line\":{},\"byte_column\":{},\"excerpt_hex\":{},\"excerpt_offset\":{},\"match_length\":{}}}",
+                quote(&hex(&hit.path)),
+                quote(&hit.blob.to_string()),
+                hit.byte_offset,
+                hit.line,
+                hit.byte_column,
+                quote(&hex(&hit.excerpt)),
+                hit.excerpt_offset,
+                hit.match_length
+            ),
+        );
         if out.len() > 48 * 1024 * 1024 {
             return Err(
                 "source search response exceeds the output ceiling; narrow the query".to_owned(),

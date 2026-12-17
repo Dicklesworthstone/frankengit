@@ -83,7 +83,7 @@ enum SourceProfile {
 }
 
 impl SourceProfile {
-    fn original_byte_limit(self) -> usize {
+    const fn original_byte_limit(self) -> usize {
         match self {
             Self::Full => 0,
             Self::Incremental { max_original_bytes } => max_original_bytes,

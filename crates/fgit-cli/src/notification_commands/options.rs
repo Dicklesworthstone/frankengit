@@ -42,7 +42,7 @@ pub(super) struct ReadOptions {
     pub include_muted: bool,
     pub rebuild: bool,
 }
-pub(super) fn action_name(action: NotificationAction) -> &'static str {
+pub(super) const fn action_name(action: NotificationAction) -> &'static str {
     match action {
         NotificationAction::SetMode(NotificationMode::Subscribed) => "subscribe",
         NotificationAction::SetMode(NotificationMode::Muted) => "mute",

@@ -9,7 +9,7 @@ use fgit_types::{GitHashAlgorithm, GitOid, RefName};
 
 pub(super) fn unhex(value: &str, maximum: usize) -> Result<Vec<u8>, String> {
     if value.is_empty()
-        || value.len() % 2 != 0
+        || !value.len().is_multiple_of(2)
         || value.len() > maximum * 2
         || !value
             .bytes()
@@ -21,7 +21,7 @@ pub(super) fn unhex(value: &str, maximum: usize) -> Result<Vec<u8>, String> {
     bytes
         .try_reserve_exact(value.len() / 2)
         .map_err(|_| "expectation allocation refused")?;
-    for pair in value.as_bytes().chunks_exact(2) {
+    for pair in value.as_bytes().as_chunks::<2>().0.iter() {
         let nibble = |byte| {
             if byte <= b'9' {
                 byte - b'0'

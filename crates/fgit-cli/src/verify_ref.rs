@@ -39,7 +39,7 @@ Limits: 262144 proof bytes, 1024 ref bytes, 64 Merkle siblings per witness path.
 Exit 0: verified JSON written; 2: typed refusal or output failure.";
 
 #[derive(Debug)]
-pub(super) struct Error {
+pub struct Error {
     kind: &'static str,
     detail: String,
     verified: bool,
@@ -70,7 +70,7 @@ impl Error {
     }
 }
 
-pub(super) fn error_json(error: &Error) -> String {
+pub fn error_json(error: &Error) -> String {
     format!(
         "{{\"type\":\"verified_ref_error\",\"schema_version\":1,\"verified\":{},\"output_state\":{},\"code\":{},\"error\":{}}}",
         error.verified,
@@ -80,7 +80,7 @@ pub(super) fn error_json(error: &Error) -> String {
     )
 }
 
-pub(super) fn run(arguments: &[String]) -> Result<(), Error> {
+pub fn run(arguments: &[String]) -> Result<(), Error> {
     if arguments == ["--help"] {
         return writeln!(std::io::stdout().lock(), "{USAGE}")
             .map_err(|error| Error::new("output_failed", error.to_string()));

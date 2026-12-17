@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    GenerationActivation, GitHashAlgorithm, GitOid, LexicalChannel, LexicalQuery,
+    LexicalQueryLimits, LexicalReadLimits, LexicalTokenProfile, PathBuf, RefName,
+    RepositoryAuthorityHeadId, RepositoryId, RevalidatedIndexRequest, TenantId, USAGE,
+};
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use fgit_types::{CANONICAL_CODEC_VERSION, GenerationId};
 use std::collections::BTreeMap;
@@ -20,7 +24,7 @@ pub(super) struct Options {
     pub read_limits: LexicalReadLimits,
 }
 impl Options {
-    pub fn request(&self) -> RevalidatedIndexRequest<'_> {
+    pub const fn request(&self) -> RevalidatedIndexRequest<'_> {
         RevalidatedIndexRequest {
             reference: &self.reference,
             expected_head: self.expected_head,

@@ -861,7 +861,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 }
 
 /// Top-level `fg serve-atp` entrypoint.
-pub(crate) fn run_serve_atp(args: &[String]) -> Result<u8, String> {
+pub fn run_serve_atp(args: &[String]) -> Result<u8, String> {
     if args == ["--help"] {
         writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(0);
@@ -907,7 +907,7 @@ pub(crate) fn run_serve_atp(args: &[String]) -> Result<u8, String> {
 }
 
 /// Top-level `fg fetch-atp` (and `fg bundle atp-sync`) entrypoint.
-pub(crate) fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
+pub fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
     if args == ["--help"] {
         writeln!(std::io::stdout().lock(), "{USAGE}").map_err(|e| e.to_string())?;
         return Ok(0);
@@ -1045,13 +1045,13 @@ pub(crate) fn run_fetch_atp(args: &[String]) -> Result<u8, String> {
 }
 
 fn open_node_parts(
-    storage: &PathBuf,
+    storage: &Path,
     tenant: TenantId,
     repository: RepositoryId,
     format: GitHashAlgorithm,
 ) -> Result<OneNode, String> {
     let mut node = OneNode::open_existing(
-        NodeConfig::new(storage.clone(), tenant, repository).with_object_format(format),
+        NodeConfig::new(storage.to_path_buf(), tenant, repository).with_object_format(format),
     )
     .map_err(|e| e.to_string())?;
     node.bring_into_service_at_current_head()
@@ -1375,7 +1375,7 @@ mod tests {
         assert!(parsed_compact.compact_inventory);
         assert_eq!(parsed_compact.iblt_cells, Some(128));
 
-        let mut no_trust = base.clone();
+        let mut no_trust = base;
         no_trust.retain(|arg| arg != "--trusted-local");
         assert!(parse_atp(&no_trust).is_err());
 

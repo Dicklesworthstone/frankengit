@@ -11,7 +11,7 @@ use fgit_types::{GitHashAlgorithm, RefName};
 use super::{USAGE, anchors};
 
 #[derive(Debug)]
-pub(crate) struct Options {
+pub struct Options {
     pub(crate) path: PathBuf,
     pub(crate) limits: BundleVerifyLimits,
     pub(crate) timeout: Duration,
@@ -34,7 +34,7 @@ fn number(value: &str, maximum: usize) -> Result<usize, String> {
     }
     Ok(value)
 }
-pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
+pub fn parse(args: &[String]) -> Result<Options, String> {
     if args.is_empty()
         || args.len() > 2 * MAX_EXPECTED_REFS + 32
         || args

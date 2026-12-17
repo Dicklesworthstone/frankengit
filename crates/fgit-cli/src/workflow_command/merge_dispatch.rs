@@ -1,5 +1,7 @@
 //! Explicit batch selection reuses merge intake and the shared signal/node owner.
-use super::*;
+#[cfg(test)]
+use super::PathBuf;
+use super::{Options, Write};
 use fgit_forge::{event::NativeMerge, preparation::MergeCommitStyle};
 const USAGE: &str = "usage: fg workflow dispatch-merge-candidate <storage-root> <tenant-id> <repository-id> <target-ref>
   --trusted-local --event pull_request|workflow_dispatch
@@ -171,15 +173,15 @@ mod tests {
         for width in [40, 64] {
             for event in ["pull_request", "workflow_dispatch"] {
                 for method in ["merge-commit", "squash"] {
-                    let mut a = args(width);
-                    a[7] = event.into();
-                    a.extend(["--method".into(), method.into()]);
-                    let (o, m, s, e) = parse(&a).unwrap();
-                    assert_eq!(o.workflow, b"ci");
-                    assert_eq!(e, event);
-                    assert_eq!(m.merge_commit, o.candidate.unwrap().commit);
+                    let mut argv = args(width);
+                    argv[7] = event.into();
+                    argv.extend(["--method".into(), method.into()]);
+                    let (parsed, merge_info, style, parsed_event) = parse(&argv).unwrap();
+                    assert_eq!(parsed.workflow, b"ci");
+                    assert_eq!(parsed_event, event);
+                    assert_eq!(merge_info.merge_commit, parsed.candidate.unwrap().commit);
                     assert_eq!(
-                        s,
+                        style,
                         if method == "squash" {
                             MergeCommitStyle::Squash
                         } else {

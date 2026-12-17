@@ -412,7 +412,7 @@ pub fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
     ))
 }
 
-pub(crate) fn parse_merge_profile(value: Option<&str>) -> Result<Option<ReplayProfile>, String> {
+pub fn parse_merge_profile(value: Option<&str>) -> Result<Option<ReplayProfile>, String> {
     match value {
         None => Ok(None),
         Some("path-merge-v1") => Ok(Some(ReplayProfile::PathMergeV1)),

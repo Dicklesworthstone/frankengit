@@ -693,7 +693,7 @@ impl SupervisorSpec {
         } else {
             self.max_routes_per_shared_listener
         };
-        out.push_str(&format!("shared_max_routes {cap}\n"));
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("shared_max_routes {cap}\n"));
         for account in self.accounts.values() {
             let mem = account
                 .limits
@@ -707,16 +707,19 @@ impl SupervisorSpec {
                 .limits
                 .max_processes
                 .map_or_else(|| "-".to_owned(), |v| v.to_string());
-            out.push_str(&format!(
-                "account {} {} {} {} {} {} {}\n",
-                account.account_id,
-                account.isolation.as_str(),
-                account.max_in_flight,
-                account.preferred_port,
-                mem,
-                nofile,
-                nproc,
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "account {} {} {} {} {} {} {}\n",
+                    account.account_id,
+                    account.isolation.as_str(),
+                    account.max_in_flight,
+                    account.preferred_port,
+                    mem,
+                    nofile,
+                    nproc,
+                ),
+            );
             let mut repos = account.repositories.clone();
             repos.sort_by(|a, b| a.route.cmp(&b.route));
             for repo in repos {
@@ -724,18 +727,21 @@ impl SupervisorSpec {
                     .required_lfs_root
                     .as_ref()
                     .map_or_else(|| "-".to_owned(), |p| p.display().to_string());
-                out.push_str(&format!(
-                    "repo {} {} {} {} {} {} {} {} {}\n",
-                    account.account_id,
-                    repo.route,
-                    repo.storage_root.display(),
-                    repo.tenant_id,
-                    repo.repository_id,
-                    repo.incarnation_id,
-                    repo.credentials_file.display(),
-                    format_services(repo.services),
-                    lfs,
-                ));
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!(
+                        "repo {} {} {} {} {} {} {} {} {}\n",
+                        account.account_id,
+                        repo.route,
+                        repo.storage_root.display(),
+                        repo.tenant_id,
+                        repo.repository_id,
+                        repo.incarnation_id,
+                        repo.credentials_file.display(),
+                        format_services(repo.services),
+                        lfs,
+                    ),
+                );
             }
         }
         out
@@ -1175,7 +1181,7 @@ pub fn rebuild_spec_from_roots(
             let incarnation_id = node.repository_incarnation_id();
             let _ = node.shutdown();
 
-            let route = if repo_slug.ends_with(".git") {
+            let route = if repo_slug.as_bytes().ends_with(b".git") {
                 format!("/{acct_name}/{repo_slug}")
             } else {
                 format!("/{acct_name}/{repo_slug}.git")

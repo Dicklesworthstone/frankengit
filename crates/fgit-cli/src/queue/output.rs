@@ -61,19 +61,22 @@ fn snapshot(options: &Options, queue: &MergeQueueSnapshot) -> Result<String, Str
         if !entries.is_empty() {
             entries.push(',');
         }
-        entries.push_str(&format!(
-            concat!(
-                "{{\"pull_request\":{},\"source_ref\":{},\"source_ref_hex\":{},\"head_tip\":{},",
-                "\"enqueued_by\":{},\"priority\":{},\"enqueued_version\":{}}}"
+        let _ = std::fmt::Write::write_fmt(
+            &mut entries,
+            format_args!(
+                concat!(
+                    "{{\"pull_request\":{},\"source_ref\":{},\"source_ref_hex\":{},\"head_tip\":{},",
+                    "\"enqueued_by\":{},\"priority\":{},\"enqueued_version\":{}}}"
+                ),
+                entry.pull_request.get(),
+                reference(&entry.source_ref),
+                quote(&hex(entry.source_ref.as_bytes())),
+                quote(&entry.head_tip.to_string()),
+                quote(&entry.enqueued_by.to_string()),
+                entry.priority,
+                entry.enqueued_version.get(),
             ),
-            entry.pull_request.get(),
-            reference(&entry.source_ref),
-            quote(&hex(entry.source_ref.as_bytes())),
-            quote(&entry.head_tip.to_string()),
-            quote(&entry.enqueued_by.to_string()),
-            entry.priority,
-            entry.enqueued_version.get(),
-        ));
+        );
         if entries.len() > MAX_REPORT_BYTES {
             return Err("queue entries exceed the complete-document limit".into());
         }

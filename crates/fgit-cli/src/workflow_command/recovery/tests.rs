@@ -289,7 +289,7 @@ mod disk {
         bytes.extend_from_slice(&sha(b"graph"));
         field(&mut bytes, b"fixture");
         bytes.push(1);
-        number(&mut bytes, if evidence.is_some() { 1 } else { 0 });
+        number(&mut bytes, u64::from(evidence.is_some()));
         number(&mut bytes, 1);
         field(&mut bytes, b"job");
         bytes.push(if evidence.is_some() { 3 } else { 1 });

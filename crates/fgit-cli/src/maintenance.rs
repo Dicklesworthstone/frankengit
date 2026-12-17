@@ -240,11 +240,14 @@ fn format_keyring_epochs_json(ring: &RaptorKeyRing) -> String {
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"epoch\":{},\"lifecycle\":{}}}",
-            epoch.get(),
-            quote(lifecycle.token())
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"epoch\":{},\"lifecycle\":{}}}",
+                epoch.get(),
+                quote(lifecycle.token())
+            ),
+        );
     }
     out.push(']');
     out

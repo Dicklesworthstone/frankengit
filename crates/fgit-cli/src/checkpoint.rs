@@ -409,7 +409,7 @@ fn finish(
     }
     writeln!(output, "{}", render(options, &receipt))
         .and_then(|()| output.flush())
-        .map_err(|error| format!("{}; receipt output failed: {error}", observed(&receipt),))?;
+        .map_err(|error| format!("{}; receipt output failed: {error}", observed(&receipt)))?;
     Ok(0)
 }
 

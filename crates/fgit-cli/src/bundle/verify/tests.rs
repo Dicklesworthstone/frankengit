@@ -11,7 +11,9 @@ const SHA256_SHA256: &str = "8eda61a4ebb15dfab43ec950171b01bfef424fad6782a1d63a1
 fn bytes(encoded: &str) -> Vec<u8> {
     encoded
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }

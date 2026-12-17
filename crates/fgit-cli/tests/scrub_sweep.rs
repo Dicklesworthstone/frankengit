@@ -33,7 +33,7 @@ impl Fixture {
             0,
         );
         let genesis = checked(fixture.scrub(&[]), 0);
-        fixture.genesis = text(&genesis, "snapshot_token").to_owned();
+        text(&genesis, "snapshot_token").clone_into(&mut fixture.genesis);
         let hex = if format == "sha1" {
             include_str!("../../../tests/fixtures/native_bundle_recovery/sha1.bundle.hex")
         } else {
@@ -42,7 +42,9 @@ impl Fixture {
         let bytes = hex
             .trim()
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect::<Vec<_>>();
         fs::write(fixture.root.join("input.bundle"), bytes).unwrap();

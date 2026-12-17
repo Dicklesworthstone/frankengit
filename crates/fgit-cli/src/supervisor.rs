@@ -165,7 +165,7 @@ impl<'a> SupervisorLogRecord<'a> {
     }
 }
 
-pub(crate) fn emit_supervisor_log(record: &SupervisorLogRecord<'_>) {
+pub fn emit_supervisor_log(record: &SupervisorLogRecord<'_>) {
     let mut stderr = io::stderr().lock();
     let _ = writeln!(stderr, "{}", record.to_ndjson());
     let _ = stderr.flush();
@@ -235,14 +235,17 @@ fn run_plan(args: &[String]) -> Result<u8, String> {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"listener_id\":{},\"isolation\":{},\"requested_port\":{},\"max_in_flight\":{},\"routes\":{},\"accounts\":[",
-            quote(&listener.listener_id),
-            quote(listener.isolation.as_str()),
-            listener.requested_port,
-            listener.max_in_flight,
-            listener.routes.len(),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"listener_id\":{},\"isolation\":{},\"requested_port\":{},\"max_in_flight\":{},\"routes\":{},\"accounts\":[",
+                quote(&listener.listener_id),
+                quote(listener.isolation.as_str()),
+                listener.requested_port,
+                listener.max_in_flight,
+                listener.routes.len(),
+            ),
+        );
         for (a_idx, acct) in listener.accounts.iter().enumerate() {
             if a_idx > 0 {
                 out.push(',');

@@ -85,13 +85,11 @@ fn padded_table(bytes: usize) -> Vec<u8> {
     let mut result = table(&[fields().join(" ")]);
     while result.len() < bytes {
         let width = (bytes - result.len()).min(MAX_LINE_BYTES + 1);
-        if width == 1 {
-            result.push(b'\n');
-        } else {
+        if width > 1 {
             result.push(b'#');
             result.resize(result.len() + width - 2, b'x');
-            result.push(b'\n');
         }
+        result.push(b'\n');
     }
     result
 }
@@ -776,7 +774,7 @@ fn prepare_reload_catalog_reuses_full_validator_and_classifies_failures_without_
 
     // Duplicate route fails closed with DuplicateRoute.
     let mut dup_row = row_b.clone();
-    dup_row.route = row_a.route.clone();
+    dup_row.route = row_a.route;
     fs::write(
         &table_path,
         table(&[format_row(&row_a), format_row(&dup_row)]),
@@ -788,7 +786,7 @@ fn prepare_reload_catalog_reuses_full_validator_and_classifies_failures_without_
     );
 
     // Stale incarnation fails closed with RoutePreparationFailed.
-    let mut stale_row = row_a.clone();
+    let mut stale_row = row_a;
     let mut bytes = *stale_row.incarnation.as_bytes();
     bytes[0] ^= 0xff;
     stale_row.incarnation = RepositoryIncarnationId::from_bytes(bytes);

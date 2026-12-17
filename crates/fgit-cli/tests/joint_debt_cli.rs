@@ -711,11 +711,10 @@ fn real_fg_binary_cross_process_joint_budget_live_serve_http_maintenance_doctor_
                             // head advancement requires a fresh idempotency key.
                             key_epoch = key_epoch.saturating_add(1);
                         }
-                        if attempt == 15 {
-                            panic!(
-                                "live fg serve-http branch create {idx} failed with HTTP {status}: {resp_body}"
-                            );
-                        }
+                        assert_ne!(
+                            attempt, 15,
+                            "live fg serve-http branch create {idx} failed with HTTP {status}: {resp_body}"
+                        );
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     assert!(ok);
@@ -747,12 +746,12 @@ fn real_fg_binary_cross_process_joint_budget_live_serve_http_maintenance_doctor_
                         return;
                     }
                     let err = String::from_utf8_lossy(&out.stderr);
-                    if attempt == 19 {
-                        panic!(
-                            "fg repair run failed after retries (exit {:?}): stderr={err}",
-                            out.status.code()
-                        );
-                    }
+                    assert_ne!(
+                        attempt,
+                        19,
+                        "fg repair run failed after retries (exit {:?}): stderr={err}",
+                        out.status.code()
+                    );
                     std::thread::sleep(Duration::from_millis(25));
                 }
             });
@@ -775,12 +774,12 @@ fn real_fg_binary_cross_process_joint_budget_live_serve_http_maintenance_doctor_
                         return;
                     }
                     let err = String::from_utf8_lossy(&out.stderr);
-                    if attempt == 19 {
-                        panic!(
-                            "fg checkpoint outcomes failed after retries (exit {:?}): stderr={err}",
-                            out.status.code()
-                        );
-                    }
+                    assert_ne!(
+                        attempt,
+                        19,
+                        "fg checkpoint outcomes failed after retries (exit {:?}): stderr={err}",
+                        out.status.code()
+                    );
                     std::thread::sleep(Duration::from_millis(25));
                 }
             });
@@ -813,12 +812,12 @@ fn real_fg_binary_cross_process_joint_budget_live_serve_http_maintenance_doctor_
                         return;
                     }
                     let err = String::from_utf8_lossy(&out.stderr);
-                    if attempt == 19 {
-                        panic!(
-                            "fg webhook dispatch failed after retries (exit {:?}): stderr={err}",
-                            out.status.code()
-                        );
-                    }
+                    assert_ne!(
+                        attempt,
+                        19,
+                        "fg webhook dispatch failed after retries (exit {:?}): stderr={err}",
+                        out.status.code()
+                    );
                     std::thread::sleep(Duration::from_millis(25));
                 }
             });

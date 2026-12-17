@@ -197,8 +197,8 @@ fn receipt_checks_exact_file_identity_mode_count_and_choice_before_publication()
     let base = "{\"type\":\"commit_replay_preparation\",\"approval_granted\":false,\"published_to_repository\":false}";
     let rendered = decorate_receipt(
         base.into(),
-        &[requested.clone()],
-        &[actual.clone()],
+        std::slice::from_ref(&requested),
+        std::slice::from_ref(&actual),
         GitHashAlgorithm::Sha1,
     )
     .unwrap();
@@ -212,7 +212,7 @@ fn receipt_checks_exact_file_identity_mode_count_and_choice_before_publication()
             1 => changed.result.as_mut().unwrap().mode = 0o100644,
             2 => {
                 changed.result.as_mut().unwrap().oid =
-                    git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, b"wrong")
+                    git_object_id(GitHashAlgorithm::Sha1, GitObjectKind::Blob, b"wrong");
             }
             3 => changed.result = None,
             4 => changed.conflict.path = b"other".to_vec(),
@@ -221,7 +221,7 @@ fn receipt_checks_exact_file_identity_mode_count_and_choice_before_publication()
         assert!(
             decorate_receipt(
                 base.into(),
-                &[requested.clone()],
+                std::slice::from_ref(&requested),
                 &[changed],
                 GitHashAlgorithm::Sha1
             )
@@ -231,7 +231,7 @@ fn receipt_checks_exact_file_identity_mode_count_and_choice_before_publication()
     assert!(
         decorate_receipt(
             base.into(),
-            &[requested.clone()],
+            std::slice::from_ref(&requested),
             &[],
             GitHashAlgorithm::Sha1
         )
@@ -240,7 +240,7 @@ fn receipt_checks_exact_file_identity_mode_count_and_choice_before_publication()
     assert!(
         decorate_receipt(
             base.into(),
-            &[requested.clone()],
+            std::slice::from_ref(&requested),
             &[actual.clone(), actual.clone()],
             GitHashAlgorithm::Sha1
         )

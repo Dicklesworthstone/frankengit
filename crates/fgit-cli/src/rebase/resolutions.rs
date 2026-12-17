@@ -1,11 +1,16 @@
 //! Bounded local intake and deterministic receipts for explicit rebase choices.
-use super::*;
+#[cfg(test)]
+use super::hex;
+use super::{
+    BTreeMap, PathBuf, PreparationLimits, RebaseCommitResolution, RebasePreparation,
+    RebaseResolvedStep, parse_oid, quote, render_conflict, unhex,
+};
 use fgit_forge::preparation::rebase::resolutions::validate_rebase_resolutions;
 use fgit_forge::preparation::resolution::{ConflictResolution, ResolutionChoice, ResolutionKind};
 use fgit_types::{GitHashAlgorithm, GitOid};
 use std::io::Read;
 
-pub(crate) fn parse(
+pub fn parse(
     arguments: &[(&str, &str)],
     format: GitHashAlgorithm,
     limits: PreparationLimits,
@@ -94,7 +99,7 @@ pub(crate) fn parse(
     Ok(recipes)
 }
 
-pub(crate) fn render(
+pub fn render(
     recipes: &[RebaseCommitResolution],
     resolved: &[RebaseResolvedStep],
     preparation: &RebasePreparation,

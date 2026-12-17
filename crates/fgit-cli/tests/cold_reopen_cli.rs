@@ -278,15 +278,18 @@ mod unix_cold_reopen_cli {
     fn write_catalog(path: &Path, fixtures: &[RepoFixture]) {
         let mut text = String::from("frankengit-http-repositories-v1\n");
         for f in fixtures {
-            text.push_str(&format!(
-                "{} {} {} {} {} {} receive,issues,outcomes -\n",
-                f.route_path,
-                f.root.display(),
-                f.tenant,
-                f.repo,
-                f.incarnation_hex,
-                f.creds_path.display()
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut text,
+                format_args!(
+                    "{} {} {} {} {} {} receive,issues,outcomes -\n",
+                    f.route_path,
+                    f.root.display(),
+                    f.tenant,
+                    f.repo,
+                    f.incarnation_hex,
+                    f.creds_path.display()
+                ),
+            );
         }
         write_private_file(path, text.as_bytes());
     }
@@ -339,13 +342,13 @@ mod unix_cold_reopen_cli {
                 let mut lines = Vec::new();
                 let mut sent = false;
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if !sent && line.contains("\"type\":\"smart_http_listening\"") {
-                        if let Some(addr_str) = extract_json_str(&line, "address")
-                            && let Ok(addr) = addr_str.parse::<SocketAddr>()
-                        {
-                            let _ = addr_tx.send(addr);
-                            sent = true;
-                        }
+                    if !sent
+                        && line.contains("\"type\":\"smart_http_listening\"")
+                        && let Some(addr_str) = extract_json_str(&line, "address")
+                        && let Ok(addr) = addr_str.parse::<SocketAddr>()
+                    {
+                        let _ = addr_tx.send(addr);
+                        sent = true;
                     }
                     lines.push(line);
                 }

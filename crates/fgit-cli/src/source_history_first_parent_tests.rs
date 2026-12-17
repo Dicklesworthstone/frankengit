@@ -178,7 +178,7 @@ fn malformed_or_cross_selection_cursors_refuse_before_opening_a_node() {
     ] {
         assert!(parse_cursor(&wrong).is_err(), "{wrong}");
     }
-    let mut edge = original.clone();
+    let mut edge = original;
     edge.after = 4096;
     assert_eq!(parse_cursor(&encode_cursor(&edge)).unwrap(), edge);
     edge.tip = GitOid::from_hex(GitHashAlgorithm::Sha1, &"00".repeat(20)).unwrap();

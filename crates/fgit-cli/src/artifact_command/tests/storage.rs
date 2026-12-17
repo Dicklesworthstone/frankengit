@@ -77,7 +77,7 @@ fn artifact_cli_real_bytes_retry_reopen_and_no_overwrite() {
     let temp = Temp::new();
     let bytes: Vec<_> = (0..150000).map(|i| (i % 251) as u8).collect();
     let mut options = temp.options(&bytes);
-    let id = identity(&options).artifact_id().clone();
+    let id = identity(&options).artifact_id();
     let first = run(&options, &|| true);
     assert_eq!(first.0, 0, "{}", first.2);
     assert!(first.1.contains("\"disposition\":\"created\""));
@@ -88,7 +88,7 @@ fn artifact_cli_real_bytes_retry_reopen_and_no_overwrite() {
     assert!(repeat.1.contains("already_present"));
     assert_eq!(fs::read(stored).unwrap(), original);
     fs::remove_file(temp.0.join("input")).unwrap();
-    options.selection = options::Selection::Inspect { id: id.clone() };
+    options.selection = options::Selection::Inspect { id: id };
     let read = run(&options, &|| true);
     assert_eq!(read.0, 0);
     assert!(read.1.contains(&output::hash(&id)));
@@ -107,7 +107,7 @@ fn artifact_cli_real_bytes_retry_reopen_and_no_overwrite() {
 fn artifact_cli_corruption_and_foreign_scope_never_disclose_output() {
     let temp = Temp::new();
     let mut options = temp.options(b"retained bytes");
-    let id = identity(&options).artifact_id().clone();
+    let id = identity(&options).artifact_id();
     assert_eq!(run(&options, &|| true).0, 0);
     let stored = temp.payload();
     let saved = fs::read(&stored).unwrap();
@@ -151,7 +151,7 @@ fn artifact_cli_refuses_symlinks_directories_and_digest_mismatch() {
     assert_eq!(run(&options, &|| true).0, 2);
     fs::write(temp.0.join("input"), b"verified").unwrap();
     assert_eq!(run(&options, &|| true).0, 0);
-    let id = identity(&options).artifact_id().clone();
+    let id = identity(&options).artifact_id();
     options.selection = options::Selection::Export {
         id,
         output: temp.0.join("alias"),
@@ -207,7 +207,7 @@ fn artifact_cli_output_failure_does_not_undo_persisted_payload() {
     }
     let temp = Temp::new();
     let mut options = temp.options(b"keep after EPIPE");
-    let id = identity(&options).artifact_id().clone();
+    let id = identity(&options).artifact_id();
     let mut err = Vec::new();
     assert_eq!(
         execute::run(

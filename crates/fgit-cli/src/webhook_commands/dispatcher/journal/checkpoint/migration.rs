@@ -3,7 +3,15 @@
 //! held: no cooperating old or new worker can send during the conversion.
 //! This command has no node, registration, signing or network dependency.
 
-use super::*;
+#[cfg(test)]
+use super::{AsciiSlug, chained};
+use super::{
+    BTreeMap, Decoded, File, Journal, MAX_BYTES, MAX_RECORD, MetadataExt, NEXT, OpenOptions,
+    OpenOptionsExt, Ordering, Path, PathBuf, PermissionsExt, Read, Seek, SeekFrom, Stage,
+    Temporary, Write, checked_line, decimal, decode, encode, fence_header, fence_path, header, hex,
+    parse_record, private_slot, read_bounded, same_file, sha256_digest, unhex, validate_transition,
+    verify_owned,
+};
 use crate::publication_support::quote;
 
 const LEGACY_MAGIC: &str = "fgit-webhook-dispatch-v1";
@@ -46,7 +54,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     })
 }
 
-pub(crate) fn run(args: &[String]) -> Result<u8, String> {
+pub fn run(args: &[String]) -> Result<u8, String> {
     let mut output = std::io::stdout().lock();
     if args == ["--help"] {
         writeln!(output, "{USAGE}").map_err(|e| e.to_string())?;

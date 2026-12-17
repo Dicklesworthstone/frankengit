@@ -475,7 +475,7 @@ fn run_show(args: &[String]) -> Result<u8, String> {
         .runtime()
         .block_on(node.read_all_repository_ownerships_in(&request))
         .map_err(|e| e.to_string())?;
-    let res = if let Some(raw_num) = common.flags.get("--number") {
+    if let Some(raw_num) = common.flags.get("--number") {
         let number = AccountNumber::try_new(parse_u64(raw_num, "--number")?)
             .ok_or_else(|| "--number must be >= 1".to_owned())?;
         let found = node
@@ -524,8 +524,7 @@ fn run_show(args: &[String]) -> Result<u8, String> {
         items.push(']');
         println!("{{\"type\":\"account_list\",\"schema_version\":1,\"accounts\":{items}}}");
         Ok(0)
-    };
-    res
+    }
 }
 
 fn run_update_attribution(args: &[String]) -> Result<u8, String> {
@@ -639,7 +638,7 @@ fn run_session(args: &[String]) -> Result<u8, String> {
                     strength_tag: strength.tag(),
                     issued_at,
                     expires_at,
-                    label: label.clone(),
+                    label: label,
                 },
             };
             let res = node.runtime().block_on(node.admit_account_durable_in(
@@ -1371,7 +1370,10 @@ fn run_repo(args: &[String]) -> Result<u8, String> {
                     );
                     Ok(if committed { 0 } else { 3 })
                 }
-                Err(refusal) => print_access_refusal("account_repo_set_visibility", &refusal),
+                Err(refusal) => Ok(print_access_refusal(
+                    "account_repo_set_visibility",
+                    &refusal,
+                )),
             }
         }
         "visibility" => {
@@ -1464,7 +1466,10 @@ fn run_repo(args: &[String]) -> Result<u8, String> {
                     );
                     Ok(if committed { 0 } else { 3 })
                 }
-                Err(refusal) => print_access_refusal("account_repo_grant_collaborator", &refusal),
+                Err(refusal) => Ok(print_access_refusal(
+                    "account_repo_grant_collaborator",
+                    &refusal,
+                )),
             }
         }
         "revoke-collaborator" => {
@@ -1513,7 +1518,10 @@ fn run_repo(args: &[String]) -> Result<u8, String> {
                     );
                     Ok(if committed { 0 } else { 3 })
                 }
-                Err(refusal) => print_access_refusal("account_repo_revoke_collaborator", &refusal),
+                Err(refusal) => Ok(print_access_refusal(
+                    "account_repo_revoke_collaborator",
+                    &refusal,
+                )),
             }
         }
         "list-collaborators" => {
@@ -1580,14 +1588,14 @@ fn parse_optional_aggregate_version(
     Ok(Some(v))
 }
 
-fn print_access_refusal(operation: &str, refusal: &RepositoryAccessRefusal) -> Result<u8, String> {
+fn print_access_refusal(operation: &str, refusal: &RepositoryAccessRefusal) -> u8 {
     println!(
         "{{\"type\":\"account_operation_refused\",\"schema_version\":1,\"operation\":{},\"refusal_cause\":{},\"message\":{}}}",
         quote(operation),
         quote(refusal.refusal_cause()),
         quote(&refusal.to_string()),
     );
-    Ok(3)
+    3
 }
 
 fn run_render_credentials(args: &[String]) -> Result<u8, String> {
@@ -1710,7 +1718,7 @@ fn parse_hex_32(raw: &str, name: &str) -> Result<[u8; 32], String> {
         return Err(format!("{name} must be 64 lowercase hex characters"));
     }
     let mut out = [0_u8; 32];
-    for (idx, chunk) in raw.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| format!("invalid hex in {name}"))?;
         let lo = hex_nibble(chunk[1]).ok_or_else(|| format!("invalid hex in {name}"))?;
         out[idx] = (hi << 4) | lo;
@@ -1743,7 +1751,7 @@ fn parse_ed25519_key(raw: &str) -> Result<[u8; 32], String> {
     Ok(key)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+const fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -1754,11 +1762,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() > 512 || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || bytes.len() > 512 || !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length".into());
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (chunk_idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = (chunk_idx + 1) * 4 == bytes.len();
         let a = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_owned())?;
         let b = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_owned())?;
@@ -1783,7 +1791,7 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn b64_val(b: u8) -> Option<u8> {
+const fn b64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
@@ -1807,8 +1815,9 @@ mod tests {
         blob.extend_from_slice(&raw);
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut b64 = String::new();
-        for chunk in blob.chunks_exact(3) {
-            let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        for chunk in blob.as_chunks::<3>().0.iter() {
+            let n =
+                u32::from((chunk[0]) << 16) | u32::from((chunk[1]) << 8) | u32::from((chunk[2]));
             b64.push(char::from(alphabet[((n >> 18) & 63) as usize]));
             b64.push(char::from(alphabet[((n >> 12) & 63) as usize]));
             b64.push(char::from(alphabet[((n >> 6) & 63) as usize]));

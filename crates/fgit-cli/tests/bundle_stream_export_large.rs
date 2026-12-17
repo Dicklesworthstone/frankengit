@@ -187,7 +187,7 @@ fn fill_blob(index: usize, offset: usize, output: &mut [u8]) {
 
 fn blob_id<A: HashAlgorithm>(index: usize) -> GitOid {
     let mut hash = GitObjectHasher::<A>::new(GitObjectKind::Blob, BLOB_BYTES as u64);
-    let mut fragment = [0; FRAGMENT_BYTES];
+    let mut fragment = vec![0_u8; FRAGMENT_BYTES];
     for offset in (0..BLOB_BYTES).step_by(FRAGMENT_BYTES) {
         fill_blob(index, offset, &mut fragment);
         hash.update(&fragment).unwrap();
@@ -202,7 +202,7 @@ enum ObjectSpec {
     Commit { tree: GitOid, batch: usize },
 }
 impl ObjectSpec {
-    fn kind(&self) -> GitObjectKind {
+    const fn kind(&self) -> GitObjectKind {
         match self {
             Self::Blob(_) => GitObjectKind::Blob,
             Self::Tree(_) => GitObjectKind::Tree,
@@ -241,7 +241,7 @@ impl ObjectSpec {
     fn verify(&self, actual: &[u8]) {
         if let Self::Blob(index) = self {
             assert_eq!(actual.len(), BLOB_BYTES);
-            let mut fragment = [0; FRAGMENT_BYTES];
+            let mut fragment = vec![0_u8; FRAGMENT_BYTES];
             for (index_in_blob, chunk) in actual.chunks(FRAGMENT_BYTES).enumerate() {
                 fill_blob(
                     *index,

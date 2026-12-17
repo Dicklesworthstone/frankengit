@@ -18,7 +18,7 @@ use fgit_node::{
 };
 use fgit_types::{PrincipalId, RepositoryId, TenantId};
 
-pub(crate) const EXPORT_USAGE: &str = "\
+pub const EXPORT_USAGE: &str = "\
 usage: fg account export <identity-storage-root> <tenant-id> <identity-repository-id>
   --account <1..> (--token-file <0600-file> | --session-token-file <0600-file>)
   --out <new-export-dir>
@@ -40,7 +40,7 @@ usage: fg account verify-export <export-dir>
   [--fresh-storage-root <dir> --principal <32hex> --idempotency-prefix <text>]
   [--ndjson-log <path>] [--sha <commit-sha>]";
 
-pub(crate) fn run_export(args: &[String]) -> Result<u8, String> {
+pub fn run_export(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!("{EXPORT_USAGE}");
         return Ok(0);
@@ -108,7 +108,7 @@ pub(crate) fn run_export(args: &[String]) -> Result<u8, String> {
                     only_repos.push(rid);
                 }
             }
-            "--source-url-prefix" => options.source_url_prefix = val.clone(),
+            "--source-url-prefix" => options.source_url_prefix.clone_from(val),
             "--page-size" => {
                 let ps = parse_u64(val, "--page-size")?;
                 options.page_size = u16::try_from(ps).unwrap_or(u16::MAX);
@@ -135,7 +135,7 @@ pub(crate) fn run_export(args: &[String]) -> Result<u8, String> {
             "--max-attachments" => bounds.max_attachments = parse_u64(val, "--max-attachments")?,
             "--now-secs" => now_secs = Some(parse_u64(val, "--now-secs")?),
             "--ndjson-log" => ndjson_log = Some(PathBuf::from(val)),
-            "--sha" => sha_label = val.clone(),
+            "--sha" => sha_label.clone_from(val),
             other => return Err(format!("unknown option {other:?}\n{EXPORT_USAGE}")),
         }
     }
@@ -261,7 +261,7 @@ pub(crate) fn run_export(args: &[String]) -> Result<u8, String> {
     }
 }
 
-pub(crate) fn run_verify_export(args: &[String]) -> Result<u8, String> {
+pub fn run_verify_export(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!("{EXPORT_USAGE}");
         return Ok(0);
@@ -294,9 +294,9 @@ pub(crate) fn run_verify_export(args: &[String]) -> Result<u8, String> {
                 principal =
                     Some(PrincipalId::from_hex(val).map_err(|_| "invalid --principal".to_owned())?);
             }
-            "--idempotency-prefix" => idempotency_prefix = val.clone(),
+            "--idempotency-prefix" => idempotency_prefix.clone_from(val),
             "--ndjson-log" => ndjson_log = Some(PathBuf::from(val)),
-            "--sha" => sha_label = val.clone(),
+            "--sha" => sha_label.clone_from(val),
             other => return Err(format!("unknown option {other:?}\n{EXPORT_USAGE}")),
         }
     }
@@ -498,7 +498,7 @@ fn opt_sha_json(digest: Option<[u8; 32]>) -> String {
     digest.map_or_else(|| "null".to_owned(), |d| json_quote_ecma262(&hex_32(&d)))
 }
 
-fn refusal_target(
+const fn refusal_target(
     refusal: &AccountExportRefusal,
     fallback_repo: RepositoryId,
 ) -> (RepositoryId, &'static str) {

@@ -95,10 +95,10 @@ pub(super) fn run(args: &[String], out: &mut impl Write) -> Result<u8, String> {
             .runtime()
             .block_on(node.authenticate_authority_head())
             .map_err(|error| error.to_string())?;
-        if let Err(error) = node.bring_into_service(authority.receipt().generation()) {
-            if matches!(options.operation, Operation::Read { .. }) {
-                return Err(error.to_string());
-            }
+        if let Err(error) = node.bring_into_service(authority.receipt().generation())
+            && matches!(options.operation, Operation::Read { .. })
+        {
+            return Err(error.to_string());
             // Exact historical retries precede intake inside OneNode. New
             // commands still meet its native intake gate.
         }

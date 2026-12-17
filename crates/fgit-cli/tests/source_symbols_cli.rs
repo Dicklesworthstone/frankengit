@@ -85,7 +85,7 @@ fn native_fixture(
     let commit = |tree: GitOid, parent: Option<GitOid>| {
         let mut body = format!("tree {tree}\n");
         if let Some(parent) = parent {
-            body.push_str(&format!("parent {parent}\n"));
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("parent {parent}\n"));
         }
         body.push_str("author Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nsymbol fixture\n");
         loose(

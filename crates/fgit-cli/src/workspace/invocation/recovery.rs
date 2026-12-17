@@ -173,7 +173,7 @@ fn parse_hash(text: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-pub(crate) fn recover(arguments: &[String]) -> Result<(), String> {
+pub fn recover(arguments: &[String]) -> Result<(), String> {
     if arguments.len() < 5 || arguments[0] != "recover" {
         return Err(USAGE.into());
     }

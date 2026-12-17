@@ -429,21 +429,92 @@ enum CredentialInput {
     CanonicalOnly,
     HeaderOnly,
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct HttpServiceFlags(u16);
+impl HttpServiceFlags {
+    const RECEIVE: u16 = 1 << 0;
+    const ISSUES: u16 = 1 << 1;
+    const DISCUSSIONS: u16 = 1 << 2;
+    const OUTCOMES: u16 = 1 << 3;
+    const PULLS: u16 = 1 << 4;
+    const SOURCE: u16 = 1 << 5;
+    const PROTECTION: u16 = 1 << 6;
+    const QUEUES: u16 = 1 << 7;
+    const QUEUE_LANDINGS: u16 = 1 << 8;
+
+    const fn get(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+    const fn with(self, bit: u16, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
+        }
+    }
+    const fn receive(self) -> bool {
+        self.get(Self::RECEIVE)
+    }
+    const fn issues(self) -> bool {
+        self.get(Self::ISSUES)
+    }
+    const fn discussions(self) -> bool {
+        self.get(Self::DISCUSSIONS)
+    }
+    const fn outcomes(self) -> bool {
+        self.get(Self::OUTCOMES)
+    }
+    const fn pulls(self) -> bool {
+        self.get(Self::PULLS)
+    }
+    const fn source(self) -> bool {
+        self.get(Self::SOURCE)
+    }
+    const fn protection(self) -> bool {
+        self.get(Self::PROTECTION)
+    }
+    const fn queues(self) -> bool {
+        self.get(Self::QUEUES)
+    }
+    const fn queue_landings(self) -> bool {
+        self.get(Self::QUEUE_LANDINGS)
+    }
+    const fn with_receive(self, enabled: bool) -> Self {
+        self.with(Self::RECEIVE, enabled)
+    }
+    const fn with_issues(self, enabled: bool) -> Self {
+        self.with(Self::ISSUES, enabled)
+    }
+    const fn with_discussions(self, enabled: bool) -> Self {
+        self.with(Self::DISCUSSIONS, enabled)
+    }
+    const fn with_outcomes(self, enabled: bool) -> Self {
+        self.with(Self::OUTCOMES, enabled)
+    }
+    const fn with_pulls(self, enabled: bool) -> Self {
+        self.with(Self::PULLS, enabled)
+    }
+    const fn with_source(self, enabled: bool) -> Self {
+        self.with(Self::SOURCE, enabled)
+    }
+    const fn with_protection(self, enabled: bool) -> Self {
+        self.with(Self::PROTECTION, enabled)
+    }
+    const fn with_queues(self, enabled: bool) -> Self {
+        self.with(Self::QUEUES, enabled)
+    }
+    const fn with_queue_landings(self, enabled: bool) -> Self {
+        self.with(Self::QUEUE_LANDINGS, enabled)
+    }
+}
+
 struct Options {
     config: NodeConfig,
     tenant: TenantId,
     repository: RepositoryId,
     listen: SocketAddr,
     credentials: CredentialInput,
-    allow_receive: bool,
-    allow_issues: bool,
-    allow_discussions: bool,
-    allow_outcomes: bool,
-    allow_pulls: bool,
-    allow_source: bool,
-    allow_protection: bool,
-    allow_queues: bool,
-    allow_queue_landings: bool,
+    services: HttpServiceFlags,
     limits: GitDaemonServerLimits,
     idle_timeout: Duration,
     stop_file: Option<PathBuf>,
@@ -1082,15 +1153,16 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         repository,
         listen,
         credentials,
-        allow_receive: flags.contains_key("--allow-receive"),
-        allow_issues,
-        allow_discussions,
-        allow_outcomes,
-        allow_pulls,
-        allow_source,
-        allow_protection,
-        allow_queues,
-        allow_queue_landings,
+        services: HttpServiceFlags::default()
+            .with_receive(flags.contains_key("--allow-receive"))
+            .with_issues(allow_issues)
+            .with_discussions(allow_discussions)
+            .with_outcomes(allow_outcomes)
+            .with_pulls(allow_pulls)
+            .with_source(allow_source)
+            .with_protection(allow_protection)
+            .with_queues(allow_queues)
+            .with_queue_landings(allow_queue_landings),
         limits,
         idle_timeout,
         stop_file,
@@ -1280,16 +1352,16 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 });
             let mut output = io::stdout().lock();
             writeln!(output, "{{\"type\":\"smart_http_listening\",\"schema_version\":1,\"url\":{},\"receive_enabled\":{},\"issues_enabled\":{},\"discussions_enabled\":{},\"outcomes_enabled\":{},\"pulls_enabled\":{},\"source_enabled\":{},\"protection_enabled\":{},\"queues_enabled\":{},\"queue_landings_enabled\":{},\"lfs_enabled\":{},\"lfs_payloads_required\":{lfs_payloads_required},\"artifacts_enabled\":{},\"workflow_enabled\":{},\"repository_incarnation\":{},\"credential_mode\":{},\"lifetime\":{}{metrics_field}}}",
-            quote(&url), options.allow_receive, options.allow_issues, options.allow_discussions, options.allow_outcomes, options.allow_pulls,
-            options.allow_source, options.allow_protection, options.allow_queues, options.allow_queue_landings, lfs_enabled, artifacts_enabled, workflow_enabled, quote(&node.repository_incarnation_id().to_string()), quote(mode), quote(if stop.is_some() { "continuous" } else { "bounded" }))
+            quote(&url), options.services.receive(), options.services.issues(), options.services.discussions(), options.services.outcomes(), options.services.pulls(),
+            options.services.source(), options.services.protection(), options.services.queues(), options.services.queue_landings(), lfs_enabled, artifacts_enabled, workflow_enabled, quote(&node.repository_incarnation_id().to_string()), quote(mode), quote(if stop.is_some() { "continuous" } else { "bounded" }))
             .and_then(|()| output.flush())
         };
         let services = fgit_node::smart_http::server::HttpRepositoryServices::NONE
-            .with_receive(options.allow_receive)
-            .with_issues(options.allow_issues)
-            .with_outcomes(options.allow_outcomes)
-            .with_pulls(options.allow_pulls)
-            .with_source(options.allow_source);
+            .with_receive(options.services.receive())
+            .with_issues(options.services.issues())
+            .with_outcomes(options.services.outcomes())
+            .with_pulls(options.services.pulls())
+            .with_source(options.services.source());
         #[cfg(target_os = "linux")]
         if let Some(workflow) = options.workflow_service {
             let CredentialInput::Reloadable(path) = &options.credentials else {
@@ -1362,7 +1434,7 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     options.limits.max_in_flight(),
                     credential.ok_or("static credential missing")?,
                     *principal,
-                    options.allow_receive,
+                    options.services.receive(),
                     &should_stop,
                 ),
                 CredentialInput::Reloadable(path) => node.serve_repository_http_until_stopped(
@@ -1391,10 +1463,10 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                 options.limits,
                 credential.ok_or("static credential missing")?,
                 *principal,
-                options.allow_receive,
+                options.services.receive(),
                 options.idle_timeout,
             ),
-            CredentialInput::Reloadable(path) if options.allow_source => node
+            CredentialInput::Reloadable(path) if options.services.source() => node
                 .serve_repository_http_with_source_bounded(
                     &listener,
                     options.limits,
@@ -1402,14 +1474,14 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     services,
                     options.idle_timeout,
                 ),
-            CredentialInput::Reloadable(path) if options.allow_pulls => node
+            CredentialInput::Reloadable(path) if options.services.pulls() => node
                 .serve_repository_http_with_pull_requests_bounded(
                     &listener,
                     options.limits,
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
+                    options.services.receive(),
+                    options.services.issues(),
+                    options.services.outcomes(),
                     options.idle_timeout,
                 ),
             CredentialInput::Reloadable(path) => node
@@ -1417,9 +1489,9 @@ pub fn run(arguments: &[String]) -> Result<u8, String> {
                     &listener,
                     options.limits,
                     path,
-                    options.allow_receive,
-                    options.allow_issues,
-                    options.allow_outcomes,
+                    options.services.receive(),
+                    options.services.issues(),
+                    options.services.outcomes(),
                     options.idle_timeout,
                 ),
             CredentialInput::CanonicalOnly => node
@@ -1510,7 +1582,7 @@ mod tests {
                 selected.config.received_pack_cache_bytes(),
                 baseline.config.received_pack_cache_bytes()
             );
-            assert!(!selected.allow_receive);
+            assert!(!selected.services.receive());
         }
         for extra in [
             vec!["--pack-compression"],
@@ -1553,7 +1625,7 @@ mod tests {
             args.extend(["--authority-retry-policy", value].map(str::to_owned));
             let selected = parse(&args).unwrap();
             assert_eq!(selected.config.authority_retry_policy(), expected);
-            assert!(!selected.allow_receive);
+            assert!(!selected.services.receive());
         }
         for extra in [
             vec!["--authority-retry-policy"],
@@ -1601,7 +1673,7 @@ mod tests {
                 selected.config.upload_pack_object_info_enabled(),
                 object_info
             );
-            assert!(!selected.allow_receive);
+            assert!(!selected.services.receive());
         }
         for flag in crate::guarded_git_server::UPLOAD_PACK_FEATURE_FLAGS {
             for extra in [[flag, flag], [flag, "true"]] {
@@ -1645,7 +1717,7 @@ mod tests {
                 "/operator/lfs-custody".into(),
             ]);
             let selected = parse(&args).unwrap();
-            assert!(!selected.allow_receive);
+            assert!(!selected.services.receive());
             assert!(selected.config.http_lfs_root().is_none());
             assert_eq!(
                 selected.config.receive_lfs_root(),
@@ -1672,16 +1744,16 @@ mod tests {
     #[test]
     fn safe_defaults_require_credentials_and_do_not_enable_receive() {
         let options = parse(&arguments()).unwrap();
-        assert!(!options.allow_receive);
-        assert!(!options.allow_issues);
-        assert!(!options.allow_discussions);
-        assert!(!options.allow_outcomes);
-        assert!(!options.allow_pulls);
-        assert!(!options.allow_source);
-        assert!(!options.allow_protection);
-        assert!(!options.allow_queues);
+        assert!(!options.services.receive());
+        assert!(!options.services.issues());
+        assert!(!options.services.discussions());
+        assert!(!options.services.outcomes());
+        assert!(!options.services.pulls());
+        assert!(!options.services.source());
+        assert!(!options.services.protection());
+        assert!(!options.services.queues());
         assert!(!options.config.http_queue_management_enabled());
-        assert!(!options.allow_queue_landings);
+        assert!(!options.services.queue_landings());
         assert!(!options.config.http_queue_landings_enabled());
         assert!(options.index_maintenance.is_none());
         #[cfg(target_os = "linux")]
@@ -1710,12 +1782,12 @@ mod tests {
             "--allow-discussions".into(),
         ]);
         let options = parse(&args).unwrap();
-        assert!(options.allow_discussions && options.config.http_discussions_enabled());
+        assert!(options.services.discussions() && options.config.http_discussions_enabled());
         assert!(
-            !options.allow_issues
-                && !options.allow_pulls
-                && !options.allow_receive
-                && !options.allow_source
+            !options.services.issues()
+                && !options.services.pulls()
+                && !options.services.receive()
+                && !options.services.source()
         );
         args.push("--allow-discussions".into());
         assert!(parse(&args).is_err());
@@ -1771,7 +1843,11 @@ mod tests {
                 options.config.http_lfs_root(),
                 Some(Path::new("lfs-custody"))
             );
-            assert!(!options.allow_receive && !options.allow_source && !options.allow_pulls);
+            assert!(
+                !options.services.receive()
+                    && !options.services.source()
+                    && !options.services.pulls()
+            );
         }
         #[cfg(not(unix))]
         assert!(parse(&scoped).is_err());
@@ -1810,11 +1886,11 @@ mod tests {
                 Some(Path::new("/private/artifacts"))
             );
             assert!(
-                !options.allow_receive
-                    && !options.allow_source
-                    && !options.allow_pulls
-                    && !options.allow_issues
-                    && !options.allow_discussions
+                !options.services.receive()
+                    && !options.services.source()
+                    && !options.services.pulls()
+                    && !options.services.issues()
+                    && !options.services.discussions()
             );
             assert!(options.config.http_lfs_root().is_none());
         }
@@ -1911,7 +1987,7 @@ mod tests {
         assert_eq!(maintenance.interval(), Duration::from_secs(5));
         assert_eq!(maintenance.attempt_timeout(), Duration::from_secs(300));
         assert_eq!(maintenance.refs()[0].as_bytes(), b"refs/heads/main");
-        assert!(!options.allow_receive);
+        assert!(!options.services.receive());
         for flag in [
             "--index-state-dir",
             "--index-state",
@@ -2017,8 +2093,8 @@ mod tests {
                 [b"refs/heads/develop".as_slice(), b"refs/heads/main"]
             );
         }
-        assert!(!options.allow_receive);
-        assert!(!options.allow_pulls);
+        assert!(!options.services.receive());
+        assert!(!options.services.pulls());
     }
 
     #[test]
@@ -2433,7 +2509,7 @@ mod tests {
         assert!(parse(&args).is_err());
         let mut args = arguments();
         args.push("--allow-receive".into());
-        assert!(parse(&args).unwrap().allow_receive);
+        assert!(parse(&args).unwrap().services.receive());
     }
     #[test]
     fn token_encoding_is_exact_and_errors_do_not_echo_secrets() {
@@ -2464,7 +2540,7 @@ mod tests {
             parse(&args).unwrap().credentials,
             CredentialInput::Reloadable(_)
         ));
-        assert!(!parse(&args).unwrap().allow_receive);
+        assert!(!parse(&args).unwrap().services.receive());
         for extra in [
             vec!["--principal".into(), "33".repeat(16)],
             vec!["--token-file".into(), "token".into()],
@@ -2481,13 +2557,13 @@ mod tests {
         assert!(parse(&static_args).is_err());
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
-        assert!(!parse(&args).unwrap().allow_issues);
+        assert!(!parse(&args).unwrap().services.issues());
         args.push("--allow-issues".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_issues);
-        assert!(!options.allow_receive);
-        assert!(!options.allow_outcomes);
-        assert!(!options.allow_pulls);
+        assert!(options.services.issues());
+        assert!(!options.services.receive());
+        assert!(!options.services.outcomes());
+        assert!(!options.services.pulls());
         args.push("--allow-issues".into());
         assert!(parse(&args).is_err());
     }
@@ -2498,11 +2574,13 @@ mod tests {
         assert!(parse(&static_args).is_err());
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
-        assert!(!parse(&args).unwrap().allow_outcomes);
+        assert!(!parse(&args).unwrap().services.outcomes());
         args.push("--allow-outcomes".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_outcomes);
-        assert!(!options.allow_receive && !options.allow_issues && !options.allow_pulls);
+        assert!(options.services.outcomes());
+        assert!(
+            !options.services.receive() && !options.services.issues() && !options.services.pulls()
+        );
         args.push("--allow-outcomes".into());
         assert!(parse(&args).is_err());
     }
@@ -2513,11 +2591,15 @@ mod tests {
         assert!(parse(&static_args).is_err());
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
-        assert!(!parse(&args).unwrap().allow_pulls);
+        assert!(!parse(&args).unwrap().services.pulls());
         args.push("--allow-pulls".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_pulls);
-        assert!(!options.allow_receive && !options.allow_issues && !options.allow_outcomes);
+        assert!(options.services.pulls());
+        assert!(
+            !options.services.receive()
+                && !options.services.issues()
+                && !options.services.outcomes()
+        );
         args.push("--allow-pulls".into());
         assert!(parse(&args).is_err());
     }
@@ -2528,16 +2610,16 @@ mod tests {
         assert!(parse(&static_args).is_err());
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
-        assert!(!parse(&args).unwrap().allow_source);
+        assert!(!parse(&args).unwrap().services.source());
         args.push("--allow-source".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_source);
+        assert!(options.services.source());
         assert!(
-            !options.allow_receive
-                && !options.allow_issues
-                && !options.allow_discussions
-                && !options.allow_outcomes
-                && !options.allow_pulls
+            !options.services.receive()
+                && !options.services.issues()
+                && !options.services.discussions()
+                && !options.services.outcomes()
+                && !options.services.pulls()
         );
         let mut all = args.clone();
         all.extend([
@@ -2548,11 +2630,11 @@ mod tests {
         ]);
         let all = parse(&all).unwrap();
         assert!(
-            all.allow_source
-                && all.allow_pulls
-                && all.allow_issues
-                && all.allow_outcomes
-                && all.allow_receive
+            all.services.source()
+                && all.services.pulls()
+                && all.services.issues()
+                && all.services.outcomes()
+                && all.services.receive()
         );
         args.push("--allow-source".into());
         assert!(parse(&args).is_err());
@@ -2573,7 +2655,11 @@ mod tests {
         args.push("--enable-default-branch-admin".into());
         let options = parse(&args).unwrap();
         assert!(options.config.http_default_branch_admin_enabled());
-        assert!(!options.allow_receive && !options.allow_source && !options.allow_protection);
+        assert!(
+            !options.services.receive()
+                && !options.services.source()
+                && !options.services.protection()
+        );
         assert!(!options.config.http_protection_admin_enabled());
         args.push("--enable-default-branch-admin".into());
         assert!(parse(&args).is_err());
@@ -2587,19 +2673,19 @@ mod tests {
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
         let defaults = parse(&args).unwrap();
-        assert!(!defaults.allow_protection);
+        assert!(!defaults.services.protection());
         assert!(!defaults.config.http_protection_admin_enabled());
         args.push("--allow-protection".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_protection);
+        assert!(options.services.protection());
         assert!(options.config.http_protection_admin_enabled());
         assert!(
-            !options.allow_receive
-                && !options.allow_issues
-                && !options.allow_discussions
-                && !options.allow_outcomes
-                && !options.allow_pulls
-                && !options.allow_source
+            !options.services.receive()
+                && !options.services.issues()
+                && !options.services.discussions()
+                && !options.services.outcomes()
+                && !options.services.pulls()
+                && !options.services.source()
         );
         args.push("--allow-protection".into());
         assert!(parse(&args).is_err());
@@ -2618,19 +2704,21 @@ mod tests {
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
         let defaults = parse(&args).unwrap();
-        assert!(!defaults.allow_queues && !defaults.config.http_queue_management_enabled());
+        assert!(!defaults.services.queues() && !defaults.config.http_queue_management_enabled());
         args.push("--allow-queues".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_queues && options.config.http_queue_management_enabled());
-        assert!(!options.allow_queue_landings && !options.config.http_queue_landings_enabled());
+        assert!(options.services.queues() && options.config.http_queue_management_enabled());
         assert!(
-            !options.allow_receive
-                && !options.allow_issues
-                && !options.allow_discussions
-                && !options.allow_outcomes
-                && !options.allow_pulls
-                && !options.allow_source
-                && !options.allow_protection
+            !options.services.queue_landings() && !options.config.http_queue_landings_enabled()
+        );
+        assert!(
+            !options.services.receive()
+                && !options.services.issues()
+                && !options.services.discussions()
+                && !options.services.outcomes()
+                && !options.services.pulls()
+                && !options.services.source()
+                && !options.services.protection()
         );
         args.push("--allow-queues".into());
         assert!(parse(&args).is_err());
@@ -2643,19 +2731,21 @@ mod tests {
         let mut args = arguments()[..5].to_vec();
         args.extend(["--credentials-file".into(), "grants".into()]);
         let defaults = parse(&args).unwrap();
-        assert!(!defaults.allow_queue_landings && !defaults.config.http_queue_landings_enabled());
+        assert!(
+            !defaults.services.queue_landings() && !defaults.config.http_queue_landings_enabled()
+        );
         args.push("--allow-queue-landings".into());
         let options = parse(&args).unwrap();
-        assert!(options.allow_queue_landings && options.config.http_queue_landings_enabled());
-        assert!(!options.allow_queues && !options.config.http_queue_management_enabled());
+        assert!(options.services.queue_landings() && options.config.http_queue_landings_enabled());
+        assert!(!options.services.queues() && !options.config.http_queue_management_enabled());
         assert!(
-            !options.allow_receive
-                && !options.allow_issues
-                && !options.allow_discussions
-                && !options.allow_outcomes
-                && !options.allow_pulls
-                && !options.allow_source
-                && !options.allow_protection
+            !options.services.receive()
+                && !options.services.issues()
+                && !options.services.discussions()
+                && !options.services.outcomes()
+                && !options.services.pulls()
+                && !options.services.source()
+                && !options.services.protection()
         );
         let mut both = args.clone();
         both.push("--allow-queues".into());
@@ -2697,7 +2787,7 @@ mod tests {
         let options = parse(&args).unwrap();
         assert_eq!(options.stop_file, Some(PathBuf::from("stop")));
         assert_eq!(options.limits.max_in_flight(), 4);
-        assert!(!options.allow_receive);
+        assert!(!options.services.receive());
     }
 
     #[test]
@@ -2737,13 +2827,13 @@ mod tests {
         let options = parse(&args).unwrap();
         assert!(options.stop_file.is_some());
         assert!(
-            !options.allow_receive
-                && !options.allow_issues
-                && !options.allow_discussions
-                && !options.allow_outcomes
-                && !options.allow_pulls
-                && !options.allow_source
-                && !options.allow_protection
+            !options.services.receive()
+                && !options.services.issues()
+                && !options.services.discussions()
+                && !options.services.outcomes()
+                && !options.services.pulls()
+                && !options.services.source()
+                && !options.services.protection()
         );
         assert!(!options.config.http_protection_admin_enabled());
         assert!(!options.config.http_discussions_enabled());
@@ -2761,20 +2851,23 @@ mod tests {
             let mut selected = args.clone();
             selected.push(flag.into());
             let options = parse(&selected).unwrap();
-            assert_eq!(options.allow_receive, flag == "--allow-receive");
-            assert_eq!(options.allow_issues, flag == "--allow-issues");
-            assert_eq!(options.allow_discussions, flag == "--allow-discussions");
+            assert_eq!(options.services.receive(), flag == "--allow-receive");
+            assert_eq!(options.services.issues(), flag == "--allow-issues");
+            assert_eq!(
+                options.services.discussions(),
+                flag == "--allow-discussions"
+            );
             assert_eq!(
                 options.config.http_discussions_enabled(),
                 flag == "--allow-discussions"
             );
-            assert_eq!(options.allow_outcomes, flag == "--allow-outcomes");
-            assert_eq!(options.allow_pulls, flag == "--allow-pulls");
-            assert_eq!(options.allow_source, flag == "--allow-source");
-            assert_eq!(options.allow_protection, flag == "--allow-protection");
-            assert_eq!(options.allow_queues, flag == "--allow-queues");
+            assert_eq!(options.services.outcomes(), flag == "--allow-outcomes");
+            assert_eq!(options.services.pulls(), flag == "--allow-pulls");
+            assert_eq!(options.services.source(), flag == "--allow-source");
+            assert_eq!(options.services.protection(), flag == "--allow-protection");
+            assert_eq!(options.services.queues(), flag == "--allow-queues");
             assert_eq!(
-                options.allow_queue_landings,
+                options.services.queue_landings(),
                 flag == "--allow-queue-landings"
             );
             assert_eq!(

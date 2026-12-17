@@ -1,6 +1,8 @@
 //! Explicit merge selection layered over the shared workflow argument parser.
 //! Extra fields are consumed only as option names, never from another value.
-use super::*;
+use super::{BTreeMap, Options, RefName, Write, native_oid, unhex};
+#[cfg(test)]
+use super::{GitHashAlgorithm, PathBuf};
 use fgit_forge::event::NativeMerge;
 use fgit_forge::preparation::MergeCommitStyle;
 

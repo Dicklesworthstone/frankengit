@@ -492,7 +492,7 @@ fn required<'a>(flags: &BTreeMap<&str, &'a str>, name: &str) -> Result<&'a str, 
         .copied()
         .ok_or_else(|| format!("{name} is required"))
 }
-pub(crate) fn decimal(text: &str) -> Result<u64, String> {
+pub fn decimal(text: &str) -> Result<u64, String> {
     if text.is_empty()
         || !text.bytes().all(|byte| byte.is_ascii_digit())
         || (text.len() > 1 && text.starts_with('0'))
@@ -508,7 +508,7 @@ pub(super) const fn expected_version(command: &IssueCommand) -> u64 {
         ExpectedVersion::Exactly(version) => version.get(),
     }
 }
-pub(crate) fn head_token(head: RepositoryAuthorityHeadId) -> String {
+pub fn head_token(head: RepositoryAuthorityHeadId) -> String {
     let id = head.as_internal_object_id();
     let bytes = id
         .digest()
@@ -518,7 +518,7 @@ pub(crate) fn head_token(head: RepositoryAuthorityHeadId) -> String {
         .collect::<String>();
     format!("alg:{}:{bytes}", id.algorithm().code_point())
 }
-pub(crate) fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
+pub fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
     let text = text.strip_prefix("head:").unwrap_or(text);
     let (algorithm, digest) = text
         .strip_prefix("alg:")

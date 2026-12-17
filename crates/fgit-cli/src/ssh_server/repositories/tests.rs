@@ -99,13 +99,11 @@ fn padded_table(bytes: usize) -> Vec<u8> {
     assert!(result.len() <= bytes);
     while result.len() < bytes {
         let width = (bytes - result.len()).min(MAX_LINE_BYTES + 1);
-        if width == 1 {
-            result.push(b'\n');
-        } else {
+        if width > 1 {
             result.push(b'#');
             result.resize(result.len() + width - 2, b'x');
-            result.push(b'\n');
         }
+        result.push(b'\n');
     }
     result
 }
@@ -431,7 +429,7 @@ fn envelope_validation_precedes_open_and_cache_budgets_are_listener_totals() {
     let config = configuration(&record, &parse(&selected).unwrap(), 3).unwrap();
     assert_eq!(
         config.git_daemon_receive_processing_timeout().duration(),
-        Duration::from_secs(1800),
+        Duration::from_mins(30),
     );
     assert_eq!(config.pack_cache_bytes(), (7 << 20) / 3);
     assert_eq!(config.received_pack_cache_bytes(), (11 << 20) / 3);
@@ -680,8 +678,7 @@ fn canonical_incarnation_mismatch_refuses_and_a_matching_reopen_remains_usable()
         bytes[0] ^= 1;
         stale.incarnation = RepositoryIncarnationId::from_bytes(bytes);
         let refused = open_route(&stale, configuration(&stale, &options, 1).unwrap(), true)
-            .err()
-            .expect("stale repository incarnation was accepted");
+            .expect_err("stale repository incarnation was accepted");
         assert!(refused.contains("incarnation"), "{refused}");
         let (node, _) = open_route(&record, config, false).unwrap();
         assert_eq!(
@@ -729,8 +726,7 @@ fn private_scoped_keys_are_required_before_repository_open() {
     ] {
         fs::write(&keys_path, malformed).unwrap();
         let error = open_route(&record, configuration(&record, &options, 1).unwrap(), true)
-            .err()
-            .expect("malformed credential source was accepted");
+            .expect_err("malformed credential source was accepted");
         assert!(error.contains("invalid route deploy keys"), "{error}");
         assert!(
             !record.root.exists(),
@@ -755,7 +751,7 @@ fn lfs_startup_refusal_closes_the_open_node_and_private_custody_allows_reopen() 
     record.lfs = Some(lfs.clone());
     let config = configuration(&record, &options, 1).unwrap();
     assert_eq!(config.clone().receive_lfs_root(), Some(lfs.as_path()));
-    let error = open_route(&record, config.clone(), false).err().unwrap();
+    let error = open_route(&record, config, false).err().unwrap();
     assert!(
         error.contains("cannot open required LFS custody"),
         "{error}"
@@ -829,8 +825,7 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
     let options = parse(&args).unwrap();
     let cfg = configuration(&record, &options, 1).unwrap();
     let refused = open_route_with_identity(&record, cfg.clone(), true, false, None, false)
-        .err()
-        .expect("route without identity authority or --unowned-repositories must refuse");
+        .expect_err("route without identity authority or --unowned-repositories must refuse");
     assert!(
         refused.contains("refusing to serve SSH deploy keys"),
         "unexpected: {refused}"
@@ -886,8 +881,7 @@ fn multi_repo_ssh_guard_refuses_missing_identity_and_allows_explicit_twins() {
         .expect("locally owned route permitted without external identity flags");
     node_local.shutdown().unwrap();
     let contradict = open_route_with_identity(&record, cfg, true, false, None, true)
-        .err()
-        .expect("--unowned-repositories must refuse on locally owned route");
+        .expect_err("--unowned-repositories must refuse on locally owned route");
     assert!(
         contradict.contains("already has a canonical owner"),
         "unexpected: {contradict}"
@@ -992,13 +986,13 @@ fn catalog_v2_parses_per_route_identity_and_enforces_tenant_and_canonical_key_ru
         IdentityAuthorityConfig::new(id_dir.clone(), TENANT, id_repo, GitHashAlgorithm::Sha1);
     rec_a.keys = None;
     rec_a.identity = Some(shared_id_cfg.clone());
-    let mut rec_b = rec_a.clone();
+    let mut rec_b = rec_a;
     rec_b.route = "team/second.git".into();
     rec_b.root = repo_b_dir;
     rec_b.repository = repo_b_id;
     rec_b.incarnation = repo_b_inc;
 
-    let mut both = vec![rec_a.clone(), rec_b];
+    let mut both = vec![rec_a, rec_b];
     resolve_roots(&mut both).expect("same-tenant shared identity dir must resolve cleanly");
 
     let args = arguments(&[]);

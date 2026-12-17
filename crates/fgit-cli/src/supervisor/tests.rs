@@ -199,7 +199,7 @@ fn placement_refusals_are_typed_and_paired_with_accepted_twins() {
 
     // Duplicate canonical identity -> DuplicateRepositoryIdentity
     let mut dup_id = valid.clone();
-    let mut second_id = base_repo.clone();
+    let mut second_id = base_repo;
     second_id.route = "/acme/other.git".to_owned();
     second_id.storage_root = PathBuf::from("/srv/fgit/acme/other/storage");
     dup_id
@@ -351,7 +351,7 @@ fn rebuild_from_canonical_roots_authenticates_real_incarnations() {
     let tenant = TenantId::from_bytes(id_bytes(77));
     let repo = RepositoryId::from_bytes(id_bytes(88));
     let (node, _) = OneNode::init(
-        NodeConfig::new(storage.clone(), tenant, repo).with_object_format(GitHashAlgorithm::Sha1),
+        NodeConfig::new(storage, tenant, repo).with_object_format(GitHashAlgorithm::Sha1),
     )
     .unwrap();
     let real_incarnation = node.repository_incarnation_id();

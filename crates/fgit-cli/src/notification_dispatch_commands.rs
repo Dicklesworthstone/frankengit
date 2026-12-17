@@ -65,7 +65,7 @@ preferences before rendering. TLS transports (smtps://, https://) refuse with
 TlsTransportNotAdmitted until a pure-Rust TLS client is admitted; no plaintext fallback.
 Exit 0: settled or no work. 1: pending routes or backoff. 2: refusal. 3: indeterminate delivery.";
 
-pub(super) fn run(args: &[String]) -> Result<u8, String> {
+pub fn run(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] {
         println!("{USAGE}");
         return Ok(0);
@@ -198,11 +198,11 @@ fn parse_retry_schedule(base: &BaseArgs) -> Result<WebhookRetrySchedule, String>
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("hex secret must have even length".into());
     }
     let mut bytes = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0.iter() {
         let txt = std::str::from_utf8(pair).map_err(|_| "non-UTF-8 hex")?;
         let byte = u8::from_str_radix(txt, 16).map_err(|_| "invalid hex character in secret")?;
         bytes.push(byte);

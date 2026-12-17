@@ -13,7 +13,7 @@ const CHUNK_BYTES: usize = 64 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum State {
+pub enum State {
     Staged,
     Visible,
     Durable,
@@ -34,7 +34,7 @@ impl State {
 }
 
 #[derive(Debug)]
-pub(super) struct Error {
+pub struct Error {
     pub(super) state: State,
     detail: String,
 }
@@ -83,7 +83,7 @@ fn private_file(metadata: &Metadata, links: u64) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        metadata.is_file() && metadata.mode() & 0o077 == 0 && metadata.nlink() == links
+        metadata.is_file() && metadata.mode().trailing_zeros() >= 6 && metadata.nlink() == links
     }
     #[cfg(not(unix))]
     {
@@ -120,7 +120,7 @@ fn absent(path: &Path) -> Result<(), String> {
 }
 
 /// A fresh mode-0600 file. The final name is not created until `publish`.
-pub(super) struct OwnedExport {
+pub struct OwnedExport {
     directory: PathBuf,
     directory_file: File,
     directory_identity: Metadata,

@@ -812,7 +812,7 @@ impl Fixture {
         let mut blob = node
             .open_git_blob_stream(self.blob, BLOB_BYTES as u64)
             .unwrap();
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         let mut received = 0;
         loop {
             let count = blob.read_tentative(&mut buffer).unwrap();
@@ -861,10 +861,8 @@ impl Fixture {
         assert_eq!(fs::read_dir(self.root.join("scratch")).unwrap().count(), 0);
         for entry in fs::read_dir(&self.root).unwrap() {
             let name = entry.unwrap().file_name();
-            assert!(
-                !name.to_string_lossy().starts_with(".fg-stream-export-"),
-                "{name:?}"
-            );
+            let lossy = name.to_string_lossy();
+            assert!(!lossy.starts_with(".fg-stream-export-"), "{lossy}");
         }
     }
 

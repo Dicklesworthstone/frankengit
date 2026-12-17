@@ -9,10 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-pub(crate) fn execute(
-    options: &Options,
-    live: &mut impl FnMut() -> bool,
-) -> Result<String, String> {
+pub fn execute(options: &Options, live: &mut impl FnMut() -> bool) -> Result<String, String> {
     if let Some(directory) = options.verification.scratch_directory.as_deref() {
         return execute_file_backed(options, directory, live);
     }

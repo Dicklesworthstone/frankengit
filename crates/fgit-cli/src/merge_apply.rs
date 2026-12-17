@@ -240,7 +240,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     })
 }
 
-pub(super) fn parse_method(value: &str) -> Result<NativeMergeMethod, String> {
+pub fn parse_method(value: &str) -> Result<NativeMergeMethod, String> {
     match value {
         "merge-commit" => Ok(NativeMergeMethod::MergeCommit),
         "squash" => Ok(NativeMergeMethod::Squash),
@@ -249,7 +249,7 @@ pub(super) fn parse_method(value: &str) -> Result<NativeMergeMethod, String> {
     }
 }
 
-pub(super) const fn method_name(method: NativeMergeMethod) -> &'static str {
+pub const fn method_name(method: NativeMergeMethod) -> &'static str {
     match method {
         NativeMergeMethod::MergeCommit => "merge-commit",
         NativeMergeMethod::Squash => "squash",

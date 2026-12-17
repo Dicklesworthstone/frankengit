@@ -41,7 +41,7 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
             && left.permissions().readonly() == right.permissions().readonly()
     }
 }
-pub(crate) fn read_input(
+pub fn read_input(
     path: &Path,
     maximum: usize,
     live: &mut impl FnMut() -> bool,
@@ -62,7 +62,7 @@ pub(crate) fn read_input(
         return Err("bundle input changed while opening".into());
     }
     let mut bytes = Vec::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         checkpoint(live)?;
         let count = match file.read(&mut buffer) {

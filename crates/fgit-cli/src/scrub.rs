@@ -131,14 +131,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 query.expected_generation = Some(
                     HeadGeneration::try_new(positive(value, u64::MAX, flag)?)
                         .map_err(|error| error.to_string())?,
-                )
+                );
             }
             "--resume-after" => after = Some(value),
             "--max-selected-objects" => {
-                query.max_selected_objects = positive(value, 1_000_000, flag)? as usize
+                query.max_selected_objects = positive(value, 1_000_000, flag)? as usize;
             }
             "--max-page-objects" => {
-                query.max_page_objects = positive(value, 100_000, flag)? as usize
+                query.max_page_objects = positive(value, 100_000, flag)? as usize;
             }
             "--max-findings" => query.max_findings = positive(value, 1_000, flag)? as usize,
             "--max-bytes" => query.max_payload_bytes = positive(value, 16 * 1024 * MIB, flag)?,
@@ -146,7 +146,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--timeout-secs" => query.timeout = Duration::from_secs(positive(value, 3600, flag)?),
             "--max-pages" => sweep_limits.pages = positive(value, 1_000_000, flag)? as usize,
             "--max-sweep-bytes" => {
-                sweep_limits.payload_bytes = positive(value, 16 * 1024 * MIB, flag)?
+                sweep_limits.payload_bytes = positive(value, 16 * 1024 * MIB, flag)?;
             }
             _ => return Err(format!("unsupported scrub option: {flag}")),
         }

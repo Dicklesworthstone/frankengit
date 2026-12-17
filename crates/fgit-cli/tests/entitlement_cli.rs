@@ -64,7 +64,7 @@ fn keys() -> (DsseEd25519SigningKey, DsseEd25519SigningKey) {
     )
 }
 
-fn spec<'a>() -> TestSupportEntitlementSpec<'a> {
+const fn spec<'a>() -> TestSupportEntitlementSpec<'a> {
     TestSupportEntitlementSpec {
         root_key_id: "support-root-cli",
         delegation_sig_key_id: "support-root-cli",

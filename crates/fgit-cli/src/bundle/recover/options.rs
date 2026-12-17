@@ -4,13 +4,13 @@ use fgit_crypto::lowercase_hex;
 use std::path::PathBuf;
 
 #[derive(Debug)]
-pub(crate) struct Options {
+pub struct Options {
     pub(crate) destination: PathBuf,
     pub(crate) resume: bool,
     pub(crate) verification: verify::Options,
 }
 
-pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
+pub fn parse(args: &[String]) -> Result<Options, String> {
     if args.len() < 4
         || args.len() > 2 * 4096 + 40
         || args

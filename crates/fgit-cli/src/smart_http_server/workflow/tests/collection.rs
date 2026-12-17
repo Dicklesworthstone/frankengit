@@ -19,13 +19,13 @@ fn collection_selects_a_fixed_target_without_enabling_network_or_check_writes() 
         options.credentials,
         CredentialInput::Reloadable(_)
     ));
-    assert!(!options.allow_receive);
-    assert!(!options.allow_pulls);
-    assert!(!options.allow_source);
-    assert!(!options.allow_outcomes);
-    assert!(!options.allow_protection);
-    assert!(!options.allow_queues);
-    assert!(!options.allow_queue_landings);
+    assert!(!options.services.receive());
+    assert!(!options.services.pulls());
+    assert!(!options.services.source());
+    assert!(!options.services.outcomes());
+    assert!(!options.services.protection());
+    assert!(!options.services.queues());
+    assert!(!options.services.queue_landings());
     let config = options.workflow_service.unwrap();
     assert_eq!(config.pull_requests(), Some(64));
     assert_eq!(config.reference().as_bytes(), b"refs/heads/main");
@@ -56,9 +56,9 @@ fn ordered_collection_keeps_execution_and_publication_authority_separate() {
         "77".repeat(16),
     ]);
     let options = parse_server(&arguments).unwrap();
-    assert!(!options.allow_receive);
-    assert!(!options.allow_pulls);
-    assert!(!options.allow_queue_landings);
+    assert!(!options.services.receive());
+    assert!(!options.services.pulls());
+    assert!(!options.services.queue_landings());
     let config = options.workflow_service.unwrap();
     assert!(config.allows_ancestor_checks());
     assert_eq!(
@@ -231,10 +231,10 @@ fn collection_merge_candidates_require_their_own_explicit_namespace_authority() 
         let mut arguments = candidate_arguments();
         arguments.extend(["--workflow-merge-method".into(), method.into()]);
         let options = parse_server(&arguments).unwrap();
-        assert!(!options.allow_receive);
-        assert!(!options.allow_pulls);
-        assert!(!options.allow_protection);
-        assert!(!options.allow_queue_landings);
+        assert!(!options.services.receive());
+        assert!(!options.services.pulls());
+        assert!(!options.services.protection());
+        assert!(!options.services.queue_landings());
         let config = options.workflow_service.unwrap();
         assert_eq!(config.pull_requests(), Some(64));
         assert_eq!(config.reference().as_bytes(), b"refs/heads/main");
@@ -339,9 +339,9 @@ fn collection_uses_existing_explicit_check_and_artifact_contracts() {
         .map(str::to_owned),
     );
     let options = parse_server(&arguments).unwrap();
-    assert!(options.allow_outcomes);
-    assert!(!options.allow_receive);
-    assert!(!options.allow_pulls);
+    assert!(options.services.outcomes());
+    assert!(!options.services.receive());
+    assert!(!options.services.pulls());
     let config = options.workflow_service.unwrap();
     assert_eq!(config.pull_requests(), Some(64));
     assert_eq!(

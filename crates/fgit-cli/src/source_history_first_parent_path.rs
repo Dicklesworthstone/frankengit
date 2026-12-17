@@ -1,5 +1,8 @@
 //! CLI selection and reporting for bounded first-parent file/directory history.
-use super::*;
+use super::{
+    BTreeMap, FirstParentPathOptions, FirstParentPathPage, GitHashAlgorithm, HistoryLimits,
+    Options, Query, RefName, RepositoryAuthorityHeadId, append, header, hex, quote, records, unhex,
+};
 use fgit_forge::history::first_parent::path::FirstParentPathCursor;
 
 pub(super) fn parse(

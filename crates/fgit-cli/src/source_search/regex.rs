@@ -334,23 +334,26 @@ fn render(
         if ordinal != 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            concat!(
-                "{{\"path_hex\":{},\"blob\":{},\"byte_offset\":{},\"match_length\":{},",
-                "\"line\":{},\"byte_column\":{},\"excerpt_offset\":{},\"excerpt_hex\":{},",
-                "\"match_fully_in_excerpt\":{},\"match_bytes_hex\":{}}}"
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                concat!(
+                    "{{\"path_hex\":{},\"blob\":{},\"byte_offset\":{},\"match_length\":{},",
+                    "\"line\":{},\"byte_column\":{},\"excerpt_offset\":{},\"excerpt_hex\":{},",
+                    "\"match_fully_in_excerpt\":{},\"match_bytes_hex\":{}}}"
+                ),
+                quote(&hex(&hit.path)),
+                quote(&hit.blob.to_string()),
+                hit.byte_offset,
+                hit.match_length,
+                hit.line,
+                hit.byte_column,
+                hit.excerpt_offset,
+                quote(&hex(&hit.excerpt)),
+                full,
+                matched
             ),
-            quote(&hex(&hit.path)),
-            quote(&hit.blob.to_string()),
-            hit.byte_offset,
-            hit.match_length,
-            hit.line,
-            hit.byte_column,
-            hit.excerpt_offset,
-            quote(&hex(&hit.excerpt)),
-            full,
-            matched
-        ));
+        );
         if out.len() > 48 * 1024 * 1024 {
             return Err("regex response exceeds output limit".into());
         }

@@ -1,5 +1,8 @@
 //! Explicit ranked ANY-term reads through the ordinary current-source boundary.
-use super::*;
+use super::{
+    NodeConfig, OneNode, RARITY_SCALE, RankedLexicalReport, Write, options, render_profile,
+    write_report,
+};
 use fgit_node::source_retrieval::current_index::RevalidatedRankedIndexReport;
 
 const RANKED_USAGE: &str = "usage: fg search --ranked --indexed-current <storage-root> <tenant-id> <repository-id> <full-ref>

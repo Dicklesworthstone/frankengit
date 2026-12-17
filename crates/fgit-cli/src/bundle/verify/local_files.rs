@@ -58,7 +58,7 @@ fn private_directory(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        metadata.is_dir() && metadata.mode() & 0o077 == 0
+        metadata.is_dir() && metadata.mode().trailing_zeros() >= 6
     }
     #[cfg(not(unix))]
     {
@@ -71,7 +71,7 @@ fn private_file(metadata: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        metadata.is_file() && metadata.mode() & 0o077 == 0 && metadata.nlink() == 1
+        metadata.is_file() && metadata.mode().trailing_zeros() >= 6 && metadata.nlink() == 1
     }
     #[cfg(not(unix))]
     {
@@ -103,7 +103,7 @@ fn ordinary_parents(path: &Path) -> Result<(), String> {
 }
 
 /// A nonempty regular input opened once and rechecked after every complete use.
-pub(crate) struct StableInput {
+pub struct StableInput {
     path: PathBuf,
     file: File,
     before: Metadata,
@@ -145,7 +145,7 @@ impl StableInput {
         Ok(input)
     }
 
-    pub(crate) fn file_mut(&mut self) -> &mut File {
+    pub(crate) const fn file_mut(&mut self) -> &mut File {
         &mut self.file
     }
 
@@ -187,7 +187,7 @@ impl Seek for StableInput {
 }
 
 /// Exactly one newly created private scratch file, with no reuse of old residue.
-pub(crate) struct OwnedScratch {
+pub struct OwnedScratch {
     directory: PathBuf,
     directory_identity: Metadata,
     path: PathBuf,

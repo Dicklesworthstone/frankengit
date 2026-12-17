@@ -28,14 +28,14 @@ fn service_execution_limits_preserve_defaults_and_tighter_attempt_deadlines() {
         .map(str::to_owned),
     );
     let options = parse_server(&arguments).unwrap();
-    assert!(!options.allow_receive);
-    assert!(!options.allow_issues);
-    assert!(!options.allow_outcomes);
-    assert!(!options.allow_pulls);
-    assert!(!options.allow_source);
-    assert!(!options.allow_protection);
-    assert!(!options.allow_queues);
-    assert!(!options.allow_queue_landings);
+    assert!(!options.services.receive());
+    assert!(!options.services.issues());
+    assert!(!options.services.outcomes());
+    assert!(!options.services.pulls());
+    assert!(!options.services.source());
+    assert!(!options.services.protection());
+    assert!(!options.services.queues());
+    assert!(!options.services.queue_landings());
     assert!(options.index_maintenance.is_none());
     assert!(options.config.http_lfs_root().is_none());
     assert!(options.config.workflow_artifact_root().is_none());
@@ -44,7 +44,7 @@ fn service_execution_limits_preserve_defaults_and_tighter_attempt_deadlines() {
         config.limits(),
         WorkflowLimits {
             step_timeout: Duration::from_secs(120),
-            run_timeout: Duration::from_secs(1800),
+            run_timeout: Duration::from_mins(30),
             stream_bytes: 524288,
             total_output_bytes: 8388608,
         }

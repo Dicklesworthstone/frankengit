@@ -164,32 +164,45 @@ impl<C: Sync + ?Sized> OutboxDestination<C> for DiskSink {
     fn idempotency(&self) -> DownstreamIdempotency {
         DownstreamIdempotency::Strong
     }
-    async fn probe<'a>(
+    fn probe<'a>(
         &'a mut self,
         _cx: &'a C,
         request: &'a DeliveryRequest<'_>,
-    ) -> Result<(ProbeVerdict, Vec<u8>), RefusalCode> {
-        let verdict = self.probe_bytes(request)?;
-        Ok((
-            verdict,
-            if verdict == ProbeVerdict::Delivered {
-                b"durable keyed sink".to_vec()
-            } else {
-                Vec::new()
-            },
-        ))
+    ) -> impl std::future::Future<Output = Result<(ProbeVerdict, Vec<u8>), RefusalCode>> + Send + 'a
+    {
+        let mut ran = false;
+        std::future::poll_fn(move |_| {
+            assert!(!ran, "probe future polled after completion");
+            ran = true;
+            std::task::Poll::Ready(self.probe_bytes(request).map(|verdict| {
+                (
+                    verdict,
+                    if verdict == ProbeVerdict::Delivered {
+                        b"durable keyed sink".to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }))
+        })
     }
-    async fn deliver<'a>(
+    fn deliver<'a>(
         &'a mut self,
         _cx: &'a C,
         request: &'a DeliveryRequest<'_>,
         _attempt: u32,
-    ) -> Result<(DeliveryVerdict, Vec<u8>), RefusalCode> {
-        self.calls += 1;
-        Ok((
-            self.publish(request)?,
-            b"durable keyed sink decision".to_vec(),
-        ))
+    ) -> impl std::future::Future<Output = Result<(DeliveryVerdict, Vec<u8>), RefusalCode>> + Send + 'a
+    {
+        let mut ran = false;
+        std::future::poll_fn(move |_| {
+            assert!(!ran, "deliver future polled after completion");
+            ran = true;
+            self.calls += 1;
+            std::task::Poll::Ready(
+                self.publish(request)
+                    .map(|verdict| (verdict, b"durable keyed sink decision".to_vec())),
+            )
+        })
     }
 }
 

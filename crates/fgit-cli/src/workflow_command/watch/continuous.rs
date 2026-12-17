@@ -69,9 +69,9 @@ impl Control {
     fn observe(&self, summary: &mut Summary) -> Result<bool, String> {
         let mut state = self.0.lock().map_err(|_| "watch stop control poisoned")?;
         let stopped = state.requested();
-        summary.operator_stopped |= state.operator_stopped;
-        summary.lifetime_expired |= state.expired;
-        summary.stopped |= state.expired;
+        summary.run.operator_stopped |= state.operator_stopped;
+        summary.run.lifetime_expired |= state.expired;
+        summary.outcome.stopped |= state.expired;
         if let Some(error) = &state.error {
             return Err(error.clone());
         }
@@ -145,7 +145,7 @@ pub(super) fn run(
             (Err(error), _) | (_, Err(error)) => return Err(error),
             (Ok(()), Ok(stopped)) => stopped,
         };
-        if stopped || monitor.is_some() || summary.stopped || summary.reconcile {
+        if stopped || monitor.is_some() || summary.outcome.stopped || summary.outcome.reconcile {
             return Ok(());
         }
     }
@@ -196,7 +196,7 @@ pub(super) fn run(
             (Err(error), _) | (_, Err(error)) => return Err(error),
             (Ok(()), Ok(stopped)) => stopped,
         };
-        if stopped || monitor.is_some() || summary.stopped || summary.reconcile {
+        if stopped || monitor.is_some() || summary.outcome.stopped || summary.outcome.reconcile {
             break;
         }
         if !wait_interval(options.interval, &|| !control.requested()) {

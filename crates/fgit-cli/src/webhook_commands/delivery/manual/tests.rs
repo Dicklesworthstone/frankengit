@@ -428,21 +428,21 @@ fn event_filter_preserves_whole_batches_and_unknown_outcomes_are_never_success()
     assert!(
         require_subscription(
             &WebhookEventFilter::Selected(vec!["kind:4".into()]),
-            &[event.clone()]
+            std::slice::from_ref(&event)
         )
         .is_ok()
     );
     assert!(
         require_subscription(
             &WebhookEventFilter::Selected(vec!["PULL_REQUEST".into()]),
-            &[event.clone()]
+            std::slice::from_ref(&event)
         )
         .is_ok()
     );
     assert!(
         require_subscription(
             &WebhookEventFilter::Selected(vec!["issue".into()]),
-            &[event.clone()]
+            std::slice::from_ref(&event)
         )
         .is_err()
     );

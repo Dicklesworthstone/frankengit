@@ -165,7 +165,7 @@ impl Receiver {
                                     "receiver finished before its expected dispatch request",
                                 ));
                             }
-                            thread::sleep(Duration::from_millis(5))
+                            thread::sleep(Duration::from_millis(5));
                         }
                         Err(e) => return Err(e),
                     }

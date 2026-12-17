@@ -69,7 +69,7 @@ fn with_node<T>(
         .bring_into_service_at_current_head()
         .map(|_| ())
         .map_err(|error| error.to_string())
-        .and_then(|_| operation(&node));
+        .and_then(|()| operation(&node));
     let cleanup = node.shutdown().err().map(|error| error.to_string());
     match (result, cleanup) {
         (Ok(value), None) => Ok(value),
@@ -85,7 +85,7 @@ fn with_node<T>(
 
 fn list(options: &Options) -> Result<String, String> {
     let page = with_node(options, |node| {
-        let request = fgit_cli::command_request_context(&node);
+        let request = fgit_cli::command_request_context(node);
         node.runtime()
             .block_on(node.read_forge_outbox_in(&request, options.after, options.limit, None))
             .map_err(|error| error.to_string())
@@ -118,7 +118,7 @@ fn inspect(options: &Options) -> Result<String, String> {
     let key = options.key.ok_or("missing --delivery-id")?;
     let destination = options.destination.ok_or("missing --destination")?;
     let selected = with_node(options, |node| {
-        let request = fgit_cli::command_request_context(&node);
+        let request = fgit_cli::command_request_context(node);
         node.runtime()
             .block_on(node.select_forge_delivery_in(&request, key, destination, None))
             .map_err(|error| error.to_string())
@@ -148,11 +148,14 @@ fn inspect(options: &Options) -> Result<String, String> {
         if index != 0 {
             output.push(',');
         }
-        output.push_str(&format!(
-            "{{\"kind\":{},\"version\":{},\"canonical_frame_hex\":\"",
-            event.payload.kind(),
-            event.version.get(),
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut output,
+            format_args!(
+                "{{\"kind\":{},\"version\":{},\"canonical_frame_hex\":\"",
+                event.payload.kind(),
+                event.version.get(),
+            ),
+        );
         const HEX: &[u8; 16] = b"0123456789abcdef";
         for byte in frame {
             output.push(char::from(HEX[usize::from(byte >> 4)]));

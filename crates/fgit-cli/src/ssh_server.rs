@@ -740,7 +740,7 @@ mod tests {
                 .configuration
                 .git_daemon_receive_processing_timeout()
                 .duration(),
-            std::time::Duration::from_secs(1800),
+            std::time::Duration::from_mins(30),
         );
         assert!(!selected.allow_receive);
         for (extra, want_ref, object_info) in [
@@ -1132,8 +1132,7 @@ mod tests {
 
         // Seed separate identity node owning `owned_repo`.
         let (mut id_node, _) = OneNode::init(
-            NodeConfig::new(id_root.clone(), tenant, id_repo)
-                .with_object_format(GitHashAlgorithm::Sha1),
+            NodeConfig::new(id_root, tenant, id_repo).with_object_format(GitHashAlgorithm::Sha1),
         )
         .unwrap();
         id_node.bring_into_service_at_current_head().unwrap();
@@ -1181,7 +1180,7 @@ mod tests {
         owned_node.shutdown().unwrap();
 
         let (mut local_node, _) = OneNode::init(
-            NodeConfig::new(local_root.clone(), tenant, local_repo)
+            NodeConfig::new(local_root, tenant, local_repo)
                 .with_object_format(GitHashAlgorithm::Sha1),
         )
         .unwrap();
@@ -1275,7 +1274,7 @@ mod tests {
             "--host-key-file".into(),
             host_key_path.to_str().unwrap().into(),
             "--deploy-key".into(),
-            dk_hex.clone(),
+            dk_hex,
             "--principal".into(),
             alice.to_string(),
             "--scopes".into(),
@@ -1286,17 +1285,14 @@ mod tests {
             standalone_err.contains("refusing to serve SSH deploy keys"),
             "unexpected: {standalone_err}"
         );
-        assert_eq!(
-            validate_ssh_ownership_posture(&standalone_node, standalone_repo, false, true).unwrap(),
-            false
+        assert!(
+            !validate_ssh_ownership_posture(&standalone_node, standalone_repo, false, true)
+                .unwrap()
         );
 
         // 3. Single-node locally owned repo WITHOUT --identity-* is permitted (returns has_local_owner=true),
         //    and passing --unowned-repositories against it REFUSES fail-closed!
-        assert_eq!(
-            validate_ssh_ownership_posture(&local_node, local_repo, false, false).unwrap(),
-            true
-        );
+        assert!(validate_ssh_ownership_posture(&local_node, local_repo, false, false).unwrap());
         let contradict_err =
             validate_ssh_ownership_posture(&local_node, local_repo, false, true).unwrap_err();
         assert!(
@@ -1307,16 +1303,13 @@ mod tests {
         // 4. Owned repo WITH --identity-* passes startup AND enforces ReadOnly owner lifecycle
         //    on static/file deploy keys wrapped by CanonicalDeployKeyAuthorizer!
         let mut owned_with_id = OneNode::open_existing(
-            NodeConfig::new(owned_root.clone(), tenant, owned_repo)
+            NodeConfig::new(owned_root, tenant, owned_repo)
                 .with_object_format(GitHashAlgorithm::Sha1)
                 .with_identity_authority(id_cfg),
         )
         .unwrap();
         owned_with_id.bring_into_service_at_current_head().unwrap();
-        assert_eq!(
-            validate_ssh_ownership_posture(&owned_with_id, owned_repo, true, false).unwrap(),
-            false
-        );
+        assert!(!validate_ssh_ownership_posture(&owned_with_id, owned_repo, true, false).unwrap());
         let static_auth: Arc<dyn SshCommandAuthorizer> =
             Arc::new(StaticDeployKeyAuthorizer::new(vec![
                 DeployKeyBinding::register(

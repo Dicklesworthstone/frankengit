@@ -400,8 +400,8 @@ mod tests {
         arguments.push("--workflow-ordered-branch-updates".into());
         let options = parse_server(&arguments).unwrap();
         assert!(options.workflow_service.is_some());
-        assert!(!options.allow_receive);
-        assert!(!options.allow_pulls);
+        assert!(!options.services.receive());
+        assert!(!options.services.pulls());
 
         let mut tag = arguments.clone();
         let at = tag.iter().position(|arg| arg == "--workflow-ref").unwrap();
@@ -428,8 +428,8 @@ mod tests {
         let mut pull_request = arguments.clone();
         pull_request.extend(["--workflow-pull-request".into(), "7".into()]);
         let selected = parse_server(&pull_request).unwrap();
-        assert!(!selected.allow_receive);
-        assert!(!selected.allow_pulls);
+        assert!(!selected.services.receive());
+        assert!(!selected.services.pulls());
         let config = selected.workflow_service.unwrap();
         assert_eq!(config.pull_request(), Some(7));
         assert!(config.publisher().is_none());
@@ -441,8 +441,8 @@ mod tests {
             "88".repeat(16),
         ]);
         let selected = parse_server(&collection).unwrap();
-        assert!(!selected.allow_receive);
-        assert!(!selected.allow_pulls);
+        assert!(!selected.services.receive());
+        assert!(!selected.services.pulls());
         let config = selected.workflow_service.unwrap();
         assert_eq!(config.pull_requests(), Some(64));
         assert!(config.publisher().is_none());
@@ -560,8 +560,8 @@ mod tests {
             .unwrap();
         arguments[at + 1] = "refs/tags/releases/v1".into();
         let options = parse_server(&arguments).unwrap();
-        assert!(!options.allow_receive);
-        assert!(!options.allow_pulls);
+        assert!(!options.services.receive());
+        assert!(!options.services.pulls());
         let service = options.workflow_service.unwrap();
         assert_eq!(service.reference().as_bytes(), b"refs/tags/releases/v1");
         assert!(service.publisher().is_none());
@@ -614,10 +614,10 @@ mod tests {
     #[test]
     fn queue_service_selects_target_and_retains_independent_endpoint_and_publisher_grants() {
         let options = parse_server(&queue_arguments()).unwrap();
-        assert!(!options.allow_receive);
-        assert!(!options.allow_queues);
-        assert!(!options.allow_queue_landings);
-        assert!(!options.allow_pulls);
+        assert!(!options.services.receive());
+        assert!(!options.services.queues());
+        assert!(!options.services.queue_landings());
+        assert!(!options.services.pulls());
         let service = options.workflow_service.unwrap();
         assert_eq!(service.merge_queue(), Some(7));
         assert!(service.pull_request().is_none());
@@ -638,9 +638,9 @@ mod tests {
             "--allow-queue-landings".into(),
         ]);
         let options = parse_server(&arguments).unwrap();
-        assert!(options.allow_queue_landings);
-        assert!(!options.allow_queues);
-        assert!(!options.allow_receive);
+        assert!(options.services.queue_landings());
+        assert!(!options.services.queues());
+        assert!(!options.services.receive());
         let service = options.workflow_service.unwrap();
         assert_ne!(
             service.publisher().unwrap(),
@@ -657,9 +657,9 @@ mod tests {
         for (mut arguments, landing) in [(queue_arguments(), false), (landing_arguments(), true)] {
             arguments.extend(["--workflow-merge-method".into(), "squash".into()]);
             let options = parse_server(&arguments).unwrap();
-            assert!(!options.allow_receive);
-            assert!(!options.allow_queues);
-            assert!(!options.allow_queue_landings);
+            assert!(!options.services.receive());
+            assert!(!options.services.queues());
+            assert!(!options.services.queue_landings());
             let service = options.workflow_service.unwrap();
             assert_eq!(service.merge_queue(), Some(7));
             assert_eq!(service.landing_principal().is_some(), landing);
@@ -752,10 +752,10 @@ mod tests {
     #[test]
     fn merge_service_keeps_publication_and_network_authorities_explicit() {
         let options = parse_server(&merge_arguments()).unwrap();
-        assert!(!options.allow_receive);
-        assert!(!options.allow_source);
-        assert!(!options.allow_pulls);
-        assert!(!options.allow_protection);
+        assert!(!options.services.receive());
+        assert!(!options.services.source());
+        assert!(!options.services.pulls());
+        assert!(!options.services.protection());
         let service = options.workflow_service.unwrap();
         assert_eq!(service.pull_request(), Some(7));
         assert!(service.publisher().is_none());
@@ -884,13 +884,19 @@ mod tests {
             assert!(options.workflow_service.unwrap().publisher().is_none());
             assert!(options.stop_file.is_some());
             assert!(options.index_maintenance.is_none());
-            assert_eq!(options.allow_receive, enabled == Some("--allow-receive"));
-            assert_eq!(options.allow_issues, enabled == Some("--allow-issues"));
-            assert_eq!(options.allow_outcomes, enabled == Some("--allow-outcomes"));
-            assert_eq!(options.allow_pulls, enabled == Some("--allow-pulls"));
-            assert_eq!(options.allow_source, enabled == Some("--allow-source"));
             assert_eq!(
-                options.allow_protection,
+                options.services.receive(),
+                enabled == Some("--allow-receive")
+            );
+            assert_eq!(options.services.issues(), enabled == Some("--allow-issues"));
+            assert_eq!(
+                options.services.outcomes(),
+                enabled == Some("--allow-outcomes")
+            );
+            assert_eq!(options.services.pulls(), enabled == Some("--allow-pulls"));
+            assert_eq!(options.services.source(), enabled == Some("--allow-source"));
+            assert_eq!(
+                options.services.protection(),
                 enabled == Some("--allow-protection")
             );
             assert!(options.config.http_lfs_root().is_none());
@@ -1020,8 +1026,8 @@ mod tests {
         let options = parse_server(&arguments).unwrap();
         assert!(options.workflow_service.is_some());
         assert!(options.index_maintenance.is_some());
-        assert!(options.allow_source);
-        assert!(!options.allow_receive);
+        assert!(options.services.source());
+        assert!(!options.services.receive());
     }
 
     #[test]
@@ -1127,7 +1133,7 @@ mod tests {
             "55".repeat(16),
         ]);
         let endpoint_only = parse_server(&endpoint_only).unwrap();
-        assert!(endpoint_only.allow_queue_landings);
+        assert!(endpoint_only.services.queue_landings());
         assert!(
             endpoint_only
                 .workflow_service
@@ -1137,11 +1143,11 @@ mod tests {
         );
 
         let options = parse_server(&landing_arguments()).unwrap();
-        assert!(!options.allow_queue_landings);
-        assert!(!options.allow_queues);
-        assert!(!options.allow_receive);
-        assert!(!options.allow_pulls);
-        assert!(!options.allow_source);
+        assert!(!options.services.queue_landings());
+        assert!(!options.services.queues());
+        assert!(!options.services.receive());
+        assert!(!options.services.pulls());
+        assert!(!options.services.source());
         let service = options.workflow_service.unwrap();
         assert_eq!(service.merge_queue(), Some(7));
         assert!(service.pull_request().is_none());

@@ -416,7 +416,16 @@ fn read_responses_refuse_moved_heads_wrong_numbers_gaps_and_false_cursors() {
         )
         .is_err()
     );
-    assert!(output::list(&listed, read(&listed), head(1), &[state.clone()], Some(7)).is_err());
+    assert!(
+        output::list(
+            &listed,
+            read(&listed),
+            head(1),
+            std::slice::from_ref(&state),
+            Some(7)
+        )
+        .is_err()
+    );
     assert!(output::history(&shown, read(&shown), head(1), Some(&state), &[], None).is_err());
     assert!(
         output::history(
@@ -424,7 +433,7 @@ fn read_responses_refuse_moved_heads_wrong_numbers_gaps_and_false_cursors() {
             read(&shown),
             head(1),
             Some(&state),
-            &[event.clone()],
+            std::slice::from_ref(&event),
             Some(1)
         )
         .is_err()
@@ -437,7 +446,7 @@ fn read_responses_refuse_moved_heads_wrong_numbers_gaps_and_false_cursors() {
             read(&shown),
             head(1),
             Some(&wrong),
-            &[event.clone()],
+            std::slice::from_ref(&event),
             None
         )
         .is_err()

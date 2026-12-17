@@ -214,7 +214,7 @@ const fn profile_name(profile: MergeProfile) -> &'static str {
         MergeProfile::CompactPathMergeV1 => "compact-path-merge-v1",
     }
 }
-pub(crate) fn render_recursive_base(base: &RecursiveMergeBase) -> String {
+pub fn render_recursive_base(base: &RecursiveMergeBase) -> String {
     format!(
         "\"recursive_base\":{{\"bases\":[{}],\"tree\":\"{}\"}}",
         base.bases
@@ -416,7 +416,7 @@ pub fn publish_new_bundle(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 selected = Some((temp, file));
                 break;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(format!("cannot create candidate temporary file: {error}")),
         }
     }

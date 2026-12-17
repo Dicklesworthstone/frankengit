@@ -79,7 +79,7 @@ fn automatic_refresh_refuses_incomplete_authority_and_selection_before_repositor
         let mut input = refresh_args();
         let at = input.iter().position(|value| value == flag).unwrap();
         input.drain(at..at + width);
-        let expected = options(&input).err().expect(flag);
+        let expected = options(&input).expect_err(flag);
         assert_eq!(run(&input).unwrap_err(), expected, "{flag}");
     }
     let mut no_landing = refresh_args();
@@ -170,9 +170,11 @@ fn refresh_flags_in_literal_workflow_metadata_never_authorize_a_pr_update() {
 #[test]
 fn refresh_receipts_keep_waiting_original_recovery_and_refused_counts_explicit() {
     let mut summary = Summary {
-        publication_enabled: true,
-        queue_landing_enabled: true,
-        queue_refresh_enabled: true,
+        enabled: EnabledFlags {
+            publication: true,
+            queue_landing: true,
+            queue_refresh: true,
+        },
         refreshes_committed: 1,
         refreshes_previously_decided: 2,
         refreshes_waiting: 3,
@@ -196,9 +198,9 @@ fn refresh_receipts_keep_waiting_original_recovery_and_refused_counts_explicit()
     assert_eq!(finish(&mut Vec::new(), &summary, None, None).unwrap(), 1);
     summary.refresh_pending = false;
     summary.refreshes_refused = 1;
-    summary.non_green = true;
+    summary.outcome.non_green = true;
     assert_eq!(finish(&mut Vec::new(), &summary, None, None).unwrap(), 1);
-    summary.reconcile = true;
+    summary.outcome.reconcile = true;
     assert_eq!(
         finish(
             &mut Vec::new(),

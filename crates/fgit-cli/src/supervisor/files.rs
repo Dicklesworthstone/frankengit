@@ -251,10 +251,13 @@ pub fn render_credentials_v1(
                 detail: "credential scopes must be non-empty without whitespace".to_owned(),
             });
         }
-        out.push_str(&format!(
-            "{} {} {}\n",
-            grant.token_sha256_hex, grant.principal_id, grant.scopes
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{} {} {}\n",
+                grant.token_sha256_hex, grant.principal_id, grant.scopes
+            ),
+        );
     }
     if out.len() > MAX_CREDENTIALS_BYTES {
         return Err(PlacementRefusal::CapacityExceeded {

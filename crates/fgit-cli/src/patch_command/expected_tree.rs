@@ -97,7 +97,7 @@ mod tests {
     fn malformed_cross_domain_missing_and_duplicate_pins_refuse() {
         for width in [40, 64] {
             for value in [
-                "".to_owned(),
+                String::new(),
                 "0".repeat(width),
                 "A".repeat(width),
                 "g".repeat(width),

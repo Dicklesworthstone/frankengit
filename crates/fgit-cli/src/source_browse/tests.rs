@@ -123,7 +123,7 @@ fn mode_specific_flags_bounds_duplicates_and_unpinned_continuations_refuse() {
     let mut duplicate = directory.clone();
     duplicate.extend(["--limit".into(), "2".into(), "--limit".into(), "3".into()]);
     assert!(options::parse(&duplicate, false).is_err());
-    let mut no_trust = directory.clone();
+    let mut no_trust = directory;
     no_trust.remove(3);
     assert!(options::parse(&no_trust, false).is_err());
     file.extend([

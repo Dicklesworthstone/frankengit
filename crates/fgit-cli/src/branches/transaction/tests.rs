@@ -148,7 +148,7 @@ fn keys_and_operator_authorization_are_explicit_without_echoing_secret_values() 
             ..
         }
     ));
-    let mut oversized = input.clone();
+    let mut oversized = input;
     oversized[8] = "S".repeat(257);
     let error = parse(&oversized).err().unwrap();
     assert!(!error.contains(&oversized[8]));

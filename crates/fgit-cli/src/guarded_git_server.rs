@@ -184,7 +184,7 @@ fn parse(arguments: &[String]) -> Result<Prepared, String> {
 /// Session-deadline and receive/pack byte-envelope flags shared by every raw
 /// Git transport (`fg serve` and `fg serve-ssh`), so the operator bounds each
 /// transport identically.
-pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 15] = [
+pub const SESSION_AND_ENVELOPE_FLAGS: [&str; 15] = [
     "--session-timeout-secs",
     "--session-secs-per-mib",
     "--session-max-extension-secs",
@@ -205,10 +205,10 @@ pub(crate) const SESSION_AND_ENVELOPE_FLAGS: [&str; 15] = [
 /// The typed-edge ceiling of the visible-graph proof every upload-pack session
 /// runs (`fgit_node::NodeConfig::with_upload_visible_graph_edges`), shared by
 /// every transport. Unset keeps `fgit_node::DEFAULT_UPLOAD_VISIBLE_GRAPH_EDGES`.
-pub(crate) const UPLOAD_GRAPH_EDGES_FLAG: &str = "--upload-max-graph-edges";
+pub const UPLOAD_GRAPH_EDGES_FLAG: &str = "--upload-max-graph-edges";
 
 /// Apply [`UPLOAD_GRAPH_EDGES_FLAG`] when the operator names it.
-pub(crate) fn apply_upload_graph_edges(
+pub fn apply_upload_graph_edges(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> Result<NodeConfig, String> {
@@ -232,10 +232,10 @@ pub(crate) fn apply_upload_graph_edges(
 /// still being prepared (`fgit_node::NodeConfig::with_upload_keepalive`,
 /// frankengit-bqhn), shared by every transport. Unset keeps upstream's
 /// five-second `uploadpack.keepAlive` default; `0` disables keepalives.
-pub(crate) const UPLOAD_KEEPALIVE_FLAG: &str = "--upload-keepalive-secs";
+pub const UPLOAD_KEEPALIVE_FLAG: &str = "--upload-keepalive-secs";
 
 /// Apply [`UPLOAD_KEEPALIVE_FLAG`]; unset selects the five-second default.
-pub(crate) fn apply_upload_keepalive(
+pub fn apply_upload_keepalive(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> Result<NodeConfig, String> {
@@ -259,10 +259,10 @@ pub(crate) fn apply_upload_keepalive(
 /// (`fgit_node::NodeConfig::with_git_daemon_receive_blob_limit`), shared by
 /// every transport. Unset keeps the receive envelope's 32 MiB per-object bound
 /// for every object; commits, trees and tags keep it either way.
-pub(crate) const RECEIVE_BLOB_FLAG: &str = "--receive-max-blob-mib";
+pub const RECEIVE_BLOB_FLAG: &str = "--receive-max-blob-mib";
 
 /// Apply [`RECEIVE_BLOB_FLAG`] when the operator names it.
-pub(crate) fn apply_receive_blob_limit(
+pub fn apply_receive_blob_limit(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> Result<NodeConfig, String> {
@@ -285,7 +285,7 @@ pub(crate) fn apply_receive_blob_limit(
 /// Optional protocol-v2 extensions (disabled by default like upstream Git)
 /// and visible-projection warm-up/persistence opt-outs (enabled by default in
 /// CLI listeners, frankengit-bwhf / frankengit-ij46).
-pub(crate) const UPLOAD_PACK_FEATURE_FLAGS: [&str; 4] = [
+pub const UPLOAD_PACK_FEATURE_FLAGS: [&str; 4] = [
     "--enable-ref-in-want",
     "--enable-object-info",
     "--no-upload-visibility-warmup",
@@ -294,7 +294,7 @@ pub(crate) const UPLOAD_PACK_FEATURE_FLAGS: [&str; 4] = [
 
 /// Select the same independent upload-pack extensions and warm-up/persistence
 /// policy for every transport.
-pub(crate) fn apply_upload_pack_features(
+pub fn apply_upload_pack_features(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> NodeConfig {
@@ -306,7 +306,7 @@ pub(crate) fn apply_upload_pack_features(
 }
 
 /// Validates an `--entitlement-file` path for single-repository and catalog HTTP modes.
-pub(crate) fn validate_entitlement_file_path(value: &str) -> Result<std::path::PathBuf, String> {
+pub fn validate_entitlement_file_path(value: &str) -> Result<std::path::PathBuf, String> {
     if value.is_empty() || value.len() > 4096 || value.as_bytes().contains(&0) {
         return Err(
             "--entitlement-file must be a non-empty, non-NUL path of at most 4096 bytes".into(),
@@ -317,7 +317,7 @@ pub(crate) fn validate_entitlement_file_path(value: &str) -> Result<std::path::P
 
 /// Parses optional Prometheus `/metrics` listener and off-path sampler flags
 /// shared by single-repository and catalog HTTP modes.
-pub(crate) fn parse_http_metrics_config(
+pub fn parse_http_metrics_config(
     flags: &BTreeMap<&str, &str>,
 ) -> Result<Option<fgit_node::HttpMetricsConfig>, String> {
     let listen_address = if let Some(raw) = flags.get("--metrics-address") {
@@ -372,7 +372,7 @@ pub(crate) fn parse_http_metrics_config(
 /// Without a profile, non-loopback binds are refused unchanged. With a profile,
 /// the private profile file is validated under private-file rules and must
 /// match `listen` exactly.
-pub(crate) fn parse_http_trusted_proxy_profile(
+pub fn parse_http_trusted_proxy_profile(
     flags: &BTreeMap<&str, &str>,
     listen: SocketAddr,
 ) -> Result<Option<fgit_node::HttpTrustedProxyProfile>, String> {
@@ -397,7 +397,7 @@ pub(crate) fn parse_http_trusted_proxy_profile(
 }
 
 /// Apply [`SESSION_AND_ENVELOPE_FLAGS`] to a node configuration.
-pub(crate) fn apply_session_and_envelope_flags(
+pub fn apply_session_and_envelope_flags(
     mut configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> Result<NodeConfig, String> {
@@ -458,7 +458,7 @@ pub(crate) fn apply_session_and_envelope_flags(
 }
 
 /// Apply the same bounded per-byte work extension to Git, SSH and HTTP sessions.
-pub(crate) fn apply_session_work_scaling(
+pub fn apply_session_work_scaling(
     mut configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> Result<NodeConfig, String> {
@@ -493,7 +493,7 @@ pub(crate) fn apply_session_work_scaling(
 
 /// The same explicit custody requirement on HTTP, SSH and raw Git receive.
 /// Selecting it does not grant LFS download/upload or enable Git receive.
-pub(crate) fn apply_receive_lfs_flag(
+pub fn apply_receive_lfs_flag(
     configuration: NodeConfig,
     flags: &BTreeMap<&str, &str>,
 ) -> Result<NodeConfig, String> {
@@ -1041,7 +1041,7 @@ mod tests {
                 .configuration
                 .git_daemon_receive_processing_timeout()
                 .duration(),
-            Duration::from_secs(1800)
+            Duration::from_mins(30)
         );
         for flags in [
             vec!["--processing-timeout-secs", "0"],

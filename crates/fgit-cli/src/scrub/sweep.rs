@@ -39,7 +39,7 @@ struct Summary {
     findings: usize,
 }
 impl Summary {
-    fn from_page(page: &SelectedObjectScrub) -> Self {
+    const fn from_page(page: &SelectedObjectScrub) -> Self {
         Self {
             head: page.head(),
             generation: page.generation(),
@@ -55,7 +55,7 @@ impl Summary {
             findings: 0,
         }
     }
-    fn accept(&mut self, page: &SelectedObjectScrub, requested: ScrubQuery) -> Result<(), String> {
+    fn accept(&mut self, page: &SelectedObjectScrub, requested: &ScrubQuery) -> Result<(), String> {
         if self.head != page.head()
             || self.generation != page.generation()
             || self.repository != page.repository_id()
@@ -77,15 +77,14 @@ impl Summary {
         {
             return Err("scrub sweep page accounting invalid".into());
         }
-        if let Some(next) = page.next_cursor() {
-            if page.checked_objects() == 0
+        if let Some(next) = page.next_cursor()
+            && (page.checked_objects() == 0
                 || next.head() != self.head
                 || page
                     .start_after()
-                    .is_some_and(|after| next.after() <= after)
-            {
-                return Err("scrub sweep continuation made no progress".into());
-            }
+                    .is_some_and(|after| next.after() <= after))
+        {
+            return Err("scrub sweep continuation made no progress".into());
         }
         self.pages = self
             .pages
@@ -217,7 +216,7 @@ fn drive(
         let page = fetch(query)?;
         remaining_timeout(options, started)?;
         let state = summary.get_or_insert_with(|| Summary::from_page(&page));
-        state.accept(&page, query)?;
+        state.accept(&page, &query)?;
         query.expected_head = Some(state.head);
         query.expected_generation = Some(state.generation);
         query.cursor = page.next_cursor();

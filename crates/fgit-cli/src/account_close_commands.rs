@@ -243,10 +243,10 @@ fn run_lifecycle_transition(args: &[String], kind: TransitionKind) -> Result<u8,
             "--notice-period-secs" => {
                 notice_period_secs = Some(parse_u64(val, "--notice-period-secs")?);
             }
-            "--reason" => reason = val.clone(),
+            "--reason" => reason.clone_from(val),
             "--object-format" => format = parse_format(val)?,
             "--ndjson-log" => ndjson_log = Some(PathBuf::from(val)),
-            "--sha" => sha_label = val.clone(),
+            "--sha" => sha_label.clone_from(val),
             other => return Err(format!("unknown option {other:?}\n{LIFECYCLE_USAGE}")),
         }
     }
@@ -549,13 +549,13 @@ pub fn run_delete(args: &[String]) -> Result<u8, String> {
                 options.physical_scan_page_size = sz;
             }
             "--edge-log-ref" => options.edge_log_reference = Some(val.clone()),
-            "--backup-retention" => options.backup_retention_statement = val.clone(),
+            "--backup-retention" => options.backup_retention_statement.clone_from(val),
             "--receipt-out" => options.receipt_out = Some(PathBuf::from(val)),
             "--verify-marker" => verify_markers.push(val.as_bytes().to_vec()),
             "--now-secs" => now_secs = Some(parse_u64(val, "--now-secs")?),
-            "--reason" => options.reason = val.clone(),
+            "--reason" => options.reason.clone_from(val),
             "--ndjson-log" => ndjson_log = Some(PathBuf::from(val)),
-            "--sha" => sha_label = val.clone(),
+            "--sha" => sha_label.clone_from(val),
             other => return Err(format!("unknown option {other:?}\n{LIFECYCLE_USAGE}")),
         }
     }

@@ -204,24 +204,27 @@ fn append_matches(
             out.push(',');
         }
         let location = &hit.location;
-        out.push_str(&format!(
-            concat!(
-                "{{\"name_hex\":{},\"kind\":{},\"raw_identifier\":{},\"path_hex\":{},\"blob\":{},",
-                "\"byte_offset\":{},\"line\":{},\"byte_column\":{},\"excerpt_hex\":{},",
-                "\"excerpt_offset\":{},\"match_length\":{}}}"
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                concat!(
+                    "{{\"name_hex\":{},\"kind\":{},\"raw_identifier\":{},\"path_hex\":{},\"blob\":{},",
+                    "\"byte_offset\":{},\"line\":{},\"byte_column\":{},\"excerpt_hex\":{},",
+                    "\"excerpt_offset\":{},\"match_length\":{}}}"
+                ),
+                quote(&hex(&hit.name)),
+                quote(hit.kind.as_str()),
+                hit.raw_identifier,
+                quote(&hex(&location.path)),
+                quote(&location.blob.to_string()),
+                location.byte_offset,
+                location.line,
+                location.byte_column,
+                quote(&hex(&location.excerpt)),
+                location.excerpt_offset,
+                location.match_length,
             ),
-            quote(&hex(&hit.name)),
-            quote(hit.kind.as_str()),
-            hit.raw_identifier,
-            quote(&hex(&location.path)),
-            quote(&location.blob.to_string()),
-            location.byte_offset,
-            location.line,
-            location.byte_column,
-            quote(&hex(&location.excerpt)),
-            location.excerpt_offset,
-            location.match_length,
-        ));
+        );
         if out.len() > MAX_OUTPUT_BYTES {
             return Err("symbol search JSON exceeds its output budget".into());
         }

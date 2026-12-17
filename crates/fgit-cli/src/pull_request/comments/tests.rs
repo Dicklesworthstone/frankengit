@@ -204,7 +204,8 @@ fn anchored_input(format: GitHashAlgorithm) -> Vec<String> {
     let mut input = args(true);
     input.extend(["--object-format".into(), format.as_str().into()]);
     for (field, value) in anchor_args(format) {
-        input.extend([field, value]);
+        input.push(field);
+        input.push(value);
     }
     input
 }
@@ -273,7 +274,8 @@ fn exact_source_anchor_is_an_optional_complete_bounded_cli_group() {
     }
     for (field, value) in anchor_args(GitHashAlgorithm::Sha1) {
         let mut read = args(false);
-        read.extend([field, value]);
+        read.push(field);
+        read.push(value);
         assert!(options::parse(&read).is_err());
     }
 }

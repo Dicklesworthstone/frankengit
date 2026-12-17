@@ -451,31 +451,46 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 }
 
 #[derive(Default)]
-struct Summary {
-    polls: u64,
-    dispatched: u64,
+struct OutcomeFlags {
     non_green: bool,
     stopped: bool,
     reconcile: bool,
-    publication_enabled: bool,
+}
+
+#[derive(Default)]
+struct EnabledFlags {
+    publication: bool,
+    queue_landing: bool,
+    queue_refresh: bool,
+}
+
+#[derive(Default)]
+struct RunFlags {
+    continuous: bool,
+    operator_stopped: bool,
+    lifetime_expired: bool,
+}
+
+#[derive(Default)]
+struct Summary {
+    polls: u64,
+    dispatched: u64,
+    outcome: OutcomeFlags,
+    enabled: EnabledFlags,
     check_source_policy: WorkflowCheckSourcePolicy,
     checks_committed: usize,
     checks_refused: usize,
-    queue_landing_enabled: bool,
     landings_committed: usize,
     landings_refused: usize,
     landings_previously_decided: usize,
     landings_waiting: usize,
     landings_stale: usize,
-    queue_refresh_enabled: bool,
     refreshes_committed: usize,
     refreshes_refused: usize,
     refreshes_previously_decided: usize,
     refreshes_waiting: usize,
     refresh_pending: bool,
-    continuous: bool,
-    operator_stopped: bool,
-    lifetime_expired: bool,
+    run: RunFlags,
 }
 #[cfg(target_os = "linux")]
 fn execute(options: WatchOptions, output: &mut impl Write) -> Result<u8, String> {
@@ -502,11 +517,16 @@ fn execute(options: WatchOptions, output: &mut impl Write) -> Result<u8, String>
     )
     .map_err(|e| e.to_string())?;
     let mut summary = Summary {
-        publication_enabled: options.publisher.is_some(),
+        enabled: EnabledFlags {
+            publication: options.publisher.is_some(),
+            queue_landing: options.landing_principal.is_some(),
+            queue_refresh: options.queue_refresh_principal.is_some(),
+        },
         check_source_policy: options.check_source_policy,
-        queue_landing_enabled: options.landing_principal.is_some(),
-        queue_refresh_enabled: options.queue_refresh_principal.is_some(),
-        continuous: stop_file.is_some(),
+        run: RunFlags {
+            continuous: stop_file.is_some(),
+            ..RunFlags::default()
+        },
         ..Summary::default()
     };
     let mut monitor = None;
@@ -547,13 +567,13 @@ fn execute(options: WatchOptions, output: &mut impl Write) -> Result<u8, String>
                         &mut summary,
                         output,
                     )?;
-                    if summary.stopped || summary.reconcile {
+                    if summary.outcome.stopped || summary.outcome.reconcile {
                         break;
                     }
                     if index + 1 < options.polls
                         && !wait_interval(options.interval, &|| request.checkpoint_is_live())
                     {
-                        summary.stopped = true;
+                        summary.outcome.stopped = true;
                         break;
                     }
                 }
@@ -580,11 +600,11 @@ fn poll_once(
     output: &mut impl Write,
 ) -> Result<(), String> {
     let opt = &options.execution;
-    if summary.reconcile {
+    if summary.outcome.reconcile {
         return Ok(());
     }
-    if summary.stopped || !request.checkpoint_is_live() {
-        summary.stopped = true;
+    if summary.outcome.stopped || !request.checkpoint_is_live() {
+        summary.outcome.stopped = true;
         return Ok(());
     }
     let merge = options
@@ -613,8 +633,8 @@ fn poll_once(
         summary,
         output,
     )?;
-    if summary.stopped || summary.reconcile || !request.checkpoint_is_live() {
-        summary.stopped |= !request.checkpoint_is_live();
+    if summary.outcome.stopped || summary.outcome.reconcile || !request.checkpoint_is_live() {
+        summary.outcome.stopped |= !request.checkpoint_is_live();
         return Ok(());
     }
     if let Some(publisher) = options.publisher {
@@ -631,13 +651,13 @@ fn poll_once(
             output,
         )?;
     }
-    if summary.stopped || !request.checkpoint_is_live() {
-        summary.stopped = true;
+    if summary.outcome.stopped || !request.checkpoint_is_live() {
+        summary.outcome.stopped = true;
         return Ok(());
     }
     land_pending(node, request, options, merge.as_ref(), summary, output)?;
-    if summary.stopped || !request.checkpoint_is_live() {
-        summary.stopped = true;
+    if summary.outcome.stopped || !request.checkpoint_is_live() {
+        summary.outcome.stopped = true;
         return Ok(());
     }
     refresh_pending(
@@ -649,8 +669,8 @@ fn poll_once(
         summary,
         output,
     )?;
-    if summary.stopped || summary.reconcile || !request.checkpoint_is_live() {
-        summary.stopped |= !request.checkpoint_is_live();
+    if summary.outcome.stopped || summary.outcome.reconcile || !request.checkpoint_is_live() {
+        summary.outcome.stopped |= !request.checkpoint_is_live();
         return Ok(());
     }
     let poll = node
@@ -739,7 +759,7 @@ fn poll_once(
             }
         })
         .map_err(|error| {
-            summary.reconcile |=
+            summary.outcome.reconcile |=
                 matches!(&error, fgit_node::TrustedWorkflowFailure::Journal { .. });
             error.to_string()
         })?;
@@ -748,9 +768,9 @@ fn poll_once(
         .checked_add(1)
         .ok_or("watch poll counter exhausted")?;
     summary.dispatched += u64::from(poll.dispatch().is_some());
-    summary.non_green |= poll.non_green();
-    summary.reconcile |= poll.requires_reconciliation();
-    summary.stopped |= poll.stopped_before_reservation();
+    summary.outcome.non_green |= poll.non_green();
+    summary.outcome.reconcile |= poll.requires_reconciliation();
+    summary.outcome.stopped |= poll.stopped_before_reservation();
     writeln!(
         output,
         "{{\"type\":\"workflow_watch_poll\",\"index\":{},\"poll\":{}}}",
@@ -759,11 +779,11 @@ fn poll_once(
     )
     .and_then(|()| output.flush())
     .map_err(|e| format!("watch output failed; preserve original event custody: {e}"))?;
-    if summary.stopped || !request.checkpoint_is_live() {
-        summary.stopped = true;
+    if summary.outcome.stopped || !request.checkpoint_is_live() {
+        summary.outcome.stopped = true;
         return Ok(());
     }
-    if summary.reconcile {
+    if summary.outcome.reconcile {
         return Ok(());
     }
     if let Some(publisher) = options.publisher {
@@ -782,7 +802,7 @@ fn poll_once(
     }
     land_pending(node, request, options, merge.as_ref(), summary, output)?;
     if !request.checkpoint_is_live() {
-        summary.stopped = true;
+        summary.outcome.stopped = true;
     }
     Ok(())
 }
@@ -797,7 +817,7 @@ fn validate_refresh_custody(
         return Ok(());
     };
     if !request.checkpoint_is_live() {
-        summary.stopped = true;
+        summary.outcome.stopped = true;
         return Ok(());
     }
     let merge = options
@@ -818,8 +838,8 @@ fn validate_refresh_custody(
             options.queue_refresh_principal,
         ))
         .map_err(|error| {
-            summary.reconcile = true;
-            summary.stopped |= !request.checkpoint_is_live();
+            summary.outcome.reconcile = true;
+            summary.outcome.stopped |= !request.checkpoint_is_live();
             error.to_string()
         })?;
     // Startup validation observes responsibility without submitting it. Only a
@@ -840,8 +860,8 @@ fn refresh_pending(
     let Some(refresher) = options.queue_refresh_principal else {
         return Ok(());
     };
-    if summary.stopped || summary.reconcile || !request.checkpoint_is_live() {
-        summary.stopped |= !request.checkpoint_is_live();
+    if summary.outcome.stopped || summary.outcome.reconcile || !request.checkpoint_is_live() {
+        summary.outcome.stopped |= !request.checkpoint_is_live();
         return Ok(());
     }
     let (Some(number), Some(merge), Some(publisher), Some(lander)) = (
@@ -872,14 +892,14 @@ fn refresh_pending(
                     .map_err(|error| error.to_string())
             },
         ));
-    summary.non_green |= result.refused != 0;
+    summary.outcome.non_green |= result.refused != 0;
     if result.error.is_none() && !result.request_stopped {
         summary.refresh_pending = result.pending;
     } else {
         summary.refresh_pending |= result.pending;
     }
-    summary.reconcile |= result.error.is_some() || summary.refresh_pending;
-    summary.stopped |= result.request_stopped;
+    summary.outcome.reconcile |= result.error.is_some() || summary.refresh_pending;
+    summary.outcome.stopped |= result.request_stopped;
     for (counter, amount) in [
         (&mut summary.refreshes_committed, result.committed),
         (&mut summary.refreshes_refused, result.refused),
@@ -915,8 +935,8 @@ fn land_pending(
     let Some(lander) = options.landing_principal else {
         return Ok(());
     };
-    if summary.stopped || summary.reconcile || !request.checkpoint_is_live() {
-        summary.stopped |= !request.checkpoint_is_live();
+    if summary.outcome.stopped || summary.outcome.reconcile || !request.checkpoint_is_live() {
+        summary.outcome.stopped |= !request.checkpoint_is_live();
         return Ok(());
     }
     let (Some(number), Some(publisher), Some(merge)) =
@@ -942,9 +962,9 @@ fn land_pending(
                     .map_err(|error| error.to_string())
             },
         ));
-    summary.non_green |= result.refused != 0;
-    summary.reconcile |= result.error.is_some();
-    summary.stopped |= result.request_stopped;
+    summary.outcome.non_green |= result.refused != 0;
+    summary.outcome.reconcile |= result.error.is_some();
+    summary.outcome.stopped |= result.request_stopped;
     // These are observed canonical outcomes, including recovered attempts.
     // Waiting for approvals and stale candidates do not grant a passing check.
     for (counter, amount) in [
@@ -1054,9 +1074,9 @@ fn publish_pending(
     });
     summary.checks_committed += result.committed;
     summary.checks_refused += result.refused;
-    summary.non_green |= result.refused != 0;
-    summary.reconcile |= result.error.is_some();
-    summary.stopped |= result.request_stopped;
+    summary.outcome.non_green |= result.refused != 0;
+    summary.outcome.reconcile |= result.error.is_some();
+    summary.outcome.stopped |= result.request_stopped;
     writeln!(output, "{}", result.to_json())
         .and_then(|()| output.flush())
         .map_err(|e| format!("watch publication receipt failed; preserve original custody: {e}"))?;
@@ -1100,15 +1120,15 @@ fn finish(
             "\"refreshes_previously_decided\":{},\"refreshes_waiting\":{},\"refresh_pending\":{},",
             "\"node_closed\":{},\"operation_error\":{},\"cleanup_error\":{}}}"
         ),
-        summary.continuous,
-        summary.operator_stopped,
+        summary.run.continuous,
+        summary.run.operator_stopped,
         summary.polls,
         summary.dispatched,
-        summary.non_green,
-        summary.stopped,
-        summary.reconcile,
-        summary.publication_enabled,
-        if summary.publication_enabled {
+        summary.outcome.non_green,
+        summary.outcome.stopped,
+        summary.outcome.reconcile,
+        summary.enabled.publication,
+        if summary.enabled.publication {
             super::quote(match summary.check_source_policy {
                 WorkflowCheckSourcePolicy::CurrentTip => "current_tip",
                 WorkflowCheckSourcePolicy::ReachableBranchAncestor => "reachable_branch_ancestor",
@@ -1118,13 +1138,13 @@ fn finish(
         },
         summary.checks_committed,
         summary.checks_refused,
-        summary.queue_landing_enabled,
+        summary.enabled.queue_landing,
         summary.landings_committed,
         summary.landings_refused,
         summary.landings_previously_decided,
         summary.landings_waiting,
         summary.landings_stale,
-        summary.queue_refresh_enabled,
+        summary.enabled.queue_refresh,
         summary.refreshes_committed,
         summary.refreshes_refused,
         summary.refreshes_previously_decided,
@@ -1140,11 +1160,12 @@ fn finish(
         2
     } else {
         u8::from(
-            summary.non_green
-                || summary.reconcile
+            summary.outcome.non_green
+                || summary.outcome.reconcile
                 || summary.refresh_pending
-                || summary.lifetime_expired
-                || (summary.stopped && !(summary.continuous && summary.operator_stopped)),
+                || summary.run.lifetime_expired
+                || (summary.outcome.stopped
+                    && !(summary.run.continuous && summary.run.operator_stopped)),
         )
     })
 }

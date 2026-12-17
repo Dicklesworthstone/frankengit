@@ -1098,14 +1098,14 @@ fn run_subcommand(arguments: &[String]) -> ExitCode {
         .first()
         .is_some_and(|argument| argument == "serve")
     {
-        guarded_git_server::run(&arguments)
+        guarded_git_server::run(arguments)
     } else if arguments
         .first()
         .is_some_and(|argument| argument == "serve-ssh")
     {
-        ssh_server::run(&arguments)
+        ssh_server::run(arguments)
     } else {
-        fgit_cli::run(&arguments).map_err(|error| error.to_string())
+        fgit_cli::run(arguments).map_err(|error| error.to_string())
     };
     match outcome {
         Ok(fgit_cli::CliOutcome::Initialized(fgit_node::NodeInitialization::Created)) => {

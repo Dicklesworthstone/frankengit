@@ -119,7 +119,7 @@ fn framed_records_reject_every_truncation_checksum_version_and_overflow() {
     assert_eq!(unframe(&bytes, TERMINAL_MAGIC, 7).unwrap(), b"payload");
     assert!(unframe(&bytes, TERMINAL_MAGIC, 6).is_err());
     assert!(unframe(&frame(REQUEST_MAGIC, b"payload"), TERMINAL_MAGIC, 1024).is_err());
-    let mut extra = bytes.clone();
+    let mut extra = bytes;
     extra.push(0);
     assert!(unframe(&extra, TERMINAL_MAGIC, 1024).is_err());
     assert!(Reader(&u64::MAX.to_be_bytes()).next().is_err());

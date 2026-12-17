@@ -108,16 +108,16 @@ pub fn run(arguments: &[String]) -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
-        result.map_err(|error| error.to_string())
+        result.map_err(|error| error.clone())
     })();
     let node_cleanup = node.shutdown().err().map(|error| error.to_string());
     let result = match settled_result(operation, monitor_cleanup, node_cleanup) {
         Ok(result) => result,
         Err(error) => {
-            if let Some(claimed) = invocation {
-                if let Err(record) = claimed.fail(&error) {
-                    return Err(format!("{error}; terminal custody unresolved: {record}"));
-                }
+            if let Some(claimed) = invocation
+                && let Err(record) = claimed.fail(&error)
+            {
+                return Err(format!("{error}; terminal custody unresolved: {record}"));
             }
             return Err(error);
         }
@@ -141,7 +141,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
     let signals = fgit_node::TerminationSignals::install()
         .map_err(|error| format!("workspace signal registration failed: {error}"))?;
     let mut node = OneNode::open_existing(NodeConfig::new(
-        first.storage.clone(),
+        first.storage,
         first.tenant,
         first.repository,
     ))
@@ -190,7 +190,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
-        result.map_err(|error| error.to_string())
+        result.map_err(|error| error.clone())
     })();
     let node_cleanup = node.shutdown().err().map(|error| error.to_string());
     let batch_result = match settled_result(operation, monitor_cleanup, node_cleanup) {
@@ -200,7 +200,7 @@ fn run_batch(arguments: &[String]) -> Result<(), String> {
                 let mut custody_errors = Vec::new();
                 for claimed in claimed_list {
                     if let Err(record) = claimed.fail(&error) {
-                        custody_errors.push(record.to_string());
+                        custody_errors.push(record);
                     }
                 }
                 if !custody_errors.is_empty() {
@@ -293,22 +293,31 @@ fn finalize_candidate_output(
     );
     receipt.pop();
     if options.symlink_inputs != WorkspaceSymlinkInputs::Refuse {
-        receipt.push_str(&format!(
-            ",\"symlink_inputs\":{}",
-            quote(options.symlink_inputs.as_str())
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut receipt,
+            format_args!(
+                ",\"symlink_inputs\":{}",
+                quote(options.symlink_inputs.as_str())
+            ),
+        );
     }
-    receipt.push_str(&format!(
-        ",\"invocation_directory\":{},\"request_sha256\":\"{}\"}}",
-        quote(&invocation.directory.to_string_lossy()),
-        hex(&invocation.request_id)
-    ));
+    let _ = std::fmt::Write::write_fmt(
+        &mut receipt,
+        format_args!(
+            ",\"invocation_directory\":{},\"request_sha256\":\"{}\"}}",
+            quote(&invocation.directory.to_string_lossy()),
+            hex(&invocation.request_id)
+        ),
+    );
     let terminal = invocation
         .complete(&header, result.pack_bytes(), receipt.as_bytes())
         .map_err(|error| format!("candidate custody unresolved; do not rerun the tool: {error}"))?;
     publish_bundle(&options.destination, &header, result.pack_bytes())?;
     receipt.pop();
-    receipt.push_str(&format!(",\"terminal_sha256\":\"{}\"}}", hex(&terminal)));
+    let _ = std::fmt::Write::write_fmt(
+        &mut receipt,
+        format_args!(",\"terminal_sha256\":\"{}\"}}", hex(&terminal)),
+    );
     Ok(receipt)
 }
 
@@ -392,7 +401,7 @@ fn bench_shared(arguments: &[String]) -> Result<(), String> {
     let signals = fgit_node::TerminationSignals::install()
         .map_err(|error| format!("workspace signal registration failed: {error}"))?;
     let mut node = OneNode::open_existing(NodeConfig::new(
-        options.storage.clone(),
+        options.storage,
         options.tenant,
         options.repository,
     ))
@@ -419,7 +428,7 @@ fn bench_shared(arguments: &[String]) -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
         monitor_cleanup = cleanup.err().map(|error| error.to_string());
-        result.map_err(|error| error.to_string())
+        result.map_err(|error| error.clone())
     })();
     let node_cleanup = node.shutdown().err().map(|error| error.to_string());
     let report = settled_result(operation, monitor_cleanup, node_cleanup)?;
@@ -463,7 +472,7 @@ fn parse_bench_shared(arguments: &[String]) -> Result<BenchOptions, String> {
             "--write" => set_once(&mut changed_path, value.as_bytes().to_vec(), flag)?,
             "--workspaces" => set_once(&mut workspaces, number(value)?, flag)?,
             "--baseline-copy-workspaces" => {
-                set_once(&mut baseline_copy_workspaces, number(value)?, flag)?
+                set_once(&mut baseline_copy_workspaces, number(value)?, flag)?;
             }
             "--shared-inputs" => set_once(&mut sharing, parse_sharing(value)?, flag)?,
             "--timeout-secs" => set_once(&mut timeout, number(value)?, flag)?,
@@ -677,7 +686,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--write" => writes.push(value.as_bytes().to_vec()),
             "--shared-inputs" => set_once(&mut sharing, parse_sharing(value)?, flag)?,
             "--symlink-inputs" => {
-                set_once(&mut symlink_inputs, parse_symlink_inputs(value)?, flag)?
+                set_once(&mut symlink_inputs, parse_symlink_inputs(value)?, flag)?;
             }
             "--author" => set_once(&mut author, value.clone(), flag)?,
             "--message" => set_once(&mut message, value.clone(), flag)?,
@@ -1045,7 +1054,10 @@ fn quote(value: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            c if c <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c if c <= '\u{1f}' => {
+                let _ =
+                    std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", u32::from(c)));
+            }
             c => out.push(c),
         }
     }

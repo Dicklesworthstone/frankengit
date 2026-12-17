@@ -20,13 +20,13 @@ const CHUNK: usize = 64 * 1024;
 /// replay must check that binding before returning EOF, including replays used
 /// to compare a shorter existing stage. The writer always reads through EOF.
 /// Git interpretation and the cryptographic binding belong to the native caller.
-pub(super) trait VerifiedPackSource {
+pub trait VerifiedPackSource {
     fn len(&self) -> u64;
     fn rewind(&mut self) -> std::io::Result<()>;
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize>;
 }
 
-pub(super) enum Pack<'a> {
+pub enum Pack<'a> {
     Bytes(&'a [u8]),
     Stream(&'a mut dyn VerifiedPackSource),
 }
@@ -48,7 +48,7 @@ impl Pack<'_> {
 
 /// Borrowed metadata and a bounded replayable pack, constructed from the native
 /// recovery plan. Only the pack may be file backed; metadata remains bounded.
-pub(super) struct Layout<'a> {
+pub struct Layout<'a> {
     pub record: &'a [u8],
     pub pack_stem: &'a str,
     pub pack: Pack<'a>,
@@ -59,7 +59,7 @@ pub(super) struct Layout<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum State {
+pub enum State {
     Unchanged,
     Staged,
     PublicationUncertain,
@@ -79,7 +79,7 @@ impl State {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Code {
+pub enum Code {
     Stopped,
     UnsupportedPlatform,
     InvalidLayout,
@@ -113,7 +113,7 @@ impl Code {
 }
 
 #[derive(Debug)]
-pub(super) struct Error {
+pub struct Error {
     pub state: State,
     pub code: Code,
     detail: String,
@@ -132,7 +132,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Completed {
+pub struct Completed {
     pub resumed: bool,
     pub already_published: bool,
 }
@@ -146,7 +146,7 @@ enum Content<'a> {
     Stream(&'a mut dyn VerifiedPackSource),
 }
 impl<'a> Content<'a> {
-    fn bytes(bytes: &'a [u8]) -> Self {
+    const fn bytes(bytes: &'a [u8]) -> Self {
         Self::Bytes(Cursor::new(bytes))
     }
     fn len(&self) -> u64 {
@@ -266,10 +266,10 @@ impl<F: FnMut() -> bool> Writer<'_, F> {
             || (!prefix && named.len() != expected.len())
         {
             return Err(self.error(
-                if !private_file(&named) {
-                    Code::InvalidFile
-                } else {
+                if private_file(&named) {
                     Code::BodyMismatch
+                } else {
+                    Code::InvalidFile
                 },
                 path.display().to_string(),
             ));
@@ -285,8 +285,8 @@ impl<F: FnMut() -> bool> Writer<'_, F> {
         expected
             .rewind()
             .map_err(|error| self.source_error("rewind verified body", error))?;
-        let mut buffer = [0_u8; CHUNK];
-        let mut source = [0_u8; CHUNK];
+        let mut buffer = vec![0_u8; CHUNK];
+        let mut source = vec![0_u8; CHUNK];
         let mut at = 0_u64;
         loop {
             self.checkpoint()?;
@@ -309,7 +309,7 @@ impl<F: FnMut() -> bool> Writer<'_, F> {
                         return Err(self.error(Code::BodyMismatch, "existing body shortened"));
                     }
                     Ok(count) => read += count,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(error) => return Err(self.io("read existing body", error)),
                 }
             }
@@ -415,7 +415,7 @@ impl<F: FnMut() -> bool> Writer<'_, F> {
         body.content
             .rewind()
             .map_err(|error| self.source_error("rewind verified stage source", error))?;
-        let mut buffer = [0_u8; CHUNK];
+        let mut buffer = vec![0_u8; CHUNK];
         let mut at = 0_u64;
         loop {
             self.check_directories()?;
@@ -658,7 +658,7 @@ fn inspect_namespace<F: FnMut() -> bool>(
 /// Materialize a complete native layout. HEAD is the only Git-visible root and
 /// is linked last. A crash before the exact recovery record is installed leaves
 /// an unidentified directory which resume refuses; it is never guessed owned.
-pub(super) fn materialize(
+pub fn materialize(
     destination: &Path,
     layout: &mut Layout<'_>,
     resume: bool,
@@ -729,9 +729,7 @@ pub(super) fn materialize(
         .map_err(|error| writer.io("resolve trusted destination parent", error))?;
     writer.check_directories()?;
     let root = canonical_parent.join(name);
-    if resume {
-        writer.remember_directory(root.clone(), true)?;
-    } else {
+    if !resume {
         if metadata_optional(&root)
             .map_err(|error| writer.io("inspect destination", error))?
             .is_some()
@@ -744,8 +742,8 @@ pub(super) fn materialize(
         create_private_directory(&root)
             .map_err(|error| writer.io("create private destination", error))?;
         writer.state = State::Staged;
-        writer.remember_directory(root.clone(), true)?;
     }
+    writer.remember_directory(root.clone(), true)?;
     // Observe a preexisting publication root before any namespace or identity
     // refusal. A bad record cannot turn an already visible HEAD into "unchanged".
     let already_published = metadata_optional(&root.join("HEAD"))

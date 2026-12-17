@@ -165,7 +165,7 @@ impl ManagedListener {
         }
     }
 
-    fn drain_pipes(&mut self) {
+    fn drain_pipes(&self) {
         while self.stdout_rx.try_recv().is_ok() {}
         while self.stderr_rx.try_recv().is_ok() {}
     }
@@ -332,20 +332,17 @@ impl SupervisorRuntime {
                 if reload_control
                     .take_reload_request()
                     .map_err(|e| format!("supervisor reconcile control error: {e}"))?
+                    && let Err(err) = self.reconcile_from_disk()
                 {
-                    if let Err(err) = self.reconcile_from_disk() {
-                        emit_supervisor_log(&SupervisorLogRecord::refused(
-                            "",
-                            "",
-                            0,
-                            self.current_plan.route_listener.len(),
-                            "reconcile_refused",
-                            "reconcile_failed",
-                        ));
-                        eprintln!(
-                            "fg supervise: reconcile refused (live listeners preserved): {err}"
-                        );
-                    }
+                    emit_supervisor_log(&SupervisorLogRecord::refused(
+                        "",
+                        "",
+                        0,
+                        self.current_plan.route_listener.len(),
+                        "reconcile_refused",
+                        "reconcile_failed",
+                    ));
+                    eprintln!("fg supervise: reconcile refused (live listeners preserved): {err}");
                 }
                 let now = asupersync_rt
                     .request_cx_with_budget(asupersync::Budget::new().with_poll_quota(1))
@@ -624,7 +621,7 @@ impl SupervisorRuntime {
             let _ = write_private_file_atomic(&child.stop_path, b"stop\n");
         }
         let mut pids = Vec::with_capacity(children.len());
-        for managed in children.drain(..) {
+        for managed in children {
             pids.push(managed.pid);
             let _ = self.wait_drain_and_reap(managed, stop_started);
         }
@@ -989,7 +986,7 @@ fn push_service_flags(cmd: &mut Command, services: HttpRepositoryServices) {
     }
 }
 
-pub(crate) fn parse_listening_address(line: &str) -> Option<SocketAddr> {
+pub fn parse_listening_address(line: &str) -> Option<SocketAddr> {
     if !line.contains("\"type\":\"smart_http_listening\"") {
         return None;
     }
@@ -1000,7 +997,7 @@ pub(crate) fn parse_listening_address(line: &str) -> Option<SocketAddr> {
     rest[..end].parse::<SocketAddr>().ok()
 }
 
-pub(crate) fn parse_drained_line(line: &str) -> Option<(u64, u64, u64)> {
+pub fn parse_drained_line(line: &str) -> Option<(u64, u64, u64)> {
     if !line.contains("\"type\":\"smart_http_drained\"") {
         return None;
     }

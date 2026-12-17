@@ -447,9 +447,15 @@ fn continuous_lifetime_requires_explicit_control_and_preserves_finite_attempts()
 #[test]
 fn idle_operator_stop_is_success_but_never_hides_failed_or_unresolved_work() {
     let mut summary = Summary {
-        continuous: true,
-        operator_stopped: true,
-        stopped: true,
+        run: RunFlags {
+            continuous: true,
+            operator_stopped: true,
+            ..RunFlags::default()
+        },
+        outcome: OutcomeFlags {
+            stopped: true,
+            ..OutcomeFlags::default()
+        },
         ..Default::default()
     };
     let mut output = Vec::new();
@@ -457,13 +463,13 @@ fn idle_operator_stop_is_success_but_never_hides_failed_or_unresolved_work() {
     let text = String::from_utf8(output).unwrap();
     assert!(text.contains("\"continuous\":true"));
     assert!(text.contains("\"operator_stopped\":true"));
-    summary.reconcile = true;
+    summary.outcome.reconcile = true;
     assert_eq!(finish(&mut Vec::new(), &summary, None, None).unwrap(), 1);
-    summary.reconcile = false;
-    summary.non_green = true;
+    summary.outcome.reconcile = false;
+    summary.outcome.non_green = true;
     assert_eq!(finish(&mut Vec::new(), &summary, None, None).unwrap(), 1);
-    summary.non_green = false;
-    summary.lifetime_expired = true;
+    summary.outcome.non_green = false;
+    summary.run.lifetime_expired = true;
     assert_eq!(finish(&mut Vec::new(), &summary, None, None).unwrap(), 1);
     assert_eq!(
         finish(&mut Vec::new(), &summary, Some("stop control lost"), None).unwrap(),
@@ -552,7 +558,10 @@ fn summary_preserves_nonpass_and_both_cleanup_and_operation_errors() {
         (Summary::default(), None, None, 0),
         (
             Summary {
-                non_green: true,
+                outcome: OutcomeFlags {
+                    non_green: true,
+                    ..OutcomeFlags::default()
+                },
                 ..Default::default()
             },
             None,
@@ -561,7 +570,10 @@ fn summary_preserves_nonpass_and_both_cleanup_and_operation_errors() {
         ),
         (
             Summary {
-                stopped: true,
+                outcome: OutcomeFlags {
+                    stopped: true,
+                    ..OutcomeFlags::default()
+                },
                 ..Default::default()
             },
             None,
@@ -570,7 +582,10 @@ fn summary_preserves_nonpass_and_both_cleanup_and_operation_errors() {
         ),
         (
             Summary {
-                reconcile: true,
+                outcome: OutcomeFlags {
+                    reconcile: true,
+                    ..OutcomeFlags::default()
+                },
                 ..Default::default()
             },
             None,
@@ -591,7 +606,7 @@ fn summary_preserves_nonpass_and_both_cleanup_and_operation_errors() {
             expected
         );
         let text = String::from_utf8(out).unwrap();
-        assert!(text.ends_with("\n"));
+        assert!(text.ends_with('\n'));
         if operation.is_some() {
             assert!(text.contains("operation\\nerror") || text.contains("operation\\u000aerror"));
         }
@@ -619,7 +634,7 @@ fn check_reporting_requires_explicit_opt_in_publisher_and_incarnation_together()
     let original = args();
     assert!(options(&original).unwrap().publisher.is_none());
     let complete = [
-        original.clone(),
+        original,
         vec![
             "--publish-checks".into(),
             "--principal-id".into(),
@@ -776,7 +791,10 @@ fn ancestor_check_summary_names_policy_without_implying_automatic_publication() 
         ),
     ] {
         let summary = Summary {
-            publication_enabled: enabled,
+            enabled: EnabledFlags {
+                publication: enabled,
+                ..EnabledFlags::default()
+            },
             check_source_policy: policy,
             ..Summary::default()
         };
@@ -807,11 +825,17 @@ fn publisher_is_not_parsed_from_an_option_value_or_workflow_name() {
 fn publication_decisions_and_incomplete_admission_survive_the_summary() {
     let mut output = Vec::new();
     let summary = Summary {
-        publication_enabled: true,
+        enabled: EnabledFlags {
+            publication: true,
+            ..EnabledFlags::default()
+        },
         checks_committed: 3,
         checks_refused: 1,
-        non_green: true,
-        reconcile: true,
+        outcome: OutcomeFlags {
+            non_green: true,
+            reconcile: true,
+            ..OutcomeFlags::default()
+        },
         ..Summary::default()
     };
     assert_eq!(
@@ -1012,7 +1036,7 @@ fn queue_landing_refuses_incomplete_authority_before_opening_storage() {
         let mut input = landing_args();
         let at = input.iter().position(|value| value == flag).unwrap();
         input.drain(at..at + width);
-        let expected = options(&input).err().expect(flag);
+        let expected = options(&input).expect_err(flag);
         // The public entrypoint must return the same parser refusal; opening
         // /not-opened would instead fail with an infrastructure error.
         assert_eq!(run(&input).unwrap_err(), expected, "{flag}");
@@ -1076,8 +1100,11 @@ fn landing_flags_inside_workflow_values_never_grant_target_authority() {
 #[test]
 fn waiting_or_stale_landing_observations_are_distinct_from_unresolved_publication() {
     let mut summary = Summary {
-        publication_enabled: true,
-        queue_landing_enabled: true,
+        enabled: EnabledFlags {
+            publication: true,
+            queue_landing: true,
+            ..EnabledFlags::default()
+        },
         landings_committed: 1,
         landings_previously_decided: 2,
         landings_waiting: 3,
@@ -1093,7 +1120,7 @@ fn waiting_or_stale_landing_observations_are_distinct_from_unresolved_publicatio
     assert!(text.contains("\"landings_waiting\":3"));
     assert!(text.contains("\"landings_stale\":4"));
     assert!(text.contains("\"requires_reconciliation\":false"));
-    summary.reconcile = true;
+    summary.outcome.reconcile = true;
     assert_eq!(finish(&mut Vec::new(), &summary, None, None).unwrap(), 1);
     assert_eq!(
         finish(

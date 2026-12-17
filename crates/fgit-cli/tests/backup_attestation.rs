@@ -75,7 +75,9 @@ impl Fixture {
         let bytes: Vec<_> = encoded
             .trim()
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
         fs::write(self.0.join("input.bundle"), bytes).unwrap();
@@ -146,7 +148,7 @@ impl Fixture {
         ]))
     }
 
-    fn attest(&self, export: &Value, output: &str, scratch: &str) -> Vec<String> {
+    fn attest(export: &Value, output: &str, scratch: &str) -> Vec<String> {
         strings(&[
             "backup",
             "attest",
@@ -202,7 +204,7 @@ impl Fixture {
         ])
     }
 
-    fn verify_or_restore(&self, export: &Value, operation: &str, destination: &str) -> Vec<String> {
+    fn verify_or_restore(export: &Value, operation: &str, destination: &str) -> Vec<String> {
         let mut args = strings(&[
             "backup",
             operation,
@@ -227,9 +229,10 @@ impl Fixture {
     fn assert_no_stages(&self) {
         for entry in fs::read_dir(&self.0).unwrap() {
             let name = entry.unwrap().file_name();
+            let lossy = name.to_string_lossy();
             assert!(
-                !name.to_string_lossy().starts_with(".fg-"),
-                "unsettled private stage: {name:?}"
+                !lossy.starts_with(".fg-"),
+                "unsettled private stage: {lossy}"
             );
         }
     }
@@ -284,7 +287,7 @@ fn count(value: &Value, name: &str) -> u64 {
 }
 fn replace(args: &mut [String], flag: &str, value: &str) {
     let at = args.iter().position(|arg| arg == flag).unwrap();
-    args[at + 1] = value.to_owned();
+    value.clone_into(&mut args[at + 1]);
 }
 
 #[test]
@@ -319,7 +322,7 @@ fn native_attestation_restores_source_forge_and_retained_outcomes_without_helper
         fs::remove_dir_all(fixture.0.join("node")).unwrap();
         fs::remove_file(fixture.0.join("input.bundle")).unwrap();
 
-        let args = fixture.attest(&export, "source.approval.json", "attest-scratch");
+        let args = Fixture::attest(&export, "source.approval.json", "attest-scratch");
         let signed = receipt(fixture.run(&args));
         assert_eq!(text(&signed, "type"), "repository_backup_approval_created");
         for name in [
@@ -366,13 +369,16 @@ fn native_attestation_restores_source_forge_and_retained_outcomes_without_helper
             approval
         );
 
-        let verified =
-            receipt(fixture.run(&fixture.verify_or_restore(&export, "verify", "verify-scratch")));
+        let verified = receipt(fixture.run(&Fixture::verify_or_restore(
+            &export,
+            "verify",
+            "verify-scratch",
+        )));
         assert_eq!(field(&verified, "signature_verified"), &Value::Bool(true));
         assert_eq!(field(&verified, "scratch_removed"), &Value::Bool(true));
         assert!(!fixture.0.join("verify-scratch").exists());
         let restored =
-            receipt(fixture.run(&fixture.verify_or_restore(&export, "restore", "restored")));
+            receipt(fixture.run(&Fixture::verify_or_restore(&export, "restore", "restored")));
         assert_eq!(field(&restored, "signature_verified"), &Value::Bool(true));
         assert_eq!(
             field(&restored, "reopened_and_verified"),
@@ -413,7 +419,7 @@ fn attestation_refusals_preserve_outputs_and_do_not_use_a_key_for_false_declarat
     fixture.seed("sha256");
     let export = fixture.export("sha256");
     let original = fs::read(fixture.0.join("source.fgit")).unwrap();
-    let base = fixture.attest(&export, "approval.json", "scratch");
+    let base = Fixture::attest(&export, "approval.json", "scratch");
     for (flag, value) in [
         ("--tenant-id", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ("--head-generation", "18446744073709551615"),

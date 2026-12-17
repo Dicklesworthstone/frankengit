@@ -89,11 +89,10 @@ fn options(args: &[String]) -> Result<(Options, String), String> {
             if !matches!(
                 flag.as_str(),
                 "--trusted-local" | "--ref-hex" | "--artifact-logs"
-            ) {
-                if let Some(value) = args.get(cursor) {
-                    ordinary.push(value.clone());
-                    cursor += 1;
-                }
+            ) && let Some(value) = args.get(cursor)
+            {
+                ordinary.push(value.clone());
+                cursor += 1;
             }
         }
     }

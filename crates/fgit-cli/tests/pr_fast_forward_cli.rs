@@ -91,7 +91,7 @@ fn observed(root: &Path, format: GitHashAlgorithm) -> (GitOid, bool, HeadGenerat
 fn real_cli_publishes_without_new_commit_and_recovers_identical_json_after_restart() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture(&scratch.0, format, false);
+        let f = fixture(&scratch.0, format, false);
         let args = arguments(&scratch.0, format, f.source, f.target, "cli-fast-forward");
         f.node.shutdown().unwrap();
         let first = command(&args).output().unwrap();
@@ -132,7 +132,7 @@ fn real_cli_publishes_without_new_commit_and_recovers_identical_json_after_resta
 fn real_cli_divergence_is_terminal_exit_three_and_never_falls_back() {
     for format in [GitHashAlgorithm::Sha1, GitHashAlgorithm::Sha256] {
         let scratch = Scratch::new();
-        let mut f = fixture(&scratch.0, format, true);
+        let f = fixture(&scratch.0, format, true);
         let args = arguments(&scratch.0, format, f.source, f.target, "cli-divergent");
         f.node.shutdown().unwrap();
         let first = command(&args).output().unwrap();
@@ -150,7 +150,7 @@ fn real_cli_divergence_is_terminal_exit_three_and_never_falls_back() {
 fn real_cli_does_not_turn_trusted_local_into_a_review_bypass() {
     let scratch = Scratch::new();
     let format = GitHashAlgorithm::Sha1;
-    let mut f = fixture(&scratch.0, format, false);
+    let f = fixture(&scratch.0, format, false);
     let protection = ProtectionCommand {
         expected_version: ExpectedVersion::NewStream,
         expected_epoch: PolicyEpoch::FIRST,
@@ -197,7 +197,7 @@ fn real_cli_does_not_turn_trusted_local_into_a_review_bypass() {
 fn stdout_failure_preserves_the_commit_and_the_original_retry_resolves_it() {
     let scratch = Scratch::new();
     let format = GitHashAlgorithm::Sha256;
-    let mut f = fixture(&scratch.0, format, false);
+    let f = fixture(&scratch.0, format, false);
     let args = arguments(&scratch.0, format, f.source, f.target, "cli-output-lost");
     f.node.shutdown().unwrap();
     let full = std::fs::OpenOptions::new()

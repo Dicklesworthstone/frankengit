@@ -309,7 +309,7 @@ fn supervisor_restart_under_load_crash_recovery_outcome_and_cancellation_reap() 
     assert!(ready_line.contains("\"listeners\":2"));
 
     let dispatch_1 = fs::read_to_string(&dispatch_file).unwrap();
-    let (alpha_port_1, alpha_pid_1) =
+    let (_alpha_port_1, alpha_pid_1) =
         parse_listener_from_dispatch(&dispatch_1, "acct-alpha").unwrap();
     let (beta_port_1, beta_pid_1) = parse_listener_from_dispatch(&dispatch_1, "acct-beta").unwrap();
     assert!(process_alive(alpha_pid_1));
@@ -330,7 +330,7 @@ fn supervisor_restart_under_load_crash_recovery_outcome_and_cancellation_reap() 
     let load_stop = Arc::new(AtomicBool::new(false));
     let load_stop_bg = Arc::clone(&load_stop);
     let beta_token = beta_1.token.clone();
-    let beta_route = beta_1.route.clone();
+    let beta_route = beta_1.route;
     let load_ok = Arc::new(AtomicU64::new(0));
     let load_fail = Arc::new(AtomicU64::new(0));
     let load_ok_bg = Arc::clone(&load_ok);
@@ -356,7 +356,7 @@ fn supervisor_restart_under_load_crash_recovery_outcome_and_cancellation_reap() 
         }
     });
 
-    let updated_spec = format!("{initial_spec}{}", spec_repo_line(&alpha_2),);
+    let updated_spec = format!("{initial_spec}{}", spec_repo_line(&alpha_2));
     write_private_0600(&spec_file, updated_spec.as_bytes());
     write_private_0600(&reconcile_file, b"reconcile-1\n");
 

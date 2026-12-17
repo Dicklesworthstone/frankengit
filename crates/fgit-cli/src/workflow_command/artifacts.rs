@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct Selection {
+pub struct Selection {
     workflow: Vec<u8>,
     job: String,
     output: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct InputSelection {
+pub struct InputSelection {
     workflow: Vec<u8>,
     consumer: String,
     producer: String,
@@ -20,7 +20,7 @@ pub(crate) struct InputSelection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct RetainedInputSelection {
+pub struct RetainedInputSelection {
     workflow: Vec<u8>,
     consumer: String,
     manifest: [u8; 32],
@@ -29,7 +29,7 @@ pub(crate) struct RetainedInputSelection {
     destination: Vec<u8>,
 }
 
-pub(crate) fn retained_input_selection(
+pub fn retained_input_selection(
     value: &str,
     encoded: bool,
 ) -> Result<RetainedInputSelection, String> {
@@ -70,7 +70,7 @@ pub(crate) fn retained_input_selection(
     })
 }
 
-pub(crate) fn input_selection(value: &str, encoded: bool) -> Result<InputSelection, String> {
+pub fn input_selection(value: &str, encoded: bool) -> Result<InputSelection, String> {
     let fields = value.splitn(5, ':').collect::<Vec<_>>();
     if fields.len() != 5 {
         return Err("artifact input must be workflow:consumer:producer:output:destination".into());
@@ -96,7 +96,7 @@ pub(crate) fn input_selection(value: &str, encoded: bool) -> Result<InputSelecti
 }
 
 #[derive(Debug)]
-pub(crate) struct Options {
+pub struct Options {
     root: PathBuf,
     selections: Vec<Selection>,
     capture_logs: bool,
@@ -107,7 +107,7 @@ pub(crate) struct Options {
     input_total_bytes: usize,
 }
 
-pub(crate) fn selection(value: &str, encoded: bool) -> Result<Selection, String> {
+pub fn selection(value: &str, encoded: bool) -> Result<Selection, String> {
     let mut fields = value.splitn(3, ':');
     let workflow = fields.next().ok_or("missing artifact workflow")?;
     let job = fields
@@ -146,7 +146,7 @@ pub(crate) fn selection(value: &str, encoded: bool) -> Result<Selection, String>
 }
 
 #[cfg(test)]
-pub(crate) fn options_with_inputs(
+pub fn options_with_inputs(
     flags: &BTreeMap<&str, &str>,
     selections: Vec<Selection>,
     inputs: Vec<InputSelection>,
@@ -154,7 +154,7 @@ pub(crate) fn options_with_inputs(
     options_with_retained_inputs(flags, selections, inputs, Vec::new())
 }
 
-pub(crate) fn options_with_retained_inputs(
+pub fn options_with_retained_inputs(
     flags: &BTreeMap<&str, &str>,
     mut selections: Vec<Selection>,
     mut inputs: Vec<InputSelection>,

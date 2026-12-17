@@ -1,6 +1,9 @@
 //! One explicit replay request, one fresh canonical identity and one send budget.
 use super::super::super::dispatcher;
-use super::*;
+use super::{
+    AsciiSlug, Digest, Options, WebhookDeliveryDestination, WebhookId, quote,
+    require_replay_binding, require_subscription,
+};
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DigestAlgorithm, DigestBytes};
 use fgit_node::webhook::{
@@ -28,60 +31,72 @@ impl<C: Sync + ?Sized, S: Fn() -> bool> DispatchTransport<C> for Transport<'_, S
     fn can_deliver(&self, _: u64) -> bool {
         !(self.stopped)()
     }
-    async fn deliver<'a>(
+    fn deliver<'a>(
         &'a mut self,
         _: &'a C,
         _: u64,
         request: &'a CanonicalDeliveryRequest<'_>,
         attempt: u32,
         checkpoint: &'a (dyn Fn() -> Result<(), RefusalCode> + Sync),
-    ) -> Result<(DeliveryVerdict, Vec<u8>), RefusalCode> {
-        let check = || {
-            checkpoint()?;
-            if (self.stopped)() {
-                Err(RefusalCode::CancellationInProgress)
-            } else {
-                Ok(())
-            }
-        };
-        let (verdict, body) = match self
-            .http
-            .deliver_request_with_checkpoint(request, attempt, &check)
-        {
-            Ok(v) => v,
-            Err(e) => {
-                self.error = Some(e);
-                return Err(RefusalCode::PublicationPolicyRefused);
-            }
-        };
-        let verdict = match verdict {
-            "Accepted" => DeliveryVerdict::Accepted,
-            "DuplicateSuppressed" => DeliveryVerdict::DuplicateSuppressed,
-            "TransientFailure" => DeliveryVerdict::TransientFailure,
-            "PermanentRejection" => DeliveryVerdict::PermanentRejection,
-            "AmbiguousTimeout" => DeliveryVerdict::AmbiguousTimeout,
-            _ => return Err(RefusalCode::EvidenceInvalid),
-        };
-        let evidence = format!(
-            "frankengit/http-observation/v1:{}:{}",
-            body.len(),
-            fgit_crypto::lowercase_hex(&fgit_crypto::sha256_digest(&body))
-        )
-        .into_bytes();
-        Ok((verdict, evidence))
+    ) -> impl std::future::Future<Output = Result<(DeliveryVerdict, Vec<u8>), RefusalCode>> + 'a
+    {
+        let mut ran = false;
+        std::future::poll_fn(move |_| {
+            assert!(!ran, "deliver future polled after completion");
+            ran = true;
+            let check = || {
+                checkpoint()?;
+                if (self.stopped)() {
+                    Err(RefusalCode::CancellationInProgress)
+                } else {
+                    Ok(())
+                }
+            };
+            let (verdict, body) = match self
+                .http
+                .deliver_request_with_checkpoint(request, attempt, &check)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.error = Some(e);
+                    return std::task::Poll::Ready(Err(RefusalCode::PublicationPolicyRefused));
+                }
+            };
+            let verdict = match verdict {
+                "Accepted" => DeliveryVerdict::Accepted,
+                "DuplicateSuppressed" => DeliveryVerdict::DuplicateSuppressed,
+                "TransientFailure" => DeliveryVerdict::TransientFailure,
+                "PermanentRejection" => DeliveryVerdict::PermanentRejection,
+                "AmbiguousTimeout" => DeliveryVerdict::AmbiguousTimeout,
+                _ => return std::task::Poll::Ready(Err(RefusalCode::EvidenceInvalid)),
+            };
+            let evidence = format!(
+                "frankengit/http-observation/v1:{}:{}",
+                body.len(),
+                fgit_crypto::lowercase_hex(&fgit_crypto::sha256_digest(&body))
+            )
+            .into_bytes();
+            std::task::Poll::Ready(Ok((verdict, evidence)))
+        })
     }
-    async fn probe<'a>(
+    fn probe<'a>(
         &'a mut self,
         _: &'a C,
         _: u64,
         _: &'a CanonicalDeliveryRequest<'_>,
         checkpoint: &'a (dyn Fn() -> Result<(), RefusalCode> + Sync),
-    ) -> Result<(ProbeVerdict, Vec<u8>), RefusalCode> {
-        checkpoint()?;
-        Ok((
-            ProbeVerdict::Unknown,
-            b"non-probing HTTP: replay send outcome unknown".to_vec(),
-        ))
+    ) -> impl std::future::Future<Output = Result<(ProbeVerdict, Vec<u8>), RefusalCode>> + 'a {
+        let mut ran = false;
+        std::future::poll_fn(move |_| {
+            assert!(!ran, "probe future polled after completion");
+            ran = true;
+            std::task::Poll::Ready(checkpoint().map(|()| {
+                (
+                    ProbeVerdict::Unknown,
+                    b"non-probing HTTP: replay send outcome unknown".to_vec(),
+                )
+            }))
+        })
     }
 }
 
@@ -300,7 +315,7 @@ pub(super) fn execute(
     let shutdown = node.shutdown().map_err(|e| e.to_string());
     drop(fence);
     match (operation, shutdown) {
-        (Ok(result), Ok(_)) => Ok(result),
+        (Ok(result), Ok(())) => Ok(result),
         (result, cleanup) => Err(format!(
             "canonical replay operation/shutdown incomplete; inspect retained authority state; operation={:?}; shutdown={:?}",
             result.err(),

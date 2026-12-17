@@ -76,24 +76,7 @@ pub(super) fn execute(
         Err(error) => return (Err(Failure::Refused(error.to_string())), None),
     };
     let work = |request: &NodeRequestContext| -> Result<receipt::AtomicImportDecision, Failure> {
-        let admission = if !options.mappings.is_empty() {
-            let policy = match (options.force, options.prune) {
-                (false, false) => LocalGitFetchUpdatePolicy::FastForwardOnly,
-                (true, false) => LocalGitFetchUpdatePolicy::AllowRewrites,
-                (false, true) => LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs,
-                (true, true) => LocalGitFetchUpdatePolicy::AllowRewritesAndPrune,
-            };
-            node.runtime()
-                .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
-                    request,
-                    &options.source,
-                    options.principal,
-                    &options.key,
-                    &options.mappings,
-                    policy,
-                    options.maximum_bytes,
-                ))
-        } else {
+        let admission = if options.mappings.is_empty() {
             match options.maximum_bytes {
                 None => node
                     .runtime()
@@ -113,6 +96,23 @@ pub(super) fn execute(
                     ),
                 ),
             }
+        } else {
+            let policy = match (options.force, options.prune) {
+                (false, false) => LocalGitFetchUpdatePolicy::FastForwardOnly,
+                (true, false) => LocalGitFetchUpdatePolicy::AllowRewrites,
+                (false, true) => LocalGitFetchUpdatePolicy::PruneMissingTrackingRefs,
+                (true, true) => LocalGitFetchUpdatePolicy::AllowRewritesAndPrune,
+            };
+            node.runtime()
+                .block_on(node.fetch_loose_git_directory_with_policy_durable_in(
+                    request,
+                    &options.source,
+                    options.principal,
+                    &options.key,
+                    &options.mappings,
+                    policy,
+                    options.maximum_bytes,
+                ))
         }
         .map_err(|error| failure(&error, options.maximum_bytes))?;
         // A source import is atomic. Validate its complete returned mapping,

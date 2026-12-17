@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    GitHashAlgorithm, GitOid, MAX_SYMBOL_WORK, PathBuf, RefName, RepositoryAuthorityHeadId,
+    RepositoryId, SearchLimits, SymbolKind, SymbolMatchMode, SymbolQuery, TenantId, USAGE,
+};
 use fgit_types::CANONICAL_CODEC_VERSION;
 use fgit_types::hash::{DigestAlgorithmId, DigestBytes};
 use std::collections::BTreeMap;

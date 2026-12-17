@@ -117,10 +117,7 @@ fn parse_v2_identity_fields(
     {
         return Ok(None);
     }
-    if [id_root, id_tenant, id_repo, id_format]
-        .iter()
-        .any(|field| *field == "-")
-    {
+    if [id_root, id_tenant, id_repo, id_format].contains(&"-") {
         return Err(
             "SSH repository table v2 identity fields must either all be '-' or all be specified"
                 .into(),
@@ -418,7 +415,7 @@ fn read_table_catalog(path: &Path) -> Result<ParsedCatalog, String> {
     use std::os::unix::fs::MetadataExt;
     let private = |meta: &fs::Metadata| {
         meta.is_file()
-            && meta.mode() & 0o077 == 0
+            && meta.mode().trailing_zeros() >= 6
             && meta.nlink() == 1
             && meta.len() <= MAX_TABLE_BYTES as u64
     };
@@ -495,7 +492,7 @@ fn resolve_roots(records: &mut [Record]) -> Result<(), String> {
         {
             return Err("SSH repository roots must be existing disjoint directories".into());
         }
-        record.root = root.clone();
+        record.root.clone_from(&root);
         roots.push(root);
         if let Some(id_cfg) = &mut record.identity {
             let id_root = id_cfg

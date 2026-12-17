@@ -1,5 +1,5 @@
 //! Native issue lifecycle through canonical node admission, not a CLI-owned DB.
-pub(crate) mod options;
+pub mod options;
 mod output;
 mod search;
 #[cfg(test)]

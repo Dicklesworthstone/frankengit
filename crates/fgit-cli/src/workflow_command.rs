@@ -1,7 +1,7 @@
 //! Explicit local-owner entry point for repository-bound workflow execution.
 //! Parsing never opens a repository or interprets workflow text as authority.
 
-pub(crate) mod artifacts;
+pub mod artifacts;
 mod dispatch;
 mod merge;
 mod merge_dispatch;
@@ -453,7 +453,7 @@ fn validate_path(path: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
-pub(super) fn unhex(text: &str, maximum: usize) -> Result<Vec<u8>, String> {
+pub fn unhex(text: &str, maximum: usize) -> Result<Vec<u8>, String> {
     if text.is_empty()
         || !text.len().is_multiple_of(2)
         || text.len() > maximum * 2

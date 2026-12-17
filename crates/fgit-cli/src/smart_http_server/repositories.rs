@@ -31,7 +31,7 @@ use fgit_node::{
 #[cfg(test)]
 use fgit_types::{RepositoryId, RepositoryIncarnationId, TenantId};
 
-pub(super) const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy-address>
+pub const USAGE: &str = "usage: fg serve-http <numeric-loopback-or-trusted-proxy-address>
   --trusted-local --repositories-file <absolute-private-file>
   [--trusted-proxy-profile <private-file>]
   [--allow-receive] [--allow-issues] [--allow-outcomes] [--allow-pulls] [--allow-source]
@@ -252,7 +252,7 @@ fn parse(arguments: &[String]) -> Result<Options<'_>, String> {
         )? as usize;
         let route_idle =
             Duration::from_secs(number(&flags, "--route-idle-timeout-secs", 300, 86400)?);
-        let default_opens = u64::try_from(limits.max_in_flight().min(4).max(1)).unwrap_or(1);
+        let default_opens = u64::try_from(limits.max_in_flight().clamp(1, 4)).unwrap_or(1);
         let max_opens = number(&flags, "--max-concurrent-opens", default_opens, 16)? as usize;
         Some(
             CatalogResidencyPolicy::try_new(max_resident, route_idle, max_opens)
@@ -287,7 +287,7 @@ fn read_table(path: &Path) -> Result<Vec<Record>, String> {
     use std::os::unix::fs::MetadataExt;
     let private = |meta: &fs::Metadata| {
         meta.is_file()
-            && meta.mode() & 0o077 == 0
+            && meta.mode().trailing_zeros() >= 6
             && meta.nlink() == 1
             && meta.len() <= MAX_TABLE_BYTES as u64
     };
@@ -358,7 +358,7 @@ fn resolve_roots(records: &mut [Record]) -> Result<(), String> {
         {
             return Err("HTTP repository roots must be existing disjoint directories".into());
         }
-        record.root = root.clone();
+        record.root.clone_from(&root);
         roots.push(root);
     }
     Ok(())
@@ -587,7 +587,7 @@ fn prepare_reload_catalog(
     Ok(routes)
 }
 
-pub(super) fn run(arguments: &[String]) -> Result<u8, String> {
+pub fn run(arguments: &[String]) -> Result<u8, String> {
     let options = parse(arguments)?;
     let mut records = read_table(&options.table)?;
     resolve_roots(&mut records)?;

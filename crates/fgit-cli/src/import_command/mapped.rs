@@ -73,7 +73,9 @@ fn name(value: &str, hexadecimal: bool) -> Result<RefName, String> {
         }
         value
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let digit = |byte| {
                     if byte <= b'9' {

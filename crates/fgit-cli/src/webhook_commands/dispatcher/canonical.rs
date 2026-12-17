@@ -1,7 +1,11 @@
 //! Explicit trusted-local route intent, published before actual Weak HTTP I/O.
 //! Registration files supply capabilities; the selected immutable canonical plan
 //! owns completion. Journals retain only the process fence and legacy detection.
-use super::*;
+use super::{
+    AsciiSlug, BTreeMap, Cell, Digest, Duration, Journal, Options, RepositoryIncarnationId,
+    Summary, WebhookDeliveryDestination, Write, canonical_registration, canonical_scope, hex,
+    journal_path, quote, require_subscription, scope, sha256_digest, snapshot, with_node,
+};
 use fgit_authority::IdempotencyKey;
 use fgit_crypto::{DigestAlgorithm, DigestBytes};
 use fgit_node::LoopbackReceiveSession;
@@ -51,87 +55,101 @@ where
                     < r.options.max_deliveries
             })
     }
-    async fn deliver<'a>(
+    fn deliver<'a>(
         &'a mut self,
         _cx: &'a C,
         id: u64,
         request: &'a CanonicalDeliveryRequest<'_>,
         attempt: u32,
         checkpoint: &'a (dyn Fn() -> Result<(), RefusalCode> + Sync),
-    ) -> Result<(DeliveryVerdict, Vec<u8>), RefusalCode> {
-        let operation = || -> Result<(DeliveryVerdict, Vec<u8>), String> {
-            let route = self
-                .routes
-                .iter()
-                .find(|r| r.options.id.0 == id)
-                .ok_or("route missing")?;
-            let (store, registration) = canonical_registration(&route.options)?;
-            if canonical_scope(&route.options, self.incarnation, &registration) != route.binding {
-                return Err(
-                    "canonical dispatch endpoint or policy changed; original plan retained".into(),
-                );
-            }
-            require_subscription(&registration.filter, &request.events.events)?;
-            let mut transport = WebhookDeliveryDestination::new(
-                self.destination,
-                registration,
-                route.options.policy(),
-                store.dead_letters(),
-            );
-            transport.timeout = route.options.timeout;
-            let check = || {
-                checkpoint()?;
-                if (self.stopped)().map_err(|_| RefusalCode::CancellationInProgress)? {
-                    return Err(RefusalCode::CancellationInProgress);
+    ) -> impl std::future::Future<Output = Result<(DeliveryVerdict, Vec<u8>), RefusalCode>> + 'a
+    {
+        let mut ran = false;
+        std::future::poll_fn(move |_| {
+            assert!(!ran, "deliver future polled after completion");
+            ran = true;
+            let operation = || -> Result<(DeliveryVerdict, Vec<u8>), String> {
+                let route = self
+                    .routes
+                    .iter()
+                    .find(|r| r.options.id.0 == id)
+                    .ok_or("route missing")?;
+                let (store, registration) = canonical_registration(&route.options)?;
+                if canonical_scope(&route.options, self.incarnation, &registration) != route.binding
+                {
+                    return Err(
+                        "canonical dispatch endpoint or policy changed; original plan retained"
+                            .into(),
+                    );
                 }
-                Ok(())
+                require_subscription(&registration.filter, &request.events.events)?;
+                let mut transport = WebhookDeliveryDestination::new(
+                    self.destination,
+                    registration,
+                    route.options.policy(),
+                    store.dead_letters(),
+                );
+                transport.timeout = route.options.timeout;
+                let check = || {
+                    checkpoint()?;
+                    if (self.stopped)().map_err(|_| RefusalCode::CancellationInProgress)? {
+                        return Err(RefusalCode::CancellationInProgress);
+                    }
+                    Ok(())
+                };
+                check().map_err(|e| format!("{e:?}"))?;
+                // The already-selected canonical marker is the send reservation.
+                // Never append a competing retry/acceptance authority to the journal.
+                let (verdict, bytes) =
+                    transport.deliver_request_with_checkpoint(request, attempt, &check)?;
+                let verdict = match verdict {
+                    "Accepted" => DeliveryVerdict::Accepted,
+                    "DuplicateSuppressed" => DeliveryVerdict::DuplicateSuppressed,
+                    "TransientFailure" => DeliveryVerdict::TransientFailure,
+                    "PermanentRejection" => DeliveryVerdict::PermanentRejection,
+                    "AmbiguousTimeout" => DeliveryVerdict::AmbiguousTimeout,
+                    _ => return Err("unknown HTTP observation".into()),
+                };
+                // Bind the actual bounded response without disclosing its body in
+                // canonical history. Verdict is encoded separately by the profile.
+                let evidence = format!(
+                    "frankengit/http-observation/v1:{}:{}",
+                    bytes.len(),
+                    hex(&sha256_digest(&bytes))
+                )
+                .into_bytes();
+                Ok((verdict, evidence))
             };
-            check().map_err(|e| format!("{e:?}"))?;
-            // The already-selected canonical marker is the send reservation.
-            // Never append a competing retry/acceptance authority to the journal.
-            let (verdict, bytes) =
-                transport.deliver_request_with_checkpoint(request, attempt, &check)?;
-            let verdict = match verdict {
-                "Accepted" => DeliveryVerdict::Accepted,
-                "DuplicateSuppressed" => DeliveryVerdict::DuplicateSuppressed,
-                "TransientFailure" => DeliveryVerdict::TransientFailure,
-                "PermanentRejection" => DeliveryVerdict::PermanentRejection,
-                "AmbiguousTimeout" => DeliveryVerdict::AmbiguousTimeout,
-                _ => return Err("unknown HTTP observation".into()),
-            };
-            // Bind the actual bounded response without disclosing its body in
-            // canonical history. Verdict is encoded separately by the profile.
-            let evidence = format!(
-                "frankengit/http-observation/v1:{}:{}",
-                bytes.len(),
-                hex(&sha256_digest(&bytes))
-            )
-            .into_bytes();
-            Ok((verdict, evidence))
-        };
-        *self.counts.entry((id, self.destination)).or_default() += 1;
-        match operation() {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                self.error = Some(error);
-                Err(RefusalCode::PublicationPolicyRefused)
-            }
-        }
+            *self.counts.entry((id, self.destination)).or_default() += 1;
+            std::task::Poll::Ready(match operation() {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    self.error = Some(error);
+                    Err(RefusalCode::PublicationPolicyRefused)
+                }
+            })
+        })
     }
-    async fn probe<'a>(
+    fn probe<'a>(
         &'a mut self,
         _cx: &'a C,
         _id: u64,
         _request: &'a CanonicalDeliveryRequest<'_>,
         checkpoint: &'a (dyn Fn() -> Result<(), RefusalCode> + Sync),
-    ) -> Result<(ProbeVerdict, Vec<u8>), RefusalCode> {
-        checkpoint()?;
-        // HTTP has no durable acknowledgement query. An old local observation,
-        // absence of a reply, or a recovered marker cannot prove non-delivery.
-        Ok((
-            ProbeVerdict::Unknown,
-            b"non-probing HTTP: recovered send outcome unknown".to_vec(),
-        ))
+    ) -> impl std::future::Future<Output = Result<(ProbeVerdict, Vec<u8>), RefusalCode>> + 'a {
+        let mut ran = false;
+        std::future::poll_fn(move |_| {
+            assert!(!ran, "probe future polled after completion");
+            ran = true;
+            // HTTP has no durable acknowledgement query. An old local observation,
+            // absence of a reply, or a recovered marker cannot prove non-delivery.
+            std::task::Poll::Ready(checkpoint().map(|()| {
+                (
+                    ProbeVerdict::Unknown,
+                    b"non-probing HTTP: recovered send outcome unknown".to_vec(),
+                )
+            }))
+        })
     }
 }
 

@@ -10,21 +10,21 @@ use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
-pub(crate) const FLAGS: [&str; 4] = [
+pub const FLAGS: [&str; 4] = [
     "--workflow-step-timeout-secs",
     "--workflow-run-timeout-secs",
     "--workflow-stream-bytes",
     "--workflow-total-output-bytes",
 ];
 
-pub(crate) fn is_option(flag: &str) -> bool {
+pub fn is_option(flag: &str) -> bool {
     FLAGS.contains(&flag)
 }
 
 /// Parse only this module's flags; the caller owns unknown-option and duplicate
 /// rejection while collecting its option map. Omission retains native defaults.
 #[cfg(target_os = "linux")]
-pub(crate) fn parse(flags: &BTreeMap<&str, &str>) -> Result<WorkflowLimits, String> {
+pub fn parse(flags: &BTreeMap<&str, &str>) -> Result<WorkflowLimits, String> {
     let defaults = WorkflowLimits::default();
     let limits = WorkflowLimits {
         step_timeout: Duration::from_secs(number(
@@ -133,8 +133,8 @@ mod tests {
             (FLAGS[3], "8388608"),
         ]))
         .unwrap();
-        assert_eq!(limits.step_timeout, Duration::from_secs(900));
-        assert_eq!(limits.run_timeout, Duration::from_secs(1800));
+        assert_eq!(limits.step_timeout, Duration::from_mins(15));
+        assert_eq!(limits.run_timeout, Duration::from_mins(30));
         assert_eq!(limits.stream_bytes, 1024 * 1024);
         assert_eq!(limits.total_output_bytes, 8 * 1024 * 1024);
         assert!(limits.validate().is_ok());
@@ -155,7 +155,7 @@ mod tests {
                 FLAGS[1],
                 "1200",
                 WorkflowLimits {
-                    run_timeout: Duration::from_secs(1200),
+                    run_timeout: Duration::from_mins(20),
                     ..Default::default()
                 },
             ),

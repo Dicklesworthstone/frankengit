@@ -128,7 +128,7 @@ impl Fixture {
     fn retain_payloads(&self) {
         let tenant = TenantId::from_hex(TENANT).unwrap();
         let repository = RepositoryId::from_hex(REPOSITORY).unwrap();
-        let mut node = OneNode::open_existing(
+        let node = OneNode::open_existing(
             NodeConfig::new(self.root.join("node"), tenant, repository)
                 .with_object_format(self.format),
         )
@@ -164,7 +164,9 @@ impl Drop for Fixture {
 fn oid_bytes(oid: GitOid) -> Vec<u8> {
     oid.to_string()
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
         .collect()
 }

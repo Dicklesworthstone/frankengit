@@ -14,7 +14,7 @@ use fgit_node::{ReloadSignals, TerminationSignals};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-pub(crate) struct StopFile {
+pub struct StopFile {
     path: PathBuf,
     parent: PathBuf,
     parent_metadata: fs::Metadata,
@@ -102,7 +102,7 @@ impl StopFile {
 /// The executable owns process signals; library listeners only poll an explicit
 /// callback. Install this before readiness so a supervisor cannot signal a
 /// newly announced service before its handlers exist.
-pub(crate) struct StopControl<'a> {
+pub struct StopControl<'a> {
     file: &'a StopFile,
     signals: Option<TerminationSignals>,
     announced: Cell<bool>,
@@ -185,7 +185,7 @@ fn file_stamp(meta: &fs::Metadata) -> FileStamp {
 /// updating/atomically replacing it to a new metadata stamp) triggers one
 /// reload; removing and recreating it triggers another. Non-regular entries or
 /// parent directory replacement fail closed.
-pub(crate) struct ReloadFile {
+pub struct ReloadFile {
     path: PathBuf,
     parent: PathBuf,
     parent_metadata: fs::Metadata,
@@ -274,7 +274,7 @@ impl ReloadFile {
 }
 
 /// Combines optional `--reload-file` observation and Unix SIGHUP handling.
-pub(crate) struct ReloadControl<'a> {
+pub struct ReloadControl<'a> {
     file: Option<&'a ReloadFile>,
     signals: Option<ReloadSignals>,
 }

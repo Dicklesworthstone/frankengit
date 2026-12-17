@@ -9,7 +9,7 @@ use fgit_crypto::{DigestHasher, Sha256Hasher};
 use super::filesystem::VerifiedPackSource;
 use crate::bundle::verify::local_files::StableInput;
 
-pub(super) struct FilePack<'a> {
+pub struct FilePack<'a> {
     input: &'a mut StableInput,
     offset: u64,
     length: u64,

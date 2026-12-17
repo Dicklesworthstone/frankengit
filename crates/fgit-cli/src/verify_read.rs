@@ -50,7 +50,7 @@ the route, hex reference/path, and head pin; oversize URLs refuse before connect
 Exit 0: verified and written; 2: typed refusal or output failure.";
 
 #[derive(Debug)]
-pub(super) struct Error {
+pub struct Error {
     pub(super) kind: &'static str,
     pub(super) detail: String,
     verified: bool,
@@ -78,7 +78,7 @@ impl Error {
         }
     }
 }
-pub(super) fn error_json(error: &Error) -> String {
+pub fn error_json(error: &Error) -> String {
     format!(
         "{{\"type\":\"verified_read_error\",\"schema_version\":1,\"verified\":{},\"output_state\":{},\"code\":{},\"error\":{}}}",
         error.verified,
@@ -88,7 +88,7 @@ pub(super) fn error_json(error: &Error) -> String {
     )
 }
 
-pub(super) fn run(arguments: &[String]) -> Result<(), Error> {
+pub fn run(arguments: &[String]) -> Result<(), Error> {
     if arguments == ["--help"] {
         return writeln!(std::io::stdout().lock(), "{USAGE}")
             .map_err(|error| Error::new("output_failed", error.to_string()));
@@ -221,7 +221,7 @@ fn output_checkpoint(live: &dyn Fn() -> bool, state: &'static str) -> Result<(),
     }
 }
 
-pub(super) fn read_regular(
+pub fn read_regular(
     path: &Path,
     maximum: usize,
     kind: &'static str,
@@ -245,7 +245,7 @@ pub(super) fn read_regular(
     bytes
         .try_reserve_exact(opened.len() as usize)
         .map_err(|_| Error::new(kind, "cannot reserve bounded regular file"))?;
-    let mut chunk = [0; 64 * 1024];
+    let mut chunk = vec![0_u8; 64 * 1024];
     loop {
         if Instant::now() >= deadline {
             return Err(Error::new(
@@ -339,10 +339,10 @@ fn token(path: &Path, deadline: Instant) -> Result<String, Error> {
         .map_err(|_| Error::new("credential_file", "invalid token encoding"))
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-pub(super) fn head_token(head: RepositoryAuthorityHeadId) -> String {
+pub fn head_token(head: RepositoryAuthorityHeadId) -> String {
     let id = head.as_internal_object_id();
     format!(
         "alg:{}:{}",

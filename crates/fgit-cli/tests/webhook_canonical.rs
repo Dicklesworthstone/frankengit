@@ -263,7 +263,7 @@ impl Receiver {
                     match listener.accept() {
                         Ok((s, _)) => break s,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5))
+                            thread::sleep(Duration::from_millis(5));
                         }
                         Err(e) => return Err(e.to_string()),
                     }
@@ -317,7 +317,7 @@ impl Receiver {
                         write!(stream,"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").map_err(|e|e.to_string())?;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5))
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(e) => return Err(e.to_string()),
                 }

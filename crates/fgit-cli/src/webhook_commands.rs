@@ -50,7 +50,7 @@ obligation. Replay contacts the receiver; diagnostic dead letters are retained.
 Exit 0: acceptance observed; 1: transient failure; 2: refusal; 3: outcome unknown.
 See docs/WEBHOOK_OPERATOR_DELIVERY.md for the supported operator profile.";
 
-pub(super) fn run(args: &[String]) -> Result<u8, String> {
+pub fn run(args: &[String]) -> Result<u8, String> {
     if args.is_empty() || args == ["--help"] {
         println!("{USAGE}");
         return Ok(0);
@@ -83,7 +83,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
         }
     };
     let mut bytes = Vec::with_capacity(raw.len() / 2);
-    for (idx, chunk) in raw.chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
         let pos = idx * 2;
         let hi = decode_nibble(chunk[0], pos)?;
         let lo = decode_nibble(chunk[1], pos + 1)?;

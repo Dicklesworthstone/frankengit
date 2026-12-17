@@ -32,10 +32,10 @@ impl Drop for Scratch {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn key() -> AsciiSlug {
+const fn key() -> AsciiSlug {
     AsciiSlug::from_static("delivery-one")
 }
-fn payload() -> [u8; 32] {
+const fn payload() -> [u8; 32] {
     [5; 32]
 }
 
@@ -717,8 +717,8 @@ fn checkpoint_checks_count_floor_order_completeness_and_state_not_only_checksums
         vec![a.clone(), "checkpoint\t2\t100".into()],
         vec![a.clone(), "checkpoint\t1\t99".into()],
         vec![a.clone(), a.clone(), "checkpoint\t2\t100".into()],
-        vec![b.clone(), a.clone(), "checkpoint\t2\t100".into()],
-        vec!["checkpoint\t0\t0".into(), a.clone()],
+        vec![b, a.clone(), "checkpoint\t2\t100".into()],
+        vec!["checkpoint\t0\t0".into(), a],
         vec!["checkpoint\t0\t0".into(), "checkpoint\t0\t0".into()],
     ] {
         let bytes = framed(

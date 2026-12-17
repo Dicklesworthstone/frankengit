@@ -256,35 +256,55 @@ fn render_profile(
             })
             .collect::<Vec<_>>()
             .join(",");
-        out.push_str(&format!(
-            "{{\"document_id\":{},\"path_hex\":{},\"blob\":{},\"content_bytes\":{},{}\"spans\":[{}]}}",
-            quote(&hit.document_id.to_string()), quote(&hex(&hit.path)),
-            quote(&hit.blob.to_string()), hit.content_bytes,
-            ranking.map(|report| {
-                let score = report.scores[ordinal];
-                format!("\"matched_terms\":{},\"rarity_q16\":{},", score.matched_terms, quote(&score.rarity_q16.to_string()))
-            }).unwrap_or_default(), spans,
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"document_id\":{},\"path_hex\":{},\"blob\":{},\"content_bytes\":{},{}\"spans\":[{}]}}",
+                quote(&hit.document_id.to_string()),
+                quote(&hex(&hit.path)),
+                quote(&hit.blob.to_string()),
+                hit.content_bytes,
+                ranking
+                    .map(|report| {
+                        let score = report.scores[ordinal];
+                        format!(
+                            "\"matched_terms\":{},\"rarity_q16\":{},",
+                            score.matched_terms,
+                            quote(&score.rarity_q16.to_string())
+                        )
+                    })
+                    .unwrap_or_default(),
+                spans,
+            ),
+        );
         if out.len() > MAX_OUTPUT_BYTES {
             return Err("indexed search JSON exceeds its output budget".into());
         }
     }
     out.push(']');
     if !index.coverage_complete {
-        out.push_str(&format!(
-            ",\"index_profile\":{},\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{},\"omissions\":[",
-            quote(index.query.token_profile().omission_profile()), index.omissions.len(), omitted_bytes,
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                ",\"index_profile\":{},\"coverage_complete\":false,\"omitted_files\":{},\"omitted_source_bytes\":{},\"omissions\":[",
+                quote(index.query.token_profile().omission_profile()),
+                index.omissions.len(),
+                omitted_bytes,
+            ),
+        );
         for (ordinal, omission) in index.omissions.iter().enumerate() {
-            out.push_str(&format!(
-                "{}{{\"path_hex\":{},\"blob\":{},\"source_bytes\":{},\"reason\":{},\"limit\":{}}}",
-                if ordinal == 0 { "" } else { "," },
-                quote(&hex(&omission.path)),
-                quote(&omission.blob.to_string()),
-                omission.source_bytes,
-                quote(omission.reason.as_str()),
-                omission.limit,
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "{}{{\"path_hex\":{},\"blob\":{},\"source_bytes\":{},\"reason\":{},\"limit\":{}}}",
+                    if ordinal == 0 { "" } else { "," },
+                    quote(&hex(&omission.path)),
+                    quote(&omission.blob.to_string()),
+                    omission.source_bytes,
+                    quote(omission.reason.as_str()),
+                    omission.limit,
+                ),
+            );
             if out.len() > MAX_OUTPUT_BYTES {
                 return Err("indexed search JSON exceeds its output budget".into());
             }

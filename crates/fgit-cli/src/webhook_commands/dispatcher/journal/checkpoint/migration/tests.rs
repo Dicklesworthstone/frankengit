@@ -28,7 +28,7 @@ impl Drop for Scratch {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-fn key(name: &'static str) -> AsciiSlug {
+const fn key(name: &'static str) -> AsciiSlug {
     AsciiSlug::from_static(name)
 }
 
@@ -297,7 +297,7 @@ fn torn_corrupt_and_checksum_valid_illegal_legacy_records_refuse() {
         }
         assert!(legacy(&bytes[..end]).is_err(), "torn prefix {end}");
     }
-    let mut corrupt = bytes.clone();
+    let mut corrupt = bytes;
     corrupt[120] ^= 1;
     assert!(legacy(&corrupt).is_err());
     for rows in [

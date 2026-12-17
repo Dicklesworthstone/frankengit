@@ -3,7 +3,15 @@
 //! These are operator-selected routes, not a new canonical subscription or
 //! settlement mechanism. Each route retains the single-worker journal identity.
 
-use super::*;
+use super::{
+    AsciiSlug, Cell, Duration, Journal, Options, Summary, TerminationSignals, Write, emit,
+    journal_path, now_millis, number, quote, registration, scope, snapshot, stop_file,
+};
+#[cfg(test)]
+use super::{
+    BTreeMap, GitHashAlgorithm, HeadGeneration, NodeConfig, OneNode, PathBuf, RepositoryId,
+    SsrfPolicy, TenantId, WebhookId, WebhookRegistration, WebhookRetrySchedule, WebhookStore,
+};
 use std::collections::BTreeSet;
 
 const MAX_ROUTES: usize = 32;
@@ -144,7 +152,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     )
 }
 
-fn merge(total: &mut Summary, route: Summary) {
+const fn merge(total: &mut Summary, route: Summary) {
     total.considered += route.considered;
     total.attempts += route.attempts;
     total.accepted += route.accepted;

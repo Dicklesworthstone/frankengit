@@ -1,5 +1,8 @@
 //! CLI selection and reporting for recent byte-exact message matches.
-use super::*;
+use super::{
+    BTreeMap, FirstParentMessageOptions, FirstParentMessagePage, GitHashAlgorithm, HistoryLimits,
+    Options, Query, RefName, RepositoryAuthorityHeadId, append, header, hex, quote, records, size,
+};
 use fgit_forge::history::first_parent::message::{
     DEFAULT_MESSAGE_SCAN_LIMIT, FirstParentMessageCursor,
 };
@@ -21,13 +24,12 @@ pub(super) fn parse(
         .map(|value| FirstParentMessageCursor::decode(value))
         .transpose()
         .map_err(|err| err.to_string())?;
-    if let Some(cursor) = &cursor {
-        if cursor.position.reference != *reference
+    if let Some(cursor) = &cursor
+        && (cursor.position.reference != *reference
             || cursor.position.tip.algorithm() != format
-            || head.is_some_and(|head| head != cursor.position.source_head)
-        {
-            return Err("first-parent message cursor source mismatch".into());
-        }
+            || head.is_some_and(|head| head != cursor.position.source_head))
+    {
+        return Err("first-parent message cursor source mismatch".into());
     }
     let scan_limit = flags
         .get("--scan-limit")

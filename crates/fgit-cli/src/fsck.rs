@@ -166,7 +166,7 @@ fn positive(text: &str, maximum: u64, field: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{field} must be in 1..={maximum}"))
 }
 
-pub(super) fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
+pub fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
     let (algorithm, digest) = text
         .strip_prefix("alg:")
         .and_then(|value| value.split_once(':'))
@@ -209,7 +209,7 @@ pub(super) fn parse_head(text: &str) -> Result<RepositoryAuthorityHeadId, String
     ))
 }
 
-pub(super) fn head_token(head: RepositoryAuthorityHeadId) -> String {
+pub fn head_token(head: RepositoryAuthorityHeadId) -> String {
     let id = head.as_internal_object_id();
     let digest = id
         .digest()
@@ -463,7 +463,7 @@ fn graph_receipt(options: &Options, report: &Report) -> Result<String, String> {
     }
 }
 
-pub(super) struct AuditEvidenceInput<'a> {
+pub struct AuditEvidenceInput<'a> {
     pub(super) claim_id: &'static str,
     pub(super) claim_scope: &'static str,
     pub(super) tenant: TenantId,
@@ -475,7 +475,7 @@ pub(super) struct AuditEvidenceInput<'a> {
     pub(super) exact_window: &'a str,
 }
 
-pub(super) fn audit_evidence_receipt(
+pub fn audit_evidence_receipt(
     input: &AuditEvidenceInput<'_>,
 ) -> Result<(ClaimRank, EvidenceRecordId), String> {
     let claim_id =
@@ -495,7 +495,7 @@ pub(super) fn audit_evidence_receipt(
         EvidenceText::parse(field, value).map_err(|error| error.to_string())
     };
     let head_internal = input.head.as_internal_object_id();
-    let head_digest = Digest::new(head_internal.algorithm(), head_internal.digest().clone());
+    let head_digest = Digest::new(head_internal.algorithm(), head_internal.digest());
     let mut closure_preimage = b"frankengit/audit-closure-root/v1\0".to_vec();
     closure_preimage.extend_from_slice(input.closure_root.as_bytes());
     let closure_digest = Digest::new(

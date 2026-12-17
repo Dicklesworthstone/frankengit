@@ -536,7 +536,7 @@ mod export_tests {
                                 DigestAlgorithmId::try_new(2).unwrap(),
                                 CANONICAL_CODEC_VERSION,
                                 DigestBytes::try_new(&[7; 32]).unwrap(),
-                            )
+                            );
                         }
                         1 => changed.source_commit = oid("13"),
                         2 => changed.object_id = oid("57"),
@@ -559,10 +559,10 @@ mod export_tests {
                                 DigestAlgorithmId::try_new(2).unwrap(),
                                 CANONICAL_CODEC_VERSION,
                                 DigestBytes::try_new(&[7; 32]).unwrap(),
-                            )
+                            );
                         }
                         _ => {
-                            changed.repository_id =
+                            changed.repository_id =;
                                 fgit_types::RepositoryId::from_hex(&"03".repeat(16)).unwrap()
                         }
                     }

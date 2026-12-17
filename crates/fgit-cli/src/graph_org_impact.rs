@@ -370,11 +370,9 @@ fn emit_outcome(
             let fence_str = match exec_outcome.authority_fence() {
                 fgit_node::org_impact::ArchitectureAdvisoryFence::AdvisoryOnly => "advisory_only",
             };
-            match exec_outcome {
+            let json = match exec_outcome {
                 OrgImpactExecutionOutcome::Explained(report) => {
-                    let json = render_completed_json(&report, fence_str, latency_samples);
-                    writeln!(std::io::stdout().lock(), "{json}").map_err(|e| e.to_string())?;
-                    Ok(0)
+                    render_completed_json(&report, fence_str, latency_samples)
                 }
                 OrgImpactExecutionOutcome::SeedNotDisclosable { counters, witness } => {
                     let mut out = String::new();
@@ -392,10 +390,11 @@ fn emit_outcome(
                     }
                     out.push('}');
                     let _ = bound_repositories;
-                    writeln!(std::io::stdout().lock(), "{out}").map_err(|e| e.to_string())?;
-                    Ok(0)
+                    out
                 }
-            }
+            };
+            writeln!(std::io::stdout().lock(), "{json}").map_err(|e| e.to_string())?;
+            Ok(0)
         }
         NodeOrgImpactOutcome::Paused {
             bundle,
@@ -942,7 +941,7 @@ fn parse_sha256_digest(hex: &str) -> Result<Digest, String> {
         ));
     }
     let mut arr = [0_u8; 32];
-    for (idx, chunk) in raw.chunks_exact(2).enumerate() {
+    for (idx, chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0])?;
         let lo = hex_nibble(chunk[1])?;
         arr[idx] = (hi << 4) | lo;
@@ -1032,7 +1031,7 @@ fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(usize::try_from(opened.len()).unwrap_or(0))
         .map_err(|_| format!("cannot allocate buffer for checkpoint {}", path.display()))?;
-    let mut chunk = [0_u8; 64 * 1024];
+    let mut chunk = vec![0_u8; 64 * 1024];
     loop {
         if Instant::now() >= deadline {
             return Err(format!(

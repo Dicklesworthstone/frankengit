@@ -24,7 +24,7 @@ pub(super) fn parse(arguments: &[String]) -> Result<Options, Error> {
         return Err(Error::new("invalid_arguments", USAGE));
     }
     let mut fields = BTreeMap::new();
-    for pair in arguments.chunks_exact(2) {
+    for pair in arguments.as_chunks::<2>().0.iter() {
         if !matches!(pair[0].as_str(), "--input" | "--trusted-head" | "--stream")
             || pair[1].is_empty()
             || fields.insert(pair[0].as_str(), pair[1].as_str()).is_some()

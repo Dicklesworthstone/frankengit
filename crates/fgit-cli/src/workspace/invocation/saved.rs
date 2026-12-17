@@ -58,7 +58,7 @@ impl Invocation {
         for value in [
             b"failed".as_slice(),
             &self.request_id,
-            error[..end].as_bytes(),
+            &error.as_bytes()[..end],
         ] {
             fields.push(value).map_err(|e| e.to_string())?;
         }

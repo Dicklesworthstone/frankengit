@@ -1,5 +1,11 @@
 //! Explicit ref leases and prerequisite-scoped offline synchronization.
-use super::*;
+#[cfg(test)]
+use super::GitHashAlgorithm;
+use super::{
+    IdempotencyKey, LoopbackReceiveSession, MAX_BUNDLE_BYTES, NodeConfig, OneNode, Options,
+    TerminalOutcome, TxId, Write, describe, finish_import, key_bytes, publish_new_bundle, quote,
+    read_bundle, require_absent,
+};
 
 mod file_backed;
 use fgit_types::{GitOid, RefName};

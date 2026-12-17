@@ -103,18 +103,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 );
             }
             "--max-selected-objects" => {
-                query.max_selected_objects = positive(value, 1_000_000, flag)? as usize
+                query.max_selected_objects = positive(value, 1_000_000, flag)? as usize;
             }
             "--max-lfs-objects" => {
-                query.max_lfs_objects = positive(value, 1_000_000, flag)? as usize
+                query.max_lfs_objects = positive(value, 1_000_000, flag)? as usize;
             }
             "--max-findings" => query.max_findings = positive(value, 1_000, flag)? as usize,
             "--max-native-bytes" => {
-                query.max_native_payload_bytes = positive(value, MAX_BYTES, flag)?
+                query.max_native_payload_bytes = positive(value, MAX_BYTES, flag)?;
             }
             "--max-object-bytes" => object_bytes = positive(value, MAX_BYTES, flag)?,
             "--max-lfs-object-bytes" => {
-                query.max_lfs_object_bytes = positive(value, MAX_OBJECT_BYTES, flag)?
+                query.max_lfs_object_bytes = positive(value, MAX_OBJECT_BYTES, flag)?;
             }
             "--max-lfs-bytes" => query.max_lfs_payload_bytes = positive(value, MAX_BYTES, flag)?,
             "--timeout-secs" => query.timeout = Duration::from_secs(positive(value, 3600, flag)?),

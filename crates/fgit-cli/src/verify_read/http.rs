@@ -121,7 +121,7 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, E
     body.try_reserve_exact(length)
         .map_err(|_| Error::new("resource_limit", "cannot reserve bounded proof frame"))?;
     body.extend_from_slice(suffix);
-    let mut chunk = [0; 64 * 1024];
+    let mut chunk = vec![0_u8; 64 * 1024];
     while body.len() < length {
         let wanted = (length - body.len()).min(chunk.len());
         let read = read(stream, &mut chunk[..wanted], deadline)?;

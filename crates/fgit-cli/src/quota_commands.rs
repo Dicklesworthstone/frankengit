@@ -23,7 +23,7 @@ usage:
   fg quota repair-ledger --state-dir <dir>
   fg quota daily --state-dir <dir> [--date YYYY-MM-DD]";
 
-pub(crate) fn run(args: &[String]) -> Result<u8, String> {
+pub fn run(args: &[String]) -> Result<u8, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(USAGE.to_owned());
     };
@@ -41,11 +41,13 @@ pub(crate) fn run(args: &[String]) -> Result<u8, String> {
     }
 }
 
+type ParsedQuotaFlags = (BTreeMap<String, String>, BTreeMap<String, bool>);
+
 fn parse_flags(
     args: &[String],
     allowed_value: &[&str],
     allowed_bool: &[&str],
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, bool>), String> {
+) -> Result<ParsedQuotaFlags, String> {
     let mut values = BTreeMap::new();
     let mut bools = BTreeMap::new();
     let mut idx = 0;

@@ -33,7 +33,7 @@ fn head(text: &str) -> Result<RepositoryAuthorityHeadId, String> {
     if fields.len() != 6 || fields[0] != "head" || fields[1] != "alg" || fields[3] != "codec" {
         return Err("expected exact source_head token from fg bisect".into());
     }
-    let algorithm = DigestAlgorithmId::try_new(positive(fields[2], u16::MAX as u64)? as u16)
+    let algorithm = DigestAlgorithmId::try_new(positive(fields[2], u16::u64::from(MAX))? as u16)
         .map_err(|e| e.to_string())?;
     let (major, minor) = fields[4].split_once('.').ok_or("invalid codec version")?;
     let number = |s: &str| {

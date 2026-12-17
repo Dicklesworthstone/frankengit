@@ -107,7 +107,7 @@ fn all_snapshot_and_range_options_fit_with_a_complete_workflow_selector() {
 fn workflow_option_order_does_not_change_the_typed_query() {
     let args = workflow_args(GitHashAlgorithm::Sha256, "timed_out");
     let expected = parse(&args).unwrap().query;
-    let pairs: Vec<_> = args[4..].chunks_exact(2).collect();
+    let pairs: Vec<_> = args[4..].as_chunks::<2>().0.iter().collect();
     for rotation in 0..pairs.len() {
         let mut reordered = args[..3].to_vec();
         for pair in pairs.iter().cycle().skip(rotation).take(pairs.len()) {
@@ -180,7 +180,7 @@ fn malformed_workflow_coordinates_are_refused_before_repository_access() {
         (
             "--check-ref",
             vec![
-                "".into(),
+                String::new(),
                 "main".into(),
                 "refs/tags/v1".into(),
                 "refs/heads/".into(),
@@ -193,7 +193,7 @@ fn malformed_workflow_coordinates_are_refused_before_repository_access() {
         (
             "--check-commit",
             vec![
-                "".into(),
+                String::new(),
                 "0".repeat(40),
                 "0".repeat(64),
                 "A".repeat(40),
@@ -205,7 +205,7 @@ fn malformed_workflow_coordinates_are_refused_before_repository_access() {
         (
             "--check-publisher",
             vec![
-                "".into(),
+                String::new(),
                 "12".repeat(32),
                 "1".repeat(31),
                 "A".repeat(32),
@@ -216,7 +216,7 @@ fn malformed_workflow_coordinates_are_refused_before_repository_access() {
         (
             "--check-graph",
             vec![
-                "".into(),
+                String::new(),
                 "12".repeat(16),
                 "1".repeat(63),
                 "A".repeat(64),
@@ -227,7 +227,7 @@ fn malformed_workflow_coordinates_are_refused_before_repository_access() {
         (
             "--check-job",
             vec![
-                "".into(),
+                String::new(),
                 "line\nbreak".into(),
                 "tab\tjob".into(),
                 "nul\0job".into(),
@@ -240,7 +240,7 @@ fn malformed_workflow_coordinates_are_refused_before_repository_access() {
         (
             "--check-conclusion",
             vec![
-                "".into(),
+                String::new(),
                 "SUCCESS".into(),
                 "passed".into(),
                 "skipped".into(),

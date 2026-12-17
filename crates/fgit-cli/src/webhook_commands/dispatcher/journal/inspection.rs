@@ -48,7 +48,7 @@ pub(in super::super) struct Inspection {
 fn unknown(entry: &Entry) -> bool {
     entry.state != State::Accepted && (entry.uncertain || entry.state == State::InFlight)
 }
-fn exhausted(entry: &Entry, max_attempts: u32) -> bool {
+const fn exhausted(entry: &Entry, max_attempts: u32) -> bool {
     !matches!(entry.state, State::Accepted | State::Rejected) && entry.attempt >= max_attempts
 }
 

@@ -56,7 +56,7 @@ fn report() -> data::Report {
         complete: true,
         coverage_complete: true,
         omissions: Vec::new(),
-        generation: generation.as_internal_object_id().clone(),
+        generation: generation.as_internal_object_id(),
         generation_number: u64::MAX,
         indexed_files: 4,
         indexed_declarations: 17,
@@ -85,7 +85,7 @@ fn minimum_checkpoint_and_index_budget_are_explicit_and_bounded() {
     let floor = options.minimum.as_ref().unwrap();
     assert_eq!(floor.authority_generation.get(), u64::MAX);
     assert_eq!(
-        token(&floor.generation_id.as_internal_object_id()),
+        token(floor.generation_id.as_internal_object_id()),
         token(&report.generation)
     );
     assert_eq!(options.maximum_payload_bytes, 2048);

@@ -233,10 +233,9 @@ pub fn run(args: &[String], mode: Mode) -> Result<u8, String> {
     )
 }
 
-fn flags(
-    args: &[String],
-    mode: Mode,
-) -> Result<(Scope, BTreeMap<&str, &str>, Vec<PrincipalId>), String> {
+type ParsedReviewFlags<'a> = (Scope, BTreeMap<&'a str, &'a str>, Vec<PrincipalId>);
+
+fn flags(args: &[String], mode: Mode) -> Result<ParsedReviewFlags<'_>, String> {
     if args.len() < 4 {
         return Err(USAGE.into());
     }

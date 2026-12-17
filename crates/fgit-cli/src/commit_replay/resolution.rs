@@ -286,7 +286,10 @@ pub(super) fn decorate_receipt(
     }
     let mut output = receipt.replacen(PREFIX, "{\"type\":\"commit_replay_resolution\"", 1);
     output.pop();
-    output.push_str(&format!(",\"resolutions\":[{}]}}", rows.join(",")));
+    let _ = std::fmt::Write::write_fmt(
+        &mut output,
+        format_args!(",\"resolutions\":[{}]}}", rows.join(",")),
+    );
     if output.len() > 4 * 1024 * 1024 {
         return Err("resolution receipt exceeds output bound".into());
     }

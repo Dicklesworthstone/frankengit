@@ -1,7 +1,7 @@
 //! Real command composition from a native approval to catalog and repaired bytes.
 use super::*;
 
-pub(super) fn recovery_arguments(
+pub fn recovery_arguments(
     export: &Value,
     operation: &str,
     input: &str,

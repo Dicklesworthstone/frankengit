@@ -33,10 +33,10 @@ fn owned_rebase_controller_retains_queue_scope_and_separate_publication_roles() 
         for landing in [false, true] {
             let options = parse_server(&arguments(format, landing)).unwrap();
             assert!(
-                !options.allow_receive
-                    && !options.allow_pulls
-                    && !options.allow_queues
-                    && !options.allow_queue_landings
+                !options.services.receive()
+                    && !options.services.pulls()
+                    && !options.services.queues()
+                    && !options.services.queue_landings()
             );
             let service = options.workflow_service.unwrap();
             assert_eq!(service.merge_queue(), Some(7));

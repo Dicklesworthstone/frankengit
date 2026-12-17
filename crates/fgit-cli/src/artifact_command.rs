@@ -34,7 +34,7 @@ Default 64 MiB; maximum 512 MiB and one hour. Argument refusals create no namesp
 Exit 0: completed; 2: refused; 3: local publication uncertain; 4: completed but output
 failed. Inspect/retry the original identity; never rerun a producing job to recover.";
 
-pub(super) fn run(args: &[String]) -> u8 {
+pub fn run(args: &[String]) -> u8 {
     let out = &mut std::io::stdout().lock();
     let err = &mut std::io::stderr().lock();
     if args == ["--help"] {

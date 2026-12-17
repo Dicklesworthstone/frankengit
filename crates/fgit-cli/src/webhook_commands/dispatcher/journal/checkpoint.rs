@@ -179,7 +179,7 @@ pub(super) fn private_slot(path: &Path) -> Result<Option<std::fs::Metadata>, Str
         Ok(meta)
             if meta.is_file()
                 && meta.nlink() == 1
-                && meta.permissions().mode() & 0o077 == 0
+                && meta.permissions().mode().trailing_zeros() >= 6
                 && meta.len() <= MAX_BYTES =>
         {
             Ok(Some(meta))
@@ -399,7 +399,7 @@ pub(super) fn replace(
                     selected = Some((file, Temporary(path)));
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("cannot stage dispatch checkpoint: {e}")),
             }
         }

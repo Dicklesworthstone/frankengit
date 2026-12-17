@@ -1,5 +1,10 @@
 //! Explicit current-source reads of persisted declaration tables, never a scan fallback.
-use super::*;
+#[cfg(test)]
+use super::{GitHashAlgorithm, RefName, RepositoryAuthorityHeadId, RepositoryId, TenantId};
+use super::{
+    MAX_OUTPUT_BYTES, NodeConfig, OneNode, PROFILE, SymbolMatchMode, Write, append_matches,
+    head_token, hex, options, quote, write_report,
+};
 use fgit_forge::source_symbols::index as data;
 use fgit_node::source_retrieval::current_index::GenerationActivation;
 use fgit_types::{CANONICAL_CODEC_VERSION, GenerationId, HeadGeneration, InternalObjectId};
@@ -196,7 +201,7 @@ fn source_json(source: &data::Source) -> String {
         quote(&source.head.to_string()),
         quote(&head_token(source.head)),
         quote(&source.rcr.to_string()),
-        quote(&token(&source.rcr.as_internal_object_id())),
+        quote(&token(source.rcr.as_internal_object_id())),
         quote(&hex(source.forge.bytes().as_bytes())),
         source.forge.algorithm().code_point(),
         quote(&source.commit.to_string()),
@@ -276,19 +281,32 @@ fn render(
         quote(&report.work_units.to_string()),
     );
     if !report.coverage_complete {
-        out.push_str(&format!(
-            ",\"coverage_complete\":false,\"coverage_scope\":\"recorded-rust-files\",\"omitted_files\":{},\"omitted_source_bytes\":{},\"omissions\":[",
-            report.omissions.len(), omitted_bytes,
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                ",\"coverage_complete\":false,\"coverage_scope\":\"recorded-rust-files\",\"omitted_files\":{},\"omitted_source_bytes\":{},\"omissions\":[",
+                report.omissions.len(),
+                omitted_bytes,
+            ),
+        );
         for (index, omission) in report.omissions.iter().enumerate() {
-            out.push_str(&format!(
-                "{}{{\"path_hex\":{},\"blob\":{},\"source_bytes\":{},\"reason\":{},\"byte_offset\":{},\"limit\":{}}}",
-                if index == 0 { "" } else { "," },
-                quote(&hex(&omission.path)), quote(&omission.blob.to_string()),
-                omission.source_bytes, quote(omission.reason.as_str()),
-                omission.byte_offset.map_or_else(|| "null".into(), |n| n.to_string()),
-                omission.limit.map_or_else(|| "null".into(), |n| n.to_string()),
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "{}{{\"path_hex\":{},\"blob\":{},\"source_bytes\":{},\"reason\":{},\"byte_offset\":{},\"limit\":{}}}",
+                    if index == 0 { "" } else { "," },
+                    quote(&hex(&omission.path)),
+                    quote(&omission.blob.to_string()),
+                    omission.source_bytes,
+                    quote(omission.reason.as_str()),
+                    omission
+                        .byte_offset
+                        .map_or_else(|| "null".into(), |n| n.to_string()),
+                    omission
+                        .limit
+                        .map_or_else(|| "null".into(), |n| n.to_string()),
+                ),
+            );
             if out.len() > MAX_OUTPUT_BYTES {
                 return Err("indexed symbol JSON exceeds its output budget".into());
             }

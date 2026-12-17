@@ -68,7 +68,7 @@ pub(super) struct Options {
     pub(super) canonical_principal: Option<fgit_types::PrincipalId>,
 }
 impl Options {
-    pub(super) fn policy(&self) -> SsrfPolicy {
+    pub(super) const fn policy(&self) -> SsrfPolicy {
         if self.permissive {
             SsrfPolicy::PERMISSIVE_FOR_TESTS
         } else {
@@ -257,8 +257,8 @@ fn with_node<T>(
         .bring_into_service_at_current_head()
         .map(|_| ())
         .map_err(|e| e.to_string())
-        .and_then(|_| operation(&node));
-    let cleanup = node.shutdown().map(|_| ());
+        .and_then(|()| operation(&node));
+    let cleanup = node.shutdown().map(|()| ());
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (result, cleanup) => Err(format!(
@@ -320,8 +320,8 @@ pub(super) fn canonical_registration(
     }
     let schedule = registration.retry_schedule;
     if !(2..=16).contains(&schedule.max_attempts)
-        || schedule.initial_delay > Duration::from_secs(86400)
-        || schedule.max_delay > Duration::from_secs(86400)
+        || schedule.initial_delay > Duration::from_hours(24)
+        || schedule.max_delay > Duration::from_hours(24)
         || schedule.initial_delay > schedule.max_delay
     {
         return Err(
@@ -431,18 +431,16 @@ struct Summary {
     stopped: bool,
 }
 impl Summary {
-    fn exit_code(&self) -> u8 {
+    const fn exit_code(&self) -> u8 {
         if self.unknown > 0 {
             3
         } else if self.rejected > 0 {
             2
-        } else if self.pending > 0 || self.stopped {
-            1
         } else {
-            0
+            u8::from(self.pending > 0 || self.stopped)
         }
     }
-    fn count_plan(&mut self, plan: Plan) {
+    const fn count_plan(&mut self, plan: Plan) {
         match plan {
             Plan::Settled {
                 state: State::Accepted,

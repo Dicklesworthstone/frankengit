@@ -13,7 +13,7 @@ use fgit_types::{GitHashAlgorithm, GitOid, PrincipalId, RefName};
 mod rebase_tests;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Options {
+pub struct Options {
     pub(crate) reference: RefName,
     pub(crate) principal: PrincipalId,
     preparation: Preparation,
@@ -34,7 +34,7 @@ enum Preparation {
     },
 }
 
-pub(crate) fn is_option(name: &str) -> bool {
+pub fn is_option(name: &str) -> bool {
     matches!(
         name,
         "--merge-candidate-ref"
@@ -51,7 +51,7 @@ pub(crate) fn is_option(name: &str) -> bool {
     )
 }
 
-pub(crate) fn server_option(name: &str) -> Option<&'static str> {
+pub fn server_option(name: &str) -> Option<&'static str> {
     Some(match name {
         "--workflow-merge-candidate-ref" | "--workflow-merge-candidate-ref-prefix" => {
             "--merge-candidate-ref"
@@ -74,7 +74,7 @@ pub(crate) fn server_option(name: &str) -> Option<&'static str> {
 
 /// The map contains only normalized merge option names. Both callers consume
 /// each option and its value together before calling this pure parser.
-pub(crate) fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, String> {
+pub fn parse(fields: &BTreeMap<&str, &str>) -> Result<Option<Options>, String> {
     if fields.is_empty() {
         return Ok(None);
     }
@@ -215,7 +215,9 @@ fn decode_ref(value: &str) -> Result<Vec<u8>, String> {
     }
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let text = std::str::from_utf8(pair).map_err(|_| "invalid ref hex")?;
             u8::from_str_radix(text, 16).map_err(|_| "invalid ref hex".to_owned())
