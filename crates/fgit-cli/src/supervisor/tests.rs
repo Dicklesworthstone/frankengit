@@ -657,3 +657,25 @@ fn supervisor_run_config_parses_validates_and_renders_residency_flags() {
         );
     }
 }
+
+#[test]
+fn supervisor_spec_reader_enforces_size_bound_and_refuses_symlinks() {
+    let scratch = ScratchDir::new("bounded-spec-read");
+    let ok_path = scratch.path().join("placement.spec");
+    fs::write(&ok_path, "frankengit-supervisor-spec-v1\n").unwrap();
+    assert_eq!(
+        super::runtime::read_bounded_spec_file(&ok_path).unwrap(),
+        "frankengit-supervisor-spec-v1\n"
+    );
+
+    let oversized = scratch.path().join("huge.spec");
+    fs::write(&oversized, vec![b'x'; super::placement::MAX_SPEC_BYTES + 1]).unwrap();
+    assert!(super::runtime::read_bounded_spec_file(&oversized).is_err());
+
+    #[cfg(unix)]
+    {
+        let link = scratch.path().join("link.spec");
+        std::os::unix::fs::symlink(&ok_path, &link).unwrap();
+        assert!(super::runtime::read_bounded_spec_file(&link).is_err());
+    }
+}

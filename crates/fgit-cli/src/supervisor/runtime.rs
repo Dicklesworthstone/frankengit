@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -26,7 +26,9 @@ use super::limits::{
     apply_child_rlimits, is_process_alive, read_process_rss_bytes, send_sighup, send_sigkill,
     send_sigterm,
 };
-use super::placement::{ListenerPlan, OsResourceLimits, PlacementPlan, SupervisorSpec};
+use super::placement::{
+    ListenerPlan, MAX_SPEC_BYTES, OsResourceLimits, PlacementPlan, SupervisorSpec,
+};
 use super::{SupervisorLogRecord, emit_supervisor_log};
 use crate::service_stop::{ReloadControl, ReloadFile, StopControl, StopFile};
 
@@ -241,8 +243,7 @@ impl SupervisorRuntime {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot prepare dispatch parent dir: {e}"))?;
         }
-        let spec_text = fs::read_to_string(&config.spec_path)
-            .map_err(|e| format!("cannot read spec {}: {e}", config.spec_path.display()))?;
+        let spec_text = read_bounded_spec_file(&config.spec_path)?;
         let spec = SupervisorSpec::parse_text(&spec_text).map_err(|e| {
             emit_supervisor_log(&SupervisorLogRecord::refused(
                 "",
@@ -451,8 +452,7 @@ impl SupervisorRuntime {
 
     /// Re-read `config.spec_path` and reconcile changes against running listeners.
     pub fn reconcile_from_disk(&mut self) -> Result<ReconcileReport, String> {
-        let text = fs::read_to_string(&self.config.spec_path)
-            .map_err(|e| format!("cannot read spec {}: {e}", self.config.spec_path.display()))?;
+        let text = read_bounded_spec_file(&self.config.spec_path)?;
         let next_spec = SupervisorSpec::parse_text(&text).map_err(|e| {
             emit_supervisor_log(&SupervisorLogRecord::refused(
                 "",
@@ -1015,4 +1015,12 @@ fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
     let rest = &line[start..];
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse::<u64>().ok()
+}
+
+pub(super) fn read_bounded_spec_file(path: &Path) -> Result<String, String> {
+    let bytes =
+        fgit_node::bounded_file::read_regular_bytes(path, MAX_SPEC_BYTES, "supervisor spec")
+            .map_err(|e| format!("cannot read spec {}: {e}", path.display()))?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("cannot decode spec {} as UTF-8: {e}", path.display()))
 }
