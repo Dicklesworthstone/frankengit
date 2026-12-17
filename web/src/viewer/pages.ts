@@ -133,10 +133,10 @@ function linkIds(r: Repo, escaped: string) {
  * link to their commits (the commit page).
  */
 function subjectHtml(r: Repo, subject: string, href?: string) {
-  const parts = subject.split(/(#\d{1,6}\b)/);
+  const parts = subject.split(/(#[1-9]\d{0,15}\b)/);
   return parts
     .map((part) => {
-      const m = part.match(/^#(\d{1,6})$/);
+      const m = part.match(/^#([1-9]\d{0,15})$/);
       const kind = m && r.numbers.get(Number(m[1]));
       if (kind) return `<a href="${r.base}/${kind}/${m![1]}">${escape(part)}</a>`;
       if (!part) return "";
@@ -147,7 +147,7 @@ function subjectHtml(r: Repo, subject: string, href?: string) {
 
 /** A commit message body as HTML: escaped, with its commit ids and #numbers linked. */
 function messageHtml(r: Repo, body: string) {
-  return linkIds(r, escape(body)).replace(/(?<![&\w])#(\d{1,6})\b/g, (whole, n: string) => {
+  return linkIds(r, escape(body)).replace(/(?<![&\w])#([1-9]\d{0,15})\b/g, (whole, n: string) => {
     const kind = r.numbers.get(Number(n));
     return kind ? `<a href="${r.base}/${kind}/${n}">${whole}</a>` : whole;
   });
@@ -160,7 +160,7 @@ const MARKDOWN = /\.(md|markdown|mdown)$/i;
 export function pageSources(r: Repo) {
   const digest = (...fields: unknown[]) => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
   // Markdown resolves relative paths and images against the tip, and #numbers against the forge.
-  const markdownLinks = digest(r.tip.oid, [...r.numbers]);
+  const markdownLinks = digest("record-links-v2", r.tip.oid, [...r.numbers]);
   return {
     blob(entry: TreeEntry) {
       const last = r.commits.get(r.last.get(entry.path) ?? r.tip.oid) ?? r.tip;
@@ -645,6 +645,7 @@ function stateIcon(kind: "issues" | "pulls", state: string) {
 export interface ListItem {
   number: number;
   title: string;
+  mergeOnly?: boolean;
   state: string;
   labels: string[];
   comments: number;
@@ -663,7 +664,9 @@ export function recordList(r: Repo, kind: "issues" | "pulls", items: ListItem[],
       const when = isoSeconds(it.prov?.createdAt);
       const labels = it.labels.map(labelPill).join(" ");
       const comments = it.comments ? `<span class="side meta" title="${plural(it.comments, "comment")}">${ICON.comment}${grouped(it.comments)}</span>` : "";
-      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" href="${r.base}/${kind}/${it.number}">${escape(it.title)}</a> ${labels}<div class="sub">#${it.number} opened${when ? ` ${date(when)}` : ""} by ${who.html}${it.prov ? ` · <span class="imported">imported from GitHub</span>` : ""}</div></div>${comments}</li>`;
+      const attribution = it.mergeOnly ? "Merged without a pull request" :
+        `#${it.number} opened${when ? ` ${date(when)}` : ""} by ${who.html}${it.prov ? ` · <span class="imported">imported from GitHub</span>` : ""}`;
+      return `<li>${stateIcon(kind, it.state)}<div class="main"><a class="title" href="${r.base}/${kind}/${it.number}">${escape(it.title)}</a> ${labels}<div class="sub">${attribution}</div></div>${comments}</li>`;
     })
     .join("");
   const empty = `<div class="box"><p class="note">${state === "open" ? `No open ${noun}s.` : `No closed ${noun}s.`}${kind === "pulls" && !counts.open && !counts.closed ? " This repository has no pull requests on the forge yet." : ""}</p></div>`;
@@ -727,6 +730,19 @@ export function issuePage(r: Repo, h: IssueHistory): Fragment {
 
 export function pullPage(r: Repo, h: PullHistory, commits: Commit[], files: FileDiff[] | undefined): Fragment {
   const p = h.pull;
+  if (p.merge_only && p.merge) {
+    const m = p.merge;
+    const ref = (name: string | null, hex: string) => `<code>${escape(name === null ? `hex ${hex}` : branchName(name))}</code>`;
+    const oid = (id: string) => r.commits.has(id) ? shaLink(r, id) : `<code>${escape(id)}</code>`;
+    const title = `Merge receipt #${p.number}`;
+    return {
+      title, tab: "pulls",
+      html: `<div class="ihead"><h1>${title}</h1><div class="sub"><span class="state merged">${ICON.merged}Merged</span>
+        <span>${ref(m.source_ref, m.source_ref_hex)} into ${ref(m.target_ref, m.target_ref_hex)} as ${oid(m.merge_commit)}</span></div></div>
+        <p class="note">The forge recorded this merge without a pull request.</p>
+        <ul class="rows box"><li>Source tip ${oid(m.source_tip)}</li><li>Previous target ${oid(m.target_tip_before)}</li><li>Merge base ${oid(m.base_tip)}</li></ul>`,
+    };
+  }
   const d = p.data;
   const seen = pullRecords(r, h);
   const imp = pullImport(r, h, seen);

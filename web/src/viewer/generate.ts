@@ -262,7 +262,7 @@ let chrome: Chrome;
     step(`last change found for ${last.size} paths`);
   }
 
-  const [issueData, pullData] = await Promise.all([forgeIssues(forge, snapshotHead), forgePulls(forge, snapshotHead)]);
+  const [issueData, pullData] = await Promise.all([forgeIssues(forge, snapshotHead), forgePulls(forge, snapshotHead, format)]);
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
   const numbers = new Map<number, "issues" | "pulls">();
@@ -574,7 +574,8 @@ let chrome: Chrome;
     "pulls",
     pullData.pulls.map((h) => ({
       number: h.pull.number,
-      title: h.pull.data?.title ?? `Pull request ${h.pull.number}`,
+      title: h.pull.data?.title ?? `Merge receipt #${h.pull.number}`,
+      mergeOnly: h.pull.merge_only,
       state: h.pull.state,
       labels: h.pull.labels,
       comments: pullCommentCount(repo, h),

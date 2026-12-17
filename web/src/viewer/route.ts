@@ -110,7 +110,10 @@ function parse(rest: string, query: URLSearchParams, chrome: Chrome, base: strin
         const n = pageNumber(query);
         return n ? { kind: "page", page: `${head}/${state}/${n}`, immutable: false } : { kind: "missing", why: "That is not a page number." };
       }
-      if (segs.length === 2 && /^[1-9][0-9]{0,8}$/.test(segs[1]!)) return { kind: "page", page: `${head}/${segs[1]}`, immutable: false };
+      const number = segs[1] ?? "";
+      if (segs.length === 2 && /^[1-9][0-9]{0,15}$/.test(number) && Number.isSafeInteger(Number(number))) {
+        return { kind: "page", page: `${head}/${number}`, immutable: false };
+      }
       break;
     }
     case "_files.json":

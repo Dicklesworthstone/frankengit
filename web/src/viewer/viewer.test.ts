@@ -35,7 +35,7 @@ import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from ".
 import { commitPage, diffSection, pageSources, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { Store } from "./store";
-import { date, type FileDiff } from "./render";
+import { date, type FileDiff, markdown } from "./render";
 import { viewer } from "./route";
 import {
   checkPublicRepositoryVisibility,
@@ -137,6 +137,15 @@ function repo(ids: string[], importer?: string): Repo {
 const A = "abc1234" + "0".repeat(33);
 const B = "abc1299" + "0".repeat(33);
 const C = "def5678" + "1".repeat(33);
+const receipt = {
+  number: 14, version: 1, state: "merged", data: null, merge_only: true, labels: [],
+  opened_by: null, last_metadata_actor: null,
+  merge: {
+    object_format: "sha1", source_tip: A, target_tip_before: B, base_tip: "d".repeat(40), merge_commit: C,
+    source_ref: "refs/heads/feat&fix", source_ref_hex: strToHex("refs/heads/feat&fix"),
+    target_ref: "refs/heads/main", target_ref_hex: strToHex("refs/heads/main"),
+  },
+};
 
 describe("resolveCommit", () => {
   const r = repo([A, B, C]);
@@ -182,6 +191,23 @@ describe("commit message links", () => {
     const html = commitPage(r, commit(C, "<script>alert(1)</script> & more"), []).html;
     expect(html).not.toContain("<script>alert");
     expect(html).toContain("&lt;script&gt;");
+  });
+  test("links preserve exact record numbers in subjects, bodies and Markdown", () => {
+    const many = repo([A]);
+    const n = Number.MAX_SAFE_INTEGER;
+    many.numbers.set(n, "pulls");
+    many.numbers.set(1000000000, "issues");
+    const subject = `See #${n} and #1000000000, not #07 or #9007199254740992`;
+    const ctx = { base: many.base, branch: many.branch, dir: "", lookup: () => undefined, numbers: (v: number) => many.numbers.get(v) };
+    const linked = { ...commit(A, subject), subject };
+    const page = commitPage(many, linked, []).html;
+    for (const path of [`pulls/${n}`, "issues/1000000000"]) {
+      const href = `href="/forge/demo/${path}"`;
+      expect(page.split(href)).toHaveLength(3);
+      expect(markdown(subject, ctx)).toContain(href);
+    }
+    expect(page + markdown(subject, ctx)).not.toMatch(/(?:issues|pulls)\/(?:07|9007199254740992)"/);
+    expect(pageSources(many).commit(linked)).not.toBe(pageSources(r).commit(linked));
   });
 });
 
@@ -243,7 +269,14 @@ function pull(comments: PullComment[], openedBy = "importer"): PullHistory {
       number: 9,
       version: comments.length + 2,
       state: "closed",
-      data: { source_ref: "refs/heads/import/github/pr-9/head", target_ref: "refs/heads/import/github/pr-9/base", source_tip: B, target_tip: A, title: "Fix the thing", body: "Original description" },
+      merge_only: false,
+      last_metadata_actor: openedBy,
+      data: {
+        object_format: "sha1",
+        source_ref: "refs/heads/import/github/pr-9/head", target_ref: "refs/heads/import/github/pr-9/base",
+        source_ref_hex: strToHex("refs/heads/import/github/pr-9/head"), target_ref_hex: strToHex("refs/heads/import/github/pr-9/base"),
+        source_tip: B, target_tip: A, title: "Fix the thing", body: "Original description",
+      },
       opened_by: openedBy,
       merge: null,
       labels: [],
@@ -837,7 +870,8 @@ describe("native Forge Source API viewer client", () => {
   test("issue and pull pages and details stay on the tree head and reject inconsistent continuations", async () => {
     const head = "alg:1:" + "a".repeat(64);
     const seen: URL[] = [];
-    let fault: "none" | "moved" | "absent" | "stalled" | "missing" | "wrong-number" = "none";
+    let fault = "none";
+    const versions = Array.from({ length: 101 }, (_, i) => i + 1);
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -849,34 +883,153 @@ describe("native Forge Source API viewer client", () => {
         const cursor = Number(url.searchParams.get("after") ?? url.searchParams.get("after_version"));
         const snapshot_token = !list && cursor && fault === "moved" ? "other" : head;
         if (list) {
-          const rows = cursor ? [] : [{ number: 3, version: 2 }];
+          const limit = Number(url.searchParams.get("limit"));
+          if (limit > 50) return Response.json({ code: "resource_limit" }, { status: 413 });
+          const record = { number: 3, version: 101 };
+          const native = { ...pull([]).pull, number: 3, merge_only: false };
           return Response.json({
-            snapshot_token: cursor && fault === "missing" ? undefined : head,
-            next_after: cursor ? null : 3,
-            ...(url.pathname.endsWith("issues") ? { issues: rows } : { pull_requests: rows }),
+            snapshot_token: fault === "missing" ? undefined : head, object_format: "sha1",
+            after: cursor, limit, next_after: null,
+            ...(url.pathname.endsWith("issues") ? { issues: [record] } : { pull_requests: [native] }),
           });
         }
-        const next = cursor && fault !== "stalled" ? null : 1;
+        const next = (cursor && fault !== "stalled") || fault === "truncated" ? null : 100;
         const number = fault === "wrong-number" ? 4 : 3;
-        const item = { version: cursor + 1, actor: "reader" };
-        const common = { snapshot_token, found: fault !== "absent" };
+        const items = versions.slice(cursor, cursor + 100).map(version => ({
+          version: cursor && fault === "repeated" ? 100 : version, actor: "reader", body: "message",
+        }));
+        const common = { snapshot_token, found: fault !== "absent", limit: 100 };
+        const after = fault === "cursor" ? 2 : cursor;
+        if (fault === "drift" && cursor) items.push({ version: 102, actor: "reader", body: "another head" });
         return url.pathname.endsWith("comments")
-          ? Response.json({ ...common, number, comments: [item], next_after: next })
-          : Response.json({ ...common, issue: { number, version: 2 }, events: [item], next_after_version: next });
+          ? Response.json({ ...common, number, comments: items, next_after: next, after,
+              complete: fault === "complete" || next === null, discussion_version: fault === "drift" && cursor ? 102 : 101 })
+          : Response.json({ ...common, issue: { number, version: 101 }, events: items, after_version: after, next_after_version: next });
       },
     });
     try {
       const forge = { url: server.url.origin, token: "" };
-      expect((await issues(forge, head)).issues[0]!.events.map(e => e.version)).toEqual([1, 2]);
-      expect((await pulls(forge, head)).pulls[0]!.comments.map(e => e.version)).toEqual([1, 2]);
+      expect((await issues(forge, head)).issues[0]!.events.map(e => e.version)).toEqual(versions);
+      expect((await pulls(forge, head)).pulls[0]!.comments.map(e => e.version)).toEqual(versions);
       expect(seen.map(u => u.searchParams.get("expected_head"))).toEqual(Array(8).fill(head));
+      expect(seen.map(u => u.searchParams.get("limit"))).toEqual(["100", "50", "100", "100", "100", "50", "100", "100"]);
       for (const read of [issues, pulls]) {
-        for (fault of ["moved", "absent", "stalled", "missing", "wrong-number"] as const) {
+        for (fault of ["moved", "absent", "stalled", "missing", "wrong-number", "truncated", "repeated", "cursor"]) {
           seen.length = 0;
           await expect(read(forge, head)).rejects.toThrow(/snapshot|continuation|detail/);
           expect(seen.length).toBeLessThanOrEqual(4);
         }
       }
+      for (fault of ["complete", "drift"]) {
+        seen.length = 0;
+        await expect(pulls(forge, head)).rejects.toThrow(/continuation|detail/);
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("a smaller reply retries the exact list continuation until one row or an unrelated refusal", async () => {
+    const snapshot_token = "alg:1:" + "c".repeat(64);
+    const attempts: [number, number][] = [];
+    let fault = "";
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        const after = Number(url.searchParams.get("after"));
+        const limit = Number(url.searchParams.get("limit"));
+        attempts.push([after, limit]);
+        if (attempts.length > 8 || url.searchParams.get("expected_head") !== snapshot_token) return new Response(null, { status: 400 });
+        if (after && (limit > 1 || fault === "single")) {
+          return Response.json({ code: fault === "other" ? "other_limit" : "resource_limit" }, { status: 413 });
+        }
+        const rows = Array.from({ length: limit }, (_, i) => ({ ...receipt, number: after + i + 1 }));
+        return Response.json({
+          snapshot_token: after && fault === "missing" ? undefined : snapshot_token, object_format: "sha1",
+          after, limit, next_after: after ? null : 100, issues: rows, pull_requests: rows,
+        });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const result = await pulls(forge, snapshot_token);
+      expect(result.pulls.map(row => row.pull.number)).toEqual(Array.from({ length: 101 }, (_, i) => i + 1));
+      const windows: [number, number][] = [[0, 100], [100, 100], [100, 50], [100, 25], [100, 12], [100, 6], [100, 3], [100, 1]];
+      expect(attempts).toEqual(windows);
+      for (const read of [issues, pulls]) {
+        for (fault of ["single", "other", "missing"]) {
+          attempts.length = 0;
+          await expect(read(forge, snapshot_token)).rejects.toThrow(fault === "missing" ? /snapshot/ : /413/);
+          expect(attempts).toEqual(fault === "other" ? windows.slice(0, 2) : windows);
+        }
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("only explicit merge receipts lack conversations, including across a full numeric page", async () => {
+    const snapshot_token = "alg:1:" + "a".repeat(64);
+    let fault = "";
+    const paths: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        paths.push(url.pathname);
+        if (paths.length > 6 || url.searchParams.get("expected_head") !== snapshot_token) return new Response(null, { status: 400 });
+        const after = Number(url.searchParams.get("after"));
+        const limit = Number(url.searchParams.get("limit"));
+        const page = { snapshot_token, after, limit, next_after: null, object_format: "sha1" };
+        if (url.pathname === "/api/v1/pulls") {
+          if (!after) {
+            const rows = Array.from({ length: 100 }, (_, n) => ({ ...receipt, number: 2 * (n + 1) }));
+            if (fault === "duplicate") rows[4] = rows[3]!;
+            return Response.json({ ...page, pull_requests: rows, next_after: fault === "skip" ? 201 : 200 });
+          }
+          if (after !== 200) return new Response(null, { status: 400 });
+          const { source_ref, source_ref_hex, target_ref, target_ref_hex } = receipt.merge;
+          const data = { ...pull([]).pull.data!, source_ref, source_ref_hex, target_ref, target_ref_hex, source_tip: A, target_tip: B };
+          const merged = { ...receipt, number: 201, opened_by: "Ada", version: 2, data, merge_only: false };
+          const closed = { ...pull([]).pull, number: 202, merge_only: false };
+          const bytes = { ...receipt.merge, source_ref: null, source_ref_hex: strToHex("refs/heads/") + "ff" };
+          const last = { ...receipt, number: 203, merge: bytes };
+          if (fault === "splice") merged.data.target_tip = A;
+          const changes: Record<string, object> = {
+            marker: { merge_only: false }, missing: { merge_only: undefined }, opener: { opened_by: "Ada" },
+            state: { state: "open" }, absent: { merge: null }, metadata: { data }, invalid: { merge: { ...bytes, merge_commit: "bad" } },
+            cross: { merge: { ...bytes, object_format: "sha256" } }, ref: { merge: { ...bytes, target_ref: "spliced" } },
+            unsafe: { number: 2 ** 53 }, rewind: { number: 200 },
+          };
+          return Response.json({ ...page, pull_requests: [merged, closed, { ...last, ...changes[fault] }] });
+        }
+        const number = Number(url.pathname.split("/")[4]);
+        if (fault === "hidden" || (number !== 201 && number !== 202)) return new Response(null, { status: 404 });
+        const comments = number === 201 ? [{ version: 1, actor: "reader", body: "After merge" }] : [];
+        return Response.json({ ...page, found: true, number, discussion_version: comments.length, complete: true, comments });
+      },
+    });
+    try {
+      const forge = { url: server.url.origin, token: "" };
+      const rows = (await pulls(forge, snapshot_token)).pulls;
+      expect(rows.length).toBe(103);
+      expect(paths).toEqual(["/api/v1/pulls", "/api/v1/pulls", "/api/v1/pulls/201/comments", "/api/v1/pulls/202/comments"]);
+      expect(rows[100]!.comments[0]!.body).toBe("After merge");
+      expect(rows[101]!.comments).toEqual([]);
+      const html = pullPage(repo([A, B]), rows[102]!, [], undefined).html;
+      expect(html).toContain("Merge receipt");
+      expect(html).toContain(receipt.merge.merge_commit);
+      expect(html).not.toContain(`href="/forge/demo/commit/${C}"`);
+      expect(html).toContain(strToHex("refs/heads/") + "ff");
+      for (fault of ["duplicate", "skip", "marker", "missing", "opener", "state", "absent", "metadata", "invalid", "cross", "ref", "unsafe", "rewind", "splice"]) {
+        paths.length = 0;
+        await expect(pulls(forge, snapshot_token)).rejects.toThrow("Invalid forge page");
+        expect(paths.length).toBeLessThanOrEqual(2);
+      }
+      paths.length = 0;
+      fault = "hidden";
+      await expect(pulls(forge, snapshot_token)).rejects.toThrow(/201\/comments: 404/);
     } finally {
       server.stop(true);
     }
@@ -1217,12 +1370,14 @@ describe("native Forge Source API viewer client", () => {
         }
         if (p === "/api/v1/issues" || p === "/api/v1/pulls") {
           listingHeads.push(u.searchParams.get("expected_head"));
-          const rows = p.endsWith("issues") ? { issues: issueVisible ? [issue] : [] } : { pull_requests: [] };
-          return Response.json({ snapshot_token: p === moved ? "changed" : snap, next_after: null, ...rows });
+          const merge = { ...receipt.merge, merge_commit: tipOid };
+          const rows = p.endsWith("issues") ? { issues: issueVisible ? [issue] : [] }
+            : { pull_requests: [{ ...receipt, number: Number.MAX_SAFE_INTEGER, merge, merge_only: fault !== "receipt" }] };
+          return Response.json({ snapshot_token: p === moved ? "changed" : snap, object_format: "sha1", after: 0, limit: 100, next_after: null, ...rows });
         }
         if (p === "/api/v1/issues/7" && issueVisible) {
           return Response.json({
-            snapshot_token: snap, issue, found: true, next_after_version: null,
+            snapshot_token: snap, issue, found: true, after_version: 0, limit: 100, next_after_version: null,
             events: [{ version: 1, actor: "Ada", action: { name: "open", body: issue.body } }],
           });
         }
@@ -1419,7 +1574,17 @@ describe("native Forge Source API viewer client", () => {
       }
       expect(listingHeads).toEqual([snap, snap, snap, snap]);
       const original = readFileSync(join(nativeOut, chromeName));
-      for (fault of ["bytes", "replacement", "commit", "tree"]) {
+      const receiptPath = `pulls/${Number.MAX_SAFE_INTEGER}`;
+      const receiptHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, receiptPath)))));
+      const closedHtml = html(nativeOut, hash(address(frame, hash(await pageKey(scope, "pulls/closed/1")))));
+      for (const fragment of [receiptHtml, closedHtml]) {
+        expect(fragment).toContain("Merge receipt");
+        expect(fragment).not.toMatch(/opened by|wants to merge|No description provided|badge">author/);
+      }
+      expect(receiptHtml).toContain("feat&amp;fix");
+      expect(receiptHtml).toContain(`href="/forge/demo/commit/${tipOid}"`);
+      expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
+      for (fault of ["bytes", "replacement", "commit", "tree", "receipt"]) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode, fault).not.toBe(0);
         expect(refused.stderr).toContain("Invalid forge page");
@@ -1467,6 +1632,13 @@ describe("native Forge Source API viewer client", () => {
         return { status: response!.status, text: await response!.text() };
       };
       const later = JSON.parse(readFileSync(join(nativeOut, chromeName), "utf8"));
+      const merged = await read(later, receiptPath);
+      expect(merged.status).toBe(200);
+      expect(merged.text).toContain(`Merge receipt #${Number.MAX_SAFE_INTEGER}`);
+      expect((await read(frame, receiptPath)).text).toContain(receiptHtml);
+      for (const path of ["pulls/09007199254740991", "pulls/9007199254740992", "issues/07"]) {
+        expect((await read(later, path)).status).toBe(404);
+      }
       const fresh = await read(later, "issues/7");
       expect(fresh.status).toBe(200);
       expect(fresh.text).toContain("Newly opened");
@@ -2630,8 +2802,8 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
             { status: 200, headers: { "content-type": "application/x-git-upload-pack-advertisement" } },
           );
         }
-        if (p === "/api/v1/issues") return Response.json({ snapshot_token: snap, next_after: null, issues: [] });
-        if (p === "/api/v1/pulls") return Response.json({ snapshot_token: snap, next_after: null, pull_requests: [] });
+        if (p === "/api/v1/issues") return Response.json({ snapshot_token: snap, after: 0, limit: 100, next_after: null, issues: [] });
+        if (p === "/api/v1/pulls") return Response.json({ snapshot_token: snap, object_format: "sha1", after: 0, limit: 100, next_after: null, pull_requests: [] });
         const form = new URLSearchParams(await req.text());
         if (p === "/api/v1/source/whole-tree") {
           return Response.json({

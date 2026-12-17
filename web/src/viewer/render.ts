@@ -371,7 +371,7 @@ export function markdown(src: string, ctx?: LinkContext): string {
 /** Links #123 to an issue or pull request of this repository when one exists. */
 function references(html: string, ctx: LinkContext | undefined) {
   if (!ctx?.numbers) return html;
-  return html.replace(/(^|[\s(\[])#(\d{1,6})\b/g, (all, before: string, digits: string) => {
+  return html.replace(/(^|[\s(\[])#([1-9]\d{0,15})\b/g, (all, before: string, digits: string) => {
     const kind = ctx.numbers!(Number(digits));
     return kind ? `${before}<a href="${ctx.base}/${kind}/${digits}">#${digits}</a>` : all;
   });

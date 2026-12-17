@@ -125,26 +125,68 @@ function continuation(next: string | null, seen: Set<string>): string {
   return next;
 }
 
+interface PageWindow {
+  after: number;
+  limit: number;
+  next: number | null;
+}
+
 async function numberedPages<T>(
   forge: Forge,
   path: string,
   head: string,
-  rows: (page: T) => void,
+  rows: (page: T, window: PageWindow) => void,
   cursor: "after" | "after_version" = "after",
 ) {
-  const query = new URLSearchParams({ limit: "100", expected_head: head });
+  const query = new URLSearchParams({ expected_head: head });
+  let limit = 100;
   let after = 0;
   for (;;) {
+    query.set("limit", String(limit));
     if (after || cursor === "after_version") query.set(cursor, String(after));
     const r = await get(forge, `${path}?${query}`);
     const body = await r.text();
-    if (!r.ok) throw new ForgeHttpError(path, r.status, body);
-    const page = snapshotJson<T & { next_after?: number | null; next_after_version?: number | null }>(body, head);
-    rows(page);
+    if (!r.ok) {
+      const error = new ForgeHttpError(path, r.status, body);
+      // Retry a bounded JSON reply at the same head and cursor with fewer rows.
+      if (r.status === 413 && error.code === "resource_limit" && limit > 1) {
+        limit = Math.floor(limit / 2);
+        continue;
+      }
+      throw error;
+    }
+    const page = snapshotJson<T & {
+      after?: number; after_version?: number; limit: number; next_after?: number | null; next_after_version?: number | null;
+    }>(body, head);
     const next = cursor === "after" ? page.next_after : page.next_after_version;
+    if (page[cursor] !== after || page.limit !== limit ||
+        next === undefined || (next !== null && (!Number.isSafeInteger(next) || next <= after))) {
+      throw new ForgePageError("invalid numeric continuation");
+    }
+    rows(page, { after, limit, next });
     if (next === null) return;
-    if (next === undefined || !Number.isSafeInteger(next) || next <= after) throw new ForgePageError("invalid numeric continuation");
     after = next;
+  }
+}
+
+// Public lists can have gaps (including hidden records). Event versions cannot.
+function checkList(rows: readonly { number: number; version: number }[], { after, limit, next }: PageWindow) {
+  if (!Array.isArray(rows) || rows.length > limit) throw new ForgePageError("invalid list length");
+  let last = after;
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.number) || row.number <= last || !Number.isSafeInteger(row.version) || row.version < 1) {
+      throw new ForgePageError("invalid list coordinates");
+    }
+    last = row.number;
+  }
+  if (next !== null && (rows.length !== limit || next !== last)) throw new ForgePageError("invalid list continuation");
+}
+
+function checkHistory(rows: readonly { version: number }[], high: number, { after, limit, next }: PageWindow) {
+  if (!Number.isSafeInteger(high) || high < after || !Array.isArray(rows) ||
+      rows.length !== Math.min(high - after, limit) || rows.some((row, i) => row?.version !== after + i + 1) ||
+      next !== (high - after > limit ? after + limit : null)) {
+    throw new ForgePageError("inconsistent detail continuation");
   }
 }
 
@@ -219,17 +261,19 @@ export interface IssueHistory {
 /** Every issue at one forge snapshot, ascending by number, with its full event history. */
 export async function issues(forge: Forge, snapshot: string): Promise<{ snapshot: string; issues: IssueHistory[] }> {
   const all: IssueRecord[] = [];
-  await numberedPages<{ issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, page => {
+  await numberedPages<{ issues: IssueRecord[] }>(forge, "/api/v1/issues", snapshot, (page, window) => {
+    checkList(page.issues, window);
     all.push(...page.issues);
   });
   const out: IssueHistory[] = [];
   for (const issue of all) {
     const events: IssueEvent[] = [];
     await numberedPages<{ found: boolean; events: IssueEvent[]; issue: IssueRecord }>(
-      forge, `/api/v1/issues/${issue.number}`, snapshot, page => {
+      forge, `/api/v1/issues/${issue.number}`, snapshot, (page, window) => {
         if (page.found !== true || page.issue?.number !== issue.number || page.issue.version !== issue.version) {
           throw new ForgePageError("missing or mismatched issue detail");
         }
+        checkHistory(page.events, issue.version, window);
         events.push(...page.events);
       }, "after_version",
     );
@@ -242,7 +286,12 @@ export interface PullRecord {
   number: number;
   version: number;
   state: "open" | "closed" | "merged";
+  merge_only: boolean;
+  last_metadata_actor: string | null;
   data: {
+    object_format: ObjectFormat;
+    source_ref_hex: string;
+    target_ref_hex: string;
     source_ref: string | null;
     target_ref: string | null;
     source_tip: string;
@@ -251,7 +300,11 @@ export interface PullRecord {
     body: string;
   } | null;
   opened_by: string | null;
-  merge: null | { source_tip: string; target_tip_before: string; base_tip: string; merge_commit: string; target_ref: string | null };
+  merge: null | {
+    object_format: ObjectFormat;
+    source_tip: string; target_tip_before: string; base_tip: string; merge_commit: string;
+    source_ref: string | null; source_ref_hex: string; target_ref: string | null; target_ref_hex: string;
+  };
   labels: string[];
 }
 
@@ -266,18 +319,61 @@ export interface PullHistory {
   comments: PullComment[];
 }
 
-/** Every pull request at one forge snapshot, with its comments. */
-export async function pulls(forge: Forge, snapshot: string): Promise<{ snapshot: string; pulls: PullHistory[] }> {
+function checkPull(p: PullRecord, format: ObjectFormat) {
+  const { data, merge } = p;
+  if (!["open", "closed", "merged"].includes(p.state) || p.merge_only !== (data === null) ||
+      (p.merge_only && (p.state !== "merged" || p.opened_by !== null || p.last_metadata_actor !== null)) ||
+      (!p.merge_only && (!data || !validOid(format, data.target_tip))) ||
+      (p.state === "merged" ? !merge : merge !== null)) {
+    throw new ForgePageError("inconsistent pull metadata");
+  }
+  for (const row of [data, merge]) {
+    if (!row) continue;
+    if (row.object_format !== format || !validOid(format, row.source_tip) || row.source_ref_hex === row.target_ref_hex) {
+      throw new ForgePageError("invalid pull coordinates");
+    }
+    for (const key of ["source_ref", "target_ref"] as const) {
+      const hex = row[`${key}_hex`];
+      if (typeof hex !== "string" || hex.length > 2 * 1024 || hex !== hex.toLowerCase()) throw new ForgePageError("invalid pull ref");
+      const name = hexToStr(hex);
+      if (!name.startsWith("refs/heads/") || name === "refs/heads/" || name.includes("\0") ||
+          row[key] !== (strToHex(name) === hex ? name : null)) throw new ForgePageError("mismatched pull ref");
+    }
+  }
+  if (merge && (![merge.target_tip_before, merge.base_tip, merge.merge_commit].every(oid => validOid(format, oid)) ||
+      (data && (data.source_tip !== merge.source_tip || data.target_tip !== merge.target_tip_before ||
+        data.source_ref_hex !== merge.source_ref_hex || data.target_ref_hex !== merge.target_ref_hex)))) {
+    throw new ForgePageError("inconsistent pull merge");
+  }
+}
+
+/** A merge-only receipt has no native PR and therefore no conversation endpoint. */
+export async function pulls(forge: Forge, snapshot: string, expectedFormat?: ObjectFormat): Promise<{ snapshot: string; pulls: PullHistory[] }> {
   const all: PullRecord[] = [];
-  await numberedPages<{ pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, page => {
+  await numberedPages<{ pull_requests: PullRecord[]; object_format: ObjectFormat }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
+    expectedFormat ??= page.object_format;
+    if ((expectedFormat !== "sha1" && expectedFormat !== "sha256") || page.object_format !== expectedFormat) {
+      throw new ForgePageError("mismatched pull object format");
+    }
+    checkList(page.pull_requests, window);
+    for (const pull of page.pull_requests) checkPull(pull, expectedFormat);
     all.push(...page.pull_requests);
   });
   const out: PullHistory[] = [];
   for (const pull of all) {
     const comments: PullComment[] = [];
-    await numberedPages<{ found: boolean; number: number; comments: PullComment[] }>(
-      forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, page => {
-        if (page.found !== true || page.number !== pull.number) throw new ForgePageError("missing or mismatched pull detail");
+    if (pull.merge_only) {
+      out.push({ pull, comments });
+      continue;
+    }
+    let version: number | undefined;
+    await numberedPages<{ found: boolean; number: number; comments: PullComment[]; discussion_version: number; complete: boolean }>(
+      forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, (page, window) => {
+        version ??= page.discussion_version;
+        if (page.found !== true || page.number !== pull.number || page.discussion_version !== version || page.complete !== (window.next === null)) {
+          throw new ForgePageError("missing or mismatched pull detail");
+        }
+        checkHistory(page.comments, version, window);
         comments.push(...page.comments);
       },
     );
