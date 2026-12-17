@@ -3194,6 +3194,10 @@ pub(crate) struct RepositoryAccessOrgContext {
 /// owning [`AccountKind::Organisation`] (`Owner` -> `AllowOwner`,
 /// `Maintainer` -> `Read`/`Write`, `Member` -> `Read`-only), while preserving
 /// byte-identical `DenyPrivate` for non-members on private repositories.
+///
+/// Organisation roles take precedence over `AllowPublicRead` (and weaker
+/// direct collaborator grants) so an org `Owner` or `Maintainer` is NEVER
+/// downgraded to read-only `AllowPublicRead` on a `Public` org-owned repo.
 #[must_use]
 pub(crate) fn evaluate_repository_access_with_org(
     ownership: Option<&RepositoryOwnershipSnapshot>,
@@ -3203,7 +3207,10 @@ pub(crate) fn evaluate_repository_access_with_org(
     requirement: AccessRequirement,
 ) -> AccessDecision {
     let base = evaluate_repository_access(ownership, access, actor, requirement);
-    if base.is_allowed() {
+    if matches!(
+        base,
+        AccessDecision::Uncontrolled | AccessDecision::AllowOwner
+    ) {
         return base;
     }
     let Some(principal) = actor else {
@@ -3218,16 +3225,23 @@ pub(crate) fn evaluate_repository_access_with_org(
             OrganisationRole::Maintainer => {
                 AccessDecision::AllowCollaborator(CollaboratorPermission::Write)
             }
-            OrganisationRole::Member => {
-                AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
-            }
+            OrganisationRole::Member => match base {
+                AccessDecision::AllowCollaborator(CollaboratorPermission::Write) => base,
+                _ => AccessDecision::AllowCollaborator(CollaboratorPermission::Read),
+            },
         },
         AccessRequirement::Write => match role {
             OrganisationRole::Owner => AccessDecision::AllowOwner,
             OrganisationRole::Maintainer => {
                 AccessDecision::AllowCollaborator(CollaboratorPermission::Write)
             }
-            OrganisationRole::Member => AccessDecision::DenyInsufficientPermission,
+            OrganisationRole::Member => {
+                if base.is_allowed() {
+                    base
+                } else {
+                    AccessDecision::DenyInsufficientPermission
+                }
+            }
         },
         AccessRequirement::Admin => match role {
             OrganisationRole::Owner => AccessDecision::AllowOwner,
@@ -3404,5 +3418,84 @@ mod tests {
                 "CREDENTIAL_FILE_V4_SCOPE_ORDER must include {scope:?}"
             );
         }
+    }
+
+    #[test]
+    fn evaluate_repository_access_with_org_never_downgrades_org_roles_on_public_repos() {
+        let org_p = PrincipalId::from_bytes([0x10; 16]);
+        let owner_p = PrincipalId::from_bytes([0x11; 16]);
+        let maint_p = PrincipalId::from_bytes([0x12; 16]);
+        let member_p = PrincipalId::from_bytes([0x13; 16]);
+        let outsider_p = PrincipalId::from_bytes([0x14; 16]);
+        let repo_id = RepositoryId::from_bytes([0x20; 16]);
+        let ownership = RepositoryOwnershipSnapshot {
+            repository_id: repo_id,
+            version: AggregateVersion::FIRST,
+            owner_account: AccountNumber::FIRST,
+            owner_principal: org_p,
+            route: "/acme/public".into(),
+            assigned_by: org_p,
+        };
+        let public_access = RepositoryAccessSnapshot {
+            repository_id: repo_id,
+            version: AggregateVersion::FIRST,
+            visibility: RepositoryVisibility::Public,
+            collaborators: BTreeMap::new(),
+            last_updated_by: owner_p,
+        };
+        let mut members = BTreeMap::new();
+        members.insert(owner_p, OrganisationRole::Owner);
+        members.insert(maint_p, OrganisationRole::Maintainer);
+        members.insert(member_p, OrganisationRole::Member);
+        let org = OrganisationSnapshot {
+            number: fgit_forge::OrganisationNumber::FIRST,
+            version: AggregateVersion::FIRST,
+            slug: "acme".into(),
+            display_name: "Acme".into(),
+            members,
+            created_by: owner_p,
+            last_actor: owner_p,
+        };
+
+        assert_eq!(
+            evaluate_repository_access_with_org(
+                Some(&ownership),
+                Some(&public_access),
+                Some(&org),
+                Some(owner_p),
+                AccessRequirement::Read,
+            ),
+            AccessDecision::AllowOwner
+        );
+        assert_eq!(
+            evaluate_repository_access_with_org(
+                Some(&ownership),
+                Some(&public_access),
+                Some(&org),
+                Some(maint_p),
+                AccessRequirement::Read,
+            ),
+            AccessDecision::AllowCollaborator(CollaboratorPermission::Write)
+        );
+        assert_eq!(
+            evaluate_repository_access_with_org(
+                Some(&ownership),
+                Some(&public_access),
+                Some(&org),
+                Some(member_p),
+                AccessRequirement::Read,
+            ),
+            AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
+        );
+        assert_eq!(
+            evaluate_repository_access_with_org(
+                Some(&ownership),
+                Some(&public_access),
+                Some(&org),
+                Some(outsider_p),
+                AccessRequirement::Read,
+            ),
+            AccessDecision::AllowPublicRead
+        );
     }
 }
