@@ -1692,13 +1692,30 @@ impl OrgOwnedPrivateFixture {
         // Assign private repos to AccountKind::Organisation accounts with ZERO
         // individual collaborator grants.
         let mut owned_repos = vec![
-            (PRODUCER_REPO, org_acme_acct, "acme/private-producer"),
-            (CONSUMER_OLD_REPO, org_acme_acct, "acme/private-consumer"),
+            (
+                PRODUCER_REPO,
+                org_acme_acct,
+                ORG_ACME,
+                "acme/private-producer",
+            ),
+            (
+                CONSUMER_OLD_REPO,
+                org_acme_acct,
+                ORG_ACME,
+                "acme/private-consumer",
+            ),
         ];
         if include_rival {
-            owned_repos.push((SECRET_REPO, org_rival_acct, "rival/private-secret"));
+            owned_repos.push((
+                SECRET_REPO,
+                org_rival_acct,
+                ORG_RIVAL,
+                "rival/private-secret",
+            ));
         }
-        for (idx, (repo_id, owner_account, route)) in owned_repos.into_iter().enumerate() {
+        for (idx, (repo_id, owner_account, owner_principal, route)) in
+            owned_repos.into_iter().enumerate()
+        {
             let (_, term) = id_node
                 .runtime()
                 .block_on(id_node.assign_repository_owner_in(
@@ -1715,7 +1732,7 @@ impl OrgOwnedPrivateFixture {
                 .runtime()
                 .block_on(id_node.set_repository_visibility_in(
                     &req,
-                    &op_session(OWNER, &format!("org-vis-{idx}")),
+                    &op_session(owner_principal, &format!("org-vis-{idx}")),
                     repo_id,
                     RepositoryVisibility::Private,
                     None,
