@@ -13,7 +13,10 @@ pub(crate) use source_publication::{SourcePublicationChange, SourcePublicationPr
 
 use crate::source_retrieval::authorization::SourceReadContext;
 use crate::treefs_workspace::native_merge::NodeNativeMergeProjection;
-use crate::{LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode};
+use crate::{
+    LoopbackReceiveSession, NodeReceiveTransportRefusal, NodeRequestContext, OneNode,
+    PublicationBasis,
+};
 use fgit_admission::evidence::{AdmissionAuthentication, AgentAuthentication};
 use fgit_admission::merge::native::agent_credentials::{self as ledger, AgentCredentialState};
 use fgit_admission::merge::native::{
@@ -22,8 +25,8 @@ use fgit_admission::merge::native::{
 use fgit_admission::{AdmissionContext, AdmissionError, AdmissionLimits};
 use fgit_agent::{AuthorityReadReceipt, ClassSet, IntentRun, LogicalTime, OperationClass, RunId};
 use fgit_authority::{
-    AsyncAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup, PublicationBasis,
-    TerminalOutcome, authority_head_identity,
+    AsyncAuthorityStore, HeadRead, IdempotencyKey, OutcomeLookup, TerminalOutcome,
+    authority_head_identity,
 };
 use fgit_authority_fsqlite::FsqliteAuthorityStore;
 use fgit_crypto::sha256_digest;
