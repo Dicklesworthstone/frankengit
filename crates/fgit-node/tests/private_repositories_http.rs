@@ -1773,7 +1773,8 @@ fn run_private_repositories_matrix(format: GitHashAlgorithm, tag: &str) {
     assert_eq!(now_priv_anon.raw, absent_anon.raw);
 
     // Check /metrics discloses ZERO private names, IDs, or canary bytes!
-    if let Some(metrics_addr) = *metrics_bound.lock().unwrap() {
+    let metrics_addr_opt = *metrics_bound.lock().unwrap();
+    if let Some(metrics_addr) = metrics_addr_opt {
         let metrics_resp = http_raw(metrics_addr, "GET", "/metrics", None, None, "", None);
         assert_no_private_canary(&metrics_resp, "metrics listener");
     }
@@ -2729,9 +2730,7 @@ fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
                 .and_then(|line| line.split_whitespace().nth(1))
                 .and_then(|code| code.parse::<u16>().ok())
                 .unwrap_or(0);
-            let (head, body_text) = text
-                .split_once("\r\n\r\n")
-                .map_or((text.as_str(), ""), |pair| pair);
+            let (head, body_text) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
             RawHttpResponse {
                 raw,
                 status,
@@ -2967,7 +2966,7 @@ fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
     let (rx, waiter) = spawn_wait_get(
         addr,
         format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
-        Some(pat_bob.clone()),
+        Some(pat_bob),
     );
     rx.recv().unwrap();
     std::thread::sleep(Duration::from_millis(250));
@@ -3178,12 +3177,12 @@ fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
     let (rx_pat, wait_pat) = spawn_wait_get(
         addr,
         format!("{PRIVATE_ROUTE}/api/v1/events?after={priv_tail}&wait_ms=5000"),
-        Some(carol_pat_2.raw_token.clone()),
+        Some(carol_pat_2.raw_token),
     );
     let (rx_file, wait_file) = spawn_wait_get(
         addr,
         format!("{FILE_WAIT_ROUTE}/api/v1/events?after={file_tail}&wait_ms=5000"),
-        Some(file_carol_token.clone()),
+        Some(file_carol_token),
     );
     rx_pat.recv().unwrap();
     rx_file.recv().unwrap();
