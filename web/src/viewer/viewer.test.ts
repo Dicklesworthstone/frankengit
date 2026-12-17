@@ -25,6 +25,7 @@ import {
   type PullHistory,
   pulls,
   readBlobs,
+  resolveForgeRefs,
   reviewEntriesToFileDiffs,
   strToHex,
   verifyTree,
@@ -32,7 +33,7 @@ import {
 } from "./forge";
 import { type Commit, splitOn } from "./git";
 import { chromeKey, filesKey, idsKey, pageKey, rawKey, repositoryScope } from "./keys";
-import { commitPage, diffSection, pageSources, provenance, pullCommentCount, pullImport, pullPage, type Repo, resolveCommit } from "./pages";
+import { commitPage, diffSection, pageSources, provenance, pullCommentCount, pullImport, pullPage, refList, type Repo, resolveCommit } from "./pages";
 import { publicPageStore } from "./publication";
 import { Store } from "./store";
 import { date, type FileDiff, markdown } from "./render";
@@ -50,7 +51,7 @@ import worker from "../../worker.js";
 
 const bytes = (s: string) => new TextEncoder().encode(s);
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
-function fixtureOid(kind: "commit" | "tree" | "blob", body: Uint8Array, format = "sha1") {
+function fixtureOid(kind: "commit" | "tree" | "blob" | "tag", body: Uint8Array, format = "sha1") {
   return createHash(format).update(Buffer.concat([bytes(`${kind} ${body.length}\0`), body])).digest("hex");
 }
 const fixtureBlob = (path_hex: string, text: string) => ({
@@ -141,6 +142,18 @@ const pullScope = {
   schema_version: 1, tenant_id: "a".repeat(32), repository_id: "1234567890abcdef1234567890abcdef",
   repository_incarnation: "b".repeat(32), source_head: "c".repeat(64), object_format: "sha1",
 } as const;
+const refRow = (ref: string, object_id: string) => ({ ref, ref_hex: strToHex(ref), object_id });
+function refReplies(snap: string, tip: string, repositoryId: string, head = "refs/heads/main") {
+  const fields = {
+    ...pullScope, repository_id: repositoryId, snapshot_token: snap, object_format: tip.length === 40 ? "sha1" : "sha256",
+    read_only: true, transaction_created: false, published: false,
+  };
+  return {
+    branch: { ...fields, type: "default_branch", default_reference_hex: strToHex(head), tip, unborn: false },
+    page: { ...fields, type: "source_refs", direct_refs_only: true, namespace: "all", cursor_encoding: "hex",
+      after: null, limit: 100, next_after: null, refs: [refRow(head, tip)] },
+  };
+}
 function comparison(p: PullHistory["pull"], snapshot_token: string, entries: NativeReviewEntry[] = []) {
   const d = p.data!;
   return {
@@ -161,6 +174,116 @@ const receipt = {
     target_ref: "refs/heads/main", target_ref_hex: strToHex("refs/heads/main"),
   },
 };
+
+describe("reference snapshot", () => {
+  test("the advertisement must be complete, unambiguous and losslessly decoded", async () => {
+    const pkt = (line: string) => (Buffer.byteLength(line) + 4).toString(16).padStart(4, "0") + line;
+    const prefix = pkt("# service=git-upload-pack\n") + "0000";
+    const head = pkt(`${A} HEAD\0object-format=sha1 symref=HEAD:refs/heads/é\n`);
+    const main = pkt(`${A} refs/heads/é\n`);
+    const valid = prefix + head + main + "0000";
+    let body = Buffer.from(valid);
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () =>
+      new Response(body, { headers: { "content-type": "application/x-git-upload-pack-advertisement" } }) });
+    const forge = { url: server.url.origin, token: "" };
+    try {
+      const ad = await advertisedRefs(forge);
+      expect(ad.refs.get(ad.head!)).toBe(A);
+      for (const msg of [valid.slice(0, -4), valid + "0", valid + main, "001z" + valid.slice(4),
+        prefix + head + main + main + "0000", valid.replace(A, B), valid.replace("sha1", "sha256"),
+        prefix + head + main + pkt(`${"a".repeat(64)} refs/heads/b\n`) + "0000"]) {
+        body = Buffer.from(msg);
+        await expect(advertisedRefs(forge)).rejects.toThrow("Invalid forge page");
+      }
+      body = Buffer.from(valid);
+      body[body.lastIndexOf("é")] = 0xff;
+      await expect(advertisedRefs(forge)).rejects.toThrow("Invalid forge page");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("pins every byte-ordered page, retries the same cursor on resource limits and checks tag bodies", async () => {
+    const snap = "alg:2:" + "4".repeat(64);
+    const tip = "1".repeat(64);
+    const head = "refs/heads/trunk";
+    const id = pullScope.repository_id;
+    const { branch, page } = refReplies(snap, tip, id, head);
+    const annotation = (target: string, target_kind: string) => {
+      // GitCompatibleImport also accepts reordered headers and no message separator.
+      const raw = target_kind === "commit" ? `type commit\ntag imported\nobject ${target}\n`
+        : `object ${target}\ntype ${target_kind}\ntag v\ntagger A <a@example.test> 100 +0000\n\nNotes\n`;
+      return { object_id: fixtureOid("tag", bytes(raw), "sha256"), target, target_kind,
+        body_hex: strToHex(raw), body_bytes: Buffer.byteLength(raw) };
+    };
+    const peeled = "2".repeat(64);
+    const inner = annotation(peeled, "commit");
+    const outer = annotation(inner.object_id, "tag");
+    const tag = refRow("refs/tags/v", outer.object_id);
+    const blob = refRow("refs/tags/artwork", "3".repeat(64));
+    const rows = [...Array.from({ length: 99 }, (_, i) => refRow("refs/heads/b" + String(i).padStart(2, "0"), tip)),
+      refRow(head, tip), refRow("refs/heads/é", tip), blob, tag];
+    const ad = { head, refs: new Map(rows.map(row => [row.ref, row.object_id])) };
+    const requests: [number, string | null][] = [];
+    let fault = "";
+    const server = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const form = req.method === "GET" ? url.searchParams : new URLSearchParams(await req.text());
+        if (req.headers.has("authorization") || form.get("expected_head") !== snap) return new Response(null, { status: 400 });
+        if (url.pathname === "/api/v1/default-branch") return Response.json(branch);
+        if (form.get("object_format") !== "sha256") return new Response(null, { status: 400 });
+        if (url.pathname === "/api/v1/source/refs") {
+          const after = form.get("after");
+          const limit = Number(form.get("limit"));
+          requests.push([limit, after]);
+          if (form.get("namespace") !== "all" || form.get("cursor_encoding") !== "hex" || requests.length > 5) {
+            return new Response(null, { status: 400 });
+          }
+          if (after && limit === 100) return Response.json({ code: "resource_limit" }, { status: 413 });
+          const refs = rows.filter(row => !after || row.ref_hex > after).slice(0, limit);
+          if (after && fault === "order") refs.reverse();
+          if (after && fault === "bytes") refs[0] = { ...refs[0]!, ref_hex: "ff" };
+          const next = refs.length === limit ? refs.at(-1)!.ref_hex : null;
+          return Response.json({ ...page, refs, limit, after: fault === "after" ? null : after,
+            next_after: fault === "cursor" ? rows[0]!.ref_hex : next,
+            snapshot_token: after && fault === "moved" ? "wrong" : snap });
+        }
+        if (url.pathname !== "/api/v1/source/tags/inspect") return new Response(null, { status: 404 });
+        const name = form.get("ref_hex");
+        const object_id = form.get("expected_object");
+        if (object_id !== (name === blob.ref_hex ? blob : tag).object_id) return new Response(null, { status: 400 });
+        const inspected = { ...pullScope, snapshot_token: snap, object_format: "sha256", type: "source_tag",
+          read_only: true, transaction_created: false, published: false, object_id, ref_hex: name };
+        if (name === blob.ref_hex) return Response.json({ ...inspected, annotation_count: 0, annotations: [],
+          peeled_kind: "blob", peeled_object: object_id });
+        return Response.json({ ...inspected, ref_hex: fault === "name" ? blob.ref_hex : name,
+          peeled_kind: "commit", peeled_object: fault === "target" || fault === "edge" ? tip : peeled, annotation_count: 2,
+          annotations: [outer, { ...inner, target: fault === "edge" ? tip : peeled,
+            body_hex: fault === "body" ? inner.body_hex.replace(/..$/, "ff") : inner.body_hex }],
+        });
+      },
+    });
+    const resolveRefs = () => resolveForgeRefs({ url: server.url.origin, token: "" }, ad, "sha256", snap, id);
+    try {
+      const { refs } = await resolveRefs();
+      expect(requests).toEqual([[100, null], [100, rows[99]!.ref_hex], [50, rows[99]!.ref_hex]]);
+      expect(refs).toHaveLength(rows.length - 1);
+      expect(refs.at(-1)).toEqual({ name: tag.ref, oid: tag.object_id, commit: peeled, annotated: true });
+      const html = refList(repo([tip]), refs, "tags").html;
+      expect(html).toContain(peeled);
+      expect(html).not.toContain("/commit/" + peeled);
+      expect(refList(repo([peeled]), refs, "tags").html).toContain("/commit/" + peeled);
+      for (fault of ["order", "bytes", "cursor", "after", "moved", "name", "target", "edge", "body"]) {
+        requests.length = 0;
+        await expect(resolveRefs()).rejects.toThrow("Invalid forge page");
+      }
+    } finally {
+      server.stop(true);
+    }
+  });
+});
 
 describe("resolveCommit", () => {
   const r = repo([A, B, C]);
@@ -1538,12 +1661,20 @@ describe("native Forge Source API viewer client", () => {
           return new Response("credential used for source data", { status: 500 });
         }
         if (visibility !== "public") return new Response("unauthenticated", { status: 401 });
+        const { branch, page } = refReplies(p === moved ? "changed" : snap, tipOid, repositoryId);
+        if (p === "/api/v1/default-branch") {
+          if (u.searchParams.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
+          if (fault === "oversize") return new Response(JSON.stringify(branch) + " ".repeat(32 * 1024));
+          if (fault === "default") branch.default_reference_hex = strToHex("refs/heads/other");
+          return Response.json(branch);
+        }
         if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
           const adBody =
             pkt("# service=git-upload-pack\n") +
             "0000" +
             pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) +
             pkt(`${tipOid} refs/heads/main\n`) +
+            (fault === "retired" ? pkt(`${tipOid} refs/heads/retired\n`) : "") +
             "0000";
           return new Response(adBody, {
             status: 200,
@@ -1580,6 +1711,13 @@ describe("native Forge Source API viewer client", () => {
           return Response.json({ error: "not_found" }, { status: 404 });
         }
         const form = new URLSearchParams(await req.text());
+        if (p === "/api/v1/source/refs") {
+          if (form.get("expected_head") !== snap) return new Response("missing pin", { status: 400 });
+          if (fault === "landed") page.refs.unshift(refRow("refs/heads/landed", tipOid));
+          if (fault === "changed-tip") page.refs[0]!.object_id = A;
+          if (fault === "incarnation") page.repository_incarnation = "f".repeat(32);
+          return Response.json(page);
+        }
         if (p === "/api/v1/source/whole-tree") {
           return Response.json({
             snapshot_token: snap,
@@ -1783,14 +1921,15 @@ describe("native Forge Source API viewer client", () => {
       expect(receiptHtml).toContain("feat&amp;fix");
       expect(receiptHtml).toContain(`href="/forge/demo/commit/${tipOid}"`);
       expect(closedHtml).toContain(`href="/forge/demo/${receiptPath}"`);
-      for (fault of ["bytes", "replacement", "commit", "tree", "receipt", "crossed", "repository"]) {
+      for (fault of ["landed", "retired", "changed-tip", "default", "incarnation", "oversize", "bytes", "replacement",
+        "commit", "tree", "receipt", "crossed", "repository"]) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode, fault).not.toBe(0);
         expect(refused.stderr).toContain("Invalid forge page");
         expect(readFileSync(join(nativeOut, chromeName))).toEqual(original);
       }
       fault = "";
-      for (moved of ["/api/v1/issues", "/api/v1/pulls"]) {
+      for (moved of ["/api/v1/default-branch", "/api/v1/source/refs", "/api/v1/issues", "/api/v1/pulls"]) {
         const refused = await runGen(["--config", nativeCfg, "--local", nativeOut]);
         expect(refused.exitCode).not.toBe(0);
         expect(refused.stderr).toContain("snapshot");
@@ -3018,6 +3157,9 @@ describe("private visibility diagnostics without disclosure change (frankengit-t
         dataReads++;
         if (req.headers.has("authorization")) return new Response("credential leaked on data read", { status: 500 });
         if (visMode !== "public") return new Response("unauthorized", { status: 401 });
+        const { branch, page } = refReplies(snap, tipOid, REPO_ID);
+        if (p === "/api/v1/default-branch") return Response.json(branch);
+        if (p === "/api/v1/source/refs") return Response.json(page);
         if (p === "/info/refs" && u.searchParams.get("service") === "git-upload-pack") {
           return new Response(
             pkt("# service=git-upload-pack\n") + "0000" + pkt(`${tipOid} HEAD\0symref=HEAD:refs/heads/main\n`) + pkt(`${tipOid} refs/heads/main\n`) + "0000",

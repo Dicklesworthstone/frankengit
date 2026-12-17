@@ -93,7 +93,7 @@ async function get(forge: Forge, path: string, accept = "application/json"): Pro
     // A quota refusal names its window; a read that is briefly unavailable says so too.
     if (willRetry) {
       const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
-      await r.arrayBuffer();
+      await r.body?.cancel();
       await Bun.sleep(wait * 1000);
       continue;
     }
@@ -192,45 +192,100 @@ function checkHistory(rows: readonly { version: number }[], high: number, { afte
 
 export interface Advertisement {
   refs: Map<string, string>;
+  peeled?: Map<string, string>;
   /** The branch HEAD names, from the symref capability. */
   head?: string;
+}
+
+// Enforce native response ceilings even for chunked replies, before decoding or parsing.
+async function refBytes(response: Response, limit: number) {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    if (!response.ok) return Buffer.alloc(0);
+    throw new ForgePageError("missing ref response");
+  }
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, length);
+      length += value.byteLength;
+      if (length > limit) {
+        await reader.cancel();
+        throw new ForgePageError("oversized ref response");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /** The refs the forge advertises to a reader, from its protocol v0 ref advertisement. */
 export async function advertisedRefs(forge: Forge): Promise<Advertisement> {
   const r = await get(forge, "/info/refs?service=git-upload-pack", "application/x-git-upload-pack-advertisement");
-  const bytes = new Uint8Array(await r.arrayBuffer());
-  const type = r.headers.get("content-type") ?? "";
-  if (!r.ok || !type.startsWith("application/x-git-upload-pack-advertisement")) {
-    throw new Error(`forge ref advertisement: ${r.status} ${new TextDecoder().decode(bytes.slice(0, 200))}`);
+  const type = r.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+  if (!r.ok || type !== "application/x-git-upload-pack-advertisement") {
+    await r.body?.cancel();
+    throw new Error(`forge ref advertisement: ${r.status}`);
   }
+  const prefix = "001e# service=git-upload-pack\n0000";
+  const bytes = await refBytes(r, prefix.length + 64 * 1024 * 1024);
   const refs = new Map<string, string>();
+  const peeled = new Map<string, string>();
   let head: string | undefined;
-  let at = 0;
-  const text = new TextDecoder();
-  while (at + 4 <= bytes.length) {
-    const n = parseInt(text.decode(bytes.subarray(at, at + 4)), 16);
-    if (!Number.isFinite(n)) throw new Error("malformed pkt-line in the ref advertisement");
-    if (n === 0) {
-      at += 4;
-      continue;
+  let format: ObjectFormat | undefined;
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const decode = (part: Uint8Array) => {
+    try {
+      return text.decode(part);
+    } catch {
+      throw new ForgePageError("non-UTF-8 ref advertisement");
     }
-    let line = text.decode(bytes.subarray(at + 4, at + n));
+  };
+  if (decode(bytes.subarray(0, prefix.length)) !== prefix) throw new ForgePageError("invalid ref service");
+  let at = prefix.length;
+  for (;;) {
+    const header = decode(bytes.subarray(at, at + 4));
+    if (!/^[0-9a-fA-F]{4}$/.test(header)) throw new ForgePageError("invalid ref packet length");
+    if (header === "0000") {
+      if (at + 4 !== bytes.length) throw new ForgePageError("trailing ref packets");
+      break;
+    }
+    const n = parseInt(header, 16);
+    if (n < 5 || n > 65_520 || n > bytes.length - at) throw new ForgePageError("invalid ref packet bounds");
+    const line = decode(bytes.subarray(at + 4, at + n)).replace(/\n$/, "");
+    const first = at === prefix.length;
     at += n;
-    if (line.startsWith("#")) continue;
-    line = line.replace(/\n$/, "");
-    const nul = line.indexOf("\0");
-    if (nul >= 0) {
-      const symref = line.slice(nul + 1).match(/(?:^| )symref=HEAD:(\S+)/);
-      if (symref) head = symref[1];
-      line = line.slice(0, nul);
+    const [row, caps, extra] = line.split("\0");
+    if (extra !== undefined || (!first && caps !== undefined) || /[\r\n]/.test(line)) {
+      throw new ForgePageError("invalid ref capabilities");
     }
-    const [oid, name] = line.split(" ");
-    if (!oid || !name || name.endsWith("^{}") || name === "capabilities^{}") continue;
-    if (/^0+$/.test(oid)) continue;
-    refs.set(name, oid);
+    const [oid, name, trailing] = row!.split(" ");
+    if (!oid || !name || trailing !== undefined) throw new ForgePageError("invalid ref row");
+    format ??= oid.length === 64 ? "sha256" : "sha1";
+    for (const cap of caps?.split(" ") ?? []) {
+      if (cap.startsWith("object-format=") && cap !== "object-format=" + format) throw new ForgePageError("ref format mismatch");
+      if (cap.startsWith("symref=HEAD:")) {
+        if (head !== undefined || !cap.startsWith("symref=HEAD:refs/heads/")) throw new ForgePageError("invalid ref HEAD");
+        head = cap.slice("symref=HEAD:".length);
+      }
+    }
+    if (first && name === "capabilities^{}" && /^(?:0{40}|0{64})$/.test(oid) && at + 4 === bytes.length) continue;
+    const isPeel = name.endsWith("^{}");
+    const ref = isPeel ? name.slice(0, -3) : name;
+    const map = isPeel ? peeled : refs;
+    if (!validOid(format, oid) || (ref !== "HEAD" && !ref.startsWith("refs/")) || map.has(ref) ||
+        (isPeel && !refs.has(ref)) || refs.size + peeled.size >= 1_000_000) {
+      throw new ForgePageError("invalid or duplicate advertised ref");
+    }
+    map.set(ref, oid);
   }
-  return { refs, head };
+  if (refs.has("HEAD") && refs.get(head ?? "refs/heads/main") !== refs.get("HEAD")) {
+    throw new ForgePageError("conflicting ref HEAD");
+  }
+  return { refs, head, peeled };
 }
 
 export interface IssueRecord {
@@ -347,7 +402,7 @@ function checkPull(p: PullRecord, format: ObjectFormat) {
   }
 }
 
-interface PullSelection {
+interface SourceSelection {
   schema_version: number;
   tenant_id: string;
   repository_id: string;
@@ -358,26 +413,23 @@ interface PullSelection {
 }
 
 // Keep only the coordinates, never the whole first page or a mutable last-page cursor.
-function pullSelection(page: PullSelection, previous?: PullSelection): PullSelection {
+function sourceSelection(page: SourceSelection, previous: SourceSelection | undefined, kind: "ref" | "pull"): SourceSelection {
   const { schema_version, tenant_id, repository_id, repository_incarnation, source_head, snapshot_token, object_format } = page;
   const selected = { schema_version, tenant_id, repository_id, repository_incarnation, source_head, snapshot_token, object_format };
   if (schema_version !== 1 || (object_format !== "sha1" && object_format !== "sha256") ||
       [tenant_id, repository_id, repository_incarnation, source_head].some(id => typeof id !== "string" || !id || id.length > 256) ||
-      (previous && (Object.keys(selected) as (keyof PullSelection)[]).some(key => selected[key] !== previous[key]))) {
-    throw new ForgePageError("inconsistent pull selection");
+      (previous && (Object.keys(selected) as (keyof SourceSelection)[]).some(key => selected[key] !== previous[key]))) {
+    throw new ForgePageError(`inconsistent ${kind} selection`);
   }
   return selected;
 }
 
 /** A merge-only receipt has no native PR and therefore no conversation endpoint. */
-export async function pulls(forge: Forge, snapshot: string, expectedFormat?: ObjectFormat, repositoryId?: string) {
+export async function pulls(forge: Forge, snapshot: string, expected?: SourceSelection) {
   const all: PullRecord[] = [];
-  let selection: PullSelection | undefined;
-  await numberedPages<PullSelection & { pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
-    selection = pullSelection(page, selection);
-    if ((expectedFormat && page.object_format !== expectedFormat) || (repositoryId && page.repository_id !== repositoryId)) {
-      throw new ForgePageError("mismatched pull selection");
-    }
+  let selection: SourceSelection | undefined;
+  await numberedPages<SourceSelection & { pull_requests: PullRecord[] }>(forge, "/api/v1/pulls", snapshot, (page, window) => {
+    selection = sourceSelection(page, selection ?? expected, "pull");
     checkList(page.pull_requests, window);
     for (const pull of page.pull_requests) checkPull(pull, page.object_format);
     all.push(...page.pull_requests);
@@ -391,9 +443,9 @@ export async function pulls(forge: Forge, snapshot: string, expectedFormat?: Obj
       continue;
     }
     let version: number | undefined;
-    await numberedPages<PullSelection & { found: boolean; number: number; comments: PullComment[]; discussion_version: number; complete: boolean }>(
+    await numberedPages<SourceSelection & { found: boolean; number: number; comments: PullComment[]; discussion_version: number; complete: boolean }>(
       forge, `/api/v1/pulls/${pull.number}/comments`, snapshot, (page, window) => {
-        pullSelection(page, selection);
+        sourceSelection(page, selection, "pull");
         version ??= page.discussion_version;
         if (page.found !== true || page.number !== pull.number || page.discussion_version !== version || page.complete !== (window.next === null)) {
           throw new ForgePageError("missing or mismatched pull detail");
@@ -536,11 +588,11 @@ function validOid(format: ObjectFormat, oid: string) {
   return typeof oid === "string" && oid.length === (format === "sha1" ? 40 : 64) && /^[0-9a-f]+$/.test(oid) && !/^0+$/.test(oid);
 }
 
-function objectHash(format: ObjectFormat, kind: "tree" | "blob" | "commit", length: number) {
+function objectHash(format: ObjectFormat, kind: "tree" | "blob" | "commit" | "tag", length: number) {
   return createHash(format).update(`${kind} ${length}\0`);
 }
 
-function verifyObject(format: ObjectFormat, kind: "blob" | "commit", oid: string, body: Uint8Array) {
+function verifyObject(format: ObjectFormat, kind: "blob" | "commit" | "tag", oid: string, body: Uint8Array) {
   if (objectHash(format, kind, body.length).update(body).digest("hex") !== oid) {
     throw new ForgePageError(`mismatched Git ${kind} identity`);
   }
@@ -609,7 +661,7 @@ async function postFormBody(
     forge.onRequest?.(endpoint, r.status, willRetry);
     if (willRetry) {
       const wait = Number(r.headers.get("retry-after") ?? "") || (r.status === 429 ? 60 : 10);
-      await r.arrayBuffer();
+      await r.body?.cancel();
       await Bun.sleep(wait * 1000);
       continue;
     }
@@ -664,9 +716,9 @@ export class ForgeHttpError extends Error {
   }
 }
 
-async function postFormJson<T>(forge: Forge, path: string, fields: Record<string, string | undefined>): Promise<T> {
+async function postFormJson<T>(forge: Forge, path: string, fields: Record<string, string | undefined>, refLimit?: number): Promise<T> {
   const r = await postForm(forge, path, fields);
-  const body = await r.text();
+  const body = refLimit === undefined ? await r.text() : (await refBytes(r, refLimit)).toString("utf8");
   if (!r.ok) throw new ForgeHttpError(path, r.status, body);
   return snapshotJson(body, fields.expected_head, fields.expected_ref_tip);
 }
@@ -710,41 +762,159 @@ export function parseCommitBody(oid: string, raw: Uint8Array): Commit {
   };
 }
 
-/** Resolves advertised refs through the forge's own API (peeling annotated tags without stock git). */
+interface RefRead extends SourceSelection {
+  type: string;
+  read_only: boolean;
+  transaction_created: boolean;
+  published: boolean;
+}
+
+function refSelection(page: RefRead, type: string, expected?: SourceSelection) {
+  if (page.type !== type || page.read_only !== true || page.transaction_created !== false || page.published !== false) {
+    throw new ForgePageError("invalid ref observation");
+  }
+  return sourceSelection(page, expected, "ref");
+}
+
+interface RefPage extends RefRead {
+  namespace: string;
+  direct_refs_only: boolean;
+  cursor_encoding: string;
+  after: string | null;
+  limit: number;
+  next_after: string | null;
+  refs: { ref: string | null; ref_hex: string; object_id: string }[];
+}
+
+// An unchanged default tip proves nothing about other names, even those pointing at a known commit.
+// Strict native byte order plus matching every row and the final count proves set equality.
+async function checkInventory(forge: Forge, ad: Advertisement, selection: SourceSelection) {
+  const total = ad.refs.size - Number(ad.refs.has("HEAD"));
+  let after: string | undefined;
+  let count = 0;
+  let limit = 100;
+  for (;;) {
+    let page: RefPage;
+    try {
+      page = await postFormJson<RefPage>(forge, "/api/v1/source/refs", {
+        object_format: selection.object_format, expected_head: selection.snapshot_token,
+        namespace: "all", cursor_encoding: "hex", limit: String(limit), after,
+      }, 1024 * 1024);
+    } catch (error) {
+      if (error instanceof ForgeHttpError && error.status === 413 && error.code === "resource_limit" && limit > 1) {
+        limit = Math.floor(limit / 2);
+        continue;
+      }
+      throw error;
+    }
+    refSelection(page, "source_refs", selection);
+    if (page.namespace !== "all" || page.direct_refs_only !== true || page.cursor_encoding !== "hex" ||
+        page.after !== (after ?? null) || page.limit !== limit || !Array.isArray(page.refs) ||
+        page.refs.length !== Math.min(limit, total - count)) {
+      throw new ForgePageError("mismatched ref inventory");
+    }
+    for (const row of page.refs) {
+      if (typeof row?.ref !== "string" || !row.ref.startsWith("refs/") || typeof row.ref_hex !== "string" ||
+          row.ref_hex.length > 8192 || row.ref_hex <= (after ?? "") || strToHex(row.ref) !== row.ref_hex ||
+          !validOid(selection.object_format, row.object_id) || ad.refs.get(row.ref) !== row.object_id) {
+        throw new ForgePageError("mismatched advertised ref");
+      }
+      after = row.ref_hex;
+      count++;
+    }
+    if (page.next_after !== (count === total ? null : after)) throw new ForgePageError("invalid ref continuation");
+    if (page.next_after === null) return;
+  }
+}
+
+interface TagRead extends RefRead {
+  ref_hex: string;
+  object_id: string;
+  peeled_object: string;
+  peeled_kind: string;
+  annotation_count: number;
+  annotations: { object_id: string; target: string; target_kind: string; body_bytes: number; body_hex: string }[];
+}
+
+// The outer tag's Git ID commits to every target link. Check the original bytes before rendering a peel.
+function checkTag(tag: TagRead, refHex: string, oid: string, peeled?: string) {
+  const format = tag.object_format;
+  if (tag.ref_hex !== refHex || tag.object_id !== oid || !validOid(format, tag.peeled_object) ||
+      (peeled !== undefined && peeled !== tag.peeled_object) || !["blob", "tree", "commit"].includes(tag.peeled_kind) ||
+      !Array.isArray(tag.annotations) || tag.annotation_count !== tag.annotations.length || tag.annotation_count > 64) {
+    throw new ForgePageError("mismatched advertised tag");
+  }
+  let expected = oid;
+  let remaining = 4 * 1024 * 1024;
+  for (const [i, entry] of tag.annotations.entries()) {
+    const kind = i + 1 === tag.annotation_count ? tag.peeled_kind : "tag";
+    if (entry?.object_id !== expected || !validOid(format, entry.target) || entry.target_kind !== kind ||
+        !Number.isSafeInteger(entry.body_bytes) || entry.body_bytes < 1 || entry.body_bytes > Math.min(remaining, 1024 * 1024) ||
+        typeof entry.body_hex !== "string" || entry.body_hex.length !== entry.body_bytes * 2) {
+      throw new ForgePageError("invalid tag chain");
+    }
+    const body = hexToBytes(entry.body_hex);
+    verifyObject(format, "tag", expected, body);
+    // Match parse_annotated_tag's import profile. Only the two target fields must be unique and unfolded.
+    const headers = Buffer.from(body).toString("latin1").split("\n\n", 1)[0]!;
+    const targets = new Map<string, string>();
+    let targetField = false;
+    for (const line of headers.split("\n")) {
+      if (targetField && line.startsWith(" ")) throw new ForgePageError("folded tag target");
+      const space = line.indexOf(" ");
+      const key = space < 0 ? "" : line.slice(0, space);
+      targetField = key === "object" || key === "type";
+      if (!targetField) continue;
+      if (targets.has(key)) throw new ForgePageError("duplicate tag target");
+      targets.set(key, line.slice(space + 1));
+    }
+    if (targets.get("object") !== entry.target || targets.get("type") !== kind) {
+      throw new ForgePageError("mismatched tag edge");
+    }
+    remaining -= entry.body_bytes;
+    expected = entry.target;
+  }
+  if (expected !== tag.peeled_object) throw new ForgePageError("mismatched tag target");
+}
+
+/** Bind the clone advertisement, symbolic HEAD and direct refs to the selected tree before walking history. */
 export async function resolveForgeRefs(
   forge: Forge,
   ad: Advertisement,
   format: ObjectFormat,
-  expectedHead?: string,
-): Promise<Ref[]> {
-  const out: Ref[] = [];
-  const names = [...ad.refs.keys()].sort();
-  for (const name of names) {
+  expectedHead: string,
+  repositoryId: string,
+) {
+  const path = "/api/v1/default-branch";
+  const response = await get(forge, `${path}?${new URLSearchParams({ expected_head: expectedHead })}`);
+  const body = (await refBytes(response, 32 * 1024)).toString("utf8");
+  if (!response.ok) throw new ForgeHttpError(path, response.status, body);
+  const branch = snapshotJson<RefRead & { default_reference_hex: string | null; tip: string | null; unborn: boolean }>(body, expectedHead);
+  const selection = refSelection(branch, "default_branch");
+  const head = ad.head ?? "refs/heads/main";
+  if (selection.repository_id !== repositoryId || selection.object_format !== format ||
+      branch.default_reference_hex !== strToHex(head) || branch.unborn !== false || branch.tip !== ad.refs.get(head)) {
+    throw new ForgePageError("mismatched default ref");
+  }
+  await checkInventory(forge, ad, selection);
+  const refs: Ref[] = [];
+  for (const name of [...ad.refs.keys()].sort()) {
+    if (name === "HEAD") continue;
     const oid = ad.refs.get(name)!;
     if (name.startsWith("refs/tags/")) {
-      const inspected = await postFormJson<{
-        object_id: string;
-        peeled_object: string;
-        peeled_kind: string;
-        annotation_count: number;
-      }>(forge, "/api/v1/source/tags/inspect", {
-        object_format: format,
-        ref_hex: strToHex(name),
-        expected_head: expectedHead,
-      });
-      if (inspected.object_id !== oid) throw new ForgePageError("mismatched advertised tag");
-      if (inspected.peeled_kind !== "commit") continue;
-      out.push({
-        name,
-        oid: inspected.object_id,
-        commit: inspected.peeled_object,
-        annotated: inspected.annotation_count > 0,
-      });
+      const refHex = strToHex(name);
+      const tag = await postFormJson<TagRead>(forge, "/api/v1/source/tags/inspect", {
+        object_format: format, ref_hex: refHex, expected_head: expectedHead, expected_object: oid,
+      }, 12 * 1024 * 1024);
+      refSelection(tag, "source_tag", selection);
+      checkTag(tag, refHex, oid, ad.peeled?.get(name));
+      if (tag.peeled_kind !== "commit") continue;
+      refs.push({ name, oid, commit: tag.peeled_object, annotated: tag.annotation_count > 0 });
     } else {
-      out.push({ name, oid, commit: oid, annotated: false });
+      refs.push({ name, oid, commit: oid, annotated: false });
     }
   }
-  return out;
+  return { refs, selection };
 }
 
 const sourceKinds = new Map([
@@ -1604,7 +1774,7 @@ export type PullDiff =
   | { base: string; files: FileDiff[] }
   | { omitted: "no_common_ancestor" | "multiple_merge_bases" | "resource_limit" | "repository_unavailable" };
 
-interface PullDiffReply extends PullSelection {
+interface PullDiffReply extends SourceSelection {
   type: string;
   profile: string;
   mode: string;
@@ -1630,7 +1800,7 @@ interface PullDiffReply extends PullSelection {
 
 /** Compare the PR's recorded tips, even after either live branch moves or disappears. */
 export async function pullDiff(
-  forge: Forge, pull: PullRecord, selection: PullSelection, history?: ReadonlyMap<string, Commit>,
+  forge: Forge, pull: PullRecord, selection: SourceSelection, history?: ReadonlyMap<string, Commit>,
 ): Promise<PullDiff> {
   const data = pull.data;
   if (!data || pull.merge_only) throw new ForgePageError("missing pull comparison coordinates");
@@ -1655,7 +1825,7 @@ export async function pullDiff(
   }
 
   const page = snapshotJson<PullDiffReply>(text, selection.snapshot_token);
-  pullSelection(page, selection);
+  sourceSelection(page, selection, "pull");
   const format = selection.object_format;
   if (page.type !== "source_diff" || page.profile !== "native-tree-review-v1" || page.mode !== "merge-base" ||
       page.complete !== true || page.read_only !== true || page.transaction_created !== false ||

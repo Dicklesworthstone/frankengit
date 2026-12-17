@@ -546,7 +546,9 @@ export function refList(r: Repo, refs: Ref[], kind: "branches" | "tags"): Fragme
       const name = ref.name.slice(prefix.length);
       const dflt = isBranch && name === r.branch ? ` <span class="default">default</span>` : "";
       const sub = c ? `<div class="sub">${subjectHtml(r, c.subject, `${r.base}/commit/${c.oid}`)} · ${personLine(c.committer, "")}</div>` : "";
-      return `<li class="refrow"><div class="main"><a class="title" href="${r.base}/commit/${ref.commit}">${isBranch ? ICON.branch : ICON.tag} ${escape(name)}</a>${dflt}${sub}</div><div class="side">${shaLink(r, ref.commit)}</div></li>`;
+      const label = `${isBranch ? ICON.branch : ICON.tag} ${escape(name)}`;
+      const title = c ? `<a class="title" href="${r.base}/commit/${ref.commit}">${label}</a>` : `<span class="title">${label}</span>`;
+      return `<li class="refrow"><div class="main">${title}${dflt}${sub}</div><div class="side">${commitReference(r, ref.commit)}</div></li>`;
     });
   const n = rows.length;
   return {

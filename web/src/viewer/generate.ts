@@ -32,7 +32,6 @@ import {
   pullDiff,
   pulls as forgePulls,
   readBlobs,
-  type Ref,
   resolveForgeRefs,
   type TreeEntry,
   verifyTree,
@@ -169,7 +168,7 @@ const format = detectObjectFormat(ad.refs);
 const branch = (ad.head ?? "refs/heads/main").replace(/^refs\/heads\//, "");
 const tipRefName = `refs/heads/${branch}`;
 const advertisedTip = ad.refs.get(tipRefName);
-if (!advertisedTip) throw new Error(`the forge advertises no ${tipRefName}`);
+if (!advertisedTip) throw new ForgePageError("missing advertised default ref");
 
 const treeData = await wholeTree(forge, { ref: tipRefName, format, expectedRefTip: advertisedTip });
 
@@ -177,20 +176,16 @@ let entries: TreeEntry[];
 let chrome: Chrome;
 {
   const snapshotHead = treeData.snapshotToken;
-  let refs: Ref[];
-  let tipRef: Ref;
+  const { refs, selection } = await resolveForgeRefs(forge, ad, format, snapshotHead, repository.repositoryId);
+  const tipRef = refs.find((r) => r.name === tipRefName);
+  if (!tipRef) throw new ForgePageError("missing default ref");
+  step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
   let commits: Map<string, Commit>;
   const commitAnchor = new Map<string, { ref: string; tip: string }>();
   let order: string[];
   let last: Map<string, string>;
 
-  {
-    entries = treeData.entries;
-    refs = await resolveForgeRefs(forge, ad, format, snapshotHead);
-    tipRef = refs.find((r) => r.name === tipRefName)!;
-    step(`${refs.length} refs (${format}); ${branch} at ${tipRef.commit}`);
-  }
-
+  entries = treeData.entries;
   const byPath = new Map(entries.map((e) => [e.path, e]));
   if (byPath.size !== entries.length) throw new ForgePageError("duplicate tree path");
   const children = new Map<string, TreeEntry[]>([["", []]]);
@@ -263,7 +258,7 @@ let chrome: Chrome;
 
   const [issueData, pullData] = await Promise.all([
     forgeIssues(forge, snapshotHead),
-    forgePulls(forge, snapshotHead, format, repository.repositoryId),
+    forgePulls(forge, snapshotHead, selection),
   ]);
   step(`${issueData.issues.length} issues, ${pullData.pulls.length} pull requests`);
 
