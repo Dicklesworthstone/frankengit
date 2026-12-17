@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fgit_admission::AdmissionLimits;
 use fgit_authority::IdempotencyKey;
@@ -183,8 +183,10 @@ fn open_serving(parsed: &ParsedArgs) -> Result<OneNode, String> {
             .with_object_format(parsed.format),
     )
     .map_err(|e| e.to_string())?;
-    node.bring_into_service_at_current_head()
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = node.bring_into_service_at_current_head() {
+        let _ = node.shutdown();
+        return Err(e.to_string());
+    }
     Ok(node)
 }
 
@@ -414,8 +416,11 @@ fn run_deprovision(args: &[String]) -> Result<u8, String> {
         }
     }
     if let Some(catalog_path) = parsed.flags.get("--repositories-file") {
-        let bytes = std::fs::read(catalog_path)
-            .map_err(|err| format!("failed to read --repositories-file {catalog_path:?}: {err}"))?;
+        let bytes = fgit_node::bounded_file::read_regular_bytes(
+            Path::new(catalog_path),
+            fgit_cli::http_catalog::MAX_HTTP_CATALOG_BYTES,
+            "--repositories-file",
+        )?;
         let records = fgit_cli::http_catalog::parse_http_catalog(&bytes)
             .map_err(|err| format!("invalid --repositories-file {catalog_path:?}: {err}"))?;
         for rec in records {

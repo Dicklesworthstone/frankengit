@@ -10,9 +10,10 @@
 //! - `fg evidence list`
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgit_admission::AdmissionLimits;
 use fgit_admission::merge::native::evidence_exchange::evaluate_satisfied_requirements;
@@ -804,8 +805,10 @@ fn open_serving_node(
         NodeConfig::new(storage, tenant, repository).with_object_format(format),
     )
     .map_err(|e| format!("open node: {e}"))?;
-    node.bring_into_service_at_current_head()
-        .map_err(|e| format!("bring node into service: {e}"))?;
+    if let Err(e) = node.bring_into_service_at_current_head() {
+        let _ = node.shutdown();
+        return Err(format!("bring node into service: {e}"));
+    }
     Ok(node)
 }
 
@@ -985,7 +988,7 @@ fn parse_evidence_record_id_sha256(hex: &str) -> Result<EvidenceRecordId, String
 }
 
 fn read_root_secret_file(path: &Path) -> Result<RootSecret, String> {
-    let raw = read_bounded_regular_file(path, 256)?;
+    let raw = fgit_node::bounded_file::read_private_regular_bytes(path, 256, "origin secret file")?;
     let text = std::str::from_utf8(&raw)
         .map_err(|_| "origin secret file must be UTF-8 hex")?
         .trim();
@@ -994,34 +997,11 @@ fn read_root_secret_file(path: &Path) -> Result<RootSecret, String> {
 }
 
 fn read_bounded_regular_file(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "{} must be a regular non-symlink file",
-            path.display()
-        ));
-    }
-    if meta.len() > limit as u64 {
-        return Err(format!(
-            "{} exceeds bounded file size limit {limit}",
-            path.display()
-        ));
-    }
-    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take((limit + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    if buf.len() > limit {
-        return Err(format!(
-            "{} grew past bounded file size limit {limit}",
-            path.display()
-        ));
-    }
-    Ok(buf)
+    fgit_node::bounded_file::read_regular_bytes(path, limit, "evidence file")
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1032,9 +1012,22 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .ok_or("invalid output file path")?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
     Ok(())
 }
 
@@ -1111,5 +1104,40 @@ mod tests {
             assert_eq!(replay_completeness_name(grade), text);
         }
         assert!(parse_replay_completeness("trust-me").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_secret_reader_and_atomic_writer_enforce_bounds_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fgit-evidence-secret-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let hex_secret = "11".repeat(32);
+
+        let ok_path = dir.join("origin.secret");
+        write_private_derived_file_atomic(&ok_path, format!("{hex_secret}\n").as_bytes()).unwrap();
+        assert!(read_root_secret_file(&ok_path).is_ok());
+
+        let world_path = dir.join("world.secret");
+        fs::write(&world_path, format!("{hex_secret}\n")).unwrap();
+        fs::set_permissions(&world_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_root_secret_file(&world_path).is_err());
+
+        let link_path = dir.join("link.secret");
+        symlink(&ok_path, &link_path).unwrap();
+        assert!(read_root_secret_file(&link_path).is_err());
+
+        let out_bundle = dir.join("bundle.bin");
+        write_file_atomic(&out_bundle, b"bundle-v1").unwrap();
+        assert_eq!(fs::read(&out_bundle).unwrap(), b"bundle-v1");
+        write_file_atomic(&out_bundle, b"bundle-v2").unwrap();
+        assert_eq!(fs::read(&out_bundle).unwrap(), b"bundle-v2");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

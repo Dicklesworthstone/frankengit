@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -442,37 +442,7 @@ pub(crate) fn run_verify_export(args: &[String]) -> Result<u8, String> {
 }
 
 fn read_private_secret(path: &Path) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| format!("failed to stat credential file {}: {err}", path.display()))?;
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-        return Err(format!(
-            "credential file {} must be a regular non-symlink file",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o077 != 0 {
-            return Err(format!(
-                "credential file {} must not be group/world readable (mode {:o})",
-                path.display(),
-                meta.mode() & 0o777
-            ));
-        }
-    }
-    if meta.len() > 256 {
-        return Err(format!(
-            "credential file {} exceeds 256 byte limit",
-            path.display()
-        ));
-    }
-    let file = fs::File::open(path)
-        .map_err(|err| format!("failed to open credential file {}: {err}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take(257)
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("failed to read credential file {}: {err}", path.display()))?;
+    let buf = fgit_node::bounded_file::read_private_regular_bytes(path, 256, "credential file")?;
     let text = String::from_utf8(buf)
         .map_err(|_| format!("credential file {} is not valid UTF-8", path.display()))?;
     let trimmed = text.trim_end_matches(['\r', '\n']).to_owned();
@@ -563,4 +533,53 @@ fn parse_u64(raw: &str, flag: &str) -> Result<u64, String> {
 fn parse_usize(raw: &str, flag: &str) -> Result<usize, String> {
     raw.parse::<usize>()
         .map_err(|_| format!("invalid integer for {flag}: {raw:?}"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn read_private_secret_enforces_mode_symlink_and_size_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "fgit-acct-export-secret-{}-{}",
+            std::process::id(),
+            NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok_file = dir.join("ok.tok");
+        fs::write(&ok_file, b"fg_pat_example_secret\n").unwrap();
+        fs::set_permissions(&ok_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_private_secret(&ok_file).unwrap(),
+            "fg_pat_example_secret"
+        );
+
+        let wide_file = dir.join("wide.tok");
+        fs::write(&wide_file, b"fg_pat_example_secret\n").unwrap();
+        fs::set_permissions(&wide_file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private_secret(&wide_file).is_err());
+
+        let link_file = dir.join("link.tok");
+        symlink(&ok_file, &link_file).unwrap();
+        assert!(read_private_secret(&link_file).is_err());
+
+        let huge_file = dir.join("huge.tok");
+        fs::write(&huge_file, vec![b'a'; 300]).unwrap();
+        fs::set_permissions(&huge_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_private_secret(&huge_file).is_err());
+
+        let empty_file = dir.join("empty.tok");
+        fs::write(&empty_file, b"\n").unwrap();
+        fs::set_permissions(&empty_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_private_secret(&empty_file).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
