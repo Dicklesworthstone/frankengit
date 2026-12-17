@@ -9,7 +9,7 @@ use super::{
     validate_work, work_fields,
 };
 #[cfg(test)]
-use super::{GitOid, NodeConfig, OneNode, Options, RefName, SourceMatch};
+use super::{GitOid, NodeConfig, OneNode, Options, ReadTools, RefName, SourceMatch};
 use fgit_forge::source_symbols::{
     MAX_SYMBOL_WORK, PROFILE, SymbolKind, SymbolMatch, SymbolMatchMode, SymbolQuery,
     SymbolReadError, SymbolSearchReport,

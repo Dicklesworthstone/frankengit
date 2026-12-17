@@ -146,7 +146,7 @@ const fn source_error(error: &MergeSourceError) -> ToolError {
         _ => ToolError::failed("rebase_source_unavailable"),
     }
 }
-fn preparation_error(error: &PreparationError) -> ToolError {
+const fn preparation_error(error: &PreparationError) -> ToolError {
     match error {
         PreparationError::InvalidLimits
         | PreparationError::InvalidMetadata

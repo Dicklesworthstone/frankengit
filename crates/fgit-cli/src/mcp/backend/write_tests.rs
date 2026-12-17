@@ -66,7 +66,7 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xa2; 16]),
             format: self.format,
             incarnation: Some(self.incarnation),
-            writes: super::super::Default::default().with_issues(writes),
+            writes: super::super::WriteGrants::default().with_issues(writes),
             principal: (writes || outcomes).then_some(PrincipalId::from_bytes([principal; 16])),
             queues: Default::default(),
             artifact_root: None,

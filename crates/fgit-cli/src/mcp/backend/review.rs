@@ -9,7 +9,7 @@ pub(super) use pull_candidate::render as render_pull_candidate;
 mod tests;
 
 #[cfg(test)]
-use super::{NodeConfig, OneNode, Options, head_token, parse_head};
+use super::{NodeConfig, OneNode, Options, ReadTools, head_token, parse_head};
 use super::{
     NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, decimal, head, hex, json,
     object, require_fields, string, text, unhex,

@@ -4,6 +4,8 @@ use super::{
     CREATE, DELETE, GitHashAlgorithm, Input, Object, ToolError, UPDATE, Value, common, json,
     object, require_fields, text,
 };
+#[cfg(test)]
+use super::{ExpectedOld, ProposedNew, hex};
 use std::collections::BTreeSet;
 const MAX_COMMANDS: usize = fgit_node::OneNode::MAX_BRANCH_TRANSACTION_COMMANDS;
 

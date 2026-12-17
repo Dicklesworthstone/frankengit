@@ -1,7 +1,7 @@
 //! Canonical issue discovery under the same launch/credential grant as reads.
 //! The forge engine owns snapshot pinning, candidate cursors and bounded work.
 #[cfg(test)]
-use super::{IssueAction, IssueNumber, NodeConfig, OneNode, Options, head_token};
+use super::{IssueAction, IssueNumber, NodeConfig, OneNode, Options, ReadTools, head_token};
 use super::{
     IssueReadRefusal, IssueState, NodeTools, Object, Tool, ToolError, Value, decimal, head,
     issue_error, json, labels, limit, object, optional, rendered, require_fields, schema, snapshot,

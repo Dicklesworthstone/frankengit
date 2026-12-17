@@ -6,7 +6,7 @@ use super::{
     require_fields, text,
 };
 #[cfg(test)]
-use super::{MAX_BUNDLE_BYTES, hex};
+use super::{DecisionOutcome, MAX_BUNDLE_BYTES, hex};
 use fgit_types::{GitOid, MAX_REF_NAME_LEN, RefName};
 
 pub(super) const NAME: &str = "frankengit_source_publish_rebase";

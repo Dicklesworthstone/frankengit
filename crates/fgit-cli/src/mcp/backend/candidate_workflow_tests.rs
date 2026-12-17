@@ -233,7 +233,9 @@ impl Fixture {
     fn options(&self, principal: u8, reviews: bool, merges: bool) -> Options {
         let mut options = self.options.clone();
         options.principal = Some(actor(principal));
-        options.writes = Default::default().with_reviews(reviews).with_merges(merges);
+        options.writes = WriteGrants::default()
+            .with_reviews(reviews)
+            .with_merges(merges);
         options
     }
     fn review(&self, key: &str, version: &str, decision: &str) -> Object {

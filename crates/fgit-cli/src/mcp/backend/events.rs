@@ -1,7 +1,7 @@
 //! Canonical collaboration event retrieval through independent launch-time read
 //! grants. The node owns filtering, source selection and cursor advancement.
 #[cfg(test)]
-use super::{NodeConfig, Options, hex};
+use super::{NodeConfig, Options, ReadTools, hex};
 use super::{
     NodeTools, Object, OneNode, RepositoryAuthorityHeadId, Tool, ToolError, Value, json, object,
     parse_head, require_fields, string, text,

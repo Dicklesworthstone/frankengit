@@ -3,7 +3,7 @@
 //! outputs; Git/source grants do not filter or imply this capability.
 #[cfg(test)]
 use super::{
-    DigestAlgorithmId, DigestBytes, NodeConfig, OneNode, Options, PrincipalId,
+    DigestAlgorithmId, DigestBytes, NodeConfig, OneNode, Options, ReadTools,
     RepositoryAuthorityHeadId, all_registered_tool_names,
 };
 use super::{

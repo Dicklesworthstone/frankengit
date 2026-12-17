@@ -1,5 +1,7 @@
 //! Complete-only canonical proof and byte rendering. No content is returned
 //! until the native verifier, all byte limits and cancellation checks succeed.
+#[cfg(test)]
+use super::unhex;
 use super::{
     CHUNK_BYTES, MAX_PROOF_BYTES, MAX_RESULT_BYTES, NodeTools, PROFILE, PROOF_FORMAT, Query,
     ToolError, Value, VerifiedBlobEnvelope, checkpoint, encode_verified_blob_envelope, head_token,

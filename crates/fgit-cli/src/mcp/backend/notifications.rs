@@ -23,7 +23,7 @@ pub(super) const fn read_permitted(options: &Options) -> bool {
         && options.principal.is_some()
         && options.incarnation.is_some()
 }
-fn read_kind_permitted(options: &Options, kind: NotificationTargetKind) -> bool {
+const fn read_kind_permitted(options: &Options, kind: NotificationTargetKind) -> bool {
     read_permitted(options)
         && match kind {
             NotificationTargetKind::Issue => options.reads.issues(),
@@ -31,7 +31,7 @@ fn read_kind_permitted(options: &Options, kind: NotificationTargetKind) -> bool 
             NotificationTargetKind::PullRequest => options.reads.pulls(),
         }
 }
-pub(super) fn write_permitted(options: &Options) -> bool {
+pub(super) const fn write_permitted(options: &Options) -> bool {
     read_permitted(options) && options.writes.notifications()
 }
 pub(super) fn is_read(name: &str) -> bool {

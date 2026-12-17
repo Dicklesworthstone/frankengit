@@ -145,7 +145,7 @@ impl Fixture {
             incarnation: None,
             queues: Default::default(),
             artifact_root: None,
-            writes: super::super::super::super::Default::default()
+            writes: super::super::super::super::WriteGrants::default()
                 .with_issues(true)
                 .with_discussions(true)
                 .with_pulls(true),

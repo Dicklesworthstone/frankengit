@@ -7,7 +7,7 @@ mod progressive;
 mod tests;
 
 #[cfg(test)]
-use super::{GitHashAlgorithm, NodeConfig, OneNode, Options, PrincipalId, agent_context, hex};
+use super::{NodeConfig, OneNode, Options, ReadTools, hex};
 use super::{
     NodeTools, Object, Tool, ToolError, Value, json, object, require_fields, string, text,
 };

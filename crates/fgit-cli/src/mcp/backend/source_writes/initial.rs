@@ -2,7 +2,8 @@
 //! zero base, and do not pre-read branch freshness before historical recovery.
 #[cfg(test)]
 use super::{
-    CHUNK_BYTES, CREATE, DELETE, MAX_BUNDLE_BYTES, MAX_CHUNKS, PUBLISH, RENAME, UPDATE, hex, tools,
+    CHUNK_BYTES, CREATE, DELETE, MAX_BUNDLE_BYTES, MAX_CHUNKS, PUBLISH, RENAME, UPDATE, hex, json,
+    tools,
 };
 use super::{
     ExpectedOld, GitHashAlgorithm, NodeTools, Object, ProposedNew, RefCommand, ToolError, Value,

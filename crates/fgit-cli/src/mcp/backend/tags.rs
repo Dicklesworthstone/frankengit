@@ -9,8 +9,8 @@ mod tests;
 
 #[cfg(test)]
 use super::{
-    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, OneNode, Options, agent, outcomes,
-    parse_head, tools_for_options,
+    CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, OneNode, Options, ReadTools, agent,
+    outcomes, parse_head, tools_for_options,
 };
 use super::{
     NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, hex, json,

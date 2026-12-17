@@ -178,7 +178,7 @@ impl Fixture {
             repository,
             format,
             incarnation: Some(incarnation),
-            writes: Default::default().with_source(true),
+            writes: WriteGrants::default().with_source(true),
             principal: Some(actor()),
             queues: Default::default(),
             artifact_root: None,

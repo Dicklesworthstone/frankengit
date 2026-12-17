@@ -14,7 +14,7 @@ fn options(fixture: &Fixture, principal: PrincipalId, pull_writes: bool) -> Opti
     let mut options = fixture.options.clone();
     options.principal = Some(principal);
     options.reads = options.reads.with_outcomes(false);
-    options.writes = Default::default()
+    options.writes = WriteGrants::default()
         .with_pulls(pull_writes)
         .with_notifications(true);
     options

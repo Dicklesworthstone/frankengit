@@ -47,7 +47,7 @@ impl Fixture {
             repository: RepositoryId::from_bytes([0xd2; 16]),
             format,
             incarnation: None,
-            writes: Default::default().with_source(true),
+            writes: WriteGrants::default().with_source(true),
             principal: Some(actor()),
             queues: Default::default(),
             artifact_root: None,

@@ -8,7 +8,7 @@ mod symbols;
 #[cfg(test)]
 use super::{
     CANONICAL_CODEC_VERSION, DigestAlgorithmId, DigestBytes, NodeConfig, OneNode, Options,
-    parse_head,
+    ReadTools, parse_head,
 };
 use super::{
     NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, head_token, hex,
@@ -237,7 +237,7 @@ fn validate_coordinates(
     Ok(())
 }
 
-fn validate_work(
+const fn validate_work(
     limits: SearchLimits,
     selected: usize,
     read: usize,

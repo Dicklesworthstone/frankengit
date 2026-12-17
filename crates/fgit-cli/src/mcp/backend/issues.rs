@@ -7,7 +7,7 @@ use super::{
     limit, object, require_fields, schema, string, text,
 };
 #[cfg(test)]
-use super::{NodeConfig, OneNode, Options, head_token};
+use super::{NodeConfig, OneNode, Options, ReadTools, head_token};
 use fgit_forge::event::issue::{
     CrossReferenceEdge, IssueAction, IssueCommentAnchor, IssueSnapshot, IssueState,
 };

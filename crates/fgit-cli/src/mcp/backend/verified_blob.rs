@@ -8,12 +8,12 @@ mod output;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use super::{GitHashAlgorithm, OneNode, Options};
 use super::{
     NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, head, head_token, hex,
     json, object, require_fields, string, text, unhex,
 };
+#[cfg(test)]
+use super::{OneNode, Options, ReadTools};
 use fgit_types::RefName;
 use fgit_verified_read::blob::{
     VerifiedBlobEnvelope, VerifiedBlobRefusal, encode_verified_blob_envelope, validate_blob_path,

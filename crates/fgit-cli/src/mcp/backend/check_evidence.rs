@@ -4,9 +4,7 @@ mod output;
 mod report;
 
 #[cfg(test)]
-use super::{
-    GitHashAlgorithm, NodeConfig, OneNode, Options, PrincipalId, all_registered_tool_names,
-};
+use super::{NodeConfig, OneNode, Options, ReadTools, all_registered_tool_names};
 use super::{
     NodeTools, Object, RepositoryAuthorityHeadId, Tool, ToolError, Value, decimal, head_token, hex,
     json, object, parse_head, require_fields, string, text, unhex,

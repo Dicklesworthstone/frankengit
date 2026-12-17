@@ -9,7 +9,7 @@ use super::{
     subject_fields, subject_properties, text, text_schema,
 };
 #[cfg(test)]
-use super::{MAX_BUNDLE_BYTES, RefName, common, oid};
+use super::{MAX_BUNDLE_BYTES, RefName, common};
 use fgit_crypto::{GitObjectKind, git_object_id, sha256_digest};
 use fgit_forge::preparation::{
     ConflictKind, MergeEntry, MergeMetadata, MergePreparation, MergeProfile, PreparationError,
