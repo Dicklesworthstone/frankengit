@@ -243,6 +243,8 @@ let chrome: Chrome;
       maxCommits: 128,
       maxTreeEntries: 500_000,
       limit: 5000,
+      firstParents: order,
+      selection,
       stopWhenResolved: byPath,
       onProgress: ({ windows, commitsScanned, resolved, remainingTipPaths, windowCommits }) => {
         if (windows % 25 === 0) {
