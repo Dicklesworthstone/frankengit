@@ -3314,3 +3314,856 @@ fn events_long_poll_wait_revalidates_live_authorization_before_disclosure() {
     let _ = server_handle.join().unwrap();
     let _ = id_node.shutdown();
 }
+
+#[test]
+fn organisation_owned_private_repo_http_pat_discovery_agent_and_lifecycle_enforcement() {
+    use fgit_forge::event::organisation::{
+        OrganisationAction, OrganisationCommand, OrganisationRole,
+    };
+    use fgit_forge::{AggregateVersion, OrganisationNumber};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    const ORG_ACME: PrincipalId = PrincipalId::from_bytes([0x60; 16]);
+    const AGENT_DAVE: PrincipalId = PrincipalId::from_bytes([0x54; 16]);
+    const ORG_FILE_REPO: RepositoryId = RepositoryId::from_bytes([0x24; 16]);
+    const ORG_FILE_ROUTE: &str = "/acme/org-file.git";
+
+    let dir = TempDir::new("org-http-access").unwrap();
+    let format = GitHashAlgorithm::Sha1;
+    let now = now_secs();
+
+    // 1. Shared identity authority with Organisation account #1 (ORG_ACME) and
+    //    human accounts #2 (ALICE = Owner), #3 (BOB = Maintainer), #4 (CAROL =
+    //    Member), and #5 (DAVE = outsider).
+    let id_node = init_serving_node(&dir.path().join("id"), IDENTITY_REPO, format, None, None);
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.admit_account_durable_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-create-org-acct"),
+            &AccountCommand {
+                number: AccountNumber::FIRST,
+                expected_version: ExpectedVersion::NewStream,
+                action: AccountAction::Create {
+                    principal: ORG_ACME,
+                    kind: AccountKind::Organisation,
+                    identity: AccountIdentityKey::OperatorHandle {
+                        handle: "acme".into(),
+                    },
+                },
+            },
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+
+    let (pat_alice, _, _) = create_account_with_pat_and_ssh(&id_node, 2, ALICE, "alice", 0x81);
+    let (pat_bob, _, _) = create_account_with_pat_and_ssh(&id_node, 3, BOB, "bob", 0x82);
+    let (pat_carol, _, _) = create_account_with_pat_and_ssh(&id_node, 4, CAROL, "carol", 0x83);
+    let (pat_dave, _, _) = create_account_with_pat_and_ssh(&id_node, 5, DAVE, "dave", 0x84);
+
+    let org_num = OrganisationNumber::try_new(1).unwrap();
+    let admit_org = |actor: PrincipalId, cmd: &OrganisationCommand, key: &str| {
+        let req = id_node.request_context();
+        let (_, terminal) = id_node
+            .runtime()
+            .block_on(id_node.admit_organisation_durable_in(
+                &req,
+                &op_session(actor, key),
+                cmd,
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(
+            matches!(terminal.outcome, DecisionOutcome::Committed { .. }),
+            "org command {key} must commit: {:?}",
+            terminal.outcome
+        );
+    };
+    admit_org(
+        ADMIN,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::NewStream,
+            action: OrganisationAction::Create {
+                slug: "acme".into(),
+                display_name: "Acme Corp".into(),
+                initial_owners: vec![ADMIN, ALICE],
+            },
+        },
+        "org-http-create-acme",
+    );
+    admit_org(
+        ALICE,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::Exactly(AggregateVersion::FIRST),
+            action: OrganisationAction::AddMember {
+                principal: BOB,
+                role: OrganisationRole::Maintainer,
+            },
+        },
+        "org-http-add-bob",
+    );
+    admit_org(
+        ALICE,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(2).unwrap()),
+            action: OrganisationAction::AddMember {
+                principal: CAROL,
+                role: OrganisationRole::Member,
+            },
+        },
+        "org-http-add-carol",
+    );
+
+    let id_req = id_node.request_context();
+    for (repo_id, route, key) in [
+        (PRIVATE_REPO, PRIVATE_ROUTE, "org-http-own-priv"),
+        (ORG_FILE_REPO, ORG_FILE_ROUTE, "org-http-own-file"),
+    ] {
+        let (_, out) = id_node
+            .runtime()
+            .block_on(id_node.assign_repository_owner_in(
+                &id_req,
+                &op_session(ADMIN, key),
+                repo_id,
+                AccountNumber::FIRST,
+                route.into(),
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    drop(id_req);
+
+    // 2. Provision org-owned private repo (PAT + agent) and file-token repo.
+    let private_node =
+        init_serving_node(&dir.path().join("priv"), PRIVATE_REPO, format, None, None);
+    let _ = seed_repo_commit(
+        &dir,
+        "org-priv",
+        &private_node,
+        format,
+        "secret.txt",
+        PRIVATE_CANARY,
+    );
+    let org_file_node = init_serving_node(
+        &dir.path().join("org-file"),
+        ORG_FILE_REPO,
+        format,
+        None,
+        None,
+    );
+
+    // Seed matching sponsor accounts on `private_node` and issue sponsored
+    // `fgagent_` credentials for Maintainer Bob, Member Carol, and outsider Dave.
+    let priv_req = private_node.request_context();
+    for (num, principal, handle) in [(3_u64, BOB, "bob"), (4, CAROL, "carol"), (5, DAVE, "dave")] {
+        let (_, out) = private_node
+            .runtime()
+            .block_on(private_node.admit_account_durable_in(
+                &priv_req,
+                &op_session(ADMIN, &format!("org-http-local-acct-{num}")),
+                &AccountCommand {
+                    number: AccountNumber::try_new(num).unwrap(),
+                    expected_version: ExpectedVersion::NewStream,
+                    action: AccountAction::Create {
+                        principal,
+                        kind: AccountKind::Human,
+                        identity: AccountIdentityKey::OperatorHandle {
+                            handle: handle.into(),
+                        },
+                    },
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    }
+    let issue_agent = |num: u64, sponsor: PrincipalId, agent: PrincipalId, key: &str| {
+        let issued = private_node
+            .runtime()
+            .block_on(private_node.create_account_agent_credential_in(
+                &priv_req,
+                &op_session(sponsor, key),
+                CreateAccountAgentCredentialRequest {
+                    account_number: AccountNumber::try_new(num).unwrap(),
+                    agent_principal: agent,
+                    issued_at: now.saturating_sub(10),
+                    expires_at: now + 3600,
+                    operations: ISSUES_READ | ISSUES_WRITE | SOURCE_READ,
+                    source_scope: None,
+                },
+                AdmissionLimits::default(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            issued.outcome.outcome,
+            DecisionOutcome::Committed { .. }
+        ));
+        issued.raw_token
+    };
+    let bob_agent = issue_agent(3, BOB, AGENT_BOB, "org-http-bob-agent");
+    let carol_agent = issue_agent(4, CAROL, AGENT_CAROL, "org-http-carol-agent");
+    let dave_agent = issue_agent(5, DAVE, AGENT_DAVE, "org-http-dave-agent");
+    drop(priv_req);
+
+    let file_alice_token = "a".repeat(64);
+    let file_bob_token = "b".repeat(64);
+    let file_creds_path = dir.path().join("org_file.creds");
+    let file_creds_body = format!(
+        "frankengit-http-credentials-v1 {} {} {}\n{} {} read issues-read issues-write\n{} {} read issues-read issues-write\n",
+        hex_bytes(TENANT.as_bytes()),
+        hex_bytes(ORG_FILE_REPO.as_bytes()),
+        hex_bytes(org_file_node.repository_incarnation_id().as_bytes()),
+        hex_bytes(&sha256_digest(file_alice_token.as_bytes())),
+        hex_bytes(ALICE.as_bytes()),
+        hex_bytes(&sha256_digest(file_bob_token.as_bytes())),
+        hex_bytes(BOB.as_bytes()),
+    );
+    fs::write(&file_creds_path, file_creds_body).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&file_creds_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let id_cfg = IdentityAuthorityConfig::for_node(&id_node);
+    let services = HttpRepositoryServices::ALL;
+    let route_private =
+        HttpRepositoryRoute::try_new_canonical(PRIVATE_ROUTE.into(), &private_node, services)
+            .unwrap()
+            .with_identity_authority(id_cfg.clone());
+    let route_org_file = HttpRepositoryRoute::try_new(
+        ORG_FILE_ROUTE.into(),
+        &org_file_node,
+        &file_creds_path,
+        services,
+    )
+    .unwrap()
+    .with_identity_authority(id_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
+    let server_handle = std::thread::spawn(move || {
+        let res = private_node.serve_http_repositories_until_stopped(
+            &listener,
+            6,
+            vec![route_private, route_org_file],
+            &|| Ok(stop_srv.load(Ordering::Acquire)),
+        );
+        let _ = private_node.shutdown();
+        let _ = org_file_node.shutdown();
+        res
+    });
+
+    let open_issue_raw = |route: &str, num: u64, token: &str, key: &str, title: &str| {
+        http_raw(
+            addr,
+            "POST",
+            &format!("{route}/api/v1/issues/{num}/open"),
+            Some(token),
+            Some("application/x-www-form-urlencoded"),
+            &format!("Idempotency-Key: {key}\r\n"),
+            Some(&format!(
+                "expected_version=0&title={title}&body=body+{title}"
+            )),
+        )
+    };
+
+    // 3. Outsider Dave (PAT + sponsored agent) -> 401 byte-identical to absent
+    //    repo across Git, issues, collaborators, usage, and hidden from discovery.
+    for suffix in [
+        "/info/refs?service=git-upload-pack",
+        "/api/v1/issues",
+        "/api/v1/collaborators",
+        "/api/v1/usage",
+    ] {
+        let absent = http_raw(
+            addr,
+            "GET",
+            &format!("{ABSENT_ROUTE}{suffix}"),
+            Some(&pat_dave),
+            None,
+            "",
+            None,
+        );
+        let priv_dave = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}{suffix}"),
+            Some(&pat_dave),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(absent.status, 401);
+        assert_eq!(
+            priv_dave.raw, absent.raw,
+            "outsider PAT must be byte-identical to absent on {suffix}"
+        );
+    }
+    let absent_agent = http_raw(
+        addr,
+        "GET",
+        &format!("{ABSENT_ROUTE}/api/v1/issues"),
+        Some(&dave_agent),
+        None,
+        "",
+        None,
+    );
+    let priv_dave_agent = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+        Some(&dave_agent),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(priv_dave_agent.status, 401);
+    assert_eq!(priv_dave_agent.raw, absent_agent.raw);
+    let disc_dave = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&pat_dave),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_dave.status, 200);
+    assert_no_private_canary(&disc_dave, "outsider Dave org discovery");
+
+    // 4. Org Owner Alice (PAT) -> discovery, Git read, visibility, collaborators,
+    //    usage (Admin), and issue write ALL succeed (200).
+    let disc_alice = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&pat_alice),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_alice.status, 200);
+    assert!(
+        disc_alice.body.contains(PRIVATE_ROUTE),
+        "org owner Alice must discover org private repo: {}",
+        disc_alice.body
+    );
+    for suffix in [
+        "/info/refs?service=git-upload-pack",
+        "/api/v1/visibility",
+        "/api/v1/collaborators",
+        "/api/v1/usage",
+    ] {
+        let resp = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}{suffix}"),
+            Some(&pat_alice),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "org owner Alice must succeed on {suffix}: {}",
+            resp.body
+        );
+    }
+    let alice_open = open_issue_raw(PRIVATE_ROUTE, 1, &pat_alice, "org-alice-1", "ORG_ALICE_1");
+    assert_eq!(
+        alice_open.status, 200,
+        "org owner write: {}",
+        alice_open.body
+    );
+
+    // 5. Org Maintainer Bob (PAT + sponsored agent) -> discovery, Git read, and
+    //    issue write succeed (200); Admin routes (collaborators, usage) return 403.
+    let disc_bob = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&pat_bob),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_bob.status, 200);
+    assert!(disc_bob.body.contains(PRIVATE_ROUTE));
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/info/refs?service=git-upload-pack"),
+            Some(&pat_bob),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    let bob_open = open_issue_raw(PRIVATE_ROUTE, 2, &pat_bob, "org-bob-2", "ORG_BOB_2");
+    assert_eq!(
+        bob_open.status, 200,
+        "maintainer PAT write: {}",
+        bob_open.body
+    );
+    let bob_agent_open = open_issue_raw(
+        PRIVATE_ROUTE,
+        3,
+        &bob_agent,
+        "org-bob-agent-3",
+        "ORG_BOB_AGENT_3",
+    );
+    assert_eq!(
+        bob_agent_open.status, 200,
+        "maintainer agent write: {}",
+        bob_agent_open.body
+    );
+    for admin_suffix in ["/api/v1/collaborators", "/api/v1/usage"] {
+        let resp = http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}{admin_suffix}"),
+            Some(&pat_bob),
+            None,
+            "",
+            None,
+        );
+        assert_eq!(
+            resp.status, 403,
+            "maintainer must be refused Admin {admin_suffix}: {}",
+            resp.body
+        );
+    }
+
+    // 6. Org Member Carol (PAT + sponsored agent) -> discovery & reads succeed
+    //    (200); writes return 403 Forbidden.
+    let disc_carol = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&pat_carol),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_carol.status, 200);
+    assert!(disc_carol.body.contains(PRIVATE_ROUTE));
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&pat_carol),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&carol_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        open_issue_raw(PRIVATE_ROUTE, 4, &pat_carol, "org-carol-4", "CAROL_DENY").status,
+        403
+    );
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            4,
+            &carol_agent,
+            "org-carol-agent-4",
+            "CAROL_AGENT_DENY",
+        )
+        .status,
+        403
+    );
+
+    // 7. Live role downgrade (Bob: Maintainer -> Member) takes effect on the
+    //    very next request without server restart.
+    admit_org(
+        ALICE,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(3).unwrap()),
+            action: OrganisationAction::SetRole {
+                principal: BOB,
+                role: OrganisationRole::Member,
+            },
+        },
+        "org-http-downgrade-bob",
+    );
+    assert_eq!(
+        open_issue_raw(PRIVATE_ROUTE, 5, &pat_bob, "org-bob-down-5", "BOB_DOWN_PAT").status,
+        403
+    );
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            5,
+            &bob_agent,
+            "org-bob-down-agent-5",
+            "BOB_DOWN_AGENT",
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&pat_bob),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&bob_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+
+    // 8. Live member removal (Carol removed) -> immediate 401 byte-identical to
+    //    absent across PAT, agent, and discovery; Alice twin still succeeds.
+    admit_org(
+        ALICE,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(4).unwrap()),
+            action: OrganisationAction::RemoveMember { principal: CAROL },
+        },
+        "org-http-remove-carol",
+    );
+    let absent_issues_pat = http_raw(
+        addr,
+        "GET",
+        &format!("{ABSENT_ROUTE}/api/v1/issues"),
+        Some(&pat_carol),
+        None,
+        "",
+        None,
+    );
+    let carol_removed_pat = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+        Some(&pat_carol),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(carol_removed_pat.status, 401);
+    assert_eq!(carol_removed_pat.raw, absent_issues_pat.raw);
+    let carol_removed_agent = http_raw(
+        addr,
+        "GET",
+        &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+        Some(&carol_agent),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(carol_removed_agent.status, 401);
+    assert_eq!(carol_removed_agent.raw, absent_agent.raw);
+    let disc_carol_after = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&pat_carol),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_carol_after.status, 200);
+    assert_no_private_canary(&disc_carol_after, "removed Carol org discovery");
+
+    // 9. Non-owner caller AccountLifecycleState (`ReadOnly` then `Deleted`) while
+    //    the owning organisation account stays `Active`:
+    //    Promote Bob back to Maintainer first, verify PAT + file-token writes work.
+    admit_org(
+        ALICE,
+        &OrganisationCommand {
+            number: org_num,
+            expected_version: ExpectedVersion::Exactly(AggregateVersion::try_new(5).unwrap()),
+            action: OrganisationAction::SetRole {
+                principal: BOB,
+                role: OrganisationRole::Maintainer,
+            },
+        },
+        "org-http-repromote-bob",
+    );
+    assert_eq!(
+        open_issue_raw(PRIVATE_ROUTE, 6, &pat_bob, "org-bob-reprom-6", "BOB_REPROM").status,
+        200
+    );
+    assert_eq!(
+        open_issue_raw(
+            ORG_FILE_ROUTE,
+            1,
+            &file_bob_token,
+            "org-file-bob-1",
+            "BOB_FILE_1",
+        )
+        .status,
+        200
+    );
+
+    let bob_acct = AccountNumber::try_new(3).unwrap();
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.set_account_read_only_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-bob-readonly"),
+            bob_acct,
+            now,
+            "caller read-only test".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+
+    // ReadOnly Bob: writes refused (403) on PAT, agent, and file token; reads
+    // still succeed (200); active owner twin Alice still writes (200).
+    assert_eq!(
+        open_issue_raw(PRIVATE_ROUTE, 7, &pat_bob, "org-bob-ro-pat-7", "BOB_RO_PAT").status,
+        403
+    );
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            7,
+            &bob_agent,
+            "org-bob-ro-agent-7",
+            "BOB_RO_AGENT",
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        open_issue_raw(
+            ORG_FILE_ROUTE,
+            2,
+            &file_bob_token,
+            "org-bob-ro-file-2",
+            "BOB_RO_FILE",
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&pat_bob),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&bob_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{ORG_FILE_ROUTE}/api/v1/issues"),
+            Some(&file_bob_token),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        open_issue_raw(
+            PRIVATE_ROUTE,
+            7,
+            &pat_alice,
+            "org-alice-twin-7",
+            "ALICE_TWIN_7",
+        )
+        .status,
+        200
+    );
+
+    // Transition Bob to Deleted while ORG_ACME stays Active -> 401 across PAT,
+    // sponsored agent, file token, AND hidden from file-token discovery!
+    let id_req = id_node.request_context();
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.restore_account_active_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-bob-restore"),
+            bob_acct,
+            now + 1,
+            "restore before close".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.request_account_close_in(
+            &id_req,
+            &op_session(BOB, "org-http-bob-close"),
+            bob_acct,
+            now + 2,
+            now + 3_602,
+            3_600,
+            "caller close test".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    let (_, out) = id_node
+        .runtime()
+        .block_on(id_node.commit_account_deletion_in(
+            &id_req,
+            &op_session(ADMIN, "org-http-bob-delete"),
+            bob_acct,
+            now + 3_602,
+            sha256_digest(b"org-http-bob-delete-retention"),
+            "caller delete test".into(),
+            AdmissionLimits::default(),
+        ))
+        .unwrap();
+    assert!(matches!(out.outcome, DecisionOutcome::Committed { .. }));
+    drop(id_req);
+
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&pat_bob),
+            None,
+            "",
+            None,
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&bob_agent),
+            None,
+            "",
+            None,
+        )
+        .status,
+        401
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{ORG_FILE_ROUTE}/api/v1/issues"),
+            Some(&file_bob_token),
+            None,
+            "",
+            None,
+        )
+        .status,
+        401
+    );
+    let disc_bob_file = http_raw(
+        addr,
+        "GET",
+        "/api/v1/repositories",
+        Some(&file_bob_token),
+        None,
+        "",
+        None,
+    );
+    assert_eq!(disc_bob_file.status, 200);
+    assert!(
+        !disc_bob_file.body.contains(ORG_FILE_ROUTE),
+        "deleted caller file token must not discover org repo: {}",
+        disc_bob_file.body
+    );
+    // Active owner twin Alice remains unaffected on both canonical PAT and file token.
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{PRIVATE_ROUTE}/api/v1/issues"),
+            Some(&pat_alice),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_raw(
+            addr,
+            "GET",
+            &format!("{ORG_FILE_ROUTE}/api/v1/issues"),
+            Some(&file_alice_token),
+            None,
+            "",
+            None,
+        )
+        .status,
+        200
+    );
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = TcpStream::connect(addr);
+    let _ = server_handle.join().unwrap();
+    let _ = id_node.shutdown();
+}

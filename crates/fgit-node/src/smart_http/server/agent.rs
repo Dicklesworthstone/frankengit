@@ -172,15 +172,19 @@ pub(super) fn authenticate(
         },
         _ => Status::Unavailable,
     })?;
-    // Enforce live canonical ownership/visibility/collaborator grants against
-    // the route's identity authority (which may be a shared authority separate
-    // from `profile.nodes` in multi-repository deployments).
-    let (ownership, access) = super::access::read_live_access_context(profile, transport_deadline)?;
-    match fgit_forge::event::repository_access::evaluate_repository_access(
-        ownership.as_ref(),
-        access.as_ref(),
-        Some(request.authentication.sponsor()),
-        crate::agent_credentials::agent_operation_access_requirement(operation),
+    // Enforce live canonical ownership/visibility/collaborator/organisation
+    // grants and account lifecycle against the route's identity authority
+    // (which may be a shared authority separate from `profile.nodes` in
+    // multi-repository deployments).
+    let access_ctx = super::access::read_live_access_org_context(profile, transport_deadline)?;
+    let requirement = crate::agent_credentials::agent_operation_access_requirement(operation);
+    let sponsor = request.authentication.sponsor();
+    match crate::account_records::evaluate_repository_access_with_org(
+        access_ctx.ownership.as_ref(),
+        access_ctx.access.as_ref(),
+        access_ctx.owner_organisation.as_ref(),
+        Some(sponsor),
+        requirement,
     ) {
         fgit_forge::event::repository_access::AccessDecision::Uncontrolled
         | fgit_forge::event::repository_access::AccessDecision::AllowOwner
@@ -193,6 +197,23 @@ pub(super) fn authenticate(
         | fgit_forge::event::repository_access::AccessDecision::DenyInsufficientPermission => {
             return Err(Status::Forbidden);
         }
+    }
+    if access_ctx.deleted_principals.contains(&sponsor)
+        || access_ctx
+            .owner_account
+            .as_ref()
+            .is_some_and(|owner| owner.lifecycle.is_deleted())
+    {
+        return Err(Status::Unauthorized);
+    }
+    if requirement != fgit_forge::event::repository_access::AccessRequirement::Read
+        && (access_ctx.write_blocked_principals.contains(&sponsor)
+            || access_ctx
+                .owner_account
+                .as_ref()
+                .is_some_and(|owner| !owner.lifecycle.permits_writes()))
+    {
+        return Err(Status::Forbidden);
     }
     request.constrain_deadline(transport_deadline.started + transport_deadline.budget());
     request.constrain_deadline(deadline.started + deadline.budget());

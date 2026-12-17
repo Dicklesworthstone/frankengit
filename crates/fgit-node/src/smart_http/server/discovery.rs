@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fgit_forge::event::repository_access::{
-    AccessRequirement, RepositoryVisibility, effective_visibility, evaluate_repository_access,
+    AccessRequirement, RepositoryVisibility, effective_visibility,
 };
 use fgit_identity::entitlement::{
     MAX_ENTITLEMENT_FILE_BYTES, SupportEntitlementReport, SupportEntitlementVerifier,
@@ -358,15 +358,17 @@ pub(super) fn authenticate_routes<'a>(
                     profile.timeout,
                     GitDaemonSessionWorkScaling::FLAT,
                 );
-                let (ownership, access, owner_account) =
-                    super::access::read_live_access_and_owner_context(profile, &deadline)?;
+                let access_ctx = super::access::read_live_access_org_context(profile, &deadline)?;
                 if super::access::is_principal_deprovisioned(profile, grant.principal, &deadline)?
-                    || owner_account
+                    || access_ctx.deleted_principals.contains(&grant.principal)
+                    || access_ctx
+                        .owner_account
                         .as_ref()
                         .is_some_and(|owner| owner.lifecycle.is_deleted())
-                    || !evaluate_repository_access(
-                        ownership.as_ref(),
-                        access.as_ref(),
+                    || !crate::account_records::evaluate_repository_access_with_org(
+                        access_ctx.ownership.as_ref(),
+                        access_ctx.access.as_ref(),
+                        access_ctx.owner_organisation.as_ref(),
                         Some(grant.principal),
                         AccessRequirement::Read,
                     )

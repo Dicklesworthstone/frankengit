@@ -35,7 +35,7 @@ use fgit_forge::event::account::{
 };
 use fgit_forge::event::repository_access::{
     AccessDecision, AccessRequirement, CollaboratorPermission, RepositoryAccessSnapshot,
-    RepositoryVisibility, effective_visibility, evaluate_repository_access,
+    RepositoryVisibility, effective_visibility,
 };
 use fgit_forge::event::repository_ownership::RepositoryOwnershipSnapshot;
 use fgit_types::{DecisionOutcome, PrincipalId, RefusalCode};
@@ -47,7 +47,8 @@ use super::super::drive_request_while;
 use super::credentials::{CredentialFailure, CredentialSource, Grant};
 use super::{Profile, Status, discussions, issues, pulls, queues, retry_key, source};
 use crate::account_records::{
-    AccountOperationRefusal, RepositoryAccessRefusal, valid_account_session_token,
+    AccountOperationRefusal, RepositoryAccessOrgContext, RepositoryAccessRefusal,
+    evaluate_repository_access_with_org, valid_account_session_token,
 };
 use crate::plane_channel::json_quote;
 use crate::{GitDaemonSessionDeadline, GitDaemonSessionWorkScaling, LoopbackReceiveSession};
@@ -331,20 +332,43 @@ pub(super) enum RouteAccessOutcome {
     RefusedWritten,
 }
 
-/// Read live `(ownership, access)` snapshots for `profile.config.repository_id`
-/// at one authenticated `PublicationBasis` from `profile.identity_lanes()`.
-pub(super) fn read_live_access_context(
+/// Read live repository ownership, access, owner account, owning organisation,
+/// and caller lifecycle sets at ONE authenticated `PublicationBasis` from
+/// `profile.identity_lanes()`.
+pub(super) fn read_live_access_org_context(
     profile: &Profile,
     transport_deadline: &GitDaemonSessionDeadline,
-) -> Result<
-    (
-        Option<RepositoryOwnershipSnapshot>,
-        Option<RepositoryAccessSnapshot>,
-    ),
-    Status,
-> {
-    let (ownership, access, _) = read_live_access_and_owner_context(profile, transport_deadline)?;
-    Ok((ownership, access))
+) -> Result<RepositoryAccessOrgContext, Status> {
+    if !identity_authority_exists(profile) {
+        return Ok(RepositoryAccessOrgContext::default());
+    }
+    let deadline =
+        GitDaemonSessionDeadline::new(profile.timeout, GitDaemonSessionWorkScaling::FLAT);
+    let lanes = profile.identity_lanes();
+    let node = lanes
+        .lease_with_cancel(&|| !deadline.expired() && !transport_deadline.expired())
+        .map_err(|error| match error {
+            crate::node_lanes::NodeLaneRefusal::Cancelled => Status::Timeout,
+            _ => Status::Unavailable,
+        })?;
+    let context = node.session_request_context(&deadline);
+    let result = drive_request_while(
+        &node,
+        &context,
+        node.read_repository_access_org_context_in(&context, profile.config.repository_id),
+        &mut || !deadline.expired() && !transport_deadline.expired(),
+    );
+    drop(context);
+    let cleanup = if result.is_ok() {
+        lanes.restore(node)
+    } else {
+        node.shutdown()
+    };
+    if let Err(error) = cleanup {
+        super::log_cleanup(&error);
+        return Err(Status::Unavailable);
+    }
+    result.map_err(|_| Status::Unavailable)
 }
 
 pub type LiveAccessAndOwnerContext = (
@@ -504,19 +528,19 @@ pub(super) fn enforce_route_access(
     writer: &mut impl Write,
     transport_deadline: &GitDaemonSessionDeadline,
 ) -> Result<RouteAccessOutcome, Status> {
-    let (ownership, access, owner_account) =
-        read_live_access_and_owner_context(profile, transport_deadline)?;
-    if effective_visibility(ownership.as_ref(), access.as_ref()).is_none() {
+    let ctx = read_live_access_org_context(profile, transport_deadline)?;
+    if effective_visibility(ctx.ownership.as_ref(), ctx.access.as_ref()).is_none() {
         // Legacy uncontrolled repository (no canonical ownership or access).
         // Even without canonical ownership/visibility records, a restored or
-        // stale file/static HTTP credential for a canonically deprovisioned
-        // principal must fail closed with 401 Unauthorized.
+        // stale file/static HTTP credential for a canonically deprovisioned or
+        // deleted-account principal must fail closed with 401 Unauthorized.
         if !canonical_authenticated
             && identity_authority_exists(profile)
             && let Some(auth) = envelope.authorization()
             && !is_agent_bearer(auth)
             && let Ok(grant) = profile.credentials.authenticate_head(Some(auth), raw_head)
-            && is_principal_deprovisioned(profile, grant.principal, transport_deadline)?
+            && (ctx.deleted_principals.contains(&grant.principal)
+                || is_principal_deprovisioned(profile, grant.principal, transport_deadline)?)
         {
             return Err(Status::Unauthorized);
         }
@@ -560,16 +584,17 @@ pub(super) fn enforce_route_access(
         None
     };
 
-    let owner_principal = ownership.as_ref().map(|own| own.owner_principal);
+    let owner_principal = ctx.ownership.as_ref().map(|own| own.owner_principal);
     let attach_owner = |mut p: Profile| -> Profile {
         if let Some(owner) = owner_principal {
             p.credentials = p.credentials.with_capacity_storage_account(owner);
         }
         p
     };
-    let decision = evaluate_repository_access(
-        ownership.as_ref(),
-        access.as_ref(),
+    let decision = evaluate_repository_access_with_org(
+        ctx.ownership.as_ref(),
+        ctx.access.as_ref(),
+        ctx.owner_organisation.as_ref(),
         actor,
         policy.requirement,
     );
@@ -589,7 +614,7 @@ pub(super) fn enforce_route_access(
         | AccessDecision::AllowPublicRead => {}
     }
 
-    if let Some(ref owner_acc) = owner_account
+    if let Some(ref owner_acc) = ctx.owner_account
         && write_lifecycle_refusal_if_blocked(
             writer,
             envelope.version,
@@ -601,9 +626,23 @@ pub(super) fn enforce_route_access(
         return Ok(RouteAccessOutcome::RefusedWritten);
     }
 
-    let owner_read_only = owner_account
+    if actor.is_some_and(|p| ctx.deleted_principals.contains(&p)) {
+        return Err(Status::Unauthorized);
+    }
+
+    let caller_read_only = actor.is_some_and(|p| ctx.write_blocked_principals.contains(&p));
+    if caller_read_only
+        && !(policy.requirement == AccessRequirement::Read
+            || (policy.requirement == AccessRequirement::Admin && envelope.method == "GET"))
+    {
+        return Err(Status::Forbidden);
+    }
+
+    let owner_read_only = ctx
+        .owner_account
         .as_ref()
-        .is_some_and(|acc| !acc.lifecycle.permits_writes());
+        .is_some_and(|acc| !acc.lifecycle.permits_writes())
+        || caller_read_only;
     let attenuate_profile_to_read_only = |mut p: Profile, fg: Option<Grant>| -> Profile {
         match &mut p.credentials {
             CredentialSource::CanonicalToken { grant, .. }
@@ -794,8 +833,8 @@ pub(super) fn enforce_private_special_route_access(
     local: Option<SocketAddr>,
     transport_deadline: &GitDaemonSessionDeadline,
 ) -> Result<bool, Status> {
-    let (ownership, access, _) = read_live_access_and_owner_context(profile, transport_deadline)?;
-    if effective_visibility(ownership.as_ref(), access.as_ref())
+    let ctx = read_live_access_org_context(profile, transport_deadline)?;
+    if effective_visibility(ctx.ownership.as_ref(), ctx.access.as_ref())
         != Some(RepositoryVisibility::Private)
     {
         return Ok(false);
@@ -866,9 +905,10 @@ pub(super) fn enforce_private_special_route_access(
             return Err(Status::Unavailable);
         }
         let session = auth_result.map_err(|_| Status::Unauthorized)?;
-        match evaluate_repository_access(
-            ownership.as_ref(),
-            access.as_ref(),
+        match evaluate_repository_access_with_org(
+            ctx.ownership.as_ref(),
+            ctx.access.as_ref(),
+            ctx.owner_organisation.as_ref(),
             Some(session.principal),
             AccessRequirement::Read,
         ) {
@@ -1147,12 +1187,12 @@ pub(super) fn serve(
             let res = drive_request_while(
                 &node,
                 &context,
-                node.read_repository_access_context_in(&context, repo_id),
+                node.read_repository_access_org_context_in(&context, repo_id),
                 &mut || !deadline.expired() && !transport_deadline.expired(),
             );
             match res {
-                Ok((ownership, access)) => {
-                    let Some(own) = ownership else {
+                Ok(ctx) => {
+                    let Some(own) = ctx.ownership else {
                         return finish_access_response(
                             lanes,
                             node,
@@ -1162,7 +1202,15 @@ pub(super) fn serve(
                             Err(Status::NotFound),
                         );
                     };
-                    if own.owner_principal != grant.principal {
+                    if !evaluate_repository_access_with_org(
+                        Some(&own),
+                        ctx.access.as_ref(),
+                        ctx.owner_organisation.as_ref(),
+                        Some(grant.principal),
+                        AccessRequirement::Admin,
+                    )
+                    .is_allowed()
+                    {
                         return finish_access_response(
                             lanes,
                             node,
@@ -1172,16 +1220,17 @@ pub(super) fn serve(
                             Err(Status::Forbidden),
                         );
                     }
-                    let vis = access
+                    let vis = ctx
+                        .access
                         .as_ref()
                         .map_or(RepositoryVisibility::Private, |s| s.visibility);
-                    let version = access.as_ref().map_or(0, |s| s.version.get());
+                    let version = ctx.access.as_ref().map_or(0, |s| s.version.get());
                     let body = format_collaborators_json(
                         repo_id,
                         route_str,
                         vis,
                         version,
-                        access.as_ref(),
+                        ctx.access.as_ref(),
                     );
                     Ok((Status::Success, body))
                 }

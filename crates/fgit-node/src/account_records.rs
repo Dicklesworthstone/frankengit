@@ -1061,6 +1061,27 @@ impl OneNode {
             return Err(NodeReceiveTransportRefusal::Unauthenticated);
         }
 
+        let owner_account = owner.as_ref().and_then(|own| {
+            all_accounts
+                .iter()
+                .find(|acc| acc.number == own.owner_account)
+        });
+        let all_organisations =
+            if owner_account.is_some_and(|acc| acc.kind == AccountKind::Organisation) {
+                organisations::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?
+            } else {
+                Vec::new()
+            };
+        let owner_organisation = match owner_account {
+            Some(acc) => resolve_owner_organisation(acc, &all_organisations)
+                .map_err(|_| NodeReceiveTransportRefusal::Unauthenticated)?,
+            None => None,
+        };
+
         let mut effective_scopes = snap.scopes;
         let mut effective_ref_write_scope = if snap.ref_scope_spec.is_empty() {
             None
@@ -1068,9 +1089,10 @@ impl OneNode {
             Some(snap.ref_scope_spec)
         };
 
-        match evaluate_repository_access(
+        match evaluate_repository_access_with_org(
             owner.as_ref(),
             access.as_ref(),
+            owner_organisation,
             Some(snap.principal),
             AccessRequirement::Read,
         ) {
@@ -1927,6 +1949,81 @@ impl OneNode {
             None
         };
         Ok((ownership, access, owner_account))
+    }
+
+    /// Read canonical repository ownership, access, owning account, owning
+    /// organisation (when `owner_account.kind == AccountKind::Organisation`),
+    /// and caller lifecycle sets (`Deleted`, `!permits_writes()`) at ONE
+    /// authenticated `PublicationBasis`.
+    pub(crate) async fn read_repository_access_org_context_in(
+        &self,
+        request: &NodeRequestContext,
+        repository_id: RepositoryId,
+    ) -> Result<RepositoryAccessOrgContext, NodeReceiveTransportRefusal> {
+        let basis = self.select_head_basis_in(request, None).await?;
+        let ownership = repository_ownership::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let access = repository_access::read_snapshot_at(
+            &self.authority,
+            request.authority(),
+            &basis,
+            repository_id,
+            &|| checkpoint(request).is_err(),
+        )
+        .await
+        .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let all_accounts =
+            accounts::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                checkpoint(request).is_err()
+            })
+            .await
+            .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+        let mut deleted_principals = BTreeSet::new();
+        let mut write_blocked_principals = BTreeSet::new();
+        for acc in &all_accounts {
+            if acc.lifecycle.is_deleted() {
+                deleted_principals.insert(acc.principal);
+            }
+            if !acc.lifecycle.permits_writes() {
+                write_blocked_principals.insert(acc.principal);
+            }
+        }
+        let owner_account = ownership.as_ref().and_then(|own| {
+            all_accounts
+                .iter()
+                .find(|acc| acc.number == own.owner_account)
+                .cloned()
+        });
+        let owner_organisation = if let Some(ref owner_acc) = owner_account
+            && owner_acc.kind == AccountKind::Organisation
+        {
+            let all_organisations =
+                organisations::read_all_at(&self.authority, request.authority(), &basis, &|| {
+                    checkpoint(request).is_err()
+                })
+                .await
+                .map_err(|e| NodeReceiveTransportRefusal::Admission(Box::new(e)))?;
+            resolve_owner_organisation(owner_acc, &all_organisations)
+                .map_err(|_| refused(RefusalCode::DurabilityProfileUnavailable))?
+                .cloned()
+        } else {
+            None
+        };
+        Ok(RepositoryAccessOrgContext {
+            ownership,
+            access,
+            owner_account,
+            owner_organisation,
+            deleted_principals,
+            write_blocked_principals,
+        })
     }
 
     /// Transition an active account into persistent read-only mode
@@ -2912,6 +3009,66 @@ const fn check_account_writable_for_repo_access(
         AccountLifecycleState::Deleted { .. } => {
             Err(RepositoryAccessRefusal::AccountDeleted(account.number))
         }
+    }
+}
+
+/// Consolidated repository access, owning organisation, and caller account
+/// lifecycle context read at one authenticated `PublicationBasis`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RepositoryAccessOrgContext {
+    pub ownership: Option<RepositoryOwnershipSnapshot>,
+    pub access: Option<RepositoryAccessSnapshot>,
+    pub owner_account: Option<AccountSnapshot>,
+    pub owner_organisation: Option<OrganisationSnapshot>,
+    pub deleted_principals: BTreeSet<PrincipalId>,
+    pub write_blocked_principals: BTreeSet<PrincipalId>,
+}
+
+/// Evaluate canonical repository access including live membership in an
+/// owning [`AccountKind::Organisation`] (`Owner` -> `AllowOwner`,
+/// `Maintainer` -> `Read`/`Write`, `Member` -> `Read`-only), while preserving
+/// byte-identical `DenyPrivate` for non-members on private repositories.
+#[must_use]
+pub(crate) fn evaluate_repository_access_with_org(
+    ownership: Option<&RepositoryOwnershipSnapshot>,
+    access: Option<&RepositoryAccessSnapshot>,
+    owner_organisation: Option<&OrganisationSnapshot>,
+    actor: Option<PrincipalId>,
+    requirement: AccessRequirement,
+) -> AccessDecision {
+    let base = evaluate_repository_access(ownership, access, actor, requirement);
+    if base.is_allowed() {
+        return base;
+    }
+    let Some(principal) = actor else {
+        return base;
+    };
+    let Some(role) = owner_organisation.and_then(|org| org.members.get(&principal).copied()) else {
+        return base;
+    };
+    match requirement {
+        AccessRequirement::Read => match role {
+            OrganisationRole::Owner => AccessDecision::AllowOwner,
+            OrganisationRole::Maintainer => {
+                AccessDecision::AllowCollaborator(CollaboratorPermission::Write)
+            }
+            OrganisationRole::Member => {
+                AccessDecision::AllowCollaborator(CollaboratorPermission::Read)
+            }
+        },
+        AccessRequirement::Write => match role {
+            OrganisationRole::Owner => AccessDecision::AllowOwner,
+            OrganisationRole::Maintainer => {
+                AccessDecision::AllowCollaborator(CollaboratorPermission::Write)
+            }
+            OrganisationRole::Member => AccessDecision::DenyInsufficientPermission,
+        },
+        AccessRequirement::Admin => match role {
+            OrganisationRole::Owner => AccessDecision::AllowOwner,
+            OrganisationRole::Maintainer | OrganisationRole::Member => {
+                AccessDecision::DenyInsufficientPermission
+            }
+        },
     }
 }
 
