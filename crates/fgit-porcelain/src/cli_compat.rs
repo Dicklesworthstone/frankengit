@@ -280,12 +280,23 @@ fn execute_repo_command(
             })
         }
         GitCommand::Rm { cached, paths } => {
+            let index = repo.load_index()?;
+            let mut rels = Vec::with_capacity(paths.len());
             for p in &paths {
                 let rel = RepoPath::try_new(p)?;
+                if index.get(&rel).is_none() {
+                    return Err(PorcelainError::InvalidPath {
+                        path: p.clone(),
+                        reason: "pathspec did not match any tracked files",
+                    });
+                }
+                rels.push(rel);
+            }
+            for rel in &rels {
                 if cached {
-                    let _ = repo.remove_cached(&rel)?;
+                    let _ = repo.remove_cached(rel)?;
                 } else {
-                    let _ = repo.remove_path(&rel)?;
+                    let _ = repo.remove_path(rel)?;
                 }
             }
             Ok(GitCommandOutput {

@@ -366,8 +366,16 @@ impl Repository {
     }
 
     /// Removes a path from `.git/index` AND deletes it from the worktree (`git rm`).
+    ///
+    /// Fails closed without mutating `.git/index` if the worktree path is a
+    /// symlink or non-regular entry, and NEVER deletes untracked files that are
+    /// absent from `.git/index`.
     pub fn remove_path(&self, rel: &RepoPath) -> Result<bool, PorcelainError> {
         let wt = self.require_worktree()?;
+        let mut index = self.load_index()?;
+        if index.get(rel).is_none() {
+            return Ok(false);
+        }
         rel.verify_no_symlink_prefix(wt)?;
         let full = rel.join_under(wt);
         let should_unlink = match fs::symlink_metadata(&full) {
@@ -383,10 +391,14 @@ impl Repository {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(PorcelainError::io("stat worktree file for rm", &err)),
         };
-        let removed = self.remove_cached(rel)?;
-        if should_unlink {
-            fs::remove_file(&full)
-                .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+        let removed = index.remove(rel);
+        if removed {
+            index.save_atomic(&self.git_dir)?;
+            if should_unlink {
+                fs::remove_file(&full)
+                    .map_err(|err| PorcelainError::io("remove worktree file", &err))?;
+                prune_empty_parents(&full, wt);
+            }
         }
         Ok(removed)
     }
@@ -615,36 +627,49 @@ impl Repository {
     /// Materializes `tree_oid` cleanly into the worktree and updates `.git/index`
     /// with live host file metadata.
     pub fn checkout_tree(&self, tree_oid: &GitOid) -> Result<(), PorcelainError> {
+        self.checkout_tree_internal(tree_oid, None)
+    }
+
+    fn checkout_tree_internal(
+        &self,
+        tree_oid: &GitOid,
+        head_entries: Option<&BTreeMap<RepoPath, (IndexMode, GitOid)>>,
+    ) -> Result<(), PorcelainError> {
         let wt = self.require_worktree()?;
         let store = self.objects();
         let old_index = self.load_index()?;
+        if old_index.entries().iter().any(|e| e.stage != 0) {
+            return Err(PorcelainError::InvalidIndex {
+                detail: "cannot checkout while index contains unmerged entries".to_owned(),
+            });
+        }
         let target_index = GitIndex::from_tree(&store, tree_oid)?;
 
-        let new_paths: BTreeSet<&RepoPath> =
-            target_index.entries().iter().map(|e| &e.path).collect();
-        let old_to_remove: BTreeSet<&RepoPath> = old_index
+        let old_by_path: BTreeMap<&RepoPath, &IndexEntry> =
+            old_index.entries().iter().map(|e| (&e.path, e)).collect();
+        let target_by_path: BTreeMap<&RepoPath, &IndexEntry> = target_index
             .entries()
             .iter()
-            .map(|e| &e.path)
-            .filter(|p| !new_paths.contains(p))
+            .map(|e| (&e.path, e))
+            .collect();
+        let old_to_remove: BTreeSet<&RepoPath> = old_by_path
+            .keys()
+            .copied()
+            .filter(|p| !target_by_path.contains_key(p))
             .collect();
 
-        // Pre-validate every removed old entry and every target entry BEFORE
-        // deleting or writing any worktree file so unsupported entries (e.g.
-        // symlinks), hostile symlink prefixes, or untracked file/directory
-        // collisions fail closed without leaving the worktree half-deleted.
-        for old_path in &old_to_remove {
-            old_path.verify_no_symlink_prefix(wt)?;
-        }
-        for entry in target_index.entries() {
-            if entry.mode == IndexMode::Symlink {
-                return Err(PorcelainError::InvalidPath {
-                    path: entry.path.as_str().to_owned(),
-                    reason: "symlink checkout is unsupported",
-                });
-            }
-            verify_checkout_target_path(wt, &entry.path, entry.mode, &old_to_remove)?;
-        }
+        // Pre-validate every staged/local change, removed old entry, and target
+        // entry BEFORE deleting or writing any worktree file so unsupported
+        // entries, symlink hazards, untracked collisions, or dirty changes fail
+        // closed without leaving the worktree half-mutated.
+        check_checkout_preconditions(
+            wt,
+            &store,
+            &old_by_path,
+            &target_by_path,
+            &old_to_remove,
+            head_entries,
+        )?;
 
         for old_entry in old_index.entries() {
             if old_to_remove.contains(&old_entry.path) {
@@ -673,6 +698,13 @@ impl Repository {
 
         let mut updated_index = GitIndex::new(self.format);
         for entry in target_index.entries() {
+            if let Some(old_entry) = old_by_path.get(&entry.path)
+                && old_entry.mode == entry.mode
+                && old_entry.oid == entry.oid
+            {
+                updated_index.upsert((*old_entry).clone())?;
+                continue;
+            }
             entry.path.verify_no_symlink_prefix(wt)?;
             let dest = entry.path.join_under(wt);
             if let Some(parent) = dest.parent() {
@@ -741,8 +773,19 @@ impl Repository {
             (HeadTarget::Detached(oid), oid, "0")
         };
 
+        let store = self.objects();
+        let head_entries: BTreeMap<RepoPath, (IndexMode, GitOid)> = if let Some(prev_oid) = prev {
+            let prev_tree = self.commit_tree_oid(&prev_oid)?;
+            GitIndex::from_tree(&store, &prev_tree)?
+                .entries()
+                .iter()
+                .map(|e| (e.path.clone(), (e.mode, e.oid)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let tree_oid = self.commit_tree_oid(&oid)?;
-        self.checkout_tree(&tree_oid)?;
+        self.checkout_tree_internal(&tree_oid, Some(&head_entries))?;
         match head_target {
             HeadTarget::Symbolic(ref_name) => self.refs().write_symbolic_head(&ref_name)?,
             HeadTarget::Detached(oid) => self.refs().write_detached_head(oid)?,
@@ -1059,6 +1102,135 @@ fn prune_empty_parents(file_path: &Path, stop_at: &Path) {
         }
         cur = dir.parent();
     }
+}
+
+fn check_checkout_preconditions(
+    wt: &Path,
+    store: &ObjectStore,
+    old_by_path: &BTreeMap<&RepoPath, &IndexEntry>,
+    target_by_path: &BTreeMap<&RepoPath, &IndexEntry>,
+    old_to_remove: &BTreeSet<&RepoPath>,
+    head_entries: Option<&BTreeMap<RepoPath, (IndexMode, GitOid)>>,
+) -> Result<(), PorcelainError> {
+    if let Some(head_map) = head_entries {
+        for (path, old_entry) in old_by_path {
+            let matches_head = head_map
+                .get(*path)
+                .is_some_and(|&(hm, hoid)| hm == old_entry.mode && hoid == old_entry.oid);
+            if !matches_head {
+                let matches_target = target_by_path
+                    .get(path)
+                    .is_some_and(|te| te.mode == old_entry.mode && te.oid == old_entry.oid);
+                if !matches_target {
+                    return Err(PorcelainError::InvalidPath {
+                        path: path.as_str().to_owned(),
+                        reason: "staged changes to tracked file would be overwritten by checkout",
+                    });
+                }
+            }
+        }
+        for path in head_map.keys() {
+            if !old_by_path.contains_key(path) && target_by_path.contains_key(path) {
+                return Err(PorcelainError::InvalidPath {
+                    path: path.as_str().to_owned(),
+                    reason: "staged deletion would be overwritten by checkout",
+                });
+            }
+        }
+    }
+
+    for old_path in old_to_remove {
+        old_path.verify_no_symlink_prefix(wt)?;
+        let full = old_path.join_under(wt);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PorcelainError::InvalidPath {
+                    path: old_path.as_str().to_owned(),
+                    reason: "refusing to remove symlinked tracked worktree path",
+                });
+            }
+            Ok(meta) if meta.file_type().is_file() => {
+                if let Some(old_entry) = old_by_path.get(old_path)
+                    && old_entry.mode != IndexMode::Gitlink
+                    && worktree_file_differs_from_entry(&full, &meta, store, old_entry)?
+                {
+                    return Err(PorcelainError::InvalidPath {
+                        path: old_path.as_str().to_owned(),
+                        reason: "local changes to tracked file would be overwritten by checkout",
+                    });
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(PorcelainError::io("stat old tracked file", &err)),
+        }
+    }
+
+    for entry in target_by_path.values() {
+        if entry.mode == IndexMode::Symlink {
+            return Err(PorcelainError::InvalidPath {
+                path: entry.path.as_str().to_owned(),
+                reason: "symlink checkout is unsupported",
+            });
+        }
+        verify_checkout_target_path(wt, &entry.path, entry.mode, old_to_remove)?;
+        let dest = entry.path.join_under(wt);
+        match old_by_path.get(&entry.path) {
+            None => match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    return Err(PorcelainError::InvalidPath {
+                        path: entry.path.as_str().to_owned(),
+                        reason: "untracked working tree file would be overwritten by checkout",
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(PorcelainError::io("stat checkout target", &err)),
+            },
+            Some(old_entry) if old_entry.mode != entry.mode || old_entry.oid != entry.oid => {
+                if old_entry.mode != IndexMode::Gitlink {
+                    match fs::symlink_metadata(&dest) {
+                        Ok(meta) if meta.file_type().is_file() => {
+                            if worktree_file_differs_from_entry(&dest, &meta, store, old_entry)? {
+                                return Err(PorcelainError::InvalidPath {
+                                    path: entry.path.as_str().to_owned(),
+                                    reason: "local changes to tracked file would be overwritten by checkout",
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(PorcelainError::InvalidPath {
+                                path: entry.path.as_str().to_owned(),
+                                reason: "local deletion of tracked file would be overwritten by checkout",
+                            });
+                        }
+                        Err(err) => return Err(PorcelainError::io("stat checkout target", &err)),
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn worktree_file_differs_from_entry(
+    path: &Path,
+    meta: &fs::Metadata,
+    store: &ObjectStore,
+    entry: &IndexEntry,
+) -> Result<bool, PorcelainError> {
+    if host_file_mode(meta) != entry.mode {
+        return Ok(true);
+    }
+    let body = crate::read_regular_file_bounded(
+        path,
+        MAX_WORKTREE_FILE_BYTES,
+        "worktree_file_bytes",
+        "read worktree file",
+    )?;
+    Ok(store.hash_object(ObjectType::Blob, &body) != entry.oid)
 }
 
 fn verify_checkout_target_path(

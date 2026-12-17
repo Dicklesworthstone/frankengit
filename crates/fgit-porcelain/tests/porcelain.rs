@@ -1211,3 +1211,180 @@ fn checkout_file_directory_replacements_remove_path_atomicity_and_relative_cwd_c
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn remove_path_and_checkout_protect_untracked_and_dirty_worktree_and_clone_branch_preflights() {
+    let root = scratch_dir("data-loss-guards");
+    let wt = root.join("wt");
+    let wt_s = wt.display().to_string();
+    let repo = Repository::init(&wt, GitHashAlgorithm::Sha1, "main").unwrap();
+
+    // Commit base branch `main` with `shared.txt` and `a.txt`.
+    fs::write(wt.join("shared.txt"), b"same-on-both\n").unwrap();
+    fs::write(wt.join("a.txt"), b"v1\n").unwrap();
+    let _ = repo
+        .add_path(&RepoPath::try_new("shared.txt").unwrap())
+        .unwrap();
+    let _ = repo.add_path(&RepoPath::try_new("a.txt").unwrap()).unwrap();
+    let c_main = repo
+        .commit("main base", &sig("A", 100), &sig("A", 100), false)
+        .unwrap();
+
+    // Create branch `feature` that modifies `a.txt`, adds `only_feat.txt`, keeps `shared.txt`.
+    let _ = repo.create_branch("feature").unwrap();
+    assert_eq!(repo.checkout("feature").unwrap(), c_main);
+    fs::write(wt.join("a.txt"), b"v2\n").unwrap();
+    fs::write(wt.join("only_feat.txt"), b"feature-only\n").unwrap();
+    let _ = repo.add_path(&RepoPath::try_new("a.txt").unwrap()).unwrap();
+    let _ = repo
+        .add_path(&RepoPath::try_new("only_feat.txt").unwrap())
+        .unwrap();
+    let c_feat = repo
+        .commit("feature changes", &sig("A", 110), &sig("A", 110), false)
+        .unwrap();
+
+    // Switch back to `main` cleanly.
+    assert_eq!(repo.checkout("main").unwrap(), c_main);
+    assert!(!wt.join("only_feat.txt").exists());
+
+    // 1. `remove_path` on an untracked file MUST return `Ok(false)` and NEVER delete it!
+    fs::write(wt.join("precious_untracked.txt"), b"do-not-delete\n").unwrap();
+    assert!(
+        !repo
+            .remove_path(&RepoPath::try_new("precious_untracked.txt").unwrap())
+            .unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(wt.join("precious_untracked.txt")).unwrap(),
+        "do-not-delete\n"
+    );
+    // CLI `git rm a.txt precious_untracked.txt` must fail atomically BEFORE removing `a.txt`!
+    assert!(matches!(
+        run_git_command(
+            &["-C", &wt_s, "rm", "a.txt", "precious_untracked.txt"],
+            HookPolicy::Disabled,
+        ),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert!(wt.join("a.txt").exists());
+    assert!(wt.join("precious_untracked.txt").exists());
+    fs::remove_file(wt.join("precious_untracked.txt")).unwrap();
+
+    // 2. `checkout` refuses to overwrite an untracked file colliding with target tree.
+    fs::write(wt.join("only_feat.txt"), b"untracked-user-work\n").unwrap();
+    assert!(matches!(
+        repo.checkout("feature"),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(repo.rev_parse("HEAD").unwrap(), c_main);
+    assert_eq!(
+        fs::read_to_string(wt.join("only_feat.txt")).unwrap(),
+        "untracked-user-work\n"
+    );
+    assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap(), "v1\n");
+    fs::remove_file(wt.join("only_feat.txt")).unwrap();
+
+    // 3. `checkout` refuses to clobber unstaged local edits on a file changed by target.
+    fs::write(wt.join("a.txt"), b"dirty-edit\n").unwrap();
+    assert!(matches!(
+        repo.checkout("feature"),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(repo.rev_parse("HEAD").unwrap(), c_main);
+    assert_eq!(
+        fs::read_to_string(wt.join("a.txt")).unwrap(),
+        "dirty-edit\n"
+    );
+    fs::write(wt.join("a.txt"), b"v1\n").unwrap();
+
+    // 4. `checkout` refuses to destroy a staged new file not in target branch.
+    fs::write(wt.join("staged_new.txt"), b"staged-never-committed\n").unwrap();
+    let _ = repo
+        .add_path(&RepoPath::try_new("staged_new.txt").unwrap())
+        .unwrap();
+    assert!(matches!(
+        repo.checkout("feature"),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(repo.rev_parse("HEAD").unwrap(), c_main);
+    assert_eq!(
+        fs::read_to_string(wt.join("staged_new.txt")).unwrap(),
+        "staged-never-committed\n"
+    );
+    assert!(
+        repo.remove_path(&RepoPath::try_new("staged_new.txt").unwrap())
+            .unwrap()
+    );
+
+    // 5. `checkout` PRESERVES unstaged local edits on files unchanged across branches!
+    fs::write(wt.join("shared.txt"), b"local-wip-on-shared\n").unwrap();
+    assert_eq!(repo.checkout("feature").unwrap(), c_feat);
+    assert_eq!(
+        fs::read_to_string(wt.join("shared.txt")).unwrap(),
+        "local-wip-on-shared\n"
+    );
+    assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap(), "v2\n");
+    assert_eq!(
+        fs::read_to_string(wt.join("only_feat.txt")).unwrap(),
+        "feature-only\n"
+    );
+
+    // 6. `checkout` refuses to delete a locally modified file removed by target branch.
+    fs::write(wt.join("only_feat.txt"), b"dirty-feature-edit\n").unwrap();
+    assert!(matches!(
+        repo.checkout("main"),
+        Err(PorcelainError::InvalidPath { .. })
+    ));
+    assert_eq!(repo.rev_parse("HEAD").unwrap(), c_feat);
+    assert_eq!(
+        fs::read_to_string(wt.join("only_feat.txt")).unwrap(),
+        "dirty-feature-edit\n"
+    );
+    fs::write(wt.join("only_feat.txt"), b"feature-only\n").unwrap();
+    assert_eq!(repo.checkout("main").unwrap(), c_main);
+    assert_eq!(
+        fs::read_to_string(wt.join("shared.txt")).unwrap(),
+        "local-wip-on-shared\n"
+    );
+
+    // 7. `clone_repository` with missing `-b <branch>` fails BEFORE creating `dest_dir`
+    //    on BOTH non-empty AND empty remotes!
+    let missing_nonempty = root.join("clone-missing-branch");
+    let wt_transport = LocalTransport::open(&wt).unwrap();
+    assert!(matches!(
+        clone_repository(
+            &wt_transport,
+            &missing_nonempty,
+            &CloneOptions {
+                remote_name: "origin".to_owned(),
+                branch: Some("no-such-branch".to_owned()),
+                hook_policy: HookPolicy::Disabled,
+            },
+        ),
+        Err(PorcelainError::RefNotFound { .. })
+    ));
+    assert!(
+        !missing_nonempty.exists(),
+        "failed -b preflight must not leave behind a partially initialized clone directory"
+    );
+
+    let empty_bare = root.join("empty.git");
+    let _ = Repository::init_bare(&empty_bare, GitHashAlgorithm::Sha1, "main").unwrap();
+    let missing_empty = root.join("clone-empty-missing-branch");
+    let empty_transport = LocalTransport::open(&empty_bare).unwrap();
+    assert!(matches!(
+        clone_repository(
+            &empty_transport,
+            &missing_empty,
+            &CloneOptions {
+                remote_name: "origin".to_owned(),
+                branch: Some("missing-on-empty".to_owned()),
+                hook_policy: HookPolicy::Disabled,
+            },
+        ),
+        Err(PorcelainError::RefNotFound { .. })
+    ));
+    assert!(!missing_empty.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

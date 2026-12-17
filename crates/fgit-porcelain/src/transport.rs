@@ -433,9 +433,20 @@ pub fn clone_repository(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(PorcelainError::io("stat clone dest", &err)),
     }
+    // Discover remote refs and validate any explicitly requested `-b <branch>`
+    // BEFORE creating `dest_dir`, initializing `.git`, or downloading objects.
+    let adv = transport.discover_refs()?;
+    if let Some(requested_branch) = options.branch.as_deref() {
+        let branch_ref = parse_ref_name(&format!("refs/heads/{requested_branch}"))?;
+        if !adv.refs.iter().any(|r| r.name == branch_ref) {
+            return Err(PorcelainError::RefNotFound {
+                reference: branch_ref.to_string(),
+            });
+        }
+    }
+
     fs::create_dir_all(dest_dir).map_err(|err| PorcelainError::io("create clone dest", &err))?;
 
-    let adv = transport.discover_refs()?;
     let target_branch = select_clone_branch(&adv, options.branch.as_deref());
     let repo = Repository::init(dest_dir, adv.format, &target_branch)?
         .with_hook_policy(options.hook_policy.clone());
